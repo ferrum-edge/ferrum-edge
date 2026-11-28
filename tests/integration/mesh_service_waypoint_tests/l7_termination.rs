@@ -400,13 +400,8 @@ fn cp_config(backends: &Backends, scenario: &Scenario) -> GatewayConfig {
     let mut config = GatewayConfig::default();
     translate(&mut config, &scenario.virtual_services);
     let split_stream_backend = !backends.tcp_echo.ip().is_loopback();
-    let reviews_ip = backends.reviews.ip().to_string();
-    let mut reviews = workload_for(
-        "reviews",
-        NAMESPACE,
-        [("app", "reviews")],
-        [reviews_ip.as_str()],
-    );
+    let mut reviews = workload_for("reviews", NAMESPACE, [("app", "reviews")], []);
+    reviews.addresses = vec![backends.reviews.ip().to_string()];
     reviews.ports = if split_stream_backend {
         vec![workload_port(
             backends.reviews.port(),
