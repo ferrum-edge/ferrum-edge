@@ -2717,6 +2717,15 @@ pub(crate) struct PaginationParams {
 const DEFAULT_PAGE_SIZE: usize = 100;
 const MAX_PAGE_SIZE: usize = 1000;
 
+impl Default for PaginationParams {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            limit: DEFAULT_PAGE_SIZE,
+        }
+    }
+}
+
 impl PaginationParams {
     fn in_memory_limit(&self) -> usize {
         self.limit
