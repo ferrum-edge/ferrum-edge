@@ -4848,39 +4848,76 @@ fn service_waypoint_http_route_set(
                 .push(binding);
         }
     }
+    let unbound_services_with_hosts: Vec<(&str, Vec<String>)> = mesh
+        .services
+        .iter()
+        .filter(|service| !bound.contains(&(service.namespace.as_str(), service.name.as_str())))
+        .map(|service| {
+            (
+                service.namespace.as_str(),
+                service_host_aliases(&service.name, &service.namespace, cluster_domain),
+            )
+        })
+        .collect();
     let mut attachments: BTreeSet<MeshHttpRouteServiceAttachment> = BTreeSet::new();
-    for proxy in &set.proxies {
+    for proxy in &mut set.proxies {
         let (Some(proxy_namespace), Some(proxy_id)) = (
-            proxy.get("namespace").and_then(serde_json::Value::as_str),
-            proxy.get("id").and_then(serde_json::Value::as_str),
+            proxy
+                .get("namespace")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            proxy
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
         ) else {
             continue;
         };
-        let Some(route_bindings) = bindings.get(&(proxy_namespace, proxy_id)) else {
+        let Some(route_bindings) = bindings.get(&(proxy_namespace.as_str(), proxy_id.as_str()))
+        else {
             continue;
         };
-        let hosts: Vec<&str> = proxy
+        let hosts: Vec<String> = proxy
             .get("hosts")
             .and_then(serde_json::Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(serde_json::Value::as_str)
+            .map(str::to_string)
             .collect();
         for (service_namespace, service_name, aliases) in &bound_services_with_hosts {
             if route_bindings
                 .iter()
                 .any(|binding| binding_owns_service(binding, service_namespace))
                 && hosts.iter().any(|host| {
-                    service_alias_names_host(aliases, service_namespace, proxy_namespace, host)
+                    service_alias_names_host(aliases, service_namespace, &proxy_namespace, host)
                 })
             {
                 attachments.insert(MeshHttpRouteServiceAttachment {
-                    proxy_namespace: proxy_namespace.to_string(),
-                    proxy_id: proxy_id.to_string(),
+                    proxy_namespace: proxy_namespace.clone(),
+                    proxy_id: proxy_id.clone(),
                     service_namespace: service_namespace.to_string(),
                     service_name: service_name.to_string(),
                 });
             }
+        }
+        // Strip hosts owned by unbound Services while full mesh Service
+        // ownership is still known on the control plane, so a multi-host
+        // VirtualService attached to a bound Service never admits an unbound
+        // Service's hostname inside that bound Service's L7 partition.
+        if !unbound_services_with_hosts.is_empty()
+            && let Some(host_array) = proxy
+                .get_mut("hosts")
+                .and_then(serde_json::Value::as_array_mut)
+        {
+            host_array.retain(|value| {
+                let Some(host) = value.as_str() else {
+                    return true;
+                };
+                !unbound_services_with_hosts.iter().any(|(svc_ns, aliases)| {
+                    service_alias_names_host(aliases, svc_ns, &proxy_namespace, host)
+                })
+            });
         }
     }
     // Never truncated: each attachment is one carried route host naming one

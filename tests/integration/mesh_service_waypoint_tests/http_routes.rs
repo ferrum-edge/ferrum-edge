@@ -3977,9 +3977,10 @@ fn service_waypoint_carried_route_matches_every_admitted_service_alias() {
     }
 }
 
-/// Sol r22 P2: a loopback IP listed as a bound HTTP backing endpoint must never
-/// classify as `TerminateL7` — canonical loopback CONNECT authorities fail
-/// closed through the relay destination guard.
+/// Sol r22/r23 P2: loopback IPs and `localhost` / `*.localhost` hostnames
+/// listed as bound HTTP backing endpoints must never classify as `TerminateL7`
+/// — all loopback-namespace CONNECT authorities fail closed through the relay
+/// destination guard.
 #[test]
 fn service_waypoint_loopback_backing_endpoint_never_classifies_as_l7() {
     use ferrum_edge::modes::mesh::service_waypoint_l7::ServiceWaypointL7Routes;
@@ -3992,7 +3993,12 @@ fn service_waypoint_loopback_backing_endpoint_never_classifies_as_l7() {
             .iter_mut()
             .find(|w| w.namespace == WAYPOINT_NAMESPACE && w.service_name == "reviews")
             .expect("reviews workload");
-        reviews_wl.addresses = vec!["127.0.0.1".to_string(), "::1".to_string()];
+        reviews_wl.addresses = vec![
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+            "localhost".to_string(),
+            "app.localhost".to_string(),
+        ];
     }
     let runtime = service_waypoint_runtime();
     let slice = served_slice(&cfg, &runtime.mesh_slice_request());
@@ -4000,11 +4006,78 @@ fn service_waypoint_loopback_backing_endpoint_never_classifies_as_l7() {
         .expect("slice with loopback workload materializes");
     let routes = ServiceWaypointL7Routes::build(&prepared);
     let index = routes.index();
-    for authority_host in ["127.0.0.1", "[::1]", "::1", "::ffff:127.0.0.1"] {
+    for authority_host in [
+        "127.0.0.1",
+        "[::1]",
+        "::1",
+        "::ffff:127.0.0.1",
+        "localhost",
+        "localhost.",
+        "LocalHost",
+        "app.localhost",
+        "APP.localhost.",
+    ] {
         assert_eq!(
             index.classify_authority(authority_host, 8080),
             ServiceWaypointConnectMode::NotL7Target,
             "loopback CONNECT authority {authority_host}:8080 must never classify as TerminateL7"
         );
     }
+}
+
+/// Sol r23 P2: a multi-host VirtualService attached to a bound Service must not
+/// carry an unbound Service's hostname into that bound Service's L7 partition
+/// (`admits_request_host` must refuse the unbound Service's hostnames).
+#[test]
+fn service_waypoint_multi_host_virtual_service_strips_unbound_service_hosts() {
+    use ferrum_edge::modes::mesh::service_waypoint_l7::{
+        ServiceWaypointL7Routes, ServiceWaypointL7Target,
+    };
+
+    let runtime = service_waypoint_runtime();
+    let mut spec = direct_spec(
+        &host("reviews", WAYPOINT_NAMESPACE),
+        &host("reviews", WAYPOINT_NAMESPACE),
+        None,
+    );
+    spec["hosts"] = json!([
+        host("reviews", WAYPOINT_NAMESPACE),
+        host("billing", PAYMENTS_NAMESPACE),
+        "billing.payments",
+    ]);
+    let cfg = cp_config(
+        Some(binding("service")),
+        &[(
+            WAYPOINT_NAMESPACE,
+            vec![virtual_service(
+                "reviews-multi-host",
+                WAYPOINT_NAMESPACE,
+                spec,
+            )],
+        )],
+    );
+    let slice = served_slice(&cfg, &runtime.mesh_slice_request());
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+        .expect("multi-host VirtualService materializes");
+    let routes = ServiceWaypointL7Routes::build(&prepared);
+    let partition = routes
+        .partition(&ServiceWaypointL7Target {
+            namespace: WAYPOINT_NAMESPACE.to_string(),
+            service: "reviews".to_string(),
+            service_port: 8080,
+        })
+        .expect("reviews partition");
+
+    assert!(
+        partition.admits_request_host(Some(&host("reviews", WAYPOINT_NAMESPACE)), Some(8080)),
+        "bound Service host stays admitted"
+    );
+    assert!(
+        !partition.admits_request_host(Some(&host("billing", PAYMENTS_NAMESPACE)), Some(8080)),
+        "unbound Service FQDN must be stripped from bound Service partition"
+    );
+    assert!(
+        !partition.admits_request_host(Some("billing.payments"), Some(8080)),
+        "unbound Service short alias must be stripped from bound Service partition"
+    );
 }

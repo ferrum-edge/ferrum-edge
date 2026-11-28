@@ -31,7 +31,7 @@ index 4d94869..1cea686 100644
          &self,
          cx: &Context,
 diff --git a/src/proto/streams/streams.rs b/src/proto/streams/streams.rs
-index b10a610..fe84c2e 100644
+index b10a610..6b80040 100644
 --- a/src/proto/streams/streams.rs
 +++ b/src/proto/streams/streams.rs
 @@ -1422,6 +1422,100 @@ impl<B> StreamRef<B> {
@@ -75,7 +75,7 @@ index b10a610..fe84c2e 100644
 +        let me = &mut *me;
 +
 +        let mut stream = me.store.resolve(self.opaque.key);
-+        if stream.state.is_reset() || stream.state.is_closed() {
++        if stream.state.is_reset() {
 +            return false;
 +        }
 +        let (capacity, unclaimed_assigned) = me.actions.send.capacity_and_assigned(&mut stream);
@@ -111,7 +111,7 @@ index b10a610..fe84c2e 100644
 +        let me = &mut *me;
 +
 +        let mut stream = me.store.resolve(self.opaque.key);
-+        if stream.state.is_reset() || stream.state.is_closed() {
++        if stream.state.is_reset() {
 +            return false;
 +        }
 +        let (buffered, assigned) = me.actions.send.queued_send_state(&mut stream);

@@ -198,9 +198,17 @@ Gateway coverage:
 
 Before proposing this to hyper:
 
-- Make the setting independent of Ferrum's h2 patch 003. Against stock h2,
-  `capacity_and_assigned()` falls back to `capacity()` twice. The server bound
-  then also times a full send buffer, which is correct but stricter.
+- Make the setting independent of Ferrum's h2 patch 003, or upstream the
+  required `h2` primitives together. Against stock `h2`,
+  `capacity_and_assigned()` falls back to `capacity()` twice (timing a full
+  send buffer, which is stricter), `queued_send_state()` falls back to
+  `(usize::MAX, capacity())`, and `reset_if_no_capacity()` /
+  `reset_if_queued_stalled()` fall back to an unlocked `capacity() == 0` check
+  plus `send_reset`. Preserving queued-DATA timeout behavior (distinguishing
+  `pending_send` from codec transport backpressure) and race-free timeout
+  reset/signal ordering requires upstream `h2` equivalents for
+  `queued_send_state()`, `reset_if_no_capacity()`, and
+  `reset_if_queued_stalled()`.
 - Rewrite patch 004's `let ... else` as noted in its README.
 
 ## Retirement

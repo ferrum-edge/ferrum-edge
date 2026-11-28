@@ -569,13 +569,16 @@ impl WriteTimeout {
     /// it; the stall is counted only from the wake that finds it closed. The
     /// one sleep is re-armed only once it has fired.
     fn keep_awake(&mut self, cx: &mut Context<'_>) {
-        let timeout = self.timeout;
-        let sleep = self
-            .sleep
-            .get_or_insert_with(|| self.timer.sleep(timeout));
+        // Clamp a zero-duration bound to a nonzero probe interval so the
+        // replacement sleep stays armed and never drops a future
+        // `SETTINGS_INITIAL_WINDOW_SIZE` decrease.
+        let probe = self.timeout.max(Duration::from_millis(1));
+        let sleep = self.sleep.get_or_insert_with(|| self.timer.sleep(probe));
         if sleep.as_mut().poll(cx).is_ready() {
-            *sleep = self.timer.sleep(timeout);
-            let _ = sleep.as_mut().poll(cx);
+            *sleep = self.timer.sleep(probe);
+            if sleep.as_mut().poll(cx).is_ready() {
+                cx.waker().wake_by_ref();
+            }
         }
     }
 

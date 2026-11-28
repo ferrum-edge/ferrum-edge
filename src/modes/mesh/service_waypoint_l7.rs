@@ -389,15 +389,15 @@ impl ServiceWaypointL7TargetIndex {
             .strip_prefix('[')
             .and_then(|inner| inner.strip_suffix(']'))
             .unwrap_or(host);
+        // ServiceWaypoint loopback CONNECT authorities (loopback IP literals,
+        // `localhost`, and `*.localhost`) must always fail closed through the
+        // relay destination guard, never receiving a `200` L7 tunnel even if a
+        // bound Service lists a loopback IP or hostname.
+        if super::config::inbound_relay_host_is_loopback_namespace(bare) {
+            return ServiceWaypointConnectMode::NotL7Target;
+        }
         if let Ok(address) = bare.parse::<IpAddr>() {
-            let canonical = address.to_canonical();
-            // ServiceWaypoint loopback CONNECT authorities must always fail
-            // closed through the relay destination guard, never receiving a
-            // `200` L7 tunnel even if a bound Service lists a loopback IP.
-            if canonical.is_loopback() {
-                return ServiceWaypointConnectMode::NotL7Target;
-            }
-            let key = (canonical, port);
+            let key = (address.to_canonical(), port);
             return self
                 .by_address
                 .get(&key)

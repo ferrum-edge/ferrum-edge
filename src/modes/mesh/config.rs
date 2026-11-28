@@ -6146,7 +6146,7 @@ pub fn inbound_relay_resolved_ip_is_loopback_namespace(ip: std::net::IpAddr) -> 
 /// that form in the loopback-namespace arm and out of accepted-local-address
 /// and inventory matching. Ordinary mapped non-loopback (`::ffff:10.1.2.3`)
 /// stays non-loopback so canonical equivalence is preserved there.
-fn inbound_relay_host_is_loopback_namespace(host: &str) -> bool {
+pub(crate) fn inbound_relay_host_is_loopback_namespace(host: &str) -> bool {
     let host = host.strip_suffix('.').unwrap_or(host);
     const LOCALHOST_SUFFIX: &str = ".localhost";
     if host.eq_ignore_ascii_case("localhost")

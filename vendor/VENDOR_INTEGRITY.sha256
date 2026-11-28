@@ -201,7 +201,7 @@ ba6e2c0441124e359f88fb3c681d7514f59516e63e72e40d564badc76f7355f7  vendor/h2-0.4.
 1bab7862f3f1f2c07c61d423a27c258ce5a329e59121375b4734ac0873c1b835  vendor/h2-0.4.20-ferrum-patched/src/proto/streams/state.rs
 cbce79b0c680b20a5b98fdd5b886c41caca0c773edb526d11caf4896b55dcff3  vendor/h2-0.4.20-ferrum-patched/src/proto/streams/store.rs
 fdf5a6b68fdf64edbbfe522759c1c9f345e72e5eaaf2abd860e357f66399d8ce  vendor/h2-0.4.20-ferrum-patched/src/proto/streams/stream.rs
-e094d07efc36b3225086af298e245dd1dc1336b17a8fff628e7a6b9df1aa9a93  vendor/h2-0.4.20-ferrum-patched/src/proto/streams/streams.rs
+3cd7196482192f361d31203521949e2a70b720deb3c4810b8d6b885c9595337d  vendor/h2-0.4.20-ferrum-patched/src/proto/streams/streams.rs
 6debee9494378f8ec3da72142051713157cc51853efdacb1c22a2f2ab0b4e538  vendor/h2-0.4.20-ferrum-patched/src/server.rs
 b8344f534dc31bf75488c3641c8c37178af6f9931ecd05026112d520cbc93e34  vendor/h2-0.4.20-ferrum-patched/src/share.rs
 b52f03458bc1de3279a8b30db891518bbdf612b34e040204a5962b23c0812aae  vendor/h3-0.0.8-ferrum-patched/Cargo.toml
@@ -311,7 +311,7 @@ c482e01ab0513e31c610b181de7a36f34b7da7f8469dfa4759c1f37fcb7ee7fe  vendor/hyper-1
 bdb49167f68428e34b9b60a46c535fa44d9a3a6a849b1f232a466f8379efd792  vendor/hyper-1.10.0-ferrum-patched/src/proto/h1/mod.rs
 1a382c3f9e395fdbdac557072e1f6c5e4fcebcb53dc604410e117f34adb16ffc  vendor/hyper-1.10.0-ferrum-patched/src/proto/h1/role.rs
 f65f34e2c55b7774b5cc289fd0c7996e0bddfca23510f0ba387c8a8933ca51c9  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/client.rs
-bdfe52ead85974577bcc92feec7c3e8023697bac1ecabfecb29b1f1e861f415d  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/mod.rs
+90ee0f13df6e8f470bb692a9925f2a6928a4812db7461e242c194e800fe1994a  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/mod.rs
 b091b7c2123a4003805992ea369d748ccbf65895e5f5b45ed2806da6cf1df171  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/ping.rs
 5ef8f7e3323886f7122df1c9dfe9fe500f76f5fbde0e4e4eb08d53f54734fc82  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/server.rs
 45cbc85ad079bfdd52cedeaaa962c7a21456ffc488d9fefd6a1d97bc34a37af5  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/upgrade.rs
