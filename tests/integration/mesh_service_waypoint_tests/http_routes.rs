@@ -713,34 +713,30 @@ fn waypoint_namespace_route_on_a_tenant_service_needs_export_to_that_tenant() {
     );
     // With a ReferenceGrant admitting the cross-namespace destination
     // (#7499 / #7501), ServiceWaypoint carries the route when exported to the
-    // tenant; without the grant, the cross-namespace destination is refused.
+    // tenant; when the binding lacks cross-namespace target authorization
+    // (for example, stripped by a narrow bearer `ns` claim), projection
+    // refuses it.
     assert!(
         carried(&[".", TENANT_NAMESPACE], &host("orders", TENANT_NAMESPACE)),
         "a ReferenceGrant-authorized cross-namespace destination is carried on ServiceWaypoint"
     );
-    let ungranted_route = vec![(
-        WAYPOINT_NAMESPACE,
-        vec![
-            k8s_service("orders", TENANT_NAMESPACE),
-            virtual_service(
-                "orders-from-waypoint",
-                WAYPOINT_NAMESPACE,
-                direct_spec(
-                    &host("orders", TENANT_NAMESPACE),
-                    &host("orders", TENANT_NAMESPACE),
-                    Some(&[".", TENANT_NAMESPACE]),
-                ),
-            ),
-        ],
-    )];
+    let mut ungranted_config = cp_config(
+        Some(binding("service")),
+        &route(&[".", TENANT_NAMESPACE], &host("orders", TENANT_NAMESPACE)),
+    );
+    for entry in &mut ungranted_config
+        .mesh
+        .as_mut()
+        .expect("mesh block")
+        .virtual_service_http_routes
+    {
+        entry.authorized_cross_namespace_targets.clear();
+    }
     assert!(
-        !carried_route_ids(&served_slice(
-            &cp_config(Some(binding("service")), &ungranted_route),
-            &request,
-        ))
-        .iter()
-        .any(|id| id.contains("orders-from-waypoint")),
-        "an ungranted cross-namespace destination is refused on ServiceWaypoint"
+        !carried_route_ids(&served_slice(&ungranted_config, &request))
+            .iter()
+            .any(|id| id.contains("orders-from-waypoint")),
+        "an unauthorized cross-namespace destination is refused on ServiceWaypoint"
     );
 }
 
@@ -862,9 +858,16 @@ fn routes_on_unbound_hosts_or_to_unbound_services_are_not_carried() {
                     None,
                 ),
             ),
-            // A route on a bound Service with a leg in another namespace and
-            // NO ReferenceGrant is refused.
+            // A route on a bound Service with a leg in another namespace whose
+            // binding lacks cross-namespace target authorization (stripped
+            // below, simulating a narrow bearer `ns` claim) is refused.
             k8s_service("billing", PAYMENTS_NAMESPACE),
+            reference_grant(
+                "allow-billing",
+                PAYMENTS_NAMESPACE,
+                WAYPOINT_NAMESPACE,
+                "billing",
+            ),
             virtual_service(
                 "ratings-to-billing",
                 WAYPOINT_NAMESPACE,
@@ -877,10 +880,16 @@ fn routes_on_unbound_hosts_or_to_unbound_services_are_not_carried() {
             ),
         ],
     )];
-    let slice = served_slice(
-        &cp_config(Some(binding("service")), &namespaces),
-        &service_waypoint_runtime().mesh_slice_request(),
-    );
+    let mut config = cp_config(Some(binding("service")), &namespaces);
+    for entry in &mut config
+        .mesh
+        .as_mut()
+        .expect("mesh block")
+        .virtual_service_http_routes
+    {
+        entry.authorized_cross_namespace_targets.clear();
+    }
+    let slice = served_slice(&config, &service_waypoint_runtime().mesh_slice_request());
     assert!(
         slice.http_routes.is_empty(),
         "no route reaches a Service this waypoint is not bound to: {:?}",
@@ -2007,12 +2016,18 @@ fn partition_refuses_the_hosts_of_an_unreachable_bound_service() {
     let prepared =
         prepare_gateway_config_from_mesh_slice(&slice, &runtime).expect("slice materializes");
     let routes = RouterCache::new(&prepared, 1024).service_waypoint_l7_routes();
+    let ratings = ServiceWaypointL7Target {
+        namespace: WAYPOINT_NAMESPACE.to_string(),
+        service: "ratings".to_string(),
+        service_port: 8080,
+    };
     assert!(
         routes
-            .service_summary(WAYPOINT_NAMESPACE, "ratings")
-            .l7_http_ports
-            .is_empty(),
-        "fixture: ratings has no L7 route"
+            .partition(&ratings)
+            .expect("ratings keeps an unbacked L7 partition")
+            .default_route
+            .is_none(),
+        "fixture: ratings has no default L7 route"
     );
     let reviews = ServiceWaypointL7Target {
         namespace: WAYPOINT_NAMESPACE.to_string(),
