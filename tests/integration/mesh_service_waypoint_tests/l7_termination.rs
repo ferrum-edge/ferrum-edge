@@ -3394,6 +3394,160 @@ async fn stalled_response_tail_in_bridge_triggers_client_write_stall_and_release
     waypoint.teardown().await;
 }
 
+/// Sol r14 P2: a single stalled inner HTTP/2 stream waiting on inner stream
+/// flow-control credit must be reset per-stream with `RST_STREAM(CANCEL)` by
+/// Hyper's `response_write_timeout` without tearing down the HBONE tunnel or
+/// interrupting healthy sibling streams on the same inner HTTP/2 connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_inner_h2_stream_resets_only_that_stream_and_preserves_healthy_sibling() {
+    let big_body: Arc<Vec<u8>> = Arc::new(vec![b'b'; 256 * 1024]);
+    let body_clone = Arc::clone(&big_body);
+    let responder: BackendResponder = Arc::new(move |req| {
+        if req.starts_with("GET /big ") {
+            body_clone.as_ref().clone()
+        } else {
+            b"healthy-sibling".to_vec()
+        }
+    });
+    let (reviews_addr, reviews_handle) = start_http_backend(responder).await;
+    let mut backends = start_backends().await;
+    backends.reviews = reviews_addr;
+    backends.handles.push(reviews_handle);
+    let mut waypoint = Waypoint::start_with(
+        backends,
+        Scenario {
+            http_client_write_timeout_seconds: Some(1),
+            ..Scenario::default()
+        },
+        CLIENT_SPIFFE,
+    )
+    .await;
+    let authority = format!("{}:{SERVICE_PORT}", host("reviews"));
+    let tunnel = waypoint.tunnel(&authority, &[]).await;
+    let (mut client, conn) = h2::client::Builder::new()
+        .initial_window_size(65_535)
+        .initial_connection_window_size(1024 * 1024)
+        .handshake::<_, Bytes>(tunnel)
+        .await
+        .expect("inner h2 handshake");
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let big_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("http://{authority}/big"))
+        .body(())
+        .expect("big request");
+    let mut ready_client = client.ready().await.expect("client ready for stream 1");
+    let (big_resp_fut, _big_send) = ready_client
+        .send_request(big_req, true)
+        .expect("send stream 1");
+    let big_resp = tokio::time::timeout(DEADLINE, big_resp_fut)
+        .await
+        .expect("stream 1 headers within deadline")
+        .expect("stream 1 response");
+    assert_eq!(big_resp.status(), StatusCode::OK);
+    let mut big_recv = big_resp.into_body();
+    // Read one chunk without releasing flow-control capacity so Stream 1 stalls
+    // on its 65,535-byte stream window while the 1 MiB connection window stays open.
+    let first_chunk = tokio::time::timeout(DEADLINE, big_recv.data())
+        .await
+        .expect("first big chunk within deadline")
+        .expect("some chunk")
+        .expect("ok chunk");
+    assert!(!first_chunk.is_empty());
+
+    // While Stream 1 is actively stalled, a healthy sibling request on the same
+    // inner HTTP/2 connection must succeed without interruption.
+    let small_req_1 = Request::builder()
+        .method(Method::GET)
+        .uri(format!("http://{authority}/small"))
+        .body(())
+        .expect("small request 1");
+    let mut ready_client = client.ready().await.expect("client ready for stream 2");
+    let (small_resp_fut, _small_send) = ready_client
+        .send_request(small_req_1, true)
+        .expect("send stream 2");
+    let small_resp = tokio::time::timeout(DEADLINE, small_resp_fut)
+        .await
+        .expect("stream 2 headers within deadline")
+        .expect("stream 2 response");
+    assert_eq!(small_resp.status(), StatusCode::OK);
+    let mut small_recv = small_resp.into_body();
+    let mut small_bytes = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(DEADLINE, small_recv.data())
+        .await
+        .expect("stream 2 chunk within deadline")
+    {
+        let chunk = chunk.expect("stream 2 data ok");
+        let _ = small_recv.flow_control().release_capacity(chunk.len());
+        small_bytes.extend_from_slice(&chunk);
+    }
+    assert_eq!(small_bytes, b"healthy-sibling");
+
+    // Continue draining Stream 1 without releasing capacity until Hyper's
+    // per-stream `response_write_timeout` resets ONLY Stream 1 with CANCEL.
+    let cancel_err = tokio::time::timeout(DEADLINE, async {
+        loop {
+            match big_recv.data().await {
+                Some(Ok(_)) => continue,
+                Some(Err(err)) => return err,
+                None => panic!("stalled stream 1 unexpectedly finished cleanly without credit"),
+            }
+        }
+    })
+    .await
+    .expect("stream 1 must be reset within deadline");
+    assert_eq!(
+        cancel_err.reason(),
+        Some(h2::Reason::CANCEL),
+        "stalled inner HTTP/2 stream must be reset with CANCEL, got {cancel_err:?}"
+    );
+
+    // The outer HBONE tunnel must remain alive (no Overload teardown), and a
+    // subsequent sibling request on the same inner HTTP/2 connection must succeed.
+    assert_eq!(
+        waypoint
+            .state
+            .service_waypoint_l7_metrics
+            .terminations(ServiceWaypointL7TunnelTermination::Overload),
+        0,
+        "a single stalled inner stream must not tear down the outer HBONE tunnel"
+    );
+    assert_eq!(waypoint.state.hbone_admission_fence.live_tunnels(), 1);
+
+    let small_req_2 = Request::builder()
+        .method(Method::GET)
+        .uri(format!("http://{authority}/small"))
+        .body(())
+        .expect("small request 2");
+    let mut ready_client = client.ready().await.expect("client ready for stream 3");
+    let (small_resp_fut2, _small_send2) = ready_client
+        .send_request(small_req_2, true)
+        .expect("send stream 3");
+    let small_resp2 = tokio::time::timeout(DEADLINE, small_resp_fut2)
+        .await
+        .expect("stream 3 headers within deadline")
+        .expect("stream 3 response");
+    assert_eq!(small_resp2.status(), StatusCode::OK);
+    let mut small_recv2 = small_resp2.into_body();
+    let mut small_bytes2 = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(DEADLINE, small_recv2.data())
+        .await
+        .expect("stream 3 chunk within deadline")
+    {
+        let chunk = chunk.expect("stream 3 data ok");
+        let _ = small_recv2.flow_control().release_capacity(chunk.len());
+        small_bytes2.extend_from_slice(&chunk);
+    }
+    assert_eq!(small_bytes2, b"healthy-sibling");
+
+    drop(client);
+    conn_task.abort();
+    waypoint.teardown().await;
+}
+
 /// Sol r7/r8 P2: host pinning must validate BOTH `Host` and the full
 /// `req.uri().authority()` (host and explicit port, including on HTTP/1.0
 /// which skips the earlier Host/authority consistency check).

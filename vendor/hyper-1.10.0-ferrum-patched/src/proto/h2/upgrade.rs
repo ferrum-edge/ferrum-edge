@@ -985,6 +985,7 @@ mod ferrum_connect_error_reset_tests {
 
         let (mut server_conn, recv_stream, send_stream) = server.await.expect("server task");
         let (h2_upgraded, send_task) = super::pair(send_stream, recv_stream, ping::disabled());
+        let progress = Arc::clone(&send_task.progress);
         tokio::spawn(send_task);
         let mut upgraded = Upgraded::new(h2_upgraded, Bytes::new());
 
@@ -994,11 +995,26 @@ mod ferrum_connect_error_reset_tests {
             .expect("queue chunk");
         assert_eq!(n, payload.len());
 
-        // Peer sends RST_STREAM while the chunk is still buffered inside h2;
-        // once the server connection processes the reset and discards the
-        // TrackedCursor, poll_flush must fail instead of returning Ok(()).
+        // Wait until the background send task has handed the TrackedCursor to
+        // h2's send buffer (server_conn is not polled yet, so the bytes stay
+        // buffered inside h2 with zero advancement and zero discards).
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while progress.buffered.load(Ordering::Acquire) < payload.len() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("send task hands TrackedCursor to h2");
+        assert_eq!(progress.buffered.load(Ordering::Acquire), payload.len());
+        assert_eq!(progress.discarded.load(Ordering::Acquire), 0);
+
+        // Peer sends RST_STREAM while the TrackedCursor is buffered inside h2.
+        // Give the client connection task a moment to write RST_STREAM into the
+        // duplex before polling server_conn so h2 processes the reset before
+        // framing DATA and discards the buffered TrackedCursor.
         client_send.send_reset(Reason::CANCEL);
         drop(response);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         tokio::spawn(async move { while server_conn.accept().await.is_some() {} });
 
         let flush_res = tokio::time::timeout(
@@ -1010,6 +1026,10 @@ mod ferrum_connect_error_reset_tests {
         assert!(
             flush_res.is_err(),
             "poll_flush must fail when peer reset discards buffered bytes, got {flush_res:?}"
+        );
+        assert!(
+            progress.discarded.load(Ordering::Acquire) > 0,
+            "h2 must have discarded buffered TrackedCursor bytes on peer reset"
         );
     }
 

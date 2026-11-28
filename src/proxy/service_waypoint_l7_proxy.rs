@@ -726,18 +726,18 @@ struct TunnelActivity {
     reset_on_drop: AtomicBool,
     /// Inner requests whose response body has not yet ended.
     requests_in_flight: AtomicUsize,
-    /// Response body chunks already handed to inner HTTP/2 (after the body
-    /// finished) that have not yet been framed and dropped by inner `h2`.
-    /// Kept separate from `requests_in_flight` so `tunnel_idle` never cuts a
-    /// response tail queued inside inner `h2` while `queued_response_write_stall`
-    /// still enforces `http_client_write_timeout_seconds` if the peer stops
-    /// granting inner stream window.
+    /// Response body chunks still buffered inside inner HTTP/2 AFTER their
+    /// [`TunnelResponseBody`] finished and dropped. Kept separate from
+    /// `requests_in_flight` so `tunnel_idle` never cuts a draining response
+    /// tail while Hyper's own per-stream `response_write_timeout` stays solely
+    /// responsible for stream-local flow-control stalls before handoff.
     queued_response_chunks: AtomicUsize,
-    /// Monotonic milliseconds of the latest queued-chunk enqueue or byte
-    /// advancement inside inner HTTP/2.
-    last_response_chunk_progress_ms: AtomicU64,
-    /// Wakes `queued_response_write_stall` when `queued_response_chunks` rises
-    /// from 0 to 1 so idle tunnels incur zero timer wakeups.
+    /// Active per-stream post-handoff tails currently held inside inner `h2`.
+    /// Each tail carries its own progress timestamp so unrelated streams
+    /// enqueuing new frames can never extend an older stranded tail's deadline.
+    post_handoff_tails: std::sync::Mutex<Vec<Arc<StreamTailState>>>,
+    /// Wakes `queued_response_write_stall` when a post-handoff tail is added
+    /// so idle tunnels incur zero timer wakeups.
     queued_response_notify: tokio::sync::Notify,
     /// True from any accepted write until `poll_flush` confirms every queued
     /// byte has cleared outer HTTP/2 flow control. While true, the idle timer
@@ -863,10 +863,59 @@ async fn tunnel_idle(activity: Arc<TunnelActivity>, timeout: Option<Duration>) {
     }
 }
 
-/// Resolves when one or more inner response chunks remain queued inside inner
-/// HTTP/2 with zero byte advancement for `timeout_seconds`, so a peer that
-/// shrinks its inner stream window after `PipeToSendStream` hands off the final
-/// DATA frame cannot pin the tunnel permit past the response-write deadline.
+/// High bit of [`StreamTailState::state`]: set once the owning
+/// [`TunnelResponseBody`] has dropped and transferred any remaining live
+/// chunks into [`TunnelActivity::queued_response_chunks`].
+const STREAM_TAIL_HANDED_OFF_BIT: usize = 1 << (usize::BITS - 1);
+const STREAM_TAIL_COUNT_MASK: usize = !STREAM_TAIL_HANDED_OFF_BIT;
+
+/// Per-stream tracker shared between one [`TunnelResponseBody`] and every
+/// [`TrackedResponseChunk`] it yields.
+///
+/// While [`TunnelResponseBody`] is alive, Hyper's `PipeToSendStream` still owns
+/// the stream and enforces its own per-stream `response_write_timeout`
+/// (`RST_STREAM(CANCEL)` on only that stream without disturbing healthy sibling
+/// streams). Only chunks still held inside inner `h2` when
+/// [`TunnelResponseBody`] drops enter [`TunnelActivity::post_handoff_tails`].
+struct StreamTailState {
+    activity: Arc<TunnelActivity>,
+    /// Low bits: live non-empty chunks yielded by this response.
+    /// High bit ([`STREAM_TAIL_HANDED_OFF_BIT`]): set on body drop.
+    state: AtomicUsize,
+    /// Monotonic milliseconds of handoff (initialized once when the tail
+    /// becomes pending after body drop) or the latest actual byte advancement
+    /// via `Buf::advance` / `Buf::copy_to_bytes`.
+    last_progress_ms: AtomicU64,
+}
+
+impl StreamTailState {
+    fn new(activity: Arc<TunnelActivity>) -> Self {
+        Self {
+            activity,
+            state: AtomicUsize::new(0),
+            last_progress_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn live_chunks(&self) -> usize {
+        self.state.load(Ordering::Acquire) & STREAM_TAIL_COUNT_MASK
+    }
+
+    fn record_byte_progress(&self) {
+        let now = crate::socket_opts::monotonic_now_ms();
+        self.last_progress_ms.fetch_max(now, Ordering::Release);
+        self.activity.touch();
+    }
+}
+
+/// Resolves when any post-handoff inner HTTP/2 response tail (already past
+/// `TunnelResponseBody` drop) makes zero byte advancement for `timeout_seconds`,
+/// so a peer that shrinks its inner stream window after `PipeToSendStream`
+/// hands off the final DATA frame cannot pin the tunnel permit indefinitely.
+///
+/// Each post-handoff stream tail carries its own progress timestamp: new frames
+/// on other streams never extend an existing tail's deadline, and expiry
+/// revalidates both live chunk count and progress timestamp before firing.
 async fn queued_response_write_stall(activity: Arc<TunnelActivity>, timeout_seconds: u64) {
     if timeout_seconds == 0 {
         std::future::pending::<()>().await;
@@ -874,22 +923,54 @@ async fn queued_response_write_stall(activity: Arc<TunnelActivity>, timeout_seco
     }
     let timeout_ms = timeout_seconds.saturating_mul(1_000);
     loop {
-        if activity.queued_response_chunks.load(Ordering::Acquire) == 0 {
+        let earliest_progress_ms = {
+            let tails = activity
+                .post_handoff_tails
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tails
+                .iter()
+                .filter(|t| t.live_chunks() > 0)
+                .map(|t| t.last_progress_ms.load(Ordering::Acquire))
+                .min()
+        };
+        let Some(earliest) = earliest_progress_ms else {
             let notified = activity.queued_response_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if activity.queued_response_chunks.load(Ordering::Acquire) == 0 {
+            let still_empty = {
+                let tails = activity
+                    .post_handoff_tails
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                tails.iter().all(|t| t.live_chunks() == 0)
+            };
+            if still_empty {
                 notified.await;
-                continue;
             }
-        }
-        let last = activity
-            .last_response_chunk_progress_ms
-            .load(Ordering::Acquire);
+            continue;
+        };
         let now = crate::socket_opts::monotonic_now_ms();
-        let elapsed = now.saturating_sub(last);
+        let elapsed = now.saturating_sub(earliest);
         if elapsed >= timeout_ms {
-            if activity.queued_response_chunks.load(Ordering::Acquire) > 0 {
+            // Revalidate both live chunk count and current progress timestamp
+            // for every tail before declaring expiry so a concurrent byte
+            // advancement or chunk drop cannot trigger a false timeout.
+            let recheck_now = crate::socket_opts::monotonic_now_ms();
+            let stalled = {
+                let tails = activity
+                    .post_handoff_tails
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                tails.iter().any(|t| {
+                    if t.live_chunks() == 0 {
+                        return false;
+                    }
+                    let last = t.last_progress_ms.load(Ordering::Acquire);
+                    recheck_now.saturating_sub(last) >= timeout_ms
+                })
+            };
+            if stalled {
                 return;
             }
             continue;
@@ -900,33 +981,23 @@ async fn queued_response_write_stall(activity: Arc<TunnelActivity>, timeout_seco
 }
 
 /// A response body chunk tracked until inner HTTP/1 or HTTP/2 frames and drops
-/// it. Prevents `tunnel_idle` from closing a tunnel while final DATA frames sit
-/// queued in inner `h2`, while refreshing the queued-response write-stall
-/// timestamp on every `Buf::advance`.
+/// it. Delegates `copy_to_bytes` directly to `Bytes::copy_to_bytes` to preserve
+/// zero-copy splitting when Hyper slices DATA to fit the available window.
 struct TrackedResponseChunk {
     inner: <ProxyBody as hyper::body::Body>::Data,
-    activity: Arc<TunnelActivity>,
+    tail: Arc<StreamTailState>,
     tracked: bool,
 }
 
 impl TrackedResponseChunk {
-    fn new(inner: <ProxyBody as hyper::body::Body>::Data, activity: Arc<TunnelActivity>) -> Self {
+    fn new(inner: <ProxyBody as hyper::body::Body>::Data, tail: Arc<StreamTailState>) -> Self {
         let tracked = bytes::Buf::has_remaining(&inner);
         if tracked {
-            let now = crate::socket_opts::monotonic_now_ms();
-            activity
-                .last_response_chunk_progress_ms
-                .fetch_max(now, Ordering::Release);
-            let prev = activity
-                .queued_response_chunks
-                .fetch_add(1, Ordering::AcqRel);
-            if prev == 0 {
-                activity.queued_response_notify.notify_one();
-            }
+            tail.state.fetch_add(1, Ordering::AcqRel);
         }
         Self {
             inner,
-            activity,
+            tail,
             tracked,
         }
     }
@@ -944,12 +1015,16 @@ impl bytes::Buf for TrackedResponseChunk {
     fn advance(&mut self, cnt: usize) {
         self.inner.advance(cnt);
         if cnt > 0 {
-            let now = crate::socket_opts::monotonic_now_ms();
-            self.activity
-                .last_response_chunk_progress_ms
-                .fetch_max(now, Ordering::Release);
-            self.activity.touch();
+            self.tail.record_byte_progress();
         }
+    }
+
+    fn copy_to_bytes(&mut self, len: usize) -> bytes::Bytes {
+        let out = self.inner.copy_to_bytes(len);
+        if len > 0 {
+            self.tail.record_byte_progress();
+        }
+        out
     }
 
     fn chunks_vectored<'a>(&'a self, dst: &mut [std::io::IoSlice<'a>]) -> usize {
@@ -960,10 +1035,27 @@ impl bytes::Buf for TrackedResponseChunk {
 impl Drop for TrackedResponseChunk {
     fn drop(&mut self) {
         if self.tracked {
-            self.activity.touch();
-            self.activity
-                .queued_response_chunks
-                .fetch_sub(1, Ordering::AcqRel);
+            let prev = self.tail.state.fetch_sub(1, Ordering::AcqRel);
+            if prev & STREAM_TAIL_HANDED_OFF_BIT != 0 {
+                self.tail.activity.touch();
+                let remaining_in_stream = (prev & STREAM_TAIL_COUNT_MASK).saturating_sub(1);
+                // Lock `post_handoff_tails` so this decrement is strictly
+                // ordered after `TunnelResponseBody::drop` added `live` and
+                // pushed `self.tail`.
+                let mut tails = self
+                    .tail
+                    .activity
+                    .post_handoff_tails
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                self.tail
+                    .activity
+                    .queued_response_chunks
+                    .fetch_sub(1, Ordering::AcqRel);
+                if remaining_in_stream == 0 {
+                    tails.retain(|t| !Arc::ptr_eq(t, &self.tail));
+                }
+            }
         }
     }
 }
@@ -993,11 +1085,49 @@ impl Drop for InFlightRequest {
 /// An inner response body that keeps its request counted in flight on the
 /// tunnel until the body reaches its end or is dropped (hyper finished or
 /// abandoned the stream). Every emitted data chunk is wrapped in
-/// [`TrackedResponseChunk`] so queued inner HTTP/2 response tails stay visible
-/// to both `tunnel_idle` and `queued_response_write_stall`.
+/// [`TrackedResponseChunk`]; when this body drops with chunks still queued
+/// inside inner `h2`, those post-handoff chunks are transferred to
+/// [`TunnelActivity::post_handoff_tails`] before `in_flight` drops.
 struct TunnelResponseBody {
     inner: ProxyBody,
+    tail: Arc<StreamTailState>,
     in_flight: InFlightRequest,
+}
+
+impl Drop for TunnelResponseBody {
+    fn drop(&mut self) {
+        // Runs BEFORE `self.in_flight` drops, so `queued_response_chunks` is
+        // incremented before `requests_in_flight` decrements (zero gap for
+        // `tunnel_idle`).
+        let now = crate::socket_opts::monotonic_now_ms();
+        self.tail.last_progress_ms.fetch_max(now, Ordering::Release);
+        let has_live = {
+            let mut tails = self
+                .tail
+                .activity
+                .post_handoff_tails
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = self
+                .tail
+                .state
+                .fetch_or(STREAM_TAIL_HANDED_OFF_BIT, Ordering::AcqRel);
+            let live = prev & STREAM_TAIL_COUNT_MASK;
+            if live > 0 {
+                self.tail
+                    .activity
+                    .queued_response_chunks
+                    .fetch_add(live, Ordering::AcqRel);
+                tails.push(Arc::clone(&self.tail));
+                true
+            } else {
+                false
+            }
+        };
+        if has_live {
+            self.tail.activity.queued_response_notify.notify_one();
+        }
+    }
 }
 
 impl hyper::body::Body for TunnelResponseBody {
@@ -1008,20 +1138,20 @@ impl hyper::body::Body for TunnelResponseBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        // `ProxyBody` and `InFlightRequest` are both `Unpin`.
+        // `ProxyBody`, `Arc<StreamTailState>`, and `InFlightRequest` are all `Unpin`.
         let this = self.get_mut();
         let polled = Pin::new(&mut this.inner).poll_frame(cx);
         match polled {
             Poll::Ready(Some(Ok(frame))) => {
                 this.in_flight.0.touch();
-                let activity = Arc::clone(&this.in_flight.0);
+                let tail = Arc::clone(&this.tail);
                 let mapped = match frame.into_data() {
-                    Ok(data) => hyper::body::Frame::data(TrackedResponseChunk::new(data, activity)),
+                    Ok(data) => hyper::body::Frame::data(TrackedResponseChunk::new(data, tail)),
                     Err(frame) => match frame.into_trailers() {
                         Ok(trailers) => hyper::body::Frame::trailers(trailers),
                         Err(_) => hyper::body::Frame::data(TrackedResponseChunk::new(
                             bytes::Bytes::new(),
-                            activity,
+                            tail,
                         )),
                     },
                 };
@@ -1194,9 +1324,13 @@ async fn serve_tunnel(
             // streaming body that pauses longer than the idle timeout is
             // still an active request, and the idle timer must not cut it.
             response.map(|response| {
-                response.map(|body| TunnelResponseBody {
-                    inner: body,
-                    in_flight,
+                response.map(|body| {
+                    let tail = Arc::new(StreamTailState::new(Arc::clone(&in_flight.0)));
+                    TunnelResponseBody {
+                        inner: body,
+                        tail,
+                        in_flight,
+                    }
                 })
             })
         }
@@ -1347,4 +1481,95 @@ async fn shutdown_signalled(receiver: &mut Option<tokio::sync::watch::Receiver<b
         }
     }
     std::future::pending::<()>().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::{Buf, Bytes};
+
+    #[test]
+    fn tracked_response_chunk_copy_to_bytes_is_zero_copy_and_records_progress() {
+        let activity = Arc::new(TunnelActivity::default());
+        let tail = Arc::new(StreamTailState::new(Arc::clone(&activity)));
+        let raw = Bytes::from(vec![b'a'; 128]);
+        let raw_ptr = raw.as_ptr();
+        let mut chunk = TrackedResponseChunk::new(raw, Arc::clone(&tail));
+        assert_eq!(tail.live_chunks(), 1);
+        assert_eq!(tail.last_progress_ms.load(Ordering::Acquire), 0);
+
+        let head = chunk.copy_to_bytes(32);
+        assert_eq!(head.len(), 32);
+        assert_eq!(
+            head.as_ptr(),
+            raw_ptr,
+            "copy_to_bytes must slice Bytes zero-copy without reallocating"
+        );
+        assert_eq!(chunk.remaining(), 96);
+        assert!(
+            tail.last_progress_ms.load(Ordering::Acquire) > 0,
+            "copy_to_bytes must record byte progress"
+        );
+        assert!(activity.last_activity_ms.load(Ordering::Acquire) > 0);
+        drop(chunk);
+        assert_eq!(tail.live_chunks(), 0);
+        assert_eq!(activity.queued_response_chunks.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn pre_handoff_chunk_does_not_arm_post_handoff_watchdog_and_tails_keep_independent_deadlines()
+     {
+        let activity = Arc::new(TunnelActivity::default());
+        let in_flight = InFlightRequest::new(&activity);
+        let tail1 = Arc::new(StreamTailState::new(Arc::clone(&activity)));
+        let body1 = TunnelResponseBody {
+            inner: ProxyBody::empty(),
+            tail: Arc::clone(&tail1),
+            in_flight,
+        };
+        let chunk1 = TrackedResponseChunk::new(Bytes::from_static(b"tail-one"), Arc::clone(&tail1));
+
+        // While `TunnelResponseBody` is still alive, Hyper's per-stream
+        // `PipeToSendStream` owns the flow-control timer; `queued_response_chunks`
+        // must stay 0 so a stalled stream never arms the tunnel-wide watchdog.
+        assert_eq!(activity.queued_response_chunks.load(Ordering::Acquire), 0);
+
+        // Dropping `TunnelResponseBody` while `chunk1` is still live transfers
+        // `chunk1` into post-handoff tracking.
+        drop(body1);
+        assert_eq!(activity.queued_response_chunks.load(Ordering::Acquire), 1);
+        let tail1_started = tail1.last_progress_ms.load(Ordering::Acquire);
+        assert!(tail1_started > 0);
+
+        // Enqueuing a second post-handoff tail later must NOT refresh `tail1`'s
+        // deadline.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let in_flight2 = InFlightRequest::new(&activity);
+        let tail2 = Arc::new(StreamTailState::new(Arc::clone(&activity)));
+        let body2 = TunnelResponseBody {
+            inner: ProxyBody::empty(),
+            tail: Arc::clone(&tail2),
+            in_flight: in_flight2,
+        };
+        let chunk2 = TrackedResponseChunk::new(Bytes::from_static(b"tail-two"), Arc::clone(&tail2));
+        drop(body2);
+        assert_eq!(activity.queued_response_chunks.load(Ordering::Acquire), 2);
+        assert_eq!(
+            tail1.last_progress_ms.load(Ordering::Acquire),
+            tail1_started,
+            "unrelated stream handoff must not refresh an existing stranded tail's deadline"
+        );
+        assert!(tail2.last_progress_ms.load(Ordering::Acquire) >= tail1_started);
+
+        drop(chunk1);
+        drop(chunk2);
+        assert_eq!(activity.queued_response_chunks.load(Ordering::Acquire), 0);
+        assert!(
+            activity
+                .post_handoff_tails
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+    }
 }

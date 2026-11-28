@@ -1625,7 +1625,7 @@ fn target_index_classifies_hostname_backed_endpoints_and_handles_http_tcp_ambigu
     tcp_svc.workloads.clear();
     slice.services.push(tcp_svc);
     slice.service_waypoint_bound_services.push(
-        ferrum_edge::modes::mesh::slice::MeshWaypointServiceRef {
+        ferrum_edge::modes::mesh::config::MeshWaypointServiceRef {
             namespace: WAYPOINT_NAMESPACE.to_string(),
             name: "tcp-shadow".to_string(),
         },

@@ -1,7 +1,8 @@
 diff --git a/src/common/io/rewind.rs b/src/common/io/rewind.rs
+index b692f43..533a85a 100644
 --- a/src/common/io/rewind.rs
 +++ b/src/common/io/rewind.rs
-@@ -47,9 +47,10 @@
+@@ -47,9 +47,10 @@ impl<T> Rewind<T> {
          (self.inner, self.pre.unwrap_or_default())
      }
  
@@ -16,6 +17,7 @@ diff --git a/src/common/io/rewind.rs b/src/common/io/rewind.rs
  
  impl<T> Read for Rewind<T>
 diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
+index f3159cf..e858d26 100644
 --- a/src/proto/h2/mod.rs
 +++ b/src/proto/h2/mod.rs
 @@ -1,6 +1,6 @@
@@ -26,7 +28,7 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
  use std::pin::Pin;
  use std::task::{Context, Poll};
  
-@@ -268,7 +268,7 @@
+@@ -268,7 +268,7 @@ impl<B: Buf> SendStreamExt for SendStream<SendBuf<B>> {
  #[repr(usize)]
  enum SendBuf<B> {
      Buf(B),
@@ -36,6 +38,7 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
  }
  
 diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
+index 80a110b..f5319cc 100644
 --- a/src/proto/h2/upgrade.rs
 +++ b/src/proto/h2/upgrade.rs
 @@ -1,7 +1,9 @@
@@ -49,7 +52,7 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
  
  use bytes::{Buf, Bytes};
  use futures_channel::{mpsc, oneshot};
-@@ -13,6 +15,131 @@
+@@ -13,6 +15,131 @@ use super::ping::Recorder;
  use super::SendBuf;
  use crate::rt::{Read, ReadBufCursor, Write};
  
@@ -181,7 +184,7 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
  pub(super) fn pair<B>(
      send_stream: SendStream<SendBuf<B>>,
      recv_stream: RecvStream,
-@@ -20,10 +147,19 @@
+@@ -20,10 +147,19 @@ pub(super) fn pair<B>(
  ) -> (H2Upgraded, UpgradedSendStreamTask<B>) {
      let (tx, rx) = mpsc::channel(1);
      let (error_tx, error_rx) = oneshot::channel();
@@ -202,7 +205,7 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
              recv_stream,
              ping,
              buf: Bytes::new(),
-@@ -31,12 +167,21 @@
+@@ -31,12 +167,21 @@ pub(super) fn pair<B>(
          UpgradedSendStreamTask {
              h2_tx: send_stream,
              rx,
@@ -225,7 +228,7 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
      ping: Recorder,
      send_stream: UpgradedSendStreamBridge,
      recv_stream: RecvStream,
-@@ -44,8 +189,12 @@
+@@ -44,8 +189,12 @@ pub(super) struct H2Upgraded {
  }
  
  struct UpgradedSendStreamBridge {
@@ -239,7 +242,7 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
  }
  
  pin_project! {
-@@ -54,11 +203,34 @@
+@@ -54,8 +203,31 @@ pin_project! {
          #[pin]
          h2_tx: SendStream<SendBuf<B>>,
          #[pin]
@@ -250,9 +253,9 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
 +        progress: Arc<SendProgress>,
          error_tx: Option<oneshot::Sender<crate::Error>>,
 +        reset_rx: Option<oneshot::Receiver<Reason>>,
-     }
- }
- 
++    }
++}
++
 +fn poll_local_reset(
 +    reset_rx: &mut Option<oneshot::Receiver<Reason>>,
 +    cx: &mut Context<'_>,
@@ -269,13 +272,10 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
 +            None
 +        }
 +        Poll::Pending => None,
-+    }
-+}
-+
- // ===== impl UpgradedSendStreamTask =====
+     }
+ }
  
- impl<B> UpgradedSendStreamTask<B>
-@@ -73,14 +245,122 @@
+@@ -73,14 +245,122 @@ where
          // one of the sides hanging up, so the task doesn't live around
          // longer than it's meant to.
          loop {
@@ -341,7 +341,7 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
 +                }
 +                continue;
 +            }
- 
++
 +            // Pull at most one item when nothing is pending. Recheck `reset_rx`
 +            // AFTER polling `rx` so a local reset queued right before drop
 +            // always wins over queued data, flush, or clean `END_STREAM`.
@@ -381,7 +381,7 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
 +                    }
 +                }
 +            }
-+
+ 
 +            // Wait for actual flow-control capacity before handing bytes to
 +            // `h2`, and never send more than `capacity()`. When the peer stops
 +            // granting window, `pending_chunk` holds the single chunk and `rx`
@@ -404,7 +404,7 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
                      match me.h2_tx.poll_capacity(cx) {
                          Poll::Ready(Some(Ok(0))) => {}
                          Poll::Ready(Some(Ok(_))) => break,
-@@ -95,39 +375,25 @@
+@@ -95,39 +375,25 @@ where
                                  "send stream capacity unexpectedly closed",
                              )));
                          }
@@ -460,7 +460,7 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
              }
          }
      }
-@@ -155,6 +421,28 @@
+@@ -155,6 +421,28 @@ where
  
  // ===== impl H2Upgraded =====
  
@@ -489,7 +489,7 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
  impl Read for H2Upgraded {
      fn poll_read(
          mut self: Pin<&mut Self>,
-@@ -219,8 +507,12 @@
+@@ -219,8 +507,12 @@ impl Write for H2Upgraded {
          }
  
          let n = buf.len();
@@ -504,7 +504,7 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
              Err(_task_dropped) => {
                  // if the task dropped, check if there was an error
                  // otherwise i guess its a broken pipe
-@@ -239,14 +531,61 @@
+@@ -239,14 +531,61 @@ impl Write for H2Upgraded {
          mut self: Pin<&mut Self>,
          cx: &mut Context<'_>,
      ) -> Poll<Result<(), std::io::Error>> {
@@ -572,12 +572,10 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
                      Poll::Pending => Poll::Pending,
                  }
              }
-@@ -277,5 +616,464 @@
-             .expect("h2 error reported io cause without an underlying io error")
-     } else {
+@@ -279,3 +618,482 @@ fn h2_to_io_error(e: h2::Error) -> std::io::Error {
          std::io::Error::new(std::io::ErrorKind::Other, e)
-+    }
-+}
+     }
+ }
 +
 +#[cfg(test)]
 +mod ferrum_connect_error_reset_tests {
@@ -642,7 +640,7 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
 +            response.into_body(),
 +            client_send,
 +        )
-     }
++    }
 +
 +    async fn write_all(upgraded: &mut Upgraded, mut buf: &[u8]) {
 +        while !buf.is_empty() {
@@ -945,6 +943,7 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
 +
 +        let (mut server_conn, recv_stream, send_stream) = server.await.expect("server task");
 +        let (h2_upgraded, send_task) = super::pair(send_stream, recv_stream, ping::disabled());
++        let progress = Arc::clone(&send_task.progress);
 +        tokio::spawn(send_task);
 +        let mut upgraded = Upgraded::new(h2_upgraded, Bytes::new());
 +
@@ -954,11 +953,26 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
 +            .expect("queue chunk");
 +        assert_eq!(n, payload.len());
 +
-+        // Peer sends RST_STREAM while the chunk is still buffered inside h2;
-+        // once the server connection processes the reset and discards the
-+        // TrackedCursor, poll_flush must fail instead of returning Ok(()).
++        // Wait until the background send task has handed the TrackedCursor to
++        // h2's send buffer (server_conn is not polled yet, so the bytes stay
++        // buffered inside h2 with zero advancement and zero discards).
++        tokio::time::timeout(std::time::Duration::from_secs(5), async {
++            while progress.buffered.load(Ordering::Acquire) < payload.len() {
++                tokio::task::yield_now().await;
++            }
++        })
++        .await
++        .expect("send task hands TrackedCursor to h2");
++        assert_eq!(progress.buffered.load(Ordering::Acquire), payload.len());
++        assert_eq!(progress.discarded.load(Ordering::Acquire), 0);
++
++        // Peer sends RST_STREAM while the TrackedCursor is buffered inside h2.
++        // Give the client connection task a moment to write RST_STREAM into the
++        // duplex before polling server_conn so h2 processes the reset before
++        // framing DATA and discards the buffered TrackedCursor.
 +        client_send.send_reset(Reason::CANCEL);
 +        drop(response);
++        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 +        tokio::spawn(async move { while server_conn.accept().await.is_some() {} });
 +
 +        let flush_res = tokio::time::timeout(
@@ -970,6 +984,10 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
 +        assert!(
 +            flush_res.is_err(),
 +            "poll_flush must fail when peer reset discards buffered bytes, got {flush_res:?}"
++        );
++        assert!(
++            progress.discarded.load(Ordering::Acquire) > 0,
++            "h2 must have discarded buffered TrackedCursor bytes on peer reset"
 +        );
 +    }
 +
@@ -1036,11 +1054,12 @@ diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
 +            "poll_flush must fail when local reset cancels an unacknowledged flush, got {flush_res:?}"
 +        );
 +    }
- }
++}
 diff --git a/src/upgrade.rs b/src/upgrade.rs
+index 352ed5e..b69b1ca 100644
 --- a/src/upgrade.rs
 +++ b/src/upgrade.rs
-@@ -131,6 +131,9 @@
+@@ -131,6 +131,9 @@ pub(super) fn pending() -> (Pending, OnUpgrade) {
  
  // ===== impl Upgraded =====
  
@@ -1050,12 +1069,10 @@ diff --git a/src/upgrade.rs b/src/upgrade.rs
  impl Upgraded {
      #[cfg(all(
          any(feature = "client", feature = "server"),
-@@ -159,7 +162,44 @@
-             Err(io) => Err(Upgraded {
-                 io: Rewind::new_buffered(io, buf),
+@@ -161,6 +164,43 @@ impl Upgraded {
              }),
-+        }
-+    }
+         }
+     }
 +
 +    /// Resets an HTTP/2 upgrade's stream with `RST_STREAM(CONNECT_ERROR)`.
 +    ///
@@ -1081,7 +1098,7 @@ diff --git a/src/upgrade.rs b/src/upgrade.rs
 +        match io.__hyper_downcast_mut::<crate::proto::h2::upgrade::H2Upgraded>() {
 +            Some(h2_upgraded) => h2_upgraded.reset(h2::Reason::CONNECT_ERROR),
 +            None => false,
-         }
++        }
 +    }
 +
 +    /// Returns a monotonic byte-progress tracker for an upgraded HTTP/2
@@ -1092,10 +1109,11 @@ diff --git a/src/upgrade.rs b/src/upgrade.rs
 +        let io: &mut (dyn Io + Send) = &mut **self.io.get_mut();
 +        io.__hyper_downcast_mut::<crate::proto::h2::upgrade::H2Upgraded>()
 +            .map(|h2_upgraded| h2_upgraded.send_progress())
-     }
++    }
  }
  
-@@ -313,6 +353,16 @@
+ impl Read for Upgraded {
+@@ -313,6 +353,16 @@ impl dyn Io + Send {
              Err(self)
          }
      }
