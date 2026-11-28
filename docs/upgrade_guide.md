@@ -294,11 +294,13 @@ ServiceWaypoints now automatically terminate HTTP/1.1 and HTTP/2 inside HBONE
 `mesh_http_routes=sidecar_node_and_service_waypoint` in VirtualService status),
 while keeping stream-family ports and unbound destinations on the L4 relay.
 Because Kubernetes ports classified as HTTP-family (including ports hinted as
-`ws` or `wss`) are now terminated at L7 and inner `Upgrade` / WebSocket requests
-are refused with `405 Method Not Allowed` (whereas prior L4 tunnels could carry
-WebSocket upgrades transparently), any WebSocket-only bound Service port that
-must stay on the L4 relay should be classified explicitly as TCP (for example
-`appProtocol: tcp` or a `tcp-*` Service port name). A
+`ws` or `wss`) are now terminated at L7—where inner HTTP/1.1 `Upgrade` /
+WebSocket requests are refused with `405 Method Not Allowed` and HTTP/2 Extended
+CONNECT is disabled (resetting the stream), whereas prior L4 tunnels could carry
+WebSocket upgrades transparently—any WebSocket-only bound Service port that must
+stay on the L4 relay should set `appProtocol: tcp` explicitly on the Service
+port (a recognized HTTP `appProtocol` overrides the port name, and some `tcp-*`
+port names still match HTTP-family hints). A
 0.9.21 peer (`0.9.21+configsync.r6`) or any peer on an earlier 1.0.0 revision
 is refused at `Subscribe` with `ConfigSync build mismatch` (see
 [Build Identity Gate](#build-identity-gate)). Native mesh data planes subscribe
@@ -650,16 +652,21 @@ mirrors, exactly as on a NodeWaypoint.
   single-port Service, and any rewrite the destination could not route refuses
   the route. Plain Service traffic is unchanged.
 - A carried route whose direct or dispatch-rule destination is a Service in
-  another namespace is refused on every topology, NodeWaypoint included, and its
-  host keeps its Service route when one exists. Before, such a route left a
-  dangling upstream reference that refused the whole configuration.
+  another namespace is refused unless authorized by a Gateway API
+  `ReferenceGrant` (see [Cross-namespace destinations](mesh.md#cross-namespace-destinations);
+  before #7499/#7501 it was refused unconditionally on every topology, and
+  before #7423 such a route left a dangling upstream reference that refused the
+  whole configuration); a refused host keeps its Service route when one exists.
 - Carried traffic shares the destination's DestinationRule `http2MaxRequests`
   and `http1MaxPendingRequests` budgets with plain Service traffic.
 - Destination AuthorizationPolicy and RequestAuthentication still apply at the
-  destination Sidecar. Carried VirtualService routes are never served on any
-  inbound mesh listener, NodeWaypoint included.
-- VirtualService status `status.ferrum.translation.mesh_http_routes` reports
-  `sidecar_and_node_waypoint`.
+  destination Sidecar (and per-branch on NodeWaypoint and ServiceWaypoint).
+  Carried VirtualService routes are never served on any inbound mesh listener,
+  NodeWaypoint included.
+- VirtualService status `status.ferrum.translation.mesh_http_routes` was
+  introduced as `sidecar_and_node_waypoint` in #7423 and reports
+  `sidecar_node_and_service_waypoint` once ServiceWaypoint L7 termination
+  (#7501) is active.
 
 **Operator action:** upgrade the control plane and data planes together, and
 review mesh-bound VirtualServices before upgrading Sidecars.

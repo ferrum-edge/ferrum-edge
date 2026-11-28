@@ -880,8 +880,13 @@ where
                                                 }
                                                 (capacity, assigned) =
                                                     me.body_tx.capacity_and_assigned();
-                                                let (after_buffered, after_total_assigned) =
-                                                    me.body_tx.queued_send_state();
+                                                let after_queued =
+                                                    if require_zero_assigned || me.queued.is_some()
+                                                    {
+                                                        Some(me.body_tx.queued_send_state())
+                                                    } else {
+                                                        None
+                                                    };
                                                 if let Some((
                                                     progress,
                                                     last_advanced,
@@ -890,12 +895,15 @@ where
                                                 {
                                                     *last_advanced =
                                                         progress.advanced.load(Ordering::Acquire);
-                                                    *last_buffered = after_buffered;
+                                                    *last_buffered =
+                                                        after_queued.map_or(0, |(b, _)| b);
                                                 }
                                                 write_timeout.progressed();
                                                 if capacity > 0 {
                                                     continue;
                                                 }
+                                                let after_total_assigned =
+                                                    after_queued.map_or(0, |(_, qa)| qa);
                                                 if require_zero_assigned
                                                     && (assigned > 0 || after_total_assigned > 0)
                                                 {
@@ -2009,7 +2017,7 @@ mod ferrum_response_write_timeout_pipe_tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     };
     use std::task::{Context, Poll, Waker};
@@ -2019,6 +2027,8 @@ mod ferrum_response_write_timeout_pipe_tests {
     use http_body::{Body, Frame};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+    #[allow(unused_imports)]
+    use super::CapacityAndAssigned;
     use super::{PipeToSendStream, SendBuf, WriteTimeout};
     use crate::common::time::Time;
     use crate::rt::{Sleep, Timer};
@@ -2048,27 +2058,42 @@ mod ferrum_response_write_timeout_pipe_tests {
         }
     }
 
-    struct Pausable<T> {
+    struct BudgetedRead<T> {
         inner: T,
-        paused: Arc<AtomicBool>,
+        read_budget: Arc<AtomicUsize>,
         waker: Arc<Mutex<Option<Waker>>>,
     }
 
-    impl<T: AsyncRead + Unpin> AsyncRead for Pausable<T> {
+    impl<T: AsyncRead + Unpin> AsyncRead for BudgetedRead<T> {
         fn poll_read(
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<std::io::Result<()>> {
-            if self.paused.load(Ordering::SeqCst) {
+            let budget = self.read_budget.load(Ordering::SeqCst);
+            if budget == 0 {
                 *self.waker.lock().unwrap() = Some(cx.waker().clone());
                 return Poll::Pending;
             }
-            Pin::new(&mut self.inner).poll_read(cx, buf)
+            if budget == usize::MAX {
+                return Pin::new(&mut self.inner).poll_read(cx, buf);
+            }
+            let mut tmp = [0u8; 4096];
+            let max = budget.min(buf.remaining()).min(tmp.len());
+            let mut sub = ReadBuf::new(&mut tmp[..max]);
+            match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
+                Poll::Ready(Ok(())) => {
+                    let filled = sub.filled();
+                    buf.put_slice(filled);
+                    self.read_budget.fetch_sub(filled.len(), Ordering::SeqCst);
+                    Poll::Ready(Ok(()))
+                }
+                other => other,
+            }
         }
     }
 
-    impl<T: AsyncWrite + Unpin> AsyncWrite for Pausable<T> {
+    impl<T: AsyncWrite + Unpin> AsyncWrite for BudgetedRead<T> {
         fn poll_write(
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
@@ -2109,22 +2134,22 @@ mod ferrum_response_write_timeout_pipe_tests {
     #[tokio::test(start_paused = true)]
     async fn held_chunk_does_not_arm_stall_timer_while_queued_data_holds_credit() {
         const CHUNK: usize = 16 * 1024;
-        const WINDOW: u32 = (10 * CHUNK) as u32;
+        const WINDOW: u32 = (20 * CHUNK) as u32;
         const TIMEOUT: Duration = Duration::from_secs(60);
 
         let (client_io, server_io) = tokio::io::duplex(CHUNK);
-        let paused = Arc::new(AtomicBool::new(false));
+        let read_budget = Arc::new(AtomicUsize::new(usize::MAX));
         let waker = Arc::new(Mutex::new(None::<Waker>));
-        let pausable_client = Pausable {
+        let budgeted_client = BudgetedRead {
             inner: client_io,
-            paused: Arc::clone(&paused),
+            read_budget: Arc::clone(&read_budget),
             waker: Arc::clone(&waker),
         };
 
         let (send_tx, send_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let mut conn = h2::server::Builder::new()
-                .max_send_buffer_size(10 * CHUNK)
+                .max_send_buffer_size(20 * CHUNK)
                 .handshake::<_, SendBuf<Bytes>>(server_io)
                 .await
                 .expect("server handshake");
@@ -2140,7 +2165,7 @@ mod ferrum_response_write_timeout_pipe_tests {
         let (mut client, mut client_conn) = h2::client::Builder::new()
             .initial_window_size(WINDOW)
             .initial_connection_window_size(WINDOW)
-            .handshake::<_, Bytes>(pausable_client)
+            .handshake::<_, Bytes>(budgeted_client)
             .await
             .expect("client handshake");
         let (settings_tx, mut settings_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
@@ -2156,15 +2181,27 @@ mod ferrum_response_write_timeout_pipe_tests {
             .await;
         });
 
-        let (_resp_fut, _req_send) = client
+        let (resp_fut, _req_send) = client
             .send_request(http::Request::get("http://t/").body(()).unwrap(), true)
             .expect("send request");
         let send_stream = send_rx.await.expect("server send stream");
+        // Await response headers before pausing client reads so the client has
+        // already received the server's initial SETTINGS ACK and is synced for
+        // a later `set_initial_window_size(0)` update.
+        let resp = resp_fut.await.expect("response head");
+        let _resp_body = resp.into_body();
+
+        if send_stream.queued_send_state().0 == usize::MAX {
+            // Standalone hyper builds against stock h2 use the fallback trait
+            // without queued-credit accounting; vendored h2 exercises the exact
+            // assertions below.
+            return;
+        }
 
         // Pause client reads before piping so the server fills duplex + codec +
-        // `pending_send` with the entire 160 KiB stream window (`unclaimed == 0`,
+        // `pending_send` with the entire 320 KiB stream window (`unclaimed == 0`,
         // `queued_assigned > 0`) and parks on a held chunk in `pending_data`.
-        paused.store(true, Ordering::SeqCst);
+        read_budget.store(0, Ordering::SeqCst);
 
         let mut pipe = Box::pin(
             PipeToSendStream::new(
@@ -2181,7 +2218,7 @@ mod ferrum_response_write_timeout_pipe_tests {
 
         let noop_waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(noop_waker);
-        for _ in 0..64 {
+        for _ in 0..128 {
             assert!(
                 pipe.as_mut().poll(&mut cx).is_pending(),
                 "pipe must stay pending while queued DATA holds credit"
@@ -2220,18 +2257,31 @@ mod ferrum_response_write_timeout_pipe_tests {
             "stall timer must stay disarmed after 90% of TIMEOUT with queued credit"
         );
 
-        // Shrink the peer window to zero without unpausing reads so no chained
-        // DATA frame drains from the codec and masks an early timeout.
+        // Shrink the peer window to zero and grant just enough bounded read
+        // budget for the server's codec to accept the 9-byte SETTINGS ACK and
+        // apply the shrink, while keeping queued DATA in `pending_send` and
+        // never releasing client flow-control capacity.
         settings_tx.send(0).expect("driver alive");
         for _ in 0..64 {
-            tokio::task::yield_now().await;
             if pipe.body_tx.queued_send_state().1 == 0 {
                 break;
             }
+            if read_budget.load(Ordering::SeqCst) == 0 {
+                read_budget.store(CHUNK, Ordering::SeqCst);
+                if let Some(w) = waker.lock().unwrap().take() {
+                    w.wake();
+                }
+            }
+            tokio::task::yield_now().await;
         }
+        let (buffered_after_shrink, queued_assigned_after_shrink) =
+            pipe.body_tx.queued_send_state();
+        assert!(
+            buffered_after_shrink > 0,
+            "DATA must remain queued in pending_send after bounded codec flush"
+        );
         assert_eq!(
-            pipe.body_tx.queued_send_state().1,
-            0,
+            queued_assigned_after_shrink, 0,
             "SETTINGS shrink must revoke queued credit"
         );
 

@@ -1,5 +1,5 @@
 diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
-index 0aef9ed..ac378da 100644
+index 0aef9eda9d..5148f0c977 100644
 --- a/src/proto/h2/mod.rs
 +++ b/src/proto/h2/mod.rs
 @@ -2,11 +2,12 @@ use std::error::Error as StdError;
@@ -321,24 +321,24 @@ index 0aef9ed..ac378da 100644
 -            signal,
 +            timeout: signal.timeout(),
 +            signal: Some(signal),
-+            timer,
-+            sleep: None,
-+            stalled_since: None,
-+        }
-+    }
-+
-+    /// FERRUM PATCH 008: the server's per-connection response body bound.
-+    #[cfg(feature = "server")]
-+    pub(crate) fn for_response(timeout: Duration, timer: crate::common::time::Time) -> Self {
-+        WriteTimeout {
-+            timeout,
-+            signal: None,
              timer,
              sleep: None,
              stalled_since: None,
          }
      }
  
++    /// FERRUM PATCH 008: the server's per-connection response body bound.
++    #[cfg(feature = "server")]
++    pub(crate) fn for_response(timeout: Duration, timer: crate::common::time::Time) -> Self {
++        WriteTimeout {
++            timeout,
++            signal: None,
++            timer,
++            sleep: None,
++            stalled_since: None,
++        }
++    }
++
 +    /// FERRUM PATCH 008: whether the pipe must keep every unsent byte in its
 +    /// own hands, so the bound can time it. A client request pipe must: h2
 +    /// buffers a chunk handed over whole, and nothing else bounds a backend
@@ -472,7 +472,7 @@ index 0aef9ed..ac378da 100644
                              && capacity < chunk.remaining()
                              && assigned >= chunk.remaining();
                          if covered
-@@ -385,13 +743,180 @@ where
+@@ -385,13 +743,188 @@ where
                              // written is a write stall; bound it.
                              if capacity == 0 {
                                  if let Some(write_timeout) = me.write_timeout.as_mut() {
@@ -620,8 +620,13 @@ index 0aef9ed..ac378da 100644
 +                                                }
 +                                                (capacity, assigned) =
 +                                                    me.body_tx.capacity_and_assigned();
-+                                                let (after_buffered, after_total_assigned) =
-+                                                    me.body_tx.queued_send_state();
++                                                let after_queued =
++                                                    if require_zero_assigned || me.queued.is_some()
++                                                    {
++                                                        Some(me.body_tx.queued_send_state())
++                                                    } else {
++                                                        None
++                                                    };
 +                                                if let Some((
 +                                                    progress,
 +                                                    last_advanced,
@@ -630,12 +635,15 @@ index 0aef9ed..ac378da 100644
 +                                                {
 +                                                    *last_advanced =
 +                                                        progress.advanced.load(Ordering::Acquire);
-+                                                    *last_buffered = after_buffered;
++                                                    *last_buffered =
++                                                        after_queued.map_or(0, |(b, _)| b);
 +                                                }
 +                                                write_timeout.progressed();
 +                                                if capacity > 0 {
 +                                                    continue;
 +                                                }
++                                                let after_total_assigned =
++                                                    after_queued.map_or(0, |(_, qa)| qa);
 +                                                if require_zero_assigned
 +                                                    && (assigned > 0 || after_total_assigned > 0)
 +                                                {
@@ -660,7 +668,7 @@ index 0aef9ed..ac378da 100644
                                      }
                                  }
                              }
-@@ -418,8 +943,14 @@ where
+@@ -418,8 +951,14 @@ where
                      coalesce.release();
                      if !covered && capacity > 0 && chunk.remaining() > capacity {
                          let head = chunk.copy_to_bytes(capacity);
@@ -676,7 +684,7 @@ index 0aef9ed..ac378da 100644
                              .map_err(crate::Error::new_body_write)?;
                          if let Some(write_timeout) = me.write_timeout.as_mut() {
                              write_timeout.progressed();
-@@ -428,13 +959,30 @@ where
+@@ -428,13 +967,30 @@ where
                          continue;
                      }
                  }
@@ -708,7 +716,7 @@ index 0aef9ed..ac378da 100644
                      return Poll::Ready(Ok(()));
                  }
                  continue;
-@@ -442,8 +990,37 @@ where
+@@ -442,8 +998,37 @@ where
  
              // Hyper 1.10: poll the body before reserving capacity. An idle
              // body must not pin connection window needed by another stream.
@@ -748,7 +756,7 @@ index 0aef9ed..ac378da 100644
                      if frame.is_data() {
                          let chunk = frame.into_data().unwrap_or_else(|_| unreachable!());
                          let is_eos = me.stream.is_end_stream();
-@@ -464,18 +1041,41 @@ where
+@@ -464,18 +1049,41 @@ where
                          me.body_tx
                              .send_trailers(frame.into_trailers().unwrap_or_else(|_| unreachable!()))
                              .map_err(crate::Error::new_body_write)?;
@@ -793,7 +801,7 @@ index 0aef9ed..ac378da 100644
                  }
              }
          }
-@@ -515,6 +1115,9 @@ enum SendBuf<B> {
+@@ -515,6 +1123,9 @@ enum SendBuf<B> {
      // FERRUM PATCH 005: the leading part of a chunk split at the assigned
      // capacity.
      Bytes(Bytes),
@@ -803,7 +811,7 @@ index 0aef9ed..ac378da 100644
  }
  
  impl<B: Buf> Buf for SendBuf<B> {
-@@ -525,6 +1128,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -525,6 +1136,8 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref c) => Buf::remaining(c),
              Self::None => 0,
              Self::Bytes(ref b) => b.remaining(),
@@ -812,7 +820,7 @@ index 0aef9ed..ac378da 100644
          }
      }
  
-@@ -535,6 +1140,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -535,6 +1148,8 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref c) => c.chunk(),
              Self::None => &[],
              Self::Bytes(ref b) => b.chunk(),
@@ -821,7 +829,7 @@ index 0aef9ed..ac378da 100644
          }
      }
  
-@@ -545,6 +1152,22 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -545,6 +1160,22 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref mut c) => c.advance(cnt),
              Self::None => {}
              Self::Bytes(ref mut b) => b.advance(cnt),
@@ -844,7 +852,7 @@ index 0aef9ed..ac378da 100644
          }
      }
  
-@@ -554,6 +1177,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -554,6 +1185,8 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref c) => c.chunks_vectored(dst),
              Self::None => 0,
              Self::Bytes(ref b) => b.chunks_vectored(dst),
@@ -853,7 +861,7 @@ index 0aef9ed..ac378da 100644
          }
      }
  }
-@@ -1375,3 +2000,261 @@ mod ferrum_h2_small_window_coalescing_tests {
+@@ -1375,3 +2008,303 @@ mod ferrum_h2_small_window_coalescing_tests {
          );
      }
  }
@@ -866,7 +874,7 @@ index 0aef9ed..ac378da 100644
 +    use std::future::Future;
 +    use std::pin::Pin;
 +    use std::sync::{
-+        atomic::{AtomicBool, Ordering},
++        atomic::{AtomicUsize, Ordering},
 +        Arc, Mutex,
 +    };
 +    use std::task::{Context, Poll, Waker};
@@ -876,6 +884,8 @@ index 0aef9ed..ac378da 100644
 +    use http_body::{Body, Frame};
 +    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 +
++    #[allow(unused_imports)]
++    use super::CapacityAndAssigned;
 +    use super::{PipeToSendStream, SendBuf, WriteTimeout};
 +    use crate::common::time::Time;
 +    use crate::rt::{Sleep, Timer};
@@ -905,27 +915,42 @@ index 0aef9ed..ac378da 100644
 +        }
 +    }
 +
-+    struct Pausable<T> {
++    struct BudgetedRead<T> {
 +        inner: T,
-+        paused: Arc<AtomicBool>,
++        read_budget: Arc<AtomicUsize>,
 +        waker: Arc<Mutex<Option<Waker>>>,
 +    }
 +
-+    impl<T: AsyncRead + Unpin> AsyncRead for Pausable<T> {
++    impl<T: AsyncRead + Unpin> AsyncRead for BudgetedRead<T> {
 +        fn poll_read(
 +            mut self: Pin<&mut Self>,
 +            cx: &mut Context<'_>,
 +            buf: &mut ReadBuf<'_>,
 +        ) -> Poll<std::io::Result<()>> {
-+            if self.paused.load(Ordering::SeqCst) {
++            let budget = self.read_budget.load(Ordering::SeqCst);
++            if budget == 0 {
 +                *self.waker.lock().unwrap() = Some(cx.waker().clone());
 +                return Poll::Pending;
 +            }
-+            Pin::new(&mut self.inner).poll_read(cx, buf)
++            if budget == usize::MAX {
++                return Pin::new(&mut self.inner).poll_read(cx, buf);
++            }
++            let mut tmp = [0u8; 4096];
++            let max = budget.min(buf.remaining()).min(tmp.len());
++            let mut sub = ReadBuf::new(&mut tmp[..max]);
++            match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
++                Poll::Ready(Ok(())) => {
++                    let filled = sub.filled();
++                    buf.put_slice(filled);
++                    self.read_budget.fetch_sub(filled.len(), Ordering::SeqCst);
++                    Poll::Ready(Ok(()))
++                }
++                other => other,
++            }
 +        }
 +    }
 +
-+    impl<T: AsyncWrite + Unpin> AsyncWrite for Pausable<T> {
++    impl<T: AsyncWrite + Unpin> AsyncWrite for BudgetedRead<T> {
 +        fn poll_write(
 +            mut self: Pin<&mut Self>,
 +            cx: &mut Context<'_>,
@@ -966,22 +991,22 @@ index 0aef9ed..ac378da 100644
 +    #[tokio::test(start_paused = true)]
 +    async fn held_chunk_does_not_arm_stall_timer_while_queued_data_holds_credit() {
 +        const CHUNK: usize = 16 * 1024;
-+        const WINDOW: u32 = (10 * CHUNK) as u32;
++        const WINDOW: u32 = (20 * CHUNK) as u32;
 +        const TIMEOUT: Duration = Duration::from_secs(60);
 +
 +        let (client_io, server_io) = tokio::io::duplex(CHUNK);
-+        let paused = Arc::new(AtomicBool::new(false));
++        let read_budget = Arc::new(AtomicUsize::new(usize::MAX));
 +        let waker = Arc::new(Mutex::new(None::<Waker>));
-+        let pausable_client = Pausable {
++        let budgeted_client = BudgetedRead {
 +            inner: client_io,
-+            paused: Arc::clone(&paused),
++            read_budget: Arc::clone(&read_budget),
 +            waker: Arc::clone(&waker),
 +        };
 +
 +        let (send_tx, send_rx) = tokio::sync::oneshot::channel();
 +        tokio::spawn(async move {
 +            let mut conn = h2::server::Builder::new()
-+                .max_send_buffer_size(10 * CHUNK)
++                .max_send_buffer_size(20 * CHUNK)
 +                .handshake::<_, SendBuf<Bytes>>(server_io)
 +                .await
 +                .expect("server handshake");
@@ -997,7 +1022,7 @@ index 0aef9ed..ac378da 100644
 +        let (mut client, mut client_conn) = h2::client::Builder::new()
 +            .initial_window_size(WINDOW)
 +            .initial_connection_window_size(WINDOW)
-+            .handshake::<_, Bytes>(pausable_client)
++            .handshake::<_, Bytes>(budgeted_client)
 +            .await
 +            .expect("client handshake");
 +        let (settings_tx, mut settings_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
@@ -1013,15 +1038,27 @@ index 0aef9ed..ac378da 100644
 +            .await;
 +        });
 +
-+        let (_resp_fut, _req_send) = client
++        let (resp_fut, _req_send) = client
 +            .send_request(http::Request::get("http://t/").body(()).unwrap(), true)
 +            .expect("send request");
 +        let send_stream = send_rx.await.expect("server send stream");
++        // Await response headers before pausing client reads so the client has
++        // already received the server's initial SETTINGS ACK and is synced for
++        // a later `set_initial_window_size(0)` update.
++        let resp = resp_fut.await.expect("response head");
++        let _resp_body = resp.into_body();
++
++        if send_stream.queued_send_state().0 == usize::MAX {
++            // Standalone hyper builds against stock h2 use the fallback trait
++            // without queued-credit accounting; vendored h2 exercises the exact
++            // assertions below.
++            return;
++        }
 +
 +        // Pause client reads before piping so the server fills duplex + codec +
-+        // `pending_send` with the entire 160 KiB stream window (`unclaimed == 0`,
++        // `pending_send` with the entire 320 KiB stream window (`unclaimed == 0`,
 +        // `queued_assigned > 0`) and parks on a held chunk in `pending_data`.
-+        paused.store(true, Ordering::SeqCst);
++        read_budget.store(0, Ordering::SeqCst);
 +
 +        let mut pipe = Box::pin(
 +            PipeToSendStream::new(
@@ -1038,7 +1075,7 @@ index 0aef9ed..ac378da 100644
 +
 +        let noop_waker = std::task::Waker::noop();
 +        let mut cx = Context::from_waker(noop_waker);
-+        for _ in 0..64 {
++        for _ in 0..128 {
 +            assert!(
 +                pipe.as_mut().poll(&mut cx).is_pending(),
 +                "pipe must stay pending while queued DATA holds credit"
@@ -1077,18 +1114,31 @@ index 0aef9ed..ac378da 100644
 +            "stall timer must stay disarmed after 90% of TIMEOUT with queued credit"
 +        );
 +
-+        // Shrink the peer window to zero without unpausing reads so no chained
-+        // DATA frame drains from the codec and masks an early timeout.
++        // Shrink the peer window to zero and grant just enough bounded read
++        // budget for the server's codec to accept the 9-byte SETTINGS ACK and
++        // apply the shrink, while keeping queued DATA in `pending_send` and
++        // never releasing client flow-control capacity.
 +        settings_tx.send(0).expect("driver alive");
 +        for _ in 0..64 {
-+            tokio::task::yield_now().await;
 +            if pipe.body_tx.queued_send_state().1 == 0 {
 +                break;
 +            }
++            if read_budget.load(Ordering::SeqCst) == 0 {
++                read_budget.store(CHUNK, Ordering::SeqCst);
++                if let Some(w) = waker.lock().unwrap().take() {
++                    w.wake();
++                }
++            }
++            tokio::task::yield_now().await;
 +        }
++        let (buffered_after_shrink, queued_assigned_after_shrink) =
++            pipe.body_tx.queued_send_state();
++        assert!(
++            buffered_after_shrink > 0,
++            "DATA must remain queued in pending_send after bounded codec flush"
++        );
 +        assert_eq!(
-+            pipe.body_tx.queued_send_state().1,
-+            0,
++            queued_assigned_after_shrink, 0,
 +            "SETTINGS shrink must revoke queued credit"
 +        );
 +
@@ -1116,7 +1166,7 @@ index 0aef9ed..ac378da 100644
 +    }
 +}
 diff --git a/src/proto/h2/server.rs b/src/proto/h2/server.rs
-index d826975..c43ff6c 100644
+index d826975c77..c43ff6cd55 100644
 --- a/src/proto/h2/server.rs
 +++ b/src/proto/h2/server.rs
 @@ -58,6 +58,8 @@ pub(crate) struct Config {
@@ -1973,7 +2023,7 @@ index d826975..c43ff6c 100644
 +}
 +
 diff --git a/src/server/conn/http2.rs b/src/server/conn/http2.rs
-index 7d8bdb1..09c0744 100644
+index 7d8bdb1741..09c0744d16 100644
 --- a/src/server/conn/http2.rs
 +++ b/src/server/conn/http2.rs
 @@ -280,6 +280,27 @@ impl<E> Builder<E> {
