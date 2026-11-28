@@ -1442,14 +1442,14 @@ impl<B> StreamRef<B> {
         me.actions.send.capacity_and_assigned(&mut stream)
     }
 
-    // FERRUM PATCH 003: see `SendStream::assigned_send_window`.
-    pub fn assigned_send_window(&self) -> WindowSize {
+    // FERRUM PATCH 003: see `SendStream::queued_send_state`.
+    pub fn queued_send_state(&self) -> (usize, WindowSize) {
         let mut me = self.opaque.inner.lock().unwrap();
         let me = &mut *me;
 
         let mut stream = me.store.resolve(self.opaque.key);
 
-        me.actions.send.assigned_send_window(&mut stream)
+        me.actions.send.queued_send_state(&mut stream)
     }
 
     /// Request to be notified when the stream's capacity increases

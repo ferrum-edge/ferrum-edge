@@ -307,12 +307,14 @@ impl<B: Buf> SendStream<B> {
         (capacity as usize, assigned as usize)
     }
 
-    /// FERRUM PATCH 003: total flow-control window currently assigned to this
-    /// stream, including window covering already-buffered DATA. Zero while
-    /// DATA is queued means the stream is blocked by flow control rather than
-    /// transport backpressure.
-    pub fn assigned_send_window(&self) -> usize {
-        self.inner.assigned_send_window() as usize
+    /// FERRUM PATCH 003: atomic snapshot of `(buffered_send_data, assigned_send_window)`
+    /// under one acquisition of the streams lock. `buffered_send_data` counts bytes
+    /// still waiting in this stream's flow-controlled `pending_send` queue (excluding
+    /// bytes already moved into the codec after flow-control debit). Queued DATA is
+    /// blocked on flow control only when `buffered_send_data > 0 && assigned_send_window == 0`.
+    pub fn queued_send_state(&self) -> (usize, usize) {
+        let (buffered, assigned) = self.inner.queued_send_state();
+        (buffered, assigned as usize)
     }
 
     /// Requests to be notified when the stream's capacity increases.
@@ -719,7 +721,7 @@ mod ferrum_assigned_capacity_tests {
             .send_data(Bytes::from(vec![b'x'; BUFFERED]), false)
             .unwrap();
         assert_eq!(stream.capacity_and_assigned(), (0, RESERVED - BUFFERED));
-        assert_eq!(stream.assigned_send_window(), RESERVED);
+        assert_eq!(stream.queued_send_state(), (BUFFERED, RESERVED));
 
         drop(stream);
         drop(client);

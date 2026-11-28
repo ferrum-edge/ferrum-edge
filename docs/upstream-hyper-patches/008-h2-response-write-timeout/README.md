@@ -121,14 +121,18 @@ holds back `WINDOW_UPDATE`. With the RFC default 65,535-byte window, a stream
 is cut only if the client takes a whole bound to read one window's worth and
 grant more. At the `60` default that is slower than about 1 KiB/s.
 
-The bound tracks both chunks the pipe still holds AND DATA already handed to h2
-(`SendBuf::TrackedBuf` / `SendBuf::TrackedBytes`) while `poll_frame` is pending
-or after `END_STREAM` was queued: if a client takes back its window with
-`SETTINGS_INITIAL_WINDOW_SIZE` while bytes are queued in h2 and makes zero byte
-advancement for a full bound, the pipe resets only that stream with
-`RST_STREAM(CANCEL)` while leaving healthy sibling streams intact. Once h2
-finishes framing all queued bytes (`remaining == 0`), an idle body waiting on
-the backend never trips the bound.
+The bound tracks both chunks the pipe still holds AND DATA still sitting in
+`h2`'s flow-controlled `pending_send` queue (`SendBuf::TrackedBuf` /
+`SendBuf::TrackedBytes` paired with `SendStream::queued_send_state()` from
+[h2 patch 003](../../upstream-h2-patches/003-assigned-send-capacity/README.md))
+while `poll_frame` is pending or after `END_STREAM` was queued: if a client
+takes back its window with `SETTINGS_INITIAL_WINDOW_SIZE` while bytes remain in
+`pending_send` (`buffered > 0 && assigned == 0`) and makes zero progress for a
+full bound, the pipe resets only that stream with `RST_STREAM(CANCEL)` while
+leaving healthy sibling streams intact. Once `h2` moves all queued bytes past
+flow control into the codec (`buffered == 0`) or while window covers them
+(`assigned > 0`), transport backpressure and an idle backend body never trip
+the bound.
 
 ## Regression tests
 

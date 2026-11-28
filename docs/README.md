@@ -256,6 +256,8 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
   ([patch](upstream-hyper-patches/008-h2-response-write-timeout/hyper-h2-response-write-timeout.patch))
 - 009 — [box the HTTP/2 client connection task](upstream-hyper-patches/009-h2-client-conn-task-box/README.md)
   ([patch](upstream-hyper-patches/009-h2-client-conn-task-box/hyper-h2-client-conn-task-box.patch))
+- 010 — [reset only the stream on HTTP/2 CONNECT with nonzero Content-Length](upstream-hyper-patches/010-h2-connect-content-length-stream-reset/README.md)
+  ([patch](upstream-hyper-patches/010-h2-connect-content-length-stream-reset/hyper-h2-connect-content-length-stream-reset.patch))
 
 ### h2
 

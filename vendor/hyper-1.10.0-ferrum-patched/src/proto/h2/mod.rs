@@ -99,7 +99,7 @@ pin_project! {
         // FERRUM PATCH 008: track DATA already handed to h2 on server response
         // streams so `response_write_timeout` still bounds flow-control stalls
         // while `poll_frame` is pending or after `END_STREAM` was queued.
-        queued: Option<(Arc<QueuedSendProgress>, u64)>,
+        queued: Option<(Arc<QueuedSendProgress>, u64, usize)>,
         eos_sent: bool,
         // FERRUM PATCH 005: hold capacity too small for a useful DATA frame,
         // for a bounded time, while the peer opens more of its window.
@@ -221,37 +221,59 @@ impl<B> Drop for QueuedBuf<B> {
     }
 }
 
-/// FERRUM PATCH 008: check whether response DATA already queued in `h2` is
-/// stalled on a closed inner flow-control window (`assigned_send_window == 0`)
-/// with zero byte advancement for the full `write_timeout` bound.
+/// FERRUM PATCH 008: check whether response DATA still queued inside `h2`'s
+/// flow-controlled `pending_send` queue (`buffered > 0`) is stalled on a
+/// closed inner flow-control window (`assigned == 0`) with zero advancement
+/// for the full `write_timeout` bound. Bytes already moved into the codec
+/// (`buffered == 0`) or covered by an open assigned window (`assigned > 0`)
+/// are waiting on transport backpressure and never trigger this bound.
 fn poll_queued_write_timeout<B: Buf>(
     body_tx: &mut SendStream<SendBuf<B>>,
     write_timeout: &mut WriteTimeout,
     progress: &QueuedSendProgress,
     last_advanced: &mut u64,
+    last_buffered: &mut usize,
     cx: &mut Context<'_>,
 ) -> bool {
     let cur_advanced = progress.advanced.load(Ordering::Acquire);
-    if cur_advanced != *last_advanced {
+    let (buffered, assigned) = body_tx.queued_send_state();
+    if cur_advanced != *last_advanced || buffered < *last_buffered {
         *last_advanced = cur_advanced;
+        *last_buffered = buffered;
         write_timeout.progressed();
+    } else if buffered > *last_buffered {
+        *last_buffered = buffered;
     }
-    if body_tx.assigned_send_window() > 0 {
+    if buffered == 0 {
+        write_timeout.progressed();
+        return false;
+    }
+    if assigned > 0 {
         write_timeout.progressed();
         write_timeout.keep_awake(cx);
         return false;
     }
     if write_timeout.poll_stalled(cx) {
-        let recheck = progress.advanced.load(Ordering::Acquire);
-        if recheck != *last_advanced {
-            *last_advanced = recheck;
+        let recheck_adv = progress.advanced.load(Ordering::Acquire);
+        let (re_buffered, re_assigned) = body_tx.queued_send_state();
+        if re_buffered == 0 {
+            *last_advanced = recheck_adv;
+            *last_buffered = 0;
             write_timeout.progressed();
-            return write_timeout.poll_stalled(cx);
+            return false;
         }
-        if body_tx.assigned_send_window() > 0 {
+        if re_assigned > 0 {
+            *last_advanced = recheck_adv;
+            *last_buffered = re_buffered;
             write_timeout.progressed();
             write_timeout.keep_awake(cx);
             return false;
+        }
+        if recheck_adv != *last_advanced || re_buffered < *last_buffered {
+            *last_advanced = recheck_adv;
+            *last_buffered = re_buffered;
+            write_timeout.progressed();
+            return write_timeout.poll_stalled(cx);
         }
         return true;
     }
@@ -363,7 +385,7 @@ trait CapacityAndAssigned {
 
     // Unused when the inherent method exists on vendored h2 (h2 patch 003).
     #[allow(dead_code)]
-    fn assigned_send_window(&self) -> usize;
+    fn queued_send_state(&self) -> (usize, usize);
 }
 
 impl<B: Buf> CapacityAndAssigned for SendStream<B> {
@@ -372,8 +394,8 @@ impl<B: Buf> CapacityAndAssigned for SendStream<B> {
         (capacity, capacity)
     }
 
-    fn assigned_send_window(&self) -> usize {
-        self.capacity()
+    fn queued_send_state(&self) -> (usize, usize) {
+        (usize::MAX, self.capacity())
     }
 }
 
@@ -528,7 +550,7 @@ where
     /// awaiting the next frame or draining the final `END_STREAM` tail.
     pub(crate) fn with_write_timeout(mut self, write_timeout: WriteTimeout) -> Self {
         if !write_timeout.times_buffered_bytes() {
-            self.queued = Some((Arc::new(QueuedSendProgress::new()), 0));
+            self.queued = Some((Arc::new(QueuedSendProgress::new()), 0, 0));
         }
         self.write_timeout = Some(write_timeout);
         self
@@ -568,14 +590,18 @@ where
             // stream on a closed-window stall) so an orphaned tail cannot slip
             // past the stream-local bound.
             if *me.eos_sent {
-                if let (Some(write_timeout), Some((progress, last_advanced))) =
+                if let (Some(write_timeout), Some((progress, last_advanced, last_buffered))) =
                     (me.write_timeout.as_mut(), me.queued.as_mut())
                 {
-                    if progress.remaining.load(Ordering::Acquire) == 0 {
+                    if me.body_tx.queued_send_state().0 == 0
+                        || progress.remaining.load(Ordering::Acquire) == 0
+                    {
                         return Poll::Ready(Ok(()));
                     }
                     progress.register(cx.waker());
-                    if progress.remaining.load(Ordering::Acquire) == 0 {
+                    if me.body_tx.queued_send_state().0 == 0
+                        || progress.remaining.load(Ordering::Acquire) == 0
+                    {
                         return Poll::Ready(Ok(()));
                     }
                     if poll_queued_write_timeout(
@@ -583,6 +609,7 @@ where
                         write_timeout,
                         progress,
                         last_advanced,
+                        last_buffered,
                         cx,
                     ) {
                         debug!("queued response body tail timed out, resetting stream");
@@ -655,12 +682,17 @@ where
                                         write_timeout.progressed();
                                         write_timeout.keep_awake(cx);
                                     } else {
-                                        if let Some((progress, last_advanced)) = me.queued.as_mut()
+                                        if let Some((progress, last_advanced, last_buffered)) =
+                                            me.queued.as_mut()
                                         {
                                             let cur = progress.advanced.load(Ordering::Acquire);
-                                            if cur != *last_advanced {
+                                            let (buffered, _) = me.body_tx.queued_send_state();
+                                            if cur != *last_advanced || buffered < *last_buffered {
                                                 *last_advanced = cur;
+                                                *last_buffered = buffered;
                                                 write_timeout.progressed();
+                                            } else if buffered > *last_buffered {
+                                                *last_buffered = buffered;
                                             }
                                         }
                                         if write_timeout.poll_stalled(cx) {
@@ -706,7 +738,7 @@ where
                     if !covered && capacity > 0 && chunk.remaining() > capacity {
                         let head = chunk.copy_to_bytes(capacity);
                         let buf = match me.queued.as_ref() {
-                            Some((progress, _)) => {
+                            Some((progress, _, _)) => {
                                 SendBuf::TrackedBytes(QueuedBuf::new(head, Arc::clone(progress)))
                             }
                             None => SendBuf::Bytes(head),
@@ -722,7 +754,7 @@ where
                     }
                 }
                 let buf = match me.queued.as_ref() {
-                    Some((progress, _)) => {
+                    Some((progress, _, _)) => {
                         SendBuf::TrackedBuf(QueuedBuf::new(chunk, Arc::clone(progress)))
                     }
                     None => SendBuf::Buf(chunk),
@@ -737,7 +769,10 @@ where
                     if me
                         .queued
                         .as_ref()
-                        .is_some_and(|(p, _)| p.remaining.load(Ordering::Acquire) > 0)
+                        .is_some_and(|(p, _, _)| {
+                            p.remaining.load(Ordering::Acquire) > 0
+                                && me.body_tx.queued_send_state().0 > 0
+                        })
                     {
                         *me.eos_sent = true;
                         continue;
@@ -752,9 +787,10 @@ where
             match me.stream.as_mut().poll_frame(cx) {
                 Poll::Pending => {
                     // FERRUM PATCH 008: even while the body awaits its next
-                    // frame, DATA already queued in `h2` must stay bounded
-                    // per-stream if the peer shrinks its window.
-                    if let (Some(write_timeout), Some((progress, last_advanced))) =
+                    // frame, DATA still queued inside `h2`'s flow-controlled
+                    // send queue stays bounded per-stream if the peer shrinks
+                    // its window.
+                    if let (Some(write_timeout), Some((progress, last_advanced, last_buffered))) =
                         (me.write_timeout.as_mut(), me.queued.as_mut())
                     {
                         if progress.remaining.load(Ordering::Acquire) > 0 {
@@ -763,6 +799,7 @@ where
                                 write_timeout,
                                 progress,
                                 last_advanced,
+                                last_buffered,
                                 cx,
                             ) {
                                 debug!("queued response body write timed out while awaiting next frame, resetting stream");
@@ -801,7 +838,10 @@ where
                         if me
                             .queued
                             .as_ref()
-                            .is_some_and(|(p, _)| p.remaining.load(Ordering::Acquire) > 0)
+                            .is_some_and(|(p, _, _)| {
+                                p.remaining.load(Ordering::Acquire) > 0
+                                    && me.body_tx.queued_send_state().0 > 0
+                            })
                         {
                             *me.eos_sent = true;
                             continue;
@@ -821,7 +861,10 @@ where
                     if me
                         .queued
                         .as_ref()
-                        .is_some_and(|(p, _)| p.remaining.load(Ordering::Acquire) > 0)
+                        .is_some_and(|(p, _, _)| {
+                            p.remaining.load(Ordering::Acquire) > 0
+                                && me.body_tx.queued_send_state().0 > 0
+                        })
                     {
                         *me.eos_sent = true;
                         continue;

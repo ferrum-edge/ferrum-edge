@@ -1058,6 +1058,36 @@
       ]
     },
     {
+      "id": "hyper-010-h2-connect-content-length-stream-reset",
+      "label": "hyper HTTP/2 server resets only the stream on CONNECT with nonzero Content-Length",
+      "crate": "hyper",
+      "vendored_version": "1.10.0",
+      "vendor_path": "vendor/hyper-1.10.0-ferrum-patched",
+      "docs_path": "docs/upstream-hyper-patches/010-h2-connect-content-length-stream-reset/",
+      "owner": "Ferrum Edge maintainers",
+      "owner_github": null,
+      "reason": "In hyper 1.10.0 proto::h2::server, an HTTP/2 CONNECT request carrying a nonzero Content-Length header called respond.send_reset(INTERNAL_ERROR) and immediately returned Poll::Ready(Ok(())) from the connection accept loop, tearing down healthy sibling streams on multiplexed connections (including ServiceWaypoint L7 HBONE tunnels) as a clean close. Continuing the accept loop resets only the malformed stream.",
+      "upstream": {
+        "filing": "deliberate_fork_unfiled",
+        "github_repo": "hyperium/hyper",
+        "pr_number": null,
+        "issue_number": null,
+        "fork_ref": null
+      },
+      "reaffirmation": null,
+      "retirement": {
+        "trigger": "An upstream hyper release continues the HTTP/2 server accept loop after resetting a CONNECT request with nonzero Content-Length, or the vendored hyper is retired.",
+        "co_retirement_group": null,
+        "compatible_release_test": {
+          "status": "not_started",
+          "notes": null
+        }
+      },
+      "regression_tests": [
+        "vendor/hyper-1.10.0-ferrum-patched (proto::h2::server::ferrum_connect_content_length_tests)"
+      ]
+    },
+    {
       "id": "h2-001-coalesce-data-frame-writes",
       "label": "h2 writes several DATA frames per write call",
       "crate": "h2",

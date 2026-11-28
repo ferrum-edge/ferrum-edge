@@ -1,8 +1,8 @@
 diff --git a/src/proto/streams/send.rs b/src/proto/streams/send.rs
-index 4d94869..b3f7d7e 100644
+index 4d94869..1cea686 100644
 --- a/src/proto/streams/send.rs
 +++ b/src/proto/streams/send.rs
-@@ -413,6 +413,23 @@ impl Send {
+@@ -413,6 +413,27 @@ impl Send {
          stream.capacity(self.prioritize.max_buffer_size())
      }
  
@@ -15,19 +15,23 @@ index 4d94869..b3f7d7e 100644
 +        )
 +    }
 +
-+    // FERRUM PATCH 003: total flow-control window currently assigned to this
-+    // stream (including window covering already-buffered DATA). Zero while
-+    // DATA is buffered means queued DATA is blocked by flow control rather
-+    // than transport backpressure.
-+    pub fn assigned_send_window(&self, stream: &mut store::Ptr) -> WindowSize {
-+        stream.send_flow.available().as_size()
++    // FERRUM PATCH 003: atomic snapshot of `(buffered_send_data, assigned_send_window)`
++    // under the streams lock. Once h2 moves DATA from `pending_send` into the codec
++    // (debiting `send_flow`), `buffered_send_data` drops to 0 even if the codec
++    // chains the last frame under transport backpressure. Queued DATA is blocked on
++    // flow control only while `buffered_send_data > 0 && assigned_send_window == 0`.
++    pub fn queued_send_state(&self, stream: &mut store::Ptr) -> (usize, WindowSize) {
++        (
++            stream.buffered_send_data,
++            stream.send_flow.available().as_size(),
++        )
 +    }
 +
      pub fn poll_reset(
          &self,
          cx: &Context,
 diff --git a/src/proto/streams/streams.rs b/src/proto/streams/streams.rs
-index b10a610..68e9786 100644
+index b10a610..dbb4725 100644
 --- a/src/proto/streams/streams.rs
 +++ b/src/proto/streams/streams.rs
 @@ -1422,6 +1422,26 @@ impl<B> StreamRef<B> {
@@ -44,24 +48,24 @@ index b10a610..68e9786 100644
 +        me.actions.send.capacity_and_assigned(&mut stream)
 +    }
 +
-+    // FERRUM PATCH 003: see `SendStream::assigned_send_window`.
-+    pub fn assigned_send_window(&self) -> WindowSize {
++    // FERRUM PATCH 003: see `SendStream::queued_send_state`.
++    pub fn queued_send_state(&self) -> (usize, WindowSize) {
 +        let mut me = self.opaque.inner.lock().unwrap();
 +        let me = &mut *me;
 +
 +        let mut stream = me.store.resolve(self.opaque.key);
 +
-+        me.actions.send.assigned_send_window(&mut stream)
++        me.actions.send.queued_send_state(&mut stream)
 +    }
 +
      /// Request to be notified when the stream's capacity increases
      pub fn poll_capacity(&mut self, cx: &Context) -> Poll<Option<Result<WindowSize, UserError>>> {
          let mut me = self.opaque.inner.lock().unwrap();
 diff --git a/src/share.rs b/src/share.rs
-index 1019873..c829e10 100644
+index 1019873..b6d6119 100644
 --- a/src/share.rs
 +++ b/src/share.rs
-@@ -295,6 +295,26 @@ impl<B: Buf> SendStream<B> {
+@@ -295,6 +295,28 @@ impl<B: Buf> SendStream<B> {
          self.inner.capacity() as usize
      }
  
@@ -77,18 +81,20 @@ index 1019873..c829e10 100644
 +        (capacity as usize, assigned as usize)
 +    }
 +
-+    /// FERRUM PATCH 003: total flow-control window currently assigned to this
-+    /// stream, including window covering already-buffered DATA. Zero while
-+    /// DATA is queued means the stream is blocked by flow control rather than
-+    /// transport backpressure.
-+    pub fn assigned_send_window(&self) -> usize {
-+        self.inner.assigned_send_window() as usize
++    /// FERRUM PATCH 003: atomic snapshot of `(buffered_send_data, assigned_send_window)`
++    /// under one acquisition of the streams lock. `buffered_send_data` counts bytes
++    /// still waiting in this stream's flow-controlled `pending_send` queue (excluding
++    /// bytes already moved into the codec after flow-control debit). Queued DATA is
++    /// blocked on flow control only when `buffered_send_data > 0 && assigned_send_window == 0`.
++    pub fn queued_send_state(&self) -> (usize, usize) {
++        let (buffered, assigned) = self.inner.queued_send_state();
++        (buffered, assigned as usize)
 +    }
 +
      /// Requests to be notified when the stream's capacity increases.
      ///
      /// Before calling this, capacity should be requested with
-@@ -604,3 +624,112 @@ impl fmt::Debug for Pong {
+@@ -604,3 +626,112 @@ impl fmt::Debug for Pong {
          fmt.debug_struct("Pong").finish()
      }
  }
@@ -187,7 +193,7 @@ index 1019873..c829e10 100644
 +            .send_data(Bytes::from(vec![b'x'; BUFFERED]), false)
 +            .unwrap();
 +        assert_eq!(stream.capacity_and_assigned(), (0, RESERVED - BUFFERED));
-+        assert_eq!(stream.assigned_send_window(), RESERVED);
++        assert_eq!(stream.queued_send_state(), (BUFFERED, RESERVED));
 +
 +        drop(stream);
 +        drop(client);
