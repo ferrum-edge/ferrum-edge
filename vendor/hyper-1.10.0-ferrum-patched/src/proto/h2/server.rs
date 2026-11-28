@@ -1161,52 +1161,6 @@ mod ferrum_response_write_timeout_tests {
         assert!(!dropped.load(Ordering::SeqCst));
     }
 
-    /// FERRUM PATCH 008: when the held-chunk path has zero unclaimed capacity
-    /// (`assigned == 0`) because queued DATA in h2's `pending_send` still holds
-    /// assigned flow-control credit (`queued_assigned > 0`), the response write
-    /// timeout must not start until a `SETTINGS_INITIAL_WINDOW_SIZE` shrink
-    /// actually revokes that credit, giving a full timeout with zero credit.
-    #[tokio::test(start_paused = true)]
-    async fn queued_credit_is_not_timed_before_settings_window_shrink() {
-        // 160 KiB window and send buffer: ~80 KiB fills duplex + h2 codec,
-        // leaving ~80 KiB queued in `pending_send` that exhausts the remaining
-        // stream window (`unclaimed_assigned == 0`, `queued_assigned > 0`)
-        // while the pipe holds the next chunk in `pending_data`.
-        const WINDOW: u32 = (10 * CHUNK) as u32;
-        let (client_io, server_io) = tokio::io::duplex(CHUNK);
-        let (body, dropped) = streaming(None);
-        let body = Mutex::new(Some(body));
-        serve(server_io, true, Some(TIMEOUT), Some(10 * CHUNK), move || {
-            body.lock().unwrap().take().expect("one request")
-        });
-        let (mut sender, settings, set_paused) = settings_client(client_io, WINDOW).await;
-        let mut stream = get(&mut sender).await;
-
-        // Pause reads so the pipe fills the transport and h2's pending_send
-        // with the full window (unclaimed_assigned == 0, queued_assigned > 0)
-        // and parks on a held chunk for 90% of TIMEOUT.
-        set_paused(true);
-        tokio::time::sleep(TIMEOUT * 9 / 10).await;
-
-        // Shrink the peer window to zero, revoking the queued DATA's credit,
-        // then unpause reads without granting more window.
-        let shrunk = tokio::time::Instant::now();
-        settings.send(0).expect("driver alive");
-        tokio::time::sleep(TIMEOUT / 20).await;
-        set_paused(false);
-
-        let (_, reset) = drain_withholding_window(&mut stream, TIMEOUT * 10).await;
-        assert_eq!(reset, Some(h2::Reason::CANCEL));
-        let elapsed = shrunk.elapsed();
-        assert!(
-            elapsed >= TIMEOUT,
-            "stream reset before a full timeout with zero credit: {elapsed:?}"
-        );
-        assert!(elapsed <= TIMEOUT * 2, "reset late: {elapsed:?}");
-        tokio::task::yield_now().await;
-        assert!(dropped.load(Ordering::SeqCst), "the response body is released");
-    }
-
     /// A bound on a connection with no timer to run it resets each response
     /// with a body before its headers are sent, rather than serving it
     /// unbounded.

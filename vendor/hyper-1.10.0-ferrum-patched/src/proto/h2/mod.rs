@@ -764,8 +764,14 @@ where
                                         write_timeout.progressed();
                                         continue;
                                     }
-                                    let (buffered, queued_assigned) =
-                                        me.body_tx.queued_send_state();
+                                    let queued_state = if !write_timeout.times_buffered_bytes()
+                                        || me.queued.is_some()
+                                    {
+                                        Some(me.body_tx.queued_send_state())
+                                    } else {
+                                        None
+                                    };
+                                    let queued_assigned = queued_state.map_or(0, |(_, qa)| qa);
                                     if !write_timeout.times_buffered_bytes()
                                         && (assigned > 0 || queued_assigned > 0)
                                     {
@@ -776,6 +782,7 @@ where
                                             me.queued.as_mut()
                                         {
                                             let cur = progress.advanced.load(Ordering::Acquire);
+                                            let buffered = queued_state.map_or(0, |(b, _)| b);
                                             if cur != *last_advanced || buffered < *last_buffered {
                                                 *last_advanced = cur;
                                                 *last_buffered = buffered;
@@ -1990,6 +1997,264 @@ mod ferrum_h2_small_window_coalescing_tests {
         assert!(
             waits[ROUNDS - 1] < MAX_COALESCE_WAIT,
             "the end of the body is not held: {waits:?}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod ferrum_response_write_timeout_pipe_tests {
+    //! FERRUM PATCH 008: direct `PipeToSendStream` regression proving the
+    //! held-chunk path never arms `stalled_since` while queued DATA still
+    //! holds assigned flow-control credit (`queued_assigned > 0`).
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+    use std::task::{Context, Poll, Waker};
+    use std::time::{Duration, Instant};
+
+    use bytes::Bytes;
+    use http_body::{Body, Frame};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    use super::{PipeToSendStream, SendBuf, WriteTimeout};
+    use crate::common::time::Time;
+    use crate::rt::{Sleep, Timer};
+
+    struct TokioSleep(Pin<Box<tokio::time::Sleep>>);
+
+    impl Future for TokioSleep {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            self.0.as_mut().poll(cx)
+        }
+    }
+
+    impl Sleep for TokioSleep {}
+
+    struct TokioTimer;
+
+    impl Timer for TokioTimer {
+        fn sleep(&self, duration: Duration) -> Pin<Box<dyn Sleep>> {
+            Box::pin(TokioSleep(Box::pin(tokio::time::sleep(duration))))
+        }
+        fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
+            Box::pin(TokioSleep(Box::pin(tokio::time::sleep_until(deadline.into()))))
+        }
+        fn now(&self) -> Instant {
+            tokio::time::Instant::now().into_std()
+        }
+    }
+
+    struct Pausable<T> {
+        inner: T,
+        paused: Arc<AtomicBool>,
+        waker: Arc<Mutex<Option<Waker>>>,
+    }
+
+    impl<T: AsyncRead + Unpin> AsyncRead for Pausable<T> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.paused.load(Ordering::SeqCst) {
+                *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<T: AsyncWrite + Unpin> AsyncWrite for Pausable<T> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    struct EndlessChunks {
+        chunk: Bytes,
+    }
+
+    impl Body for EndlessChunks {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(Some(Ok(Frame::data(self.chunk.clone()))))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_chunk_does_not_arm_stall_timer_while_queued_data_holds_credit() {
+        const CHUNK: usize = 16 * 1024;
+        const WINDOW: u32 = (10 * CHUNK) as u32;
+        const TIMEOUT: Duration = Duration::from_secs(60);
+
+        let (client_io, server_io) = tokio::io::duplex(CHUNK);
+        let paused = Arc::new(AtomicBool::new(false));
+        let waker = Arc::new(Mutex::new(None::<Waker>));
+        let pausable_client = Pausable {
+            inner: client_io,
+            paused: Arc::clone(&paused),
+            waker: Arc::clone(&waker),
+        };
+
+        let (send_tx, send_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut conn = h2::server::Builder::new()
+                .max_send_buffer_size(10 * CHUNK)
+                .handshake::<_, SendBuf<Bytes>>(server_io)
+                .await
+                .expect("server handshake");
+            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                let send_stream = respond
+                    .send_response(http::Response::new(()), false)
+                    .expect("send response");
+                let _ = send_tx.send(send_stream);
+            }
+            while conn.accept().await.is_some() {}
+        });
+
+        let (mut client, mut client_conn) = h2::client::Builder::new()
+            .initial_window_size(WINDOW)
+            .initial_connection_window_size(WINDOW)
+            .handshake::<_, Bytes>(pausable_client)
+            .await
+            .expect("client handshake");
+        let (settings_tx, mut settings_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| {
+                while let Poll::Ready(Some(size)) = settings_rx.poll_recv(cx) {
+                    client_conn
+                        .set_initial_window_size(size)
+                        .expect("update initial window size");
+                }
+                Pin::new(&mut client_conn).poll(cx)
+            })
+            .await;
+        });
+
+        let (_resp_fut, _req_send) = client
+            .send_request(http::Request::get("http://t/").body(()).unwrap(), true)
+            .expect("send request");
+        let send_stream = send_rx.await.expect("server send stream");
+
+        // Pause client reads before piping so the server fills duplex + codec +
+        // `pending_send` with the entire 160 KiB stream window (`unclaimed == 0`,
+        // `queued_assigned > 0`) and parks on a held chunk in `pending_data`.
+        paused.store(true, Ordering::SeqCst);
+
+        let mut pipe = Box::pin(
+            PipeToSendStream::new(
+                EndlessChunks {
+                    chunk: Bytes::from(vec![b'x'; CHUNK]),
+                },
+                send_stream,
+            )
+            .with_write_timeout(WriteTimeout::for_response(
+                TIMEOUT,
+                Time::Timer(Arc::new(TokioTimer)),
+            )),
+        );
+
+        let noop_waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(noop_waker);
+        for _ in 0..64 {
+            assert!(
+                pipe.as_mut().poll(&mut cx).is_pending(),
+                "pipe must stay pending while queued DATA holds credit"
+            );
+            tokio::task::yield_now().await;
+            if pipe.pending_data.is_some()
+                && pipe.body_tx.capacity_and_assigned() == (0, 0)
+                && pipe.body_tx.queued_send_state().1 > 0
+            {
+                break;
+            }
+        }
+        assert!(
+            pipe.pending_data.is_some(),
+            "expected held chunk in pending_data"
+        );
+        assert_eq!(
+            pipe.body_tx.capacity_and_assigned(),
+            (0, 0),
+            "expected zero unclaimed capacity and assigned window"
+        );
+        assert!(
+            pipe.body_tx.queued_send_state().1 > 0,
+            "expected positive assigned credit covering queued DATA"
+        );
+        assert!(
+            pipe.write_timeout.as_ref().unwrap().stalled_since.is_none(),
+            "stall timer must not arm while queued DATA holds assigned credit"
+        );
+
+        // Advance 90% of TIMEOUT with client reads still paused (zero codec drain).
+        tokio::time::advance(TIMEOUT * 9 / 10).await;
+        assert!(pipe.as_mut().poll(&mut cx).is_pending());
+        assert!(
+            pipe.write_timeout.as_ref().unwrap().stalled_since.is_none(),
+            "stall timer must stay disarmed after 90% of TIMEOUT with queued credit"
+        );
+
+        // Shrink the peer window to zero without unpausing reads so no chained
+        // DATA frame drains from the codec and masks an early timeout.
+        settings_tx.send(0).expect("driver alive");
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+            if pipe.body_tx.queued_send_state().1 == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            pipe.body_tx.queued_send_state().1,
+            0,
+            "SETTINGS shrink must revoke queued credit"
+        );
+
+        // First poll after shrink arms `stalled_since` now rather than earlier.
+        assert!(pipe.as_mut().poll(&mut cx).is_pending());
+        assert!(
+            pipe.write_timeout.as_ref().unwrap().stalled_since.is_some(),
+            "stall timer must arm once queued credit reaches zero"
+        );
+
+        // Half a timeout after shrink: still pending (never cut short).
+        tokio::time::advance(TIMEOUT / 2).await;
+        assert!(
+            pipe.as_mut().poll(&mut cx).is_pending(),
+            "stream must not reset before a full timeout with zero credit"
+        );
+
+        // Past a full timeout from the shrink: pipe resets the stream.
+        tokio::time::advance(TIMEOUT / 2 + Duration::from_secs(1)).await;
+        let res = pipe.as_mut().poll(&mut cx);
+        assert!(
+            matches!(res, Poll::Ready(Err(_))),
+            "stream must reset after a full timeout with zero credit: {res:?}"
         );
     }
 }

@@ -292,7 +292,13 @@ ServiceWaypoints now automatically terminate HTTP/1.1 and HTTP/2 inside HBONE
 `:15008` tunnels for bound Service HTTP-family ports (applying VirtualService
 `http[]` routes and reporting
 `mesh_http_routes=sidecar_node_and_service_waypoint` in VirtualService status),
-while keeping stream-family ports and unbound destinations on the L4 relay. A
+while keeping stream-family ports and unbound destinations on the L4 relay.
+Because Kubernetes ports classified as HTTP-family (including ports hinted as
+`ws` or `wss`) are now terminated at L7 and inner `Upgrade` / WebSocket requests
+are refused with `405 Method Not Allowed` (whereas prior L4 tunnels could carry
+WebSocket upgrades transparently), any WebSocket-only bound Service port that
+must stay on the L4 relay should be classified explicitly as TCP (for example
+`appProtocol: tcp` or a `tcp-*` Service port name). A
 0.9.21 peer (`0.9.21+configsync.r6`) or any peer on an earlier 1.0.0 revision
 is refused at `Subscribe` with `ConfigSync build mismatch` (see
 [Build Identity Gate](#build-identity-gate)). Native mesh data planes subscribe
