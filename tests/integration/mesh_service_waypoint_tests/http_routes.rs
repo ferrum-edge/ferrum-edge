@@ -3976,3 +3976,35 @@ fn service_waypoint_carried_route_matches_every_admitted_service_alias() {
         );
     }
 }
+
+/// Sol r22 P2: a loopback IP listed as a bound HTTP backing endpoint must never
+/// classify as `TerminateL7` — canonical loopback CONNECT authorities fail
+/// closed through the relay destination guard.
+#[test]
+fn service_waypoint_loopback_backing_endpoint_never_classifies_as_l7() {
+    use ferrum_edge::modes::mesh::service_waypoint_l7::ServiceWaypointL7Routes;
+
+    let mut cfg = cp_config(Some(binding("service")), &[]);
+    {
+        let mesh = cfg.mesh.as_mut().expect("mesh block");
+        let reviews_wl = mesh
+            .workloads
+            .iter_mut()
+            .find(|w| w.namespace == WAYPOINT_NAMESPACE && w.service_name == "reviews")
+            .expect("reviews workload");
+        reviews_wl.addresses = vec!["127.0.0.1".to_string(), "::1".to_string()];
+    }
+    let runtime = service_waypoint_runtime();
+    let slice = served_slice(&cfg, &runtime.mesh_slice_request());
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+        .expect("slice with loopback workload materializes");
+    let routes = ServiceWaypointL7Routes::build(&prepared);
+    let index = routes.index();
+    for authority_host in ["127.0.0.1", "[::1]", "::1", "::ffff:127.0.0.1"] {
+        assert_eq!(
+            index.classify_authority(authority_host, 8080),
+            ServiceWaypointConnectMode::NotL7Target,
+            "loopback CONNECT authority {authority_host}:8080 must never classify as TerminateL7"
+        );
+    }
+}

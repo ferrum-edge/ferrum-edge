@@ -1,5 +1,5 @@
 diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
-index 0aef9ed..d63b849 100644
+index 0aef9ed..326f1f2 100644
 --- a/src/proto/h2/mod.rs
 +++ b/src/proto/h2/mod.rs
 @@ -2,11 +2,12 @@ use std::error::Error as StdError;
@@ -29,7 +29,7 @@ index 0aef9ed..d63b849 100644
          // FERRUM PATCH 005: hold capacity too small for a useful DATA frame,
          // for a bounded time, while the peer opens more of its window.
          coalesce: Option<Coalesce>,
-@@ -103,6 +109,210 @@ pin_project! {
+@@ -103,6 +109,212 @@ pin_project! {
      }
  }
  
@@ -214,8 +214,8 @@ index 0aef9ed..d63b849 100644
 +        }
 +        // Atomically recheck `buffered >= *last_buffered && buffered > 0 && assigned == 0`
 +        // and issue `RST_STREAM(CANCEL)` under the `h2` streams lock so a
-+        // concurrent `WINDOW_UPDATE` or partial drain can never lose to the
-+        // timeout.
++        // concurrent `WINDOW_UPDATE`, partial drain, or peer reset can never
++        // lose to the timeout.
 +        if body_tx.reset_if_queued_stalled(h2::Reason::CANCEL, *last_buffered) {
 +            return QueuedWritePoll::TimedOut;
 +        }
@@ -229,8 +229,10 @@ index 0aef9ed..d63b849 100644
 +        }
 +        if after_assigned > 0 {
 +            write_timeout.keep_awake(cx);
-+        } else {
-+            let _ = write_timeout.poll_stalled(cx);
++        } else if write_timeout.poll_stalled(cx) {
++            // Immediate expiry (e.g., zero-duration bound) or peer reset:
++            // schedule a repoll so the task never parks without a wakeup.
++            cx.waker().wake_by_ref();
 +        }
 +        return QueuedWritePoll::Waiting;
 +    }
@@ -240,7 +242,7 @@ index 0aef9ed..d63b849 100644
  /// FERRUM PATCH 005: the shortest non-final DATA frame worth cutting while the
  /// peer is still opening its window. It matches h2's
  /// `DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD`: an h2 0.4.16+ receiver charges
-@@ -205,6 +415,24 @@ trait CapacityAndAssigned {
+@@ -205,6 +417,24 @@ trait CapacityAndAssigned {
      // Unused when the inherent method exists, which is the point.
      #[allow(dead_code)]
      fn capacity_and_assigned(&self) -> (usize, usize);
@@ -265,7 +267,7 @@ index 0aef9ed..d63b849 100644
  }
  
  impl<B: Buf> CapacityAndAssigned for SendStream<B> {
-@@ -212,6 +440,33 @@ impl<B: Buf> CapacityAndAssigned for SendStream<B> {
+@@ -212,6 +442,33 @@ impl<B: Buf> CapacityAndAssigned for SendStream<B> {
          let capacity = self.capacity();
          (capacity, capacity)
      }
@@ -299,7 +301,7 @@ index 0aef9ed..d63b849 100644
  }
  
  /// FERRUM PATCH 004: the running state of an `Http2BodyWriteTimeout`.
-@@ -227,7 +482,11 @@ impl<B: Buf> CapacityAndAssigned for SendStream<B> {
+@@ -227,7 +484,11 @@ impl<B: Buf> CapacityAndAssigned for SendStream<B> {
  /// any `Timer`: a `reset` that silently does nothing would leave an elapsed
  /// sleep `Ready` forever.
  pub(crate) struct WriteTimeout {
@@ -312,7 +314,7 @@ index 0aef9ed..d63b849 100644
      timer: crate::common::time::Time,
      sleep: Option<Pin<Box<dyn crate::rt::Sleep>>>,
      stalled_since: Option<std::time::Instant>,
-@@ -240,17 +499,42 @@ impl WriteTimeout {
+@@ -240,17 +501,42 @@ impl WriteTimeout {
          timer: crate::common::time::Time,
      ) -> Self {
          WriteTimeout {
@@ -357,7 +359,7 @@ index 0aef9ed..d63b849 100644
          let since = *self.stalled_since.get_or_insert_with(|| self.timer.now());
          // A bound too large to represent never fires.
          let Some(deadline) = since.checked_add(timeout) else {
-@@ -277,6 +561,22 @@ impl WriteTimeout {
+@@ -277,6 +563,22 @@ impl WriteTimeout {
          false
      }
  
@@ -380,7 +382,7 @@ index 0aef9ed..d63b849 100644
      /// A chunk was handed to h2: the stall, if any, is over.
      fn progressed(&mut self) {
          self.stalled_since = None;
-@@ -293,6 +593,8 @@ where
+@@ -293,6 +595,8 @@ where
              data_done: false,
              pending_data: None,
              write_timeout: None,
@@ -389,7 +391,7 @@ index 0aef9ed..d63b849 100644
              coalesce: None,
              stream,
          }
-@@ -313,8 +615,13 @@ where
+@@ -313,8 +617,13 @@ where
      }
  
      /// FERRUM PATCH 004: bound how long a polled chunk may wait to be written.
@@ -404,7 +406,7 @@ index 0aef9ed..d63b849 100644
          self.write_timeout = Some(write_timeout);
          self
      }
-@@ -347,6 +654,47 @@ where
+@@ -347,6 +656,47 @@ where
                  return Poll::Ready(Err(crate::Error::new_body_write(::h2::Error::from(reason))));
              }
  
@@ -452,7 +454,7 @@ index 0aef9ed..d63b849 100644
              // FERRUM PATCH 002: a ready chunk must make progress with every
              // legal peer window. Waiting for a fixed minimum can deadlock when
              // the peer advertises a smaller stream window or only one byte of
-@@ -367,8 +715,13 @@ where
+@@ -367,8 +717,13 @@ where
                      // is too small for a useful frame and the bounded wait
                      // for more is still running.
                      if capacity > 0 {
@@ -467,7 +469,7 @@ index 0aef9ed..d63b849 100644
                              && capacity < chunk.remaining()
                              && assigned >= chunk.remaining();
                          if covered
-@@ -385,13 +738,152 @@ where
+@@ -385,13 +740,170 @@ where
                              // written is a write stall; bound it.
                              if capacity == 0 {
                                  if let Some(write_timeout) = me.write_timeout.as_mut() {
@@ -585,6 +587,24 @@ index 0aef9ed..d63b849 100644
 +                                                    }
 +                                                },
 +                                            ) {
++                                                // If a peer reset landed before
++                                                // the lock, surface its reason
++                                                // immediately instead of parking.
++                                                if let Poll::Ready(reason) = me
++                                                    .body_tx
++                                                    .poll_reset(cx)
++                                                    .map_err(crate::Error::new_body_write)?
++                                                {
++                                                    debug!(
++                                                        "stream received RST_STREAM: {:?}",
++                                                        reason
++                                                    );
++                                                    return Poll::Ready(Err(
++                                                        crate::Error::new_body_write(
++                                                            ::h2::Error::from(reason),
++                                                        ),
++                                                    ));
++                                                }
 +                                                (capacity, assigned) =
 +                                                    me.body_tx.capacity_and_assigned();
 +                                                let (after_buffered, after_total_assigned) =
@@ -607,8 +627,8 @@ index 0aef9ed..d63b849 100644
 +                                                    && (assigned > 0 || after_total_assigned > 0)
 +                                                {
 +                                                    write_timeout.keep_awake(cx);
-+                                                } else {
-+                                                    let _ = write_timeout.poll_stalled(cx);
++                                                } else if write_timeout.poll_stalled(cx) {
++                                                    cx.waker().wake_by_ref();
 +                                                }
 +                                                *me.pending_data = Some((chunk, is_eos));
 +                                                return Poll::Pending;
@@ -627,7 +647,7 @@ index 0aef9ed..d63b849 100644
                                      }
                                  }
                              }
-@@ -418,8 +910,14 @@ where
+@@ -418,8 +930,14 @@ where
                      coalesce.release();
                      if !covered && capacity > 0 && chunk.remaining() > capacity {
                          let head = chunk.copy_to_bytes(capacity);
@@ -643,7 +663,7 @@ index 0aef9ed..d63b849 100644
                              .map_err(crate::Error::new_body_write)?;
                          if let Some(write_timeout) = me.write_timeout.as_mut() {
                              write_timeout.progressed();
-@@ -428,13 +926,30 @@ where
+@@ -428,13 +946,30 @@ where
                          continue;
                      }
                  }
@@ -675,7 +695,7 @@ index 0aef9ed..d63b849 100644
                      return Poll::Ready(Ok(()));
                  }
                  continue;
-@@ -442,8 +957,37 @@ where
+@@ -442,8 +977,37 @@ where
  
              // Hyper 1.10: poll the body before reserving capacity. An idle
              // body must not pin connection window needed by another stream.
@@ -715,7 +735,7 @@ index 0aef9ed..d63b849 100644
                      if frame.is_data() {
                          let chunk = frame.into_data().unwrap_or_else(|_| unreachable!());
                          let is_eos = me.stream.is_end_stream();
-@@ -464,18 +1008,41 @@ where
+@@ -464,18 +1028,41 @@ where
                          me.body_tx
                              .send_trailers(frame.into_trailers().unwrap_or_else(|_| unreachable!()))
                              .map_err(crate::Error::new_body_write)?;
@@ -760,7 +780,7 @@ index 0aef9ed..d63b849 100644
                  }
              }
          }
-@@ -515,6 +1082,9 @@ enum SendBuf<B> {
+@@ -515,6 +1102,9 @@ enum SendBuf<B> {
      // FERRUM PATCH 005: the leading part of a chunk split at the assigned
      // capacity.
      Bytes(Bytes),
@@ -770,7 +790,7 @@ index 0aef9ed..d63b849 100644
  }
  
  impl<B: Buf> Buf for SendBuf<B> {
-@@ -525,6 +1095,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -525,6 +1115,8 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref c) => Buf::remaining(c),
              Self::None => 0,
              Self::Bytes(ref b) => b.remaining(),
@@ -779,7 +799,7 @@ index 0aef9ed..d63b849 100644
          }
      }
  
-@@ -535,6 +1107,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -535,6 +1127,8 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref c) => c.chunk(),
              Self::None => &[],
              Self::Bytes(ref b) => b.chunk(),
@@ -788,7 +808,7 @@ index 0aef9ed..d63b849 100644
          }
      }
  
-@@ -545,6 +1119,22 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -545,6 +1139,22 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref mut c) => c.advance(cnt),
              Self::None => {}
              Self::Bytes(ref mut b) => b.advance(cnt),
@@ -811,7 +831,7 @@ index 0aef9ed..d63b849 100644
          }
      }
  
-@@ -554,6 +1144,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -554,6 +1164,8 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref c) => c.chunks_vectored(dst),
              Self::None => 0,
              Self::Bytes(ref b) => b.chunks_vectored(dst),

@@ -290,8 +290,8 @@ fn poll_queued_write_timeout<B: Buf>(
         }
         // Atomically recheck `buffered >= *last_buffered && buffered > 0 && assigned == 0`
         // and issue `RST_STREAM(CANCEL)` under the `h2` streams lock so a
-        // concurrent `WINDOW_UPDATE` or partial drain can never lose to the
-        // timeout.
+        // concurrent `WINDOW_UPDATE`, partial drain, or peer reset can never
+        // lose to the timeout.
         if body_tx.reset_if_queued_stalled(h2::Reason::CANCEL, *last_buffered) {
             return QueuedWritePoll::TimedOut;
         }
@@ -305,8 +305,10 @@ fn poll_queued_write_timeout<B: Buf>(
         }
         if after_assigned > 0 {
             write_timeout.keep_awake(cx);
-        } else {
-            let _ = write_timeout.poll_stalled(cx);
+        } else if write_timeout.poll_stalled(cx) {
+            // Immediate expiry (e.g., zero-duration bound) or peer reset:
+            // schedule a repoll so the task never parks without a wakeup.
+            cx.waker().wake_by_ref();
         }
         return QueuedWritePoll::Waiting;
     }
@@ -845,6 +847,24 @@ where
                                                     }
                                                 },
                                             ) {
+                                                // If a peer reset landed before
+                                                // the lock, surface its reason
+                                                // immediately instead of parking.
+                                                if let Poll::Ready(reason) = me
+                                                    .body_tx
+                                                    .poll_reset(cx)
+                                                    .map_err(crate::Error::new_body_write)?
+                                                {
+                                                    debug!(
+                                                        "stream received RST_STREAM: {:?}",
+                                                        reason
+                                                    );
+                                                    return Poll::Ready(Err(
+                                                        crate::Error::new_body_write(
+                                                            ::h2::Error::from(reason),
+                                                        ),
+                                                    ));
+                                                }
                                                 (capacity, assigned) =
                                                     me.body_tx.capacity_and_assigned();
                                                 let (after_buffered, after_total_assigned) =
@@ -867,8 +887,8 @@ where
                                                     && (assigned > 0 || after_total_assigned > 0)
                                                 {
                                                     write_timeout.keep_awake(cx);
-                                                } else {
-                                                    let _ = write_timeout.poll_stalled(cx);
+                                                } else if write_timeout.poll_stalled(cx) {
+                                                    cx.waker().wake_by_ref();
                                                 }
                                                 *me.pending_data = Some((chunk, is_eos));
                                                 return Poll::Pending;

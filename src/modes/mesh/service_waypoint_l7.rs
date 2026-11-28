@@ -390,7 +390,14 @@ impl ServiceWaypointL7TargetIndex {
             .and_then(|inner| inner.strip_suffix(']'))
             .unwrap_or(host);
         if let Ok(address) = bare.parse::<IpAddr>() {
-            let key = (address.to_canonical(), port);
+            let canonical = address.to_canonical();
+            // ServiceWaypoint loopback CONNECT authorities must always fail
+            // closed through the relay destination guard, never receiving a
+            // `200` L7 tunnel even if a bound Service lists a loopback IP.
+            if canonical.is_loopback() {
+                return ServiceWaypointConnectMode::NotL7Target;
+            }
+            let key = (canonical, port);
             return self
                 .by_address
                 .get(&key)

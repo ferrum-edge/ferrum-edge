@@ -1469,6 +1469,9 @@ impl<B> StreamRef<B> {
         let me = &mut *me;
 
         let mut stream = me.store.resolve(self.opaque.key);
+        if stream.state.is_reset() || stream.state.is_closed() {
+            return false;
+        }
         let (capacity, unclaimed_assigned) = me.actions.send.capacity_and_assigned(&mut stream);
         let (buffered, total_assigned) = me.actions.send.queued_send_state(&mut stream);
         if capacity > 0
@@ -1502,6 +1505,9 @@ impl<B> StreamRef<B> {
         let me = &mut *me;
 
         let mut stream = me.store.resolve(self.opaque.key);
+        if stream.state.is_reset() || stream.state.is_closed() {
+            return false;
+        }
         let (buffered, assigned) = me.actions.send.queued_send_state(&mut stream);
         if buffered == 0 || assigned > 0 || buffered < expected_buffered {
             return false;

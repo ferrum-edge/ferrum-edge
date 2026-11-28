@@ -867,6 +867,71 @@ mod ferrum_assigned_capacity_tests {
         let _ = server.await;
     }
 
+    /// A peer reset that lands before the timeout acquires the streams lock
+    /// must not run `before_reset` or overwrite the peer's reset reason.
+    #[tokio::test]
+    async fn peer_reset_leaves_before_reset_hook_clear_and_preserves_reason() {
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let mut conn = crate::server::Builder::new()
+                .initial_window_size(0)
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                respond.send_reset(Reason::REFUSED_STREAM);
+            }
+            // Drive the connection so the RST_STREAM frame flushes to client.
+            while conn.accept().await.is_some() {}
+        });
+
+        let (mut client, mut conn) = crate::client::Builder::new()
+            .handshake::<_, Bytes>(client_io)
+            .await
+            .unwrap();
+        drive_until(&mut conn, || {
+            matches!(poll_ready_now(&mut client), Poll::Ready(Ok(())))
+        })
+        .await;
+        let request = http::Request::post("https://example.com/")
+            .body(())
+            .unwrap();
+        let mut stream = client.send_request(request, false).unwrap().1;
+        stream.reserve_capacity(1024);
+
+        let mut peer_reason = None;
+        drive_until(&mut conn, || {
+            match stream.poll_reset(&mut Context::from_waker(std::task::Waker::noop())) {
+                Poll::Ready(Ok(reason)) => {
+                    peer_reason = Some(reason);
+                    true
+                }
+                _ => false,
+            }
+        })
+        .await;
+        assert_eq!(peer_reason, Some(Reason::REFUSED_STREAM));
+
+        let mut hook_ran = false;
+        assert!(!stream.reset_if_no_capacity(Reason::CANCEL, false, None, || {
+            hook_ran = true;
+        }));
+        assert!(!hook_ran);
+        assert!(!stream.reset_if_queued_stalled(Reason::CANCEL, 0));
+        assert_eq!(
+            match stream.poll_reset(&mut Context::from_waker(std::task::Waker::noop())) {
+                Poll::Ready(Ok(r)) => Some(r),
+                _ => None,
+            },
+            Some(Reason::REFUSED_STREAM)
+        );
+
+        drop(stream);
+        drop(client);
+        drop(conn);
+        let _ = server.await;
+    }
+
     fn poll_ready_now<B: Buf>(
         client: &mut crate::client::SendRequest<B>,
     ) -> Poll<Result<(), crate::Error>> {
