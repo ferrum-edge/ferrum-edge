@@ -2993,15 +2993,23 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
             .proxies
             .iter()
             .find(|p| p.namespace == WAYPOINT_NAMESPACE && p.id.contains("ratings-to-orders"))
-            .expect(
-                "legacy-only RequestAuthentication must not refuse the granted route as divergent",
-            );
+            .expect("granted route materializes");
         assert!(
-            !granted_proxy
-                .plugins
-                .iter()
-                .any(|plugin_id| plugin_id.contains("jwt")),
+            !granted_proxy.plugins.iter().any(|assoc| {
+                assoc.plugin_config_id.starts_with(
+                    ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_DESTINATION_PLUGIN_ID_PREFIX,
+                ) || assoc.plugin_config_id == ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_PLUGIN_ID
+            }),
             "legacy-only RequestAuthentication must not attach to the granted route"
+        );
+        assert!(
+            !bound_prepared.plugin_configs.iter().any(|plugin| {
+                plugin.id == ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_REFUSED_PLUGIN_ID
+                    || plugin.id.starts_with(
+                        ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_REFUSED_PARTITION_ID_PREFIX,
+                    )
+            }),
+            "legacy-only RequestAuthentication must not emit a scoped 503 refusal trigger for the granted route"
         );
     }
 
@@ -3074,5 +3082,57 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
             .iter()
             .any(|p| p.namespace == TENANT_NAMESPACE && p.id == shared_proxy_id),
         "tenant route materializes once granted for its own proxy_namespace"
+    );
+
+    // 4. When two bound namespaces share the same bare `proxy_id` and ONLY one
+    //    route has a refused RequestAuthentication, the refusal trigger must
+    //    pin the refused route's namespace so the healthy namespace's route
+    //    is not refused too.
+    let mut colliding_ra_slice = dup_slice.clone();
+    colliding_ra_slice.request_authentications.push(
+        ferrum_edge::modes::mesh::config::MeshRequestAuthentication {
+            name: "refused-orders-jwt".to_string(),
+            namespace: TENANT_NAMESPACE.to_string(),
+            scope: PolicyScope::WorkloadSelector {
+                selector: ferrum_edge::modes::mesh::config::WorkloadSelector {
+                    labels: [("app".to_string(), "orders".to_string())]
+                        .into_iter()
+                        .collect(),
+                    namespace: Some(TENANT_NAMESPACE.to_string()),
+                },
+            },
+            jwt_rules: Vec::new(),
+            refused: true,
+        },
+    );
+    // Point the tenant colliding route at `orders` (which has the refused RA),
+    // while the default colliding route still targets `payments/billing` (no refused RA).
+    let tenant_colliding = colliding_ra_slice
+        .http_routes
+        .proxies
+        .iter_mut()
+        .find(|p| {
+            p.get("namespace").and_then(serde_json::Value::as_str) == Some(TENANT_NAMESPACE)
+                && p.get("id").and_then(serde_json::Value::as_str) == Some(shared_proxy_id.as_str())
+        })
+        .expect("tenant colliding proxy");
+    tenant_colliding["backend_host"] = serde_json::json!(host("orders", TENANT_NAMESPACE));
+    tenant_colliding["backend_port"] = serde_json::json!(8080);
+    let colliding_ra_prepared =
+        prepare_gateway_config_from_mesh_slice(&colliding_ra_slice, &runtime)
+            .expect("colliding proxy_id with one-namespace refused RA materializes");
+    let refusal = colliding_ra_prepared
+        .plugin_configs
+        .iter()
+        .find(|p| p.id == ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_REFUSED_PLUGIN_ID)
+        .expect("scoped RequestAuthentication refusal plugin emitted");
+    let trigger_json = serde_json::to_string(&refusal.trigger).expect("serialize trigger");
+    assert!(
+        trigger_json.contains(TENANT_NAMESPACE) && trigger_json.contains(&shared_proxy_id),
+        "refusal trigger must pin tenant namespace for colliding proxy_id: {trigger_json}"
+    );
+    assert!(
+        !trigger_json.contains(WAYPOINT_NAMESPACE),
+        "refusal trigger must not spill onto the healthy default namespace: {trigger_json}"
     );
 }

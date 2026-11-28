@@ -2903,8 +2903,9 @@ async fn inner_websocket_upgrade_is_refused_405_and_keeps_fence_and_permit_live(
         "inner HTTP/1.1 WebSocket upgrade must be rejected with 405"
     );
     // Checked after the first inner response so `serve_tunnel` is guaranteed to
-    // have entered and incremented the active gauge.
-    assert_eq!(l7_tunnels_active(), 1);
+    // have entered and incremented the active gauge (`>= 1` because the metric
+    // is process-wide under parallel `cargo test`).
+    assert!(l7_tunnels_active() >= 1);
 
     let nested_connect = Request::builder()
         .method(Method::CONNECT)
@@ -2924,10 +2925,9 @@ async fn inner_websocket_upgrade_is_refused_405_and_keeps_fence_and_permit_live(
         1,
         "admission fence stays live after refused upgrade and nested CONNECT"
     );
-    assert_eq!(
-        l7_tunnels_active(),
-        1,
-        "active L7 tunnel gauge stays 1 after refused upgrade and nested CONNECT"
+    assert!(
+        l7_tunnels_active() >= 1,
+        "active L7 tunnel gauge stays live after refused upgrade and nested CONNECT"
     );
     // With `max_connections = 1`, a second outer HBONE CONNECT must be refused
     // 503, proving the first tunnel's real semaphore permit is still held.

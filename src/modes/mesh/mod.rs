@@ -20684,26 +20684,69 @@ fn scope_request_auth_refusal_to_inbound_routes(
             &runtime.namespace,
         );
     }
-    // Destination leaves name route ids only: one node per 64 routes keeps a
-    // large refusal inside the trigger budget, so it is not pushed into the
-    // unscoped fallback that would refuse healthy destinations too. Route ids
-    // are namespace-qualified by construction; a cross-namespace id collision
-    // can only widen the refusal.
-    let mut destination_ids: Vec<&str> = refused_destination_routes
-        .iter()
-        .map(|(_, id)| id.as_str())
-        .collect();
-    destination_ids.sort_unstable();
-    destination_ids.dedup();
-    leaves.extend(proxy_id_trigger_leaves(&destination_ids));
-    // One trigger holds at most `MAX_TRIGGER_LIST_LEN` leaves under an `any`,
-    // inside both the child and node budgets. Larger refusals are split across
-    // additional forced instances rather than pushed into the unscoped
+    // Preserve `(namespace, proxy_id)` disambiguation when a bare `proxy_id`
+    // appears in more than one namespace (e.g. colliding VirtualService names
+    // across bound namespaces on a ServiceWaypoint), while keeping unique ids
+    // in compact 1-node `proxy_id` leaves so large refusals stay inside the
+    // trigger budget.
+    let mut namespaces_by_id: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    for proxy in &config.proxies {
+        namespaces_by_id
+            .entry(proxy.id.as_str())
+            .or_default()
+            .insert(proxy.namespace.as_str());
+    }
+    let mut unique_destination_ids: Vec<&str> = Vec::new();
+    let mut colliding_destination_ids: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (namespace, id) in refused_destination_routes {
+        if namespaces_by_id
+            .get(id.as_str())
+            .is_none_or(|namespaces| namespaces.len() == 1)
+        {
+            unique_destination_ids.push(id.as_str());
+        } else {
+            colliding_destination_ids
+                .entry(namespace.as_str())
+                .or_default()
+                .push(id.as_str());
+        }
+    }
+    unique_destination_ids.sort_unstable();
+    unique_destination_ids.dedup();
+    leaves.extend(proxy_id_trigger_leaves(&unique_destination_ids));
+    for (namespace, mut ids) in colliding_destination_ids {
+        ids.sort_unstable();
+        ids.dedup();
+        leaves.extend(proxy_id_trigger_leaves(&ids).into_iter().map(|leaf| {
+            serde_json::json!({
+                "all": [{ "match": { "namespace": [namespace] } }, leaf]
+            })
+        }));
+    }
+    // One trigger holds at most `MAX_TRIGGER_LIST_LEN` leaves under an `any`
+    // and at most 128 total nodes (a plain `match` leaf costs 1 node; a
+    // namespace-pinned `all[match, match]` leaf costs 3). Split across
+    // additional forced instances rather than pushing into the unscoped
     // fallback, which would refuse healthy destinations too.
-    let partitions: Vec<Vec<serde_json::Value>> = leaves
-        .chunks(crate::config::plugin_trigger::MAX_TRIGGER_LIST_LEN)
-        .map(<[serde_json::Value]>::to_vec)
-        .collect();
+    const MAX_PARTITION_NODES: usize = 120;
+    let mut partitions: Vec<Vec<serde_json::Value>> = Vec::new();
+    let mut current: Vec<serde_json::Value> = Vec::new();
+    let mut current_nodes = 1usize; // outer `any`
+    for leaf in leaves {
+        let leaf_nodes = if leaf.get("all").is_some() { 3 } else { 1 };
+        if !current.is_empty()
+            && (current.len() >= crate::config::plugin_trigger::MAX_TRIGGER_LIST_LEN
+                || current_nodes + leaf_nodes > MAX_PARTITION_NODES)
+        {
+            partitions.push(std::mem::take(&mut current));
+            current_nodes = 1;
+        }
+        current.push(leaf);
+        current_nodes += leaf_nodes;
+    }
+    if !current.is_empty() {
+        partitions.push(current);
+    }
     for (partition_index, partition) in partitions.into_iter().enumerate() {
         let id = if partition_index == 0 {
             MESH_REQUEST_AUTH_REFUSED_PLUGIN_ID.to_string()
