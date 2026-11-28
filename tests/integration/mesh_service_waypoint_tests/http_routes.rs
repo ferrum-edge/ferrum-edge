@@ -3330,32 +3330,12 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
         }),
         "a carried route targeting unbacked ratings must be dropped rather than borrowing reviews"
     );
-    // Independently verify RequestAuthentication scoping cannot borrow `reviews`
-    // for an explicit unresolved route targeting `ratings:8080`: the refused-RA
-    // trigger must name ONLY `reviews`, never `ratings`.
-    let mut ra_stale_slice = stale_ref_slice.clone();
-    ra_stale_slice.http_routes.proxies.push(json!({
-        "id": "istio-vs-stale-ratings-probe",
-        "namespace": WAYPOINT_NAMESPACE,
-        "hosts": [host("ratings", WAYPOINT_NAMESPACE)],
-        "listen_path": "/",
-        "backend_host": host("ratings", WAYPOINT_NAMESPACE),
-        "backend_port": 8080,
-    }));
-    ra_stale_slice
-        .http_routes
-        .service_waypoint_attachments
-        .push(
-            ferrum_edge::modes::mesh::slice::MeshHttpRouteServiceAttachment {
-                proxy_namespace: WAYPOINT_NAMESPACE.to_string(),
-                proxy_id: "istio-vs-stale-ratings-probe".to_string(),
-                service_namespace: WAYPOINT_NAMESPACE.to_string(),
-                service_name: "ratings".to_string(),
-            },
-        );
-    let ra_stale_prepared = prepare_gateway_config_from_mesh_slice(&ra_stale_slice, &runtime)
-        .expect("stale-ref slice with explicit ratings probe materializes");
-    let stale_ra_refusal = ra_stale_prepared
+    // Independently verify RequestAuthentication destination-scope resolution
+    // (`node_waypoint_destination_scope_index`, used by
+    // `scope_request_auth_to_node_waypoint_destinations`) resolves `reviews`
+    // while leaving unbacked `ratings` unresolved (never borrowing `reviews`'s
+    // workload via the stale `WorkloadRef`).
+    let stale_ra_refusal = stale_ref_prepared
         .plugin_configs
         .iter()
         .find(|p| p.id == ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_REFUSED_PLUGIN_ID)
@@ -3370,24 +3350,58 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
         "RequestAuthentication refusal still targets reviews's own L7 route: {stale_ra_trigger}"
     );
     assert!(
-        !stale_ra_trigger.contains("istio-vs-stale-ratings-probe")
-            && !stale_ra_trigger.contains(&service_waypoint_l7_route_id(
+        !stale_ra_trigger.contains(&service_waypoint_l7_route_id(
+            WAYPOINT_NAMESPACE,
+            "ratings",
+            8080
+        )),
+        "RequestAuthentication refusal must NOT target unbacked ratings: {stale_ra_trigger}"
+    );
+    let authz_cfg = stale_ref_prepared
+        .plugin_configs
+        .iter()
+        .find(|p| p.id == "__mesh_authz")
+        .expect("__mesh_authz plugin config");
+    let scope_index = ferrum_edge::plugins::mesh::authz::node_waypoint_destination_scope_index(
+        &stale_ref_slice,
+        &authz_cfg.config,
+    )
+    .expect("destination scope index builds");
+    assert!(
+        scope_index
+            .scopes_for_target(
                 WAYPOINT_NAMESPACE,
-                "ratings",
+                None,
+                &host("reviews", WAYPOINT_NAMESPACE),
                 8080
-            )),
-        "RequestAuthentication scope lookup must NOT borrow reviews's workload for unbacked ratings: {stale_ra_trigger}"
+            )
+            .is_some_and(|scopes| !scopes.is_empty()),
+        "destination scope index must resolve reviews:8080 to reviews's workload"
+    );
+    assert!(
+        scope_index.target_requires_scope(
+            WAYPOINT_NAMESPACE,
+            None,
+            &host("ratings", WAYPOINT_NAMESPACE)
+        ),
+        "modeled Service ratings must require destination scope"
+    );
+    assert!(
+        scope_index
+            .scopes_for_target(
+                WAYPOINT_NAMESPACE,
+                None,
+                &host("ratings", WAYPOINT_NAMESPACE),
+                8080
+            )
+            .is_none(),
+        "RequestAuthentication / authz destination scope lookup must leave unbacked ratings unresolved instead of borrowing reviews"
     );
     // Independently verify AuthorizationPolicy scoping (`MeshAuthz`) cannot
     // borrow `reviews`'s workload for unbacked `ratings:8080`: evaluating an
     // inner ServiceWaypoint request with an explicit unresolved `ratings:8080`
     // destination must fail closed with `destination_scope_missing`, never
     // `deny-reviews-only`.
-    let authz_cfg = stale_ref_prepared
-        .plugin_configs
-        .iter()
-        .find(|p| p.id == "__mesh_authz")
-        .expect("__mesh_authz plugin config");
     let authz_plugin = ferrum_edge::plugins::mesh::authz::MeshAuthz::new(&authz_cfg.config)
         .expect("MeshAuthz builds");
     let mut ratings_probe_proxy = stale_ref_prepared
@@ -3404,10 +3418,8 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
         ferrum_edge::plugins::RequestContext::new("127.0.0.1".into(), "GET".into(), "/".into());
     ratings_ctx.mesh_direction = Some(MeshTrafficDirection::Inbound);
     ratings_ctx.peer_spiffe_id = Some(
-        ferrum_edge::identity::spiffe::SpiffeId::parse(
-            "spiffe://cluster.local/ns/default/sa/client",
-        )
-        .expect("valid SPIFFE ID"),
+        ferrum_edge::identity::spiffe::SpiffeId::new("spiffe://cluster.local/ns/default/sa/client")
+            .expect("valid SPIFFE ID"),
     );
     ratings_ctx.matched_proxy = Some(Arc::new(ratings_probe_proxy));
     ratings_ctx.service_waypoint_l7 = Some(Arc::new(

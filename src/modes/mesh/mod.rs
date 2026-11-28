@@ -2448,25 +2448,11 @@ fn service_waypoint_backing_workloads<'a>(
     backing
 }
 
-/// Materialize the default L7 surface of every HTTP-family port of a Service
-/// bound to this ServiceWaypoint (issue #7500), and return the records the
-/// router builds `ServiceWaypointL7TargetIndex` and the per-bound-Service
-/// route partitions from.
-///
-/// Per bound Service port: a default L7 upstream
-/// (`__mesh-sw-upstream-{ns}-{svc}-{port}`, named by the Service FQDN so
-/// DestinationRules apply, joined to the per-port owner map) holding the
-/// Service's local-cluster backing workloads, and a default L7 route
-/// (`__mesh-sw-service-{ns}-{svc}-{port}`) used when no carried VirtualService
-/// route matches. The carried routes are rebound onto these upstreams by
-/// `bind_carried_http_routes_to_node_waypoint_transport`.
-///
-/// Fail closed exactly like the inbound relay inventory
-/// (`service_waypoint_backing_workloads`): nothing unless this runtime's exact
-/// waypoint identity matches the slice and the slice carries bound-Service
-/// evidence; only the bound Services the slice still models; only backing
-/// workloads the Service's `workloads[]` authorizes and that are attached to
-/// it; never a remote-cluster workload (no plaintext cross-cluster pod dial).
+/// Build the local-cluster L7 targets and backing `(ip, app_port)` endpoints
+/// for one Service HTTP-family port on a ServiceWaypoint (issues #7500, #7501).
+/// Shared by `materialize_service_waypoint_l7_routes` (bound Services) and
+/// `materialize_cross_namespace_destination_sources` (ReferenceGrant-authorized
+/// cross-namespace route destinations).
 ///
 /// Transport per backing workload: a workload with `node_waypoint` metadata is
 /// dialed over HBONE to its node's terminator with that SVID pinned; a Ferrum
@@ -2474,19 +2460,8 @@ fn service_waypoint_backing_workloads<'a>(
 /// HTTP/2 to its `:15006` (or the configured egress mTLS port) with its SVID
 /// pinned and the Service authority and port stamped; any other workload over
 /// HBONE to its own `:15008` (or the configured egress HBONE port) with its
-/// SVID pinned. Only the explicit no-identity development
-/// posture keeps the plaintext target shape. A port whose workloads resolve no
-/// target (a named `targetPort` that does not resolve, say) materializes
-/// nothing and is not an L7 target.
-///
-/// These routes are never in the shared route tiers and never admitted by
-/// `mesh_route_admitted_for_direction`, so the HBONE `:15008` listener keeps
-/// its L4 relay behavior until HTTP termination inside the tunnel lands
-/// Build the local-cluster L7 targets and backing `(ip, app_port)` endpoints
-/// for one Service HTTP-family port on a ServiceWaypoint (issues #7500, #7501).
-/// Shared by `materialize_service_waypoint_l7_routes` (bound Services) and
-/// `materialize_cross_namespace_destination_sources` (ReferenceGrant-authorized
-/// cross-namespace route destinations).
+/// SVID pinned. Only the explicit no-identity development posture keeps the
+/// plaintext target shape.
 fn build_service_waypoint_l7_targets(
     runtime: &MeshRuntimeConfig,
     service: &crate::modes::mesh::config::MeshService,
@@ -2575,7 +2550,35 @@ fn build_service_waypoint_l7_targets(
     (targets, backing_endpoints)
 }
 
-/// (issue #7501).
+/// Materialize the default L7 surface of every HTTP-family port of a Service
+/// bound to this ServiceWaypoint (issues #7500, #7501), and return the records
+/// the router builds `ServiceWaypointL7TargetIndex` and the per-bound-Service
+/// route partitions from.
+///
+/// Per bound Service HTTP-family port:
+/// - When local-cluster backing workloads resolve a target, materializes a
+///   default L7 upstream (`__mesh-sw-upstream-{ns}-{svc}-{port}`, named by the
+///   Service FQDN so DestinationRules apply) and a default L7 route
+///   (`__mesh-sw-service-{ns}-{svc}-{port}`) used when no carried
+///   VirtualService route matches.
+/// - When no local-cluster backing workload resolves a target (e.g., an
+///   unbacked frontend Service whose traffic is directed by a carried
+///   VirtualService, or a named `targetPort` that does not resolve), still
+///   registers an unbacked L7 partition (with no default upstream or default
+///   route) so the HBONE `:15008` listener terminates CONNECT at L7 against
+///   that Service's carried routes (or refuses fail closed if none match)
+///   rather than falling through to L4 relay.
+///
+/// Fail closed exactly like the inbound relay inventory
+/// (`service_waypoint_backing_workloads`): nothing unless this runtime's exact
+/// waypoint identity matches the slice and the slice carries bound-Service
+/// evidence; only the bound Services the slice still models; only backing
+/// workloads the Service's `workloads[]` authorizes and that are attached to
+/// it; never a remote-cluster workload (no plaintext cross-cluster pod dial).
+///
+/// These routes are never in the shared route tiers and never admitted by
+/// `mesh_route_admitted_for_direction`; inner requests of an L7-terminated
+/// HBONE tunnel resolve exclusively inside their bound Service's partition.
 fn materialize_service_waypoint_l7_routes(
     config: &mut GatewayConfig,
     runtime: &MeshRuntimeConfig,

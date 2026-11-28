@@ -28,6 +28,8 @@ pub(super) fn pair<B>(
                 tx,
                 error_rx,
                 reset_tx: Some(reset_tx),
+                flush_rx: None,
+                flushed: true,
             },
             recv_stream,
             ping,
@@ -43,6 +45,11 @@ pub(super) fn pair<B>(
     )
 }
 
+enum SendItem {
+    Data(Cursor<Box<[u8]>>),
+    Flush(oneshot::Sender<()>),
+}
+
 pub(crate) struct H2Upgraded {
     ping: Recorder,
     send_stream: UpgradedSendStreamBridge,
@@ -51,9 +58,11 @@ pub(crate) struct H2Upgraded {
 }
 
 struct UpgradedSendStreamBridge {
-    tx: mpsc::Sender<Cursor<Box<[u8]>>>,
+    tx: mpsc::Sender<SendItem>,
     error_rx: oneshot::Receiver<crate::Error>,
     reset_tx: Option<oneshot::Sender<Reason>>,
+    flush_rx: Option<oneshot::Receiver<()>>,
+    flushed: bool,
 }
 
 pin_project! {
@@ -62,7 +71,7 @@ pin_project! {
         #[pin]
         h2_tx: SendStream<SendBuf<B>>,
         #[pin]
-        rx: mpsc::Receiver<Cursor<Box<[u8]>>>,
+        rx: mpsc::Receiver<SendItem>,
         pending_chunk: Option<Cursor<Box<[u8]>>>,
         error_tx: Option<oneshot::Sender<crate::Error>>,
         reset_rx: Option<oneshot::Receiver<Reason>>,
@@ -114,15 +123,31 @@ where
                 Poll::Pending => (),
             }
 
-            // Pull at most one chunk when nothing is pending; if the channel
-            // closed cleanly, emit a zero-length END_STREAM immediately (which
-            // needs no flow-control window).
+            // Pull at most one chunk when nothing is pending; if a flush
+            // barrier arrives while `pending_chunk` is `None`, all earlier
+            // chunks have been handed to `h2_tx.send_data`. If the channel
+            // closed, recheck `reset_rx` before emitting a clean `END_STREAM`
+            // so a local reset queued right before drop never loses to EOF.
             if me.pending_chunk.is_none() {
                 match me.rx.as_mut().poll_next(cx) {
-                    Poll::Ready(Some(cursor)) => {
+                    Poll::Ready(Some(SendItem::Data(cursor))) => {
                         *me.pending_chunk = Some(cursor);
                     }
+                    Poll::Ready(Some(SendItem::Flush(flush_tx))) => {
+                        let _ = flush_tx.send(());
+                        continue;
+                    }
                     Poll::Ready(None) => {
+                        if let Some(reset_rx) = me.reset_rx.as_mut() {
+                            match Pin::new(reset_rx).poll(cx) {
+                                Poll::Ready(Ok(reason)) => {
+                                    me.h2_tx.send_reset(reason);
+                                    return Poll::Ready(Ok(()));
+                                }
+                                Poll::Ready(Err(_canceled)) => *me.reset_rx = None,
+                                Poll::Pending => (),
+                            }
+                        }
                         me.h2_tx
                             .send_data(SendBuf::None, true)
                             .map_err(crate::Error::new_body_write)?;
@@ -287,8 +312,12 @@ impl Write for H2Upgraded {
         }
 
         let n = buf.len();
-        match self.send_stream.tx.start_send(Cursor::new(buf.into())) {
-            Ok(()) => Poll::Ready(Ok(n)),
+        match self.send_stream.tx.start_send(SendItem::Data(Cursor::new(buf.into()))) {
+            Ok(()) => {
+                self.send_stream.flushed = false;
+                self.send_stream.flush_rx = None;
+                Poll::Ready(Ok(n))
+            }
             Err(_task_dropped) => {
                 // if the task dropped, check if there was an error
                 // otherwise i guess its a broken pipe
@@ -307,11 +336,51 @@ impl Write for H2Upgraded {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
-        match self.send_stream.tx.poll_ready(cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(_task_dropped)) => {
-                // if the task dropped, check if there was an error
-                // otherwise it was a clean close
+        if self.send_stream.flushed {
+            return Poll::Ready(Ok(()));
+        }
+        if self.send_stream.flush_rx.is_none() {
+            match self.send_stream.tx.poll_ready(cx) {
+                Poll::Ready(Ok(())) => {
+                    let (flush_tx, flush_rx) = oneshot::channel();
+                    match self.send_stream.tx.start_send(SendItem::Flush(flush_tx)) {
+                        Ok(()) => {
+                            self.send_stream.flush_rx = Some(flush_rx);
+                        }
+                        Err(_task_dropped) => {
+                            return match Pin::new(&mut self.send_stream.error_rx).poll(cx) {
+                                Poll::Ready(Ok(reason)) => Poll::Ready(Err(io_error(reason))),
+                                Poll::Ready(Err(_task_dropped)) => Poll::Ready(Ok(())),
+                                Poll::Pending => Poll::Pending,
+                            };
+                        }
+                    }
+                }
+                Poll::Ready(Err(_task_dropped)) => {
+                    // if the task dropped, check if there was an error
+                    // otherwise it was a clean close
+                    return match Pin::new(&mut self.send_stream.error_rx).poll(cx) {
+                        Poll::Ready(Ok(reason)) => Poll::Ready(Err(io_error(reason))),
+                        Poll::Ready(Err(_task_dropped)) => Poll::Ready(Ok(())),
+                        Poll::Pending => Poll::Pending,
+                    };
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let flush_rx = self
+            .send_stream
+            .flush_rx
+            .as_mut()
+            .expect("flush_rx populated above");
+        match Pin::new(flush_rx).poll(cx) {
+            Poll::Ready(Ok(())) => {
+                self.send_stream.flush_rx = None;
+                self.send_stream.flushed = true;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(_canceled)) => {
+                self.send_stream.flush_rx = None;
                 match Pin::new(&mut self.send_stream.error_rx).poll(cx) {
                     Poll::Ready(Ok(reason)) => Poll::Ready(Err(io_error(reason))),
                     Poll::Ready(Err(_task_dropped)) => Poll::Ready(Ok(())),
@@ -514,5 +583,75 @@ mod ferrum_connect_error_reset_tests {
             next_data(&mut client_body).await.is_none(),
             "the completed shutdown already sent END_STREAM"
         );
+    }
+
+    #[tokio::test]
+    async fn poll_flush_waits_for_h2_flow_control_capacity() {
+        let (mut upgraded, mut client_body, _client_send) = connect_stream().await;
+        // Larger than the default 65,535-byte H2 initial stream window, so the
+        // tail stays pending in `UpgradedSendStreamTask` until credit arrives.
+        let payload = vec![b'a'; 80 * 1024];
+        let n = poll_fn(|cx| Pin::new(&mut upgraded).poll_write(cx, &payload))
+            .await
+            .expect("initial write queues chunk");
+        assert_eq!(n, payload.len());
+
+        let flush_res = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            poll_fn(|cx| Pin::new(&mut upgraded).poll_flush(cx)),
+        )
+        .await;
+        assert!(
+            flush_res.is_err(),
+            "poll_flush must stay pending while pending_chunk waits for H2 window"
+        );
+
+        let mut received = 0usize;
+        let flush_task = tokio::spawn(async move {
+            poll_fn(|cx| Pin::new(&mut upgraded).poll_flush(cx))
+                .await
+                .expect("flush finishes once client grants flow-control credit");
+            drop(upgraded);
+        });
+        while let Some(chunk) = next_data(&mut client_body).await {
+            let chunk = chunk.expect("DATA chunk");
+            received += chunk.len();
+            client_body
+                .flow_control()
+                .release_capacity(chunk.len())
+                .expect("release capacity");
+        }
+        flush_task.await.expect("flush task completed");
+        assert_eq!(received, payload.len());
+    }
+
+    #[tokio::test]
+    async fn reset_wins_over_eof_when_stalled_at_zero_window() {
+        let (mut upgraded, mut client_body, _client_send) = connect_stream().await;
+        let payload = vec![b'b'; 80 * 1024];
+        let n = poll_fn(|cx| Pin::new(&mut upgraded).poll_write(cx, &payload))
+            .await
+            .expect("initial write queues chunk");
+        assert_eq!(n, payload.len());
+
+        // Queue a local reset and immediately drop the writer without granting
+        // any additional flow-control credit.
+        assert!(upgraded.reset_with_connect_error());
+        drop(upgraded);
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match client_body.data().await {
+                    None => panic!("stream ended with END_STREAM instead of CONNECT_ERROR"),
+                    Some(Ok(_chunk)) => {
+                        // Deliberately do NOT release flow-control capacity.
+                    }
+                    Some(Err(err)) => return err,
+                }
+            }
+        })
+        .await
+        .expect("CONNECT_ERROR arrives without granting flow-control credit");
+        assert_eq!(err.reason(), Some(Reason::CONNECT_ERROR));
     }
 }

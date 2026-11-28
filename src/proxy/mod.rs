@@ -38560,10 +38560,42 @@ async fn handle_proxy_request_inner(
                 .route_table
                 .service_waypoint_l7_routes()
                 .partition(&service_waypoint.target);
-            // Validate BOTH the `Host` header AND any explicit request-URI
-            // authority (including on HTTP/1.0, which skips the earlier
-            // Host/authority consistency check): both host and optional port
-            // must be well-formed and admitted by this tunnel's partition.
+            // Validate BOTH any explicit `Host` header (directly from
+            // `req.headers()`, so non-ASCII/undecodable or duplicate `Host`
+            // headers cannot fall through `raw_header_get` onto an HTTP/1.0
+            // absolute-form URI) AND any explicit request-URI authority: both
+            // host and optional port must be well-formed and admitted by this
+            // tunnel's partition.
+            let host_header_refused = |partition: &crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7RoutePartition| {
+                let mut seen = false;
+                for value in req.headers().get_all(hyper::header::HOST) {
+                    if seen {
+                        return true;
+                    }
+                    seen = true;
+                    let Ok(raw) = value.to_str() else {
+                        return true;
+                    };
+                    let Some((hdr_host, hdr_port_str)) = split_request_authority(raw) else {
+                        return true;
+                    };
+                    let normalized_hdr_host = normalize_authority_host(hdr_host);
+                    if normalized_hdr_host.is_empty() {
+                        return true;
+                    }
+                    let hdr_port = match hdr_port_str {
+                        Some(p) => match p.parse::<u16>() {
+                            Ok(port) => Some(port),
+                            Err(_) => return true,
+                        },
+                        None => None,
+                    };
+                    if !partition.admits_request_host(Some(normalized_hdr_host.as_str()), hdr_port) {
+                        return true;
+                    }
+                }
+                false
+            };
             let uri_authority_refused = |partition: &crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7RoutePartition| {
                 let Some(authority) = req.uri().authority() else {
                     return false;
@@ -38592,6 +38624,7 @@ async fn handle_proxy_request_inner(
                 )),
                 Some(partition)
                     if !partition.admits_request_host(request_host.as_deref(), authority_port)
+                        || host_header_refused(partition)
                         || uri_authority_refused(partition) =>
                 {
                     Some((

@@ -2573,7 +2573,13 @@ impl MetricsRegistry {
             .or_insert_with(|| TimestampedCounter::new(self.epoch))
             .increment(self.epoch);
 
-        self.maybe_invalidate_cache();
+        // Fence revocations are security-sensitive control-plane events;
+        // invalidate any populated render cache immediately (at most one store
+        // per sweep since subsequent revocations observe `None`) so `/metrics`
+        // never hides a revocation behind the 5 s render cache TTL.
+        if self.render_cache.load().is_some() {
+            self.render_cache.store(Arc::new(None));
+        }
     }
 
     /// Record one inner-application-connection pool event inside a fenced

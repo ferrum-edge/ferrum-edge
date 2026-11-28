@@ -1478,7 +1478,8 @@ impl<T> NamespacedUpstreamMap<T> {
 /// (`crate::modes::mesh`) builds the same index so both decide "which
 /// workloads does this route reach" identically.
 #[derive(Default)]
-pub(crate) struct DestinationPolicyScopeIndex {
+#[doc(hidden)]
+pub struct DestinationPolicyScopeIndex {
     by_upstream: NamespacedUpstreamMap<Vec<crate::modes::mesh::runtime::PolicyScopeCache>>,
     by_backend: HashMap<DestinationBackendKey, Vec<crate::modes::mesh::runtime::PolicyScopeCache>>,
     by_namespaced_backend: HashMap<
@@ -1507,7 +1508,8 @@ impl DestinationPolicyScopeIndex {
     /// the upstream index alone, and a direct backend by its qualified alias
     /// first, then by its name in `namespace`. `None` means the target is not
     /// a modeled destination (or not fully resolvable).
-    pub(crate) fn scopes_for_target(
+    #[doc(hidden)]
+    pub fn scopes_for_target(
         &self,
         namespace: &str,
         upstream_id: Option<&str>,
@@ -1537,7 +1539,8 @@ impl DestinationPolicyScopeIndex {
     /// scope means "unresolved" rather than "not a mesh workload". Mirrors
     /// `MeshAuthz::proxy_requires_destination_scope` for an index built with
     /// route-upstream metadata.
-    pub(crate) fn target_requires_scope(
+    #[doc(hidden)]
+    pub fn target_requires_scope(
         &self,
         namespace: &str,
         upstream_id: Option<&str>,
@@ -1567,7 +1570,8 @@ impl DestinationPolicyScopeIndex {
 /// Build the NodeWaypoint destination scope index from the same config keys
 /// the `mesh_authz` instance reads (`cluster_domain`, `cluster_domains`,
 /// `node_waypoint_route_upstreams`).
-pub(crate) fn node_waypoint_destination_scope_index(
+#[doc(hidden)]
+pub fn node_waypoint_destination_scope_index(
     slice: &MeshSlice,
     config: &Value,
 ) -> Result<DestinationPolicyScopeIndex, String> {

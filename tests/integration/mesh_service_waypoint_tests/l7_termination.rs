@@ -857,6 +857,25 @@ async fn assert_reset_with_connect_error(recv: &mut h2::RecvStream) {
     assert_eq!(error.reason(), Some(h2::Reason::CONNECT_ERROR));
 }
 
+/// Like [`assert_reset_with_connect_error`], but deliberately withholds all
+/// HTTP/2 flow-control credit while draining buffered DATA frames so a stalled
+/// outer stream must deliver `RST_STREAM(CONNECT_ERROR)` at zero window.
+async fn assert_reset_with_connect_error_without_credit(recv: &mut h2::RecvStream) {
+    let error = tokio::time::timeout(DEADLINE, async {
+        loop {
+            match recv.data().await {
+                None => return None,
+                Some(Err(error)) => return Some(error),
+                Some(Ok(_chunk)) => {}
+            }
+        }
+    })
+    .await
+    .expect("the tunnel ends toward the peer without additional credit")
+    .expect("the tunnel is reset, not ended with END_STREAM");
+    assert_eq!(error.reason(), Some(h2::Reason::CONNECT_ERROR));
+}
+
 async fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
     tokio::time::timeout(DEADLINE, async {
         while !condition() {
@@ -3301,13 +3320,76 @@ async fn stalled_outer_h2_stream_triggers_client_write_stall_and_releases_permit
         "client write stall teardown and permit release",
     )
     .await;
-    assert_reset_with_connect_error(&mut stalled_recv).await;
+    assert_reset_with_connect_error_without_credit(&mut stalled_recv).await;
 
     let (reopened_resp, _reopened_send) = waypoint.connect_with(&authority, &[]).await;
     assert_eq!(
         reopened_resp.status(),
         StatusCode::OK,
         "a new tunnel is admitted after the stalled outer stream released its permit"
+    );
+    waypoint.teardown().await;
+}
+
+/// Sol r9 P1: a response whose final write fits in the upgraded bridge (e.g.
+/// 80 KiB > 65,535-byte outer H2 stream window) must keep the tunnel permit
+/// and fence held across `poll_flush`, trip `ClientWriteStallIo`, and deliver
+/// `RST_STREAM(CONNECT_ERROR)` without any additional flow-control credit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_response_tail_in_bridge_triggers_client_write_stall_and_releases_permit() {
+    let tail_body: Arc<Vec<u8>> = Arc::new(vec![b't'; 80 * 1024]);
+    let body_clone = Arc::clone(&tail_body);
+    let responder: BackendResponder = Arc::new(move |_| body_clone.as_ref().clone());
+    let (tail_addr, tail_handle) = start_http_backend(responder).await;
+    let mut backends = start_backends().await;
+    backends.reviews = tail_addr;
+    backends.handles.push(tail_handle);
+    let mut waypoint = Waypoint::start_with(
+        backends,
+        Scenario {
+            max_connections: 1,
+            http_client_write_timeout_seconds: Some(1),
+            ..Scenario::default()
+        },
+        CLIENT_SPIFFE,
+    )
+    .await;
+    let authority = format!("{}:{SERVICE_PORT}", host("reviews"));
+    let (response, mut send) = waypoint.connect_with(&authority, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stalled_recv = response.into_body();
+    let req_bytes = format!(
+        "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        host("reviews")
+    );
+    send.send_data(Bytes::from(req_bytes), false)
+        .expect("send inner request");
+
+    let permits = waypoint
+        .state
+        .service_waypoint_l7_tunnels
+        .as_ref()
+        .expect("max_connections=1 initializes tunnel semaphore");
+    wait_until(
+        || {
+            waypoint
+                .state
+                .service_waypoint_l7_metrics
+                .terminations(ServiceWaypointL7TunnelTermination::Overload)
+                == 1
+                && waypoint.state.hbone_admission_fence.live_tunnels() == 0
+                && permits.available_permits() == 1
+        },
+        "stalled response tail teardown and permit release",
+    )
+    .await;
+    assert_reset_with_connect_error_without_credit(&mut stalled_recv).await;
+
+    let (reopened_resp, _reopened_send) = waypoint.connect_with(&authority, &[]).await;
+    assert_eq!(
+        reopened_resp.status(),
+        StatusCode::OK,
+        "a new tunnel is admitted after the stalled response tail released its permit"
     );
     waypoint.teardown().await;
 }
@@ -3375,12 +3457,47 @@ async fn inner_request_with_mismatched_uri_authority_port_is_refused_403() {
         "expected host mismatch refusal body on HTTP/1.0: {h10_text}"
     );
 
+    // 3. HTTP/1.0 absolute-form with valid URI (`reviews`) but non-ASCII/undecodable
+    //    `Host` header (`0x80`), which `raw_header_get` treats as absent.
+    let mut tunnel_h10_bad_host = waypoint
+        .tunnel(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
+        .await;
+    let mut raw_h10_bad_host = format!(
+        "GET http://{}:{SERVICE_PORT}/ HTTP/1.0\r\nHost: ",
+        host("reviews")
+    )
+    .into_bytes();
+    raw_h10_bad_host.push(0x80);
+    raw_h10_bad_host.extend_from_slice(b"\r\n\r\n");
+    tunnel_h10_bad_host
+        .write_all(&raw_h10_bad_host)
+        .await
+        .expect("write HTTP/1.0 request with non-ASCII Host header");
+    let mut bad_host_bytes = Vec::new();
+    tokio::time::timeout(
+        DEADLINE,
+        tunnel_h10_bad_host.read_to_end(&mut bad_host_bytes),
+    )
+    .await
+    .expect("read HTTP/1.0 bad-Host response within deadline")
+    .expect("read HTTP/1.0 bad-Host response bytes");
+    let bad_host_text = String::from_utf8_lossy(&bad_host_bytes);
+    assert!(
+        bad_host_text.starts_with("HTTP/1.0 403 ") || bad_host_text.starts_with("HTTP/1.1 403 "),
+        "HTTP/1.0 malformed non-ASCII Host must be refused 403: {bad_host_text}"
+    );
+    assert!(
+        bad_host_text
+            .contains("Request host does not match the ServiceWaypoint tunnel's bound Service"),
+        "expected host mismatch refusal body on HTTP/1.0 malformed Host: {bad_host_text}"
+    );
+
     assert_eq!(
         waypoint
             .state
             .service_waypoint_l7_metrics
             .route_refusals(ServiceWaypointRouteRefusal::HostMismatch),
-        2
+        3
     );
     assert!(
         waypoint
