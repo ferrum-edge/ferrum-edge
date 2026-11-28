@@ -322,7 +322,7 @@ repeated members. A `GET /backup` export never contains them.
 
 ### Cross-namespace VirtualService destinations require a ReferenceGrant (#7499)
 
-Sidecar and NodeWaypoint mesh data planes now serve cross-namespace Istio
+Sidecar, NodeWaypoint, and ServiceWaypoint mesh data planes now serve cross-namespace Istio
 `VirtualService` `http[]` destinations (direct, dispatch-rule, and weighted-split
 legs) when authorized by a matching Gateway API `ReferenceGrant` in the target
 Service's namespace (`from: networking.istio.io/VirtualService` in the route's

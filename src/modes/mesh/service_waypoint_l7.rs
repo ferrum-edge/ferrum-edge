@@ -183,6 +183,9 @@ pub struct ServiceWaypointL7Binding {
     pub service_addresses: Vec<IpAddr>,
     /// `(backing pod address, resolved target port)` pairs (canonical form).
     pub backing_endpoints: Vec<(IpAddr, u16)>,
+    /// `(backing workload hostname, resolved target port)` pairs for non-IP
+    /// WorkloadEntry addresses (ASCII-lowercase, no trailing dot).
+    pub backing_host_endpoints: Vec<(String, u16)>,
 }
 
 /// One Service bound to this ServiceWaypoint, reachable or not, with its
@@ -223,6 +226,10 @@ pub struct ServiceWaypointL7Inventory {
     /// than misclassified as HTTP, while unambiguous stream endpoints stay
     /// `NotL7Target` on the L4 relay.
     pub stream_backing_endpoints: Vec<(IpAddr, u16)>,
+    /// Backing `(workload hostname, resolved targetPort)` endpoints owned by
+    /// stream-family (TCP) ports of bound Services, matching the same
+    /// ambiguity rule as [`Self::stream_backing_endpoints`].
+    pub stream_backing_host_endpoints: Vec<(String, u16)>,
 }
 
 /// What an outer HBONE `CONNECT` authority resolves to against the bound
@@ -284,6 +291,7 @@ fn insert_indexed<K: std::hash::Hash + Eq>(
 pub struct ServiceWaypointL7TargetIndex {
     by_service_address: HashMap<(IpAddr, u16), IndexedTarget>,
     by_backing_endpoint: HashMap<(IpAddr, u16), IndexedTarget>,
+    by_backing_host_endpoint: HashMap<String, Vec<(u16, IndexedTarget)>>,
     by_service_host: HashMap<String, Vec<(u16, IndexedTarget)>>,
     live: BTreeSet<ServiceWaypointL7Target>,
 }
@@ -291,17 +299,28 @@ pub struct ServiceWaypointL7TargetIndex {
 impl ServiceWaypointL7TargetIndex {
     /// Build the index from the generation's back-projected bindings.
     pub fn from_bindings(bindings: &[ServiceWaypointL7Binding]) -> Self {
-        Self::from_bindings_with_stream_endpoints(bindings, &[])
+        Self::from_bindings_with_inventory(bindings, &[], &[])
     }
 
     /// Build the index from the generation's back-projected HTTP-family
-    /// bindings plus stream-family backing endpoints owned by bound Services.
-    /// A backing endpoint claimed by both an HTTP binding and a stream-family
-    /// port becomes [`ServiceWaypointConnectMode::Ambiguous`]; an unambiguous
-    /// stream-family endpoint is NOT inserted and stays `NotL7Target` (L4 relay).
+    /// bindings plus IP stream-family backing endpoints owned by bound Services.
     pub fn from_bindings_with_stream_endpoints(
         bindings: &[ServiceWaypointL7Binding],
         stream_backing_endpoints: &[(IpAddr, u16)],
+    ) -> Self {
+        Self::from_bindings_with_inventory(bindings, stream_backing_endpoints, &[])
+    }
+
+    /// Build the index from the generation's back-projected HTTP-family
+    /// bindings plus IP and hostname stream-family backing endpoints owned by
+    /// bound Services. A backing endpoint claimed by both an HTTP binding and
+    /// a stream-family port becomes [`ServiceWaypointConnectMode::Ambiguous`];
+    /// an unambiguous stream-family endpoint is NOT inserted and stays
+    /// `NotL7Target` (L4 relay).
+    pub fn from_bindings_with_inventory(
+        bindings: &[ServiceWaypointL7Binding],
+        stream_backing_endpoints: &[(IpAddr, u16)],
+        stream_backing_host_endpoints: &[(String, u16)],
     ) -> Self {
         let mut index = Self::default();
         for binding in bindings {
@@ -320,6 +339,17 @@ impl ServiceWaypointL7TargetIndex {
                     (address.to_canonical(), *port),
                     target,
                 );
+            }
+            for (raw_host, port) in &binding.backing_host_endpoints {
+                let host = canonical_host(raw_host);
+                if host.is_empty() {
+                    continue;
+                }
+                let ports = index.by_backing_host_endpoint.entry(host).or_default();
+                match ports.iter_mut().find(|(p, _)| *p == *port) {
+                    Some((_, existing)) => existing.merge(target),
+                    None => ports.push((*port, IndexedTarget::Target(Arc::clone(target)))),
+                }
             }
             for host in &binding.hosts {
                 let ports = index.by_service_host.entry(host.clone()).or_default();
@@ -343,12 +373,21 @@ impl ServiceWaypointL7TargetIndex {
                 *existing = IndexedTarget::Ambiguous;
             }
         }
+        for (raw_host, port) in stream_backing_host_endpoints {
+            let host = canonical_host(raw_host);
+            if let Some(ports) = index.by_backing_host_endpoint.get_mut(&host)
+                && let Some((_, existing)) = ports.iter_mut().find(|(p, _)| *p == *port)
+            {
+                *existing = IndexedTarget::Ambiguous;
+            }
+        }
         index
     }
 
     /// Classify an outer `CONNECT` authority `host:port`. `host` may be a
-    /// bracketed or bare IP literal or a Service host; a host is compared
-    /// ASCII-case-insensitively without a trailing dot.
+    /// bracketed or bare IP literal, a Service host, or a declared backing
+    /// workload hostname; a host is compared ASCII-case-insensitively without
+    /// a trailing dot.
     pub fn classify_authority(&self, host: &str, port: u16) -> ServiceWaypointConnectMode {
         let bare = host
             .strip_prefix('[')
@@ -364,12 +403,24 @@ impl ServiceWaypointL7TargetIndex {
         }
         let trimmed = bare.strip_suffix('.').unwrap_or(bare);
         let lookup = |candidate: &str| {
-            self.by_service_host.get(candidate).and_then(|ports| {
-                ports
-                    .iter()
-                    .find(|(candidate_port, _)| *candidate_port == port)
-                    .map(|(_, indexed)| indexed.mode())
-            })
+            self.by_service_host
+                .get(candidate)
+                .and_then(|ports| {
+                    ports
+                        .iter()
+                        .find(|(candidate_port, _)| *candidate_port == port)
+                        .map(|(_, indexed)| indexed.mode())
+                })
+                .or_else(|| {
+                    self.by_backing_host_endpoint
+                        .get(candidate)
+                        .and_then(|ports| {
+                            ports
+                                .iter()
+                                .find(|(candidate_port, _)| *candidate_port == port)
+                                .map(|(_, indexed)| indexed.mode())
+                        })
+                })
         };
         let found = if trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
             lookup(&trimmed.to_ascii_lowercase())
@@ -528,9 +579,10 @@ impl ServiceWaypointL7Routes {
             return Self::default();
         }
         let inventory = &mesh.service_waypoint_l7_inventory;
-        let index = ServiceWaypointL7TargetIndex::from_bindings_with_stream_endpoints(
+        let index = ServiceWaypointL7TargetIndex::from_bindings_with_inventory(
             bindings,
             &inventory.stream_backing_endpoints,
+            &inventory.stream_backing_host_endpoints,
         );
         // Every bound Service's host variants (reachable or not), keyed to
         // the Service, so a carried route host naming another bound Service

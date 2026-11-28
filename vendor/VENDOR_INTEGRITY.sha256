@@ -314,7 +314,7 @@ f65f34e2c55b7774b5cc289fd0c7996e0bddfca23510f0ba387c8a8933ca51c9  vendor/hyper-1
 6dacf3c89773c3693fa42a6dcc715d2704d83718aec203540e63200359c6bcaf  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/mod.rs
 b091b7c2123a4003805992ea369d748ccbf65895e5f5b45ed2806da6cf1df171  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/ping.rs
 f71ea4e89c1eed1cc06126b3ffa446053944550685ad13e8d468ab739353f1f4  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/server.rs
-f2805c595c2bbb372c9a33e54e9dcd8956933340e4b81df6199d8c1737b0c5a0  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/upgrade.rs
+57b40130cee5a031a963fd347c032fdee3d0fca0968c9cac7b3b0f1728672dc5  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/upgrade.rs
 7a1ac66edcc24b364eae3581abf151459a5259b4c521561aa7203c9ca4473da4  vendor/hyper-1.10.0-ferrum-patched/src/proto/mod.rs
 291fad36357caf76f3821164c98adb643cee1a8cfae8d5e917524fdf3dda50d9  vendor/hyper-1.10.0-ferrum-patched/src/rt/bounds.rs
 d87e6aed2a10b63903b7469487e5b1cdf7a919f663527ed9717e036b5f02cb73  vendor/hyper-1.10.0-ferrum-patched/src/rt/io.rs
@@ -329,7 +329,7 @@ b2393dc0d68c09b560f7c9bcc61ed3bf99fce4d746eda9e1ad158891ee56f2be  vendor/hyper-1
 e08f14d369311406bf34159f4e831d1dadd5be83bc78a21fb3dad78031017df6  vendor/hyper-1.10.0-ferrum-patched/src/service/service.rs
 a35d37abcd2fcf5c3c6a0c0241a9a9361922fe0da989f3314ab0b490db6b2b0b  vendor/hyper-1.10.0-ferrum-patched/src/service/util.rs
 a766c472433c7569440862e978eceeea78220af170220e9fdc90b71bab731344  vendor/hyper-1.10.0-ferrum-patched/src/trace.rs
-37b2096e42b07b7597ee39192943fe7fdaeb46c275982afb1c1b7c5ae66fd7b1  vendor/hyper-1.10.0-ferrum-patched/src/upgrade.rs
+ef913e2d934a68bad1d125c89dcea03bb55c5fdb5a5d8a5ac5f9944b865a7e36  vendor/hyper-1.10.0-ferrum-patched/src/upgrade.rs
 9f90c6c77ac3a8a32612779fd7bd07e064ec918db13e1b19d6521baf74c68ed1  vendor/hyper-util-0.1.21-ferrum-patched/CHANGELOG.md
 899aa3a7df84a9f42a9c19d319897f3fc9e082e3fddfbd9ffe915102be265826  vendor/hyper-util-0.1.21-ferrum-patched/Cargo.toml
 9e0a97848ea543aef745c98e84fde696a9a3e0735538f6daefdd3cb1942effc1  vendor/hyper-util-0.1.21-ferrum-patched/LICENSE

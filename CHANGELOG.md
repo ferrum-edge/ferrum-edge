@@ -166,7 +166,7 @@ gateways, control planes, mesh data planes, charts or contract consumers.
   (`FERRUM_DB_CONFIG_BACKUP_PATH`) and config migration
   (`FERRUM_MIGRATE_ACTION=config`) (#7487). They match YAML's existing
   duplicate-key refusal instead of keeping the last value.
-- **Mesh / Istio:** Sidecar and NodeWaypoint data planes now serve
+- **Mesh / Istio:** Sidecar, NodeWaypoint, and ServiceWaypoint data planes now serve
   cross-namespace Istio `VirtualService` `http[]` destinations (direct,
   dispatch-rule, and weighted-split legs, with or without a DestinationRule)
   when authorized by a matching Gateway API `ReferenceGrant` in the target

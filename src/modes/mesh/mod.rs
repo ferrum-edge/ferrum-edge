@@ -2469,10 +2469,15 @@ fn build_service_waypoint_l7_targets(
     protocol: crate::modes::mesh::config::AppProtocol,
     workloads: &[crate::modes::mesh::config::Workload],
     multi_cluster: Option<&crate::modes::mesh::config::MultiClusterConfig>,
-) -> (Vec<UpstreamTarget>, Vec<(std::net::IpAddr, u16)>) {
+) -> (
+    Vec<UpstreamTarget>,
+    Vec<(std::net::IpAddr, u16)>,
+    Vec<(String, u16)>,
+) {
     let secured = runtime.service_waypoint_secured_transport_required();
     let mut targets: Vec<UpstreamTarget> = Vec::new();
     let mut backing_endpoints: Vec<(std::net::IpAddr, u16)> = Vec::new();
+    let mut backing_host_endpoints: Vec<(String, u16)> = Vec::new();
     // Use the exact same `matched_local_service_workloads_exact` matcher that
     // ServiceWaypoint `AuthorizationPolicy` (`authz.rs`) and
     // `RequestAuthentication` (`scope_request_auth_to_node_waypoint_destinations`)
@@ -2535,6 +2540,11 @@ fn build_service_waypoint_l7_targets(
         for address in &workload.addresses {
             if let Ok(ip) = address.parse::<std::net::IpAddr>() {
                 backing_endpoints.push((ip.to_canonical(), app_port));
+            } else {
+                let host = address.trim().trim_end_matches('.');
+                if !host.is_empty() {
+                    backing_host_endpoints.push((host.to_ascii_lowercase(), app_port));
+                }
             }
             targets.push(UpstreamTarget {
                 host: address.clone(),
@@ -2547,7 +2557,7 @@ fn build_service_waypoint_l7_targets(
             });
         }
     }
-    (targets, backing_endpoints)
+    (targets, backing_endpoints, backing_host_endpoints)
 }
 
 /// Materialize the default L7 surface of every HTTP-family port of a Service
@@ -2631,6 +2641,7 @@ fn materialize_service_waypoint_l7_routes(
             })
             .collect(),
         stream_backing_endpoints: Vec::new(),
+        stream_backing_host_endpoints: Vec::new(),
     };
     let bound: BTreeSet<(&str, &str)> = mesh_slice
         .service_waypoint_bound_services
@@ -2670,14 +2681,15 @@ fn materialize_service_waypoint_l7_routes(
                 .get(&service_port.port)
                 .copied()
                 .unwrap_or(service_port.protocol);
-            let (targets, mut backing_endpoints) = build_service_waypoint_l7_targets(
-                runtime,
-                service,
-                service_port,
-                protocol,
-                &mesh_slice.workloads,
-                multi_cluster,
-            );
+            let (targets, mut backing_endpoints, mut backing_host_endpoints) =
+                build_service_waypoint_l7_targets(
+                    runtime,
+                    service,
+                    service_port,
+                    protocol,
+                    &mesh_slice.workloads,
+                    multi_cluster,
+                );
             if targets.is_empty() {
                 unreachable_ports += 1;
                 bindings.push(ServiceWaypointL7Binding {
@@ -2691,11 +2703,14 @@ fn materialize_service_waypoint_l7_routes(
                     hosts: hosts.clone(),
                     service_addresses: service_addresses.clone(),
                     backing_endpoints: Vec::new(),
+                    backing_host_endpoints: Vec::new(),
                 });
                 continue;
             }
             backing_endpoints.sort();
             backing_endpoints.dedup();
+            backing_host_endpoints.sort();
+            backing_host_endpoints.dedup();
             let upstream_id = service_waypoint_l7_upstream_id(
                 &service.namespace,
                 &service.name,
@@ -2746,14 +2761,15 @@ fn materialize_service_waypoint_l7_routes(
                 hosts: hosts.clone(),
                 service_addresses: service_addresses.clone(),
                 backing_endpoints,
+                backing_host_endpoints,
             });
         }
         // Record backing endpoints owned by TCP stream-family ports of bound
         // Services (excluding UDP, which uses `connect-udp` rather than
-        // byte-stream HBONE CONNECT) so a pod `ip:port` shared between a bound
-        // HTTP Service and a bound TCP stream Service is refused as `Ambiguous`
-        // rather than misclassified as HTTP, while unambiguous stream-family
-        // ports stay on the L4 relay.
+        // byte-stream HBONE CONNECT) so a pod `ip:port` or WorkloadEntry
+        // `hostname:port` shared between a bound HTTP Service and a bound TCP
+        // stream Service is refused as `Ambiguous` rather than misclassified
+        // as HTTP, while unambiguous stream-family ports stay on the L4 relay.
         for service_port in service_tcp_stream_ports(service) {
             for workload in
                 matched_local_service_workloads_exact(service, &mesh_slice.workloads, multi_cluster)
@@ -2761,11 +2777,18 @@ fn materialize_service_waypoint_l7_routes(
                 let Some(app_port) = service_port.backend_port_for(&workload.ports) else {
                     continue;
                 };
-                for raw_ip in &workload.addresses {
-                    if let Ok(ip) = raw_ip.parse::<std::net::IpAddr>() {
+                for raw_addr in &workload.addresses {
+                    if let Ok(ip) = raw_addr.parse::<std::net::IpAddr>() {
                         inventory
                             .stream_backing_endpoints
                             .push((ip.to_canonical(), app_port));
+                    } else {
+                        let host = raw_addr.trim().trim_end_matches('.');
+                        if !host.is_empty() {
+                            inventory
+                                .stream_backing_host_endpoints
+                                .push((host.to_ascii_lowercase(), app_port));
+                        }
                     }
                 }
             }
@@ -2773,6 +2796,8 @@ fn materialize_service_waypoint_l7_routes(
     }
     inventory.stream_backing_endpoints.sort();
     inventory.stream_backing_endpoints.dedup();
+    inventory.stream_backing_host_endpoints.sort();
+    inventory.stream_backing_host_endpoints.dedup();
     if unreachable_ports > 0 {
         debug!(
             unreachable_ports,

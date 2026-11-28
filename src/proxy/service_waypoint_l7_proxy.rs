@@ -608,6 +608,7 @@ pub(super) fn terminate_connect(
             ServiceWaypointL7Target::clone(&target),
             connect_authority,
         ),
+        connect_authority: None,
         resolved_ip: None,
         // Not a configured proxy: the bound-Service gate is the presence check.
         proxy_lifecycle_generation: None,
@@ -780,8 +781,9 @@ impl AsyncWrite for TunnelIo {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let polled = Pin::new(&mut self.inner).poll_flush(cx);
-        if matches!(polled, Poll::Ready(Ok(()))) {
-            self.activity.output_pending.store(false, Ordering::Release);
+        if matches!(polled, Poll::Ready(Ok(())))
+            && self.activity.output_pending.swap(false, Ordering::AcqRel)
+        {
             self.activity.touch();
         }
         polled
@@ -794,7 +796,7 @@ impl AsyncWrite for TunnelIo {
     /// `RST_STREAM(CONNECT_ERROR)`. The supervisor owns the outer close: it
     /// drops this transport, and `Drop` sends the reset when one was
     /// requested, else the clean `END_STREAM` a dropped writer sends.
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         self.poll_flush(cx)
     }
 
@@ -909,7 +911,7 @@ async fn serve_tunnel(
     let _gauge = ActiveTunnelGauge::new(Arc::clone(&state.service_waypoint_l7_metrics));
     let activity = Arc::new(TunnelActivity::default());
     activity.touch();
-    let send_progress = upgraded.send_progress_counter();
+    let send_progress = upgraded.send_progress();
     let io = TunnelIo {
         inner: TokioIo::new(upgraded),
         activity: Arc::clone(&activity),

@@ -1476,6 +1476,7 @@ fn target_index_refuses_an_ambiguous_backing_endpoint() {
         hosts: vec![host(service, WAYPOINT_NAMESPACE)],
         service_addresses: Vec::new(),
         backing_endpoints: vec![(address, 8080)],
+        backing_host_endpoints: Vec::new(),
     };
     let index = ServiceWaypointL7TargetIndex::from_bindings(&[
         binding_for("frontend"),
@@ -1499,6 +1500,86 @@ fn target_index_refuses_an_ambiguous_backing_endpoint() {
             service_port: 8080,
         })),
         "the Service host still names exactly one Service"
+    );
+}
+
+#[test]
+fn target_index_classifies_hostname_backed_endpoints_and_handles_http_tcp_ambiguity() {
+    let target_a = ServiceWaypointL7Target {
+        namespace: WAYPOINT_NAMESPACE.to_string(),
+        service: "vm-http".to_string(),
+        service_port: 8080,
+    };
+    let target_b = ServiceWaypointL7Target {
+        namespace: WAYPOINT_NAMESPACE.to_string(),
+        service: "vm-http-other".to_string(),
+        service_port: 8080,
+    };
+    let binding_a = ServiceWaypointL7Binding {
+        target: target_a.clone(),
+        route_id: Some(service_waypoint_l7_route_id(
+            WAYPOINT_NAMESPACE,
+            "vm-http",
+            8080,
+        )),
+        upstream_id: Some(service_waypoint_l7_upstream_id(
+            WAYPOINT_NAMESPACE,
+            "vm-http",
+            8080,
+        )),
+        hosts: vec![host("vm-http", WAYPOINT_NAMESPACE)],
+        service_addresses: Vec::new(),
+        backing_endpoints: Vec::new(),
+        backing_host_endpoints: vec![
+            ("vm-only-http.internal".to_string(), 8080),
+            ("vm-shared-http.internal".to_string(), 8080),
+            ("vm-mixed.internal".to_string(), 8080),
+        ],
+    };
+    let binding_b = ServiceWaypointL7Binding {
+        target: target_b,
+        route_id: Some(service_waypoint_l7_route_id(
+            WAYPOINT_NAMESPACE,
+            "vm-http-other",
+            8080,
+        )),
+        upstream_id: Some(service_waypoint_l7_upstream_id(
+            WAYPOINT_NAMESPACE,
+            "vm-http-other",
+            8080,
+        )),
+        hosts: vec![host("vm-http-other", WAYPOINT_NAMESPACE)],
+        service_addresses: Vec::new(),
+        backing_endpoints: Vec::new(),
+        backing_host_endpoints: vec![("vm-shared-http.internal".to_string(), 8080)],
+    };
+    let index = ServiceWaypointL7TargetIndex::from_bindings_with_inventory(
+        &[binding_a, binding_b],
+        &[],
+        &[
+            ("vm-mixed.internal".to_string(), 8080),
+            ("vm-only-tcp.internal".to_string(), 9090),
+        ],
+    );
+    assert_eq!(
+        index.classify_authority("VM-ONLY-HTTP.INTERNAL.", 8080),
+        ServiceWaypointConnectMode::TerminateL7(Arc::new(target_a)),
+        "declared WorkloadEntry HTTP hostname must terminate at L7 case-insensitively"
+    );
+    assert_eq!(
+        index.classify_authority("vm-shared-http.internal", 8080),
+        ServiceWaypointConnectMode::Ambiguous,
+        "hostname shared by two bound HTTP Services must be refused as Ambiguous"
+    );
+    assert_eq!(
+        index.classify_authority("vm-mixed.internal", 8080),
+        ServiceWaypointConnectMode::Ambiguous,
+        "hostname shared by bound HTTP and TCP Services must be refused as Ambiguous"
+    );
+    assert_eq!(
+        index.classify_authority("vm-only-tcp.internal", 9090),
+        ServiceWaypointConnectMode::NotL7Target,
+        "unambiguous TCP hostname stays on the L4 relay"
     );
 }
 

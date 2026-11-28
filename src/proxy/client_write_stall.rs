@@ -66,8 +66,6 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -151,10 +149,11 @@ pub struct ClientWriteStallIo<T> {
     armed: bool,
     /// The bound fired. Sticky: every later write fails the same way.
     expired: bool,
-    /// Optional monotonic byte-progress counter updated by an underlying async
+    /// Optional monotonic byte-progress tracker updated by an underlying async
     /// send task (such as hyper's `UpgradedSendStreamTask`) so partial writes
-    /// made while `poll_flush` stays `Pending` refresh the stall deadline.
-    progress: Option<(Arc<AtomicU64>, u64)>,
+    /// made while `poll_flush` stays `Pending` refresh the stall deadline from
+    /// the actual instant of the most recent advancement.
+    progress: Option<(hyper::upgrade::H2SendProgress, u64)>,
 }
 
 impl<T> ClientWriteStallIo<T> {
@@ -166,18 +165,18 @@ impl<T> ClientWriteStallIo<T> {
         )
     }
 
-    /// Wrap `inner` with an optional async byte-progress counter whose
-    /// advancement refreshes the stall window even while `poll_flush` remains
-    /// `Pending`.
+    /// Wrap `inner` with an optional async byte-progress tracker whose
+    /// advancement refreshes the stall window from the actual time of the
+    /// latest advancement even while `poll_flush` remains `Pending`.
     pub fn new_with_progress(
         inner: T,
         timeout_seconds: u64,
-        progress: Option<Arc<AtomicU64>>,
+        progress: Option<hyper::upgrade::H2SendProgress>,
     ) -> Self {
         let mut io = Self::new(inner, timeout_seconds);
-        io.progress = progress.map(|counter| {
-            let initial = counter.load(Ordering::Acquire);
-            (counter, initial)
+        io.progress = progress.map(|tracker| {
+            let (initial, _) = tracker.snapshot();
+            (tracker, initial)
         });
         io
     }
@@ -219,8 +218,8 @@ impl<T> ClientWriteStallIo<T> {
     #[inline]
     fn progress(&mut self) {
         self.armed = false;
-        if let Some((counter, last)) = self.progress.as_mut() {
-            *last = counter.load(Ordering::Acquire);
+        if let Some((tracker, last)) = self.progress.as_mut() {
+            *last = tracker.snapshot().0;
         }
     }
 
@@ -230,15 +229,11 @@ impl<T> ClientWriteStallIo<T> {
         let Some(timeout) = self.timeout else {
             return Poll::Pending;
         };
-        if let Some((counter, last)) = self.progress.as_mut() {
-            let current = counter.load(Ordering::Acquire);
-            if current != *last {
-                *last = current;
-                self.armed = false;
-            }
-        }
         if !self.armed {
             self.armed = true;
+            if let Some((tracker, last)) = self.progress.as_mut() {
+                *last = tracker.snapshot().0;
+            }
             let now = tokio::time::Instant::now();
             // `checked_add` keeps an unrepresentable timeout from panicking.
             // `EnvConfig::validate` refuses anything above
@@ -250,6 +245,26 @@ impl<T> ClientWriteStallIo<T> {
             match self.timer.as_mut() {
                 Some(timer) => timer.as_mut().reset(deadline),
                 None => self.timer = Some(Box::pin(tokio::time::sleep_until(deadline))),
+            }
+        } else if let Some((tracker, last)) = self.progress.as_mut() {
+            let (current, last_at) = tracker.snapshot();
+            if current != *last {
+                *last = current;
+                let elapsed = last_at
+                    .map(|at| std::time::Instant::now().saturating_duration_since(at))
+                    .unwrap_or(Duration::ZERO);
+                let Some(remaining) = timeout.checked_sub(elapsed).filter(|d| !d.is_zero()) else {
+                    self.expired = true;
+                    return Poll::Ready(Err(stalled_error()));
+                };
+                let now = tokio::time::Instant::now();
+                let Some(deadline) = now.checked_add(remaining) else {
+                    return Poll::Pending;
+                };
+                match self.timer.as_mut() {
+                    Some(timer) => timer.as_mut().reset(deadline),
+                    None => self.timer = Some(Box::pin(tokio::time::sleep_until(deadline))),
+                }
             }
         }
         let Some(timer) = self.timer.as_mut() else {
