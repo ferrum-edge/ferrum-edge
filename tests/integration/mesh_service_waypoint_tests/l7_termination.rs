@@ -3439,10 +3439,8 @@ async fn stalled_inner_h2_stream_resets_only_that_stream_and_preserves_healthy_s
         .uri(format!("http://{authority}/big"))
         .body(())
         .expect("big request");
-    let mut ready_client = client.ready().await.expect("client ready for stream 1");
-    let (big_resp_fut, _big_send) = ready_client
-        .send_request(big_req, true)
-        .expect("send stream 1");
+    let mut client = client.ready().await.expect("client ready for stream 1");
+    let (big_resp_fut, _big_send) = client.send_request(big_req, true).expect("send stream 1");
     let big_resp = tokio::time::timeout(DEADLINE, big_resp_fut)
         .await
         .expect("stream 1 headers within deadline")
@@ -3465,8 +3463,8 @@ async fn stalled_inner_h2_stream_resets_only_that_stream_and_preserves_healthy_s
         .uri(format!("http://{authority}/small"))
         .body(())
         .expect("small request 1");
-    let mut ready_client = client.ready().await.expect("client ready for stream 2");
-    let (small_resp_fut, _small_send) = ready_client
+    let mut client = client.ready().await.expect("client ready for stream 2");
+    let (small_resp_fut, _small_send) = client
         .send_request(small_req_1, true)
         .expect("send stream 2");
     let small_resp = tokio::time::timeout(DEADLINE, small_resp_fut)
@@ -3522,8 +3520,8 @@ async fn stalled_inner_h2_stream_resets_only_that_stream_and_preserves_healthy_s
         .uri(format!("http://{authority}/small"))
         .body(())
         .expect("small request 2");
-    let mut ready_client = client.ready().await.expect("client ready for stream 3");
-    let (small_resp_fut2, _small_send2) = ready_client
+    let mut client = client.ready().await.expect("client ready for stream 3");
+    let (small_resp_fut2, _small_send2) = client
         .send_request(small_req_2, true)
         .expect("send stream 3");
     let small_resp2 = tokio::time::timeout(DEADLINE, small_resp_fut2)

@@ -1,8 +1,187 @@
 diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
-index 783ab73..64df8fd 100644
+index 0aef9ed..e168656 100644
 --- a/src/proto/h2/mod.rs
 +++ b/src/proto/h2/mod.rs
-@@ -227,7 +227,11 @@ impl<B: Buf> CapacityAndAssigned for SendStream<B> {
+@@ -2,11 +2,12 @@ use std::error::Error as StdError;
+ use std::future::Future;
+ use std::io::IoSlice;
+ use std::pin::Pin;
+-use std::task::{Context, Poll};
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex};
++use std::task::{Context, Poll, Waker};
+ use std::time::Duration;
+ 
+ use bytes::{Buf, Bytes};
+-use futures_core::ready;
+ use h2::SendStream;
+ use http::header::{HeaderName, CONNECTION, TE, TRANSFER_ENCODING, UPGRADE};
+ use http::HeaderMap;
+@@ -95,6 +96,11 @@ pin_project! {
+         pending_data: Option<(S::Data, bool)>,
+         // FERRUM PATCH 004: bound a ready chunk waiting for send capacity.
+         write_timeout: Option<WriteTimeout>,
++        // FERRUM PATCH 008: track DATA already handed to h2 on server response
++        // streams so `response_write_timeout` still bounds flow-control stalls
++        // while `poll_frame` is pending or after `END_STREAM` was queued.
++        queued: Option<(Arc<QueuedSendProgress>, u64)>,
++        eos_sent: bool,
+         // FERRUM PATCH 005: hold capacity too small for a useful DATA frame,
+         // for a bounded time, while the peer opens more of its window.
+         coalesce: Option<Coalesce>,
+@@ -103,6 +109,151 @@ pin_project! {
+     }
+ }
+ 
++/// FERRUM PATCH 008: per-stream tracker for response DATA chunks already
++/// handed to `h2::SendStream`, updated as `h2` advances or drops them.
++pub(crate) struct QueuedSendProgress {
++    remaining: AtomicUsize,
++    advanced: AtomicU64,
++    waker: Mutex<Option<Waker>>,
++}
++
++impl QueuedSendProgress {
++    fn new() -> Self {
++        Self {
++            remaining: AtomicUsize::new(0),
++            advanced: AtomicU64::new(0),
++            waker: Mutex::new(None),
++        }
++    }
++
++    fn wake(&self) {
++        if let Ok(mut guard) = self.waker.lock() {
++            if let Some(waker) = guard.take() {
++                waker.wake();
++            }
++        }
++    }
++
++    fn register(&self, waker: &Waker) {
++        if let Ok(mut guard) = self.waker.lock() {
++            *guard = Some(waker.clone());
++        }
++    }
++}
++
++pub(crate) struct QueuedBuf<B> {
++    inner: B,
++    remaining: usize,
++    progress: Arc<QueuedSendProgress>,
++}
++
++impl<B: Buf> QueuedBuf<B> {
++    fn new(inner: B, progress: Arc<QueuedSendProgress>) -> Self {
++        let remaining = inner.remaining();
++        if remaining > 0 {
++            progress.remaining.fetch_add(remaining, Ordering::AcqRel);
++        }
++        Self {
++            inner,
++            remaining,
++            progress,
++        }
++    }
++}
++
++impl<B: Buf> Buf for QueuedBuf<B> {
++    #[inline]
++    fn remaining(&self) -> usize {
++        self.inner.remaining()
++    }
++
++    #[inline]
++    fn chunk(&self) -> &[u8] {
++        self.inner.chunk()
++    }
++
++    #[inline]
++    fn advance(&mut self, cnt: usize) {
++        self.inner.advance(cnt);
++        if cnt > 0 {
++            self.remaining = self.remaining.saturating_sub(cnt);
++            self.progress
++                .advanced
++                .fetch_add(cnt as u64, Ordering::Release);
++            let prev = self.progress.remaining.fetch_sub(cnt, Ordering::AcqRel);
++            if prev == cnt {
++                self.progress.wake();
++            }
++        }
++    }
++
++    fn copy_to_bytes(&mut self, len: usize) -> Bytes {
++        let out = self.inner.copy_to_bytes(len);
++        if len > 0 {
++            self.remaining = self.remaining.saturating_sub(len);
++            self.progress
++                .advanced
++                .fetch_add(len as u64, Ordering::Release);
++            let prev = self.progress.remaining.fetch_sub(len, Ordering::AcqRel);
++            if prev == len {
++                self.progress.wake();
++            }
++        }
++        out
++    }
++
++    fn chunks_vectored<'a>(&'a self, dst: &mut [IoSlice<'a>]) -> usize {
++        self.inner.chunks_vectored(dst)
++    }
++}
++
++impl<B> Drop for QueuedBuf<B> {
++    fn drop(&mut self) {
++        if self.remaining > 0 {
++            let prev = self
++                .progress
++                .remaining
++                .fetch_sub(self.remaining, Ordering::AcqRel);
++            if prev == self.remaining {
++                self.progress.wake();
++            }
++        }
++    }
++}
++
++/// FERRUM PATCH 008: check whether response DATA already queued in `h2` is
++/// stalled on a closed inner flow-control window (`assigned == 0`) with zero
++/// byte advancement for the full `write_timeout` bound.
++fn poll_queued_write_timeout<B>(
++    body_tx: &mut SendStream<SendBuf<B>>,
++    write_timeout: &mut WriteTimeout,
++    progress: &QueuedSendProgress,
++    last_advanced: &mut u64,
++    cx: &mut Context<'_>,
++) -> bool {
++    let cur_advanced = progress.advanced.load(Ordering::Acquire);
++    if cur_advanced != *last_advanced {
++        *last_advanced = cur_advanced;
++        write_timeout.progressed();
++    }
++    let (_capacity, assigned) = body_tx.capacity_and_assigned();
++    if assigned > 0 {
++        write_timeout.progressed();
++        write_timeout.keep_awake(cx);
++        return false;
++    }
++    if write_timeout.poll_stalled(cx) {
++        let recheck = progress.advanced.load(Ordering::Acquire);
++        if recheck != *last_advanced {
++            *last_advanced = recheck;
++            write_timeout.progressed();
++            return write_timeout.poll_stalled(cx);
++        }
++        return true;
++    }
++    false
++}
++
+ /// FERRUM PATCH 005: the shortest non-final DATA frame worth cutting while the
+ /// peer is still opening its window. It matches h2's
+ /// `DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD`: an h2 0.4.16+ receiver charges
+@@ -227,7 +378,11 @@ impl<B: Buf> CapacityAndAssigned for SendStream<B> {
  /// any `Timer`: a `reset` that silently does nothing would leave an elapsed
  /// sleep `Ready` forever.
  pub(crate) struct WriteTimeout {
@@ -15,7 +194,7 @@ index 783ab73..64df8fd 100644
      timer: crate::common::time::Time,
      sleep: Option<Pin<Box<dyn crate::rt::Sleep>>>,
      stalled_since: Option<std::time::Instant>,
-@@ -240,17 +244,42 @@ impl WriteTimeout {
+@@ -240,17 +395,42 @@ impl WriteTimeout {
          timer: crate::common::time::Time,
      ) -> Self {
          WriteTimeout {
@@ -60,7 +239,7 @@ index 783ab73..64df8fd 100644
          let since = *self.stalled_since.get_or_insert_with(|| self.timer.now());
          // A bound too large to represent never fires.
          let Some(deadline) = since.checked_add(timeout) else {
-@@ -277,6 +306,22 @@ impl WriteTimeout {
+@@ -277,6 +457,22 @@ impl WriteTimeout {
          false
      }
  
@@ -83,16 +262,72 @@ index 783ab73..64df8fd 100644
      /// A chunk was handed to h2: the stall, if any, is over.
      fn progressed(&mut self) {
          self.stalled_since = None;
-@@ -313,7 +358,7 @@ where
+@@ -293,6 +489,8 @@ where
+             data_done: false,
+             pending_data: None,
+             write_timeout: None,
++            queued: None,
++            eos_sent: false,
+             coalesce: None,
+             stream,
+         }
+@@ -313,8 +511,13 @@ where
      }
  
      /// FERRUM PATCH 004: bound how long a polled chunk may wait to be written.
 -    #[cfg(feature = "client")]
-+    /// FERRUM PATCH 008: server response pipes use it too.
++    /// FERRUM PATCH 008: server response pipes use it too, and track DATA
++    /// handed to `h2` so flow-control stalls remain bounded per stream while
++    /// awaiting the next frame or draining the final `END_STREAM` tail.
      pub(crate) fn with_write_timeout(mut self, write_timeout: WriteTimeout) -> Self {
++        if !write_timeout.times_buffered_bytes() {
++            self.queued = Some((Arc::new(QueuedSendProgress::new()), 0));
++        }
          self.write_timeout = Some(write_timeout);
          self
-@@ -367,8 +412,13 @@ where
+     }
+@@ -347,6 +550,40 @@ where
+                 return Poll::Ready(Err(crate::Error::new_body_write(::h2::Error::from(reason))));
+             }
+ 
++            // FERRUM PATCH 008: after queuing the final `END_STREAM` frame on
++            // a server response stream with `response_write_timeout`, keep the
++            // pipe alive until `h2` drains the queued bytes (or resets this
++            // stream on a closed-window stall) so an orphaned tail cannot slip
++            // past the stream-local bound.
++            if *me.eos_sent {
++                if let (Some(write_timeout), Some((progress, last_advanced))) =
++                    (me.write_timeout.as_mut(), me.queued.as_mut())
++                {
++                    if progress.remaining.load(Ordering::Acquire) == 0 {
++                        return Poll::Ready(Ok(()));
++                    }
++                    progress.register(cx.waker());
++                    if progress.remaining.load(Ordering::Acquire) == 0 {
++                        return Poll::Ready(Ok(()));
++                    }
++                    if poll_queued_write_timeout(
++                        &mut me.body_tx,
++                        write_timeout,
++                        progress,
++                        last_advanced,
++                        cx,
++                    ) {
++                        debug!("queued response body tail timed out, resetting stream");
++                        me.body_tx.send_reset(h2::Reason::CANCEL);
++                        return Poll::Ready(Err(crate::Error::new_body_write(
++                            "HTTP/2 response body write timed out",
++                        )));
++                    }
++                    return Poll::Pending;
++                }
++                return Poll::Ready(Ok(()));
++            }
++
+             // FERRUM PATCH 002: a ready chunk must make progress with every
+             // legal peer window. Waiting for a fixed minimum can deadlock when
+             // the peer advertises a smaller stream window or only one byte of
+@@ -367,8 +604,13 @@ where
                      // is too small for a useful frame and the bounded wait
                      // for more is still running.
                      if capacity > 0 {
@@ -107,13 +342,17 @@ index 783ab73..64df8fd 100644
                              && capacity < chunk.remaining()
                              && assigned >= chunk.remaining();
                          if covered
-@@ -385,12 +435,35 @@ where
+@@ -385,13 +627,46 @@ where
                              // written is a write stall; bound it.
                              if capacity == 0 {
                                  if let Some(write_timeout) = me.write_timeout.as_mut() {
 -                                    if write_timeout.poll_stalled(cx) {
 -                                        debug!("request body write timed out, resetting stream");
 -                                        write_timeout.signal.mark_expired();
+-                                        me.body_tx.send_reset(h2::Reason::CANCEL);
+-                                        return Poll::Ready(Err(crate::Error::new_body_write(
+-                                            "HTTP/2 request body write timed out",
+-                                        )));
 +                                    // FERRUM PATCH 008: a server response
 +                                    // bound counts only a closed window (no
 +                                    // window assigned). A full send buffer
@@ -129,26 +368,218 @@ index 783ab73..64df8fd 100644
 +                                    if !write_timeout.times_buffered_bytes() && assigned > 0 {
 +                                        write_timeout.progressed();
 +                                        write_timeout.keep_awake(cx);
-+                                    } else if write_timeout.poll_stalled(cx) {
-+                                        debug!("body write timed out, resetting stream");
-+                                        // FERRUM PATCH 008: only a client
-+                                        // request carries a signal.
-+                                        let message = match write_timeout.signal.as_ref() {
-+                                            Some(signal) => {
-+                                                signal.mark_expired();
-+                                                "HTTP/2 request body write timed out"
++                                    } else {
++                                        if let Some((progress, last_advanced)) = me.queued.as_mut()
++                                        {
++                                            let cur = progress.advanced.load(Ordering::Acquire);
++                                            if cur != *last_advanced {
++                                                *last_advanced = cur;
++                                                write_timeout.progressed();
 +                                            }
-+                                            None => "HTTP/2 response body write timed out",
-+                                        };
-                                         me.body_tx.send_reset(h2::Reason::CANCEL);
-                                         return Poll::Ready(Err(crate::Error::new_body_write(
--                                            "HTTP/2 request body write timed out",
-+                                            message,
-                                         )));
++                                        }
++                                        if write_timeout.poll_stalled(cx) {
++                                            debug!("body write timed out, resetting stream");
++                                            // FERRUM PATCH 008: only a client
++                                            // request carries a signal.
++                                            let message = match write_timeout.signal.as_ref() {
++                                                Some(signal) => {
++                                                    signal.mark_expired();
++                                                    "HTTP/2 request body write timed out"
++                                                }
++                                                None => "HTTP/2 response body write timed out",
++                                            };
++                                            me.body_tx.send_reset(h2::Reason::CANCEL);
++                                            return Poll::Ready(Err(crate::Error::new_body_write(
++                                                message,
++                                            )));
++                                        }
                                      }
                                  }
+                             }
+@@ -418,8 +693,14 @@ where
+                     coalesce.release();
+                     if !covered && capacity > 0 && chunk.remaining() > capacity {
+                         let head = chunk.copy_to_bytes(capacity);
++                        let buf = match me.queued.as_ref() {
++                            Some((progress, _)) => {
++                                SendBuf::TrackedBytes(QueuedBuf::new(head, Arc::clone(progress)))
++                            }
++                            None => SendBuf::Bytes(head),
++                        };
+                         me.body_tx
+-                            .send_data(SendBuf::Bytes(head), false)
++                            .send_data(buf, false)
+                             .map_err(crate::Error::new_body_write)?;
+                         if let Some(write_timeout) = me.write_timeout.as_mut() {
+                             write_timeout.progressed();
+@@ -428,13 +709,27 @@ where
+                         continue;
+                     }
+                 }
++                let buf = match me.queued.as_ref() {
++                    Some((progress, _)) => {
++                        SendBuf::TrackedBuf(QueuedBuf::new(chunk, Arc::clone(progress)))
++                    }
++                    None => SendBuf::Buf(chunk),
++                };
+                 me.body_tx
+-                    .send_data(SendBuf::Buf(chunk), is_eos)
++                    .send_data(buf, is_eos)
+                     .map_err(crate::Error::new_body_write)?;
+                 if let Some(write_timeout) = me.write_timeout.as_mut() {
+                     write_timeout.progressed();
+                 }
+                 if is_eos {
++                    if me
++                        .queued
++                        .as_ref()
++                        .is_some_and(|(p, _)| p.remaining.load(Ordering::Acquire) > 0)
++                    {
++                        *me.eos_sent = true;
++                        continue;
++                    }
+                     return Poll::Ready(Ok(()));
+                 }
+                 continue;
+@@ -442,8 +737,35 @@ where
+ 
+             // Hyper 1.10: poll the body before reserving capacity. An idle
+             // body must not pin connection window needed by another stream.
+-            match ready!(me.stream.as_mut().poll_frame(cx)) {
+-                Some(Ok(frame)) => {
++            match me.stream.as_mut().poll_frame(cx) {
++                Poll::Pending => {
++                    // FERRUM PATCH 008: even while the body awaits its next
++                    // frame, DATA already queued in `h2` must stay bounded
++                    // per-stream if the peer shrinks its window.
++                    if let (Some(write_timeout), Some((progress, last_advanced))) =
++                        (me.write_timeout.as_mut(), me.queued.as_mut())
++                    {
++                        if progress.remaining.load(Ordering::Acquire) > 0 {
++                            if poll_queued_write_timeout(
++                                &mut me.body_tx,
++                                write_timeout,
++                                progress,
++                                last_advanced,
++                                cx,
++                            ) {
++                                debug!("queued response body write timed out while awaiting next frame, resetting stream");
++                                me.body_tx.send_reset(h2::Reason::CANCEL);
++                                return Poll::Ready(Err(crate::Error::new_body_write(
++                                    "HTTP/2 response body write timed out",
++                                )));
++                            }
++                        } else {
++                            write_timeout.progressed();
++                        }
++                    }
++                    return Poll::Pending;
++                }
++                Poll::Ready(Some(Ok(frame))) => {
+                     if frame.is_data() {
+                         let chunk = frame.into_data().unwrap_or_else(|_| unreachable!());
+                         let is_eos = me.stream.is_end_stream();
+@@ -464,18 +786,35 @@ where
+                         me.body_tx
+                             .send_trailers(frame.into_trailers().unwrap_or_else(|_| unreachable!()))
+                             .map_err(crate::Error::new_body_write)?;
++                        if me
++                            .queued
++                            .as_ref()
++                            .is_some_and(|(p, _)| p.remaining.load(Ordering::Acquire) > 0)
++                        {
++                            *me.eos_sent = true;
++                            continue;
++                        }
+                         return Poll::Ready(Ok(()));
+                     } else {
+                         trace!("discarding unknown frame");
+                         // loop again
+                     }
+                 }
+-                Some(Err(e)) => return Poll::Ready(Err(me.body_tx.on_user_err(e))),
+-                None => {
++                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(me.body_tx.on_user_err(e))),
++                Poll::Ready(None) => {
+                     // no more frames means we're done here
+                     // but at this point, we haven't sent an EOS DATA, or
+                     // any trailers, so send an empty EOS DATA.
+-                    return Poll::Ready(me.body_tx.send_eos_frame());
++                    me.body_tx.send_eos_frame()?;
++                    if me
++                        .queued
++                        .as_ref()
++                        .is_some_and(|(p, _)| p.remaining.load(Ordering::Acquire) > 0)
++                    {
++                        *me.eos_sent = true;
++                        continue;
++                    }
++                    return Poll::Ready(Ok(()));
+                 }
+             }
+         }
+@@ -515,6 +854,9 @@ enum SendBuf<B> {
+     // FERRUM PATCH 005: the leading part of a chunk split at the assigned
+     // capacity.
+     Bytes(Bytes),
++    // FERRUM PATCH 008: response DATA tracked until h2 frames or drops it.
++    TrackedBuf(QueuedBuf<B>),
++    TrackedBytes(QueuedBuf<Bytes>),
+ }
+ 
+ impl<B: Buf> Buf for SendBuf<B> {
+@@ -525,6 +867,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+             Self::Cursor(ref c) => Buf::remaining(c),
+             Self::None => 0,
+             Self::Bytes(ref b) => b.remaining(),
++            Self::TrackedBuf(ref b) => b.remaining(),
++            Self::TrackedBytes(ref b) => b.remaining(),
+         }
+     }
+ 
+@@ -535,6 +879,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+             Self::Cursor(ref c) => c.chunk(),
+             Self::None => &[],
+             Self::Bytes(ref b) => b.chunk(),
++            Self::TrackedBuf(ref b) => b.chunk(),
++            Self::TrackedBytes(ref b) => b.chunk(),
+         }
+     }
+ 
+@@ -545,6 +891,22 @@ impl<B: Buf> Buf for SendBuf<B> {
+             Self::Cursor(ref mut c) => c.advance(cnt),
+             Self::None => {}
+             Self::Bytes(ref mut b) => b.advance(cnt),
++            Self::TrackedBuf(ref mut b) => b.advance(cnt),
++            Self::TrackedBytes(ref mut b) => b.advance(cnt),
++        }
++    }
++
++    fn copy_to_bytes(&mut self, len: usize) -> Bytes {
++        match *self {
++            Self::Buf(ref mut b) => b.copy_to_bytes(len),
++            Self::Cursor(ref mut c) => c.copy_to_bytes(len),
++            Self::None => {
++                assert_eq!(len, 0);
++                Bytes::new()
++            }
++            Self::Bytes(ref mut b) => b.copy_to_bytes(len),
++            Self::TrackedBuf(ref mut b) => b.copy_to_bytes(len),
++            Self::TrackedBytes(ref mut b) => b.copy_to_bytes(len),
+         }
+     }
+ 
+@@ -554,6 +916,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+             Self::Cursor(ref c) => c.chunks_vectored(dst),
+             Self::None => 0,
+             Self::Bytes(ref b) => b.chunks_vectored(dst),
++            Self::TrackedBuf(ref b) => b.chunks_vectored(dst),
++            Self::TrackedBytes(ref b) => b.chunks_vectored(dst),
+         }
+     }
+ }
 diff --git a/src/proto/h2/server.rs b/src/proto/h2/server.rs
-index d826975..423bcd3 100644
+index d826975..4fe76d4 100644
 --- a/src/proto/h2/server.rs
 +++ b/src/proto/h2/server.rs
 @@ -58,6 +58,8 @@ pub(crate) struct Config {
@@ -271,7 +702,7 @@ index d826975..423bcd3 100644
                      } else {
                          reply!(me, res, true);
                          return Poll::Ready(Ok(()));
-@@ -621,3 +654,529 @@ where
+@@ -621,3 +654,615 @@ where
          })
      }
  }
@@ -799,6 +1230,92 @@ index d826975..423bcd3 100644
 +            .expect("the stream ends")
 +            .expect_err("no response is served");
 +        assert_eq!(err.reason(), Some(h2::Reason::INTERNAL_ERROR));
++    }
++
++    /// FERRUM PATCH 008: DATA already queued inside h2 while the response body
++    /// awaits its next frame (`poll_frame` pending) stays under the stream's
++    /// write timeout when the peer shrinks its window, resetting only that
++    /// stream with `CANCEL` while a sibling stream succeeds.
++    #[tokio::test(start_paused = true)]
++    async fn queued_data_while_body_is_pending_resets_only_stalled_stream_on_window_shrink() {
++        const WINDOW: u32 = 8 * 1024 * 1024;
++        let (client_io, server_io) = tokio::io::duplex(CHUNK);
++        // Yield 4 chunks (exceeding the 1-chunk duplex so h2 keeps queued DATA)
++        // and then remain pending indefinitely.
++        let (body, dropped) = streaming(Some(4));
++        let body = Mutex::new(Some(body));
++        serve(server_io, true, Some(TIMEOUT), None, move || {
++            body.lock()
++                .unwrap()
++                .take()
++                .unwrap_or_else(|| Full::new(Bytes::new()).boxed())
++        });
++        let (mut sender, settings, set_paused) = settings_client(client_io, WINDOW).await;
++        set_paused(true);
++        let request = http::Request::get("http://t/").body(()).unwrap();
++        let (response_fut, _) = sender.send_request(request, true).expect("send stream 1");
++        tokio::time::sleep(TIMEOUT / 4).await;
++        // Shrink the window to 0 while the queued chunks are still inside h2
++        // and `poll_frame` is pending on the 5th chunk, then resume reads.
++        let shrunk = tokio::time::Instant::now();
++        settings.send(0).expect("driver alive");
++        tokio::time::sleep(TIMEOUT / 10).await;
++        set_paused(false);
++
++        let response = response_fut.await.expect("stream 1 head");
++        let mut stream = response.into_body();
++        let (_, reset) = drain_withholding_window(&mut stream, TIMEOUT * 10).await;
++        assert_eq!(reset, Some(h2::Reason::CANCEL));
++        let elapsed = shrunk.elapsed();
++        assert!(elapsed >= TIMEOUT, "reset before a whole closed bound: {elapsed:?}");
++        assert!(elapsed <= TIMEOUT * 2, "reset late: {elapsed:?}");
++        tokio::task::yield_now().await;
++        assert!(dropped.load(Ordering::SeqCst), "the stalled response body is released");
++
++        // Only the stalled stream was reset; a sibling request still succeeds.
++        let sibling_req = http::Request::get("http://t/").body(()).unwrap();
++        let (sibling_resp, _) = sender.send_request(sibling_req, true).expect("sibling");
++        let sibling_resp = sibling_resp.await.expect("connection stays healthy");
++        assert_eq!(sibling_resp.status(), http::StatusCode::OK);
++    }
++
++    /// FERRUM PATCH 008: a final `END_STREAM` DATA chunk already handed to h2
++    /// stays under the stream's write timeout if the peer shrinks its window
++    /// before h2 frames it, resetting only that stream with `CANCEL`.
++    #[tokio::test(start_paused = true)]
++    async fn queued_eos_tail_resets_only_stalled_stream_on_window_shrink() {
++        const WINDOW: u32 = 8 * 1024 * 1024;
++        let (client_io, server_io) = tokio::io::duplex(CHUNK);
++        let first = AtomicBool::new(true);
++        serve(server_io, true, Some(TIMEOUT), None, move || {
++            if first.swap(false, Ordering::SeqCst) {
++                Full::new(Bytes::from(vec![b'e'; 4 * CHUNK])).boxed()
++            } else {
++                Full::new(Bytes::new()).boxed()
++            }
++        });
++        let (mut sender, settings, set_paused) = settings_client(client_io, WINDOW).await;
++        set_paused(true);
++        let request = http::Request::get("http://t/").body(()).unwrap();
++        let (response_fut, _) = sender.send_request(request, true).expect("send stream 1");
++        tokio::time::sleep(TIMEOUT / 4).await;
++        let shrunk = tokio::time::Instant::now();
++        settings.send(0).expect("driver alive");
++        tokio::time::sleep(TIMEOUT / 10).await;
++        set_paused(false);
++
++        let response = response_fut.await.expect("stream 1 head");
++        let mut stream = response.into_body();
++        let (_, reset) = drain_withholding_window(&mut stream, TIMEOUT * 10).await;
++        assert_eq!(reset, Some(h2::Reason::CANCEL));
++        let elapsed = shrunk.elapsed();
++        assert!(elapsed >= TIMEOUT, "reset before a whole closed bound: {elapsed:?}");
++        assert!(elapsed <= TIMEOUT * 2, "reset late: {elapsed:?}");
++
++        let sibling_req = http::Request::get("http://t/").body(()).unwrap();
++        let (sibling_resp, _) = sender.send_request(sibling_req, true).expect("sibling");
++        let sibling_resp = sibling_resp.await.expect("connection stays healthy");
++        assert_eq!(sibling_resp.status(), http::StatusCode::OK);
 +    }
 +}
 diff --git a/src/server/conn/http2.rs b/src/server/conn/http2.rs

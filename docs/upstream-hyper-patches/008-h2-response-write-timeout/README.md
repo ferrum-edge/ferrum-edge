@@ -121,15 +121,14 @@ holds back `WINDOW_UPDATE`. With the RFC default 65,535-byte window, a stream
 is cut only if the client takes a whole bound to read one window's worth and
 grant more. At the `60` default that is slower than about 1 KiB/s.
 
-The bound times a chunk the pipe still holds. Bytes already handed to h2 are
-not timed while the pipe waits on the response body, just as bytes the kernel
-accepted are not timed on HTTP/1.1. If a client takes back its window with
-`SETTINGS_INITIAL_WINDOW_SIZE` while such bytes are queued and the body then
-produces nothing more, the exchange is held by an idle backend. That is
-`backend_read_timeout_ms`'s job: it arms on the body's `Pending` and ends the
-body, which resets the stream. Only a route that sets it to `0`, opting out of
-bounding an idle backend, holds that exchange until the backend sends again.
-The next chunk then stalls on the closed window and is timed.
+The bound tracks both chunks the pipe still holds AND DATA already handed to h2
+(`SendBuf::TrackedBuf` / `SendBuf::TrackedBytes`) while `poll_frame` is pending
+or after `END_STREAM` was queued: if a client takes back its window with
+`SETTINGS_INITIAL_WINDOW_SIZE` while bytes are queued in h2 and makes zero byte
+advancement for a full bound, the pipe resets only that stream with
+`RST_STREAM(CANCEL)` while leaving healthy sibling streams intact. Once h2
+finishes framing all queued bytes (`remaining == 0`), an idle body waiting on
+the backend never trips the bound.
 
 ## Regression tests
 

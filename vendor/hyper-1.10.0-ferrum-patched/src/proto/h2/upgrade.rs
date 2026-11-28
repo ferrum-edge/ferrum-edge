@@ -623,14 +623,62 @@ fn h2_to_io_error(e: h2::Error) -> std::io::Error {
 mod ferrum_connect_error_reset_tests {
     use std::future::poll_fn;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
 
     use bytes::Bytes;
     use h2::Reason;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     use super::super::{ping, SendBuf};
     use crate::common::io::Compat;
     use crate::rt::Write;
     use crate::upgrade::Upgraded;
+
+    /// Transport wrapper that notifies `written` the first time a non-empty
+    /// write succeeds after `armed` becomes `true`, letting tests synchronize
+    /// deterministically on a client writing `RST_STREAM` without sleeps.
+    struct SignalOnArmedWrite<T> {
+        inner: T,
+        armed: Arc<AtomicBool>,
+        written: Arc<tokio::sync::Notify>,
+    }
+
+    impl<T: AsyncRead + Unpin> AsyncRead for SignalOnArmedWrite<T> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<T: AsyncWrite + Unpin> AsyncWrite for SignalOnArmedWrite<T> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if matches!(res, Poll::Ready(Ok(n)) if n > 0) && self.armed.load(Ordering::Acquire) {
+                self.written.notify_one();
+            }
+            res
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
 
     /// Opens an HTTP/2 `CONNECT` stream over an in-memory pipe. Returns the
     /// server side as hyper's `Upgraded`, with its send task running, and the
@@ -951,6 +999,13 @@ mod ferrum_connect_error_reset_tests {
     #[tokio::test]
     async fn flush_fails_when_peer_reset_discards_buffered_bytes() {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let reset_armed = Arc::new(AtomicBool::new(false));
+        let reset_written = Arc::new(tokio::sync::Notify::new());
+        let signaled_client_io = SignalOnArmedWrite {
+            inner: client_io,
+            armed: Arc::clone(&reset_armed),
+            written: Arc::clone(&reset_written),
+        };
         let server = tokio::spawn(async move {
             let mut conn = h2::server::Builder::new()
                 .handshake::<_, SendBuf<Bytes>>(server_io)
@@ -967,7 +1022,7 @@ mod ferrum_connect_error_reset_tests {
             (conn, req.into_body(), send_stream)
         });
 
-        let (client, client_conn) = h2::client::handshake(client_io)
+        let (client, client_conn) = h2::client::handshake(signaled_client_io)
             .await
             .expect("client handshake");
         tokio::spawn(async move {
@@ -1008,13 +1063,19 @@ mod ferrum_connect_error_reset_tests {
         assert_eq!(progress.buffered.load(Ordering::Acquire), payload.len());
         assert_eq!(progress.discarded.load(Ordering::Acquire), 0);
 
-        // Peer sends RST_STREAM while the TrackedCursor is buffered inside h2.
-        // Give the client connection task a moment to write RST_STREAM into the
-        // duplex before polling server_conn so h2 processes the reset before
-        // framing DATA and discards the buffered TrackedCursor.
+        // Arm the transport signal, send RST_STREAM, and wait until the client
+        // transport has written the RST_STREAM frame into the duplex before
+        // resuming server_conn so h2 deterministically processes the reset
+        // before framing DATA and discards the buffered TrackedCursor.
+        let reset_flushed = reset_written.notified();
+        tokio::pin!(reset_flushed);
+        reset_flushed.as_mut().enable();
+        reset_armed.store(true, Ordering::Release);
         client_send.send_reset(Reason::CANCEL);
         drop(response);
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), reset_flushed)
+            .await
+            .expect("client transport writes RST_STREAM");
         tokio::spawn(async move { while server_conn.accept().await.is_some() {} });
 
         let flush_res = tokio::time::timeout(

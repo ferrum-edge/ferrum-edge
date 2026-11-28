@@ -1179,4 +1179,90 @@ mod ferrum_response_write_timeout_tests {
             .expect_err("no response is served");
         assert_eq!(err.reason(), Some(h2::Reason::INTERNAL_ERROR));
     }
+
+    /// FERRUM PATCH 008: DATA already queued inside h2 while the response body
+    /// awaits its next frame (`poll_frame` pending) stays under the stream's
+    /// write timeout when the peer shrinks its window, resetting only that
+    /// stream with `CANCEL` while a sibling stream succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn queued_data_while_body_is_pending_resets_only_stalled_stream_on_window_shrink() {
+        const WINDOW: u32 = 8 * 1024 * 1024;
+        let (client_io, server_io) = tokio::io::duplex(CHUNK);
+        // Yield 4 chunks (exceeding the 1-chunk duplex so h2 keeps queued DATA)
+        // and then remain pending indefinitely.
+        let (body, dropped) = streaming(Some(4));
+        let body = Mutex::new(Some(body));
+        serve(server_io, true, Some(TIMEOUT), None, move || {
+            body.lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| Full::new(Bytes::new()).boxed())
+        });
+        let (mut sender, settings, set_paused) = settings_client(client_io, WINDOW).await;
+        set_paused(true);
+        let request = http::Request::get("http://t/").body(()).unwrap();
+        let (response_fut, _) = sender.send_request(request, true).expect("send stream 1");
+        tokio::time::sleep(TIMEOUT / 4).await;
+        // Shrink the window to 0 while the queued chunks are still inside h2
+        // and `poll_frame` is pending on the 5th chunk, then resume reads.
+        let shrunk = tokio::time::Instant::now();
+        settings.send(0).expect("driver alive");
+        tokio::time::sleep(TIMEOUT / 10).await;
+        set_paused(false);
+
+        let response = response_fut.await.expect("stream 1 head");
+        let mut stream = response.into_body();
+        let (_, reset) = drain_withholding_window(&mut stream, TIMEOUT * 10).await;
+        assert_eq!(reset, Some(h2::Reason::CANCEL));
+        let elapsed = shrunk.elapsed();
+        assert!(elapsed >= TIMEOUT, "reset before a whole closed bound: {elapsed:?}");
+        assert!(elapsed <= TIMEOUT * 2, "reset late: {elapsed:?}");
+        tokio::task::yield_now().await;
+        assert!(dropped.load(Ordering::SeqCst), "the stalled response body is released");
+
+        // Only the stalled stream was reset; a sibling request still succeeds.
+        let sibling_req = http::Request::get("http://t/").body(()).unwrap();
+        let (sibling_resp, _) = sender.send_request(sibling_req, true).expect("sibling");
+        let sibling_resp = sibling_resp.await.expect("connection stays healthy");
+        assert_eq!(sibling_resp.status(), http::StatusCode::OK);
+    }
+
+    /// FERRUM PATCH 008: a final `END_STREAM` DATA chunk already handed to h2
+    /// stays under the stream's write timeout if the peer shrinks its window
+    /// before h2 frames it, resetting only that stream with `CANCEL`.
+    #[tokio::test(start_paused = true)]
+    async fn queued_eos_tail_resets_only_stalled_stream_on_window_shrink() {
+        const WINDOW: u32 = 8 * 1024 * 1024;
+        let (client_io, server_io) = tokio::io::duplex(CHUNK);
+        let first = AtomicBool::new(true);
+        serve(server_io, true, Some(TIMEOUT), None, move || {
+            if first.swap(false, Ordering::SeqCst) {
+                Full::new(Bytes::from(vec![b'e'; 4 * CHUNK])).boxed()
+            } else {
+                Full::new(Bytes::new()).boxed()
+            }
+        });
+        let (mut sender, settings, set_paused) = settings_client(client_io, WINDOW).await;
+        set_paused(true);
+        let request = http::Request::get("http://t/").body(()).unwrap();
+        let (response_fut, _) = sender.send_request(request, true).expect("send stream 1");
+        tokio::time::sleep(TIMEOUT / 4).await;
+        let shrunk = tokio::time::Instant::now();
+        settings.send(0).expect("driver alive");
+        tokio::time::sleep(TIMEOUT / 10).await;
+        set_paused(false);
+
+        let response = response_fut.await.expect("stream 1 head");
+        let mut stream = response.into_body();
+        let (_, reset) = drain_withholding_window(&mut stream, TIMEOUT * 10).await;
+        assert_eq!(reset, Some(h2::Reason::CANCEL));
+        let elapsed = shrunk.elapsed();
+        assert!(elapsed >= TIMEOUT, "reset before a whole closed bound: {elapsed:?}");
+        assert!(elapsed <= TIMEOUT * 2, "reset late: {elapsed:?}");
+
+        let sibling_req = http::Request::get("http://t/").body(()).unwrap();
+        let (sibling_resp, _) = sender.send_request(sibling_req, true).expect("sibling");
+        let sibling_resp = sibling_resp.await.expect("connection stays healthy");
+        assert_eq!(sibling_resp.status(), http::StatusCode::OK);
+    }
 }
