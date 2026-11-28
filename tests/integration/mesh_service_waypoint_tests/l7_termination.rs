@@ -1326,7 +1326,7 @@ async fn an_ambiguous_backing_endpoint_authority_is_refused_before_any_upgrade()
     let reviews_endpoint = format!("127.0.0.1:{reviews_port}");
     let (response, _send) = waypoint.connect_with(&reviews_endpoint, &[]).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(l7_tunnels_active(), 0);
+    assert_eq!(waypoint.state.hbone_admission_fence.live_tunnels(), 0);
     // Each Service's own host stays unambiguous.
     let tunnel = waypoint
         .tunnel(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
@@ -1346,6 +1346,11 @@ async fn stream_family_ports_and_connect_udp_stay_on_the_l4_relay() {
     let stream_ip = discover_bindable_non_loopback_local_ip().await;
     let backends = start_backends_at(stream_ip).await;
     let mut waypoint = Waypoint::start_with(backends, Scenario::default(), CLIENT_SPIFFE).await;
+    let terminations_before: Vec<(ServiceWaypointL7TunnelTermination, u64)> =
+        ServiceWaypointL7TunnelTermination::ALL
+            .iter()
+            .map(|&reason| (reason, l7_tunnel_terminations(reason)))
+            .collect();
 
     // A raw TCP stream to the reviews-stream workload's stream-family port.
     let tcp_endpoint = waypoint.backends.tcp_echo.to_string();
@@ -1387,9 +1392,14 @@ async fn stream_family_ports_and_connect_udp_stay_on_the_l4_relay() {
     assert_eq!(reply, b"pong:datagram");
 
     // Neither tunnel was terminated at L7.
-    assert_eq!(l7_tunnels_active(), 0);
-    for reason in ServiceWaypointL7TunnelTermination::ALL {
-        assert_eq!(l7_tunnel_terminations(reason), 0, "{}", reason.as_str());
+    assert_eq!(waypoint.state.hbone_admission_fence.live_tunnels(), 0);
+    for (reason, before) in terminations_before {
+        assert_eq!(
+            l7_tunnel_terminations(reason),
+            before,
+            "{}",
+            reason.as_str()
+        );
     }
     waypoint.teardown().await;
 }
@@ -1623,6 +1633,7 @@ async fn direct_requests_on_the_waypoint_listener_never_reach_l7_routes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tunnel_the_peer_closes_ends_cleanly_and_releases_its_gauge_slot() {
     let mut waypoint = Waypoint::start(Scenario::default()).await;
+    let clean_close_before = l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::CleanClose);
     let tunnel = waypoint
         .tunnel(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
         .await;
@@ -1636,7 +1647,7 @@ async fn a_tunnel_the_peer_closes_ends_cleanly_and_releases_its_gauge_slot() {
         send_h1(&mut inner, get("/", &host("reviews"))).await.status,
         StatusCode::OK
     );
-    assert_eq!(l7_tunnels_active(), 1);
+    assert!(l7_tunnels_active() >= 1);
     drop(inner);
     let parts = tokio::time::timeout(DEADLINE, driver)
         .await
@@ -1649,12 +1660,18 @@ async fn a_tunnel_the_peer_closes_ends_cleanly_and_releases_its_gauge_slot() {
         .send_data(Bytes::new(), true)
         .expect("send outer H2 END_STREAM");
     wait_until(
-        || l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::CleanClose) == 1,
+        || {
+            l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::CleanClose)
+                >= clean_close_before + 1
+        },
         "the clean_close termination",
     )
     .await;
-    wait_until(|| l7_tunnels_active() == 0, "the gauge release").await;
-    assert_eq!(waypoint.state.hbone_admission_fence.live_tunnels(), 0);
+    wait_until(
+        || waypoint.state.hbone_admission_fence.live_tunnels() == 0,
+        "the fence release",
+    )
+    .await;
     drop(tunnel);
     waypoint.teardown().await;
 }

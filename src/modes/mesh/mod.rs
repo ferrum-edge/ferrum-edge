@@ -2481,16 +2481,14 @@ fn build_service_waypoint_l7_targets(
     let secured = runtime.service_waypoint_secured_transport_required();
     let mut targets: Vec<UpstreamTarget> = Vec::new();
     let mut backing_endpoints: Vec<(std::net::IpAddr, u16)> = Vec::new();
-    for workload in workloads.iter().filter(|workload| {
-        !workload.remote_provenance
-            && !crate::modes::mesh::multicluster::workload_is_remote(workload, multi_cluster)
-            && workload.attached_service_namespace() == service.namespace
-            && workload.service_name == service.name
-            && service
-                .workloads
-                .iter()
-                .any(|reference| reference.spiffe_id == workload.spiffe_id)
-    }) {
+    // Use the same `matched_local_service_workloads` matcher that
+    // `AuthorizationPolicy` (`authz.rs`) and `RequestAuthentication`
+    // (`scope_request_auth_to_node_waypoint_destinations`) use, so the
+    // waypoint never dials a workload whose policies it did not evaluate.
+    for workload in matched_local_service_workloads(service, workloads, multi_cluster)
+        .into_iter()
+        .filter(|workload| !workload.remote_provenance)
+    {
         // A declared `targetPort` that does not resolve skips the
         // workload rather than dialing the Service port.
         let Some(app_port) = service_port.backend_port_for(&workload.ports) else {

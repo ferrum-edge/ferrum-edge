@@ -2151,6 +2151,7 @@ impl MeshSlice {
                         }
                     })
                 },
+                false,
             )
         } else {
             MeshHttpRouteSet::default()
@@ -2609,7 +2610,13 @@ impl MeshSlice {
         // route destination through that Service's own workloads, which the
         // namespace-local workload view above never holds.
         let (workloads, cross_namespace_destination_workloads) =
-            with_cross_namespace_destination_workloads(workloads, &http_routes, &services, mesh);
+            with_cross_namespace_destination_workloads(
+                workloads,
+                &http_routes,
+                &services,
+                mesh,
+                request.service_waypoint_http_routes,
+            );
         let http_routes = MeshHttpRouteSet {
             cross_namespace_destination_workloads,
             ..http_routes
@@ -3127,6 +3134,7 @@ fn with_cross_namespace_destination_workloads(
     http_routes: &MeshHttpRouteSet,
     services: &[MeshService],
     mesh: &MeshConfig,
+    emit_service_name: bool,
 ) -> (Vec<Workload>, Vec<MeshHttpRouteDestinationWorkload>) {
     if http_routes.authorized_cross_namespace_targets.is_empty() {
         return (workloads, Vec::new());
@@ -3196,13 +3204,19 @@ fn with_cross_namespace_destination_workloads(
     }
     // Every added record's key. A key the ordinary view already held was
     // never added (`present`), so none of its records leaves ordinary routing.
+    // Omit `service_name` on Sidecar/NodeWaypoint slices so older revision-10
+    // data planes with `deny_unknown_fields` never reject the wire payload.
     let added_keys: BTreeSet<MeshHttpRouteDestinationWorkload> = added
         .iter()
         .filter_map(|&index| mesh.workloads.get(index))
         .map(|workload| MeshHttpRouteDestinationWorkload {
             namespace: workload.namespace.clone(),
             spiffe_id: workload.spiffe_id.as_str().to_string(),
-            service_name: workload.service_name.clone(),
+            service_name: if emit_service_name {
+                workload.service_name.clone()
+            } else {
+                String::new()
+            },
         })
         .collect();
     (workloads, added_keys.into_iter().collect())
@@ -4331,6 +4345,7 @@ pub(crate) fn mesh_route_dispatch_rule_upstream_ids(config: &serde_json::Value) 
 /// binding's route proxies it serves (ServiceWaypoint host and owner
 /// admission, issue #7500; every other topology admits them all).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn node_waypoint_http_route_set(
     config: &GatewayConfig,
     mesh: &MeshConfig,
@@ -4340,6 +4355,7 @@ fn node_waypoint_http_route_set(
     portless_rewrite_cluster_domain: Option<&str>,
     cluster_domain: &str,
     cross_namespace_target_visible: &dyn Fn(&str, &str, u16) -> bool,
+    emit_proxy_namespace: bool,
 ) -> MeshHttpRouteSet {
     use crate::config::types::{PluginConfig, Upstream};
     use crate::modes::mesh::config::{
@@ -4597,7 +4613,11 @@ fn node_waypoint_http_route_set(
         set.authorized_cross_namespace_targets
             .extend(route_targets.into_iter().map(|(namespace, name)| {
                 MeshHttpRouteCrossNamespaceTarget {
-                    proxy_namespace: proxy.namespace.clone(),
+                    proxy_namespace: if emit_proxy_namespace {
+                        proxy.namespace.clone()
+                    } else {
+                        String::new()
+                    },
                     proxy_id: proxy.id.clone(),
                     namespace,
                     name,
@@ -4749,6 +4769,7 @@ fn service_waypoint_http_route_set(
                         .any(|service_port| service_port.port == port)
             })
         },
+        true,
     );
     // Which bound Service each carried route is admitted for: the data plane
     // builds each Service's route partition from exactly these, since only

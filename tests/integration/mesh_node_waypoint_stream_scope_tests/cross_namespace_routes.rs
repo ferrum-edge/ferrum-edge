@@ -389,7 +389,7 @@ fn the_control_plane_carries_an_authorized_target_only_to_a_data_plane_that_sees
     assert_eq!(
         slice.http_routes.authorized_cross_namespace_targets,
         vec![MeshHttpRouteCrossNamespaceTarget {
-            proxy_namespace: DEFAULT_NAMESPACE.to_string(),
+            proxy_namespace: String::new(),
             proxy_id: routes[0].clone(),
             namespace: OTHER.to_string(),
             name: "ratings".to_string(),

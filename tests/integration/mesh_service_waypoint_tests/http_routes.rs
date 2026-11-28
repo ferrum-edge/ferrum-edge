@@ -3126,13 +3126,106 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
         .iter()
         .find(|p| p.id == ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_REFUSED_PLUGIN_ID)
         .expect("scoped RequestAuthentication refusal plugin emitted");
-    let trigger_json = serde_json::to_string(&refusal.trigger).expect("serialize trigger");
+    let trigger_val = serde_json::to_value(&refusal.trigger).expect("serialize trigger");
+    fn collect_namespace_matches<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(m) = map.get("match").and_then(serde_json::Value::as_object)
+                    && let Some(ns_arr) = m.get("namespace").and_then(serde_json::Value::as_array)
+                {
+                    for ns in ns_arr.iter().filter_map(serde_json::Value::as_str) {
+                        out.push(ns);
+                    }
+                }
+                for child in map.values() {
+                    collect_namespace_matches(child, out);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for child in arr {
+                    collect_namespace_matches(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn has_conjoined_ns_and_proxy(v: &serde_json::Value, ns: &str, proxy_id: &str) -> bool {
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(all) = map.get("all").and_then(serde_json::Value::as_array) {
+                    let has_ns = all.iter().any(|item| {
+                        item.get("match")
+                            .and_then(|m| m.get("namespace"))
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|arr| arr.iter().any(|s| s.as_str() == Some(ns)))
+                    });
+                    let has_id = all.iter().any(|item| {
+                        item.get("match")
+                            .and_then(|m| m.get("proxy_id"))
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|arr| arr.iter().any(|s| s.as_str() == Some(proxy_id)))
+                    });
+                    if has_ns && has_id {
+                        return true;
+                    }
+                }
+                map.values()
+                    .any(|child| has_conjoined_ns_and_proxy(child, ns, proxy_id))
+            }
+            serde_json::Value::Array(arr) => arr
+                .iter()
+                .any(|child| has_conjoined_ns_and_proxy(child, ns, proxy_id)),
+            _ => false,
+        }
+    }
     assert!(
-        trigger_json.contains(TENANT_NAMESPACE) && trigger_json.contains(&shared_proxy_id),
-        "refusal trigger must pin tenant namespace for colliding proxy_id: {trigger_json}"
+        has_conjoined_ns_and_proxy(&trigger_val, TENANT_NAMESPACE, &shared_proxy_id),
+        "refusal trigger must conjoin tenant namespace with colliding proxy_id: {trigger_val}"
+    );
+    let mut matched_namespaces = Vec::new();
+    collect_namespace_matches(&trigger_val, &mut matched_namespaces);
+    assert!(
+        !matched_namespaces.contains(&WAYPOINT_NAMESPACE),
+        "refusal trigger must not match the healthy default namespace: {trigger_val}"
+    );
+
+    // 5. Dialing (`build_service_waypoint_l7_targets`) and policy evaluation
+    //    (`matched_local_service_workloads`) consume one workload per Service
+    //    `WorkloadRef`, so an extra unreferenced workload sharing a SPIFFE ID
+    //    is never dialed without its policies being evaluated.
+    let mut dup_wl_cfg = cp_config(Some(binding("service")), &default_virtual_services());
+    {
+        let mesh = dup_wl_cfg.mesh.as_mut().expect("mesh block");
+        let mut extra = mesh
+            .workloads
+            .iter()
+            .find(|w| w.namespace == WAYPOINT_NAMESPACE && w.service_name == "reviews")
+            .expect("reviews workload")
+            .clone();
+        extra.addresses = vec!["10.0.9.222".to_string()];
+        // Intentionally do NOT add a second WorkloadRef to `reviews`.
+        mesh.workloads.push(extra);
+    }
+    let dup_wl_slice = served_slice(&dup_wl_cfg, &request);
+    let dup_wl_prepared = prepare_gateway_config_from_mesh_slice(&dup_wl_slice, &runtime)
+        .expect("single-ref duplicate-SPIFFE slice materializes");
+    let reviews_upstream = dup_wl_prepared
+        .upstreams
+        .iter()
+        .find(|u| u.id == service_waypoint_l7_upstream_id(WAYPOINT_NAMESPACE, "reviews", 8080))
+        .expect("reviews L7 upstream");
+    assert!(
+        reviews_upstream
+            .targets
+            .iter()
+            .any(|t| t.host == REVIEWS_IP),
+        "the referenced reviews workload is dialed"
     );
     assert!(
-        !trigger_json.contains(WAYPOINT_NAMESPACE),
-        "refusal trigger must not spill onto the healthy default namespace: {trigger_json}"
+        !reviews_upstream
+            .targets
+            .iter()
+            .any(|t| t.host == "10.0.9.222"),
+        "an unreferenced second workload sharing a SPIFFE ID must not be dialed"
     );
 }
