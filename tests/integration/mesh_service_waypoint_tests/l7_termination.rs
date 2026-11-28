@@ -2885,7 +2885,6 @@ async fn inner_websocket_upgrade_is_refused_405_and_keeps_fence_and_permit_live(
             .expect("inner HTTP/1.1 handshake");
     let driver = tokio::spawn(connection);
     assert_eq!(waypoint.state.hbone_admission_fence.live_tunnels(), 1);
-    assert_eq!(l7_tunnels_active(), 1);
 
     let ws_upgrade = Request::builder()
         .method(Method::GET)
@@ -2903,6 +2902,9 @@ async fn inner_websocket_upgrade_is_refused_405_and_keeps_fence_and_permit_live(
         StatusCode::METHOD_NOT_ALLOWED,
         "inner HTTP/1.1 WebSocket upgrade must be rejected with 405"
     );
+    // Checked after the first inner response so `serve_tunnel` is guaranteed to
+    // have entered and incremented the active gauge.
+    assert_eq!(l7_tunnels_active(), 1);
 
     let nested_connect = Request::builder()
         .method(Method::CONNECT)
@@ -2943,11 +2945,19 @@ async fn inner_websocket_upgrade_is_refused_405_and_keeps_fence_and_permit_live(
     );
     drop(inner);
     let _ = tokio::time::timeout(DEADLINE, driver).await;
+    // Wait until BOTH the fence entry is retired AND the spawned tunnel task
+    // has dropped its semaphore permit before reopening.
+    let permits = waypoint
+        .state
+        .service_waypoint_l7_tunnels
+        .as_ref()
+        .expect("max_connections=1 initializes tunnel semaphore");
     let deadline = tokio::time::Instant::now() + DEADLINE;
-    while waypoint.state.hbone_admission_fence.live_tunnels() > 0 {
+    while waypoint.state.hbone_admission_fence.live_tunnels() > 0 || permits.available_permits() < 1
+    {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "first tunnel permit did not release after close"
+            "first tunnel fence entry and semaphore permit did not release after close"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

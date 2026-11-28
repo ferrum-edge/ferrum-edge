@@ -2233,12 +2233,20 @@ fn destination_policy_scope_index(
     // Review F4 (round 5): every ordinary Service upstream above is scoped
     // from the routing view alone, exactly as without any grant. Only a
     // cross-namespace destination clone (issue #7499) also reaches the
-    // workloads the data plane holds apart for authorized routes, so only its
-    // targets resolve against the complete destination view.
+    // workloads the data plane holds apart for authorized routes, and is
+    // bounded to workloads of the target Service's own namespace or the
+    // subscriber/waypoint namespace (mirroring `narrow_cross_namespace_target_service_refs`
+    // and `materialize_cross_namespace_destination_sources`) even when an
+    // already-bound Service keeps third-namespace WorkloadEntries for ordinary
+    // routing.
     let mut clone_service_port_scopes = HashMap::new();
     let mut clone_service_port_endpoints = HashMap::new();
     let mut clone_workload_backend_hosts = workload_backend_hosts.clone();
-    if !destination_workloads.is_empty() {
+    let has_cross_namespace_clones = route_upstreams.iter().any(|upstream| {
+        crate::modes::mesh::is_cross_namespace_destination_clone_id(&upstream.id)
+            || crate::modes::mesh::is_cross_namespace_destination_source_id(&upstream.id)
+    });
+    if !destination_workloads.is_empty() || has_cross_namespace_clones {
         let complete: Vec<crate::modes::mesh::config::Workload> = slice
             .workloads
             .iter()
@@ -2253,11 +2261,16 @@ fn destination_policy_scope_index(
             }
         }
         for service in &slice.services {
+            let granted_workloads: Vec<crate::modes::mesh::config::Workload> = complete
+                .iter()
+                .filter(|w| w.namespace == service.namespace || w.namespace == slice.namespace)
+                .cloned()
+                .collect();
             for service_port in &service.ports {
                 let scopes = destination_policy_scopes_for_service_port(
                     service,
                     service_port,
-                    &complete,
+                    &granted_workloads,
                     slice.multi_cluster.as_ref(),
                 );
                 if scopes.scopes.is_empty() {
@@ -2270,8 +2283,8 @@ fn destination_policy_scope_index(
         }
     }
     for upstream in route_upstreams {
-        let clone = !destination_workloads.is_empty()
-            && crate::modes::mesh::is_cross_namespace_destination_clone_id(&upstream.id);
+        let clone = crate::modes::mesh::is_cross_namespace_destination_clone_id(&upstream.id)
+            || crate::modes::mesh::is_cross_namespace_destination_source_id(&upstream.id);
         let (service_port_scopes, service_port_endpoints, workload_backend_hosts) = if clone {
             (
                 &clone_service_port_scopes,
@@ -8285,6 +8298,90 @@ mod tests {
                 .len(),
             1,
             "a route over two ports of one Service evaluates its scope once"
+        );
+    }
+
+    #[test]
+    fn cross_namespace_clone_scopes_exclude_third_namespace_workload_entries_on_bound_service() {
+        use super::{NodeWaypointRouteUpstreamConfig, destination_policy_scope_index};
+
+        let tenant_pod: crate::modes::mesh::config::Workload =
+            serde_json::from_value(serde_json::json!({
+                "spiffe_id": "spiffe://cluster.local/ns/tenant/sa/orders",
+                "selector": {"labels": {"app": "orders"}},
+                "service_name": "orders",
+                "addresses": ["10.2.0.10"],
+                "trust_domain": "cluster.local",
+                "namespace": "tenant"
+            }))
+            .expect("tenant workload");
+        let legacy_we: crate::modes::mesh::config::Workload =
+            serde_json::from_value(serde_json::json!({
+                "spiffe_id": "spiffe://cluster.local/ns/legacy/sa/orders",
+                "selector": {"labels": {"app": "orders-legacy"}},
+                "service_name": "orders",
+                "service_namespace": "tenant",
+                "addresses": ["10.8.0.77"],
+                "trust_domain": "cluster.local",
+                "namespace": "legacy"
+            }))
+            .expect("legacy workload");
+        let orders_service: crate::modes::mesh::config::MeshService =
+            serde_json::from_value(serde_json::json!({
+                "name": "orders",
+                "namespace": "tenant",
+                "ports": [{"port": 8080}],
+                "workloads": [
+                    {"spiffe_id": "spiffe://cluster.local/ns/tenant/sa/orders"},
+                    {"spiffe_id": "spiffe://cluster.local/ns/legacy/sa/orders"}
+                ]
+            }))
+            .expect("orders service");
+        let slice = crate::modes::mesh::slice::MeshSlice {
+            namespace: "default".to_string(),
+            services: vec![orders_service],
+            workloads: vec![tenant_pod, legacy_we],
+            ..crate::modes::mesh::slice::MeshSlice::default()
+        };
+        let xns_clone: NodeWaypointRouteUpstreamConfig =
+            serde_json::from_value(serde_json::json!({
+                "id": "__mesh-out-vs-xns-upstream-deadbeef",
+                "namespace": "default",
+                "targets": [
+                    {"host": "10.2.0.10", "port": 8080, "service_namespace": "tenant", "service_name": "orders", "service_port": 8080}
+                ]
+            }))
+            .expect("xns clone upstream");
+
+        let index = destination_policy_scope_index(&slice, &[], &[xns_clone], &[]);
+
+        let ordinary_id = crate::modes::mesh::service_waypoint_l7::service_waypoint_l7_upstream_id(
+            "tenant", "orders", 8080,
+        );
+        let ordinary_scopes = index
+            .by_upstream
+            .get("tenant", &ordinary_id)
+            .expect("ordinary bound upstream scopes");
+        assert!(
+            ordinary_scopes.iter().any(|s| s.namespace == "legacy"),
+            "ordinary bound Service upstream keeps the third-namespace WorkloadEntry scope"
+        );
+        assert!(
+            ordinary_scopes.iter().any(|s| s.namespace == "tenant"),
+            "ordinary bound Service upstream includes the target-namespace scope"
+        );
+
+        let clone_scopes = index
+            .by_upstream
+            .get("default", "__mesh-out-vs-xns-upstream-deadbeef")
+            .expect("granted clone scopes");
+        assert!(
+            clone_scopes.iter().any(|s| s.namespace == "tenant"),
+            "granted clone includes the target-namespace workload scope"
+        );
+        assert!(
+            !clone_scopes.iter().any(|s| s.namespace == "legacy"),
+            "granted clone excludes third-namespace WorkloadEntry scope so legacy DENY/RequestAuth cannot block it"
         );
     }
 }

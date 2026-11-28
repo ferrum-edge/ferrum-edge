@@ -2894,6 +2894,9 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
         });
         let mut bound_cfg = cp_config(Some(legacy_binding), &grant_bound_ns);
         {
+            use ferrum_edge::modes::mesh::config::{
+                MeshJwtRule, MeshRequestAuthentication, WorkloadSelector,
+            };
             let mesh = bound_cfg.mesh.as_mut().expect("mesh block");
             let helper_workload =
                 workload_for("helper", "legacy", [("app", "helper")], ["10.0.8.50"]);
@@ -2917,6 +2920,43 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
                 .find(|s| s.namespace == TENANT_NAMESPACE && s.name == "orders")
                 .expect("orders service");
             orders_svc.workloads.push(legacy_ref);
+            // Attach a RequestAuthentication scoped ONLY to the `legacy` WorkloadEntry:
+            // if the granted route's scope index still saw `legacy`, RequestAuthentication
+            // destination scoping would refuse `ratings-to-orders` as divergent (503).
+            let jwks = json!({"keys": [{
+                "kty": "EC",
+                "crv": "P-256",
+                "x": "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+                "y": "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+                "use": "sig",
+                "alg": "ES256",
+                "kid": "1"
+            }]})
+            .to_string();
+            mesh.request_authentications
+                .push(MeshRequestAuthentication {
+                    name: "legacy-only-jwt".to_string(),
+                    namespace: "legacy".to_string(),
+                    scope: PolicyScope::WorkloadSelector {
+                        selector: WorkloadSelector {
+                            labels: [("app".to_string(), "orders-legacy".to_string())]
+                                .into_iter()
+                                .collect(),
+                            namespace: Some("legacy".to_string()),
+                        },
+                    },
+                    jwt_rules: vec![MeshJwtRule {
+                        issuer: "https://legacy.example".to_string(),
+                        audiences: Vec::new(),
+                        jwks_uri: None,
+                        jwks: Some(jwks),
+                        from_headers: Vec::new(),
+                        from_params: Vec::new(),
+                        forward_original_token: false,
+                        output_claim_to_headers: Vec::new(),
+                    }],
+                    refused: false,
+                });
         }
         let bound_slice = served_slice(&bound_cfg, &request);
         let bound_prepared = prepare_gateway_config_from_mesh_slice(&bound_slice, &runtime)
@@ -2948,6 +2988,20 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
         assert!(
             !xns_source.targets.iter().any(|t| t.host == "10.0.8.77"),
             "granted route does not dial the third-namespace WorkloadEntry"
+        );
+        let granted_proxy = bound_prepared
+            .proxies
+            .iter()
+            .find(|p| p.namespace == WAYPOINT_NAMESPACE && p.id.contains("ratings-to-orders"))
+            .expect(
+                "legacy-only RequestAuthentication must not refuse the granted route as divergent",
+            );
+        assert!(
+            !granted_proxy
+                .plugins
+                .iter()
+                .any(|plugin_id| plugin_id.contains("jwt")),
+            "legacy-only RequestAuthentication must not attach to the granted route"
         );
     }
 
