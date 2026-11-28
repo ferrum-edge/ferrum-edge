@@ -45,10 +45,12 @@ configuration that 0.9.21 accepted, so review every section before upgrading.
 Every PostgreSQL, MySQL, SQLite and MongoDB database created by a 0.9.x
 release is rebuilt from a logical backup
 ([Database rebuild-and-restore](#every-09x-database-is-rebuilt-and-restored-7523)).
-CP/DP must run the same build, and the ConfigSync revision is now `8`. The
-matching `contracts-edge-1.0.0` release must be cut from the verified release
-commit after the Edge release is published; move downstream contract pins when
-each consumer adopts 1.0.0.
+CP/DP must run the same build, and the ConfigSync revision is now `10`
+(`1.0.0+configsync.r10`;
+[ConfigSync revision 10](#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500)).
+The matching `contracts-edge-1.0.0` release must be cut from the verified
+release commit after the Edge release is published; move downstream contract
+pins when each consumer adopts 1.0.0.
 
 ### Upgrade order for 0.9.21 deployments
 
@@ -66,16 +68,20 @@ Do these in order; each step links to the section that explains it.
    export per namespace, which you also restore into a scratch 1.0.0 database
    ([Unknown configuration keys](#unknown-configuration-keys-are-rejected-7520-7524)).
    Fix what they name on 0.9.21.
-3. **Rebuild each database under a configuration-write freeze**: record the
+3. **If you build Ferrum Edge with custom plugins, rebuild them against
+   1.0.0** before staging: public timestamp types are now `UtcTimestamp`, and
+   a plugin that still uses `chrono` must depend on it itself
+   ([Custom plugins](#custom-plugins-timestamps-use-utctimestamp-instead-of-chrono-issue-7419)).
+4. **Rebuild each database under a configuration-write freeze**: record the
    namespace registry, freeze writes, take the final exports, recreate the
    namespaces and restore with the 1.0.0 binary on staging ports, and cut over
    before lifting the freeze, keeping the 0.9.21 database untouched for
    rollback
    ([Database rebuild-and-restore](#every-09x-database-is-rebuilt-and-restored-7523)).
-4. **Upgrade the control plane, then every data plane, in one window**
-   ([ConfigSync revision 8](#configsync-revision-8-and-the-cp-first-upgrade-7520-7524)),
+5. **Upgrade the control plane, then every data plane, in one window**
+   ([ConfigSync revision 10](#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500)),
    including native mesh data planes.
-5. **Move contract pins** to `contracts-edge-1.0.0` once it is published and
+6. **Move contract pins** to `contracts-edge-1.0.0` once it is published and
    each consumer adopts Edge 1.0.0.
 
 ### Every 0.9.x database is rebuilt and restored (#7523)
@@ -102,7 +108,7 @@ and [admin_backup_restore.md](admin_backup_restore.md):
    either step names on 0.9.21. Rehearsal exports are not the cutover data.
 2. **Record the namespace registry.** A backup carries only namespace-scoped
    resources, never the namespace registry row
-   ([admin_backup_restore.md](admin_backup_restore.md#namespace-metadata-is-not-part-of-a-backup)).
+   ([admin_backup_restore.md](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)).
    Record every registered namespace and its `description` with
    `GET /namespaces` and `GET /namespaces/{name}`.
 3. **Freeze configuration writes** from the final exports through cutover: stop
@@ -273,16 +279,18 @@ check of the full backup payload; the backup loader is a partial preflight:
   time it is submitted with `POST` / `PUT /api-specs`. Neither check finds such
   a key; review the source spec documents themselves.
 
-### ConfigSync revision 8 and the CP-first upgrade (#7520, #7524)
+### ConfigSync revision 10 and the CP-first upgrade (#7520, #7524, #7499, #7500)
 
-The ConfigSync build identity is now `1.0.0+configsync.r8`. Revision 7 (#7520)
+The ConfigSync build identity is now `1.0.0+configsync.r10`. Revision 7 (#7520)
 removed the two passive-health fields and closed the passive object; revision
-8 (#7524) closes the other nested proxy, upstream and mesh objects. A 0.9.21 peer
-(`0.9.21+configsync.r6`) is refused at `Subscribe` with `ConfigSync build
-mismatch` (see [Build Identity Gate](#build-identity-gate)). Native mesh data
-planes subscribe with `MeshSubscribe`, which refuses a peer with a different
-major.minor version, so a 0.9.x mesh data plane is refused by a 1.0.0 control
-plane as well.
+8 (#7524) closes the other nested proxy, upstream and mesh objects; revision 9
+(#7499) adds cross-namespace VirtualService destination metadata; revision 10
+(#7500) adds ServiceWaypoint route projection metadata. A 0.9.21 peer
+(`0.9.21+configsync.r6`) or any peer on an earlier 1.0.0 revision is refused at
+`Subscribe` with `ConfigSync build mismatch` (see
+[Build Identity Gate](#build-identity-gate)). Native mesh data planes subscribe
+with `MeshSubscribe`, which refuses a peer with a different major.minor version,
+so a 0.9.x mesh data plane is refused by a 1.0.0 control plane as well.
 
 **Operator action:** follow [Upgrade Order](#upgrade-order): upgrade every
 control plane first (on its rebuilt database), then every data plane and mesh
@@ -305,34 +313,35 @@ last value. YAML documents were already refused this way.
 **Operator action:** run `ferrum-edge validate` on JSON config files and remove
 repeated members. A `GET /backup` export never contains them.
 
-### Cross-namespace VirtualService destinations are refused and reported (#7528, issue #7499)
+### Cross-namespace VirtualService destinations require a ReferenceGrant (#7499)
 
-Cross-namespace VirtualService `http[]` destinations are not served by Sidecar
-or NodeWaypoint mesh data planes in 1.0.0 (issue #7499 is open). They already
-refused a carried route whose direct destination, `mesh_route_dispatch` rule
-destination or DestinationRule-governed split leg named a Service in another
-namespace. 1.0.0 also refuses a weighted split with such a leg when no
-DestinationRule governs it; before, that leg could receive traffic whenever
-the data plane's slice modeled the other namespace's Service and its
-workloads. Routes naming the refused split are removed, and the rest of the
-slice applies. The host keeps its plain Service route only where one exists: a
-VirtualService host that no modeled Service owns is no longer routed by the
-mesh data plane. A route that the translator terminates unconditionally with a
-`404` keeps answering that `404`, with the refused split detached.
+Sidecar and NodeWaypoint mesh data planes now serve cross-namespace Istio
+`VirtualService` `http[]` destinations (direct, dispatch-rule, and weighted-split
+legs) when authorized by a matching Gateway API `ReferenceGrant` in the target
+Service's namespace (`from: networking.istio.io/VirtualService` in the route's
+namespace, `to: ""/Service` matching the target Service or namespace-wide).
+Every destination without a matching `ReferenceGrant` is refused fail-closed:
+admission runs before route translation and rejects the entire mesh-bound
+`VirtualService` (including any gateway routes on a dual-bound object) with
+`FerrumAccepted=False` / `RefNotPermitted`, emitting no routes for it. If a
+previously translated carried route arrives at a data plane without
+authorization metadata during slice materialization, the data plane withholds
+routes naming the unauthorized destination or split, leaving plain Service
+routing where one exists (and keeping any already-translated unconditional
+`404` with the refused split detached).
 
-A mesh-bound VirtualService that names such a destination stays
-`FerrumAccepted=True`, because its gateway routes are unaffected. Its condition
-message now counts the cross-namespace destinations, and each one is listed in
-`status.ferrum.translation.deferred_fields` (at most 32 entries and 8 KiB,
-then one entry counts the rest). The controller judges fully qualified hosts
-against its own cluster domain (`FERRUM_K8S_CLUSTER_DOMAIN`), so the status
-predicts the data planes' refusals only when that equals the data planes'
-`FERRUM_MESH_CLUSTER_DOMAIN`.
+Authorized cross-namespace destinations are reported under
+`status.ferrum.translation.cross_namespace_destinations` (rather than
+`deferred_fields`). The controller judges fully qualified hosts against its own
+cluster domain (`FERRUM_K8S_CLUSTER_DOMAIN`), so the status matches data-plane
+enforcement only when that equals the data planes' `FERRUM_MESH_CLUSTER_DOMAIN`.
 
-**Operator action:** to keep a split, point every leg at a Service in the
-VirtualService's own namespace. Keep `FERRUM_K8S_CLUSTER_DOMAIN` and
-`FERRUM_MESH_CLUSTER_DOMAIN` equal. Check `deferred_fields` on mesh-bound
-VirtualServices for entries that start with `http[].route[].destination`.
+**Operator action:** create a `ReferenceGrant` in each target Service's
+namespace authorizing the `VirtualService`'s namespace (or move split legs into
+the route's own namespace). Keep `FERRUM_K8S_CLUSTER_DOMAIN` and
+`FERRUM_MESH_CLUSTER_DOMAIN` equal. Inspect `FerrumAccepted=False` /
+`RefNotPermitted` and `status.ferrum.translation.cross_namespace_destinations`
+on mesh-bound VirtualServices after upgrading.
 
 ### Admin API behaviour changes (#7491, #7484)
 
@@ -357,51 +366,54 @@ every closed schema `additionalProperties: false`.
 
 ### Custom plugins: timestamps use `UtcTimestamp` instead of chrono (issue #7419)
 
-`RequestContext::timestamp_received` and `Notification::fired_at` (and its
-builder setter) are now `ferrum_edge::time_compat::UtcTimestamp` instead of
-`chrono::DateTime<Utc>`. So are the config-model and record timestamps
-(#7527, #7529): `GatewayConfig.loaded_at`; `created_at`/`updated_at` on
-`Proxy`, `Consumer`, `PluginConfig`, `Upstream`, `ApiSpec`, `NamespaceRecord`
-and `GatewayTrustBundleRecord` (and `updated_at` on `GatewayTrustBundleSummary`);
-`AuditEvent.ts`; `ApiSpecSnapshotView`'s `created_at`/`updated_at`; and the
-`ApiSpecListFilter.updated_since` and
-`AuditListFilter.start`/`end` list filters. The CP/DP and mesh status types
-follow (#7530): `DpNodeInfo` (`connected_at`, `last_update_at`),
-`MeshNodeInfo` (`connected_at`, `last_heartbeat_at`, `last_update_at`),
-`DpCpConnectionState` (`last_config_received_at`, `connected_since`,
-`config_diverged_since`), mesh policy-deny events and aggregates, the mesh
-slice-drift registry types (`MeshSliceDriftSnapshot.generated_at`, and
-`MeshSliceDriftEntry.session_connected_at` / `disconnected_at` with the `at`
-stamps of its nested version and rejection records), the Admin drift view
-(`MeshSliceDriftView`, `MeshConfigDriftInputs`), and the mesh revision gate and
-runtime install/apply stamps. `mesh_node_registry_stale_ttl()` now returns a
-`time::SignedDuration`, and `MeshNodeRegistry::remove_stale_heartbeats` /
-`MeshSliceDriftRegistry::reap_expired` now take `now: UtcTimestamp` and a
-`time::SignedDuration` instead of `chrono::DateTime<Utc>` and
-`chrono::Duration`. For non-leap-second values
-`UtcTimestamp` renders the same bytes as chrono through `to_rfc3339()`; it
-exposes `unix_timestamp()` and
-`unix_timestamp_millis()`. Plugins also gain an optional
-`ON_RESPONSE_STREAM_TERMINATED` lifecycle hook bit (#7471); custom plugins keep
-the conservative dispatch path whether or not they declare it.
+Ferrum Edge no longer depends on `chrono`. Every timestamp in its public Rust
+types is now `ferrum_edge::time_compat::UtcTimestamp`, and durations passed to
+its APIs are `time::SignedDuration`. A custom plugin that touches any of the
+following must be updated:
 
-Converting: `UtcTimestamp::now()` replaces `Utc::now()`; `to_rfc3339()`,
+- **Request and notifications:** `RequestContext::timestamp_received`;
+  `Notification::fired_at` and its builder setter.
+- **Config model and records** (#7527, #7529): `GatewayConfig.loaded_at`;
+  `created_at` / `updated_at` on `Proxy`, `Consumer`, `PluginConfig`,
+  `Upstream`, `ApiSpec`, `NamespaceRecord` and `GatewayTrustBundleRecord`
+  (and `updated_at` on `GatewayTrustBundleSummary`); `AuditEvent.ts`;
+  `ApiSpecSnapshotView`'s `created_at` / `updated_at`; and the
+  `ApiSpecListFilter.updated_since` and `AuditListFilter.start` / `end` list
+  filters.
+- **CP/DP and mesh status** (#7530): `DpNodeInfo` (`connected_at`,
+  `last_update_at`), `MeshNodeInfo` (`connected_at`, `last_heartbeat_at`,
+  `last_update_at`), `DpCpConnectionState` (`last_config_received_at`,
+  `connected_since`, `config_diverged_since`), mesh policy-deny events and
+  aggregates, the mesh slice-drift registry types
+  (`MeshSliceDriftSnapshot.generated_at`, and
+  `MeshSliceDriftEntry.session_connected_at` / `disconnected_at` with the `at`
+  stamps of its nested version and rejection records), the Admin drift view
+  (`MeshSliceDriftView`, `MeshConfigDriftInputs`), and the mesh revision gate
+  and runtime install/apply stamps. `mesh_node_registry_stale_ttl()` returns a
+  `time::SignedDuration`, and `MeshNodeRegistry::remove_stale_heartbeats` /
+  `MeshSliceDriftRegistry::reap_expired` take `now: UtcTimestamp` and a
+  `time::SignedDuration`.
+
+**Converting.** `UtcTimestamp::now()` replaces `Utc::now()`. `to_rfc3339()`,
 `to_rfc3339_opts(..)` and serde produce the same text as chrono for in-range,
-non-leap-second values; `unix_timestamp()` / `unix_timestamp_millis()` replace `timestamp()` /
-`timestamp_millis()`; `checked_add` / `checked_sub` take a
-`time::SignedDuration`; and `"...".parse::<UtcTimestamp>()` or
+non-leap-second values. `unix_timestamp()` / `unix_timestamp_millis()` replace
+`timestamp()` / `timestamp_millis()`. `checked_add` / `checked_sub` take a
+`time::SignedDuration`. `"...".parse::<UtcTimestamp>()` or
 `UtcTimestamp::from_unix_timestamp(secs)` builds one from text or epoch
-seconds. If you still hold a `chrono::DateTime<Utc>`, convert it with
-`dt.to_rfc3339().parse::<UtcTimestamp>()`, which also applies the leap-second
-rule below.
-Two edge cases differ from chrono: an instant outside years -9999..=9999 is
-rejected (`TimestampError::OutOfRange`) rather than represented, and a leap
-second (`:60`) is stored as the following second.
+seconds. A `chrono::DateTime<Utc>` you still hold converts with
+`dt.to_rfc3339().parse::<UtcTimestamp>()`. Two edge cases differ from chrono:
+an instant outside years -9999..=9999 is rejected
+(`TimestampError::OutOfRange`) rather than represented, and a leap second
+(`:60`) is stored as the following second.
+
+Plugins also gain an optional `ON_RESPONSE_STREAM_TERMINATED` lifecycle hook
+bit (#7471); custom plugins keep the conservative dispatch path whether or not
+they declare it.
 
 **Operator action:** rebuild custom plugins against 1.0.0 and replace chrono
-calls on these fields with the `UtcTimestamp` equivalents. Ferrum Edge no
-longer depends on `chrono` (#7419), so a custom plugin that still calls
-`chrono` directly must add it to `[dependencies]` in `Cargo.toml` itself
+types on these fields with the `UtcTimestamp` equivalents. A custom plugin that
+still calls `chrono` itself must add it to `[dependencies]` in its own
+`Cargo.toml`, because Ferrum Edge no longer brings it in
 ([Adding Dependencies](../CUSTOM_PLUGINS.md#adding-dependencies)). The
 custom-plugin Rust API stays unstable after 1.0.0
 ([support policy](support_policy.md#custom-plugin-rust-api)).
@@ -418,15 +430,26 @@ custom-plugin Rust API stays unstable after 1.0.0
   the backend as `%5E`, matching `url` 2.5.9's WHATWG path encoding; `^` in the
   query string is unchanged. A backend that matched the raw byte must accept
   the encoded form.
-- **Timestamp edge cases (issue #7419).** A leap second (`:60`) in a parsed
-  timestamp is stored as the following second, and an instant outside years
-  -9999..=9999 that chrono accepted is now invalid: `GET /admin/tls/events`
-  `since`, `transaction_debugger` `capture_expires_at`, `response_caching`
-  HTTP dates and `soap_ws_security` instants take their existing
-  invalid-timestamp path, and a file-mode config or backup whose `loaded_at`
-  is outside that range fails to load (#7527). The `invalid since timestamp: `
-  detail text of the TLS events `400` changed; the status and envelope did
-  not.
+- **Timestamp edge cases (issue #7419).** Timestamps parse with the same
+  syntax chrono accepted, with two differences. A leap second (`:60`) is stored
+  as the following second. An instant outside years -9999..=9999 that chrono
+  accepted is now invalid and takes each site's existing invalid-value path:
+  - the `GET /admin/tls/events` `since`, audit `start` / `end` and API-spec
+    `updated_since` filters return their `400`;
+  - `transaction_debugger` `capture_expires_at`, `response_caching` HTTP dates
+    and `soap_ws_security` instants are treated as invalid;
+  - a file-mode config or backup whose `loaded_at` is out of range fails to
+    load (#7527);
+  - a stored `created_at`, `updated_at` or audit `ts` out of range is read with
+    the current time and a warning from SQL, but fails to decode from MongoDB,
+    where an audit list that selects such a row returns `503` (#7529);
+  - a Kubernetes `metadata.creationTimestamp` out of range is treated like a
+    missing one wherever resources are ordered by creation time (#7530).
+
+  The detail text after `invalid since timestamp: ` and
+  `Invalid audit start timestamp: ` / `Invalid audit end timestamp: ` changed;
+  the status codes and envelopes did not. See the CHANGELOG for the full
+  list.
 - **Charts.** Both charts' `appVersion` is `1.0.0`, which is the default image
   tag. Pin a published release tag when you override `image.tag`, and keep the
   migration Job and gateway pins on the same build.
@@ -598,9 +621,9 @@ follows weighted splits, match dispatch, rewrites, retries, timeouts, faults and
 mirrors, exactly as on a NodeWaypoint.
 
 - A route whose destination is an in-cluster Service the Sidecar's slice does
-  not model is refused, and the host keeps its Service route. So is a route that
-  claims the Sidecar's own inbound route (same path and host); the inbound route
-  is always kept.
+  not model is refused, and the host keeps its Service route when one exists.
+  So is a route that claims the Sidecar's own inbound route (same path and
+  host); the inbound route is always kept.
 - `match.sourceNamespace` is decided from the Sidecar's own workload, per
   `match[]` condition. A condition naming another namespace is removed on its
   own, and its OR siblings, later rules and the route's unconditional fallback
@@ -615,8 +638,8 @@ mirrors, exactly as on a NodeWaypoint.
   the route. Plain Service traffic is unchanged.
 - A carried route whose direct or dispatch-rule destination is a Service in
   another namespace is refused on every topology, NodeWaypoint included, and its
-  host keeps the Service route. Before, such a route left a dangling upstream
-  reference that refused the whole configuration.
+  host keeps its Service route when one exists. Before, such a route left a
+  dangling upstream reference that refused the whole configuration.
 - Carried traffic shares the destination's DestinationRule `http2MaxRequests`
   and `http1MaxPendingRequests` budgets with plain Service traffic.
 - Destination AuthorizationPolicy and RequestAuthentication still apply at the
@@ -1460,7 +1483,7 @@ waypoint's namespace now take effect: their in-mesh destinations dial over the
 NodeWaypoint transport, a route whose destination is an in-cluster Service the
 waypoint does not model (including a two-label `<svc>.<ns>` host), or whose
 direct external backend has a TLS-originating or wildcard DestinationRule, is
-refused (the host keeps its Service route), a weighted split that names a
+refused (the host keeps its Service route when one exists), a weighted split that names a
 DestinationRule-governed Service or external host is dispatched leg by leg
 (#7387; see the section below), a malformed or empty `spec.gateways` no longer counts
 as `mesh`, and when a merged route's `mesh_route_dispatch` rules can select a
@@ -5526,7 +5549,7 @@ Two things are **not** carried by the export, and the steps below handle them:
 
 - **The namespace registry.** A backup never contains the namespace registry
   row (its `description` and timestamps), and restore never creates one
-  ([details](admin_backup_restore.md#namespace-metadata-is-not-part-of-a-backup)).
+  ([details](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)).
   Record each registered namespace and description with `GET /namespaces` and
   `GET /namespaces/{name}` before exporting, and recreate them on the fresh
   database with `POST /namespaces` (or `PUT /namespaces/{name}` for one that

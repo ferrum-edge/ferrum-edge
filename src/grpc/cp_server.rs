@@ -1160,7 +1160,6 @@ impl CpGrpcServer {
                 &mut filtered,
                 request,
                 Some(scope),
-                bearer_namespaces,
             );
         }
         if let Some(mesh) = filtered.mesh.as_mut() {
@@ -1196,17 +1195,21 @@ impl CpGrpcServer {
     /// mesh `virtual_service_http_routes` binding of that namespace, their
     /// `istio-vs-upstream-*` upstreams, and their proxy-scoped `istio-vs-*`
     /// plugins. Only the namespaces of THIS waypoint's service-claiming
-    /// binding are considered, each bounded by the CP scope and the bearer
-    /// `ns` claim. The resources stay in-process: `MeshSlice::from_gateway_config`
-    /// applies the binding gate, the anti-hijack namespace rule, host and
-    /// destination admission and self-containment before anything reaches the
-    /// data plane.
+    /// binding are considered, each bounded by the CP scope (consistent with
+    /// `mesh.services`, `mesh.workloads`, `mesh.mesh_policies`, and
+    /// `mesh.request_authentications` for bound Services: the waypoint's
+    /// credential authenticates its own subscription namespace — xDS ADS
+    /// mandates a single-namespace `ns` claim on multi-namespace CPs — while
+    /// the authoritative `WaypointBinding` in that namespace authorizes
+    /// serving bound Services and their exported routes). The resources stay
+    /// in-process: `MeshSlice::from_gateway_config` applies the binding gate,
+    /// the anti-hijack namespace rule, host and destination admission and
+    /// self-containment before anything reaches the data plane.
     fn retain_service_waypoint_route_resources(
         config: &GatewayConfig,
         filtered: &mut GatewayConfig,
         request: &MeshSliceRequest,
         scope: Option<&CpScope>,
-        bearer_namespaces: Option<&HashSet<String>>,
     ) {
         let Some(mesh) = config.mesh.as_deref() else {
             return;
@@ -1222,7 +1225,6 @@ impl CpGrpcServer {
             .filter(|namespace| {
                 *namespace != request.namespace
                     && Self::namespace_allowed_by_scope(namespace, scope)
-                    && bearer_namespaces.is_none_or(|allowed| allowed.contains(*namespace))
             })
             .collect();
         if namespaces.is_empty() {
@@ -1310,10 +1312,26 @@ impl CpGrpcServer {
                     policy, namespace,
                 )
         });
-        mesh.virtual_service_http_routes.retain(|routes| {
-            visible_namespaces.contains(&routes.namespace)
+        let service_waypoint_bound_namespaces: BTreeSet<String> =
+            if request.service_waypoint_http_routes {
+                crate::modes::mesh::slice::service_waypoint_bound_service_refs(
+                    &mesh.waypoint_bindings,
+                    request.waypoint_name.as_deref(),
+                    namespace,
+                )
+                .into_iter()
+                .map(|service| service.namespace)
+                .filter(|bound_ns| Self::namespace_allowed_by_scope(bound_ns, scope))
+                .collect()
+            } else {
+                BTreeSet::new()
+            };
+        mesh.virtual_service_http_routes.retain_mut(|routes| {
+            let retained = visible_namespaces.contains(&routes.namespace)
                 && Self::namespace_allowed_by_scope(&routes.namespace, scope)
-                && bearer_namespaces.is_none_or(|allowed| allowed.contains(&routes.namespace))
+                && (bearer_namespaces.is_none_or(|allowed| allowed.contains(&routes.namespace))
+                    || (request.service_waypoint_http_routes
+                        && service_waypoint_bound_namespaces.contains(&routes.namespace)))
                 && (crate::modes::mesh::config::virtual_service_http_routes_exported_to_namespace(
                     routes, namespace,
                 )
@@ -1321,8 +1339,58 @@ impl CpGrpcServer {
                     // for a bound Service in another namespace when the route
                     // is exported to THAT namespace (issue #7500); the slice
                     // projection applies the exact owner rule.
-                    || (request.service_waypoint_http_routes && routes.namespace == namespace))
+                    || (request.service_waypoint_http_routes && routes.namespace == namespace));
+            // Issue #7499: an authorized cross-namespace destination is a
+            // ceiling, not a grant of visibility. Keep only targets in a
+            // namespace this subscription sees, that the CP scope serves for
+            // cross-namespace routing, and that the bearer `ns` claim
+            // authorizes. The slice builder then also requires the Service in
+            // the subscriber's own view.
+            if retained {
+                routes.authorized_cross_namespace_targets.retain(|target| {
+                    (visible_namespaces.contains(&target.namespace)
+                        || request.service_waypoint_http_routes)
+                        && Self::cross_namespace_route_target_allowed_by_scope(
+                            &target.namespace,
+                            scope,
+                        )
+                        && bearer_namespaces
+                            .is_none_or(|allowed| allowed.contains(&target.namespace))
+                });
+            }
+            retained
         });
+        // Issues #7499, #7501: the namespaces (and, for ServiceWaypoint, exact
+        // target Services) of the authorized cross-namespace destinations that
+        // survived the CP-scope and bearer `ns` ceilings above. Both
+        // NodeWaypoint and ServiceWaypoint judge those destinations'
+        // AuthorizationPolicy and RequestAuthentication themselves, so their
+        // namespaces' policies and DestinationRules survive the retains below
+        // (the slice builder keeps only those selecting a destination workload
+        // or matching an authorized target Service). For ServiceWaypoint, only
+        // the exact authorized target Service and its own-namespace workloads
+        // cross this coarse filter so unrelated Services in the target
+        // namespace never enter the filtered config.
+        let cross_namespace_destination_namespaces: BTreeSet<String> =
+            if request.node_waypoint_capture_scoping || request.service_waypoint_http_routes {
+                mesh.virtual_service_http_routes
+                    .iter()
+                    .flat_map(|routes| routes.authorized_cross_namespace_targets.iter())
+                    .map(|target| target.namespace.clone())
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+        let service_waypoint_cross_namespace_targets: BTreeSet<(String, String)> =
+            if request.service_waypoint_http_routes {
+                mesh.virtual_service_http_routes
+                    .iter()
+                    .flat_map(|routes| routes.authorized_cross_namespace_targets.iter())
+                    .map(|target| (target.namespace.clone(), target.name.clone()))
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
         // A ServiceWaypoint terminates traffic for destination-visible services,
         // but trusted Ambient UDP evidence can name a source pod from any
         // namespace this CP is allowed to serve. An explicit bearer claim
@@ -1495,6 +1563,9 @@ impl CpGrpcServer {
             visible_namespaces.contains(&workload.namespace)
                 || (workload.pod_uid.is_some()
                     && ambient_udp_source_namespaces.contains(&workload.namespace))
+                || (workload.attached_service_namespace() == workload.namespace
+                    && service_waypoint_cross_namespace_targets
+                        .contains(&(workload.namespace.clone(), workload.service_name.clone())))
         });
         if request.ambient_udp_source_scoping {
             // Destination-visible ServiceWaypoint workloads must remain in the
@@ -1517,12 +1588,15 @@ impl CpGrpcServer {
             .map(|workload| workload.spiffe_id.clone())
             .collect();
         mesh.services.retain_mut(|service| {
-            visible_namespaces.contains(&service.namespace) && {
-                service
-                    .workloads
-                    .retain(|workload| workload_ids.contains(&workload.spiffe_id));
-                true
-            }
+            (visible_namespaces.contains(&service.namespace)
+                || service_waypoint_cross_namespace_targets
+                    .contains(&(service.namespace.clone(), service.name.clone())))
+                && {
+                    service
+                        .workloads
+                        .retain(|workload| workload_ids.contains(&workload.spiffe_id));
+                    true
+                }
         });
         mesh.mesh_policies.retain(|policy| {
             Self::policy_scope_can_apply_to_namespace(
@@ -1550,6 +1624,16 @@ impl CpGrpcServer {
                                 &istio_root_namespace,
                             )
                         }))
+                || cross_namespace_destination_namespaces
+                    .iter()
+                    .any(|destination_namespace| {
+                        Self::policy_scope_can_apply_to_namespace(
+                            &policy.namespace,
+                            &policy.scope,
+                            destination_namespace,
+                            &istio_root_namespace,
+                        )
+                    })
         });
         mesh.peer_authentications.retain(|policy| {
             Self::peer_auth_can_apply_to_namespace(policy, namespace, &istio_root_namespace)
@@ -1595,6 +1679,9 @@ impl CpGrpcServer {
                         .any(|destination_namespace| can_apply_to(destination_namespace))
                         || capture_destination_namespaces
                             .iter()
+                            .any(|destination_namespace| can_apply_to(destination_namespace))
+                        || cross_namespace_destination_namespaces
+                            .iter()
                             .any(|destination_namespace| can_apply_to(destination_namespace))))
         });
         mesh.telemetry_resources.retain(|resource| {
@@ -1606,16 +1693,26 @@ impl CpGrpcServer {
             )
         });
         // The configured root namespace is an Istio lookup tier, not an
-        // ordinary destination namespace. Preserve its rules through this
-        // coarse CP prefilter even when a Sidecar imports only the target
-        // service namespace; `MeshSlice::from_gateway_config` subsequently
+        // ordinary destination namespace. Preserve its rules — and rules in
+        // namespaces that exported a visible ServiceEntry — through this
+        // coarse CP prefilter; `MeshSlice::from_gateway_config` subsequently
         // applies export visibility, host scope, and the shared
-        // client → service → root resolver. Dropping root rules here made the
-        // fallback depend on an unrelated Sidecar host pattern.
+        // client → service → root resolver (and ServiceWaypoint narrowing).
+        // Dropping an exported external ServiceEntry owner's DestinationRule
+        // here would let its ServiceEntry and route survive without its TLS
+        // policy.
+        let service_entry_namespaces: BTreeSet<&str> = mesh
+            .service_entries
+            .iter()
+            .map(|entry| entry.namespace.as_str())
+            .collect();
         mesh.destination_rules.retain(|rule| {
             visible_namespaces.contains(&rule.namespace)
+                || cross_namespace_destination_namespaces.contains(&rule.namespace)
                 || (!istio_root_namespace.trim().is_empty()
                     && rule.namespace.trim() == istio_root_namespace.trim())
+                || (allow_cross_namespace_mesh_visibility
+                    && service_entry_namespaces.contains(rule.namespace.as_str()))
         });
         mesh.proxy_configs.retain(|config| {
             Self::policy_scope_can_apply_to_namespace(
@@ -1841,6 +1938,22 @@ impl CpGrpcServer {
         match scope {
             Some(CpScope::Set(scope_namespaces)) => scope_namespaces.contains(namespace),
             _ => true,
+        }
+    }
+
+    /// Whether a VirtualService HTTP route may reach a Service in `namespace`
+    /// across namespaces under this CP scope (issue #7499). Stricter than
+    /// [`Self::namespace_allowed_by_scope`]: a `Single` CP is one tenant's
+    /// authority and never routes a carried route into another namespace,
+    /// whatever a binding lists; a `Set` CP only into namespaces it serves.
+    fn cross_namespace_route_target_allowed_by_scope(
+        namespace: &str,
+        scope: Option<&CpScope>,
+    ) -> bool {
+        match scope {
+            Some(CpScope::Single(scope_namespace)) => namespace == scope_namespace,
+            Some(CpScope::Set(scope_namespaces)) => scope_namespaces.contains(namespace),
+            Some(CpScope::All) | None => true,
         }
     }
 

@@ -80,7 +80,6 @@ pub fn service_waypoint_l7_rewrite_upstream_id(namespace: &str, name: &str, port
         service_waypoint_l7_upstream_id(namespace, name, port)
     )
 }
-
 /// Whether a proxy id names a ServiceWaypoint default L7 Service route.
 /// Operator ids cannot start with `_` (resource-id validation), so only the
 /// mesh materializer creates one.
@@ -88,6 +87,22 @@ pub fn is_service_waypoint_l7_route_id(id: &str) -> bool {
     id.starts_with(SERVICE_WAYPOINT_L7_ROUTE_ID_PREFIX)
 }
 
+/// Whether `proxy_id` names a ServiceWaypoint L7 route (a default L7 Service
+/// route or a carried VirtualService route on a ServiceWaypoint).
+///
+/// Nothing may dial such a route's backends ahead of a request: capability
+/// probes and pool warmup skip them, so a backend never sees a connection the
+/// `:15008` per-request authorization did not admit.
+pub fn service_waypoint_route_unserved(config: &GatewayConfig, proxy_id: &str) -> bool {
+    if is_service_waypoint_l7_route_id(proxy_id) {
+        return true;
+    }
+    super::config::is_virtual_service_http_route_proxy_id(proxy_id)
+        && config.mesh.as_deref().is_some_and(|mesh| {
+            !mesh.service_waypoint_l7_inventory.bound_services.is_empty()
+                || !mesh.service_waypoint_l7_bindings.is_empty()
+        })
+}
 /// One HTTP-family port of a Service bound to this ServiceWaypoint.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ServiceWaypointL7Target {
@@ -137,7 +152,6 @@ impl ServiceWaypointL7Context {
         self.target.service_port
     }
 }
-
 /// The materialized L7 surface of one bound Service HTTP port, back-projected
 /// onto the prepared `MeshConfig` (`service_waypoint_l7_bindings`) on every
 /// ServiceWaypoint apply and EMPTY on every other topology.
@@ -375,7 +389,6 @@ impl std::fmt::Debug for PartitionRouter {
 const PARTITION_ROUTER_CACHE_ENTRIES: usize = 256;
 /// Shard count of one partition router's caches (power of two, >= 2).
 const PARTITION_ROUTER_SHARDS: usize = 2;
-
 /// The route table of one bound Service HTTP port.
 #[derive(Debug, Clone)]
 pub struct ServiceWaypointL7RoutePartition {
@@ -444,7 +457,6 @@ impl ServiceWaypointL7RoutePartition {
             matched_prefix_len: default_route.listen_path.as_deref().map_or(0, str::len),
         })
     }
-
     /// Number of carried VirtualService routes bound to this Service port.
     pub fn virtual_service_route_count(&self) -> usize {
         self.carried_routes.len()
@@ -455,9 +467,12 @@ impl ServiceWaypointL7RoutePartition {
 /// `GET /service-waypoint/services`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ServiceWaypointL7ServiceSummary {
-    /// HTTP-family ports with a materialized default L7 route, ascending.
+    /// Bound Service HTTP-family ports in the L7 target index (with a
+    /// materialized default L7 route or an unbacked L7 partition), ascending.
     pub l7_http_ports: Vec<u16>,
-    /// Distinct carried VirtualService routes bound to the Service.
+    /// Distinct materialized VirtualService route proxies attached to the
+    /// Service (not authored `http[]` entries: one entry with several
+    /// matches can materialize several route proxies).
     pub virtual_service_route_count: usize,
 }
 

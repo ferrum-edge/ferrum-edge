@@ -1892,7 +1892,7 @@ fn routing_misses_and_admission_fences_record_their_rejection() {
     let registry_miss = "diagnostic_ref::MESH_REGISTRY_ONLY_PHASE,";
     let funnel = "diagnostic_ref::record_rejection(ctx, rejection_phase, status_code);";
     let expectations = [
-        ("src/proxy/mod.rs", &proxy, route_miss, 1),
+        ("src/proxy/mod.rs", &proxy, route_miss, 2),
         ("src/proxy/mod.rs", &proxy, registry_miss, 1),
         ("src/proxy/mod.rs", &proxy, funnel, 1),
         ("src/http3/server.rs", &h3, route_miss, 1),
