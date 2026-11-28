@@ -329,7 +329,7 @@ b2393dc0d68c09b560f7c9bcc61ed3bf99fce4d746eda9e1ad158891ee56f2be  vendor/hyper-1
 e08f14d369311406bf34159f4e831d1dadd5be83bc78a21fb3dad78031017df6  vendor/hyper-1.10.0-ferrum-patched/src/service/service.rs
 a35d37abcd2fcf5c3c6a0c0241a9a9361922fe0da989f3314ab0b490db6b2b0b  vendor/hyper-1.10.0-ferrum-patched/src/service/util.rs
 a766c472433c7569440862e978eceeea78220af170220e9fdc90b71bab731344  vendor/hyper-1.10.0-ferrum-patched/src/trace.rs
-438b3486a89c90648f5d4886a4ec0ac030e64ea7a8425e881aa79b65cb025de3  vendor/hyper-1.10.0-ferrum-patched/src/upgrade.rs
+37b2096e42b07b7597ee39192943fe7fdaeb46c275982afb1c1b7c5ae66fd7b1  vendor/hyper-1.10.0-ferrum-patched/src/upgrade.rs
 9f90c6c77ac3a8a32612779fd7bd07e064ec918db13e1b19d6521baf74c68ed1  vendor/hyper-util-0.1.21-ferrum-patched/CHANGELOG.md
 899aa3a7df84a9f42a9c19d319897f3fc9e082e3fddfbd9ffe915102be265826  vendor/hyper-util-0.1.21-ferrum-patched/Cargo.toml
 9e0a97848ea543aef745c98e84fde696a9a3e0735538f6daefdd3cb1942effc1  vendor/hyper-util-0.1.21-ferrum-patched/LICENSE

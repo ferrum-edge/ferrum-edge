@@ -220,7 +220,7 @@ impl Upgraded {
     pub fn send_progress_counter(&mut self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
         let io: &mut (dyn Io + Send) = &mut **self.io.get_mut();
         io.__hyper_downcast_mut::<crate::proto::h2::upgrade::H2Upgraded>()
-            .map(crate::proto::h2::upgrade::H2Upgraded::send_progress_counter)
+            .map(|h2_upgraded| h2_upgraded.send_progress_counter())
     }
 }
 
