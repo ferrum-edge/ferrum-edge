@@ -62,12 +62,13 @@ mod inner {
         ApiSpecDocumentTooLarge, ApiSpecListFilter, ApiSpecSortBy, BatchConfigWriteMode,
         ConditionalNamespaceRestore, ConditionalNamespaceSnapshot, DatabaseBackend,
         DeleteAllResourcesError, DeleteMode, FullConfigLoadPurpose, IncrementalResult,
-        MtlsDnsAdmissionUnavailable, MtlsDnsIdentityConflict, NamespaceConfigAdmissionLeaseBackend,
-        NamespacePreconditionFailed, NamespaceResourceCounts, NamespaceSnapshotTooLarge,
-        NamespacedResourceId, PROXY_ROUTE_CONFLICT_ERROR, PaginatedResult,
-        PluginAssociationPreconditionFailed, ProxyDeleteAtomicityUnsupported,
-        SnapshotDataIntegrityError, SnapshotDigest, SortOrder,
+        LIST_REVISION_READ_ATTEMPTS, MtlsDnsAdmissionUnavailable, MtlsDnsIdentityConflict,
+        NamespaceConfigAdmissionLeaseBackend, NamespacePreconditionFailed, NamespaceResourceCounts,
+        NamespaceSnapshotTooLarge, NamespacedResourceId, PROXY_ROUTE_CONFLICT_ERROR,
+        PaginatedResult, PluginAssociationPreconditionFailed, ProxyDeleteAtomicityUnsupported,
+        RevisionedListRead, SnapshotDataIntegrityError, SnapshotDigest, SortOrder,
         TcpConnectionThrottleAttachmentConflict, is_namespace_snapshot_too_large,
+        store_revision_token,
     };
     use crate::config::db_loader::{
         GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE, credential_value_hash,
@@ -79,6 +80,7 @@ mod inner {
         deployment_not_started, validate_deployment_candidate,
     };
     use crate::config::gateway_trust::{GatewayTrustBundleIdentity, GatewayTrustBundleRecord};
+    use crate::config::list_query::{self, ResourceListFilter};
     use crate::config::store_policy::{
         access_control_plugin_allows_consumer, mesh_route_dispatch_referenced_upstream,
         mesh_route_dispatch_references_upstream_id, store_canonical_resource_hash_async,
@@ -3889,12 +3891,242 @@ mod inner {
             }
         }
 
-        fn collection(&self, name: &str) -> MongoCollectionHandle {
-            let connection = self.connection();
+        fn collection_on(
+            &self,
+            connection: &Arc<MongoConnectionBundle>,
+            name: &str,
+        ) -> MongoCollectionHandle {
             MongoCollectionHandle {
                 collection: connection.db.collection(name),
-                _connection: connection,
+                _connection: Arc::clone(connection),
             }
+        }
+
+        fn collection(&self, name: &str) -> MongoCollectionHandle {
+            let connection = self.connection();
+            self.collection_on(&connection, name)
+        }
+
+        async fn config_collection_revision_on(
+            &self,
+            connection: &Arc<MongoConnectionBundle>,
+            namespace: &str,
+            resource_types: &[&str],
+        ) -> Result<u64, anyhow::Error> {
+            let config_changes = self.collection_on(connection, "config_changes");
+            let newest = if resource_types.is_empty() {
+                None
+            } else {
+                let types: Vec<&str> = resource_types.to_vec();
+                config_changes
+                    .find_one(doc! {
+                        "namespace": namespace,
+                        "resource_type": { "$in": types },
+                    })
+                    .sort(doc! { "sequence": -1 })
+                    .await?
+                    .map(|doc| mongo_change_sequence_from_bson(doc.get("sequence"), "sequence"))
+                    .transpose()?
+            };
+            let oldest = if newest.is_some() {
+                None
+            } else {
+                config_changes
+                    .find_one(doc! { "namespace": namespace })
+                    .sort(doc! { "sequence": 1 })
+                    .await?
+                    .map(|doc| mongo_change_sequence_from_bson(doc.get("sequence"), "sequence"))
+                    .transpose()?
+            };
+            Ok(list_query::collection_revision_from_sequences(
+                newest, oldest,
+            ))
+        }
+
+        async fn get_proxy_on(
+            &self,
+            connection: &Arc<MongoConnectionBundle>,
+            namespace: &str,
+            id: &str,
+        ) -> Result<Option<Proxy>, anyhow::Error> {
+            let start = std::time::Instant::now();
+            let result = self
+                .collection_on(connection, "proxies")
+                .find_one(doc! {
+                    "_id": namespaced_doc_id(namespace, id),
+                    "namespace": namespace,
+                })
+                .await?;
+            self.check_slow_query("get_proxy", start);
+            match result {
+                // Mark decode failures like SQL `row_to_proxy` so admin DELETE
+                // can take the undecodable-row repair path. That path still
+                // runs `delete_proxy`, whose standalone ownership preflight
+                // reads raw BSON and refuses malformed `api_spec_id` stamps
+                // with `501` before any graph mutation.
+                Some(doc) => Ok(Some(doc_to_proxy(doc).map_err(|error| {
+                    mark_row_decode_rejection("proxy", Some(id.to_string()), error)
+                })?)),
+                None => Ok(None),
+            }
+        }
+
+        async fn list_proxies_filtered_on(
+            &self,
+            connection: &Arc<MongoConnectionBundle>,
+            namespace: &str,
+            filter: &ResourceListFilter,
+            limit: i64,
+            offset: i64,
+        ) -> Result<PaginatedResult<Proxy>, anyhow::Error> {
+            let start = std::time::Instant::now();
+            let ns_filter = mongo_admin_list_filter(
+                namespace,
+                filter,
+                list_query::PROXY_SEARCH_FIELDS,
+                Some(list_query::PROXY_HOSTS_FIELD),
+            );
+            let proxies = self.collection_on(connection, "proxies");
+            let total = proxies.count_documents(ns_filter.clone()).await? as i64;
+            let options = FindOptions::builder()
+                .sort(doc! { "_id": 1 })
+                .skip(Some(mongo_skip(offset)))
+                .limit(Some(limit))
+                .build();
+            let mut cursor = proxies.find(ns_filter).with_options(options).await?;
+            let mut items = Vec::new();
+            while cursor.advance().await? {
+                let doc = cursor.deserialize_current()?;
+                items.push(doc_to_proxy(doc)?);
+            }
+            self.check_slow_query("list_proxies_paginated", start);
+            Ok(PaginatedResult { items, total })
+        }
+
+        async fn list_consumers_filtered_on(
+            &self,
+            connection: &Arc<MongoConnectionBundle>,
+            namespace: &str,
+            filter: &ResourceListFilter,
+            limit: i64,
+            offset: i64,
+        ) -> Result<PaginatedResult<Consumer>, anyhow::Error> {
+            let start = std::time::Instant::now();
+            let ns_filter = mongo_admin_list_filter(
+                namespace,
+                filter,
+                list_query::CONSUMER_SEARCH_FIELDS,
+                None,
+            );
+            let consumers = self.collection_on(connection, "consumers");
+            let total = consumers.count_documents(ns_filter.clone()).await? as i64;
+            let options = FindOptions::builder()
+                .sort(doc! { "_id": 1 })
+                .skip(Some(mongo_skip(offset)))
+                .limit(Some(limit))
+                .build();
+            let mut cursor = consumers.find(ns_filter).with_options(options).await?;
+            let mut items = Vec::new();
+            while cursor.advance().await? {
+                let doc = cursor.deserialize_current()?;
+                items.push(doc_to_consumer(doc)?);
+            }
+            self.check_slow_query("list_consumers_paginated", start);
+            Ok(PaginatedResult { items, total })
+        }
+
+        async fn list_plugin_configs_filtered_on(
+            &self,
+            connection: &Arc<MongoConnectionBundle>,
+            namespace: &str,
+            filter: &ResourceListFilter,
+            proxy_id: Option<&str>,
+            limit: i64,
+            offset: i64,
+        ) -> Result<PaginatedResult<PluginConfig>, anyhow::Error> {
+            let start = std::time::Instant::now();
+            let mut ns_filter = mongo_admin_list_filter(
+                namespace,
+                filter,
+                list_query::PLUGIN_CONFIG_SEARCH_FIELDS,
+                None,
+            );
+            if let Some(proxy_id) = proxy_id {
+                ns_filter.insert("proxy_id", proxy_id);
+            }
+            let plugin_configs = self.collection_on(connection, "plugin_configs");
+            let total = plugin_configs.count_documents(ns_filter.clone()).await? as i64;
+            let options = FindOptions::builder()
+                .sort(doc! { "_id": 1 })
+                .skip(Some(mongo_skip(offset)))
+                .limit(Some(limit))
+                .build();
+            let mut cursor = plugin_configs.find(ns_filter).with_options(options).await?;
+            let mut items = Vec::new();
+            while cursor.advance().await? {
+                let doc = cursor.deserialize_current()?;
+                items.push(doc_to_plugin_config(doc)?);
+            }
+            self.check_slow_query("list_plugin_configs_paginated", start);
+            Ok(PaginatedResult { items, total })
+        }
+
+        async fn list_upstreams_filtered_on(
+            &self,
+            connection: &Arc<MongoConnectionBundle>,
+            namespace: &str,
+            filter: &ResourceListFilter,
+            limit: i64,
+            offset: i64,
+        ) -> Result<PaginatedResult<Upstream>, anyhow::Error> {
+            let start = std::time::Instant::now();
+            let ns_filter = mongo_admin_list_filter(
+                namespace,
+                filter,
+                list_query::UPSTREAM_SEARCH_FIELDS,
+                None,
+            );
+            let upstreams = self.collection_on(connection, "upstreams");
+            let total = upstreams.count_documents(ns_filter.clone()).await? as i64;
+            let options = FindOptions::builder()
+                .sort(doc! { "_id": 1 })
+                .skip(Some(mongo_skip(offset)))
+                .limit(Some(limit))
+                .build();
+            let mut cursor = upstreams.find(ns_filter).with_options(options).await?;
+            let mut items = Vec::new();
+            while cursor.advance().await? {
+                let doc = cursor.deserialize_current()?;
+                items.push(doc_to_upstream(doc)?);
+            }
+            self.check_slow_query("list_upstreams_paginated", start);
+            Ok(PaginatedResult { items, total })
+        }
+
+        async fn list_plugin_config_candidates_for_proxy_on(
+            &self,
+            connection: &Arc<MongoConnectionBundle>,
+            namespace: &str,
+            attached_ids: &[String],
+        ) -> Result<Vec<PluginConfig>, anyhow::Error> {
+            let start = std::time::Instant::now();
+            let attached_doc_ids = namespaced_doc_ids(namespace, attached_ids);
+            let filter = doc! {
+                "namespace": namespace,
+                "$or": [
+                    { "scope": "global" },
+                    { "_id": { "$in": attached_doc_ids } },
+                ],
+            };
+            let plugin_configs = self.collection_on(connection, "plugin_configs");
+            let mut cursor = plugin_configs.find(filter).await?;
+            let mut items = Vec::new();
+            while cursor.advance().await? {
+                let doc = cursor.deserialize_current()?;
+                items.push(doc_to_plugin_config(doc)?);
+            }
+            self.check_slow_query("list_plugin_config_candidates", start);
+            Ok(items)
         }
 
         fn proxies(&self) -> MongoCollectionHandle {
@@ -10090,6 +10322,56 @@ mod inner {
             .collect()
     }
 
+    /// MongoDB filter document for an admin list query: the namespace, the
+    /// `q` search (see [`crate::config::list_query`] for the matching rule)
+    /// and the `ids` set. Every `$regex` is built by
+    /// [`list_query::SearchTerm::mongo_regex`] and carries no options, so no
+    /// Unicode case folding applies.
+    fn mongo_admin_list_filter(
+        namespace: &str,
+        filter: &ResourceListFilter,
+        search_fields: &[&str],
+        hosts_field: Option<&str>,
+    ) -> Document {
+        let mut query = doc! { "namespace": namespace };
+        if let Some(term) = &filter.search {
+            let pattern = term.mongo_regex();
+            let regex_on = |field: &str| {
+                let mut matcher = Document::new();
+                matcher.insert(field.to_string(), doc! { "$regex": pattern.clone() });
+                matcher
+            };
+            let mut alternatives: Vec<Document> = Vec::new();
+            for field in search_fields {
+                if filter.exclude_at_sign_names
+                    && list_query::VIEWER_AT_SIGN_GUARDED_FIELDS.contains(field)
+                {
+                    let mut no_at_sign = Document::new();
+                    no_at_sign.insert(field.to_string(), doc! { "$not": { "$regex": "@" } });
+                    alternatives.push(doc! { "$and": [regex_on(field), no_at_sign] });
+                } else {
+                    alternatives.push(regex_on(field));
+                }
+            }
+            if let Some(hosts_field) = hosts_field
+                && term.can_match_host_list()
+            {
+                if filter.exclude_at_sign_names {
+                    let mut no_at_sign = Document::new();
+                    no_at_sign.insert(hosts_field.to_string(), doc! { "$not": { "$regex": "@" } });
+                    alternatives.push(doc! { "$and": [regex_on(hosts_field), no_at_sign] });
+                } else {
+                    alternatives.push(regex_on(hosts_field));
+                }
+            }
+            query.insert("$or", alternatives);
+        }
+        if let Some(ids) = &filter.ids {
+            query.insert("_id", doc! { "$in": namespaced_doc_ids(namespace, ids) });
+        }
+        query
+    }
+
     /// Composite MongoDB `_id` for consumer documents.
     ///
     /// Retained as a named alias for [`namespaced_doc_id`] because the
@@ -13190,26 +13472,8 @@ mod inner {
             namespace: &str,
             id: &str,
         ) -> Result<Option<Proxy>, anyhow::Error> {
-            let start = std::time::Instant::now();
-            let result = self
-                .proxies()
-                .find_one(doc! {
-                    "_id": namespaced_doc_id(namespace, id),
-                    "namespace": namespace,
-                })
-                .await?;
-            self.check_slow_query("get_proxy", start);
-            match result {
-                // Mark decode failures like SQL `row_to_proxy` so admin DELETE
-                // can take the undecodable-row repair path. That path still
-                // runs `delete_proxy`, whose standalone ownership preflight
-                // reads raw BSON and refuses malformed `api_spec_id` stamps
-                // with `501` before any graph mutation.
-                Some(doc) => Ok(Some(doc_to_proxy(doc).map_err(|error| {
-                    mark_row_decode_rejection("proxy", Some(id.to_string()), error)
-                })?)),
-                None => Ok(None),
-            }
+            let connection = self.connection();
+            self.get_proxy_on(&connection, namespace, id).await
         }
 
         async fn check_proxy_exists(
@@ -13236,23 +13500,20 @@ mod inner {
             limit: i64,
             offset: i64,
         ) -> Result<PaginatedResult<Proxy>, anyhow::Error> {
-            let start = std::time::Instant::now();
-            let ns_filter = doc! { "namespace": namespace };
-            let total = self.proxies().count_documents(ns_filter.clone()).await? as i64;
-            let options = FindOptions::builder()
-                .sort(doc! { "_id": 1 })
-                .skip(Some(mongo_skip(offset)))
-                .limit(Some(limit))
-                .build();
-            let proxies = self.proxies();
-            let mut cursor = proxies.find(ns_filter).with_options(options).await?;
-            let mut items = Vec::new();
-            while cursor.advance().await? {
-                let doc = cursor.deserialize_current()?;
-                items.push(doc_to_proxy(doc)?);
-            }
-            self.check_slow_query("list_proxies_paginated", start);
-            Ok(PaginatedResult { items, total })
+            self.list_proxies_filtered(namespace, &ResourceListFilter::default(), limit, offset)
+                .await
+        }
+
+        async fn list_proxies_filtered(
+            &self,
+            namespace: &str,
+            filter: &ResourceListFilter,
+            limit: i64,
+            offset: i64,
+        ) -> Result<PaginatedResult<Proxy>, anyhow::Error> {
+            let connection = self.connection();
+            self.list_proxies_filtered_on(&connection, namespace, filter, limit, offset)
+                .await
         }
 
         // -------------------------------------------------------------------
@@ -13855,23 +14116,20 @@ mod inner {
             limit: i64,
             offset: i64,
         ) -> Result<PaginatedResult<Consumer>, anyhow::Error> {
-            let start = std::time::Instant::now();
-            let ns_filter = doc! { "namespace": namespace };
-            let total = self.consumers().count_documents(ns_filter.clone()).await? as i64;
-            let options = FindOptions::builder()
-                .sort(doc! { "_id": 1 })
-                .skip(Some(mongo_skip(offset)))
-                .limit(Some(limit))
-                .build();
-            let consumers = self.consumers();
-            let mut cursor = consumers.find(ns_filter).with_options(options).await?;
-            let mut items = Vec::new();
-            while cursor.advance().await? {
-                let doc = cursor.deserialize_current()?;
-                items.push(doc_to_consumer(doc)?);
-            }
-            self.check_slow_query("list_consumers_paginated", start);
-            Ok(PaginatedResult { items, total })
+            self.list_consumers_filtered(namespace, &ResourceListFilter::default(), limit, offset)
+                .await
+        }
+
+        async fn list_consumers_filtered(
+            &self,
+            namespace: &str,
+            filter: &ResourceListFilter,
+            limit: i64,
+            offset: i64,
+        ) -> Result<PaginatedResult<Consumer>, anyhow::Error> {
+            let connection = self.connection();
+            self.list_consumers_filtered_on(&connection, namespace, filter, limit, offset)
+                .await
         }
 
         // -------------------------------------------------------------------
@@ -14082,29 +14340,34 @@ mod inner {
             limit: i64,
             offset: i64,
         ) -> Result<PaginatedResult<PluginConfig>, anyhow::Error> {
-            let start = std::time::Instant::now();
-            let mut ns_filter = doc! { "namespace": namespace };
-            if let Some(proxy_id) = proxy_id {
-                ns_filter.insert("proxy_id", proxy_id);
-            }
-            let total = self
-                .plugin_configs()
-                .count_documents(ns_filter.clone())
-                .await? as i64;
-            let options = FindOptions::builder()
-                .sort(doc! { "_id": 1 })
-                .skip(Some(mongo_skip(offset)))
-                .limit(Some(limit))
-                .build();
-            let plugin_configs = self.plugin_configs();
-            let mut cursor = plugin_configs.find(ns_filter).with_options(options).await?;
-            let mut items = Vec::new();
-            while cursor.advance().await? {
-                let doc = cursor.deserialize_current()?;
-                items.push(doc_to_plugin_config(doc)?);
-            }
-            self.check_slow_query("list_plugin_configs_paginated", start);
-            Ok(PaginatedResult { items, total })
+            self.list_plugin_configs_filtered(
+                namespace,
+                &ResourceListFilter::default(),
+                proxy_id,
+                limit,
+                offset,
+            )
+            .await
+        }
+
+        async fn list_plugin_configs_filtered(
+            &self,
+            namespace: &str,
+            filter: &ResourceListFilter,
+            proxy_id: Option<&str>,
+            limit: i64,
+            offset: i64,
+        ) -> Result<PaginatedResult<PluginConfig>, anyhow::Error> {
+            let connection = self.connection();
+            self.list_plugin_configs_filtered_on(
+                &connection,
+                namespace,
+                filter,
+                proxy_id,
+                limit,
+                offset,
+            )
+            .await
         }
 
         // -------------------------------------------------------------------
@@ -14695,23 +14958,239 @@ mod inner {
             limit: i64,
             offset: i64,
         ) -> Result<PaginatedResult<Upstream>, anyhow::Error> {
-            let start = std::time::Instant::now();
-            let ns_filter = doc! { "namespace": namespace };
-            let total = self.upstreams().count_documents(ns_filter.clone()).await? as i64;
-            let options = FindOptions::builder()
-                .sort(doc! { "_id": 1 })
-                .skip(Some(mongo_skip(offset)))
-                .limit(Some(limit))
-                .build();
-            let upstreams = self.upstreams();
-            let mut cursor = upstreams.find(ns_filter).with_options(options).await?;
-            let mut items = Vec::new();
-            while cursor.advance().await? {
-                let doc = cursor.deserialize_current()?;
-                items.push(doc_to_upstream(doc)?);
+            self.list_upstreams_filtered(namespace, &ResourceListFilter::default(), limit, offset)
+                .await
+        }
+
+        async fn list_upstreams_filtered(
+            &self,
+            namespace: &str,
+            filter: &ResourceListFilter,
+            limit: i64,
+            offset: i64,
+        ) -> Result<PaginatedResult<Upstream>, anyhow::Error> {
+            let connection = self.connection();
+            self.list_upstreams_filtered_on(&connection, namespace, filter, limit, offset)
+                .await
+        }
+
+        async fn list_plugin_config_candidates_for_proxy(
+            &self,
+            namespace: &str,
+            attached_ids: &[String],
+        ) -> Result<Vec<PluginConfig>, anyhow::Error> {
+            let connection = self.connection();
+            self.list_plugin_config_candidates_for_proxy_on(&connection, namespace, attached_ids)
+                .await
+        }
+
+        async fn config_collection_revision(
+            &self,
+            namespace: &str,
+            resource_types: &[&str],
+        ) -> Result<u64, anyhow::Error> {
+            let connection = self.connection();
+            self.config_collection_revision_on(&connection, namespace, resource_types)
+                .await
+        }
+
+        async fn list_proxies_revisioned(
+            &self,
+            namespace: &str,
+            filter: &ResourceListFilter,
+            limit: i64,
+            offset: i64,
+            if_revision: Option<&str>,
+        ) -> Result<RevisionedListRead<PaginatedResult<Proxy>>, anyhow::Error> {
+            let resource_types = [list_query::PROXY_RESOURCE_TYPE];
+            for _ in 0..LIST_REVISION_READ_ATTEMPTS {
+                let connection = self.connection();
+                let before = self
+                    .config_collection_revision_on(&connection, namespace, &resource_types)
+                    .await?;
+                if let Some(expected) = if_revision
+                    && expected != store_revision_token(before)
+                {
+                    return Ok(RevisionedListRead::Mismatch { current: before });
+                }
+                let value = self
+                    .list_proxies_filtered_on(&connection, namespace, filter, limit, offset)
+                    .await?;
+                let after = self
+                    .config_collection_revision_on(&connection, namespace, &resource_types)
+                    .await?;
+                if before == after {
+                    return Ok(RevisionedListRead::Read {
+                        value,
+                        revision: before,
+                    });
+                }
             }
-            self.check_slow_query("list_upstreams_paginated", start);
-            Ok(PaginatedResult { items, total })
+            Ok(RevisionedListRead::Unstable)
+        }
+
+        async fn list_consumers_revisioned(
+            &self,
+            namespace: &str,
+            filter: &ResourceListFilter,
+            limit: i64,
+            offset: i64,
+            if_revision: Option<&str>,
+        ) -> Result<RevisionedListRead<PaginatedResult<Consumer>>, anyhow::Error> {
+            let resource_types = [list_query::CONSUMER_RESOURCE_TYPE];
+            for _ in 0..LIST_REVISION_READ_ATTEMPTS {
+                let connection = self.connection();
+                let before = self
+                    .config_collection_revision_on(&connection, namespace, &resource_types)
+                    .await?;
+                if let Some(expected) = if_revision
+                    && expected != store_revision_token(before)
+                {
+                    return Ok(RevisionedListRead::Mismatch { current: before });
+                }
+                let value = self
+                    .list_consumers_filtered_on(&connection, namespace, filter, limit, offset)
+                    .await?;
+                let after = self
+                    .config_collection_revision_on(&connection, namespace, &resource_types)
+                    .await?;
+                if before == after {
+                    return Ok(RevisionedListRead::Read {
+                        value,
+                        revision: before,
+                    });
+                }
+            }
+            Ok(RevisionedListRead::Unstable)
+        }
+
+        async fn list_upstreams_revisioned(
+            &self,
+            namespace: &str,
+            filter: &ResourceListFilter,
+            limit: i64,
+            offset: i64,
+            if_revision: Option<&str>,
+        ) -> Result<RevisionedListRead<PaginatedResult<Upstream>>, anyhow::Error> {
+            let resource_types = [list_query::UPSTREAM_RESOURCE_TYPE];
+            for _ in 0..LIST_REVISION_READ_ATTEMPTS {
+                let connection = self.connection();
+                let before = self
+                    .config_collection_revision_on(&connection, namespace, &resource_types)
+                    .await?;
+                if let Some(expected) = if_revision
+                    && expected != store_revision_token(before)
+                {
+                    return Ok(RevisionedListRead::Mismatch { current: before });
+                }
+                let value = self
+                    .list_upstreams_filtered_on(&connection, namespace, filter, limit, offset)
+                    .await?;
+                let after = self
+                    .config_collection_revision_on(&connection, namespace, &resource_types)
+                    .await?;
+                if before == after {
+                    return Ok(RevisionedListRead::Read {
+                        value,
+                        revision: before,
+                    });
+                }
+            }
+            Ok(RevisionedListRead::Unstable)
+        }
+
+        async fn list_plugin_configs_revisioned(
+            &self,
+            namespace: &str,
+            filter: &ResourceListFilter,
+            proxy_id: Option<&str>,
+            limit: i64,
+            offset: i64,
+            if_revision: Option<&str>,
+        ) -> Result<RevisionedListRead<PaginatedResult<PluginConfig>>, anyhow::Error> {
+            let resource_types = [list_query::PLUGIN_CONFIG_RESOURCE_TYPE];
+            for _ in 0..LIST_REVISION_READ_ATTEMPTS {
+                let connection = self.connection();
+                let before = self
+                    .config_collection_revision_on(&connection, namespace, &resource_types)
+                    .await?;
+                if let Some(expected) = if_revision
+                    && expected != store_revision_token(before)
+                {
+                    return Ok(RevisionedListRead::Mismatch { current: before });
+                }
+                let value = self
+                    .list_plugin_configs_filtered_on(
+                        &connection,
+                        namespace,
+                        filter,
+                        proxy_id,
+                        limit,
+                        offset,
+                    )
+                    .await?;
+                let after = self
+                    .config_collection_revision_on(&connection, namespace, &resource_types)
+                    .await?;
+                if before == after {
+                    return Ok(RevisionedListRead::Read {
+                        value,
+                        revision: before,
+                    });
+                }
+            }
+            Ok(RevisionedListRead::Unstable)
+        }
+
+        async fn list_plugin_configs_applied_to_proxy_revisioned(
+            &self,
+            namespace: &str,
+            proxy_id: &str,
+            if_revision: Option<&str>,
+        ) -> Result<RevisionedListRead<Option<(Proxy, Vec<PluginConfig>)>>, anyhow::Error> {
+            let resource_types = [
+                list_query::PLUGIN_CONFIG_RESOURCE_TYPE,
+                list_query::PROXY_RESOURCE_TYPE,
+            ];
+            for _ in 0..LIST_REVISION_READ_ATTEMPTS {
+                let connection = self.connection();
+                let before = self
+                    .config_collection_revision_on(&connection, namespace, &resource_types)
+                    .await?;
+                if let Some(expected) = if_revision
+                    && expected != store_revision_token(before)
+                {
+                    return Ok(RevisionedListRead::Mismatch { current: before });
+                }
+                let value = match self.get_proxy_on(&connection, namespace, proxy_id).await? {
+                    Some(proxy) => {
+                        let attached: Vec<String> = proxy
+                            .plugins
+                            .iter()
+                            .map(|association| association.plugin_config_id.clone())
+                            .collect();
+                        let candidates = self
+                            .list_plugin_config_candidates_for_proxy_on(
+                                &connection,
+                                namespace,
+                                &attached,
+                            )
+                            .await?;
+                        Some((proxy, candidates))
+                    }
+                    None => None,
+                };
+                let after = self
+                    .config_collection_revision_on(&connection, namespace, &resource_types)
+                    .await?;
+                if before == after {
+                    return Ok(RevisionedListRead::Read {
+                        value,
+                        revision: before,
+                    });
+                }
+            }
+            Ok(RevisionedListRead::Unstable)
         }
 
         // -------------------------------------------------------------------
