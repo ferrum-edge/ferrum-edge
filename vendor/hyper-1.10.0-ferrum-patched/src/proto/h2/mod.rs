@@ -684,7 +684,11 @@ where
                             // written is a write stall; bound it.
                             if capacity == 0 {
                                 if let Some(write_timeout) = me.write_timeout.as_mut() {
-                                    // FERRUM PATCH 008: a server response
+                                    // FERRUM PATCH 008: refresh capacity and
+                                    // assigned window after `poll_capacity`
+                                    // returns `Pending` so a concurrent
+                                    // `WINDOW_UPDATE` never loses to a stale
+                                    // pre-poll snapshot. A server response
                                     // bound counts only a closed window (no
                                     // window assigned). A full send buffer
                                     // with window in hand waits on the
@@ -696,6 +700,11 @@ where
                                     // waking this task, so the next wake (at
                                     // most one bound later) must find the
                                     // closed window and start timing it.
+                                    (capacity, assigned) = me.body_tx.capacity_and_assigned();
+                                    if capacity > 0 {
+                                        write_timeout.progressed();
+                                        continue;
+                                    }
                                     if !write_timeout.times_buffered_bytes() && assigned > 0 {
                                         write_timeout.progressed();
                                         write_timeout.keep_awake(cx);
@@ -714,6 +723,52 @@ where
                                             }
                                         }
                                         if write_timeout.poll_stalled(cx) {
+                                            // Recheck capacity, assigned
+                                            // window, and queued progress
+                                            // before sending CANCEL so a
+                                            // renewed window that raced with
+                                            // the timer wins.
+                                            let (re_cap, re_assigned) =
+                                                me.body_tx.capacity_and_assigned();
+                                            if re_cap > 0 {
+                                                capacity = re_cap;
+                                                assigned = re_assigned;
+                                                write_timeout.progressed();
+                                                continue;
+                                            }
+                                            if !write_timeout.times_buffered_bytes()
+                                                && re_assigned > 0
+                                            {
+                                                write_timeout.progressed();
+                                                write_timeout.keep_awake(cx);
+                                                *me.pending_data = Some((chunk, is_eos));
+                                                return Poll::Pending;
+                                            }
+                                            if let Some((progress, last_advanced, last_buffered)) =
+                                                me.queued.as_mut()
+                                            {
+                                                let recheck_adv =
+                                                    progress.advanced.load(Ordering::Acquire);
+                                                let (re_buffered, re_q_assigned) =
+                                                    me.body_tx.queued_send_state();
+                                                if re_q_assigned > 0 {
+                                                    write_timeout.progressed();
+                                                    write_timeout.keep_awake(cx);
+                                                    *me.pending_data = Some((chunk, is_eos));
+                                                    return Poll::Pending;
+                                                }
+                                                if recheck_adv != *last_advanced
+                                                    || re_buffered < *last_buffered
+                                                {
+                                                    *last_advanced = recheck_adv;
+                                                    *last_buffered = re_buffered;
+                                                    write_timeout.progressed();
+                                                    if !write_timeout.poll_stalled(cx) {
+                                                        *me.pending_data = Some((chunk, is_eos));
+                                                        return Poll::Pending;
+                                                    }
+                                                }
+                                            }
                                             debug!("body write timed out, resetting stream");
                                             // FERRUM PATCH 008: only a client
                                             // request carries a signal.

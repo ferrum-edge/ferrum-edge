@@ -202,7 +202,7 @@ It has no public issue or PR to poll and carries no reaffirmation; it moves to
 marked **Deliberate fork** (`upstream.filing: deliberate_fork_unfiled` in the
 lifecycle JSON): sqlx-core 001, reqwest 002–004, h3 002–004, both h3-quinn
 patches, the tungstenite / tokio-tungstenite extensions other than lossless
-takeover (tungstenite 002–005, tokio-tungstenite 004), dimpl, Hyper 002–009,
+takeover (tungstenite 002–005, tokio-tungstenite 004), dimpl, Hyper 002–010,
 h2 003–004, and hyper-util 001–002 (001 has upstream issue
 [hyperium/hyper#4202](https://github.com/hyperium/hyper/issues/4202) but no
 upstream PR). These are not untracked TODOs; they are carried as

@@ -1099,6 +1099,7 @@ fn service_waypoint_rejects_cross_namespace_destination_workloads_at_decode() {
             namespace: tenant_workload.namespace,
             spiffe_id: tenant_workload.spiffe_id.as_str().to_string(),
             service_name: String::new(),
+            service_namespace: String::new(),
         });
     assert!(
         prepare_gateway_config_from_mesh_slice(&slice, &runtime).is_err(),
@@ -3772,5 +3773,145 @@ fn mixed_http_and_stream_backing_endpoint_is_ambiguous_while_unambiguous_l4_stay
             ServiceWaypointConnectMode::TerminateL7(ref t) if t.service == "reviews" && t.service_port == 8081
         ),
         "a UDP port sharing a numeric targetPort with an HTTP port must NOT make byte-stream HBONE ambiguous"
+    );
+}
+
+/// Sol r19 P2: an unbound ReferenceGrant cross-namespace target Service whose
+/// sole backend is a waypoint-namespace WorkloadEntry must retain that
+/// authorized attachment as a grant-only destination workload so the granted
+/// leg materializes its upstream without leaking into ordinary routing or
+/// `inbound_relay_destinations`.
+#[test]
+fn service_waypoint_unbound_granted_destination_preserves_waypoint_namespace_workload_entry() {
+    use ferrum_edge::identity::spiffe::SpiffeId;
+    use ferrum_edge::modes::mesh::config::WorkloadRef;
+
+    const WORKLOAD_ENTRY_IP: &str = "10.42.9.9";
+
+    let runtime = service_waypoint_runtime();
+    let request = runtime.mesh_slice_request();
+    let mut namespaces = default_virtual_services();
+    namespaces[0]
+        .1
+        .push(k8s_service("billing", PAYMENTS_NAMESPACE));
+    namespaces[0].1.push(reference_grant(
+        "allow-billing",
+        PAYMENTS_NAMESPACE,
+        WAYPOINT_NAMESPACE,
+        "billing",
+    ));
+    namespaces[0].1.push(K8sObject {
+        api_version: "networking.istio.io/v1".to_string(),
+        kind: "Sidecar".to_string(),
+        metadata: K8sMetadata {
+            name: "default".to_string(),
+            uid: String::new(),
+            namespace: WAYPOINT_NAMESPACE.to_string(),
+            generation: None,
+            labels: Default::default(),
+            annotations: Default::default(),
+            creation_timestamp: None,
+            deletion_timestamp: None,
+        },
+        spec: json!({"egress": [{"hosts": ["./*", format!("{PAYMENTS_NAMESPACE}/*")]}]}),
+        status: serde_json::Value::Object(serde_json::Map::new()),
+    });
+    namespaces[0].1.push(virtual_service(
+        "ratings-to-billing",
+        WAYPOINT_NAMESPACE,
+        split_spec(
+            &host("ratings", WAYPOINT_NAMESPACE),
+            (&host("ratings", WAYPOINT_NAMESPACE), 90),
+            (&host("billing", PAYMENTS_NAMESPACE), 10),
+            None,
+        ),
+    ));
+
+    let mut cfg = cp_config(Some(binding("service")), &namespaces);
+    {
+        let mesh = cfg.mesh.as_mut().expect("mesh block");
+        let mut we = mesh
+            .workloads
+            .iter()
+            .find(|w| w.namespace == PAYMENTS_NAMESPACE && w.service_name == "billing")
+            .expect("billing workload")
+            .clone();
+        // Replace payments/billing's backends with solely a WorkloadEntry in
+        // the waypoint's own namespace attached across namespaces to
+        // payments/billing.
+        mesh.workloads
+            .retain(|w| !(w.namespace == PAYMENTS_NAMESPACE && w.service_name == "billing"));
+        let we_spiffe = SpiffeId::new(format!(
+            "spiffe://cluster.local/ns/{WAYPOINT_NAMESPACE}/sa/billing-we"
+        ))
+        .expect("valid SPIFFE ID");
+        we.namespace = WAYPOINT_NAMESPACE.to_string();
+        we.service_namespace = Some(PAYMENTS_NAMESPACE.to_string());
+        we.service_name = "billing".to_string();
+        we.addresses = vec![WORKLOAD_ENTRY_IP.to_string()];
+        we.spiffe_id = we_spiffe.clone();
+        mesh.workloads.push(we);
+
+        let billing_svc = mesh
+            .services
+            .iter_mut()
+            .find(|s| s.namespace == PAYMENTS_NAMESPACE && s.name == "billing")
+            .expect("billing service");
+        billing_svc.workloads = vec![WorkloadRef {
+            spiffe_id: we_spiffe,
+        }];
+    }
+
+    let slice = served_slice(&cfg, &request);
+    assert!(
+        slice
+            .http_routes
+            .cross_namespace_destination_workloads
+            .iter()
+            .any(|key| {
+                key.namespace == WAYPOINT_NAMESPACE
+                    && key.service_namespace == PAYMENTS_NAMESPACE
+                    && key.service_name == "billing"
+            }),
+        "waypoint-namespace WorkloadEntry backing unbound granted target is recorded as grant-only"
+    );
+
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime).expect(
+        "unbound granted destination with sole waypoint-namespace WorkloadEntry materializes",
+    );
+    assert!(
+        prepared
+            .proxies
+            .iter()
+            .any(|p| p.namespace == WAYPOINT_NAMESPACE && p.id.contains("ratings-to-billing")),
+        "granted route materializes on the ServiceWaypoint"
+    );
+    let xns_source = prepared
+        .upstreams
+        .iter()
+        .find(|u| {
+            u.namespace == PAYMENTS_NAMESPACE && u.id.starts_with("__mesh-out-vs-xns-src-upstream-")
+        })
+        .expect("cross-namespace destination source for payments/billing");
+    assert!(
+        xns_source
+            .targets
+            .iter()
+            .any(|t| t.host == WORKLOAD_ENTRY_IP),
+        "granted destination upstream targets the permitted waypoint-namespace WorkloadEntry"
+    );
+    assert!(
+        !backing_addresses(&prepared)
+            .iter()
+            .any(|address| address.contains(WORKLOAD_ENTRY_IP)),
+        "grant-only WorkloadEntry must not leak into inbound_relay_destinations"
+    );
+    let mesh = prepared.mesh.as_deref().expect("mesh block");
+    assert!(
+        !mesh
+            .workloads
+            .iter()
+            .any(|w| w.addresses.iter().any(|a| a == WORKLOAD_ENTRY_IP)),
+        "grant-only WorkloadEntry must stay split off the ordinary routing view"
     );
 }

@@ -5118,16 +5118,26 @@ fn decode_http_route_set(
     let mut seen_destination_workloads: HashSet<&slice::MeshHttpRouteDestinationWorkload> =
         HashSet::new();
     for (index, entry) in destination_workloads.iter().enumerate() {
-        let namespace_allowed = if runtime.topology == MeshTopology::ServiceWaypoint {
-            authorized_target_namespaces.contains(entry.namespace.as_str())
+        let attached_ns = if entry.service_namespace.is_empty() {
+            entry.namespace.as_str()
         } else {
-            entry.namespace != slice.namespace
+            entry.service_namespace.as_str()
+        };
+        let namespace_allowed = if runtime.topology == MeshTopology::ServiceWaypoint {
+            authorized_target_namespaces.contains(attached_ns)
+                && (entry.namespace == attached_ns || entry.namespace == slice.namespace)
+                && (entry.service_namespace.is_empty() || !entry.service_name.is_empty())
+        } else {
+            entry.service_namespace.is_empty() && entry.namespace != slice.namespace
         };
         let well_formed = !entry.namespace.is_empty()
             && entry.namespace.trim() == entry.namespace
             && entry.namespace.len() <= config::MAX_VIRTUAL_SERVICE_CROSS_NAMESPACE_TARGET_LEN
             && entry.service_name.trim() == entry.service_name
             && entry.service_name.len() <= config::MAX_VIRTUAL_SERVICE_CROSS_NAMESPACE_TARGET_LEN
+            && entry.service_namespace.trim() == entry.service_namespace
+            && entry.service_namespace.len()
+                <= config::MAX_VIRTUAL_SERVICE_CROSS_NAMESPACE_TARGET_LEN
             && namespace_allowed
             && crate::identity::spiffe::SpiffeId::new(&entry.spiffe_id).is_ok()
             && seen_destination_workloads.insert(entry);
@@ -7120,7 +7130,7 @@ fn embed_cross_namespace_destination_workloads_in_authz(
 /// Service is never removed from ordinary routing; legacy entries without
 /// `service_name` match `(namespace, SPIFFE id)`.
 struct CrossNamespaceDestinationWorkloadKeys<'a> {
-    by_service: HashSet<(&'a str, &'a str, &'a str)>,
+    by_service: HashSet<(&'a str, &'a str, &'a str, &'a str)>,
     legacy: HashSet<(&'a str, &'a str)>,
 }
 
@@ -7139,8 +7149,14 @@ fn cross_namespace_destination_workload_keys(
         if key.service_name.is_empty() {
             legacy.insert((key.namespace.as_str(), key.spiffe_id.as_str()));
         } else {
+            let attached_ns = if key.service_namespace.is_empty() {
+                key.namespace.as_str()
+            } else {
+                key.service_namespace.as_str()
+            };
             by_service.insert((
                 key.namespace.as_str(),
+                attached_ns,
                 key.service_name.as_str(),
                 key.spiffe_id.as_str(),
             ));
@@ -7150,27 +7166,27 @@ fn cross_namespace_destination_workload_keys(
 }
 
 /// Whether `workload` is one of the records the control plane added only for
-/// authorized cross-namespace route destinations (issue #7499). A record the
-/// data plane merged from a multicluster poller (`remote_provenance`) is
-/// never one, whatever identity it shares (review F3, round 5). Grant-only
-/// records are always attached in their own namespace
-/// (`attached_service_namespace() == namespace`), so a cross-namespace
-/// `WorkloadEntry` attached to a bound Service in another namespace never
-/// collides with a grant-only marker even when namespace, Service name, and
-/// SPIFFE ID match.
+/// authorized cross-namespace route destinations (issue #7499, #7501). A record
+/// the data plane merged from a multicluster poller (`remote_provenance`) is
+/// never one, whatever identity it shares (review F3, round 5). Disambiguated
+/// by `(namespace, attached_service_namespace, service_name, SPIFFE id)` so an
+/// ordinary bound workload never collides with a grant-only record even when
+/// sharing namespace, Service name, and SPIFFE ID.
 fn is_cross_namespace_destination_record(
     keys: &CrossNamespaceDestinationWorkloadKeys<'_>,
     workload: &config::Workload,
 ) -> bool {
+    let attached_ns = workload.attached_service_namespace();
     !workload.remote_provenance
-        && workload.attached_service_namespace() == workload.namespace
         && (keys.by_service.contains(&(
             workload.namespace.as_str(),
+            attached_ns,
             workload.service_name.as_str(),
             workload.spiffe_id.as_str(),
-        )) || keys
-            .legacy
-            .contains(&(workload.namespace.as_str(), workload.spiffe_id.as_str())))
+        )) || (attached_ns == workload.namespace
+            && keys
+                .legacy
+                .contains(&(workload.namespace.as_str(), workload.spiffe_id.as_str()))))
 }
 
 /// Split the workloads the control plane added to a slice only for an
@@ -7183,7 +7199,8 @@ fn is_cross_namespace_destination_record(
 /// grant: a subscriber-namespace `WorkloadEntry` attached to the Service, a
 /// record the ordinary view already held, a multicluster endpoint merged on
 /// this data plane. The listed records back the authorized routes only: those
-/// of an authorized target Service (own namespace, attached in it) are
+/// of an authorized target Service (own namespace, or for ServiceWaypoint also
+/// waypoint-namespace WorkloadEntries attached to that target Service) are
 /// returned apart, and none stays in the routing slice (every ordinary
 /// materializer's input). A listed record no authorization names backs
 /// nothing at all. `None` when the slice lists no such record present here.
@@ -7210,11 +7227,16 @@ fn split_cross_namespace_destination_workloads(
     let mut routing = Vec::with_capacity(mesh_slice.workloads.len());
     let mut destination = Vec::new();
     for workload in &mesh_slice.workloads {
+        let attached_ns = workload.attached_service_namespace();
         if !is_cross_namespace_destination_record(&keys, workload) {
             routing.push(workload.clone());
-        } else if (service_waypoint || workload.namespace != mesh_slice.namespace)
-            && workload.attached_service_namespace() == workload.namespace
-            && targets.contains(&(workload.namespace.as_str(), workload.service_name.as_str()))
+        } else if (service_waypoint
+            && (workload.namespace == attached_ns || workload.namespace == mesh_slice.namespace)
+            && targets.contains(&(attached_ns, workload.service_name.as_str())))
+            || (!service_waypoint
+                && workload.namespace != mesh_slice.namespace
+                && attached_ns == workload.namespace
+                && targets.contains(&(workload.namespace.as_str(), workload.service_name.as_str())))
         {
             destination.push(workload.clone());
         }

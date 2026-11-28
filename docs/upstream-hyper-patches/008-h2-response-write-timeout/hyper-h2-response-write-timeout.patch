@@ -1,5 +1,5 @@
 diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
-index 0aef9ed..06e67c4 100644
+index 0aef9ed..7ac7e1c 100644
 --- a/src/proto/h2/mod.rs
 +++ b/src/proto/h2/mod.rs
 @@ -2,11 +2,12 @@ use std::error::Error as StdError;
@@ -264,24 +264,24 @@ index 0aef9ed..06e67c4 100644
 -            signal,
 +            timeout: signal.timeout(),
 +            signal: Some(signal),
-+            timer,
-+            sleep: None,
-+            stalled_since: None,
-+        }
-+    }
-+
-+    /// FERRUM PATCH 008: the server's per-connection response body bound.
-+    #[cfg(feature = "server")]
-+    pub(crate) fn for_response(timeout: Duration, timer: crate::common::time::Time) -> Self {
-+        WriteTimeout {
-+            timeout,
-+            signal: None,
              timer,
              sleep: None,
              stalled_since: None,
          }
      }
  
++    /// FERRUM PATCH 008: the server's per-connection response body bound.
++    #[cfg(feature = "server")]
++    pub(crate) fn for_response(timeout: Duration, timer: crate::common::time::Time) -> Self {
++        WriteTimeout {
++            timeout,
++            signal: None,
++            timer,
++            sleep: None,
++            stalled_since: None,
++        }
++    }
++
 +    /// FERRUM PATCH 008: whether the pipe must keep every unsent byte in its
 +    /// own hands, so the bound can time it. A client request pipe must: h2
 +    /// buffers a chunk handed over whole, and nothing else bounds a backend
@@ -413,7 +413,7 @@ index 0aef9ed..06e67c4 100644
                              && capacity < chunk.remaining()
                              && assigned >= chunk.remaining();
                          if covered
-@@ -385,13 +684,51 @@ where
+@@ -385,13 +684,106 @@ where
                              // written is a write stall; bound it.
                              if capacity == 0 {
                                  if let Some(write_timeout) = me.write_timeout.as_mut() {
@@ -424,7 +424,11 @@ index 0aef9ed..06e67c4 100644
 -                                        return Poll::Ready(Err(crate::Error::new_body_write(
 -                                            "HTTP/2 request body write timed out",
 -                                        )));
-+                                    // FERRUM PATCH 008: a server response
++                                    // FERRUM PATCH 008: refresh capacity and
++                                    // assigned window after `poll_capacity`
++                                    // returns `Pending` so a concurrent
++                                    // `WINDOW_UPDATE` never loses to a stale
++                                    // pre-poll snapshot. A server response
 +                                    // bound counts only a closed window (no
 +                                    // window assigned). A full send buffer
 +                                    // with window in hand waits on the
@@ -436,6 +440,11 @@ index 0aef9ed..06e67c4 100644
 +                                    // waking this task, so the next wake (at
 +                                    // most one bound later) must find the
 +                                    // closed window and start timing it.
++                                    (capacity, assigned) = me.body_tx.capacity_and_assigned();
++                                    if capacity > 0 {
++                                        write_timeout.progressed();
++                                        continue;
++                                    }
 +                                    if !write_timeout.times_buffered_bytes() && assigned > 0 {
 +                                        write_timeout.progressed();
 +                                        write_timeout.keep_awake(cx);
@@ -454,6 +463,52 @@ index 0aef9ed..06e67c4 100644
 +                                            }
 +                                        }
 +                                        if write_timeout.poll_stalled(cx) {
++                                            // Recheck capacity, assigned
++                                            // window, and queued progress
++                                            // before sending CANCEL so a
++                                            // renewed window that raced with
++                                            // the timer wins.
++                                            let (re_cap, re_assigned) =
++                                                me.body_tx.capacity_and_assigned();
++                                            if re_cap > 0 {
++                                                capacity = re_cap;
++                                                assigned = re_assigned;
++                                                write_timeout.progressed();
++                                                continue;
++                                            }
++                                            if !write_timeout.times_buffered_bytes()
++                                                && re_assigned > 0
++                                            {
++                                                write_timeout.progressed();
++                                                write_timeout.keep_awake(cx);
++                                                *me.pending_data = Some((chunk, is_eos));
++                                                return Poll::Pending;
++                                            }
++                                            if let Some((progress, last_advanced, last_buffered)) =
++                                                me.queued.as_mut()
++                                            {
++                                                let recheck_adv =
++                                                    progress.advanced.load(Ordering::Acquire);
++                                                let (re_buffered, re_q_assigned) =
++                                                    me.body_tx.queued_send_state();
++                                                if re_q_assigned > 0 {
++                                                    write_timeout.progressed();
++                                                    write_timeout.keep_awake(cx);
++                                                    *me.pending_data = Some((chunk, is_eos));
++                                                    return Poll::Pending;
++                                                }
++                                                if recheck_adv != *last_advanced
++                                                    || re_buffered < *last_buffered
++                                                {
++                                                    *last_advanced = recheck_adv;
++                                                    *last_buffered = re_buffered;
++                                                    write_timeout.progressed();
++                                                    if !write_timeout.poll_stalled(cx) {
++                                                        *me.pending_data = Some((chunk, is_eos));
++                                                        return Poll::Pending;
++                                                    }
++                                                }
++                                            }
 +                                            debug!("body write timed out, resetting stream");
 +                                            // FERRUM PATCH 008: only a client
 +                                            // request carries a signal.
@@ -472,7 +527,7 @@ index 0aef9ed..06e67c4 100644
                                      }
                                  }
                              }
-@@ -418,8 +755,14 @@ where
+@@ -418,8 +810,14 @@ where
                      coalesce.release();
                      if !covered && capacity > 0 && chunk.remaining() > capacity {
                          let head = chunk.copy_to_bytes(capacity);
@@ -488,7 +543,7 @@ index 0aef9ed..06e67c4 100644
                              .map_err(crate::Error::new_body_write)?;
                          if let Some(write_timeout) = me.write_timeout.as_mut() {
                              write_timeout.progressed();
-@@ -428,13 +771,30 @@ where
+@@ -428,13 +826,30 @@ where
                          continue;
                      }
                  }
@@ -520,7 +575,7 @@ index 0aef9ed..06e67c4 100644
                      return Poll::Ready(Ok(()));
                  }
                  continue;
-@@ -442,8 +802,38 @@ where
+@@ -442,8 +857,38 @@ where
  
              // Hyper 1.10: poll the body before reserving capacity. An idle
              // body must not pin connection window needed by another stream.
@@ -561,7 +616,7 @@ index 0aef9ed..06e67c4 100644
                      if frame.is_data() {
                          let chunk = frame.into_data().unwrap_or_else(|_| unreachable!());
                          let is_eos = me.stream.is_end_stream();
-@@ -464,18 +854,41 @@ where
+@@ -464,18 +909,41 @@ where
                          me.body_tx
                              .send_trailers(frame.into_trailers().unwrap_or_else(|_| unreachable!()))
                              .map_err(crate::Error::new_body_write)?;
@@ -606,7 +661,7 @@ index 0aef9ed..06e67c4 100644
                  }
              }
          }
-@@ -515,6 +928,9 @@ enum SendBuf<B> {
+@@ -515,6 +983,9 @@ enum SendBuf<B> {
      // FERRUM PATCH 005: the leading part of a chunk split at the assigned
      // capacity.
      Bytes(Bytes),
@@ -616,7 +671,7 @@ index 0aef9ed..06e67c4 100644
  }
  
  impl<B: Buf> Buf for SendBuf<B> {
-@@ -525,6 +941,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -525,6 +996,8 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref c) => Buf::remaining(c),
              Self::None => 0,
              Self::Bytes(ref b) => b.remaining(),
@@ -625,7 +680,7 @@ index 0aef9ed..06e67c4 100644
          }
      }
  
-@@ -535,6 +953,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -535,6 +1008,8 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref c) => c.chunk(),
              Self::None => &[],
              Self::Bytes(ref b) => b.chunk(),
@@ -634,7 +689,7 @@ index 0aef9ed..06e67c4 100644
          }
      }
  
-@@ -545,6 +965,22 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -545,6 +1020,22 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref mut c) => c.advance(cnt),
              Self::None => {}
              Self::Bytes(ref mut b) => b.advance(cnt),
@@ -657,7 +712,7 @@ index 0aef9ed..06e67c4 100644
          }
      }
  
-@@ -554,6 +990,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -554,6 +1045,8 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref c) => c.chunks_vectored(dst),
              Self::None => 0,
              Self::Bytes(ref b) => b.chunks_vectored(dst),
