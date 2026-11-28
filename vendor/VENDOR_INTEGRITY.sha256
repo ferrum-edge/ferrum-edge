@@ -313,7 +313,7 @@ bdb49167f68428e34b9b60a46c535fa44d9a3a6a849b1f232a466f8379efd792  vendor/hyper-1
 f65f34e2c55b7774b5cc289fd0c7996e0bddfca23510f0ba387c8a8933ca51c9  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/client.rs
 72bb64993e609795656c2c6c2b49e99de4fc713542cbd383fa6f9fe6cf5f62ce  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/mod.rs
 b091b7c2123a4003805992ea369d748ccbf65895e5f5b45ed2806da6cf1df171  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/ping.rs
-4a4d1201d3ddc09c3b2c614cd297a5eaa0d7138a1565068569f2d7d2ef0a44f4  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/server.rs
+0b2712651a221ad81895e88fe5be08204c9c26af0bee1e93c39a97a34e924514  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/server.rs
 c40474cefa334c5c5066404250a69e7c54f8f13b7b5a0a4e33392622d0a7d14c  vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/upgrade.rs
 7a1ac66edcc24b364eae3581abf151459a5259b4c521561aa7203c9ca4473da4  vendor/hyper-1.10.0-ferrum-patched/src/proto/mod.rs
 291fad36357caf76f3821164c98adb643cee1a8cfae8d5e917524fdf3dda50d9  vendor/hyper-1.10.0-ferrum-patched/src/rt/bounds.rs

@@ -1045,6 +1045,22 @@ mod ferrum_response_write_timeout_tests {
         tokio::sync::mpsc::UnboundedSender<u32>,
         impl Fn(bool),
     ) {
+        settings_client_with_windows(io, window, window).await
+    }
+
+    /// Variant of [`settings_client`] that sets the stream and connection
+    /// initial windows independently (useful when testing an exact 65,536-byte
+    /// stream window without hitting h2's connection `WINDOW_UPDATE` threshold
+    /// on the 65,535-byte RFC 9113 default connection window).
+    async fn settings_client_with_windows(
+        io: tokio::io::DuplexStream,
+        stream_window: u32,
+        conn_window: u32,
+    ) -> (
+        h2::client::SendRequest<Bytes>,
+        tokio::sync::mpsc::UnboundedSender<u32>,
+        impl Fn(bool),
+    ) {
         let paused = Arc::new(AtomicBool::new(false));
         let waker = Arc::new(Mutex::new(None::<Waker>));
         let io = Pausable {
@@ -1053,8 +1069,8 @@ mod ferrum_response_write_timeout_tests {
             waker: Arc::clone(&waker),
         };
         let (sender, connection) = h2::client::Builder::new()
-            .initial_window_size(window)
-            .initial_connection_window_size(window)
+            .initial_window_size(stream_window)
+            .initial_connection_window_size(conn_window)
             .handshake::<_, Bytes>(io)
             .await
             .expect("client handshake");
@@ -1298,19 +1314,21 @@ mod ferrum_response_write_timeout_tests {
         assert_eq!(sibling_resp.status(), http::StatusCode::OK);
     }
 
-    /// FERRUM PATCH 008: when the peer's window exactly covers queued DATA —
-    /// both when all chunks have been moved into the codec (`3 * CHUNK`,
-    /// within the initial 65,535-byte connection window, where
-    /// `queued_send_state()` reports `(0, 0)` while the codec chains the last
-    /// frame) and when chunks remain in `pending_send` (`16 * CHUNK`, where
+    /// FERRUM PATCH 008: when the peer's stream window exactly covers queued
+    /// DATA — both when all chunks have been moved into the codec (`4 * CHUNK`
+    /// with a 128 KiB connection window so h2 sends the initial connection
+    /// `WINDOW_UPDATE` and the 4th frame chains past the 64 KiB coalescing
+    /// buffer while `queued_send_state()` reports `(0, 0)`) and when chunks
+    /// remain in `pending_send` (`16 * CHUNK`, where
     /// `buffered == assigned > 0`) — transport backpressure while `poll_frame`
     /// is pending must NOT reset the stream.
     #[tokio::test(start_paused = true)]
     async fn queued_data_while_body_is_pending_with_exact_window_survives_transport_backpressure() {
         use std::sync::atomic::AtomicUsize;
 
-        for chunks in [3usize, 16usize] {
-            let window = (chunks * CHUNK) as u32;
+        for chunks in [4usize, 16usize] {
+            let stream_window = (chunks * CHUNK) as u32;
+            let conn_window = stream_window.max(128 * 1024);
             let (client_io, server_io) = tokio::io::duplex(CHUNK);
             let (body, dropped) = streaming(Some(chunks));
             let body = Mutex::new(Some(body));
@@ -1321,7 +1339,8 @@ mod ferrum_response_write_timeout_tests {
                     _ => Full::new(Bytes::new()).boxed(),
                 }
             });
-            let (mut sender, _settings, set_paused) = settings_client(client_io, window).await;
+            let (mut sender, _settings, set_paused) =
+                settings_client_with_windows(client_io, stream_window, conn_window).await;
             let _ = get(&mut sender).await;
 
             set_paused(true);
@@ -1347,16 +1366,17 @@ mod ferrum_response_write_timeout_tests {
         }
     }
 
-    /// FERRUM PATCH 008: when the peer's window exactly covers a queued
-    /// `END_STREAM` tail (both `3 * CHUNK` codec-chained within the initial
-    /// 65,535-byte connection window and `16 * CHUNK` `pending_send`-queued),
-    /// transport backpressure must NOT reset the stream.
+    /// FERRUM PATCH 008: when the peer's stream window exactly covers a queued
+    /// `END_STREAM` tail (both `4 * CHUNK` codec-chained with a 128 KiB
+    /// connection window and `16 * CHUNK` `pending_send`-queued), transport
+    /// backpressure must NOT reset the stream.
     #[tokio::test(start_paused = true)]
     async fn queued_eos_tail_with_exact_window_survives_transport_backpressure() {
         use std::sync::atomic::AtomicUsize;
 
-        for chunks in [3usize, 16usize] {
-            let window = (chunks * CHUNK) as u32;
+        for chunks in [4usize, 16usize] {
+            let stream_window = (chunks * CHUNK) as u32;
+            let conn_window = stream_window.max(128 * 1024);
             let (client_io, server_io) = tokio::io::duplex(CHUNK);
             let req_count = AtomicUsize::new(0);
             serve(server_io, true, Some(TIMEOUT), None, move || {
@@ -1365,7 +1385,8 @@ mod ferrum_response_write_timeout_tests {
                     _ => Full::new(Bytes::new()).boxed(),
                 }
             });
-            let (mut sender, _settings, set_paused) = settings_client(client_io, window).await;
+            let (mut sender, _settings, set_paused) =
+                settings_client_with_windows(client_io, stream_window, conn_window).await;
             let _ = get(&mut sender).await;
 
             set_paused(true);
