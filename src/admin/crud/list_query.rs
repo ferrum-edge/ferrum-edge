@@ -686,7 +686,13 @@ mod tests {
             parsed.applies_to_proxy.as_deref(),
             Some("__mesh-outbound-default-app-80")
         );
-        assert!(parse_list_query(Some("applies_to_proxy=a..b"), true).is_err());
+        assert_eq!(
+            parse_list_query(Some("applies_to_proxy=a..b"), true)
+                .unwrap()
+                .applies_to_proxy
+                .as_deref(),
+            Some("a..b")
+        );
         assert!(parse_list_query(Some("applies_to_proxy=a/b"), true).is_err());
         assert!(
             parse_list_query(Some(&format!("applies_to_proxy={}", "a".repeat(255))), true).is_err()
@@ -695,21 +701,29 @@ mod tests {
 
     #[tokio::test]
     async fn cached_list_sorts_canonically_by_id_independent_of_config_order() {
+        let label_pairs = [("k1", "v1"), ("k2", "v2"), ("k3", "v3"), ("k4", "v4")];
         let mut u_a_1 = make_upstream("u-a");
-        u_a_1
-            .source_labels
-            .insert("k1".to_string(), "v1".to_string());
-        u_a_1
-            .source_labels
-            .insert("k2".to_string(), "v2".to_string());
+        for (k, v) in label_pairs {
+            u_a_1.source_labels.insert(k.to_string(), v.to_string());
+        }
+        let raw_1 = serde_json::to_vec(&u_a_1).unwrap();
         let mut u_a_2 = u_a_1.clone();
-        u_a_2.source_labels.clear();
-        u_a_2
-            .source_labels
-            .insert("k2".to_string(), "v2".to_string());
-        u_a_2
-            .source_labels
-            .insert("k1".to_string(), "v1".to_string());
+        for attempt in 0..64 {
+            let mut map = HashMap::new();
+            for (k, v) in label_pairs.iter().rev() {
+                map.insert((*k).to_string(), (*v).to_string());
+            }
+            u_a_2.source_labels = map;
+            if serde_json::to_vec(&u_a_2).unwrap() != raw_1 {
+                break;
+            }
+            assert!(attempt < 63, "expected a distinct HashMap iteration order");
+        }
+        assert_ne!(
+            serde_json::to_vec(&u_a_2).unwrap(),
+            raw_1,
+            "fixture must differ in raw serde_json order before canonicalization"
+        );
         let u_b = make_upstream("u-b");
 
         let cfg_ab = GatewayConfig {

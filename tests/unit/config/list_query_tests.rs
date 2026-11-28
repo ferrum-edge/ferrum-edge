@@ -267,17 +267,18 @@ fn viewer_guard_excludes_names_that_may_carry_url_userinfo() {
 
 #[test]
 fn list_query_ids_accept_generated_mesh_identifiers_and_reject_unsafe_shapes() {
-    let parsed = parse_list_ids("__mesh-outbound-default-ratings-8080,__mesh_authz,svc:8080")
-        .expect("read-side generated IDs must be accepted");
+    let parsed = parse_list_ids("__mesh-outbound-default-ratings-8080,__mesh_authz,svc:8080,a..b")
+        .expect("read-side generated and write-admitted IDs must be accepted");
     assert_eq!(
         parsed,
         vec![
             "__mesh-outbound-default-ratings-8080",
             "__mesh_authz",
-            "svc:8080"
+            "svc:8080",
+            "a..b"
         ]
     );
-    for bad in ["a..b", "a/b", "bad id", &"x".repeat(255)] {
+    for bad in ["a/b", "bad id", &"x".repeat(255)] {
         assert!(
             parse_list_ids(bad).is_err(),
             "unsafe list id {bad:?} must be rejected"

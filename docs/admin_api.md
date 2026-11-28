@@ -1015,7 +1015,7 @@ An ASCII-case-insensitive substring match over the collection's search fields:
 
 ### `ids` — bulk reference resolution
 
-`ids=a,b,c` returns those records of the namespace in the usual envelope, ordered by id like every list; ids that do not exist are simply absent. Accepts write-admitted resource ids as well as system/mesh-generated read-side ids (1 to 254 ASCII `[A-Za-z0-9._:-]` characters without `..`). At most 100 ids; an empty value or element, a duplicate, more than 100 ids, or an id violating that grammar is `400`. Results are paginated like any list (the default `limit` of 100 covers the maximum id count).
+`ids=a,b,c` returns those records of the namespace in the usual envelope, ordered by id like every list; ids that do not exist are simply absent. Accepts write-admitted resource ids as well as system/mesh-generated read-side ids (1 to 254 ASCII `[A-Za-z0-9._:-]` characters). At most 100 ids; an empty value or element, a duplicate, more than 100 ids, or an id violating that grammar is `400`. Results are paginated like any list (the default `limit` of 100 covers the maximum id count).
 
 ### `applies_to_proxy` — effective plugin policy of one proxy (`/plugins/config` only)
 

@@ -2425,28 +2425,6 @@ impl DatabaseStore {
         Ok(associations.remove(proxy_id).unwrap_or_default())
     }
 
-    async fn load_proxy_plugin_associations_for_proxy_ids(
-        &self,
-        namespace: &str,
-        proxy_ids: &[String],
-        operation: &str,
-        use_primary: bool,
-    ) -> Result<ProxyPluginAssociations, anyhow::Error> {
-        if proxy_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        let pool = if use_primary {
-            self.pool()
-        } else {
-            self.rpool()
-        };
-        self.load_proxy_plugin_associations_for_proxy_ids_from_pool(
-            namespace, proxy_ids, operation, &pool,
-        )
-        .await
-    }
-
     /// Load junction rows for `proxy_ids` **within `namespace`**.
     ///
     /// The namespace predicate is load-bearing (issue #4627): proxy ids are
@@ -5686,8 +5664,13 @@ impl DatabaseStore {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<AnyRow>, anyhow::Error> {
+        let order_by = match self.db_type.as_str() {
+            "postgres" => r#"id COLLATE "C""#,
+            "mysql" => "id COLLATE utf8mb4_0900_bin",
+            _ => "id",
+        };
         let sql = self.q(&format!(
-            "SELECT * FROM {table} WHERE {where_clause} ORDER BY id LIMIT ? OFFSET ?"
+            "SELECT * FROM {table} WHERE {where_clause} ORDER BY {order_by} LIMIT ? OFFSET ?"
         ));
         let mut query = sqlx::query(&sql).bind(namespace);
         for bind in binds {
@@ -10144,12 +10127,6 @@ impl DatabaseStore {
             pool: self.pool(),
             source: AdminReadSource::Primary,
         }
-    }
-
-    /// Snapshot the admin read pool. This is intentionally admin-only; runtime
-    /// polling must call [`Self::pool`] directly.
-    fn rpool(&self) -> AnyPool {
-        self.admin_read_pool().pool
     }
 
     fn mark_read_replica_unavailable(

@@ -205,8 +205,8 @@ impl ResourceListFilter {
 /// Accepts every write-admitted resource ID plus mesh/system-generated IDs
 /// published on cached lists (such as `__mesh-outbound-…` and `__mesh_authz`,
 /// which start with `_`). Remains bounded to [`crate::config::types::MAX_ID_LENGTH`]
-/// (254 bytes) and restricted to ASCII `[A-Za-z0-9._:-]` without `..`. Write
-/// admission keeps the stricter [`crate::config::types::validate_resource_id`].
+/// (254 bytes) and restricted to ASCII `[A-Za-z0-9._:-]`. Write admission keeps
+/// the stricter [`crate::config::types::validate_resource_id`].
 pub fn validate_list_query_resource_id(id: &str) -> Result<(), String> {
     if id.is_empty() {
         return Err("ID must not be empty".to_string());
@@ -218,14 +218,13 @@ pub fn validate_list_query_resource_id(id: &str) -> Result<(), String> {
             id.len()
         ));
     }
-    if id.contains("..")
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
     {
         return Err(format!(
             "ID {id:?} is invalid: must contain only alphanumeric characters, dots, underscores, \
-             hyphens, or colons (without `..`)"
+             hyphens, or colons"
         ));
     }
     Ok(())

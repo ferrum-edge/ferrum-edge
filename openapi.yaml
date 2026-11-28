@@ -7506,7 +7506,7 @@ paths:
             Return the effective plugin configs of this proxy within its
             namespace (see the operation description). Accepts write-admitted
             resource IDs as well as system/mesh-generated IDs (up to 254
-            ASCII `[A-Za-z0-9._:-]` characters without `..`); an invalid or
+            ASCII `[A-Za-z0-9._:-]` characters); an invalid or
             repeated value is `400`, an unknown proxy `404` (or `503` on
             cached fallback).
         - name: proxy_id
@@ -10019,8 +10019,7 @@ components:
         Comma-separated resource ids (at most 100) to resolve in one request.
         Ids that do not exist in the namespace are simply absent from `data`.
         Accepts write-admitted resource ids as well as system/mesh-generated
-        read-side ids (1 to 254 ASCII `[A-Za-z0-9._:-]` characters without
-        `..`). An empty value or element, a duplicate id, more than 100 ids, an
+        read-side ids (1 to 254 ASCII `[A-Za-z0-9._:-]` characters). An empty value or element, a duplicate id, more than 100 ids, an
         id that violates that grammar, or a repeated `ids` is `400`.
         Combines with `q` and the other filters (ANDed); results are
         paginated like any list.
