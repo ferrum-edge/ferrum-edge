@@ -1,7 +1,9 @@
 use std::future::Future;
 use std::io::Cursor;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 use bytes::{Buf, Bytes};
 use futures_channel::{mpsc, oneshot};
@@ -13,6 +15,91 @@ use super::ping::Recorder;
 use super::SendBuf;
 use crate::rt::{Read, ReadBufCursor, Write};
 
+pub(super) struct SendProgress {
+    advanced: Arc<AtomicU64>,
+    buffered: AtomicUsize,
+    flush_waker: Mutex<Option<Waker>>,
+}
+
+impl SendProgress {
+    fn new() -> Self {
+        Self {
+            advanced: Arc::new(AtomicU64::new(0)),
+            buffered: AtomicUsize::new(0),
+            flush_waker: Mutex::new(None),
+        }
+    }
+
+    fn wake_flush(&self) {
+        if let Ok(mut guard) = self.flush_waker.lock() {
+            if let Some(waker) = guard.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    fn register_flush_waker(&self, waker: &Waker) {
+        if let Ok(mut guard) = self.flush_waker.lock() {
+            *guard = Some(waker.clone());
+        }
+    }
+}
+
+pub(super) struct TrackedCursor {
+    cursor: Cursor<Box<[u8]>>,
+    progress: Arc<SendProgress>,
+}
+
+impl TrackedCursor {
+    fn new(cursor: Cursor<Box<[u8]>>, progress: Arc<SendProgress>) -> Self {
+        let len = cursor.remaining();
+        progress.buffered.fetch_add(len, Ordering::AcqRel);
+        Self { cursor, progress }
+    }
+}
+
+impl Buf for TrackedCursor {
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.cursor.remaining()
+    }
+
+    #[inline]
+    fn chunk(&self) -> &[u8] {
+        self.cursor.chunk()
+    }
+
+    #[inline]
+    fn advance(&mut self, cnt: usize) {
+        self.cursor.advance(cnt);
+        if cnt > 0 {
+            self.progress
+                .advanced
+                .fetch_add(cnt as u64, Ordering::Release);
+            let prev = self.progress.buffered.fetch_sub(cnt, Ordering::AcqRel);
+            if prev == cnt {
+                self.progress.wake_flush();
+            }
+        }
+    }
+
+    fn chunks_vectored<'a>(&'a self, dst: &mut [std::io::IoSlice<'a>]) -> usize {
+        self.cursor.chunks_vectored(dst)
+    }
+}
+
+impl Drop for TrackedCursor {
+    fn drop(&mut self) {
+        let rem = self.cursor.remaining();
+        if rem > 0 {
+            let prev = self.progress.buffered.fetch_sub(rem, Ordering::AcqRel);
+            if prev == rem {
+                self.progress.wake_flush();
+            }
+        }
+    }
+}
+
 pub(super) fn pair<B>(
     send_stream: SendStream<SendBuf<B>>,
     recv_stream: RecvStream,
@@ -21,6 +108,7 @@ pub(super) fn pair<B>(
     let (tx, rx) = mpsc::channel(1);
     let (error_tx, error_rx) = oneshot::channel();
     let (reset_tx, reset_rx) = oneshot::channel();
+    let progress = Arc::new(SendProgress::new());
 
     (
         H2Upgraded {
@@ -30,6 +118,7 @@ pub(super) fn pair<B>(
                 reset_tx: Some(reset_tx),
                 flush_rx: None,
                 flushed: true,
+                progress: Arc::clone(&progress),
             },
             recv_stream,
             ping,
@@ -39,6 +128,8 @@ pub(super) fn pair<B>(
             h2_tx: send_stream,
             rx,
             pending_chunk: None,
+            pending_flush: None,
+            progress,
             error_tx: Some(error_tx),
             reset_rx: Some(reset_rx),
         },
@@ -63,6 +154,7 @@ struct UpgradedSendStreamBridge {
     reset_tx: Option<oneshot::Sender<Reason>>,
     flush_rx: Option<oneshot::Receiver<()>>,
     flushed: bool,
+    progress: Arc<SendProgress>,
 }
 
 pin_project! {
@@ -73,8 +165,29 @@ pin_project! {
         #[pin]
         rx: mpsc::Receiver<SendItem>,
         pending_chunk: Option<Cursor<Box<[u8]>>>,
+        pending_flush: Option<oneshot::Sender<()>>,
+        progress: Arc<SendProgress>,
         error_tx: Option<oneshot::Sender<crate::Error>>,
         reset_rx: Option<oneshot::Receiver<Reason>>,
+    }
+}
+
+fn poll_local_reset(
+    reset_rx: &mut Option<oneshot::Receiver<Reason>>,
+    cx: &mut Context<'_>,
+) -> Option<Reason> {
+    let reset = match reset_rx.as_mut() {
+        Some(rx) => Pin::new(rx).poll(cx),
+        None => Poll::Pending,
+    };
+    match reset {
+        Poll::Ready(Ok(reason)) => Some(reason),
+        // The upgraded half was dropped without asking for one.
+        Poll::Ready(Err(_canceled)) => {
+            *reset_rx = None;
+            None
+        }
+        Poll::Pending => None,
     }
 }
 
@@ -92,8 +205,8 @@ where
         // one of the sides hanging up, so the task doesn't live around
         // longer than it's meant to.
         loop {
-            // Observe peer RST_STREAM and local reset requests immediately,
-            // even while stalled on outer flow-control capacity.
+            // Observe peer RST_STREAM immediately, even while stalled on outer
+            // flow-control capacity or waiting for h2 to frame buffered data.
             match me.h2_tx.poll_reset(cx) {
                 Poll::Ready(Ok(reason)) => {
                     trace!("stream received RST_STREAM: {:?}", reason);
@@ -107,46 +220,54 @@ where
                 Poll::Pending => (),
             }
 
-            // A requested reset wins over queued data and over the
-            // `END_STREAM` that a closed channel would send.
-            let reset = match me.reset_rx.as_mut() {
-                Some(reset_rx) => Pin::new(reset_rx).poll(cx),
-                None => Poll::Pending,
-            };
-            match reset {
-                Poll::Ready(Ok(reason)) => {
+            // A requested reset wins over any stalled chunk or pending flush.
+            if me.pending_chunk.is_some() || me.pending_flush.is_some() {
+                if let Some(reason) = poll_local_reset(me.reset_rx, cx) {
                     me.h2_tx.send_reset(reason);
                     return Poll::Ready(Ok(()));
                 }
-                // The upgraded half was dropped without asking for one.
-                Poll::Ready(Err(_canceled)) => *me.reset_rx = None,
-                Poll::Pending => (),
             }
 
-            // Pull at most one chunk when nothing is pending; if a flush
-            // barrier arrives while `pending_chunk` is `None`, all earlier
-            // chunks have been handed to `h2_tx.send_data`. If the channel
-            // closed, recheck `reset_rx` before emitting a clean `END_STREAM`
-            // so a local reset queued right before drop never loses to EOF.
+            // Acknowledge a flush barrier only after every previously handed-off
+            // chunk has been advanced past h2 flow control (so a peer shrinking
+            // SETTINGS_INITIAL_WINDOW_SIZE mid-flush keeps flush pending).
+            if me.pending_flush.is_some() {
+                if me.progress.buffered.load(Ordering::Acquire) > 0 {
+                    me.progress.register_flush_waker(cx.waker());
+                    if me.progress.buffered.load(Ordering::Acquire) > 0 {
+                        return Poll::Pending;
+                    }
+                }
+                if let Some(flush_tx) = me.pending_flush.take() {
+                    let _ = flush_tx.send(());
+                }
+                continue;
+            }
+
+            // Pull at most one item when nothing is pending. Recheck `reset_rx`
+            // AFTER polling `rx` so a local reset queued right before drop
+            // always wins over queued data, flush, or clean `END_STREAM`.
             if me.pending_chunk.is_none() {
                 match me.rx.as_mut().poll_next(cx) {
                     Poll::Ready(Some(SendItem::Data(cursor))) => {
+                        if let Some(reason) = poll_local_reset(me.reset_rx, cx) {
+                            me.h2_tx.send_reset(reason);
+                            return Poll::Ready(Ok(()));
+                        }
                         *me.pending_chunk = Some(cursor);
                     }
                     Poll::Ready(Some(SendItem::Flush(flush_tx))) => {
-                        let _ = flush_tx.send(());
+                        if let Some(reason) = poll_local_reset(me.reset_rx, cx) {
+                            me.h2_tx.send_reset(reason);
+                            return Poll::Ready(Ok(()));
+                        }
+                        *me.pending_flush = Some(flush_tx);
                         continue;
                     }
                     Poll::Ready(None) => {
-                        if let Some(reset_rx) = me.reset_rx.as_mut() {
-                            match Pin::new(reset_rx).poll(cx) {
-                                Poll::Ready(Ok(reason)) => {
-                                    me.h2_tx.send_reset(reason);
-                                    return Poll::Ready(Ok(()));
-                                }
-                                Poll::Ready(Err(_canceled)) => *me.reset_rx = None,
-                                Poll::Pending => (),
-                            }
+                        if let Some(reason) = poll_local_reset(me.reset_rx, cx) {
+                            me.h2_tx.send_reset(reason);
+                            return Poll::Ready(Ok(()));
                         }
                         me.h2_tx
                             .send_data(SendBuf::None, true)
@@ -154,6 +275,10 @@ where
                         return Poll::Ready(Ok(()));
                     }
                     Poll::Pending => {
+                        if let Some(reason) = poll_local_reset(me.reset_rx, cx) {
+                            me.h2_tx.send_reset(reason);
+                            return Poll::Ready(Ok(()));
+                        }
                         return Poll::Pending;
                     }
                 }
@@ -197,15 +322,17 @@ where
             let cap = me.h2_tx.capacity();
             if cap >= remaining {
                 let cursor = me.pending_chunk.take().expect("pending_chunk present");
+                let tracked = TrackedCursor::new(cursor, Arc::clone(me.progress));
                 me.h2_tx
-                    .send_data(SendBuf::Cursor(cursor), false)
+                    .send_data(SendBuf::Cursor(tracked), false)
                     .map_err(crate::Error::new_body_write)?;
             } else {
                 let pos = chunk.position() as usize;
                 let slice: Box<[u8]> = chunk.get_ref()[pos..pos + cap].into();
                 chunk.advance(cap);
+                let tracked = TrackedCursor::new(Cursor::new(slice), Arc::clone(me.progress));
                 me.h2_tx
-                    .send_data(SendBuf::Cursor(Cursor::new(slice)), false)
+                    .send_data(SendBuf::Cursor(tracked), false)
                     .map_err(crate::Error::new_body_write)?;
             }
         }
@@ -245,6 +372,11 @@ impl H2Upgraded {
             Some(reset_tx) => reset_tx.send(reason).is_ok(),
             None => false,
         }
+    }
+
+    /// Monotonic counter of bytes actually advanced past `h2` flow control.
+    pub(crate) fn send_progress_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.send_stream.progress.advanced)
     }
 }
 
@@ -653,5 +785,94 @@ mod ferrum_connect_error_reset_tests {
         .await
         .expect("CONNECT_ERROR arrives without granting flow-control credit");
         assert_eq!(err.reason(), Some(Reason::CONNECT_ERROR));
+    }
+
+    #[tokio::test]
+    async fn flush_waits_until_h2_advances_buffered_bytes_and_updates_progress() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::Builder::new()
+                .handshake::<_, SendBuf<Bytes>>(server_io)
+                .await
+                .expect("server handshake");
+            let (req, mut respond) = conn
+                .accept()
+                .await
+                .expect("CONNECT request")
+                .expect("accept CONNECT");
+            let send_stream = respond
+                .send_response(http::Response::new(()), false)
+                .expect("send 200 response");
+            (conn, req.into_body(), send_stream)
+        });
+
+        let (client, client_conn) = h2::client::handshake(client_io)
+            .await
+            .expect("client handshake");
+        tokio::spawn(async move {
+            let _ = client_conn.await;
+        });
+        let mut client = client.ready().await.expect("client ready");
+        let req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("example.com:443")
+            .body(())
+            .expect("CONNECT request");
+        let (response, _client_send) = client
+            .send_request(req, false)
+            .expect("send CONNECT request");
+
+        // Hold `server_conn` unpolled so `h2` buffers the sent bytes behind
+        // flow control / framing until we drive the connection below.
+        let (mut server_conn, recv_stream, send_stream) = server.await.expect("server task");
+        let (h2_upgraded, send_task) = super::pair(send_stream, recv_stream, ping::disabled());
+        tokio::spawn(send_task);
+        let mut upgraded = Upgraded::new(h2_upgraded, Bytes::new());
+        let progress = upgraded
+            .send_progress_counter()
+            .expect("HTTP/2 upgrade exposes progress counter");
+
+        let payload = vec![b'z'; 16 * 1024];
+        let n = poll_fn(|cx| Pin::new(&mut upgraded).poll_write(cx, &payload))
+            .await
+            .expect("queue chunk");
+        assert_eq!(n, payload.len());
+
+        // Flush must stay pending while h2 has not yet advanced/framed the
+        // buffered TrackedCursor past flow control.
+        let stalled = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            poll_fn(|cx| Pin::new(&mut upgraded).poll_flush(cx)),
+        )
+        .await;
+        assert!(
+            stalled.is_err(),
+            "poll_flush must wait until h2 advances buffered bytes past flow control"
+        );
+        assert_eq!(progress.load(Ordering::Acquire), 0);
+
+        // Now drive the server H2 connection so h2 frames the buffered bytes.
+        tokio::spawn(async move { while server_conn.accept().await.is_some() {} });
+        let response = response.await.expect("CONNECT response");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let mut client_body = response.into_body();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            poll_fn(|cx| Pin::new(&mut upgraded).poll_flush(cx)),
+        )
+        .await
+        .expect("poll_flush completes once h2 frames buffered bytes")
+        .expect("flush ok");
+        assert_eq!(progress.load(Ordering::Acquire), payload.len() as u64);
+
+        drop(upgraded);
+        let mut received = 0usize;
+        while let Some(chunk) = next_data(&mut client_body).await {
+            let chunk = chunk.expect("DATA");
+            received += chunk.len();
+            let _ = client_body.flow_control().release_capacity(chunk.len());
+        }
+        assert_eq!(received, payload.len());
     }
 }

@@ -66,6 +66,8 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -149,6 +151,10 @@ pub struct ClientWriteStallIo<T> {
     armed: bool,
     /// The bound fired. Sticky: every later write fails the same way.
     expired: bool,
+    /// Optional monotonic byte-progress counter updated by an underlying async
+    /// send task (such as hyper's `UpgradedSendStreamTask`) so partial writes
+    /// made while `poll_flush` stays `Pending` refresh the stall deadline.
+    progress: Option<(Arc<AtomicU64>, u64)>,
 }
 
 impl<T> ClientWriteStallIo<T> {
@@ -160,6 +166,22 @@ impl<T> ClientWriteStallIo<T> {
         )
     }
 
+    /// Wrap `inner` with an optional async byte-progress counter whose
+    /// advancement refreshes the stall window even while `poll_flush` remains
+    /// `Pending`.
+    pub fn new_with_progress(
+        inner: T,
+        timeout_seconds: u64,
+        progress: Option<Arc<AtomicU64>>,
+    ) -> Self {
+        let mut io = Self::new(inner, timeout_seconds);
+        io.progress = progress.map(|counter| {
+            let initial = counter.load(Ordering::Acquire);
+            (counter, initial)
+        });
+        io
+    }
+
     /// Reconstruct a [`ClientWriteStallIo`] with an already-resolved timeout
     /// (used when re-registering an idle upgraded socket on a relay shard).
     pub fn from_parts(inner: T, timeout: Option<Duration>) -> Self {
@@ -169,6 +191,7 @@ impl<T> ClientWriteStallIo<T> {
             timer: None,
             armed: false,
             expired: false,
+            progress: None,
         }
     }
 
@@ -196,6 +219,9 @@ impl<T> ClientWriteStallIo<T> {
     #[inline]
     fn progress(&mut self) {
         self.armed = false;
+        if let Some((counter, last)) = self.progress.as_mut() {
+            *last = counter.load(Ordering::Acquire);
+        }
     }
 
     /// The inner transport refused the write. Start (or continue) the stall
@@ -204,6 +230,13 @@ impl<T> ClientWriteStallIo<T> {
         let Some(timeout) = self.timeout else {
             return Poll::Pending;
         };
+        if let Some((counter, last)) = self.progress.as_mut() {
+            let current = counter.load(Ordering::Acquire);
+            if current != *last {
+                *last = current;
+                self.armed = false;
+            }
+        }
         if !self.armed {
             self.armed = true;
             let now = tokio::time::Instant::now();

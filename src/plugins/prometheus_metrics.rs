@@ -2572,14 +2572,6 @@ impl MetricsRegistry {
             .entry(key)
             .or_insert_with(|| TimestampedCounter::new(self.epoch))
             .increment(self.epoch);
-
-        // Fence revocations are security-sensitive control-plane events;
-        // invalidate any populated render cache immediately (at most one store
-        // per sweep since subsequent revocations observe `None`) so `/metrics`
-        // never hides a revocation behind the 5 s render cache TTL.
-        if self.render_cache.load().is_some() {
-            self.render_cache.store(Arc::new(None));
-        }
     }
 
     /// Record one inner-application-connection pool event inside a fenced
@@ -4429,6 +4421,25 @@ impl MetricsRegistry {
         // visible on the next scrape. Labels are the pod's own fixed
         // container/probe pairs plus a bounded outcome.
         crate::modes::mesh::app_probe::render_prometheus(output, &gateway_ns_label);
+        // Live HBONE tunnel revocations: rendered outside the render cache so
+        // an in-flight scrape cannot publish a stale count behind the 5 s TTL
+        // right after an admission-fence revocation.
+        if !self.hbone_tunnel_revocation_counter.is_empty() {
+            output.push_str(
+                "# HELP ferrum_mesh_hbone_tunnel_revocations_total Live HBONE tunnels revoked by the admission fence because the current policy generation, peer credential, or enforced revocation list would no longer admit their CONNECT, or would no longer let it carry later application operations.\n",
+            );
+            output.push_str("# TYPE ferrum_mesh_hbone_tunnel_revocations_total counter\n");
+            for entry in self.hbone_tunnel_revocation_counter.iter() {
+                let key = entry.key();
+                let count = entry.value().value.load(Ordering::Relaxed);
+                let proxy_id = escape_label_value(&key.proxy_id);
+                let _ = writeln!(
+                    output,
+                    "ferrum_mesh_hbone_tunnel_revocations_total{{proxy_id=\"{}\",reason=\"{}\"{}}} {}",
+                    proxy_id, key.reason, ns_label, count
+                );
+            }
+        }
         // Issue #7501: ServiceWaypoint L7 termination tunnels and refusals.
         // Process-static, closed-cardinality; labelled with the gateway
         // `namespace` like `ferrum_mesh_hbone_tunnel_revocations_total`.
@@ -6196,23 +6207,6 @@ impl MetricsRegistry {
                     output,
                     "ferrum_mesh_hbone_relay_failures_total{{proxy_id=\"{}\",direction=\"{}\",error_class=\"{}\"{}}} {}",
                     proxy_id, key.direction, error_class, ns_label, count
-                );
-            }
-        }
-
-        if !self.hbone_tunnel_revocation_counter.is_empty() {
-            output.push_str(
-                "# HELP ferrum_mesh_hbone_tunnel_revocations_total Live HBONE tunnels revoked by the admission fence because the current policy generation, peer credential, or enforced revocation list would no longer admit their CONNECT, or would no longer let it carry later application operations.\n",
-            );
-            output.push_str("# TYPE ferrum_mesh_hbone_tunnel_revocations_total counter\n");
-            for entry in self.hbone_tunnel_revocation_counter.iter() {
-                let key = entry.key();
-                let count = entry.value().value.load(Ordering::Relaxed);
-                let proxy_id = escape_label_value(&key.proxy_id);
-                let _ = writeln!(
-                    output,
-                    "ferrum_mesh_hbone_tunnel_revocations_total{{proxy_id=\"{}\",reason=\"{}\"{}}} {}",
-                    proxy_id, key.reason, ns_label, count
                 );
             }
         }

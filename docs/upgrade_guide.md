@@ -279,15 +279,22 @@ check of the full backup payload; the backup loader is a partial preflight:
   time it is submitted with `POST` / `PUT /api-specs`. Neither check finds such
   a key; review the source spec documents themselves.
 
-### ConfigSync revision 10 and the CP-first upgrade (#7520, #7524, #7499, #7500)
+### ConfigSync revision 10 and the CP-first upgrade (#7520, #7524, #7499, #7500, #7501)
 
 The ConfigSync build identity is now `1.0.0+configsync.r10`. Revision 7 (#7520)
 removed the two passive-health fields and closed the passive object; revision
 8 (#7524) closes the other nested proxy, upstream and mesh objects; revision 9
 (#7499) adds cross-namespace VirtualService destination metadata; revision 10
-(#7500) adds ServiceWaypoint route projection metadata. A 0.9.21 peer
-(`0.9.21+configsync.r6`) or any peer on an earlier 1.0.0 revision is refused at
-`Subscribe` with `ConfigSync build mismatch` (see
+(#7500, #7501) adds ServiceWaypoint route projection and automatic L7
+termination metadata (advertising the `service_waypoint_l7_termination`
+capability so #7500 peers never decode #7501 cross-namespace grant fields).
+ServiceWaypoints now automatically terminate HTTP/1.1 and HTTP/2 inside HBONE
+`:15008` tunnels for bound Service HTTP-family ports (applying VirtualService
+`http[]` routes and reporting
+`mesh_http_routes=sidecar_node_and_service_waypoint` in VirtualService status),
+while keeping stream-family ports and unbound destinations on the L4 relay. A
+0.9.21 peer (`0.9.21+configsync.r6`) or any peer on an earlier 1.0.0 revision
+is refused at `Subscribe` with `ConfigSync build mismatch` (see
 [Build Identity Gate](#build-identity-gate)). Native mesh data planes subscribe
 with `MeshSubscribe`, which refuses a peer with a different major.minor version,
 so a 0.9.x mesh data plane is refused by a 1.0.0 control plane as well.

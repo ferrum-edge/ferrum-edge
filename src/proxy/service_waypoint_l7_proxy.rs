@@ -725,6 +725,11 @@ struct TunnelActivity {
     reset_on_drop: AtomicBool,
     /// Inner requests whose response body has not yet ended.
     requests_in_flight: AtomicUsize,
+    /// True from any accepted write until `poll_flush` confirms every queued
+    /// byte has cleared outer HTTP/2 flow control. While true, the idle timer
+    /// yields to `ClientWriteStallIo` and any forced teardown resets the outer
+    /// stream rather than abandoning undrained output without a permit/fence.
+    output_pending: AtomicBool,
 }
 
 impl TunnelActivity {
@@ -767,13 +772,19 @@ impl AsyncWrite for TunnelIo {
     ) -> Poll<std::io::Result<usize>> {
         let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
         if matches!(polled, Poll::Ready(Ok(written)) if written > 0) {
+            self.activity.output_pending.store(true, Ordering::Release);
             self.activity.touch();
         }
         polled
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let polled = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(polled, Poll::Ready(Ok(()))) {
+            self.activity.output_pending.store(false, Ordering::Release);
+            self.activity.touch();
+        }
+        polled
     }
 
     /// Flush only. Shutting the upgraded writer down would queue the outer
@@ -784,7 +795,7 @@ impl AsyncWrite for TunnelIo {
     /// drops this transport, and `Drop` sends the reset when one was
     /// requested, else the clean `END_STREAM` a dropped writer sends.
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        self.poll_flush(cx)
     }
 
     fn poll_write_vectored(
@@ -794,6 +805,7 @@ impl AsyncWrite for TunnelIo {
     ) -> Poll<std::io::Result<usize>> {
         let polled = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
         if matches!(polled, Poll::Ready(Ok(written)) if written > 0) {
+            self.activity.output_pending.store(true, Ordering::Release);
             self.activity.touch();
         }
         polled
@@ -804,8 +816,9 @@ impl AsyncWrite for TunnelIo {
     }
 }
 
-/// Resolves when the tunnel has had no in-flight request and no byte in
-/// either direction for `timeout`. Never resolves without a timeout.
+/// Resolves when the tunnel has had no in-flight request, no undrained output,
+/// and no byte in either direction for `timeout`. Never resolves without a
+/// timeout.
 async fn tunnel_idle(activity: Arc<TunnelActivity>, timeout: Option<Duration>) {
     let Some(timeout) = timeout.filter(|timeout| !timeout.is_zero()) else {
         std::future::pending::<()>().await;
@@ -816,7 +829,10 @@ async fn tunnel_idle(activity: Arc<TunnelActivity>, timeout: Option<Duration>) {
         let last = activity.last_activity_ms.load(Ordering::Relaxed);
         let now = crate::socket_opts::monotonic_now_ms();
         let elapsed = now.saturating_sub(last);
-        if elapsed >= timeout_ms && activity.requests_in_flight.load(Ordering::Acquire) == 0 {
+        if elapsed >= timeout_ms
+            && activity.requests_in_flight.load(Ordering::Acquire) == 0
+            && !activity.output_pending.load(Ordering::Acquire)
+        {
             return;
         }
         let wait = timeout_ms
@@ -886,24 +902,28 @@ impl hyper::body::Body for TunnelResponseBody {
 /// Serve one admitted, upgraded L7 tunnel to its end.
 async fn serve_tunnel(
     state: Arc<ProxyState>,
-    upgraded: hyper::upgrade::Upgraded,
+    mut upgraded: hyper::upgrade::Upgraded,
     tunnel: AdmittedHboneTunnel,
     facts: InnerTunnelFacts,
 ) {
     let _gauge = ActiveTunnelGauge::new(Arc::clone(&state.service_waypoint_l7_metrics));
     let activity = Arc::new(TunnelActivity::default());
     activity.touch();
+    let send_progress = upgraded.send_progress_counter();
     let io = TunnelIo {
         inner: TokioIo::new(upgraded),
         activity: Arc::clone(&activity),
     };
     // Bound stalled outer HTTP/2 writes (e.g. a peer that stops granting outer
     // flow-control credit during a large inner HTTP/1 response): the idle
-    // timer skips in-flight responses, so without this wrapper a stalled peer
-    // could pin the backend and L7 tunnel permit indefinitely.
-    let io = super::client_write_stall::ClientWriteStallIo::new(
+    // timer skips in-flight responses and undrained output, so without this
+    // wrapper a stalled peer could pin the backend and L7 tunnel permit
+    // indefinitely, while `send_progress` refreshes the stall window whenever
+    // the underlying H2 send task advances partial bytes.
+    let io = super::client_write_stall::ClientWriteStallIo::new_with_progress(
         io,
         state.env_config.http_client_write_timeout_seconds,
+        send_progress,
     );
     // Observe raw HTTP/1 framing exactly as the frontend does: an inner
     // HTTP/1 request with no observer is refused fail closed.
@@ -1115,7 +1135,7 @@ async fn serve_tunnel(
     } else {
         ending
     };
-    if ending.resets_stream() {
+    if ending.resets_stream() || activity.output_pending.load(Ordering::Acquire) {
         activity.reset_on_drop.store(true, Ordering::Release);
     }
     // Dropping the connection drops the transport, which ends (or resets)

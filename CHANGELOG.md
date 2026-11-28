@@ -272,10 +272,13 @@ gateways, control planes, mesh data planes, charts or contract consumers.
   schema, and defines the GA, Beta and Experimental maturity levels.
   `SECURITY.md` lists the supported 1.x releases.
 - Docs: the new `docs/known_limitations.md` lists unsupported shapes with
-  workarounds (#7521). The mesh product deferral index lists open issues
-  #7499, #7500, #7501 and #7503. ServiceWaypoint is described as an HBONE L4
-  relay with destination-scoped authorization that does not apply
-  VirtualService `http[]` routes or GAMMA HTTPRoute Service parents.
+  workarounds (#7521). The mesh product deferral index tracks GAMMA phase 2
+  data-plane support (#7538). ServiceWaypoint automatically terminates HTTP/1.1
+  and HTTP/2 inside HBONE `:15008` tunnels for bound Service HTTP-family ports
+  (#7501), applies VirtualService `http[]` routes (with
+  `mesh_http_routes=sidecar_node_and_service_waypoint` status reporting and
+  ReferenceGrant-authorized cross-namespace destinations), and keeps stream-
+  family ports and unbound destinations on the L4 HBONE relay.
 
 ### Fixed
 - **Database outage detection and failover recovery** (#7484).

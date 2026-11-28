@@ -1,6 +1,6 @@
 use std::error::Error as StdError;
 use std::future::Future;
-use std::io::{Cursor, IoSlice};
+use std::io::IoSlice;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -583,7 +583,7 @@ impl<B: Buf> SendStreamExt for SendStream<SendBuf<B>> {
 #[repr(usize)]
 enum SendBuf<B> {
     Buf(B),
-    Cursor(Cursor<Box<[u8]>>),
+    Cursor(upgrade::TrackedCursor),
     None,
     // FERRUM PATCH 005: the leading part of a chunk split at the assigned
     // capacity.
