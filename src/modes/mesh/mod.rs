@@ -2474,7 +2474,7 @@ fn build_service_waypoint_l7_targets(
     runtime: &MeshRuntimeConfig,
     service: &crate::modes::mesh::config::MeshService,
     service_port: &crate::modes::mesh::config::ServicePort,
-    protocol: crate::modes::mesh::config::ServiceProtocol,
+    protocol: crate::modes::mesh::config::AppProtocol,
     workloads: &[crate::modes::mesh::config::Workload],
     multi_cluster: Option<&crate::modes::mesh::config::MultiClusterConfig>,
 ) -> (Vec<UpstreamTarget>, Vec<(std::net::IpAddr, u16)>) {
@@ -2619,6 +2619,7 @@ fn materialize_service_waypoint_l7_routes(
         .iter()
         .map(|reference| (reference.namespace.as_str(), reference.name.as_str()))
         .collect();
+    let secured = runtime.service_waypoint_secured_transport_required();
     let multi_cluster = mesh_slice.multi_cluster.as_ref();
     let now = crate::time_compat::UtcTimestamp::now();
     let mut bindings = Vec::new();
@@ -6169,6 +6170,9 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
     let mut local_inbound_route_conflicts = 0usize;
     // Sidecar `rewrite.authority` that does not name the selected destination.
     let mut authority_rewrite_refused = 0usize;
+    // Direct backends naming an unmodeled Service or one without a materialized
+    // upstream on this topology.
+    let mut unmodeled_service_refused = 0usize;
     // Routes that answer every request with the translator's unconditional
     // `request_termination` 404 while naming a refused split: they never
     // dial it, so they keep serving their 404 with the split detached.
