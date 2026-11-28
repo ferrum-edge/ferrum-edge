@@ -1,5 +1,5 @@
 diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
-index 0aef9ed..68e3c98 100644
+index 0aef9ed..3923836 100644
 --- a/src/proto/h2/mod.rs
 +++ b/src/proto/h2/mod.rs
 @@ -2,11 +2,12 @@ use std::error::Error as StdError;
@@ -472,7 +472,7 @@ index 0aef9ed..68e3c98 100644
                              && capacity < chunk.remaining()
                              && assigned >= chunk.remaining();
                          if covered
-@@ -385,13 +743,170 @@ where
+@@ -385,13 +743,173 @@ where
                              // written is a write stall; bound it.
                              if capacity == 0 {
                                  if let Some(write_timeout) = me.write_timeout.as_mut() {
@@ -504,7 +504,11 @@ index 0aef9ed..68e3c98 100644
 +                                        write_timeout.progressed();
 +                                        continue;
 +                                    }
-+                                    if !write_timeout.times_buffered_bytes() && assigned > 0 {
++                                    let (buffered, queued_assigned) =
++                                        me.body_tx.queued_send_state();
++                                    if !write_timeout.times_buffered_bytes()
++                                        && (assigned > 0 || queued_assigned > 0)
++                                    {
 +                                        write_timeout.progressed();
 +                                        write_timeout.keep_awake(cx);
 +                                    } else {
@@ -512,7 +516,6 @@ index 0aef9ed..68e3c98 100644
 +                                            me.queued.as_mut()
 +                                        {
 +                                            let cur = progress.advanced.load(Ordering::Acquire);
-+                                            let (buffered, _) = me.body_tx.queued_send_state();
 +                                            if cur != *last_advanced || buffered < *last_buffered {
 +                                                *last_advanced = cur;
 +                                                *last_buffered = buffered;
@@ -650,7 +653,7 @@ index 0aef9ed..68e3c98 100644
                                      }
                                  }
                              }
-@@ -418,8 +933,14 @@ where
+@@ -418,8 +936,14 @@ where
                      coalesce.release();
                      if !covered && capacity > 0 && chunk.remaining() > capacity {
                          let head = chunk.copy_to_bytes(capacity);
@@ -666,7 +669,7 @@ index 0aef9ed..68e3c98 100644
                              .map_err(crate::Error::new_body_write)?;
                          if let Some(write_timeout) = me.write_timeout.as_mut() {
                              write_timeout.progressed();
-@@ -428,13 +949,30 @@ where
+@@ -428,13 +952,30 @@ where
                          continue;
                      }
                  }
@@ -698,7 +701,7 @@ index 0aef9ed..68e3c98 100644
                      return Poll::Ready(Ok(()));
                  }
                  continue;
-@@ -442,8 +980,37 @@ where
+@@ -442,8 +983,37 @@ where
  
              // Hyper 1.10: poll the body before reserving capacity. An idle
              // body must not pin connection window needed by another stream.
@@ -738,7 +741,7 @@ index 0aef9ed..68e3c98 100644
                      if frame.is_data() {
                          let chunk = frame.into_data().unwrap_or_else(|_| unreachable!());
                          let is_eos = me.stream.is_end_stream();
-@@ -464,18 +1031,41 @@ where
+@@ -464,18 +1034,41 @@ where
                          me.body_tx
                              .send_trailers(frame.into_trailers().unwrap_or_else(|_| unreachable!()))
                              .map_err(crate::Error::new_body_write)?;
@@ -783,7 +786,7 @@ index 0aef9ed..68e3c98 100644
                  }
              }
          }
-@@ -515,6 +1105,9 @@ enum SendBuf<B> {
+@@ -515,6 +1108,9 @@ enum SendBuf<B> {
      // FERRUM PATCH 005: the leading part of a chunk split at the assigned
      // capacity.
      Bytes(Bytes),
@@ -793,7 +796,7 @@ index 0aef9ed..68e3c98 100644
  }
  
  impl<B: Buf> Buf for SendBuf<B> {
-@@ -525,6 +1118,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -525,6 +1121,8 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref c) => Buf::remaining(c),
              Self::None => 0,
              Self::Bytes(ref b) => b.remaining(),
@@ -802,7 +805,7 @@ index 0aef9ed..68e3c98 100644
          }
      }
  
-@@ -535,6 +1130,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -535,6 +1133,8 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref c) => c.chunk(),
              Self::None => &[],
              Self::Bytes(ref b) => b.chunk(),
@@ -811,7 +814,7 @@ index 0aef9ed..68e3c98 100644
          }
      }
  
-@@ -545,6 +1142,22 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -545,6 +1145,22 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref mut c) => c.advance(cnt),
              Self::None => {}
              Self::Bytes(ref mut b) => b.advance(cnt),
@@ -834,7 +837,7 @@ index 0aef9ed..68e3c98 100644
          }
      }
  
-@@ -554,6 +1167,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+@@ -554,6 +1170,8 @@ impl<B: Buf> Buf for SendBuf<B> {
              Self::Cursor(ref c) => c.chunks_vectored(dst),
              Self::None => 0,
              Self::Bytes(ref b) => b.chunks_vectored(dst),
@@ -844,7 +847,7 @@ index 0aef9ed..68e3c98 100644
      }
  }
 diff --git a/src/proto/h2/server.rs b/src/proto/h2/server.rs
-index d826975..c43ff6c 100644
+index d826975..6004b7b 100644
 --- a/src/proto/h2/server.rs
 +++ b/src/proto/h2/server.rs
 @@ -58,6 +58,8 @@ pub(crate) struct Config {
@@ -967,7 +970,7 @@ index d826975..c43ff6c 100644
                      } else {
                          reply!(me, res, true);
                          return Poll::Ready(Ok(()));
-@@ -621,3 +654,732 @@ where
+@@ -621,3 +654,778 @@ where
          })
      }
  }
@@ -1474,6 +1477,52 @@ index d826975..c43ff6c 100644
 +            stream.flow_control().release_capacity(data.len()).unwrap();
 +        }
 +        assert!(!dropped.load(Ordering::SeqCst));
++    }
++
++    /// FERRUM PATCH 008: when the held-chunk path has zero unclaimed capacity
++    /// (`assigned == 0`) because queued DATA in h2's `pending_send` still holds
++    /// assigned flow-control credit (`queued_assigned > 0`), the response write
++    /// timeout must not start until a `SETTINGS_INITIAL_WINDOW_SIZE` shrink
++    /// actually revokes that credit, giving a full timeout with zero credit.
++    #[tokio::test(start_paused = true)]
++    async fn queued_credit_is_not_timed_before_settings_window_shrink() {
++        // 160 KiB window and send buffer: ~80 KiB fills duplex + h2 codec,
++        // leaving ~80 KiB queued in `pending_send` that exhausts the remaining
++        // stream window (`unclaimed_assigned == 0`, `queued_assigned > 0`)
++        // while the pipe holds the next chunk in `pending_data`.
++        const WINDOW: u32 = (10 * CHUNK) as u32;
++        let (client_io, server_io) = tokio::io::duplex(CHUNK);
++        let (body, dropped) = streaming(None);
++        let body = Mutex::new(Some(body));
++        serve(server_io, true, Some(TIMEOUT), Some(10 * CHUNK), move || {
++            body.lock().unwrap().take().expect("one request")
++        });
++        let (mut sender, settings, set_paused) = settings_client(client_io, WINDOW).await;
++        let mut stream = get(&mut sender).await;
++
++        // Pause reads so the pipe fills the transport and h2's pending_send
++        // with the full window (unclaimed_assigned == 0, queued_assigned > 0)
++        // and parks on a held chunk for 90% of TIMEOUT.
++        set_paused(true);
++        tokio::time::sleep(TIMEOUT * 9 / 10).await;
++
++        // Shrink the peer window to zero, revoking the queued DATA's credit,
++        // then unpause reads without granting more window.
++        let shrunk = tokio::time::Instant::now();
++        settings.send(0).expect("driver alive");
++        tokio::time::sleep(TIMEOUT / 20).await;
++        set_paused(false);
++
++        let (_, reset) = drain_withholding_window(&mut stream, TIMEOUT * 10).await;
++        assert_eq!(reset, Some(h2::Reason::CANCEL));
++        let elapsed = shrunk.elapsed();
++        assert!(
++            elapsed >= TIMEOUT,
++            "stream reset before a full timeout with zero credit: {elapsed:?}"
++        );
++        assert!(elapsed <= TIMEOUT * 2, "reset late: {elapsed:?}");
++        tokio::task::yield_now().await;
++        assert!(dropped.load(Ordering::SeqCst), "the response body is released");
 +    }
 +
 +    /// A bound on a connection with no timer to run it resets each response

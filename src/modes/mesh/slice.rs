@@ -4858,11 +4858,20 @@ fn service_waypoint_http_route_set(
                 .map(|service| (service.namespace.as_str(), service.name.as_str())),
         )
         .collect();
-    let unbound_services_with_hosts: Vec<(&str, Vec<String>)> = authoritative_service_identities
-        .into_iter()
-        .filter(|(ns, name)| !bound.contains(&(*ns, *name)))
-        .map(|(ns, name)| (ns, service_host_aliases(name, ns, cluster_domain)))
-        .collect();
+    let mut unbound_qualified_hosts: HashSet<String> = HashSet::new();
+    let mut unbound_short_hosts: HashMap<&str, HashSet<String>> = HashMap::new();
+    for (ns, name) in authoritative_service_identities {
+        if bound.contains(&(ns, name)) {
+            continue;
+        }
+        for alias in service_host_aliases(name, ns, cluster_domain) {
+            if alias.contains('.') {
+                unbound_qualified_hosts.insert(alias);
+            } else {
+                unbound_short_hosts.entry(ns).or_default().insert(alias);
+            }
+        }
+    }
     let mut attachments: BTreeSet<MeshHttpRouteServiceAttachment> = BTreeSet::new();
     for proxy in &mut set.proxies {
         let (Some(proxy_namespace), Some(proxy_id)) = (
@@ -4909,7 +4918,8 @@ fn service_waypoint_http_route_set(
         // ownership is still known on the control plane, so a multi-host
         // VirtualService attached to a bound Service never admits an unbound
         // Service's hostname inside that bound Service's L7 partition.
-        if !unbound_services_with_hosts.is_empty()
+        let ns_short_hosts = unbound_short_hosts.get(proxy_namespace.as_str());
+        if (!unbound_qualified_hosts.is_empty() || ns_short_hosts.is_some())
             && let Some(host_array) = proxy
                 .get_mut("hosts")
                 .and_then(serde_json::Value::as_array_mut)
@@ -4918,9 +4928,15 @@ fn service_waypoint_http_route_set(
                 let Some(host) = value.as_str() else {
                     return true;
                 };
-                !unbound_services_with_hosts.iter().any(|(svc_ns, aliases)| {
-                    service_alias_names_host(aliases, svc_ns, &proxy_namespace, host)
-                })
+                let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+                if normalized.is_empty() {
+                    return true;
+                }
+                if normalized.contains('.') {
+                    !unbound_qualified_hosts.contains(&normalized)
+                } else {
+                    !ns_short_hosts.is_some_and(|short| short.contains(&normalized))
+                }
             });
         }
     }

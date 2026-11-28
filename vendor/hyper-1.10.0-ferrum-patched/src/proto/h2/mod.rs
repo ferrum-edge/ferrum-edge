@@ -764,7 +764,11 @@ where
                                         write_timeout.progressed();
                                         continue;
                                     }
-                                    if !write_timeout.times_buffered_bytes() && assigned > 0 {
+                                    let (buffered, queued_assigned) =
+                                        me.body_tx.queued_send_state();
+                                    if !write_timeout.times_buffered_bytes()
+                                        && (assigned > 0 || queued_assigned > 0)
+                                    {
                                         write_timeout.progressed();
                                         write_timeout.keep_awake(cx);
                                     } else {
@@ -772,7 +776,6 @@ where
                                             me.queued.as_mut()
                                         {
                                             let cur = progress.advanced.load(Ordering::Acquire);
-                                            let (buffered, _) = me.body_tx.queued_send_state();
                                             if cur != *last_advanced || buffered < *last_buffered {
                                                 *last_advanced = cur;
                                                 *last_buffered = buffered;
