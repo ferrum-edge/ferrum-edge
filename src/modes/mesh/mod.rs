@@ -2448,9 +2448,16 @@ fn service_waypoint_backing_workloads<'a>(
     backing
 }
 
-/// Build the local-cluster L7 targets and backing `(ip, app_port)` endpoints
-/// for one Service HTTP-family port on a ServiceWaypoint (issues #7500, #7501).
-/// Shared by `materialize_service_waypoint_l7_routes` (bound Services) and
+struct ServiceWaypointL7Targets {
+    targets: Vec<UpstreamTarget>,
+    backing_endpoints: Vec<(std::net::IpAddr, u16)>,
+    backing_host_endpoints: Vec<(String, u16)>,
+}
+
+/// Build the local-cluster L7 targets and backing `(ip, app_port)` /
+/// `(hostname, app_port)` endpoints for one Service HTTP-family port on a
+/// ServiceWaypoint (issues #7500, #7501). Shared by
+/// `materialize_service_waypoint_l7_routes` (bound Services) and
 /// `materialize_cross_namespace_destination_sources` (ReferenceGrant-authorized
 /// cross-namespace route destinations).
 ///
@@ -2469,11 +2476,7 @@ fn build_service_waypoint_l7_targets(
     protocol: crate::modes::mesh::config::AppProtocol,
     workloads: &[crate::modes::mesh::config::Workload],
     multi_cluster: Option<&crate::modes::mesh::config::MultiClusterConfig>,
-) -> (
-    Vec<UpstreamTarget>,
-    Vec<(std::net::IpAddr, u16)>,
-    Vec<(String, u16)>,
-) {
+) -> ServiceWaypointL7Targets {
     let secured = runtime.service_waypoint_secured_transport_required();
     let mut targets: Vec<UpstreamTarget> = Vec::new();
     let mut backing_endpoints: Vec<(std::net::IpAddr, u16)> = Vec::new();
@@ -2557,7 +2560,11 @@ fn build_service_waypoint_l7_targets(
             });
         }
     }
-    (targets, backing_endpoints, backing_host_endpoints)
+    ServiceWaypointL7Targets {
+        targets,
+        backing_endpoints,
+        backing_host_endpoints,
+    }
 }
 
 /// Materialize the default L7 surface of every HTTP-family port of a Service
@@ -2681,15 +2688,18 @@ fn materialize_service_waypoint_l7_routes(
                 .get(&service_port.port)
                 .copied()
                 .unwrap_or(service_port.protocol);
-            let (targets, mut backing_endpoints, mut backing_host_endpoints) =
-                build_service_waypoint_l7_targets(
-                    runtime,
-                    service,
-                    service_port,
-                    protocol,
-                    &mesh_slice.workloads,
-                    multi_cluster,
-                );
+            let ServiceWaypointL7Targets {
+                targets,
+                mut backing_endpoints,
+                mut backing_host_endpoints,
+            } = build_service_waypoint_l7_targets(
+                runtime,
+                service,
+                service_port,
+                protocol,
+                &mesh_slice.workloads,
+                multi_cluster,
+            );
             if targets.is_empty() {
                 unreachable_ports += 1;
                 bindings.push(ServiceWaypointL7Binding {
@@ -7303,7 +7313,7 @@ fn materialize_cross_namespace_destination_sources(
                     &granted_workloads,
                     mesh_slice.multi_cluster.as_ref(),
                 )
-                .0
+                .targets
             }
             MeshTopology::NodeWaypoint => build_outbound_mesh_targets(
                 MeshEgressTransport::NodeWaypointCapturedService,

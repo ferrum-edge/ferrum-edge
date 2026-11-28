@@ -223,6 +223,33 @@ impl<T> ClientWriteStallIo<T> {
         }
     }
 
+    /// Refresh the stall timer deadline directly from the recorded progress
+    /// instant (`from_std(last_at) + timeout`) if `tracker` has advanced since
+    /// `*last`. Returns `true` when new progress was observed and the timer was
+    /// re-armed (or `None` timeout overflowed, keeping the stall pending).
+    fn refresh_from_progress(&mut self, timeout: Duration) -> bool {
+        let Some((tracker, last)) = self.progress.as_mut() else {
+            return false;
+        };
+        let (current, last_at) = tracker.snapshot();
+        if current == *last {
+            return false;
+        }
+        *last = current;
+        let base = last_at
+            .map(tokio::time::Instant::from_std)
+            .unwrap_or_else(tokio::time::Instant::now);
+        let Some(deadline) = base.checked_add(timeout) else {
+            self.timer = None;
+            return true;
+        };
+        match self.timer.as_mut() {
+            Some(timer) => timer.as_mut().reset(deadline),
+            None => self.timer = Some(Box::pin(tokio::time::sleep_until(deadline))),
+        }
+        true
+    }
+
     /// The inner transport refused the write. Start (or continue) the stall
     /// episode and report whether its deadline has passed.
     fn on_pending<R>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<R>> {
@@ -246,36 +273,26 @@ impl<T> ClientWriteStallIo<T> {
                 Some(timer) => timer.as_mut().reset(deadline),
                 None => self.timer = Some(Box::pin(tokio::time::sleep_until(deadline))),
             }
-        } else if let Some((tracker, last)) = self.progress.as_mut() {
-            let (current, last_at) = tracker.snapshot();
-            if current != *last {
-                *last = current;
-                let elapsed = last_at
-                    .map(|at| std::time::Instant::now().saturating_duration_since(at))
-                    .unwrap_or(Duration::ZERO);
-                let Some(remaining) = timeout.checked_sub(elapsed).filter(|d| !d.is_zero()) else {
+        } else {
+            self.refresh_from_progress(timeout);
+        }
+        loop {
+            let Some(timer) = self.timer.as_mut() else {
+                return Poll::Pending;
+            };
+            match timer.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    // Recheck progress before committing to expiry in case the
+                    // background send task advanced bytes between the snapshot
+                    // above and polling the timer.
+                    if self.refresh_from_progress(timeout) {
+                        continue;
+                    }
                     self.expired = true;
                     return Poll::Ready(Err(stalled_error()));
-                };
-                let now = tokio::time::Instant::now();
-                let Some(deadline) = now.checked_add(remaining) else {
-                    return Poll::Pending;
-                };
-                match self.timer.as_mut() {
-                    Some(timer) => timer.as_mut().reset(deadline),
-                    None => self.timer = Some(Box::pin(tokio::time::sleep_until(deadline))),
                 }
+                Poll::Pending => return Poll::Pending,
             }
-        }
-        let Some(timer) = self.timer.as_mut() else {
-            return Poll::Pending;
-        };
-        match timer.as_mut().poll(cx) {
-            Poll::Ready(()) => {
-                self.expired = true;
-                Poll::Ready(Err(stalled_error()))
-            }
-            Poll::Pending => Poll::Pending,
         }
     }
 

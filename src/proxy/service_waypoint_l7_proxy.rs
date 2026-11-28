@@ -736,7 +736,7 @@ struct TunnelActivity {
 impl TunnelActivity {
     fn touch(&self) {
         self.last_activity_ms
-            .store(crate::socket_opts::monotonic_now_ms(), Ordering::Relaxed);
+            .fetch_max(crate::socket_opts::monotonic_now_ms(), Ordering::Release);
     }
 }
 
@@ -782,9 +782,10 @@ impl AsyncWrite for TunnelIo {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let polled = Pin::new(&mut self.inner).poll_flush(cx);
         if matches!(polled, Poll::Ready(Ok(())))
-            && self.activity.output_pending.swap(false, Ordering::AcqRel)
+            && self.activity.output_pending.load(Ordering::Acquire)
         {
             self.activity.touch();
+            self.activity.output_pending.store(false, Ordering::Release);
         }
         polled
     }
@@ -828,13 +829,16 @@ async fn tunnel_idle(activity: Arc<TunnelActivity>, timeout: Option<Duration>) {
     };
     let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
     loop {
-        let last = activity.last_activity_ms.load(Ordering::Relaxed);
+        // Observe the in-flight and pending-output acquire flags BEFORE
+        // loading `last_activity_ms` so a completing inner response or flush
+        // that publishes `touch()` before releasing its flag can never race
+        // with an older timestamp here.
+        let idle_now = activity.requests_in_flight.load(Ordering::Acquire) == 0
+            && !activity.output_pending.load(Ordering::Acquire);
+        let last = activity.last_activity_ms.load(Ordering::Acquire);
         let now = crate::socket_opts::monotonic_now_ms();
         let elapsed = now.saturating_sub(last);
-        if elapsed >= timeout_ms
-            && activity.requests_in_flight.load(Ordering::Acquire) == 0
-            && !activity.output_pending.load(Ordering::Acquire)
-        {
+        if idle_now && elapsed >= timeout_ms {
             return;
         }
         let wait = timeout_ms
@@ -860,8 +864,10 @@ impl InFlightRequest {
 
 impl Drop for InFlightRequest {
     fn drop(&mut self) {
-        self.0.requests_in_flight.fetch_sub(1, Ordering::AcqRel);
+        // Publish completion activity BEFORE releasing `requests_in_flight` so
+        // `tunnel_idle` always observes the refreshed timestamp once it reads 0.
         self.0.touch();
+        self.0.requests_in_flight.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

@@ -546,13 +546,7 @@ impl Write for H2Upgraded {
                             return match Pin::new(&mut self.send_stream.error_rx).poll(cx) {
                                 Poll::Ready(Ok(reason)) => Poll::Ready(Err(io_error(reason))),
                                 Poll::Ready(Err(_task_dropped)) => {
-                                    if self.send_stream.progress.discarded.load(Ordering::Acquire)
-                                        > 0
-                                    {
-                                        Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
-                                    } else {
-                                        Poll::Ready(Ok(()))
-                                    }
+                                    Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
                                 }
                                 Poll::Pending => Poll::Pending,
                             };
@@ -560,16 +554,13 @@ impl Write for H2Upgraded {
                     }
                 }
                 Poll::Ready(Err(_task_dropped)) => {
-                    // if the task dropped, check if there was an error
-                    // otherwise it was a clean close
+                    // An unacknowledged flush never succeeds once the send
+                    // task exits without acknowledging it (e.g. local reset
+                    // dropping queued data before h2 framing).
                     return match Pin::new(&mut self.send_stream.error_rx).poll(cx) {
                         Poll::Ready(Ok(reason)) => Poll::Ready(Err(io_error(reason))),
                         Poll::Ready(Err(_task_dropped)) => {
-                            if self.send_stream.progress.discarded.load(Ordering::Acquire) > 0 {
-                                Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
-                            } else {
-                                Poll::Ready(Ok(()))
-                            }
+                            Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
                         }
                         Poll::Pending => Poll::Pending,
                     };
@@ -593,11 +584,7 @@ impl Write for H2Upgraded {
                 match Pin::new(&mut self.send_stream.error_rx).poll(cx) {
                     Poll::Ready(Ok(reason)) => Poll::Ready(Err(io_error(reason))),
                     Poll::Ready(Err(_task_dropped)) => {
-                        if self.send_stream.progress.discarded.load(Ordering::Acquire) > 0 {
-                            Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
-                        } else {
-                            Poll::Ready(Ok(()))
-                        }
+                        Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
                     }
                     Poll::Pending => Poll::Pending,
                 }
@@ -1023,6 +1010,70 @@ mod ferrum_connect_error_reset_tests {
         assert!(
             flush_res.is_err(),
             "poll_flush must fail when peer reset discards buffered bytes, got {flush_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_fails_after_local_reset_drops_queued_bytes() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::Builder::new()
+                .handshake::<_, SendBuf<Bytes>>(server_io)
+                .await
+                .expect("server handshake");
+            let (req, mut respond) = conn
+                .accept()
+                .await
+                .expect("CONNECT request")
+                .expect("accept CONNECT");
+            let send_stream = respond
+                .send_response(http::Response::new(()), false)
+                .expect("send 200 response");
+            (conn, req.into_body(), send_stream)
+        });
+
+        let (client, client_conn) = h2::client::handshake(client_io)
+            .await
+            .expect("client handshake");
+        tokio::spawn(async move {
+            let _ = client_conn.await;
+        });
+        let mut client = client.ready().await.expect("client ready");
+        let req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri("example.com:443")
+            .body(())
+            .expect("CONNECT request");
+        let (_response, _client_send) = client
+            .send_request(req, false)
+            .expect("send CONNECT request");
+
+        let (mut server_conn, recv_stream, send_stream) = server.await.expect("server task");
+        let (h2_upgraded, send_task) = super::pair(send_stream, recv_stream, ping::disabled());
+        tokio::spawn(send_task);
+        let mut upgraded = Upgraded::new(h2_upgraded, Bytes::new());
+
+        let payload = vec![b'q'; 4 * 1024];
+        let n = poll_fn(|cx| Pin::new(&mut upgraded).poll_write(cx, &payload))
+            .await
+            .expect("queue chunk");
+        assert_eq!(n, payload.len());
+
+        // Trigger local reset before the queued write is acknowledged; even if
+        // `discarded` stayed 0 because the bytes were still in the bridge,
+        // `poll_flush` must report an error rather than `Ok(())`.
+        assert!(upgraded.reset_h2_connect_error());
+        tokio::spawn(async move { while server_conn.accept().await.is_some() {} });
+
+        let flush_res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            poll_fn(|cx| Pin::new(&mut upgraded).poll_flush(cx)),
+        )
+        .await
+        .expect("poll_flush settles after local reset");
+        assert!(
+            flush_res.is_err(),
+            "poll_flush must fail when local reset cancels an unacknowledged flush, got {flush_res:?}"
         );
     }
 }

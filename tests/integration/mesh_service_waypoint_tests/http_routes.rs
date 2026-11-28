@@ -1548,10 +1548,16 @@ fn target_index_classifies_hostname_backed_endpoints_and_handles_http_tcp_ambigu
             "vm-http-other",
             8080,
         )),
-        hosts: vec![host("vm-http-other", WAYPOINT_NAMESPACE)],
+        hosts: vec![
+            host("vm-http-other", WAYPOINT_NAMESPACE),
+            "alias-collides-tcp.internal".to_string(),
+        ],
         service_addresses: Vec::new(),
         backing_endpoints: Vec::new(),
-        backing_host_endpoints: vec![("vm-shared-http.internal".to_string(), 8080)],
+        backing_host_endpoints: vec![
+            ("vm-shared-http.internal".to_string(), 8080),
+            (host("vm-http", WAYPOINT_NAMESPACE), 8080),
+        ],
     };
     let index = ServiceWaypointL7TargetIndex::from_bindings_with_inventory(
         &[binding_a, binding_b],
@@ -1559,6 +1565,7 @@ fn target_index_classifies_hostname_backed_endpoints_and_handles_http_tcp_ambigu
         &[
             ("vm-mixed.internal".to_string(), 8080),
             ("vm-only-tcp.internal".to_string(), 9090),
+            ("alias-collides-tcp.internal".to_string(), 8080),
         ],
     );
     assert_eq!(
@@ -1570,6 +1577,16 @@ fn target_index_classifies_hostname_backed_endpoints_and_handles_http_tcp_ambigu
         index.classify_authority("vm-shared-http.internal", 8080),
         ServiceWaypointConnectMode::Ambiguous,
         "hostname shared by two bound HTTP Services must be refused as Ambiguous"
+    );
+    assert_eq!(
+        index.classify_authority(&host("vm-http", WAYPOINT_NAMESPACE), 8080),
+        ServiceWaypointConnectMode::Ambiguous,
+        "Service alias that also names another Service's backing host must be refused as Ambiguous"
+    );
+    assert_eq!(
+        index.classify_authority("alias-collides-tcp.internal", 8080),
+        ServiceWaypointConnectMode::Ambiguous,
+        "Service alias that also names a TCP backing endpoint must be refused as Ambiguous"
     );
     assert_eq!(
         index.classify_authority("vm-mixed.internal", 8080),

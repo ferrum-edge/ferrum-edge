@@ -289,10 +289,8 @@ fn insert_indexed<K: std::hash::Hash + Eq>(
 /// for a canonical host.
 #[derive(Debug, Default)]
 pub struct ServiceWaypointL7TargetIndex {
-    by_service_address: HashMap<(IpAddr, u16), IndexedTarget>,
-    by_backing_endpoint: HashMap<(IpAddr, u16), IndexedTarget>,
-    by_backing_host_endpoint: HashMap<String, Vec<(u16, IndexedTarget)>>,
-    by_service_host: HashMap<String, Vec<(u16, IndexedTarget)>>,
+    by_address: HashMap<(IpAddr, u16), IndexedTarget>,
+    by_host: HashMap<String, Vec<(u16, IndexedTarget)>>,
     live: BTreeSet<ServiceWaypointL7Target>,
 }
 
@@ -313,69 +311,67 @@ impl ServiceWaypointL7TargetIndex {
 
     /// Build the index from the generation's back-projected HTTP-family
     /// bindings plus IP and hostname stream-family backing endpoints owned by
-    /// bound Services. A backing endpoint claimed by both an HTTP binding and
-    /// a stream-family port becomes [`ServiceWaypointConnectMode::Ambiguous`];
-    /// an unambiguous stream-family endpoint is NOT inserted and stays
-    /// `NotL7Target` (L4 relay).
+    /// bound Services. Service addresses/aliases and backing endpoints are
+    /// merged into the same IP and host indices so a Service alias or IP can
+    /// never mask a conflicting HTTP or TCP backing-endpoint claim: any
+    /// destination claimed by two distinct HTTP targets or by both an HTTP
+    /// target and a stream-family port becomes
+    /// [`ServiceWaypointConnectMode::Ambiguous`], while an unambiguous
+    /// stream-family endpoint stays `NotL7Target` (L4 relay).
     pub fn from_bindings_with_inventory(
         bindings: &[ServiceWaypointL7Binding],
         stream_backing_endpoints: &[(IpAddr, u16)],
         stream_backing_host_endpoints: &[(String, u16)],
     ) -> Self {
         let mut index = Self::default();
+        let insert_host = |by_host: &mut HashMap<String, Vec<(u16, IndexedTarget)>>,
+                           host: String,
+                           port: u16,
+                           target: &Arc<ServiceWaypointL7Target>| {
+            let ports = by_host.entry(host).or_default();
+            match ports.iter_mut().find(|(p, _)| *p == port) {
+                Some((_, existing)) => existing.merge(target),
+                None => ports.push((port, IndexedTarget::Target(Arc::clone(target)))),
+            }
+        };
         for binding in bindings {
             let target = &Arc::new(binding.target.clone());
             index.live.insert(binding.target.clone());
             for address in &binding.service_addresses {
                 insert_indexed(
-                    &mut index.by_service_address,
+                    &mut index.by_address,
                     (address.to_canonical(), target.service_port),
                     target,
                 );
             }
             for (address, port) in &binding.backing_endpoints {
                 insert_indexed(
-                    &mut index.by_backing_endpoint,
+                    &mut index.by_address,
                     (address.to_canonical(), *port),
                     target,
                 );
             }
             for (raw_host, port) in &binding.backing_host_endpoints {
                 let host = canonical_host(raw_host);
-                if host.is_empty() {
-                    continue;
-                }
-                let ports = index.by_backing_host_endpoint.entry(host).or_default();
-                match ports.iter_mut().find(|(p, _)| *p == *port) {
-                    Some((_, existing)) => existing.merge(target),
-                    None => ports.push((*port, IndexedTarget::Target(Arc::clone(target)))),
+                if !host.is_empty() {
+                    insert_host(&mut index.by_host, host, *port, target);
                 }
             }
             for host in &binding.hosts {
-                let ports = index.by_service_host.entry(host.clone()).or_default();
-                match ports
-                    .iter_mut()
-                    .find(|(port, _)| *port == target.service_port)
-                {
-                    Some((_, existing)) => existing.merge(target),
-                    None => ports.push((
-                        target.service_port,
-                        IndexedTarget::Target(Arc::clone(target)),
-                    )),
+                let host = canonical_host(host);
+                if !host.is_empty() {
+                    insert_host(&mut index.by_host, host, target.service_port, target);
                 }
             }
         }
         for &(address, port) in stream_backing_endpoints {
-            if let Some(existing) = index
-                .by_backing_endpoint
-                .get_mut(&(address.to_canonical(), port))
-            {
+            if let Some(existing) = index.by_address.get_mut(&(address.to_canonical(), port)) {
                 *existing = IndexedTarget::Ambiguous;
             }
         }
         for (raw_host, port) in stream_backing_host_endpoints {
             let host = canonical_host(raw_host);
-            if let Some(ports) = index.by_backing_host_endpoint.get_mut(&host)
+            if let Some(ports) = index.by_host.get_mut(&host)
                 && let Some((_, existing)) = ports.iter_mut().find(|(p, _)| *p == *port)
             {
                 *existing = IndexedTarget::Ambiguous;
@@ -396,31 +392,18 @@ impl ServiceWaypointL7TargetIndex {
         if let Ok(address) = bare.parse::<IpAddr>() {
             let key = (address.to_canonical(), port);
             return self
-                .by_service_address
+                .by_address
                 .get(&key)
-                .or_else(|| self.by_backing_endpoint.get(&key))
                 .map_or(ServiceWaypointConnectMode::NotL7Target, IndexedTarget::mode);
         }
         let trimmed = bare.strip_suffix('.').unwrap_or(bare);
         let lookup = |candidate: &str| {
-            self.by_service_host
-                .get(candidate)
-                .and_then(|ports| {
-                    ports
-                        .iter()
-                        .find(|(candidate_port, _)| *candidate_port == port)
-                        .map(|(_, indexed)| indexed.mode())
-                })
-                .or_else(|| {
-                    self.by_backing_host_endpoint
-                        .get(candidate)
-                        .and_then(|ports| {
-                            ports
-                                .iter()
-                                .find(|(candidate_port, _)| *candidate_port == port)
-                                .map(|(_, indexed)| indexed.mode())
-                        })
-                })
+            self.by_host.get(candidate).and_then(|ports| {
+                ports
+                    .iter()
+                    .find(|(candidate_port, _)| *candidate_port == port)
+                    .map(|(_, indexed)| indexed.mode())
+            })
         };
         let found = if trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
             lookup(&trimmed.to_ascii_lowercase())
