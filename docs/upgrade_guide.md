@@ -47,7 +47,7 @@ release is rebuilt from a logical backup
 ([Database rebuild-and-restore](#every-09x-database-is-rebuilt-and-restored-7523)).
 CP/DP must run the same build, and the ConfigSync revision is now `10`
 (`1.0.0+configsync.r10`;
-[ConfigSync revision 10](#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500)).
+[ConfigSync revision 10](#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500-7501)).
 The matching `contracts-edge-1.0.0` release must be cut from the verified
 release commit after the Edge release is published; move downstream contract
 pins when each consumer adopts 1.0.0.
@@ -79,7 +79,7 @@ Do these in order; each step links to the section that explains it.
    rollback
    ([Database rebuild-and-restore](#every-09x-database-is-rebuilt-and-restored-7523)).
 5. **Upgrade the control plane, then every data plane, in one window**
-   ([ConfigSync revision 10](#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500)),
+   ([ConfigSync revision 10](#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500-7501)),
    including native mesh data planes.
 6. **Move contract pins** to `contracts-edge-1.0.0` once it is published and
    each consumer adopts Edge 1.0.0.

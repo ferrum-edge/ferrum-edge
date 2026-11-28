@@ -221,6 +221,17 @@ impl<B> Drop for QueuedBuf<B> {
     }
 }
 
+/// FERRUM PATCH 008: outcome of polling the per-stream queued-DATA write timeout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueuedWritePoll {
+    /// Zero bytes remain in `h2`'s flow-controlled `pending_send` queue.
+    Drained,
+    /// Bytes remain in `pending_send`, waiting on transport or window updates.
+    Waiting,
+    /// Zero progress with `buffered > 0 && assigned == 0` for the full bound.
+    TimedOut,
+}
+
 /// FERRUM PATCH 008: check whether response DATA still queued inside `h2`'s
 /// flow-controlled `pending_send` queue (`buffered > 0`) is stalled on a
 /// closed inner flow-control window (`assigned == 0`) with zero advancement
@@ -234,7 +245,7 @@ fn poll_queued_write_timeout<B: Buf>(
     last_advanced: &mut u64,
     last_buffered: &mut usize,
     cx: &mut Context<'_>,
-) -> bool {
+) -> QueuedWritePoll {
     let cur_advanced = progress.advanced.load(Ordering::Acquire);
     let (buffered, assigned) = body_tx.queued_send_state();
     if cur_advanced != *last_advanced || buffered < *last_buffered {
@@ -246,12 +257,12 @@ fn poll_queued_write_timeout<B: Buf>(
     }
     if buffered == 0 {
         write_timeout.progressed();
-        return false;
+        return QueuedWritePoll::Drained;
     }
     if assigned > 0 {
         write_timeout.progressed();
         write_timeout.keep_awake(cx);
-        return false;
+        return QueuedWritePoll::Waiting;
     }
     if write_timeout.poll_stalled(cx) {
         let recheck_adv = progress.advanced.load(Ordering::Acquire);
@@ -260,24 +271,28 @@ fn poll_queued_write_timeout<B: Buf>(
             *last_advanced = recheck_adv;
             *last_buffered = 0;
             write_timeout.progressed();
-            return false;
+            return QueuedWritePoll::Drained;
         }
         if re_assigned > 0 {
             *last_advanced = recheck_adv;
             *last_buffered = re_buffered;
             write_timeout.progressed();
             write_timeout.keep_awake(cx);
-            return false;
+            return QueuedWritePoll::Waiting;
         }
         if recheck_adv != *last_advanced || re_buffered < *last_buffered {
             *last_advanced = recheck_adv;
             *last_buffered = re_buffered;
             write_timeout.progressed();
-            return write_timeout.poll_stalled(cx);
+            return if write_timeout.poll_stalled(cx) {
+                QueuedWritePoll::TimedOut
+            } else {
+                QueuedWritePoll::Waiting
+            };
         }
-        return true;
+        return QueuedWritePoll::TimedOut;
     }
-    false
+    QueuedWritePoll::Waiting
 }
 
 /// FERRUM PATCH 005: the shortest non-final DATA frame worth cutting while the
@@ -604,7 +619,7 @@ where
                     {
                         return Poll::Ready(Ok(()));
                     }
-                    if poll_queued_write_timeout(
+                    match poll_queued_write_timeout(
                         &mut me.body_tx,
                         write_timeout,
                         progress,
@@ -612,13 +627,16 @@ where
                         last_buffered,
                         cx,
                     ) {
-                        debug!("queued response body tail timed out, resetting stream");
-                        me.body_tx.send_reset(h2::Reason::CANCEL);
-                        return Poll::Ready(Err(crate::Error::new_body_write(
-                            "HTTP/2 response body write timed out",
-                        )));
+                        QueuedWritePoll::Drained => return Poll::Ready(Ok(())),
+                        QueuedWritePoll::Waiting => return Poll::Pending,
+                        QueuedWritePoll::TimedOut => {
+                            debug!("queued response body tail timed out, resetting stream");
+                            me.body_tx.send_reset(h2::Reason::CANCEL);
+                            return Poll::Ready(Err(crate::Error::new_body_write(
+                                "HTTP/2 response body write timed out",
+                            )));
+                        }
                     }
-                    return Poll::Pending;
                 }
                 return Poll::Ready(Ok(()));
             }
@@ -801,7 +819,8 @@ where
                                 last_advanced,
                                 last_buffered,
                                 cx,
-                            ) {
+                            ) == QueuedWritePoll::TimedOut
+                            {
                                 debug!("queued response body write timed out while awaiting next frame, resetting stream");
                                 me.body_tx.send_reset(h2::Reason::CANCEL);
                                 return Poll::Ready(Err(crate::Error::new_body_write(

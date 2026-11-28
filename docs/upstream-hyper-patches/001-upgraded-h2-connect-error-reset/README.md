@@ -188,11 +188,11 @@ Ferrum Edge depends on from this patch:
    (`src/proxy/client_write_stall.rs`) to refresh write-stall deadlines on
    partial progress without extending them past the configured timeout.
 
-The vendored hyper copy also carries patches 002–009 (see
+The vendored hyper copy also carries patches 002–010 (see
 [`../series`](../series)), and production code uses Ferrum-only APIs from them
 (for example patch 004's `hyper::ext::Http2BodyWriteTimeout`). So:
 
-- **While any of patches 002–009 is still needed:** migrate
+- **While any of patches 002–010 is still needed:** migrate
   `src/proxy/hbone_proxy.rs`, `src/proxy/service_waypoint_l7_proxy.rs`, and
   `src/proxy/client_write_stall.rs` to the upstream reset, flush-barrier, and
   send-progress APIs, drop only this patch's hunks from

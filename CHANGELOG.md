@@ -46,7 +46,7 @@ themselves).
 Upgrading from 0.9.21 is a one-time step. Every PostgreSQL, MySQL, SQLite and
 MongoDB database created by a 0.9.x release is rebuilt from a validated logical
 backup, and the
-[ConfigSync protocol revision is now 10](docs/upgrade_guide.md#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500)
+[ConfigSync protocol revision is now 10](docs/upgrade_guide.md#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500-7501)
 (`1.0.0+configsync.r10`), so the control plane and its data planes are upgraded
 together, control plane first. Read
 [Upgrading to 1.0.0](docs/upgrade_guide.md#upgrading-to-100) before updating

@@ -32,7 +32,7 @@ feature flag, or a gateway-side workaround first.
 
 The [Hyper patch stack](upstream-hyper-patches/README.md) is reconstructed in
 hosted CI from the checksum-pinned published 1.10.0 crate plus the complete ordered
-`series` (patches 001–009). Every shipped file must match the vendor bytes and integrity
+`series` (patches 001–010). Every shipped file must match the vendor bytes and integrity
 manifest; syntax-only patch parsing does not establish reproducibility.
 
 ## Direct pins of otherwise-transitive crates
