@@ -3915,3 +3915,64 @@ fn service_waypoint_unbound_granted_destination_preserves_waypoint_namespace_wor
         "grant-only WorkloadEntry must stay split off the ordinary routing view"
     );
 }
+
+/// Sol r20 P2: a carried VirtualService route declared for one canonical alias
+/// of a bound Service (e.g. `reviews.<ns>.svc.cluster.local`) must match inner
+/// requests carrying any admitted alias of that Service (`reviews`,
+/// `reviews.<ns>`, `reviews.<ns>.svc`, FQDN) rather than falling through to
+/// `default_route`.
+#[test]
+fn service_waypoint_carried_route_matches_every_admitted_service_alias() {
+    use ferrum_edge::modes::mesh::service_waypoint_l7::{
+        ServiceWaypointL7Routes, ServiceWaypointL7Target,
+    };
+
+    let runtime = service_waypoint_runtime();
+    let cfg = cp_config(
+        Some(binding("service")),
+        &[(
+            WAYPOINT_NAMESPACE,
+            vec![virtual_service(
+                "reviews-fqdn-split",
+                WAYPOINT_NAMESPACE,
+                split_spec(
+                    &host("reviews", WAYPOINT_NAMESPACE),
+                    (&host("reviews", WAYPOINT_NAMESPACE), 90),
+                    (&host("ratings", WAYPOINT_NAMESPACE), 10),
+                    None,
+                ),
+            )],
+        )],
+    );
+    let slice = served_slice(&cfg, &runtime.mesh_slice_request());
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+        .expect("ServiceWaypoint FQDN VirtualService materializes");
+    let routes = ServiceWaypointL7Routes::build(&prepared);
+    let partition = routes
+        .partition(&ServiceWaypointL7Target {
+            namespace: WAYPOINT_NAMESPACE.to_string(),
+            service: "reviews".to_string(),
+            service_port: 8080,
+        })
+        .expect("reviews partition");
+
+    for alias in [
+        "reviews".to_string(),
+        format!("reviews.{WAYPOINT_NAMESPACE}"),
+        format!("reviews.{WAYPOINT_NAMESPACE}.svc"),
+        host("reviews", WAYPOINT_NAMESPACE),
+    ] {
+        assert!(
+            partition.admits_request_host(Some(&alias), Some(8080)),
+            "partition must admit alias {alias}"
+        );
+        let matched = partition
+            .resolve(&alias, "/api")
+            .expect("alias resolves in partition");
+        assert!(
+            matched.proxy.id.contains("reviews-fqdn-split"),
+            "admitted alias {alias} must select the bound VirtualService route, not default_route (got {})",
+            matched.proxy.id
+        );
+    }
+}

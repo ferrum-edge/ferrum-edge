@@ -39,8 +39,8 @@ chunk was split and the frontend response pipe stalled mid-chunk.
 ## Patch
 
 [`h2-assigned-send-capacity.patch`](h2-assigned-send-capacity.patch) applies
-after Ferrum's h2 patch 001, against h2 0.4.20. It adds one read-only accessor and
-changes no state:
+after Ferrum's h2 patch 001, against h2 0.4.20. It adds two read-only accessors
+and two lock-atomic conditional reset helpers on `SendStream`:
 
 - `SendStream::capacity_and_assigned()` (`src/share.rs`) returns
   `capacity()` together with the window already assigned to the stream that
@@ -58,6 +58,12 @@ changes no state:
   flow control), `buffered_send_data` drops to zero even if the codec chains
   the frame under transport backpressure. Hyper patch 008 reads this snapshot
   to time queued DATA only when `buffered_send_data > 0 && assigned_send_window == 0`.
+- `SendStream::reset_if_no_capacity(reason, require_zero_assigned)` and
+  `SendStream::reset_if_queued_stalled(reason)` (`src/share.rs`,
+  `src/proto/streams/streams.rs`) perform the final flow-control stall check
+  and `send_reset(reason)` under a single acquisition of the streams lock, so
+  a concurrent `WINDOW_UPDATE` or frame pop can never lose to a response write
+  timeout between checking capacity and issuing `RST_STREAM`.
 
 `capacity()`, `reserve_capacity()`, `poll_capacity()`, flow control and
 framing are unchanged.

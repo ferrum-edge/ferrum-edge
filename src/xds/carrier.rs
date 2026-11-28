@@ -1079,8 +1079,10 @@ pub struct XdsNodeMetadata {
     pub service_waypoint_http_routes: bool,
     /// This node is a ServiceWaypoint that terminates L7 HTTP (issue #7501) and
     /// understands the expanded cross-namespace grant fields (`proxy_namespace`
-    /// and `service_name`). Distinct from `service_waypoint_http_routes` so
-    /// older #7500 peers never see unknown fields under `deny_unknown_fields`.
+    /// on `MeshHttpRouteCrossNamespaceTarget` and `service_name`/`service_namespace`
+    /// on `MeshHttpRouteDestinationWorkload`). Distinct from
+    /// `service_waypoint_http_routes` so older #7500 peers never see unknown
+    /// fields under `deny_unknown_fields`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub service_waypoint_l7_termination: bool,
 }

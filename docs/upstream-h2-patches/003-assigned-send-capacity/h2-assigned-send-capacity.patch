@@ -30,11 +30,39 @@ index 4d94869..1cea686 100644
      pub fn poll_reset(
          &self,
          cx: &Context,
+diff --git a/src/proto/streams/state.rs b/src/proto/streams/state.rs
+index d0009a5..80e7659 100644
+--- a/src/proto/streams/state.rs
++++ b/src/proto/streams/state.rs
+@@ -368,6 +368,23 @@ impl State {
+         }
+     }
+ 
++    // FERRUM PATCH 004: whether the reset or GOAWAY that closed this stream
++    // was local (sent by this endpoint: the library or the user) rather than
++    // received from the peer. `None` while the stream is open, after a clean
++    // close, and when an I/O error closed it.
++    pub fn reset_is_local(&self) -> Option<bool> {
++        match self.inner {
++            Closed(Cause::Error(ref e) | Cause::ErrorAfterEndStream(ref e)) => match *e {
++                Error::Reset(_, _, initiator) | Error::GoAway(_, _, initiator) => {
++                    Some(initiator != Initiator::Remote)
++                }
++                Error::Io(..) => None,
++            },
++            Closed(Cause::ScheduledLibraryReset(..)) => Some(true),
++            _ => None,
++        }
++    }
++
+     pub fn is_remote_reset(&self) -> bool {
+         matches!(
+             self.inner,
 diff --git a/src/proto/streams/streams.rs b/src/proto/streams/streams.rs
-index b10a610..dbb4725 100644
+index b10a610..ed2a526 100644
 --- a/src/proto/streams/streams.rs
 +++ b/src/proto/streams/streams.rs
-@@ -1422,6 +1422,26 @@ impl<B> StreamRef<B> {
+@@ -1422,6 +1422,79 @@ impl<B> StreamRef<B> {
          me.actions.send.capacity(&mut stream)
      }
  
@@ -58,14 +86,90 @@ index b10a610..dbb4725 100644
 +        me.actions.send.queued_send_state(&mut stream)
 +    }
 +
++    // FERRUM PATCH 003: atomically check under the streams lock whether the
++    // stream still has zero send capacity (and, when `require_zero_assigned`
++    // is true, zero assigned flow-control window) before issuing `RST_STREAM`.
++    pub fn reset_if_no_capacity(&mut self, reason: Reason, require_zero_assigned: bool) -> bool {
++        let mut me = self.opaque.inner.lock().unwrap();
++        let me = &mut *me;
++
++        let mut stream = me.store.resolve(self.opaque.key);
++        let (capacity, assigned) = me.actions.send.capacity_and_assigned(&mut stream);
++        if capacity > 0 || (require_zero_assigned && assigned > 0) {
++            return false;
++        }
++        let mut send_buffer = self.send_buffer.inner.lock().unwrap();
++        let send_buffer = &mut *send_buffer;
++
++        match me
++            .actions
++            .send_reset(stream, reason, Initiator::User, &mut me.counts, send_buffer)
++        {
++            Ok(()) => true,
++            Err(crate::proto::error::GoAway { .. }) => {
++                unreachable!();
++            }
++        }
++    }
++
++    // FERRUM PATCH 003: atomically check under the streams lock whether
++    // flow-controlled queued DATA is still present with zero assigned window
++    // (`buffered_send_data > 0 && send_flow.available() == 0`) before issuing
++    // `RST_STREAM`.
++    pub fn reset_if_queued_stalled(&mut self, reason: Reason) -> bool {
++        let mut me = self.opaque.inner.lock().unwrap();
++        let me = &mut *me;
++
++        let mut stream = me.store.resolve(self.opaque.key);
++        let (buffered, assigned) = me.actions.send.queued_send_state(&mut stream);
++        if buffered == 0 || assigned > 0 {
++            return false;
++        }
++        let mut send_buffer = self.send_buffer.inner.lock().unwrap();
++        let send_buffer = &mut *send_buffer;
++
++        match me
++            .actions
++            .send_reset(stream, reason, Initiator::User, &mut me.counts, send_buffer)
++        {
++            Ok(()) => true,
++            Err(crate::proto::error::GoAway { .. }) => {
++                unreachable!();
++            }
++        }
++    }
++
      /// Request to be notified when the stream's capacity increases
      pub fn poll_capacity(&mut self, cx: &Context) -> Poll<Option<Result<WindowSize, UserError>>> {
          let mut me = self.opaque.inner.lock().unwrap();
+diff --git a/src/server.rs b/src/server.rs
+index 931661a..b81321f 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -1325,6 +1325,18 @@ impl<B: Buf> SendResponse<B> {
+         self.inner.poll_reset(cx, proto::PollReset::AwaitingHeaders)
+     }
+ 
++    /// FERRUM PATCH 004: who closed this stream with a reset.
++    ///
++    /// After [`poll_reset`](Self::poll_reset) reports a reason, returns
++    /// `Some(false)` when the peer sent the `RST_STREAM` or `GOAWAY`, and
++    /// `Some(true)` when this endpoint did: h2 itself, for instance on a
++    /// protocol error in what the peer sent, or the user. Returns `None` while
++    /// the stream is open, after a clean close, and when an I/O error closed
++    /// the stream.
++    pub fn reset_is_local(&self) -> Option<bool> {
++        self.inner.reset_is_local()
++    }
++
+     /// Returns the stream ID of the response stream.
+     ///
+     /// # Panics
 diff --git a/src/share.rs b/src/share.rs
-index 1019873..b6d6119 100644
+index 1019873..e5b1163 100644
 --- a/src/share.rs
 +++ b/src/share.rs
-@@ -295,6 +295,28 @@ impl<B: Buf> SendStream<B> {
+@@ -295,6 +295,46 @@ impl<B: Buf> SendStream<B> {
          self.inner.capacity() as usize
      }
  
@@ -91,10 +195,28 @@ index 1019873..b6d6119 100644
 +        (buffered, assigned as usize)
 +    }
 +
++    /// FERRUM PATCH 003: atomically reset this stream under the streams lock
++    /// only if it still has zero send capacity (and, when `require_zero_assigned`
++    /// is true, zero assigned flow-control window). Returns `true` if the reset
++    /// was issued and `false` if send credit became available before locking.
++    pub fn reset_if_no_capacity(&mut self, reason: Reason, require_zero_assigned: bool) -> bool {
++        self.inner
++            .reset_if_no_capacity(reason, require_zero_assigned)
++    }
++
++    /// FERRUM PATCH 003: atomically reset this stream under the streams lock
++    /// only if flow-controlled queued DATA is still present with zero assigned
++    /// window (`buffered_send_data > 0 && assigned_send_window == 0`). Returns
++    /// `true` if the reset was issued and `false` if the queue drained or window
++    /// opened before locking.
++    pub fn reset_if_queued_stalled(&mut self, reason: Reason) -> bool {
++        self.inner.reset_if_queued_stalled(reason)
++    }
++
      /// Requests to be notified when the stream's capacity increases.
      ///
      /// Before calling this, capacity should be requested with
-@@ -604,3 +626,112 @@ impl fmt::Debug for Pong {
+@@ -604,3 +644,112 @@ impl fmt::Debug for Pong {
          fmt.debug_struct("Pong").finish()
      }
  }

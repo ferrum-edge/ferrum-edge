@@ -111,28 +111,33 @@ bound, so one setting means: when the gateway has response bytes to send, a
 client that takes none of them for this long is cut. On HTTP/1.1 and HTTP/2 the
 socket must accept something. On HTTP/2 the stream must also be granted window.
 
-### What the bound cannot see
+### Flow-controlled queue vs. codec transport buffer
 
-h2 exposes no count of a stream's buffered-but-unsent bytes. When the client's
-window is no larger than what h2 has already buffered, the stream has no window
-assigned while those bytes still wait for the socket. The timer therefore
-starts while the buffered tail is still draining, not only once the client
-holds back `WINDOW_UPDATE`. With the RFC default 65,535-byte window, a stream
-is cut only if the client takes a whole bound to read one window's worth and
-grant more. At the `60` default that is slower than about 1 KiB/s.
+`SendStream::queued_send_state()` from
+[h2 patch 003](../../upstream-h2-patches/003-assigned-send-capacity/README.md)
+exposes `(buffered_send_data, assigned_send_window)` under one lock,
+distinguishing bytes still waiting in `h2`'s flow-controlled `pending_send`
+queue (`buffered > 0`) from bytes `h2` has already moved past flow control
+into its codec (`FramedWrite`, where `buffered == 0`). Bytes already in the
+codec are waiting on transport I/O (bounded below Hyper by the transport write
+timeout), not on HTTP/2 flow control.
 
 The bound tracks both chunks the pipe still holds AND DATA still sitting in
 `h2`'s flow-controlled `pending_send` queue (`SendBuf::TrackedBuf` /
-`SendBuf::TrackedBytes` paired with `SendStream::queued_send_state()` from
+`SendBuf::TrackedBytes` paired with `queued_send_state()`,
+`reset_if_no_capacity()`, and `reset_if_queued_stalled()` from
 [h2 patch 003](../../upstream-h2-patches/003-assigned-send-capacity/README.md))
 while `poll_frame` is pending or after `END_STREAM` was queued: if a client
-takes back its window with `SETTINGS_INITIAL_WINDOW_SIZE` while bytes remain in
-`pending_send` (`buffered > 0 && assigned == 0`) and makes zero progress for a
-full bound, the pipe resets only that stream with `RST_STREAM(CANCEL)` while
-leaving healthy sibling streams intact. Once `h2` moves all queued bytes past
-flow control into the codec (`buffered == 0`) or while window covers them
-(`assigned > 0`), transport backpressure and an idle backend body never trip
-the bound.
+withholds window or takes it back with `SETTINGS_INITIAL_WINDOW_SIZE` while
+bytes remain held or in `pending_send` (`buffered > 0 && assigned == 0`) and
+makes zero progress for a full bound, the pipe atomically rechecks send credit
+and resets only that stream with `RST_STREAM(CANCEL)` under the `h2` streams
+lock while leaving healthy sibling streams intact. Once `h2` moves all queued
+bytes past flow control into the codec (`buffered == 0`) or while window covers
+them (`assigned > 0`), transport backpressure and an idle backend body never
+trip the bound. When the client's window is no larger than what Hyper has
+already handed to `h2` and the next chunk is held by the pipe, the timer runs
+only while `capacity == 0 && assigned == 0` with zero progress on queued bytes.
 
 ## Regression tests
 

@@ -317,6 +317,24 @@ impl<B: Buf> SendStream<B> {
         (buffered, assigned as usize)
     }
 
+    /// FERRUM PATCH 003: atomically reset this stream under the streams lock
+    /// only if it still has zero send capacity (and, when `require_zero_assigned`
+    /// is true, zero assigned flow-control window). Returns `true` if the reset
+    /// was issued and `false` if send credit became available before locking.
+    pub fn reset_if_no_capacity(&mut self, reason: Reason, require_zero_assigned: bool) -> bool {
+        self.inner
+            .reset_if_no_capacity(reason, require_zero_assigned)
+    }
+
+    /// FERRUM PATCH 003: atomically reset this stream under the streams lock
+    /// only if flow-controlled queued DATA is still present with zero assigned
+    /// window (`buffered_send_data > 0 && assigned_send_window == 0`). Returns
+    /// `true` if the reset was issued and `false` if the queue drained or window
+    /// opened before locking.
+    pub fn reset_if_queued_stalled(&mut self, reason: Reason) -> bool {
+        self.inner.reset_if_queued_stalled(reason)
+    }
+
     /// Requests to be notified when the stream's capacity increases.
     ///
     /// Before calling this, capacity should be requested with

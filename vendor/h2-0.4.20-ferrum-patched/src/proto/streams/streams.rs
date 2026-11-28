@@ -1452,6 +1452,59 @@ impl<B> StreamRef<B> {
         me.actions.send.queued_send_state(&mut stream)
     }
 
+    // FERRUM PATCH 003: atomically check under the streams lock whether the
+    // stream still has zero send capacity (and, when `require_zero_assigned`
+    // is true, zero assigned flow-control window) before issuing `RST_STREAM`.
+    pub fn reset_if_no_capacity(&mut self, reason: Reason, require_zero_assigned: bool) -> bool {
+        let mut me = self.opaque.inner.lock().unwrap();
+        let me = &mut *me;
+
+        let mut stream = me.store.resolve(self.opaque.key);
+        let (capacity, assigned) = me.actions.send.capacity_and_assigned(&mut stream);
+        if capacity > 0 || (require_zero_assigned && assigned > 0) {
+            return false;
+        }
+        let mut send_buffer = self.send_buffer.inner.lock().unwrap();
+        let send_buffer = &mut *send_buffer;
+
+        match me
+            .actions
+            .send_reset(stream, reason, Initiator::User, &mut me.counts, send_buffer)
+        {
+            Ok(()) => true,
+            Err(crate::proto::error::GoAway { .. }) => {
+                unreachable!();
+            }
+        }
+    }
+
+    // FERRUM PATCH 003: atomically check under the streams lock whether
+    // flow-controlled queued DATA is still present with zero assigned window
+    // (`buffered_send_data > 0 && send_flow.available() == 0`) before issuing
+    // `RST_STREAM`.
+    pub fn reset_if_queued_stalled(&mut self, reason: Reason) -> bool {
+        let mut me = self.opaque.inner.lock().unwrap();
+        let me = &mut *me;
+
+        let mut stream = me.store.resolve(self.opaque.key);
+        let (buffered, assigned) = me.actions.send.queued_send_state(&mut stream);
+        if buffered == 0 || assigned > 0 {
+            return false;
+        }
+        let mut send_buffer = self.send_buffer.inner.lock().unwrap();
+        let send_buffer = &mut *send_buffer;
+
+        match me
+            .actions
+            .send_reset(stream, reason, Initiator::User, &mut me.counts, send_buffer)
+        {
+            Ok(()) => true,
+            Err(crate::proto::error::GoAway { .. }) => {
+                unreachable!();
+            }
+        }
+    }
+
     /// Request to be notified when the stream's capacity increases
     pub fn poll_capacity(&mut self, cx: &Context) -> Poll<Option<Result<WindowSize, UserError>>> {
         let mut me = self.opaque.inner.lock().unwrap();

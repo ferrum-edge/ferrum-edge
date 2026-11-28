@@ -643,12 +643,41 @@ impl ServiceWaypointL7Routes {
             }
             // A dedicated route table over the carried routes only. Built from
             // a configuration with no `mesh` block, so it can never build
-            // partitions of its own.
+            // partitions of its own. Expand any carried route whose hosts name
+            // THIS bound Service to cover all canonical aliases of the Service
+            // (short name, `<svc>.<ns>`, `<svc>.<ns>.svc`, FQDN) so an inner
+            // request carrying any admitted alias selects the bound
+            // VirtualService instead of falling through to `default_route`.
+            let service_aliases: BTreeSet<String> = binding
+                .hosts
+                .iter()
+                .map(|host| canonical_host(host))
+                .filter(|host| !host.is_empty())
+                .collect();
             let carried_router = (!carried_routes.is_empty()).then(|| {
                 let carried_config = GatewayConfig {
                     proxies: carried_routes
                         .iter()
-                        .map(|route| route.as_ref().clone())
+                        .map(|route| {
+                            let mut cloned = route.as_ref().clone();
+                            let names_this_service = cloned
+                                .hosts
+                                .iter()
+                                .any(|host| service_aliases.contains(&canonical_host(host)));
+                            if names_this_service {
+                                let mut seen: BTreeSet<String> = cloned
+                                    .hosts
+                                    .iter()
+                                    .map(|host| canonical_host(host))
+                                    .collect();
+                                for alias in &service_aliases {
+                                    if seen.insert(alias.clone()) {
+                                        cloned.hosts.push(alias.clone());
+                                    }
+                                }
+                            }
+                            cloned
+                        })
                         .collect(),
                     ..GatewayConfig::default()
                 };

@@ -103,10 +103,10 @@ pub struct MeshSliceRequest {
     pub service_waypoint_http_routes: bool,
     /// Subscriber is a ServiceWaypoint that terminates L7 HTTP (issue #7501)
     /// and accepts the expanded cross-namespace route grant fields
-    /// (`proxy_namespace` on `MeshHttpRouteCrossNamespaceGrant` and
-    /// `service_name` on `MeshHttpRouteDestinationWorkload`). Distinct from
-    /// [`Self::service_waypoint_http_routes`] (#7500) so #7500 peers never
-    /// receive unknown fields under `deny_unknown_fields`.
+    /// (`proxy_namespace` on `MeshHttpRouteCrossNamespaceTarget` and
+    /// `service_name`/`service_namespace` on `MeshHttpRouteDestinationWorkload`).
+    /// Distinct from [`Self::service_waypoint_http_routes`] (#7500) so #7500
+    /// peers never receive unknown fields under `deny_unknown_fields`.
     pub service_waypoint_l7_termination: bool,
 }
 
