@@ -1513,6 +1513,9 @@ pub(crate) fn config_fingerprint(config: &GatewayConfig) -> XdsConfigFingerprint
                 // Provenance too: a narrowed placeholder and a resolved-empty
                 // inventory have identical vectors but build different slices.
                 mesh.node_waypoint_capture_inventory_state.as_str(),
+                // Off-visible Service ownership used to prune unbound-Service
+                // hostnames from carried ServiceWaypoint multi-host routes.
+                &mesh.service_waypoint_authoritative_service_identities,
             ))
         })
         .transpose()

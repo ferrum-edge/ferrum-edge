@@ -31,7 +31,7 @@ index 4d94869..1cea686 100644
          &self,
          cx: &Context,
 diff --git a/src/proto/streams/streams.rs b/src/proto/streams/streams.rs
-index b10a610..6b80040 100644
+index b10a610..44b73fe 100644
 --- a/src/proto/streams/streams.rs
 +++ b/src/proto/streams/streams.rs
 @@ -1422,6 +1422,100 @@ impl<B> StreamRef<B> {
@@ -75,7 +75,7 @@ index b10a610..6b80040 100644
 +        let me = &mut *me;
 +
 +        let mut stream = me.store.resolve(self.opaque.key);
-+        if stream.state.is_reset() {
++        if stream.state.is_reset() || stream.is_closed() {
 +            return false;
 +        }
 +        let (capacity, unclaimed_assigned) = me.actions.send.capacity_and_assigned(&mut stream);
@@ -111,7 +111,7 @@ index b10a610..6b80040 100644
 +        let me = &mut *me;
 +
 +        let mut stream = me.store.resolve(self.opaque.key);
-+        if stream.state.is_reset() {
++        if stream.state.is_reset() || stream.is_closed() {
 +            return false;
 +        }
 +        let (buffered, assigned) = me.actions.send.queued_send_state(&mut stream);
@@ -136,7 +136,7 @@ index b10a610..6b80040 100644
      pub fn poll_capacity(&mut self, cx: &Context) -> Poll<Option<Result<WindowSize, UserError>>> {
          let mut me = self.opaque.inner.lock().unwrap();
 diff --git a/src/share.rs b/src/share.rs
-index 1019873..f526dd9 100644
+index 1019873..fcfa8f6 100644
 --- a/src/share.rs
 +++ b/src/share.rs
 @@ -295,6 +295,61 @@ impl<B: Buf> SendStream<B> {
@@ -201,7 +201,7 @@ index 1019873..f526dd9 100644
      /// Requests to be notified when the stream's capacity increases.
      ///
      /// Before calling this, capacity should be requested with
-@@ -604,3 +659,282 @@ impl fmt::Debug for Pong {
+@@ -604,3 +659,339 @@ impl fmt::Debug for Pong {
          fmt.debug_struct("Pong").finish()
      }
  }
@@ -471,6 +471,63 @@ index 1019873..f526dd9 100644
 +            },
 +            Some(Reason::REFUSED_STREAM)
 +        );
++
++        drop(stream);
++        drop(client);
++        drop(conn);
++        let _ = server.await;
++    }
++
++    /// A cleanly closed, fully drained stream must not run `before_reset` or
++    /// claim that a `RST_STREAM` was sent.
++    #[tokio::test]
++    async fn cleanly_closed_drained_stream_leaves_before_reset_hook_clear() {
++        let (client_io, server_io) = tokio::io::duplex(1 << 20);
++        let server = tokio::spawn(async move {
++            let mut conn = crate::server::Builder::new()
++                .handshake::<_, Bytes>(server_io)
++                .await
++                .unwrap();
++            if let Some(Ok((_req, mut respond))) = conn.accept().await {
++                let _ = respond.send_response(http::Response::new(()), true);
++            }
++            while conn.accept().await.is_some() {}
++        });
++
++        let (mut client, mut conn) = crate::client::Builder::new()
++            .handshake::<_, Bytes>(client_io)
++            .await
++            .unwrap();
++        drive_until(&mut conn, || {
++            matches!(poll_ready_now(&mut client), Poll::Ready(Ok(())))
++        })
++        .await;
++        let request = http::Request::get("https://example.com/")
++            .body(())
++            .unwrap();
++        let (mut resp_fut, mut stream) = client.send_request(request, true).unwrap();
++
++        let mut got_response = false;
++        drive_until(&mut conn, || {
++            if !got_response
++                && matches!(
++                    Pin::new(&mut resp_fut)
++                        .poll(&mut Context::from_waker(std::task::Waker::noop())),
++                    Poll::Ready(Ok(_))
++                )
++            {
++                got_response = true;
++            }
++            got_response
++        })
++        .await;
++
++        let mut hook_ran = false;
++        assert!(!stream.reset_if_no_capacity(Reason::CANCEL, false, None, || {
++            hook_ran = true;
++        }));
++        assert!(!hook_ran);
++        assert!(!stream.reset_if_queued_stalled(Reason::CANCEL, 0));
 +
 +        drop(stream);
 +        drop(client);

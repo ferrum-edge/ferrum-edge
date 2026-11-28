@@ -4016,11 +4016,13 @@ fn service_waypoint_loopback_backing_endpoint_never_classifies_as_l7() {
         "LocalHost",
         "app.localhost",
         "APP.localhost.",
+        "[10.96.0.10]",
+        "[reviews.shop.svc.cluster.local]",
     ] {
         assert_eq!(
             index.classify_authority(authority_host, 8080),
             ServiceWaypointConnectMode::NotL7Target,
-            "loopback CONNECT authority {authority_host}:8080 must never classify as TerminateL7"
+            "loopback or malformed bracketed CONNECT authority {authority_host}:8080 must never classify as TerminateL7"
         );
     }
 }

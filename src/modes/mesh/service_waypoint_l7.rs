@@ -385,10 +385,17 @@ impl ServiceWaypointL7TargetIndex {
     /// workload hostname; a host is compared ASCII-case-insensitively without
     /// a trailing dot.
     pub fn classify_authority(&self, host: &str, port: u16) -> ServiceWaypointConnectMode {
-        let bare = host
+        let (bare, bracketed_ipv6) = if let Some(inner) = host
             .strip_prefix('[')
             .and_then(|inner| inner.strip_suffix(']'))
-            .unwrap_or(host);
+        {
+            match inner.parse::<std::net::Ipv6Addr>() {
+                Ok(address) => (inner, Some(IpAddr::V6(address))),
+                Err(_) => return ServiceWaypointConnectMode::NotL7Target,
+            }
+        } else {
+            (host, None)
+        };
         // ServiceWaypoint loopback CONNECT authorities (loopback IP literals,
         // `localhost`, and `*.localhost`) must always fail closed through the
         // relay destination guard, never receiving a `200` L7 tunnel even if a
@@ -396,7 +403,7 @@ impl ServiceWaypointL7TargetIndex {
         if super::config::inbound_relay_host_is_loopback_namespace(bare) {
             return ServiceWaypointConnectMode::NotL7Target;
         }
-        if let Ok(address) = bare.parse::<IpAddr>() {
+        if let Some(address) = bracketed_ipv6.or_else(|| bare.parse::<IpAddr>().ok()) {
             let key = (address.to_canonical(), port);
             return self
                 .by_address

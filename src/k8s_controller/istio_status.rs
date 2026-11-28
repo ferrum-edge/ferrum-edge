@@ -1465,8 +1465,9 @@ pub const VIRTUAL_SERVICE_CROSS_NAMESPACE_DESTINATIONS_NOTE: &str = "cross-names
      admitted by ReferenceGrant (status.ferrum.translation.cross_namespace_destinations) are \
      routed by Sidecar, NodeWaypoint and ServiceWaypoint data planes whose control-plane namespace \
      scope covers the destination namespace and that see the destination Service (namespace \
-     visibility or a Sidecar egress import); NodeWaypoint and ServiceWaypoint authorize them \
-     against the destination namespace's AuthorizationPolicy and RequestAuthentication, and a \
+     visibility, a Sidecar egress import, or for ServiceWaypoint an exact ReferenceGrant target \
+     within control-plane and bearer namespace scope); NodeWaypoint and ServiceWaypoint authorize \
+     them against the destination namespace's AuthorizationPolicy and RequestAuthentication, and a \
      data plane that cannot route one does not receive the route, leaving plain Service routing \
      for that host where it already exists";
 

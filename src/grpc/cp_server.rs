@@ -1582,6 +1582,24 @@ impl CpGrpcServer {
                 }
             }
         }
+        // Capture the authoritative `(namespace, name)` Service ownership set
+        // BEFORE `mesh.services.retain_mut` narrows `mesh.services` to the
+        // waypoint's visible namespaces, so `service_waypoint_http_route_set`
+        // can still strip unbound-Service hostnames (including off-visible
+        // Services) from carried multi-host VirtualServices without placing
+        // that inventory on the wire. Preserved across incremental refilters
+        // once populated.
+        if request.service_waypoint_http_routes
+            && mesh
+                .service_waypoint_authoritative_service_identities
+                .is_empty()
+        {
+            mesh.service_waypoint_authoritative_service_identities = mesh
+                .services
+                .iter()
+                .map(|service| (service.namespace.clone(), service.name.clone()))
+                .collect();
+        }
         let workload_ids: HashSet<_> = mesh
             .workloads
             .iter()

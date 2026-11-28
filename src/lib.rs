@@ -643,6 +643,7 @@ pub mod _test_support {
     /// that preparation materialized: the mesh runtime's own publication
     /// path, without the slice apply's TLS / trust staging. The public
     /// `update_config` refuses those reserved ids by design.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn publish_prepared_mesh_config_for_test(
         state: &crate::proxy::ProxyState,
         config: crate::config::types::GatewayConfig,

@@ -4848,16 +4848,20 @@ fn service_waypoint_http_route_set(
                 .push(binding);
         }
     }
-    let unbound_services_with_hosts: Vec<(&str, Vec<String>)> = mesh
-        .services
+    let authoritative_service_identities: BTreeSet<(&str, &str)> = mesh
+        .service_waypoint_authoritative_service_identities
         .iter()
-        .filter(|service| !bound.contains(&(service.namespace.as_str(), service.name.as_str())))
-        .map(|service| {
-            (
-                service.namespace.as_str(),
-                service_host_aliases(&service.name, &service.namespace, cluster_domain),
-            )
-        })
+        .map(|(ns, name)| (ns.as_str(), name.as_str()))
+        .chain(
+            mesh.services
+                .iter()
+                .map(|service| (service.namespace.as_str(), service.name.as_str())),
+        )
+        .collect();
+    let unbound_services_with_hosts: Vec<(&str, Vec<String>)> = authoritative_service_identities
+        .into_iter()
+        .filter(|(ns, name)| !bound.contains(&(*ns, *name)))
+        .map(|(ns, name)| (ns, service_host_aliases(name, ns, cluster_domain)))
         .collect();
     let mut attachments: BTreeSet<MeshHttpRouteServiceAttachment> = BTreeSet::new();
     for proxy in &mut set.proxies {

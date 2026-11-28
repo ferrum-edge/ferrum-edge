@@ -14714,6 +14714,7 @@ impl ProxyState {
     /// Test support for `_test_support::publish_prepared_mesh_config_for_test`:
     /// publish a mesh-prepared configuration trusting exactly the reserved ids
     /// its preparation materialized, with no gateway trust commit.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub(crate) fn update_prepared_mesh_config_for_test(
         &self,

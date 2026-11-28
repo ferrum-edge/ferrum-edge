@@ -201,9 +201,9 @@ ba6e2c0441124e359f88fb3c681d7514f59516e63e72e40d564badc76f7355f7  vendor/h2-0.4.
 1bab7862f3f1f2c07c61d423a27c258ce5a329e59121375b4734ac0873c1b835  vendor/h2-0.4.20-ferrum-patched/src/proto/streams/state.rs
 cbce79b0c680b20a5b98fdd5b886c41caca0c773edb526d11caf4896b55dcff3  vendor/h2-0.4.20-ferrum-patched/src/proto/streams/store.rs
 fdf5a6b68fdf64edbbfe522759c1c9f345e72e5eaaf2abd860e357f66399d8ce  vendor/h2-0.4.20-ferrum-patched/src/proto/streams/stream.rs
-3cd7196482192f361d31203521949e2a70b720deb3c4810b8d6b885c9595337d  vendor/h2-0.4.20-ferrum-patched/src/proto/streams/streams.rs
+87350b1040b28376a2cc9df8e9c36d8821dc09e258d795dd3b5103796ddfe7a4  vendor/h2-0.4.20-ferrum-patched/src/proto/streams/streams.rs
 6debee9494378f8ec3da72142051713157cc51853efdacb1c22a2f2ab0b4e538  vendor/h2-0.4.20-ferrum-patched/src/server.rs
-b8344f534dc31bf75488c3641c8c37178af6f9931ecd05026112d520cbc93e34  vendor/h2-0.4.20-ferrum-patched/src/share.rs
+a4e9ea66af66d31ae128b1a62ed38650e736bb3a4cff4ba1d117286d80ee7c66  vendor/h2-0.4.20-ferrum-patched/src/share.rs
 b52f03458bc1de3279a8b30db891518bbdf612b34e040204a5962b23c0812aae  vendor/h3-0.0.8-ferrum-patched/Cargo.toml
 a0d039cdafe68f363893abddb5e4d50dbe6f8b56611e2650aaab4237103285f1  vendor/h3-0.0.8-ferrum-patched/LICENSE
 ffd5e71698c9b8e6ad37c236937624646a7d4b91b99feb98d71005750a4c501d  vendor/h3-0.0.8-ferrum-patched/README.md

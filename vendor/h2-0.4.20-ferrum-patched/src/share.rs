@@ -932,6 +932,63 @@ mod ferrum_assigned_capacity_tests {
         let _ = server.await;
     }
 
+    /// A cleanly closed, fully drained stream must not run `before_reset` or
+    /// claim that a `RST_STREAM` was sent.
+    #[tokio::test]
+    async fn cleanly_closed_drained_stream_leaves_before_reset_hook_clear() {
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let mut conn = crate::server::Builder::new()
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                let _ = respond.send_response(http::Response::new(()), true);
+            }
+            while conn.accept().await.is_some() {}
+        });
+
+        let (mut client, mut conn) = crate::client::Builder::new()
+            .handshake::<_, Bytes>(client_io)
+            .await
+            .unwrap();
+        drive_until(&mut conn, || {
+            matches!(poll_ready_now(&mut client), Poll::Ready(Ok(())))
+        })
+        .await;
+        let request = http::Request::get("https://example.com/")
+            .body(())
+            .unwrap();
+        let (mut resp_fut, mut stream) = client.send_request(request, true).unwrap();
+
+        let mut got_response = false;
+        drive_until(&mut conn, || {
+            if !got_response
+                && matches!(
+                    Pin::new(&mut resp_fut)
+                        .poll(&mut Context::from_waker(std::task::Waker::noop())),
+                    Poll::Ready(Ok(_))
+                )
+            {
+                got_response = true;
+            }
+            got_response
+        })
+        .await;
+
+        let mut hook_ran = false;
+        assert!(!stream.reset_if_no_capacity(Reason::CANCEL, false, None, || {
+            hook_ran = true;
+        }));
+        assert!(!hook_ran);
+        assert!(!stream.reset_if_queued_stalled(Reason::CANCEL, 0));
+
+        drop(stream);
+        drop(client);
+        drop(conn);
+        let _ = server.await;
+    }
+
     fn poll_ready_now<B: Buf>(
         client: &mut crate::client::SendRequest<B>,
     ) -> Poll<Result<(), crate::Error>> {
