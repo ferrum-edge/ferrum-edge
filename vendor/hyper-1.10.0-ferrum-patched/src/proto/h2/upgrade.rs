@@ -36,6 +36,7 @@ pub(super) fn pair<B>(
         UpgradedSendStreamTask {
             h2_tx: send_stream,
             rx,
+            pending_chunk: None,
             error_tx: Some(error_tx),
             reset_rx: Some(reset_rx),
         },
@@ -62,6 +63,7 @@ pin_project! {
         h2_tx: SendStream<SendBuf<B>>,
         #[pin]
         rx: mpsc::Receiver<Cursor<Box<[u8]>>>,
+        pending_chunk: Option<Cursor<Box<[u8]>>>,
         error_tx: Option<oneshot::Sender<crate::Error>>,
         reset_rx: Option<oneshot::Receiver<Reason>>,
     }
@@ -81,33 +83,8 @@ where
         // one of the sides hanging up, so the task doesn't live around
         // longer than it's meant to.
         loop {
-            // we don't have the next chunk of data yet, so just reserve 1 byte to make
-            // sure there's some capacity available. h2 will handle the capacity management
-            // for the actual body chunk.
-            me.h2_tx.reserve_capacity(1);
-
-            if me.h2_tx.capacity() == 0 {
-                // poll_capacity oddly needs a loop
-                'capacity: loop {
-                    match me.h2_tx.poll_capacity(cx) {
-                        Poll::Ready(Some(Ok(0))) => {}
-                        Poll::Ready(Some(Ok(_))) => break,
-                        Poll::Ready(Some(Err(e))) => {
-                            return Poll::Ready(Err(crate::Error::new_body_write(e)))
-                        }
-                        Poll::Ready(None) => {
-                            // None means the stream is no longer in a
-                            // streaming state, we either finished it
-                            // somehow, or the remote reset us.
-                            return Poll::Ready(Err(crate::Error::new_body_write(
-                                "send stream capacity unexpectedly closed",
-                            )));
-                        }
-                        Poll::Pending => break 'capacity,
-                    }
-                }
-            }
-
+            // Observe peer RST_STREAM and local reset requests immediately,
+            // even while stalled on outer flow-control capacity.
             match me.h2_tx.poll_reset(cx) {
                 Poll::Ready(Ok(reason)) => {
                     trace!("stream received RST_STREAM: {:?}", reason);
@@ -137,21 +114,74 @@ where
                 Poll::Pending => (),
             }
 
-            match me.rx.as_mut().poll_next(cx) {
-                Poll::Ready(Some(cursor)) => {
-                    me.h2_tx
-                        .send_data(SendBuf::Cursor(cursor), false)
-                        .map_err(crate::Error::new_body_write)?;
+            // Pull at most one chunk when nothing is pending; if the channel
+            // closed cleanly, emit a zero-length END_STREAM immediately (which
+            // needs no flow-control window).
+            if me.pending_chunk.is_none() {
+                match me.rx.as_mut().poll_next(cx) {
+                    Poll::Ready(Some(cursor)) => {
+                        *me.pending_chunk = Some(cursor);
+                    }
+                    Poll::Ready(None) => {
+                        me.h2_tx
+                            .send_data(SendBuf::None, true)
+                            .map_err(crate::Error::new_body_write)?;
+                        return Poll::Ready(Ok(()));
+                    }
+                    Poll::Pending => {
+                        return Poll::Pending;
+                    }
                 }
-                Poll::Ready(None) => {
-                    me.h2_tx
-                        .send_data(SendBuf::None, true)
-                        .map_err(crate::Error::new_body_write)?;
-                    return Poll::Ready(Ok(()));
+            }
+
+            // Wait for actual flow-control capacity before handing bytes to
+            // `h2`, and never send more than `capacity()`. When the peer stops
+            // granting window, `pending_chunk` holds the single chunk and `rx`
+            // stays unpolled so backpressure reaches `H2Upgraded::poll_write`
+            // (and any write-stall timeout wrapper above it).
+            let chunk = me
+                .pending_chunk
+                .as_mut()
+                .expect("pending_chunk populated above");
+            let remaining = chunk.remaining();
+            if remaining == 0 {
+                *me.pending_chunk = None;
+                continue;
+            }
+            me.h2_tx.reserve_capacity(remaining);
+            if me.h2_tx.capacity() == 0 {
+                loop {
+                    match me.h2_tx.poll_capacity(cx) {
+                        Poll::Ready(Some(Ok(0))) => {}
+                        Poll::Ready(Some(Ok(_))) => break,
+                        Poll::Ready(Some(Err(e))) => {
+                            return Poll::Ready(Err(crate::Error::new_body_write(e)))
+                        }
+                        Poll::Ready(None) => {
+                            // None means the stream is no longer in a
+                            // streaming state, we either finished it
+                            // somehow, or the remote reset us.
+                            return Poll::Ready(Err(crate::Error::new_body_write(
+                                "send stream capacity unexpectedly closed",
+                            )));
+                        }
+                        Poll::Pending => return Poll::Pending,
+                    }
                 }
-                Poll::Pending => {
-                    return Poll::Pending;
-                }
+            }
+            let cap = me.h2_tx.capacity();
+            if cap >= remaining {
+                let cursor = me.pending_chunk.take().expect("pending_chunk present");
+                me.h2_tx
+                    .send_data(SendBuf::Cursor(cursor), false)
+                    .map_err(crate::Error::new_body_write)?;
+            } else {
+                let pos = chunk.position() as usize;
+                let slice: Box<[u8]> = chunk.get_ref()[pos..pos + cap].into();
+                chunk.advance(cap);
+                me.h2_tx
+                    .send_data(SendBuf::Cursor(Cursor::new(slice)), false)
+                    .map_err(crate::Error::new_body_write)?;
             }
         }
     }

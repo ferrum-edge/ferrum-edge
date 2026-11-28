@@ -3294,7 +3294,6 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
                 action: PolicyAction::Deny,
                 ..MeshRule::default()
             }],
-            ..MeshPolicy::default()
         });
         mesh.request_authentications.push(
             ferrum_edge::modes::mesh::config::MeshRequestAuthentication {
@@ -3323,16 +3322,40 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
             .any(|u| u.id == service_waypoint_l7_upstream_id(WAYPOINT_NAMESPACE, "ratings", 8080)),
         "an unbacked bound Service with a stale ref sharing another Service's SPIFFE ID must not borrow its workload"
     );
-    let ratings_carried_route = stale_ref_prepared
-        .proxies
-        .iter()
-        .find(|p| {
+    assert!(
+        !stale_ref_prepared.proxies.iter().any(|p| {
             p.namespace == WAYPOINT_NAMESPACE
                 && ferrum_edge::modes::mesh::config::is_virtual_service_http_route_proxy_id(&p.id)
                 && p.hosts.iter().any(|h| h.contains("ratings"))
-        })
-        .expect("ratings carried VirtualService route");
-    let stale_ra_refusal = stale_ref_prepared
+        }),
+        "a carried route targeting unbacked ratings must be dropped rather than borrowing reviews"
+    );
+    // Independently verify RequestAuthentication scoping cannot borrow `reviews`
+    // for an explicit unresolved route targeting `ratings:8080`: the refused-RA
+    // trigger must name ONLY `reviews`, never `ratings`.
+    let mut ra_stale_slice = stale_ref_slice.clone();
+    ra_stale_slice.http_routes.proxies.push(json!({
+        "id": "istio-vs-stale-ratings-probe",
+        "namespace": WAYPOINT_NAMESPACE,
+        "hosts": [host("ratings", WAYPOINT_NAMESPACE)],
+        "listen_path": "/",
+        "backend_host": host("ratings", WAYPOINT_NAMESPACE),
+        "backend_port": 8080,
+    }));
+    ra_stale_slice
+        .http_routes
+        .service_waypoint_attachments
+        .push(
+            ferrum_edge::modes::mesh::slice::MeshHttpRouteServiceAttachment {
+                proxy_namespace: WAYPOINT_NAMESPACE.to_string(),
+                proxy_id: "istio-vs-stale-ratings-probe".to_string(),
+                service_namespace: WAYPOINT_NAMESPACE.to_string(),
+                service_name: "ratings".to_string(),
+            },
+        );
+    let ra_stale_prepared = prepare_gateway_config_from_mesh_slice(&ra_stale_slice, &runtime)
+        .expect("stale-ref slice with explicit ratings probe materializes");
+    let stale_ra_refusal = ra_stale_prepared
         .plugin_configs
         .iter()
         .find(|p| p.id == ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_REFUSED_PLUGIN_ID)
@@ -3347,21 +3370,46 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
         "RequestAuthentication refusal still targets reviews's own L7 route: {stale_ra_trigger}"
     );
     assert!(
-        !stale_ra_trigger.contains(&ratings_carried_route.id),
+        !stale_ra_trigger.contains("istio-vs-stale-ratings-probe")
+            && !stale_ra_trigger.contains(&service_waypoint_l7_route_id(
+                WAYPOINT_NAMESPACE,
+                "ratings",
+                8080
+            )),
         "RequestAuthentication scope lookup must NOT borrow reviews's workload for unbacked ratings: {stale_ra_trigger}"
     );
+    // Independently verify AuthorizationPolicy scoping (`MeshAuthz`) cannot
+    // borrow `reviews`'s workload for unbacked `ratings:8080`: evaluating an
+    // inner ServiceWaypoint request with an explicit unresolved `ratings:8080`
+    // destination must fail closed with `destination_scope_missing`, never
+    // `deny-reviews-only`.
     let authz_cfg = stale_ref_prepared
         .plugin_configs
         .iter()
         .find(|p| p.id == "__mesh_authz")
         .expect("__mesh_authz plugin config");
-    let authz_plugin = ferrum_edge::plugins::mesh::authz::MeshAuthzPlugin::new(&authz_cfg.config)
-        .expect("MeshAuthzPlugin builds");
+    let authz_plugin = ferrum_edge::plugins::mesh::authz::MeshAuthz::new(&authz_cfg.config)
+        .expect("MeshAuthz builds");
+    let mut ratings_probe_proxy = stale_ref_prepared
+        .proxies
+        .iter()
+        .find(|p| p.id == service_waypoint_l7_route_id(WAYPOINT_NAMESPACE, "reviews", 8080))
+        .expect("reviews default L7 route")
+        .clone();
+    ratings_probe_proxy.id = "ratings-unresolved-probe".to_string();
+    ratings_probe_proxy.upstream_id = None;
+    ratings_probe_proxy.backend_host = host("ratings", WAYPOINT_NAMESPACE);
+    ratings_probe_proxy.backend_port = 8080;
     let mut ratings_ctx =
         ferrum_edge::plugins::RequestContext::new("127.0.0.1".into(), "GET".into(), "/".into());
     ratings_ctx.mesh_direction = Some(MeshTrafficDirection::Inbound);
-    ratings_ctx.peer_spiffe_id = Some("spiffe://cluster.local/ns/default/sa/client".to_string());
-    ratings_ctx.matched_proxy = Some(Arc::new(ratings_carried_route.clone()));
+    ratings_ctx.peer_spiffe_id = Some(
+        ferrum_edge::identity::spiffe::SpiffeId::parse(
+            "spiffe://cluster.local/ns/default/sa/client",
+        )
+        .expect("valid SPIFFE ID"),
+    );
+    ratings_ctx.matched_proxy = Some(Arc::new(ratings_probe_proxy));
     ratings_ctx.service_waypoint_l7 = Some(Arc::new(
         ferrum_edge::modes::mesh::service_waypoint_l7::ServiceWaypointL7Context {
             target: ServiceWaypointL7Target {
@@ -3401,11 +3449,12 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
 
     // 6. A #7500 peer (`service_waypoint_http_routes: true`,
     //    `service_waypoint_l7_termination: false`) receives none of the #7501
-    //    cross-namespace grant fields (`proxy_namespace` / `service_name`), so
-    //    it never fails decoding under `deny_unknown_fields`.
+    //    cross-namespace grant arrays (`authorized_cross_namespace_targets`,
+    //    `cross_namespace_destination_workloads`), while ordinary #7500
+    //    `service_waypoint_attachments` still survive intact.
     let mut legacy_request = request.clone();
     legacy_request.service_waypoint_l7_termination = false;
-    let legacy_slice = served_slice(&cfg, &legacy_request);
+    let legacy_slice = served_slice(&config, &legacy_request);
     assert!(
         legacy_slice
             .http_routes
@@ -3420,12 +3469,25 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
             .is_empty(),
         "a #7500 peer without service_waypoint_l7_termination receives no cross-ns workloads"
     );
-    let legacy_routes_json =
-        serde_json::to_string(&legacy_slice.http_routes).expect("serialize legacy http_routes");
+    let legacy_same_ns_cfg = cp_config(Some(binding("service")), &default_virtual_services());
+    let legacy_same_ns_slice = served_slice(&legacy_same_ns_cfg, &legacy_request);
     assert!(
-        !legacy_routes_json.contains("\"proxy_namespace\"")
-            && !legacy_routes_json.contains("\"service_name\""),
-        "legacy #7500 http_routes JSON must omit #7501 fields: {legacy_routes_json}"
+        !legacy_same_ns_slice
+            .http_routes
+            .service_waypoint_attachments
+            .is_empty(),
+        "ordinary #7500 service_waypoint_attachments still survive for a #7500 peer"
+    );
+    assert!(
+        legacy_same_ns_slice
+            .http_routes
+            .authorized_cross_namespace_targets
+            .is_empty()
+            && legacy_same_ns_slice
+                .http_routes
+                .cross_namespace_destination_workloads
+                .is_empty(),
+        "#7500 peer never receives #7501 cross-namespace grant arrays"
     );
 }
 
@@ -3487,6 +3549,20 @@ fn mixed_http_and_stream_backing_endpoint_is_ambiguous_while_unambiguous_l4_stay
                 name: Some("tcp-only".to_string()),
                 target_port: Some(ServiceTargetPort::Number(9002)),
             },
+            // UDP sharing targetPort 9001 with HTTP must NOT make HTTP ambiguous
+            // (UDP uses connect-udp, never byte-stream HBONE CONNECT).
+            ServicePort {
+                port: 5353,
+                protocol: AppProtocol::Udp,
+                name: Some("udp-shared".to_string()),
+                target_port: Some(ServiceTargetPort::Number(9003)),
+            },
+            ServicePort {
+                port: 8081,
+                protocol: AppProtocol::Http,
+                name: Some("http-beside-udp".to_string()),
+                target_port: Some(ServiceTargetPort::Number(9003)),
+            },
         ];
         reviews_svc.workloads = vec![WorkloadRef {
             spiffe_id: reviews_spiffe,
@@ -3514,5 +3590,12 @@ fn mixed_http_and_stream_backing_endpoint_is_ambiguous_while_unambiguous_l4_stay
             ServiceWaypointConnectMode::TerminateL7(ref t) if t.service == "reviews" && t.service_port == 8080
         ),
         "the unambiguous HTTP Service host:port still terminates L7"
+    );
+    assert!(
+        matches!(
+            index.classify_authority(REVIEWS_IP, 9003),
+            ServiceWaypointConnectMode::TerminateL7(ref t) if t.service == "reviews" && t.service_port == 8081
+        ),
+        "a UDP port sharing a numeric targetPort with an HTTP port must NOT make byte-stream HBONE ambiguous"
     );
 }

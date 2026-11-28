@@ -2745,20 +2745,13 @@ fn materialize_service_waypoint_l7_routes(
                 backing_endpoints,
             });
         }
-        // Record backing endpoints owned by stream-family (non-HTTP-family)
-        // ports of bound Services so a pod `ip:port` shared between a bound
-        // HTTP Service and a bound TCP/stream Service is refused as
-        // `Ambiguous` rather than misclassified as HTTP, while unambiguous
-        // stream-family ports stay on the L4 relay.
-        for service_port in &service.ports {
-            let protocol = service
-                .protocol_overrides
-                .get(&service_port.port)
-                .copied()
-                .unwrap_or(service_port.protocol);
-            if is_http_family_mesh_protocol(protocol) {
-                continue;
-            }
+        // Record backing endpoints owned by TCP stream-family ports of bound
+        // Services (excluding UDP, which uses `connect-udp` rather than
+        // byte-stream HBONE CONNECT) so a pod `ip:port` shared between a bound
+        // HTTP Service and a bound TCP stream Service is refused as `Ambiguous`
+        // rather than misclassified as HTTP, while unambiguous stream-family
+        // ports stay on the L4 relay.
+        for service_port in service_tcp_stream_ports(service) {
             for workload in
                 matched_local_service_workloads_exact(service, &mesh_slice.workloads, multi_cluster)
             {

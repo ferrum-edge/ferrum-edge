@@ -38560,7 +38560,30 @@ async fn handle_proxy_request_inner(
                 .route_table
                 .service_waypoint_l7_routes()
                 .partition(&service_waypoint.target);
-            let uri_authority_port = req.uri().authority().and_then(|a| a.port_u16());
+            // Validate BOTH the `Host` header AND any explicit request-URI
+            // authority (including on HTTP/1.0, which skips the earlier
+            // Host/authority consistency check): both host and optional port
+            // must be well-formed and admitted by this tunnel's partition.
+            let uri_authority_refused = |partition: &crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7RoutePartition| {
+                let Some(authority) = req.uri().authority() else {
+                    return false;
+                };
+                let Some((uri_host, uri_port_str)) = split_request_authority(authority.as_str()) else {
+                    return true;
+                };
+                let normalized_uri_host = normalize_authority_host(uri_host);
+                if normalized_uri_host.is_empty() {
+                    return true;
+                }
+                let uri_port = match uri_port_str {
+                    Some(p) => match p.parse::<u16>() {
+                        Ok(port) => Some(port),
+                        Err(_) => return true,
+                    },
+                    None => None,
+                };
+                !partition.admits_request_host(Some(normalized_uri_host.as_str()), uri_port)
+            };
             let refusal = match partition {
                 None => Some((
                     service_waypoint_l7_proxy::ServiceWaypointRouteRefusal::BindingAbsent,
@@ -38569,8 +38592,7 @@ async fn handle_proxy_request_inner(
                 )),
                 Some(partition)
                     if !partition.admits_request_host(request_host.as_deref(), authority_port)
-                        || uri_authority_port
-                            .is_some_and(|port| port != partition.target.service_port) =>
+                        || uri_authority_refused(partition) =>
                 {
                     Some((
                         service_waypoint_l7_proxy::ServiceWaypointRouteRefusal::HostMismatch,

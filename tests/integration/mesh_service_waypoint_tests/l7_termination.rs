@@ -52,7 +52,7 @@ use ferrum_edge::modes::mesh::{
 };
 use ferrum_edge::proxy::hbone_admission_fence::HboneRevocationReason;
 use ferrum_edge::proxy::service_waypoint_l7_proxy::{
-    ServiceWaypointL7TunnelTermination, ServiceWaypointRouteRefusal, route_refusals,
+    ServiceWaypointL7TunnelTermination, ServiceWaypointRouteRefusal,
 };
 use ferrum_edge::proxy::{
     ConfigApplyOutcome, ProxyState, start_proxy_listener_with_bound_listener_and_mesh_direction,
@@ -2958,15 +2958,14 @@ fn a_service_waypoint_authority_rewrite_to_a_sidecar_destination_is_forwarded() 
     }
 
     // A rewrite naming something the destination Sidecar cannot route is
-    // refused with its route.
-    let before = route_refusals(ServiceWaypointRouteRefusal::AuthorityRewriteRefused);
+    // refused with its route (verified directly on this fixture's own
+    // preparation rather than a process-wide counter).
     let refused = prepared_secured_sidecar_waypoint(vec![rewrite("attacker.example.com")]);
     assert_eq!(
         carried_routes(&refused),
         0,
         "a rewrite that does not name the selected Service refuses its route"
     );
-    assert!(route_refusals(ServiceWaypointRouteRefusal::AuthorityRewriteRefused) > before);
 }
 
 /// Inner HTTP/1.1 WebSocket upgrades and nested CONNECT requests must be
@@ -3119,7 +3118,6 @@ async fn destination_only_when_destination_port_deny_fires_on_alt_port_branch() 
             }],
             ..MeshRule::default()
         }],
-        ..MeshPolicy::default()
     };
     let mut waypoint = Waypoint::start(Scenario {
         virtual_services: vec![vs],
@@ -3179,11 +3177,11 @@ async fn direct_backend_and_dispatch_rule_enforce_same_backend_port_policy() {
             "http": [
                 {
                     "match": [{"uri": {"exact": "/direct"}}],
-                    "route": [{"destination": {"host": "ext-port.example", "port": {"number": ext_port}}}]
+                    "route": [{"destination": {"host": "ext-port.external.example", "port": {"number": ext_port}}}]
                 },
                 {
                     "match": [{"uri": {"exact": "/dispatched"}, "headers": {"x-ext": {"exact": "true"}}}],
-                    "route": [{"destination": {"host": "ext-port.example", "port": {"number": ext_port}}}]
+                    "route": [{"destination": {"host": "ext-port.external.example", "port": {"number": ext_port}}}]
                 },
                 {
                     "route": [{"destination": {"host": host("reviews"), "port": {"number": SERVICE_PORT}}}]
@@ -3203,7 +3201,6 @@ async fn direct_backend_and_dispatch_rule_enforce_same_backend_port_policy() {
             }],
             ..MeshRule::default()
         }],
-        ..MeshPolicy::default()
     };
     let mut backends = start_backends().await;
     backends.handles.push(ext_handle);
@@ -3212,7 +3209,7 @@ async fn direct_backend_and_dispatch_rule_enforce_same_backend_port_policy() {
         Scenario {
             virtual_services: vec![vs_direct],
             policies: vec![deny_ext_port],
-            dns_overrides: vec!["ext-port.example".to_string()],
+            dns_overrides: vec!["ext-port.external.example".to_string()],
             ..Scenario::default()
         },
         CLIENT_SPIFFE,
@@ -3281,7 +3278,7 @@ async fn stalled_outer_h2_stream_triggers_client_write_stall_and_releases_permit
     assert_eq!(response.status(), StatusCode::OK);
     // Deliberately keep `recv` unread without releasing H2 flow-control
     // capacity so the 512 KiB inner HTTP/1 response stalls outer writes.
-    let _stalled_recv = response.into_body();
+    let mut stalled_recv = response.into_body();
     let req_bytes = format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", host("reviews"));
     send.send_data(Bytes::from(req_bytes), false)
         .expect("send inner request");
@@ -3304,6 +3301,7 @@ async fn stalled_outer_h2_stream_triggers_client_write_stall_and_releases_permit
         "client write stall teardown and permit release",
     )
     .await;
+    assert_reset_with_connect_error(&mut stalled_recv).await;
 
     let (reopened_resp, _reopened_send) = waypoint.connect_with(&authority, &[]).await;
     assert_eq!(
@@ -3314,12 +3312,13 @@ async fn stalled_outer_h2_stream_triggers_client_write_stall_and_releases_permit
     waypoint.teardown().await;
 }
 
-/// Sol r7 P2: host pinning must check explicit ports on BOTH `Host` and
-/// `req.uri().authority()` so `GET http://reviews:80/` with portless
-/// `Host: reviews` cannot slip past a tunnel bound to port 8080.
+/// Sol r7/r8 P2: host pinning must validate BOTH `Host` and the full
+/// `req.uri().authority()` (host and explicit port, including on HTTP/1.0
+/// which skips the earlier Host/authority consistency check).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inner_request_with_mismatched_uri_authority_port_is_refused_403() {
     let mut waypoint = Waypoint::start(Scenario::default()).await;
+    // 1. HTTP/1.1 absolute-form with portless Host and explicit URI port 80 != 8080.
     let mut tunnel = waypoint
         .tunnel(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
         .await;
@@ -3343,22 +3342,56 @@ async fn inner_request_with_mismatched_uri_authority_port_is_refused_403() {
         "explicit URI port 80 on a port-8080 tunnel must be refused 403: {response_text}"
     );
     assert!(
-        response_text.contains("service_waypoint_host_mismatch"),
+        response_text
+            .contains("Request host does not match the ServiceWaypoint tunnel's bound Service"),
         "expected host mismatch refusal body: {response_text}"
     );
+
+    // 2. HTTP/1.0 absolute-form with valid Host (`reviews`) but spoofed URI host (`ratings`).
+    let mut tunnel_h10 = waypoint
+        .tunnel(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
+        .await;
+    let raw_h10 = format!(
+        "GET http://{}:{SERVICE_PORT}/ HTTP/1.0\r\nHost: {}\r\n\r\n",
+        host("ratings"),
+        host("reviews")
+    );
+    tunnel_h10
+        .write_all(raw_h10.as_bytes())
+        .await
+        .expect("write HTTP/1.0 request with spoofed URI authority host");
+    let mut h10_bytes = Vec::new();
+    tokio::time::timeout(DEADLINE, tunnel_h10.read_to_end(&mut h10_bytes))
+        .await
+        .expect("read HTTP/1.0 response within deadline")
+        .expect("read HTTP/1.0 response bytes");
+    let h10_text = String::from_utf8_lossy(&h10_bytes);
+    assert!(
+        h10_text.starts_with("HTTP/1.0 403 ") || h10_text.starts_with("HTTP/1.1 403 "),
+        "HTTP/1.0 spoofed URI authority host must be refused 403: {h10_text}"
+    );
+    assert!(
+        h10_text.contains("Request host does not match the ServiceWaypoint tunnel's bound Service"),
+        "expected host mismatch refusal body on HTTP/1.0: {h10_text}"
+    );
+
     assert_eq!(
         waypoint
             .state
             .service_waypoint_l7_metrics
             .route_refusals(ServiceWaypointRouteRefusal::HostMismatch),
-        1
+        2
     );
     assert!(
         waypoint
             .backends
             .requests_to(&waypoint.backends.reviews_log)
-            .is_empty(),
-        "refused URI-port-mismatch request must never reach backend"
+            .is_empty()
+            && waypoint
+                .backends
+                .requests_to(&waypoint.backends.ratings_log)
+                .is_empty(),
+        "refused URI-authority-mismatch requests must never reach any backend"
     );
     waypoint.teardown().await;
 }
