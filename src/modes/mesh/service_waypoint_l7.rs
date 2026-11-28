@@ -804,7 +804,8 @@ mod alias_expansion_tests {
             "namespace": "shop",
             "hosts": ["reviews"],
             "listen_path": "/api",
-            "backends": ["http://127.0.0.1:9081"]
+            "backend_host": "127.0.0.1",
+            "backend_port": 9081
         }))
         .expect("short host proxy");
         let fqdn_proxy: Proxy = serde_json::from_value(serde_json::json!({
@@ -812,7 +813,8 @@ mod alias_expansion_tests {
             "namespace": "shop",
             "hosts": ["reviews.shop.svc.cluster.local"],
             "listen_path": "/api",
-            "backends": ["http://127.0.0.1:9082"]
+            "backend_host": "127.0.0.1",
+            "backend_port": 9082
         }))
         .expect("fqdn host proxy");
         let hosts = vec![

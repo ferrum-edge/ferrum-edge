@@ -128,10 +128,11 @@ enrolled rows and required live assertion IDs; fixture detail is in the
   `networking.istio.io/VirtualService` to core `Service`), an existing
   non-`ExternalName` Service declaring the port, and EndpointSlice attribution,
   or the VirtualService is refused (`FerrumAccepted=False`, `RefNotPermitted`);
-  an admitted destination is routed by a Sidecar or NodeWaypoint that sees the
-  Service (a NodeWaypoint authorizes it against the destination namespace's
-  AuthorizationPolicy and RequestAuthentication), and the grant never makes the
-  Service reachable through ordinary capture (issue #7499; see [mesh.md →
+  an admitted destination is routed by a Sidecar, NodeWaypoint, or
+  ServiceWaypoint that sees the Service (a NodeWaypoint or ServiceWaypoint
+  authorizes it against the destination namespace's AuthorizationPolicy and
+  RequestAuthentication), and the grant never makes the Service reachable
+  through ordinary capture (issues #7499, #7501; see [mesh.md →
   Cross-namespace destinations](mesh.md#cross-namespace-destinations)).
 
   | Topology | Mesh-bound VirtualService `http[]` routes |
