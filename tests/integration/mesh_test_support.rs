@@ -608,8 +608,17 @@ pub type BackendCaptureLog = Arc<std::sync::Mutex<Vec<String>>>;
 pub async fn start_http_backend(
     responder: BackendResponder,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    start_http_backend_on(SocketAddr::from(([127, 0, 0, 1], 0)), responder).await
+}
+
+/// Spawn a bare-bones HTTP/1.1 backend on an explicit bind address (for tests
+/// that need a non-loopback backing endpoint).
+pub async fn start_http_backend_on(
+    bind: SocketAddr,
+    responder: BackendResponder,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = TcpListener::bind_test("127.0.0.1:0")
+    let listener = TcpListener::bind_test(bind)
         .await
         .expect("bind http backend");
     let addr = listener.local_addr().expect("backend addr");

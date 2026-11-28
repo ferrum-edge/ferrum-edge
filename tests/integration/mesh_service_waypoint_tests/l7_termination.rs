@@ -65,7 +65,8 @@ use super::super::mesh_hbone_tests::{
     start_external_udp_echo_on, udp_connect_request,
 };
 use super::super::mesh_test_support::{
-    BackendCaptureLog, BackendResponder, runtime_for_topology, start_http_backend, workload_for,
+    BackendCaptureLog, BackendResponder, runtime_for_topology, start_http_backend,
+    start_http_backend_on, workload_for,
 };
 
 const NAMESPACE: &str = "default";
@@ -324,9 +325,21 @@ async fn start_backends() -> Backends {
 }
 
 async fn start_backends_at(stream_ip: std::net::IpAddr) -> Backends {
+    start_backends_with(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        stream_ip,
+    )
+    .await
+}
+
+async fn start_backends_with(
+    reviews_ip: std::net::IpAddr,
+    stream_ip: std::net::IpAddr,
+) -> Backends {
     let (reviews_responder, reviews_log) = marker_responder("reviews");
     let (ratings_responder, ratings_log) = marker_responder("ratings");
-    let (reviews, reviews_handle) = start_http_backend(reviews_responder).await;
+    let (reviews, reviews_handle) =
+        start_http_backend_on(SocketAddr::new(reviews_ip, 0), reviews_responder).await;
     let (ratings, ratings_handle) = start_http_backend(ratings_responder).await;
     let stream_bind = SocketAddr::new(stream_ip, 0);
     let (tcp_echo, tcp_handle) = start_tcp_echo_on(stream_bind).await;
@@ -387,7 +400,13 @@ fn cp_config(backends: &Backends, scenario: &Scenario) -> GatewayConfig {
     let mut config = GatewayConfig::default();
     translate(&mut config, &scenario.virtual_services);
     let split_stream_backend = !backends.tcp_echo.ip().is_loopback();
-    let mut reviews = workload_for("reviews", NAMESPACE, [("app", "reviews")], ["127.0.0.1"]);
+    let reviews_ip = backends.reviews.ip().to_string();
+    let mut reviews = workload_for(
+        "reviews",
+        NAMESPACE,
+        [("app", "reviews")],
+        [reviews_ip.as_str()],
+    );
     reviews.ports = if split_stream_backend {
         vec![workload_port(
             backends.reviews.port(),
@@ -1361,7 +1380,7 @@ fn inbound_trust_bundle(certs: &HboneMtlsCerts) -> ferrum_edge::identity::SvidBu
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ambiguous_backing_endpoint_authority_is_refused_before_any_upgrade() {
     let non_loopback_ip = discover_bindable_non_loopback_local_ip().await;
-    let backends = start_backends_at(non_loopback_ip).await;
+    let backends = start_backends_with(non_loopback_ip, non_loopback_ip).await;
     let mut waypoint = Waypoint::start_with(
         backends,
         Scenario {
