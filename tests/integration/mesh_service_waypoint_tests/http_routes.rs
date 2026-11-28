@@ -2587,16 +2587,104 @@ mod transport_round_trip {
 }
 
 #[test]
+fn unbacked_bound_service_http_port_terminates_l7_and_serves_carried_routes() {
+    let spec = direct_spec(
+        &host("ratings", WAYPOINT_NAMESPACE),
+        &host("reviews", WAYPOINT_NAMESPACE),
+        None,
+    );
+    let namespaces = vec![(
+        WAYPOINT_NAMESPACE,
+        vec![virtual_service(
+            "ratings-to-reviews",
+            WAYPOINT_NAMESPACE,
+            spec,
+        )],
+    )];
+    let mut config = cp_config(Some(binding("service")), &namespaces);
+    config
+        .mesh
+        .as_mut()
+        .expect("mesh block")
+        .workloads
+        .retain(|workload| workload.service_name != "ratings");
+    let runtime = service_waypoint_runtime();
+    let slice = served_slice(&config, &runtime.mesh_slice_request());
+    let prepared =
+        prepare_gateway_config_from_mesh_slice(&slice, &runtime).expect("slice materializes");
+    let routes = RouterCache::new(&prepared, 1024).service_waypoint_l7_routes();
+    let ratings = ServiceWaypointL7Target {
+        namespace: WAYPOINT_NAMESPACE.to_string(),
+        service: "ratings".to_string(),
+        service_port: 8080,
+    };
+    assert_eq!(
+        routes
+            .index()
+            .classify_authority(&host("ratings", WAYPOINT_NAMESPACE), 8080),
+        ServiceWaypointConnectMode::TerminateL7(Arc::new(ratings.clone())),
+        "unbacked bound Service HTTP port terminates L7 instead of falling through to L4 relay"
+    );
+    let partition = routes.partition(&ratings).expect("unbacked partition");
+    assert!(
+        partition.default_route.is_none(),
+        "an unbacked bound Service has no default backing route"
+    );
+    let matched = partition
+        .resolve(&host("ratings", WAYPOINT_NAMESPACE), "/api")
+        .expect("carried VirtualService serves the unbacked Service");
+    assert!(matched.proxy.id.contains("ratings-to-reviews"));
+    assert!(
+        partition
+            .resolve(&host("ratings", WAYPOINT_NAMESPACE), "/")
+            .is_none(),
+        "unmatched path on an unbacked Service misses (503) instead of falling through"
+    );
+    assert_eq!(
+        routes
+            .service_summary(WAYPOINT_NAMESPACE, "ratings")
+            .l7_http_ports,
+        vec![8080]
+    );
+
+    // Without a carried route, the unbacked partition still exists and resolves
+    // to None (503) instead of refusing outer CONNECT at the L4 relay guard.
+    let mut empty_config = cp_config(Some(binding("service")), &[]);
+    empty_config
+        .mesh
+        .as_mut()
+        .expect("mesh block")
+        .workloads
+        .retain(|workload| workload.service_name != "ratings");
+    let empty_slice = served_slice(&empty_config, &runtime.mesh_slice_request());
+    let empty_prepared =
+        prepare_gateway_config_from_mesh_slice(&empty_slice, &runtime).expect("slice materializes");
+    let empty_routes = RouterCache::new(&empty_prepared, 1024).service_waypoint_l7_routes();
+    let empty_partition = empty_routes
+        .partition(&ratings)
+        .expect("unbacked partition without carried routes");
+    assert!(empty_partition.default_route.is_none());
+    assert!(
+        empty_partition
+            .resolve(&host("ratings", WAYPOINT_NAMESPACE), "/")
+            .is_none()
+    );
+}
+
+#[test]
 fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shared_spiffe_and_route_ids()
  {
-    use ferrum_edge::modes::mesh::config::{MeshPolicy, PolicyScope, PolicyTargetAttachment};
+    use ferrum_edge::modes::mesh::config::{
+        MeshPolicy, MeshRule, PolicyAction, PolicyScope, PolicyTargetAttachment, WorkloadRef,
+    };
     use ferrum_edge::modes::mesh::slice::MeshHttpRouteCrossNamespaceTarget;
 
     let runtime = service_waypoint_runtime();
     let request = runtime.mesh_slice_request();
 
     // 1. Service-targeted DENY policy on the grant-only destination `payments/billing`
-    //    must survive projection with grant-only provenance (`cross_namespace_destination_policies`).
+    //    must survive projection with grant-only provenance (`cross_namespace_destination_policies`)
+    //    and be threaded into `__mesh_authz`.
     let mut namespaces = default_virtual_services();
     namespaces[0]
         .1
@@ -2616,8 +2704,20 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
             None,
         ),
     ));
-    let mut config = cp_config(Some(binding("service")), &namespaces);
-    // Attach a Service-targeted policy to `payments/billing`.
+    let mut svc_binding = binding("service");
+    svc_binding.services.push(MeshWaypointServiceRef {
+        namespace: TENANT_NAMESPACE.to_string(),
+        name: "billing".to_string(),
+    });
+    // Also bind an unrelated Service in `payments` so `payments` is a namespace
+    // this waypoint serves (`visible_namespaces`), while `payments/billing`
+    // remains UNBOUND and reachable only through the ReferenceGrant.
+    svc_binding.services.push(MeshWaypointServiceRef {
+        namespace: PAYMENTS_NAMESPACE.to_string(),
+        name: "audit".to_string(),
+    });
+    let mut config = cp_config(Some(svc_binding), &namespaces);
+    // Attach a Service-targeted DENY policy with an active rule to `payments/billing`.
     config
         .mesh
         .as_mut()
@@ -2632,40 +2732,69 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
                     name: "billing".to_string(),
                 }],
             },
-            rules: Vec::new(),
+            rules: vec![MeshRule {
+                action: PolicyAction::Deny,
+                ..MeshRule::default()
+            }],
         });
-    // Also give a workload attached to `payments/billing` the SAME SPIFFE ID as
-    // a bound workload (`ratings`) to prove ordinary workload narrowing checks
-    // `(attached service namespace, service name, SPIFFE id)` rather than
-    // SPIFFE ID alone.
+    // Exercise the exact 3-field collision: TWO workloads in `payments` with
+    // the SAME `service_name` ("billing") and the SAME SPIFFE ID:
+    //   - one cross-namespace WorkloadEntry attached to bound `tenant/billing` (10.0.9.88)
+    //   - one own-namespace pod backing grant-only `payments/billing` (10.0.9.99)
+    // Ordinary narrowing and DP split must preserve `tenant/billing` (10.0.9.88)
+    // while keeping grant-only `payments/billing` (10.0.9.99) out of ordinary routing.
     {
         let mesh = config.mesh.as_mut().expect("mesh block");
-        let bound_spiffe = mesh
+        let audit_workload = workload_for(
+            "audit",
+            PAYMENTS_NAMESPACE,
+            [("app", "audit")],
+            ["10.0.9.50"],
+        );
+        mesh.services
+            .push(service_for("audit", PAYMENTS_NAMESPACE, &[&audit_workload]));
+        mesh.workloads.push(audit_workload);
+        let shared_spiffe = mesh
             .workloads
             .iter()
-            .find(|w| w.namespace == WAYPOINT_NAMESPACE && w.service_name == "ratings")
-            .expect("bound ratings workload")
+            .find(|w| w.namespace == PAYMENTS_NAMESPACE && w.service_name == "billing")
+            .expect("billing workload")
             .spiffe_id
             .clone();
-        let mut shared_id_billing = mesh
+        let mut bound_tenant_billing_we = mesh
             .workloads
             .iter()
             .find(|w| w.namespace == PAYMENTS_NAMESPACE && w.service_name == "billing")
             .expect("billing workload")
             .clone();
-        shared_id_billing.spiffe_id = bound_spiffe.clone();
-        shared_id_billing.addresses = vec!["10.0.9.99".to_string()];
-        mesh.workloads.push(shared_id_billing);
+        bound_tenant_billing_we.service_namespace = Some(TENANT_NAMESPACE.to_string());
+        bound_tenant_billing_we.addresses = vec!["10.0.9.88".to_string()];
+        let tenant_billing_svc =
+            service_for("billing", TENANT_NAMESPACE, &[&bound_tenant_billing_we]);
+        mesh.services.push(tenant_billing_svc);
+        mesh.workloads.push(bound_tenant_billing_we);
+
+        let mut shared_id_grant_billing = mesh
+            .workloads
+            .iter()
+            .find(|w| {
+                w.namespace == PAYMENTS_NAMESPACE
+                    && w.service_name == "billing"
+                    && w.service_namespace.is_none()
+            })
+            .expect("own-namespace billing workload")
+            .clone();
+        shared_id_grant_billing.spiffe_id = shared_spiffe.clone();
+        shared_id_grant_billing.addresses = vec!["10.0.9.99".to_string()];
+        mesh.workloads.push(shared_id_grant_billing);
         let billing_svc = mesh
             .services
             .iter_mut()
             .find(|s| s.namespace == PAYMENTS_NAMESPACE && s.name == "billing")
             .expect("billing service");
-        billing_svc
-            .workloads
-            .push(ferrum_edge::modes::mesh::config::WorkloadRef {
-                spiffe_id: bound_spiffe,
-            });
+        billing_svc.workloads.push(WorkloadRef {
+            spiffe_id: shared_spiffe,
+        });
     }
 
     let slice = served_slice(&config, &request);
@@ -2686,22 +2815,143 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
     );
     let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
         .expect("slice with Service targetRef policy and shared SPIFFE materializes");
+    let authz = prepared
+        .plugin_configs
+        .iter()
+        .find(|p| p.plugin_name == "mesh_authz")
+        .expect("managed mesh_authz instance");
+    let dest_policies = authz
+        .config
+        .get("node_waypoint_route_destination_policies")
+        .and_then(serde_json::Value::as_array)
+        .expect("destination policies threaded into mesh_authz");
+    assert!(
+        dest_policies.iter().any(|entry| {
+            entry.get("namespace").and_then(serde_json::Value::as_str) == Some(PAYMENTS_NAMESPACE)
+                && entry.get("name").and_then(serde_json::Value::as_str)
+                    == Some("deny-billing-service")
+        }),
+        "Service-targeted DENY policy reaches mesh_authz destination policy list"
+    );
     let mesh = prepared.mesh.as_deref().expect("mesh block");
     assert!(
         !mesh.workloads.iter().any(|w| w
             .addresses
             .iter()
             .any(|a| a == "10.0.9.99" || a == BILLING_IP)),
-        "grant-only billing workload sharing a bound SPIFFE ID must not enter ordinary workloads"
+        "grant-only payments/billing workloads must not enter ordinary workloads"
     );
     assert!(
-        mesh.workloads
+        mesh.workloads.iter().any(|w| {
+            w.namespace == PAYMENTS_NAMESPACE
+                && w.attached_service_namespace() == TENANT_NAMESPACE
+                && w.service_name == "billing"
+                && w.addresses.iter().any(|a| a == "10.0.9.88")
+        }),
+        "bound tenant/billing WorkloadEntry in payments sharing SPIFFE ID and service name stays intact"
+    );
+    let tenant_billing_upstream = prepared
+        .upstreams
+        .iter()
+        .find(|u| u.id == service_waypoint_l7_upstream_id(TENANT_NAMESPACE, "billing", 8080))
+        .expect("bound tenant/billing upstream");
+    assert!(
+        tenant_billing_upstream
+            .targets
             .iter()
-            .any(|w| w.namespace == WAYPOINT_NAMESPACE && w.service_name == "ratings"),
-        "bound ratings workload stays intact in ordinary workloads"
+            .any(|t| t.host == "10.0.9.88"),
+        "bound tenant/billing ordinary upstream keeps its payments WorkloadEntry"
     );
 
-    // 2. Equal bare `proxy_id` across two bound namespaces (`default` and `tenant`)
+    // 2. When a bound Service (`tenant/orders`) with a third-namespace WorkloadEntry
+    //    (`legacy`) also becomes a ReferenceGrant target of a `default` route, the
+    //    bound Service keeps its third-namespace WorkloadEntry for ordinary routing
+    //    while the granted route's destination source excludes the third-namespace entry.
+    {
+        let mut grant_bound_ns = default_virtual_services();
+        grant_bound_ns[0]
+            .1
+            .push(k8s_service("orders", TENANT_NAMESPACE));
+        grant_bound_ns[0].1.push(reference_grant(
+            "allow-orders",
+            TENANT_NAMESPACE,
+            WAYPOINT_NAMESPACE,
+            "orders",
+        ));
+        grant_bound_ns[0].1.push(virtual_service(
+            "ratings-to-orders",
+            WAYPOINT_NAMESPACE,
+            direct_spec(
+                &host("ratings", WAYPOINT_NAMESPACE),
+                &host("orders", TENANT_NAMESPACE),
+                None,
+            ),
+        ));
+        let mut legacy_binding = binding("service");
+        legacy_binding.services.push(MeshWaypointServiceRef {
+            namespace: "legacy".to_string(),
+            name: "helper".to_string(),
+        });
+        let mut bound_cfg = cp_config(Some(legacy_binding), &grant_bound_ns);
+        {
+            let mesh = bound_cfg.mesh.as_mut().expect("mesh block");
+            let helper_workload =
+                workload_for("helper", "legacy", [("app", "helper")], ["10.0.8.50"]);
+            mesh.services
+                .push(service_for("helper", "legacy", &[&helper_workload]));
+            mesh.workloads.push(helper_workload);
+            let mut legacy_we = workload_for(
+                "orders",
+                "legacy",
+                [("app", "orders-legacy")],
+                ["10.0.8.77"],
+            );
+            legacy_we.service_namespace = Some(TENANT_NAMESPACE.to_string());
+            let legacy_ref = WorkloadRef {
+                spiffe_id: legacy_we.spiffe_id.clone(),
+            };
+            mesh.workloads.push(legacy_we);
+            let orders_svc = mesh
+                .services
+                .iter_mut()
+                .find(|s| s.namespace == TENANT_NAMESPACE && s.name == "orders")
+                .expect("orders service");
+            orders_svc.workloads.push(legacy_ref);
+        }
+        let bound_slice = served_slice(&bound_cfg, &request);
+        let bound_prepared = prepare_gateway_config_from_mesh_slice(&bound_slice, &runtime)
+            .expect("bound Service as cross-namespace grant destination materializes");
+        let orders_ordinary = bound_prepared
+            .upstreams
+            .iter()
+            .find(|u| u.id == service_waypoint_l7_upstream_id(TENANT_NAMESPACE, "orders", 8080))
+            .expect("ordinary bound tenant/orders upstream");
+        assert!(
+            orders_ordinary
+                .targets
+                .iter()
+                .any(|t| t.host == "10.0.8.77"),
+            "grant must not prune an existing third-namespace WorkloadEntry from a bound Service"
+        );
+        let xns_source = bound_prepared
+            .upstreams
+            .iter()
+            .find(|u| {
+                u.namespace == TENANT_NAMESPACE
+                    && u.id.starts_with("__mesh-out-vs-xns-src-upstream-")
+            })
+            .expect("cross-namespace destination source for tenant/orders");
+        assert!(
+            xns_source.targets.iter().any(|t| t.host == ORDERS_IP),
+            "granted route reaches tenant/orders own-namespace backend"
+        );
+        assert!(
+            !xns_source.targets.iter().any(|t| t.host == "10.0.8.77"),
+            "granted route does not dial the third-namespace WorkloadEntry"
+        );
+    }
+
+    // 3. Equal bare `proxy_id` across two bound namespaces (`default` and `tenant`)
     //    must be disambiguated by `proxy_namespace` at decode and rebinding.
     let mut dup_slice = slice.clone();
     let default_route = dup_slice

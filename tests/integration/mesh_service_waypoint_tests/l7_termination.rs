@@ -372,6 +372,8 @@ struct Scenario {
     ambiguous_alias: bool,
     /// The waypoint's tunnel idle timeout (`FERRUM_TCP_IDLE_TIMEOUT_SECONDS`).
     tcp_idle_timeout_seconds: Option<u64>,
+    /// Concurrent L7 tunnel semaphore limit (`FERRUM_MAX_CONNECTIONS`; `0` = unbounded).
+    max_connections: usize,
     /// A `trusted_hbone_assertors` value written onto the mesh-managed
     /// `mesh_authz` instance (object grants exist only on a plugin override).
     assertor_grants: Option<serde_json::Value>,
@@ -554,13 +556,14 @@ fn prepared(backends: &Backends, scenario: &Scenario) -> GatewayConfig {
 }
 
 fn build_state(prepared: GatewayConfig) -> ProxyState {
-    build_state_with_dns(prepared, &[], None)
+    build_state_with_dns(prepared, &[], None, 0)
 }
 
 fn build_state_with_dns(
     prepared: GatewayConfig,
     loopback_hosts: &[String],
     tcp_idle_timeout_seconds: Option<u64>,
+    max_connections: usize,
 ) -> ProxyState {
     let dns = DnsConfig {
         global_overrides: loopback_hosts
@@ -577,7 +580,7 @@ fn build_state_with_dns(
         admin_http_port: 0,
         admin_https_port: 0,
         shutdown_drain_seconds: 0,
-        max_connections: 0,
+        max_connections,
         namespace: NAMESPACE.to_string(),
         ..EnvConfig::default()
     };
@@ -615,6 +618,7 @@ impl Waypoint {
             prepared(&backends, &scenario),
             &scenario.dns_overrides,
             scenario.tcp_idle_timeout_seconds,
+            scenario.max_connections,
         );
         assert!(
             !state.router_cache.service_waypoint_l7_routes().is_empty(),
@@ -2868,10 +2872,13 @@ fn a_service_waypoint_authority_rewrite_to_a_sidecar_destination_is_forwarded() 
 /// the HBONE admission fence or the `FERRUM_MAX_CONNECTIONS` tunnel permit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inner_websocket_upgrade_is_refused_405_and_keeps_fence_and_permit_live() {
-    let mut waypoint = Waypoint::start(Scenario::default()).await;
-    let tunnel = waypoint
-        .tunnel(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
-        .await;
+    let mut waypoint = Waypoint::start(Scenario {
+        max_connections: 1,
+        ..Scenario::default()
+    })
+    .await;
+    let authority = format!("{}:{SERVICE_PORT}", host("reviews"));
+    let tunnel = waypoint.tunnel(&authority, &[]).await;
     let (mut inner, connection): (InnerH1, _) =
         hyper::client::conn::http1::handshake(TokioIo::new(tunnel))
             .await
@@ -2883,7 +2890,7 @@ async fn inner_websocket_upgrade_is_refused_405_and_keeps_fence_and_permit_live(
     let ws_upgrade = Request::builder()
         .method(Method::GET)
         .uri("/ws")
-        .header("host", format!("{}:{SERVICE_PORT}", host("reviews")))
+        .header("host", &authority)
         .header("connection", "Upgrade")
         .header("upgrade", "websocket")
         .header("sec-websocket-version", "13")
@@ -2896,22 +2903,61 @@ async fn inner_websocket_upgrade_is_refused_405_and_keeps_fence_and_permit_live(
         StatusCode::METHOD_NOT_ALLOWED,
         "inner HTTP/1.1 WebSocket upgrade must be rejected with 405"
     );
+
+    let nested_connect = Request::builder()
+        .method(Method::CONNECT)
+        .uri(&authority)
+        .header("host", &authority)
+        .body(Empty::new())
+        .expect("nested CONNECT request");
+    let connect_resp = send_h1(&mut inner, nested_connect).await;
+    assert_eq!(
+        connect_resp.status,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "inner nested CONNECT must be rejected with 405"
+    );
+
     assert_eq!(
         waypoint.state.hbone_admission_fence.live_tunnels(),
         1,
-        "admission fence stays live after refused upgrade"
+        "admission fence stays live after refused upgrade and nested CONNECT"
     );
     assert_eq!(
         l7_tunnels_active(),
         1,
-        "tunnel permit stays held after refused upgrade"
+        "active L7 tunnel gauge stays 1 after refused upgrade and nested CONNECT"
     );
-    // The tunnel remains usable for ordinary inner HTTP requests after the refusal.
+    // With `max_connections = 1`, a second outer HBONE CONNECT must be refused
+    // 503, proving the first tunnel's real semaphore permit is still held.
+    let (second_resp, _second_send) = waypoint.connect_with(&authority, &[]).await;
+    assert_eq!(
+        second_resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "FERRUM_MAX_CONNECTIONS=1 permit must remain held by the first tunnel"
+    );
+
+    // The tunnel remains usable for ordinary inner HTTP requests after the refusals.
     assert_eq!(
         send_h1(&mut inner, get("/", &host("reviews"))).await.status,
         StatusCode::OK
     );
     drop(inner);
     let _ = tokio::time::timeout(DEADLINE, driver).await;
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    while waypoint.state.hbone_admission_fence.live_tunnels() > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "first tunnel permit did not release after close"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Once the first tunnel closes, its semaphore permit is released and a new
+    // outer tunnel is admitted.
+    let (reopened_resp, _reopened_send) = waypoint.connect_with(&authority, &[]).await;
+    assert_eq!(
+        reopened_resp.status(),
+        StatusCode::OK,
+        "permit is released when the first tunnel closes"
+    );
     waypoint.teardown().await;
 }

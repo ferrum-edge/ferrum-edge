@@ -2595,8 +2595,13 @@ impl MeshSlice {
         // the workload references of namespaces this subscriber may see. Done
         // BEFORE attachment retention below, so a workload whose reference is
         // removed here cannot survive as a dangling attachment.
-        let services =
-            narrow_cross_namespace_target_service_refs(services, &http_routes, mesh, &namespace);
+        let services = narrow_cross_namespace_target_service_refs(
+            services,
+            &http_routes,
+            mesh,
+            &namespace,
+            &service_waypoint_bound_services,
+        );
         // A cross-namespace attachment must survive narrowing together with the
         // MeshService that AUTHORIZES it, or not at all.
         let workloads = retain_authorized_cross_namespace_attachments(workloads, &services);
@@ -3071,11 +3076,16 @@ fn narrow_cross_namespace_target_service_refs(
     http_routes: &MeshHttpRouteSet,
     mesh: &MeshConfig,
     subscriber_namespace: &str,
+    bound_services: &[MeshWaypointServiceRef],
 ) -> Vec<MeshService> {
     let targets = cross_namespace_target_services(http_routes);
     if targets.is_empty() {
         return services;
     }
+    let bound: HashSet<(&str, &str)> = bound_services
+        .iter()
+        .map(|s| (s.namespace.as_str(), s.name.as_str()))
+        .collect();
     // `(SPIFFE id, workload namespace)` of every workload, built once.
     let identities: HashSet<(&str, &str)> = mesh
         .workloads
@@ -3083,7 +3093,9 @@ fn narrow_cross_namespace_target_service_refs(
         .map(|workload| (workload.spiffe_id.as_str(), workload.namespace.as_str()))
         .collect();
     for service in &mut services {
-        if !targets.contains(&(service.namespace.as_str(), service.name.as_str())) {
+        if !targets.contains(&(service.namespace.as_str(), service.name.as_str()))
+            || bound.contains(&(service.namespace.as_str(), service.name.as_str()))
+        {
             continue;
         }
         let namespace = service.namespace.clone();

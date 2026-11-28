@@ -249,7 +249,7 @@ fn http_routes_are_not_carried_to_other_topologies_or_namespaces() {
     // section below); Ambient (the L4 data plane) does not, and a
     // ServiceWaypoint with no bound-Service binding (issue #7500) gets none:
     // its projection never fails open
-    // (`mesh_service_waypoint_http_routes_tests`).
+    // (`mesh_service_waypoint_tests::http_routes`).
     for topology in [MeshTopology::Ambient, MeshTopology::ServiceWaypoint] {
         let runtime = runtime_for_topology(topology);
         let slice = MeshSlice::from_gateway_config(&config, runtime.mesh_slice_request());

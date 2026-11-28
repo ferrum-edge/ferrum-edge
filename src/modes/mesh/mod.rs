@@ -7062,12 +7062,18 @@ fn cross_namespace_destination_workload_keys(
 /// Whether `workload` is one of the records the control plane added only for
 /// authorized cross-namespace route destinations (issue #7499). A record the
 /// data plane merged from a multicluster poller (`remote_provenance`) is
-/// never one, whatever identity it shares (review F3, round 5).
+/// never one, whatever identity it shares (review F3, round 5). Grant-only
+/// records are always attached in their own namespace
+/// (`attached_service_namespace() == namespace`), so a cross-namespace
+/// `WorkloadEntry` attached to a bound Service in another namespace never
+/// collides with a grant-only marker even when namespace, Service name, and
+/// SPIFFE ID match.
 fn is_cross_namespace_destination_record(
     keys: &CrossNamespaceDestinationWorkloadKeys<'_>,
     workload: &config::Workload,
 ) -> bool {
     !workload.remote_provenance
+        && workload.attached_service_namespace() == workload.namespace
         && (keys.by_service.contains(&(
             workload.namespace.as_str(),
             workload.service_name.as_str(),
@@ -7210,12 +7216,24 @@ fn materialize_cross_namespace_destination_sources(
             .unwrap_or(service_port.protocol);
         let targets = match runtime.topology {
             MeshTopology::ServiceWaypoint => {
+                // When a bound Service also serves as a cross-namespace grant
+                // destination, its ordinary inventory keeps all bound backends
+                // (including third-namespace WorkloadEntries), while the
+                // granted route itself dials only target-namespace or
+                // waypoint-namespace workloads.
+                let granted_workloads: Vec<config::Workload> = workloads
+                    .iter()
+                    .filter(|w| {
+                        w.namespace == service.namespace || w.namespace == mesh_slice.namespace
+                    })
+                    .cloned()
+                    .collect();
                 build_service_waypoint_l7_targets(
                     runtime,
                     service,
                     service_port,
                     protocol,
-                    &workloads,
+                    &granted_workloads,
                     mesh_slice.multi_cluster.as_ref(),
                 )
                 .0
