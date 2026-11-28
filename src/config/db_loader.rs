@@ -5664,10 +5664,13 @@ impl DatabaseStore {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<AnyRow>, anyhow::Error> {
-        let order_by = match self.db_type.as_str() {
-            "postgres" => r#"id COLLATE "C""#,
-            "mysql" => "id COLLATE utf8mb4_0900_bin",
-            _ => "id",
+        let order_by = if self.db_type == "postgres" {
+            r#"id COLLATE "C""#
+        } else {
+            // SQLite uses BINARY collation by default and MySQL's `(namespace, id)`
+            // key columns already use `utf8mb4_0900_bin`, so plain `ORDER BY id`
+            // preserves bytewise order without defeating index-ordered pagination.
+            "id"
         };
         let sql = self.q(&format!(
             "SELECT * FROM {table} WHERE {where_clause} ORDER BY {order_by} LIMIT ? OFFSET ?"

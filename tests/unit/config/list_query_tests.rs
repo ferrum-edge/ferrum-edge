@@ -129,7 +129,7 @@ fn ids_parsing_is_bounded_and_strict() {
     assert!(parse_list_ids("a,").is_err());
     assert!(parse_list_ids("a,b,a").is_err(), "duplicates are refused");
     assert!(parse_list_ids("bad id").is_err());
-    assert!(parse_list_ids("-leading").is_err());
+    assert!(parse_list_ids("bad/id").is_err());
     let max: Vec<String> = (0..MAX_LIST_IDS).map(|i| format!("id{i}")).collect();
     assert_eq!(parse_list_ids(&max.join(",")).unwrap().len(), MAX_LIST_IDS);
     let over: Vec<String> = (0..=MAX_LIST_IDS).map(|i| format!("id{i}")).collect();
