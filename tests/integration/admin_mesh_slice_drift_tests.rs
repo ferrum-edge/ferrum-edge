@@ -215,6 +215,7 @@ async fn slice_drift_admin_auth_and_ack_nack_convergence() {
         node_waypoint_capture_scoping: false,
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
+        service_waypoint_l7_termination: false,
     };
     assert!(
         client
@@ -236,6 +237,7 @@ async fn slice_drift_admin_auth_and_ack_nack_convergence() {
         node_waypoint_capture_scoping: false,
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
+        service_waypoint_l7_termination: false,
     };
     let mut stream = client
         .mesh_subscribe(tonic::Request::new(subscribe.clone()))
@@ -464,6 +466,7 @@ async fn status_report_skips_session_mismatches_across_permitted_namespaces() {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         }))
         .await
         .unwrap()
@@ -482,6 +485,7 @@ async fn status_report_skips_session_mismatches_across_permitted_namespaces() {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         }))
         .await
         .unwrap()
@@ -546,6 +550,7 @@ async fn drift_registry_refusal_still_delivers_mesh_config_untracked() {
         node_waypoint_capture_scoping: false,
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
+        service_waypoint_l7_termination: false,
     };
     let mut stream = client
         .mesh_subscribe(tonic::Request::new(subscribe))

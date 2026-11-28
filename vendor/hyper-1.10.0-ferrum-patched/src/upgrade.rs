@@ -131,6 +131,9 @@ pub(super) fn pending() -> (Pending, OnUpgrade) {
 
 // ===== impl Upgraded =====
 
+#[cfg(all(any(feature = "client", feature = "server"), feature = "http2"))]
+pub use crate::proto::h2::upgrade::H2SendProgress;
+
 impl Upgraded {
     #[cfg(all(
         any(feature = "client", feature = "server"),
@@ -211,6 +214,16 @@ impl Upgraded {
             Some(h2_upgraded) => h2_upgraded.reset(h2::Reason::CONNECT_ERROR),
             None => false,
         }
+    }
+
+    /// Returns a monotonic byte-progress tracker for an upgraded HTTP/2
+    /// `CONNECT` stream, updated whenever `h2` advances queued outbound
+    /// bytes past flow control. Returns `None` for non-HTTP/2 upgrades.
+    #[cfg(all(any(feature = "client", feature = "server"), feature = "http2"))]
+    pub fn send_progress(&mut self) -> Option<H2SendProgress> {
+        let io: &mut (dyn Io + Send) = &mut **self.io.get_mut();
+        io.__hyper_downcast_mut::<crate::proto::h2::upgrade::H2Upgraded>()
+            .map(|h2_upgraded| h2_upgraded.send_progress())
     }
 }
 

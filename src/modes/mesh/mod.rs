@@ -160,7 +160,7 @@ pub(crate) struct TrustedMeshGeneratedResourceIds {
 }
 
 impl TrustedMeshGeneratedResourceIds {
-    fn from_materialized_config(config: &GatewayConfig) -> Self {
+    pub(crate) fn from_materialized_config(config: &GatewayConfig) -> Self {
         let mut trusted = Self::default();
         for proxy in &config.proxies {
             if proxy.id.starts_with("__mesh") {
@@ -388,6 +388,14 @@ impl MeshTopology {
     /// (`MeshSliceRequest::service_waypoint_http_routes`, issue #7500).
     #[inline]
     fn requests_service_waypoint_http_routes(self) -> bool {
+        matches!(self, Self::ServiceWaypoint)
+    }
+
+    /// Whether this topology terminates L7 HTTP on a ServiceWaypoint and
+    /// understands the expanded cross-namespace grant payload
+    /// (`MeshSliceRequest::service_waypoint_l7_termination`, issue #7501).
+    #[inline]
+    fn requests_service_waypoint_l7_termination(self) -> bool {
         matches!(self, Self::ServiceWaypoint)
     }
 }
@@ -1073,6 +1081,9 @@ impl MeshRuntimeConfig {
             node_waypoint_capture_scoping: self.topology.uses_node_waypoint_capture_scoping(),
             sidecar_http_routes: self.topology.requests_sidecar_http_routes(),
             service_waypoint_http_routes: self.topology.requests_service_waypoint_http_routes(),
+            service_waypoint_l7_termination: self
+                .topology
+                .requests_service_waypoint_l7_termination(),
             labels: self.workload_labels.clone(),
             // Same `FERRUM_DP_CP_FAILOVER_PRIMARY_RETRY_SECS` interval the xDS
             // client uses — the knob is protocol-agnostic failover/failback.
@@ -1127,6 +1138,9 @@ impl MeshRuntimeConfig {
             node_waypoint_capture_scoping: self.topology.uses_node_waypoint_capture_scoping(),
             sidecar_http_routes: self.topology.requests_sidecar_http_routes(),
             service_waypoint_http_routes: self.topology.requests_service_waypoint_http_routes(),
+            service_waypoint_l7_termination: self
+                .topology
+                .requests_service_waypoint_l7_termination(),
             stream_channel_capacity: self.xds_stream_channel_capacity,
             primary_retry_secs: self.xds_primary_retry_secs,
             connect_timeout_seconds: self.xds_connect_timeout_seconds,
@@ -1608,6 +1622,9 @@ impl MeshRuntimeConfig {
             node_waypoint_capture_scoping: self.topology.uses_node_waypoint_capture_scoping(),
             sidecar_http_routes: self.topology.requests_sidecar_http_routes(),
             service_waypoint_http_routes: self.topology.requests_service_waypoint_http_routes(),
+            service_waypoint_l7_termination: self
+                .topology
+                .requests_service_waypoint_l7_termination(),
         }
     }
 
@@ -1792,7 +1809,10 @@ fn prepare_normalized_gateway_config_for_mesh(
     // sources the authorized routes dial, so a grant never makes a Service
     // reachable through ordinary capture.
     let full_mesh_slice = mesh_slice;
-    let routing_split = split_cross_namespace_destination_workloads(mesh_slice);
+    let routing_split = split_cross_namespace_destination_workloads(
+        mesh_slice,
+        runtime.topology == MeshTopology::ServiceWaypoint,
+    );
     let (mesh_slice, cross_namespace_destination_workloads): (&MeshSlice, &[config::Workload]) =
         match &routing_split {
             Some((routing_slice, destination_workloads)) => {
@@ -1878,6 +1898,7 @@ fn prepare_normalized_gateway_config_for_mesh(
     // same-namespace ones.
     materialize_cross_namespace_destination_clones(&mut config, runtime, &cross_namespace_clones);
     clone_sidecar_carried_destination_upstreams(&mut config, runtime, mesh_slice);
+    clone_service_waypoint_authority_rewrite_upstreams(&mut config, &service_waypoint_l7_bindings);
     // Project slice-filtered ServiceEntries back into the prepared mesh
     // block so introspection consumers (admin diagnostics, projected-config
     // snapshots, future helpers) see the same `export_to` / sidecar-narrowed
@@ -2427,18 +2448,143 @@ fn service_waypoint_backing_workloads<'a>(
     backing
 }
 
+struct ServiceWaypointL7Targets {
+    targets: Vec<UpstreamTarget>,
+    backing_endpoints: Vec<(std::net::IpAddr, u16)>,
+    backing_host_endpoints: Vec<(String, u16)>,
+}
+
+/// Build the local-cluster L7 targets and backing `(ip, app_port)` /
+/// `(hostname, app_port)` endpoints for one Service HTTP-family port on a
+/// ServiceWaypoint (issues #7500, #7501). Shared by
+/// `materialize_service_waypoint_l7_routes` (bound Services) and
+/// `materialize_cross_namespace_destination_sources` (ReferenceGrant-authorized
+/// cross-namespace route destinations).
+///
+/// Transport per backing workload: a workload with `node_waypoint` metadata is
+/// dialed over HBONE to its node's terminator with that SVID pinned; a Ferrum
+/// Sidecar workload (`Workload::mesh_transport` `sidecar_mtls`) over SVID-mTLS
+/// HTTP/2 to its `:15006` (or the configured egress mTLS port) with its SVID
+/// pinned and the Service authority and port stamped; any other workload over
+/// HBONE to its own `:15008` (or the configured egress HBONE port) with its
+/// SVID pinned. Only the explicit no-identity development posture keeps the
+/// plaintext target shape.
+fn build_service_waypoint_l7_targets(
+    runtime: &MeshRuntimeConfig,
+    service: &crate::modes::mesh::config::MeshService,
+    service_port: &crate::modes::mesh::config::ServicePort,
+    protocol: crate::modes::mesh::config::AppProtocol,
+    workloads: &[crate::modes::mesh::config::Workload],
+    multi_cluster: Option<&crate::modes::mesh::config::MultiClusterConfig>,
+) -> ServiceWaypointL7Targets {
+    let secured = runtime.service_waypoint_secured_transport_required();
+    let mut targets: Vec<UpstreamTarget> = Vec::new();
+    let mut backing_endpoints: Vec<(std::net::IpAddr, u16)> = Vec::new();
+    let mut backing_host_endpoints: Vec<(String, u16)> = Vec::new();
+    // Use the exact same `matched_local_service_workloads_exact` matcher that
+    // ServiceWaypoint `AuthorizationPolicy` (`authz.rs`) and
+    // `RequestAuthentication` (`scope_request_auth_to_node_waypoint_destinations`)
+    // use, so dialing and policy evaluation select the exact same attached
+    // workloads and an unbacked Service with a stale `WorkloadRef` never
+    // borrows another Service's workload.
+    for workload in matched_local_service_workloads_exact(service, workloads, multi_cluster) {
+        // A declared `targetPort` that does not resolve skips the
+        // workload rather than dialing the Service port.
+        let Some(app_port) = service_port.backend_port_for(&workload.ports) else {
+            continue;
+        };
+        let port_name = service_port.name.as_deref();
+        let sidecar_backend = workload.mesh_transport
+            == Some(crate::modes::mesh::config::WorkloadMeshTransport::SidecarMtls);
+        let tags = if workload.node_waypoint.is_some() {
+            crate::service_discovery::mesh::mesh_node_waypoint_target_tags(
+                service, workload, protocol, port_name,
+            )
+        } else if secured && sidecar_backend {
+            // A Ferrum Sidecar backend: SVID-mTLS HTTP/2 to its
+            // inbound listener, presenting the Service authority and
+            // port so the destination Sidecar routes the request onto
+            // its own inbound table (Section 1.4).
+            let mut tags = crate::service_discovery::mesh::mesh_sidecar_mtls_target_tags(
+                service, workload, protocol, port_name,
+            );
+            if runtime.egress_mtls_port != crate::proxy::mesh_mtls_pool::ISTIO_SIDECAR_INBOUND_PORT
+            {
+                tags.insert(
+                    crate::proxy::mesh_mtls_pool::MESH_MTLS_PORT_TAG.to_string(),
+                    runtime.egress_mtls_port.to_string(),
+                );
+            }
+            tags.insert(
+                crate::proxy::mesh_mtls_pool::MESH_MTLS_AUTHORITY_HOST_TAG.to_string(),
+                format!("{}.{}.svc", service.name, service.namespace),
+            );
+            tags.insert(
+                crate::proxy::mesh_mtls_pool::MESH_MTLS_AUTHORITY_PORT_TAG.to_string(),
+                service_port.port.to_string(),
+            );
+            tags
+        } else if secured {
+            let mut tags = crate::service_discovery::mesh::mesh_hbone_target_tags(
+                service, workload, protocol, port_name,
+            );
+            if runtime.egress_hbone_port != hbone::ISTIO_HBONE_PORT {
+                tags.insert(
+                    crate::proxy::hbone_pool::HBONE_PORT_TAG.to_string(),
+                    runtime.egress_hbone_port.to_string(),
+                );
+            }
+            tags
+        } else {
+            crate::service_discovery::mesh::mesh_node_waypoint_plaintext_target_tags(
+                service, workload, protocol, port_name,
+            )
+        };
+        for address in &workload.addresses {
+            if let Ok(ip) = address.parse::<std::net::IpAddr>() {
+                backing_endpoints.push((ip.to_canonical(), app_port));
+            } else {
+                let host = address.trim().trim_end_matches('.');
+                if !host.is_empty() {
+                    backing_host_endpoints.push((host.to_ascii_lowercase(), app_port));
+                }
+            }
+            targets.push(UpstreamTarget {
+                host: address.clone(),
+                port: app_port,
+                service_port_policy_key: Some(service_port.port),
+                weight: 1,
+                tags: tags.clone(),
+                locality: workload.locality.clone(),
+                path: None,
+            });
+        }
+    }
+    ServiceWaypointL7Targets {
+        targets,
+        backing_endpoints,
+        backing_host_endpoints,
+    }
+}
+
 /// Materialize the default L7 surface of every HTTP-family port of a Service
-/// bound to this ServiceWaypoint (issue #7500), and return the records the
-/// router builds `ServiceWaypointL7TargetIndex` and the per-bound-Service
+/// bound to this ServiceWaypoint (issues #7500, #7501), and return the records
+/// the router builds `ServiceWaypointL7TargetIndex` and the per-bound-Service
 /// route partitions from.
 ///
-/// Per bound Service port: a default L7 upstream
-/// (`__mesh-sw-upstream-{ns}-{svc}-{port}`, named by the Service FQDN so
-/// DestinationRules apply, joined to the per-port owner map) holding the
-/// Service's local-cluster backing workloads, and a default L7 route
-/// (`__mesh-sw-service-{ns}-{svc}-{port}`) used when no carried VirtualService
-/// route matches. The carried routes are rebound onto these upstreams by
-/// `bind_carried_http_routes_to_node_waypoint_transport`.
+/// Per bound Service HTTP-family port:
+/// - When local-cluster backing workloads resolve a target, materializes a
+///   default L7 upstream (`__mesh-sw-upstream-{ns}-{svc}-{port}`, named by the
+///   Service FQDN so DestinationRules apply) and a default L7 route
+///   (`__mesh-sw-service-{ns}-{svc}-{port}`) used when no carried
+///   VirtualService route matches.
+/// - When no local-cluster backing workload resolves a target (e.g., an
+///   unbacked frontend Service whose traffic is directed by a carried
+///   VirtualService, or a named `targetPort` that does not resolve), still
+///   registers an unbacked L7 partition (with no default upstream or default
+///   route) so the HBONE `:15008` listener terminates CONNECT at L7 against
+///   that Service's carried routes (or refuses fail closed if none match)
+///   rather than falling through to L4 relay.
 ///
 /// Fail closed exactly like the inbound relay inventory
 /// (`service_waypoint_backing_workloads`): nothing unless this runtime's exact
@@ -2447,21 +2593,9 @@ fn service_waypoint_backing_workloads<'a>(
 /// workloads the Service's `workloads[]` authorizes and that are attached to
 /// it; never a remote-cluster workload (no plaintext cross-cluster pod dial).
 ///
-/// Transport per backing workload: a workload with `node_waypoint` metadata is
-/// dialed over HBONE to its node's terminator with that SVID pinned; a Ferrum
-/// Sidecar workload (`Workload::mesh_transport` `sidecar_mtls`) over SVID-mTLS
-/// HTTP/2 to its `:15006` (or the configured egress mTLS port) with its SVID
-/// pinned and the Service authority and port stamped; any other workload over
-/// HBONE to its own `:15008` (or the configured egress HBONE port) with its
-/// SVID pinned. Only the explicit no-identity development
-/// posture keeps the plaintext target shape. A port whose workloads resolve no
-/// target (a named `targetPort` that does not resolve, say) materializes
-/// nothing and is not an L7 target.
-///
 /// These routes are never in the shared route tiers and never admitted by
-/// `mesh_route_admitted_for_direction`, so the HBONE `:15008` listener keeps
-/// its L4 relay behavior until HTTP termination inside the tunnel lands
-/// (issue #7501).
+/// `mesh_route_admitted_for_direction`; inner requests of an L7-terminated
+/// HBONE tunnel resolve exclusively inside their bound Service's partition.
 fn materialize_service_waypoint_l7_routes(
     config: &mut GatewayConfig,
     runtime: &MeshRuntimeConfig,
@@ -2485,7 +2619,7 @@ fn materialize_service_waypoint_l7_routes(
     // The full bound-Service inventory, reachable or not: host ownership for
     // every partition reads it. And the routes the control plane attached to
     // each bound Service (validated at decode).
-    let inventory = ServiceWaypointL7Inventory {
+    let mut inventory = ServiceWaypointL7Inventory {
         bound_services: mesh_slice
             .service_waypoint_bound_services
             .iter()
@@ -2513,6 +2647,8 @@ fn materialize_service_waypoint_l7_routes(
                 service_name: attachment.service_name.clone(),
             })
             .collect(),
+        stream_backing_endpoints: Vec::new(),
+        stream_backing_host_endpoints: Vec::new(),
     };
     let bound: BTreeSet<(&str, &str)> = mesh_slice
         .service_waypoint_bound_services
@@ -2528,23 +2664,6 @@ fn materialize_service_waypoint_l7_routes(
         if !bound.contains(&(service.namespace.as_str(), service.name.as_str())) {
             continue;
         }
-        let backing: Vec<&crate::modes::mesh::config::Workload> = mesh_slice
-            .workloads
-            .iter()
-            .filter(|workload| {
-                !workload.remote_provenance
-                    && !crate::modes::mesh::multicluster::workload_is_remote(
-                        workload,
-                        multi_cluster,
-                    )
-                    && workload.attached_service_namespace() == service.namespace
-                    && workload.service_name == service.name
-                    && service
-                        .workloads
-                        .iter()
-                        .any(|reference| reference.spiffe_id == workload.spiffe_id)
-            })
-            .collect();
         let host_variants =
             mesh_service_host_variants(&service.name, &service.namespace, &runtime.cluster_domain);
         let hosts: Vec<String> = host_variants
@@ -2569,83 +2688,39 @@ fn materialize_service_waypoint_l7_routes(
                 .get(&service_port.port)
                 .copied()
                 .unwrap_or(service_port.protocol);
-            let mut targets: Vec<UpstreamTarget> = Vec::new();
-            let mut backing_endpoints: Vec<(std::net::IpAddr, u16)> = Vec::new();
-            for workload in &backing {
-                // A declared `targetPort` that does not resolve skips the
-                // workload rather than dialing the Service port.
-                let Some(app_port) = service_port.backend_port_for(&workload.ports) else {
-                    continue;
-                };
-                let port_name = service_port.name.as_deref();
-                let sidecar_backend = workload.mesh_transport
-                    == Some(crate::modes::mesh::config::WorkloadMeshTransport::SidecarMtls);
-                let tags = if workload.node_waypoint.is_some() {
-                    crate::service_discovery::mesh::mesh_node_waypoint_target_tags(
-                        service, workload, protocol, port_name,
-                    )
-                } else if secured && sidecar_backend {
-                    // A Ferrum Sidecar backend: SVID-mTLS HTTP/2 to its
-                    // inbound listener, presenting the Service authority and
-                    // port so the destination Sidecar routes the request onto
-                    // its own inbound table (Section 1.4).
-                    let mut tags = crate::service_discovery::mesh::mesh_sidecar_mtls_target_tags(
-                        service, workload, protocol, port_name,
-                    );
-                    if runtime.egress_mtls_port
-                        != crate::proxy::mesh_mtls_pool::ISTIO_SIDECAR_INBOUND_PORT
-                    {
-                        tags.insert(
-                            crate::proxy::mesh_mtls_pool::MESH_MTLS_PORT_TAG.to_string(),
-                            runtime.egress_mtls_port.to_string(),
-                        );
-                    }
-                    tags.insert(
-                        crate::proxy::mesh_mtls_pool::MESH_MTLS_AUTHORITY_HOST_TAG.to_string(),
-                        format!("{}.{}.svc", service.name, service.namespace),
-                    );
-                    tags.insert(
-                        crate::proxy::mesh_mtls_pool::MESH_MTLS_AUTHORITY_PORT_TAG.to_string(),
-                        service_port.port.to_string(),
-                    );
-                    tags
-                } else if secured {
-                    let mut tags = crate::service_discovery::mesh::mesh_hbone_target_tags(
-                        service, workload, protocol, port_name,
-                    );
-                    if runtime.egress_hbone_port != hbone::ISTIO_HBONE_PORT {
-                        tags.insert(
-                            crate::proxy::hbone_pool::HBONE_PORT_TAG.to_string(),
-                            runtime.egress_hbone_port.to_string(),
-                        );
-                    }
-                    tags
-                } else {
-                    crate::service_discovery::mesh::mesh_node_waypoint_plaintext_target_tags(
-                        service, workload, protocol, port_name,
-                    )
-                };
-                for address in &workload.addresses {
-                    if let Ok(ip) = address.parse::<std::net::IpAddr>() {
-                        backing_endpoints.push((ip.to_canonical(), app_port));
-                    }
-                    targets.push(UpstreamTarget {
-                        host: address.clone(),
-                        port: app_port,
-                        service_port_policy_key: Some(service_port.port),
-                        weight: 1,
-                        tags: tags.clone(),
-                        locality: workload.locality.clone(),
-                        path: None,
-                    });
-                }
-            }
+            let ServiceWaypointL7Targets {
+                targets,
+                mut backing_endpoints,
+                mut backing_host_endpoints,
+            } = build_service_waypoint_l7_targets(
+                runtime,
+                service,
+                service_port,
+                protocol,
+                &mesh_slice.workloads,
+                multi_cluster,
+            );
             if targets.is_empty() {
                 unreachable_ports += 1;
+                bindings.push(ServiceWaypointL7Binding {
+                    target: ServiceWaypointL7Target {
+                        namespace: service.namespace.clone(),
+                        service: service.name.clone(),
+                        service_port: service_port.port,
+                    },
+                    route_id: None,
+                    upstream_id: None,
+                    hosts: hosts.clone(),
+                    service_addresses: service_addresses.clone(),
+                    backing_endpoints: Vec::new(),
+                    backing_host_endpoints: Vec::new(),
+                });
                 continue;
             }
             backing_endpoints.sort();
             backing_endpoints.dedup();
+            backing_host_endpoints.sort();
+            backing_host_endpoints.dedup();
             let upstream_id = service_waypoint_l7_upstream_id(
                 &service.namespace,
                 &service.name,
@@ -2669,6 +2744,7 @@ fn materialize_service_waypoint_l7_routes(
                 now,
             );
             proxy.name = Some(format!("mesh service waypoint {route_id}"));
+            proxy.backend_port = service_port.port;
             proxy.allow_path_parameters = service.allow_path_parameters;
             match config.upstreams.iter_mut().find(|existing| {
                 existing.namespace == upstream.namespace && existing.id == upstream.id
@@ -2690,14 +2766,61 @@ fn materialize_service_waypoint_l7_routes(
                     service: service.name.clone(),
                     service_port: service_port.port,
                 },
-                route_id,
-                upstream_id,
+                route_id: Some(route_id),
+                upstream_id: Some(upstream_id),
                 hosts: hosts.clone(),
                 service_addresses: service_addresses.clone(),
                 backing_endpoints,
+                backing_host_endpoints,
             });
         }
+        // Record Service ClusterIPs/host aliases AND backing endpoints owned
+        // by TCP stream-family ports of bound Services (excluding UDP, which
+        // uses `connect-udp` rather than byte-stream HBONE CONNECT) so any
+        // `ip:port` or `hostname:port` shared between a bound HTTP Service and
+        // a bound TCP stream Service (even when the TCP Service has no
+        // backends) is refused as `Ambiguous` rather than misclassified as
+        // HTTP, while unambiguous stream-family ports stay on the L4 relay.
+        for service_port in service_tcp_stream_ports(service) {
+            for &address in &service_addresses {
+                inventory
+                    .stream_backing_endpoints
+                    .push((address, service_port.port));
+            }
+            for host in &hosts {
+                if !host.is_empty() {
+                    inventory
+                        .stream_backing_host_endpoints
+                        .push((host.clone(), service_port.port));
+                }
+            }
+            for workload in
+                matched_local_service_workloads_exact(service, &mesh_slice.workloads, multi_cluster)
+            {
+                let Some(app_port) = service_port.backend_port_for(&workload.ports) else {
+                    continue;
+                };
+                for raw_addr in &workload.addresses {
+                    if let Ok(ip) = raw_addr.parse::<std::net::IpAddr>() {
+                        inventory
+                            .stream_backing_endpoints
+                            .push((ip.to_canonical(), app_port));
+                    } else {
+                        let host = raw_addr.trim().trim_end_matches('.');
+                        if !host.is_empty() {
+                            inventory
+                                .stream_backing_host_endpoints
+                                .push((host.to_ascii_lowercase(), app_port));
+                        }
+                    }
+                }
+            }
+        }
     }
+    inventory.stream_backing_endpoints.sort();
+    inventory.stream_backing_endpoints.dedup();
+    inventory.stream_backing_host_endpoints.sort();
+    inventory.stream_backing_host_endpoints.dedup();
     if unreachable_ports > 0 {
         debug!(
             unreachable_ports,
@@ -4898,10 +5021,9 @@ fn decode_http_route_set(
             .iter()
             .map(|upstream| (upstream.namespace.as_str(), upstream.id.as_str())),
     )?;
-    // Issue #7499: cross-namespace destination authorizations and destination-only
-    // evidence apply only to Sidecar and NodeWaypoint slices. Reject them on
-    // ServiceWaypoint before preparation can strip matching workloads from
-    // ordinary routing or inbound relay views.
+    // Issues #7499, #7501: cross-namespace destination authorizations and
+    // destination-only evidence apply to Sidecar, NodeWaypoint and
+    // ServiceWaypoint slices.
     if (!set.authorized_cross_namespace_targets.is_empty()
         || !set.cross_namespace_destination_workloads.is_empty()
         || !set.cross_namespace_destination_policies.is_empty()
@@ -4910,7 +5032,7 @@ fn decode_http_route_set(
             .is_empty())
         && !matches!(
             runtime.topology,
-            MeshTopology::Sidecar | MeshTopology::NodeWaypoint
+            MeshTopology::Sidecar | MeshTopology::NodeWaypoint | MeshTopology::ServiceWaypoint
         )
     {
         return Err(anyhow::anyhow!(
@@ -4930,27 +5052,62 @@ fn decode_http_route_set(
             slice::MAX_HTTP_ROUTE_CROSS_NAMESPACE_TARGETS
         ));
     }
-    let mut seen_targets: HashSet<&slice::MeshHttpRouteCrossNamespaceTarget> = HashSet::new();
+    let mut seen_targets: HashSet<(&str, &str, &str, &str)> = HashSet::new();
+    let mut authorized_target_namespaces: HashSet<&str> = HashSet::new();
     for (index, target) in targets.iter().enumerate() {
-        let well_formed = [target.namespace.as_str(), target.name.as_str()]
+        let valid_names = [target.namespace.as_str(), target.name.as_str()]
             .iter()
             .all(|value| {
                 !value.is_empty()
                     && value.trim() == *value
                     && value.len() <= config::MAX_VIRTUAL_SERVICE_CROSS_NAMESPACE_TARGET_LEN
-            })
-            && target.namespace != slice.namespace
-            && proxies.iter().any(|proxy| proxy.id == target.proxy_id)
-            && seen_targets.insert(target);
+            });
+        let resolved_proxy_namespace = if !target.proxy_namespace.is_empty() {
+            let valid_ns = target.proxy_namespace.trim() == target.proxy_namespace
+                && target.proxy_namespace.len()
+                    <= config::MAX_VIRTUAL_SERVICE_CROSS_NAMESPACE_TARGET_LEN;
+            if valid_ns
+                && proxies.iter().any(|proxy| {
+                    proxy.namespace == target.proxy_namespace
+                        && proxy.id == target.proxy_id
+                        && target.namespace != proxy.namespace
+                })
+            {
+                Some(target.proxy_namespace.as_str())
+            } else {
+                None
+            }
+        } else {
+            // Legacy record without `proxy_namespace`: accept only when
+            // `proxy_id` resolves uniquely among the carried routes.
+            let mut matching = proxies.iter().filter(|proxy| proxy.id == target.proxy_id);
+            match (matching.next(), matching.next()) {
+                (Some(proxy), None) if target.namespace != proxy.namespace => {
+                    Some(proxy.namespace.as_str())
+                }
+                _ => None,
+            }
+        };
+        let well_formed = valid_names
+            && resolved_proxy_namespace.is_some_and(|proxy_ns| {
+                seen_targets.insert((
+                    proxy_ns,
+                    target.proxy_id.as_str(),
+                    target.namespace.as_str(),
+                    target.name.as_str(),
+                ))
+            });
         if !well_formed {
             return Err(anyhow::anyhow!(
                 "Mesh slice HTTP route cross-namespace target {index} is malformed"
             ));
         }
+        authorized_target_namespaces.insert(target.namespace.as_str());
     }
     // Review F3 (round 5): the records the control plane added only for those
-    // destinations, each once, never of this slice's own namespace. A
-    // well-formed entry only ever REMOVES records from ordinary routing.
+    // destinations, each once. On Sidecar/NodeWaypoint never of this slice's
+    // own namespace; on ServiceWaypoint any namespace of an authorized target.
+    // A well-formed entry only ever REMOVES records from ordinary routing.
     let destination_workloads = &set.cross_namespace_destination_workloads;
     if destination_workloads.len() > slice::MAX_HTTP_ROUTE_CROSS_NAMESPACE_DESTINATION_WORKLOADS {
         return Err(anyhow::anyhow!(
@@ -4961,10 +5118,27 @@ fn decode_http_route_set(
     let mut seen_destination_workloads: HashSet<&slice::MeshHttpRouteDestinationWorkload> =
         HashSet::new();
     for (index, entry) in destination_workloads.iter().enumerate() {
+        let attached_ns = if entry.service_namespace.is_empty() {
+            entry.namespace.as_str()
+        } else {
+            entry.service_namespace.as_str()
+        };
+        let namespace_allowed = if runtime.topology == MeshTopology::ServiceWaypoint {
+            authorized_target_namespaces.contains(attached_ns)
+                && (entry.namespace == attached_ns || entry.namespace == slice.namespace)
+                && (entry.service_namespace.is_empty() || !entry.service_name.is_empty())
+        } else {
+            entry.service_namespace.is_empty() && entry.namespace != slice.namespace
+        };
         let well_formed = !entry.namespace.is_empty()
             && entry.namespace.trim() == entry.namespace
             && entry.namespace.len() <= config::MAX_VIRTUAL_SERVICE_CROSS_NAMESPACE_TARGET_LEN
-            && entry.namespace != slice.namespace
+            && entry.service_name.trim() == entry.service_name
+            && entry.service_name.len() <= config::MAX_VIRTUAL_SERVICE_CROSS_NAMESPACE_TARGET_LEN
+            && entry.service_namespace.trim() == entry.service_namespace
+            && entry.service_namespace.len()
+                <= config::MAX_VIRTUAL_SERVICE_CROSS_NAMESPACE_TARGET_LEN
+            && namespace_allowed
             && crate::identity::spiffe::SpiffeId::new(&entry.spiffe_id).is_ok()
             && seen_destination_workloads.insert(entry);
         if !well_formed {
@@ -4975,9 +5149,10 @@ fn decode_http_route_set(
     }
     // The AuthorizationPolicies and RequestAuthentications carried only for
     // those destinations: each once, never of this slice's own namespace
-    // (unless owned by the mesh root namespace). An optional `record_index`
-    // pins the exact appended record so a colliding ordinary record with the
-    // same `(namespace, name)` remains visible to the ordinary census.
+    // (unless owned by the mesh root namespace or an authorized ServiceWaypoint
+    // target namespace). An optional `record_index` pins the exact appended
+    // record so a colliding ordinary record with the same `(namespace, name)`
+    // remains visible to the ordinary census.
     for (label, entries, is_policy) in [
         ("policy", &set.cross_namespace_destination_policies, true),
         (
@@ -5005,6 +5180,11 @@ fn decode_http_route_set(
                     .get(record_index)
                     .is_some_and(|r| r.namespace == entry.namespace && r.name == entry.name),
             };
+            let namespace_allowed = entry.namespace != slice.namespace
+                || (!slice.istio_root_namespace.is_empty()
+                    && entry.namespace == slice.istio_root_namespace)
+                || (runtime.topology == MeshTopology::ServiceWaypoint
+                    && authorized_target_namespaces.contains(entry.namespace.as_str()));
             let well_formed = [entry.namespace.as_str(), entry.name.as_str()]
                 .iter()
                 .all(|value| {
@@ -5012,9 +5192,7 @@ fn decode_http_route_set(
                         && value.trim() == *value
                         && value.len() <= config::MAX_VIRTUAL_SERVICE_CROSS_NAMESPACE_TARGET_LEN
                 })
-                && (entry.namespace != slice.namespace
-                    || (!slice.istio_root_namespace.is_empty()
-                        && entry.namespace == slice.istio_root_namespace))
+                && namespace_allowed
                 && record_matches
                 && seen.insert(entry);
             if !well_formed {
@@ -5750,20 +5928,39 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
     // name the destination Service, so per-route authorization and
     // RequestAuthentication scoping resolve the destination namespace's set.
     let cross_namespace_routing = runtime.topology.serves_virtual_service_http_routes();
-    let authorized_targets: HashSet<(&str, &str, &str)> = mesh_slice
+    let authorized_targets: HashSet<(String, &str, &str, &str)> = mesh_slice
         .http_routes
         .authorized_cross_namespace_targets
         .iter()
-        .map(|target| {
-            (
+        .filter_map(|target| {
+            let proxy_ns = if !target.proxy_namespace.is_empty() {
+                Some(target.proxy_namespace.clone())
+            } else {
+                let mut matching = config.proxies.iter().filter(|proxy| {
+                    config::is_virtual_service_http_route_proxy_id(&proxy.id)
+                        && proxy.id == target.proxy_id
+                });
+                match (matching.next(), matching.next()) {
+                    (Some(proxy), None) => Some(proxy.namespace.clone()),
+                    _ => None,
+                }
+            }?;
+            Some((
+                proxy_ns,
                 target.proxy_id.as_str(),
                 target.namespace.as_str(),
                 target.name.as_str(),
-            )
+            ))
         })
         .collect();
-    let route_authorizes = |proxy_id: &str, namespace: &str, name: &str| {
-        cross_namespace_routing && authorized_targets.contains(&(proxy_id, namespace, name))
+    let route_authorizes = |route_namespace: &str, proxy_id: &str, namespace: &str, name: &str| {
+        cross_namespace_routing
+            && authorized_targets.contains(&(
+                route_namespace.to_string(),
+                proxy_id,
+                namespace,
+                name,
+            ))
     };
     // The cross-namespace destination source upstream of each authorized
     // `(route namespace, Service, port)`, materialized now from the Service's
@@ -5798,6 +5995,32 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
     // Destinations (direct, rule, or split leg) in another namespace that are
     // not authorized for their route.
     let mut cross_namespace_refused = 0usize;
+
+    // Whether a Service port's materialized upstream (or cross-namespace
+    // destination source) dials any backing workload over Sidecar mTLS (the
+    // transport that routes by `:authority`).
+    let service_upstream_dials_sidecar_mtls =
+        |config: &GatewayConfig,
+         route_namespace: &str,
+         service_namespace: &str,
+         name: &str,
+         port: u16| {
+            let upstream_id = if service_namespace != route_namespace {
+                cross_namespace_source(config, service_namespace, name, port)
+            } else {
+                service_upstream(config, service_namespace, name, port)
+            };
+            upstream_id.is_some_and(|id| {
+                config.upstreams.iter().any(|upstream| {
+                    upstream.namespace == service_namespace
+                        && upstream.id == id
+                        && upstream
+                            .targets
+                            .iter()
+                            .any(crate::proxy::mesh_mtls_pool::target_mesh_mtls_enabled)
+                })
+            })
+        };
 
     // 1. Weighted splits. Each leg is resolved to its dial targets first, then
     // ONE scale is applied to every leg (external legs included) so the
@@ -5879,7 +6102,12 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                             .is_some_and(|routes| {
                                 !routes.is_empty()
                                     && routes.iter().all(|route| {
-                                        route_authorizes(route, &service_namespace, &service_name)
+                                        route_authorizes(
+                                            &namespace,
+                                            route,
+                                            &service_namespace,
+                                            &service_name,
+                                        )
                                     })
                             })
                     {
@@ -6021,7 +6249,13 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                 partial_unavailable_splits.insert((namespace.clone(), id.clone()), pct);
             }
         }
-        if governed_by_destination_rule {
+        // A ServiceWaypoint (issue #7501) dispatches EVERY split leg by leg:
+        // its inner requests are authorized per destination, so each leg
+        // must be judged on its own Service's policies and port. A flattened
+        // split would be authorized as one merged destination, where a DENY
+        // scoped to one leg's Service refuses every leg and a port-specific
+        // rule has no single port to read.
+        if governed_by_destination_rule || service_waypoint {
             let first_external = external_targets.first().cloned();
             match weighted_split_legs(config, split, service_legs, external_targets) {
                 Some((split_legs, residuals)) => {
@@ -6093,6 +6327,9 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
     let mut local_inbound_route_conflicts = 0usize;
     // Sidecar `rewrite.authority` that does not name the selected destination.
     let mut authority_rewrite_refused = 0usize;
+    // Direct backends naming an unmodeled Service or one without a materialized
+    // upstream on this topology.
+    let mut unmodeled_service_refused = 0usize;
     // Routes that answer every request with the translator's unconditional
     // `request_termination` 404 while naming a refused split: they never
     // dial it, so they keep serving their 404 with the split detached.
@@ -6183,7 +6420,10 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                         }
                         candidates.insert(format!("{backend_host}|{backend_port}"));
                     }
-                    CarriedRouteHost::UnmodeledService => keep = false,
+                    CarriedRouteHost::UnmodeledService => {
+                        unmodeled_service_refused += 1;
+                        keep = false;
+                    }
                     // A Service upstream lives in its own namespace while the
                     // route and its references resolve in the route's
                     // (`validate_upstream_references` stays namespace-local).
@@ -6202,6 +6442,7 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                         ) {
                             Some(source_id)
                                 if route_authorizes(
+                                    &namespace,
                                     &proxy_id,
                                     &service_namespace,
                                     &service_name,
@@ -6236,7 +6477,10 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                                 candidates.insert(id.clone());
                                 proxy_upstream = Some(id);
                             }
-                            None => keep = false,
+                            None => {
+                                unmodeled_service_refused += 1;
+                                keep = false;
+                            }
                         }
                     }
                 }
@@ -6274,8 +6518,11 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                 };
                 // Sidecar: an explicit `rewrite.authority` is forwarded as the
                 // `:authority` the destination Sidecar routes by, so it must
-                // name the selected destination Service (checked below).
-                let rewrite_authority = sidecar
+                // name the selected destination Service (checked below). A
+                // ServiceWaypoint (issue #7501) applies the same rule to a
+                // destination it dials over Sidecar mTLS; one it dials over
+                // HBONE forwards the rewritten `Host` to the application.
+                let rewrite_authority = (sidecar || service_waypoint)
                     .then(|| {
                         rule.get("rewrite")
                             .and_then(|rewrite| rewrite.get("authority"))
@@ -6360,13 +6607,26 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                     CarriedRouteHost::UnmodeledService => keep = false,
                     CarriedRouteHost::Service(service_namespace, service_name)
                         if service_namespace != namespace
-                            && !route_authorizes(&proxy_id, &service_namespace, &service_name) =>
+                            && !route_authorizes(
+                                &namespace,
+                                &proxy_id,
+                                &service_namespace,
+                                &service_name,
+                            ) =>
                     {
                         cross_namespace_refused += 1;
                         keep = false;
                     }
                     CarriedRouteHost::Service(service_namespace, service_name) => {
                         if let Some(authority) = rewrite_authority
+                            && (sidecar
+                                || service_upstream_dials_sidecar_mtls(
+                                    config,
+                                    &namespace,
+                                    &service_namespace,
+                                    &service_name,
+                                    port,
+                                ))
                             && !authority_names_service(
                                 authority,
                                 &service_namespace,
@@ -6391,8 +6651,8 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                         match dialed {
                             // An authorized destination in another namespace
                             // (checked above) is bound to its route-namespace
-                            // clone, tag-free when a Sidecar forwards an
-                            // admitted `rewrite.authority` verbatim.
+                            // clone, tag-free when a Sidecar or ServiceWaypoint
+                            // forwards an admitted `rewrite.authority` verbatim.
                             Some(id) if service_namespace != namespace => {
                                 let clone_id = register_cross_namespace_destination_clone(
                                     &mut cross_namespace_clones,
@@ -6407,6 +6667,30 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                                 rule_rewrites.push((plugin_index, rule_index, clone_id));
                             }
                             Some(id) => {
+                                // ServiceWaypoint (issue #7501): an admitted
+                                // authority rewrite to a Service reached over
+                                // Sidecar mTLS dials a tag-free clone of its
+                                // upstream (created after DestinationRules,
+                                // `clone_service_waypoint_authority_rewrite_upstreams`),
+                                // so the rewritten authority is forwarded
+                                // instead of the stamped Service authority.
+                                let id = if service_waypoint
+                                    && rewrite_authority.is_some()
+                                    && service_upstream_dials_sidecar_mtls(
+                                        config,
+                                        &namespace,
+                                        &service_namespace,
+                                        &service_name,
+                                        port,
+                                    ) {
+                                    service_waypoint_l7::service_waypoint_l7_rewrite_upstream_id(
+                                        &service_namespace,
+                                        &service_name,
+                                        port,
+                                    )
+                                } else {
+                                    id
+                                };
                                 candidates.insert(id.clone());
                                 rule_rewrites.push((plugin_index, rule_index, id));
                             }
@@ -6602,9 +6886,34 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
             }
         }
     }
+    if runtime.topology == MeshTopology::ServiceWaypoint {
+        // Issue #7501: the ServiceWaypoint refusal family counts each refusal
+        // this preparation made (a refused route is refused again on every
+        // slice apply until its configuration changes).
+        use crate::proxy::service_waypoint_l7_proxy::{
+            ServiceWaypointRouteRefusal, record_route_refusals,
+        };
+        record_route_refusals(
+            ServiceWaypointRouteRefusal::CrossNamespaceRefused,
+            cross_namespace_refused as u64,
+        );
+        record_route_refusals(
+            ServiceWaypointRouteRefusal::UnmodeledService,
+            unmodeled_service_refused as u64,
+        );
+        record_route_refusals(
+            ServiceWaypointRouteRefusal::AuthorityRewriteRefused,
+            authority_rewrite_refused as u64,
+        );
+        record_route_refusals(
+            ServiceWaypointRouteRefusal::UnrepresentableSplit,
+            (unrepresentable_splits + oversized_weighted_routes) as u64,
+        );
+    }
     if !dropped.is_empty() {
         warn!(
             routes = dropped.len(),
+            unmodeled_service_refused,
             unrepresentable_weighted_splits = unrepresentable_splits,
             oversized_weighted_routes,
             tls_origination_refused,
@@ -6766,8 +7075,10 @@ fn embed_cross_namespace_destination_workloads_in_authz(
     destination_workloads: &[config::Workload],
     destination_policies: &[slice::MeshHttpRouteDestinationPolicy],
 ) {
-    if runtime.topology != MeshTopology::NodeWaypoint
-        || (destination_workloads.is_empty() && destination_policies.is_empty())
+    if !matches!(
+        runtime.topology,
+        MeshTopology::NodeWaypoint | MeshTopology::ServiceWaypoint
+    ) || (destination_workloads.is_empty() && destination_policies.is_empty())
     {
         return;
     }
@@ -6811,29 +7122,71 @@ fn embed_cross_namespace_destination_workloads_in_authz(
     }
 }
 
-/// The `(namespace, SPIFFE id)` keys of the workload records the control
-/// plane added to a slice only for authorized cross-namespace route
-/// destinations (`MeshHttpRouteSet::cross_namespace_destination_workloads`,
-/// issue #7499).
-fn cross_namespace_destination_workload_keys(mesh_slice: &MeshSlice) -> HashSet<(&str, &str)> {
-    mesh_slice
-        .http_routes
-        .cross_namespace_destination_workloads
-        .iter()
-        .map(|key| (key.namespace.as_str(), key.spiffe_id.as_str()))
-        .collect()
+/// The keys of the workload records the control plane added to a slice only
+/// for authorized cross-namespace route destinations
+/// (`MeshHttpRouteSet::cross_namespace_destination_workloads`, issues #7499,
+/// #7501). Scoped by `(namespace, service_name, SPIFFE id)` when `service_name`
+/// is present so a bound workload sharing a SPIFFE identity with a grant-only
+/// Service is never removed from ordinary routing; legacy entries without
+/// `service_name` match `(namespace, SPIFFE id)`.
+struct CrossNamespaceDestinationWorkloadKeys<'a> {
+    by_service: HashSet<(&'a str, &'a str, &'a str, &'a str)>,
+    legacy: HashSet<(&'a str, &'a str)>,
+}
+
+impl CrossNamespaceDestinationWorkloadKeys<'_> {
+    fn is_empty(&self) -> bool {
+        self.by_service.is_empty() && self.legacy.is_empty()
+    }
+}
+
+fn cross_namespace_destination_workload_keys(
+    mesh_slice: &MeshSlice,
+) -> CrossNamespaceDestinationWorkloadKeys<'_> {
+    let mut by_service = HashSet::new();
+    let mut legacy = HashSet::new();
+    for key in &mesh_slice.http_routes.cross_namespace_destination_workloads {
+        if key.service_name.is_empty() {
+            legacy.insert((key.namespace.as_str(), key.spiffe_id.as_str()));
+        } else {
+            let attached_ns = if key.service_namespace.is_empty() {
+                key.namespace.as_str()
+            } else {
+                key.service_namespace.as_str()
+            };
+            by_service.insert((
+                key.namespace.as_str(),
+                attached_ns,
+                key.service_name.as_str(),
+                key.spiffe_id.as_str(),
+            ));
+        }
+    }
+    CrossNamespaceDestinationWorkloadKeys { by_service, legacy }
 }
 
 /// Whether `workload` is one of the records the control plane added only for
-/// authorized cross-namespace route destinations (issue #7499). A record the
-/// data plane merged from a multicluster poller (`remote_provenance`) is
-/// never one, whatever identity it shares (review F3, round 5).
+/// authorized cross-namespace route destinations (issue #7499, #7501). A record
+/// the data plane merged from a multicluster poller (`remote_provenance`) is
+/// never one, whatever identity it shares (review F3, round 5). Disambiguated
+/// by `(namespace, attached_service_namespace, service_name, SPIFFE id)` so an
+/// ordinary bound workload never collides with a grant-only record even when
+/// sharing namespace, Service name, and SPIFFE ID.
 fn is_cross_namespace_destination_record(
-    keys: &HashSet<(&str, &str)>,
+    keys: &CrossNamespaceDestinationWorkloadKeys<'_>,
     workload: &config::Workload,
 ) -> bool {
+    let attached_ns = workload.attached_service_namespace();
     !workload.remote_provenance
-        && keys.contains(&(workload.namespace.as_str(), workload.spiffe_id.as_str()))
+        && (keys.by_service.contains(&(
+            workload.namespace.as_str(),
+            attached_ns,
+            workload.service_name.as_str(),
+            workload.spiffe_id.as_str(),
+        )) || (attached_ns == workload.namespace
+            && keys
+                .legacy
+                .contains(&(workload.namespace.as_str(), workload.spiffe_id.as_str()))))
 }
 
 /// Split the workloads the control plane added to a slice only for an
@@ -6846,12 +7199,14 @@ fn is_cross_namespace_destination_record(
 /// grant: a subscriber-namespace `WorkloadEntry` attached to the Service, a
 /// record the ordinary view already held, a multicluster endpoint merged on
 /// this data plane. The listed records back the authorized routes only: those
-/// of an authorized target Service (own namespace, attached in it) are
+/// of an authorized target Service (own namespace, or for ServiceWaypoint also
+/// waypoint-namespace WorkloadEntries attached to that target Service) are
 /// returned apart, and none stays in the routing slice (every ordinary
 /// materializer's input). A listed record no authorization names backs
 /// nothing at all. `None` when the slice lists no such record present here.
 fn split_cross_namespace_destination_workloads(
     mesh_slice: &MeshSlice,
+    service_waypoint: bool,
 ) -> Option<(MeshSlice, Vec<config::Workload>)> {
     let keys = cross_namespace_destination_workload_keys(mesh_slice);
     if keys.is_empty()
@@ -6866,17 +7221,22 @@ fn split_cross_namespace_destination_workloads(
         .http_routes
         .authorized_cross_namespace_targets
         .iter()
-        .filter(|target| target.namespace != mesh_slice.namespace)
+        .filter(|target| service_waypoint || target.namespace != mesh_slice.namespace)
         .map(|target| (target.namespace.as_str(), target.name.as_str()))
         .collect();
     let mut routing = Vec::with_capacity(mesh_slice.workloads.len());
     let mut destination = Vec::new();
     for workload in &mesh_slice.workloads {
+        let attached_ns = workload.attached_service_namespace();
         if !is_cross_namespace_destination_record(&keys, workload) {
             routing.push(workload.clone());
-        } else if workload.namespace != mesh_slice.namespace
-            && workload.attached_service_namespace() == workload.namespace
-            && targets.contains(&(workload.namespace.as_str(), workload.service_name.as_str()))
+        } else if (service_waypoint
+            && (workload.namespace == attached_ns || workload.namespace == mesh_slice.namespace)
+            && targets.contains(&(attached_ns, workload.service_name.as_str())))
+            || (!service_waypoint
+                && workload.namespace != mesh_slice.namespace
+                && attached_ns == workload.namespace
+                && targets.contains(&(workload.namespace.as_str(), workload.service_name.as_str())))
         {
             destination.push(workload.clone());
         }
@@ -6943,11 +7303,12 @@ fn materialize_cross_namespace_destination_sources(
     mesh_slice: &MeshSlice,
     destination_workloads: &[config::Workload],
 ) {
-    let transport = match runtime.topology {
-        MeshTopology::NodeWaypoint => MeshEgressTransport::NodeWaypointCapturedService,
-        MeshTopology::Sidecar => MeshEgressTransport::SidecarMtls,
-        _ => return,
-    };
+    if !matches!(
+        runtime.topology,
+        MeshTopology::NodeWaypoint | MeshTopology::Sidecar | MeshTopology::ServiceWaypoint
+    ) {
+        return;
+    }
     let specs = cross_namespace_destination_source_specs(mesh_slice);
     if specs.is_empty() {
         return;
@@ -6965,16 +7326,52 @@ fn materialize_cross_namespace_destination_sources(
             .get(&service_port.port)
             .copied()
             .unwrap_or(service_port.protocol);
-        let targets = build_outbound_mesh_targets(
-            transport,
-            runtime,
-            service,
-            service_port,
-            protocol,
-            &workloads,
-            mesh_slice.multi_cluster.as_ref(),
-            service_http_family_ports(service).len() > 1,
-        );
+        let targets = match runtime.topology {
+            MeshTopology::ServiceWaypoint => {
+                // When a bound Service also serves as a cross-namespace grant
+                // destination, its ordinary inventory keeps all bound backends
+                // (including third-namespace WorkloadEntries), while the
+                // granted route itself dials only target-namespace or
+                // waypoint-namespace workloads.
+                let granted_workloads: Vec<config::Workload> = workloads
+                    .iter()
+                    .filter(|w| {
+                        w.namespace == service.namespace || w.namespace == mesh_slice.namespace
+                    })
+                    .cloned()
+                    .collect();
+                build_service_waypoint_l7_targets(
+                    runtime,
+                    service,
+                    service_port,
+                    protocol,
+                    &granted_workloads,
+                    mesh_slice.multi_cluster.as_ref(),
+                )
+                .targets
+            }
+            MeshTopology::NodeWaypoint => build_outbound_mesh_targets(
+                MeshEgressTransport::NodeWaypointCapturedService,
+                runtime,
+                service,
+                service_port,
+                protocol,
+                &workloads,
+                mesh_slice.multi_cluster.as_ref(),
+                service_http_family_ports(service).len() > 1,
+            ),
+            MeshTopology::Sidecar => build_outbound_mesh_targets(
+                MeshEgressTransport::SidecarMtls,
+                runtime,
+                service,
+                service_port,
+                protocol,
+                &workloads,
+                mesh_slice.multi_cluster.as_ref(),
+                service_http_family_ports(service).len() > 1,
+            ),
+            _ => continue,
+        };
         if targets.is_empty() {
             continue;
         }
@@ -7200,6 +7597,7 @@ fn materialize_cross_namespace_destination_clones(
     clones: &[CrossNamespaceDestinationClone],
 ) {
     let sidecar = runtime.topology == MeshTopology::Sidecar;
+    let service_waypoint = runtime.topology == MeshTopology::ServiceWaypoint;
     for spec in clones {
         let source = config
             .upstreams
@@ -7256,6 +7654,13 @@ fn materialize_cross_namespace_destination_clones(
                     spec.service_port,
                     spec.stamp_host,
                 );
+            } else if service_waypoint && !spec.stamp_host {
+                target
+                    .tags
+                    .remove(crate::proxy::mesh_mtls_pool::MESH_MTLS_AUTHORITY_HOST_TAG);
+                target
+                    .tags
+                    .remove(crate::proxy::mesh_mtls_pool::MESH_MTLS_AUTHORITY_PORT_TAG);
             }
         }
         match config.upstreams.iter_mut().find(|upstream| {
@@ -7662,6 +8067,91 @@ fn clone_sidecar_carried_destination_upstreams(
     }
 }
 
+/// Create the tag-free clones of ServiceWaypoint bound-Service upstreams that
+/// authority-rewriting carried rules dial (issue #7501), after
+/// DestinationRules and locality, so each clone carries the same projected
+/// policy as the upstream it copies.
+///
+/// A ServiceWaypoint's Sidecar targets permanently carry the destination
+/// Service authority (`MESH_MTLS_AUTHORITY_HOST_TAG` / `_PORT_TAG`), which
+/// Sidecar dispatch presents in place of the request's own authority, so the
+/// destination Sidecar routes ordinary requests onto its inbound table. A rule
+/// with `rewrite.authority` must forward the rewritten authority instead: the
+/// binding admits it only when the rewrite names the selected Service in a
+/// form its Sidecar routes, and points the rule at
+/// [`service_waypoint_l7::service_waypoint_l7_rewrite_upstream_id`]. That
+/// clone has the same targets with no authority tags, and the Service
+/// upstream's admission identity, so the destination's request lanes are
+/// shared. Plain destinations and HBONE-only upstreams are left unchanged.
+/// Identities are read forward from the generation's bindings, never parsed
+/// from ids.
+fn clone_service_waypoint_authority_rewrite_upstreams(
+    config: &mut GatewayConfig,
+    bindings: &[service_waypoint_l7::ServiceWaypointL7Binding],
+) {
+    let referenced: HashSet<(String, String)> = config
+        .plugin_configs
+        .iter()
+        .filter(|plugin| plugin.plugin_name == "mesh_route_dispatch")
+        .flat_map(|plugin| {
+            plugin
+                .config
+                .get("rules")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|rule| {
+                    rule.get("destination")
+                        .and_then(|destination| destination.get("upstream_id"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .map(|id| (plugin.namespace.clone(), id.to_string()))
+        })
+        .collect();
+    for binding in bindings {
+        let Some(upstream_id) = binding.upstream_id.as_deref() else {
+            continue;
+        };
+        let clone_id = service_waypoint_l7::service_waypoint_l7_rewrite_upstream_id(
+            &binding.target.namespace,
+            &binding.target.service,
+            binding.target.service_port,
+        );
+        let namespace = &binding.target.namespace;
+        if !referenced.contains(&(namespace.clone(), clone_id.clone()))
+            || config
+                .upstreams
+                .iter()
+                .any(|upstream| &upstream.namespace == namespace && upstream.id == clone_id)
+        {
+            continue;
+        }
+        let Some(service_upstream) = config
+            .upstreams
+            .iter()
+            .find(|upstream| &upstream.namespace == namespace && upstream.id == upstream_id)
+        else {
+            continue;
+        };
+        let mut clone = service_upstream.clone();
+        clone.id = clone_id.clone();
+        clone.name = Some(clone_id);
+        clone.admission_upstream_id = Some(crate::config::types::AdmissionUpstreamRef {
+            namespace: namespace.clone(),
+            id: upstream_id.to_string(),
+        });
+        for target in &mut clone.targets {
+            target
+                .tags
+                .remove(crate::proxy::mesh_mtls_pool::MESH_MTLS_AUTHORITY_HOST_TAG);
+            target
+                .tags
+                .remove(crate::proxy::mesh_mtls_pool::MESH_MTLS_AUTHORITY_PORT_TAG);
+        }
+        config.upstreams.push(clone);
+    }
+}
+
 /// Resolve `match.source_namespace` on the carried VirtualService routes a
 /// Sidecar serves (issue #7423).
 ///
@@ -7936,7 +8426,13 @@ fn thread_node_waypoint_route_branches_to_authz(
     config: &mut GatewayConfig,
     runtime: &MeshRuntimeConfig,
 ) {
-    if runtime.topology != MeshTopology::NodeWaypoint {
+    // A ServiceWaypoint terminates the bound Services' carried routes at L7
+    // inside its HBONE tunnels (issue #7501) and judges every branch and leg
+    // on its own destination exactly as a NodeWaypoint does.
+    if !matches!(
+        runtime.topology,
+        MeshTopology::NodeWaypoint | MeshTopology::ServiceWaypoint
+    ) {
         return;
     }
     let route_dispatch_rules: HashMap<(&str, &str), &serde_json::Value> = config
@@ -8973,18 +9469,43 @@ pub(crate) fn matched_local_service_workloads<'a>(
     workloads: &'a [crate::modes::mesh::config::Workload],
     multi_cluster: Option<&crate::modes::mesh::config::MultiClusterConfig>,
 ) -> Vec<&'a crate::modes::mesh::config::Workload> {
+    matched_local_service_workloads_inner(service, workloads, multi_cluster, false)
+}
+
+/// ServiceWaypoint variant of [`matched_local_service_workloads`] requiring
+/// exact Service attachment (`workload.service_name == service.name` and
+/// `!workload.remote_provenance`), never falling back to a workload attached to
+/// another Service when an unbacked Service carries a stale `WorkloadRef`.
+/// Shared by `build_service_waypoint_l7_targets`, `AuthorizationPolicy`
+/// destination scoping, and `RequestAuthentication` destination scoping.
+pub(crate) fn matched_local_service_workloads_exact<'a>(
+    service: &crate::modes::mesh::config::MeshService,
+    workloads: &'a [crate::modes::mesh::config::Workload],
+    multi_cluster: Option<&crate::modes::mesh::config::MultiClusterConfig>,
+) -> Vec<&'a crate::modes::mesh::config::Workload> {
+    matched_local_service_workloads_inner(service, workloads, multi_cluster, true)
+}
+
+fn matched_local_service_workloads_inner<'a>(
+    service: &crate::modes::mesh::config::MeshService,
+    workloads: &'a [crate::modes::mesh::config::Workload],
+    multi_cluster: Option<&crate::modes::mesh::config::MultiClusterConfig>,
+    exact_service_attachment: bool,
+) -> Vec<&'a crate::modes::mesh::config::Workload> {
     let mut matched = Vec::new();
     let mut used_workload_indices = std::collections::HashSet::new();
 
     for workload_ref in &service.workloads {
-        let has_matching_service_metadata = workloads.iter().any(|workload| {
-            workload.spiffe_id == workload_ref.spiffe_id
-                && workload.attached_service_namespace() == service.namespace
-                && workload.service_name == service.name
-        });
+        let has_matching_service_metadata = exact_service_attachment
+            || workloads.iter().any(|workload| {
+                workload.spiffe_id == workload_ref.spiffe_id
+                    && workload.attached_service_namespace() == service.namespace
+                    && workload.service_name == service.name
+            });
         let Some((workload_index, workload)) =
             workloads.iter().enumerate().find(|(idx, workload)| {
                 !used_workload_indices.contains(idx)
+                    && (!exact_service_attachment || !workload.remote_provenance)
                     && workload.spiffe_id == workload_ref.spiffe_id
                     && workload.attached_service_namespace() == service.namespace
                     && (workload.service_name == service.name || !has_matching_service_metadata)
@@ -9662,10 +10183,13 @@ pub(crate) fn mesh_route_admitted_for_direction(
     }
     // A ServiceWaypoint default L7 Service route (issue #7500) is served only
     // through its bound Service's route partition, after HTTP termination
-    // inside an admitted HBONE tunnel (issue #7501). No listener's shared
-    // route lookup may serve it: on the `:15008` listener a direct request
-    // would otherwise reach the bound Service's workloads outside the
-    // CONNECT admission path.
+    // inside an admitted HBONE tunnel (issue #7501,
+    // `ServiceWaypointL7RoutePartition::resolve`), which never consults this
+    // predicate. No listener's shared route lookup may serve it: on the
+    // `:15008` listener a direct request would otherwise reach the bound
+    // Service's workloads outside the CONNECT admission path. The same holds
+    // for carried `istio-vs-*` routes below: the partition serves them inside
+    // a tunnel, and every direct inbound listener keeps refusing them.
     if service_waypoint_l7::is_service_waypoint_l7_route_id(id) {
         return false;
     }
@@ -14590,6 +15114,26 @@ fn mesh_outbound_route_proxy(
     }
 }
 
+/// Policy-only proxy carrier for an unbacked ServiceWaypoint bound Service HTTP
+/// port (never added to `GatewayConfig::proxies` and never dispatched): carries
+/// the bound Service identity for PeerAuthentication posture checks and tunnel
+/// idle-timeout resolution when the Service has no backing workloads.
+pub(crate) fn service_waypoint_unbacked_policy_proxy(
+    target: &service_waypoint_l7::ServiceWaypointL7Target,
+) -> Proxy {
+    let route_id = service_waypoint_l7::service_waypoint_l7_route_id(
+        &target.namespace,
+        &target.service,
+        target.service_port,
+    );
+    let now = crate::time_compat::UtcTimestamp::now();
+    let mut proxy = mesh_outbound_route_proxy(&route_id, Vec::new(), &target.namespace, "", now);
+    proxy.name = Some(format!("mesh service waypoint {route_id}"));
+    proxy.backend_port = target.service_port;
+    proxy.upstream_id = None;
+    proxy
+}
+
 fn mesh_outbound_http_bywl_route_proxy(
     spec: &MeshHttpBywlUpstreamSpec<'_>,
     now: crate::time_compat::UtcTimestamp,
@@ -18804,7 +19348,13 @@ fn inject_mesh_global_plugins(
     {
         embedded.remove("http_routes");
     }
-    if runtime.topology == MeshTopology::NodeWaypoint {
+    // Both waypoints serve carried VirtualService routes (NodeWaypoint since
+    // #7233, ServiceWaypoint since #7501), so both resolve route upstreams to
+    // destination workloads.
+    if matches!(
+        runtime.topology,
+        MeshTopology::NodeWaypoint | MeshTopology::ServiceWaypoint
+    ) {
         mesh_authz_config["cluster_domains"] =
             serde_json::json!(node_waypoint_authz_cluster_domains(&runtime.cluster_domain));
         mesh_authz_config["node_waypoint_route_upstreams"] =
@@ -19158,7 +19708,10 @@ fn refresh_mesh_outbound_enforcement(
         // The workloads added only for authorized cross-namespace route
         // destinations (issue #7499) are not routing inventory, so they admit
         // no stream destination either (as for the HTTP-family registry).
-        let routing_split = split_cross_namespace_destination_workloads(slice);
+        let routing_split = split_cross_namespace_destination_workloads(
+            slice,
+            runtime.topology == MeshTopology::ServiceWaypoint,
+        );
         let slice = routing_split
             .as_ref()
             .map_or(slice, |(routing_slice, _)| routing_slice);
@@ -19520,8 +20073,14 @@ fn scope_request_auth_to_node_waypoint_destinations(
                 .starts_with(MESH_REQUEST_AUTH_DESTINATION_PLUGIN_ID_PREFIX)
         });
     }
-    if runtime.topology != MeshTopology::NodeWaypoint
-        || mesh_slice.request_authentications.is_empty()
+    // ServiceWaypoint (issue #7501): the bound Services' default L7 routes and
+    // carried routes are terminated at L7 inside the HBONE tunnel, so their
+    // JWTs are validated against the DESTINATION's resources exactly like a
+    // NodeWaypoint's routes.
+    if !matches!(
+        runtime.topology,
+        MeshTopology::NodeWaypoint | MeshTopology::ServiceWaypoint
+    ) || mesh_slice.request_authentications.is_empty()
     {
         return Vec::new();
     }
@@ -19605,13 +20164,30 @@ fn scope_request_auth_to_node_waypoint_destinations(
                 resources[index].name.as_str(),
             ))
     });
-    let authorized_cross_namespace_routes: HashSet<&str> = mesh_slice
+    let authorized_cross_namespace_routes: HashSet<(String, &str)> = mesh_slice
         .http_routes
         .authorized_cross_namespace_targets
         .iter()
-        .map(|target| target.proxy_id.as_str())
+        .filter_map(|target| {
+            let proxy_ns = if !target.proxy_namespace.is_empty() {
+                Some(target.proxy_namespace.clone())
+            } else {
+                let mut matching = config.proxies.iter().filter(|proxy| {
+                    config::is_virtual_service_http_route_proxy_id(&proxy.id)
+                        && proxy.id == target.proxy_id
+                });
+                match (matching.next(), matching.next()) {
+                    (Some(proxy), None) => Some(proxy.namespace.clone()),
+                    _ => None,
+                }
+            }?;
+            Some((proxy_ns, target.proxy_id.as_str()))
+        })
         .collect();
-    let secured_transport = runtime.node_waypoint_secured_transport_required();
+    // Only a secured NodeWaypoint dials through node-waypoint metadata; a
+    // ServiceWaypoint dials every local backing workload.
+    let secured_transport = runtime.topology == MeshTopology::NodeWaypoint
+        && runtime.node_waypoint_secured_transport_required();
     // The workloads each mesh Service upstream can actually dial, keyed by
     // `(namespace, id)` and derived with the same rules as
     // `build_outbound_mesh_targets`: the Service's LOCAL members, with a
@@ -19623,16 +20199,24 @@ fn scope_request_auth_to_node_waypoint_destinations(
     let mut dialable_upstream_workloads: HashMap<(&str, String), Vec<&config::Workload>> =
         HashMap::new();
     for service in &mesh_slice.services {
-        let local = matched_local_service_workloads(
-            service,
-            &mesh_slice.workloads,
-            mesh_slice.multi_cluster.as_ref(),
-        );
+        let local = if runtime.topology == MeshTopology::ServiceWaypoint {
+            matched_local_service_workloads_exact(
+                service,
+                &mesh_slice.workloads,
+                mesh_slice.multi_cluster.as_ref(),
+            )
+        } else {
+            matched_local_service_workloads(
+                service,
+                &mesh_slice.workloads,
+                mesh_slice.multi_cluster.as_ref(),
+            )
+        };
         if local.is_empty() {
             continue;
         }
         for port in &service.ports {
-            let dialable = local
+            let dialable: Vec<&config::Workload> = local
                 .iter()
                 .copied()
                 .filter(|workload| {
@@ -19641,6 +20225,31 @@ fn scope_request_auth_to_node_waypoint_destinations(
                         && port.backend_port_for(&workload.ports).is_some()
                 })
                 .collect();
+            // The ServiceWaypoint default L7 upstream of the same Service
+            // port dials exactly the same workloads.
+            dialable_upstream_workloads.insert(
+                (
+                    service.namespace.as_str(),
+                    service_waypoint_l7::service_waypoint_l7_upstream_id(
+                        &service.namespace,
+                        &service.name,
+                        port.port,
+                    ),
+                ),
+                Vec::clone(&dialable),
+            );
+            // And so does its authority-rewrite clone (issue #7501).
+            dialable_upstream_workloads.insert(
+                (
+                    service.namespace.as_str(),
+                    service_waypoint_l7::service_waypoint_l7_rewrite_upstream_id(
+                        &service.namespace,
+                        &service.name,
+                        port.port,
+                    ),
+                ),
+                Vec::clone(&dialable),
+            );
             dialable_upstream_workloads.insert(
                 (
                     service.namespace.as_str(),
@@ -19790,7 +20399,12 @@ fn scope_request_auth_to_node_waypoint_destinations(
         };
         for &(upstream_id, backend_host, backend_port) in &destinations {
             if let Some(dialable) = upstream_id
-                .filter(|id| id.starts_with(MESH_OUTBOUND_UPSTREAM_ID_PREFIX))
+                .filter(|id| {
+                    id.starts_with(MESH_OUTBOUND_UPSTREAM_ID_PREFIX)
+                        || id.starts_with(
+                            service_waypoint_l7::SERVICE_WAYPOINT_L7_UPSTREAM_ID_PREFIX,
+                        )
+                })
                 .and_then(|id| {
                     dialable_upstream_workloads.get(&(proxy.namespace.as_str(), id.to_string()))
                 })
@@ -19811,8 +20425,12 @@ fn scope_request_auth_to_node_waypoint_destinations(
                 // above, so a missing one here has none locally.
                 unresolved_modeled |=
                     index.target_requires_scope(&proxy.namespace, upstream_id, backend_host)
-                        && upstream_id
-                            .is_none_or(|id| !id.starts_with(MESH_OUTBOUND_UPSTREAM_ID_PREFIX));
+                        && upstream_id.is_none_or(|id| {
+                            !id.starts_with(MESH_OUTBOUND_UPSTREAM_ID_PREFIX)
+                                && !id.starts_with(
+                                    service_waypoint_l7::SERVICE_WAYPOINT_L7_UPSTREAM_ID_PREFIX,
+                                )
+                        });
                 admit(own.clone());
                 continue;
             };
@@ -19822,7 +20440,7 @@ fn scope_request_auth_to_node_waypoint_destinations(
             }
         }
         let proxy_reaches_cross_namespace = authorized_cross_namespace_routes
-            .contains(proxy.id.as_str())
+            .contains(&(proxy.namespace.clone(), proxy.id.as_str()))
             || destinations.iter().any(|(upstream_id, _, _)| {
                 upstream_id.is_some_and(|id| {
                     is_cross_namespace_destination_clone_id(id)
@@ -20211,26 +20829,69 @@ fn scope_request_auth_refusal_to_inbound_routes(
             &runtime.namespace,
         );
     }
-    // Destination leaves name route ids only: one node per 64 routes keeps a
-    // large refusal inside the trigger budget, so it is not pushed into the
-    // unscoped fallback that would refuse healthy destinations too. Route ids
-    // are namespace-qualified by construction; a cross-namespace id collision
-    // can only widen the refusal.
-    let mut destination_ids: Vec<&str> = refused_destination_routes
-        .iter()
-        .map(|(_, id)| id.as_str())
-        .collect();
-    destination_ids.sort_unstable();
-    destination_ids.dedup();
-    leaves.extend(proxy_id_trigger_leaves(&destination_ids));
-    // One trigger holds at most `MAX_TRIGGER_LIST_LEN` leaves under an `any`,
-    // inside both the child and node budgets. Larger refusals are split across
-    // additional forced instances rather than pushed into the unscoped
+    // Preserve `(namespace, proxy_id)` disambiguation when a bare `proxy_id`
+    // appears in more than one namespace (e.g. colliding VirtualService names
+    // across bound namespaces on a ServiceWaypoint), while keeping unique ids
+    // in compact 1-node `proxy_id` leaves so large refusals stay inside the
+    // trigger budget.
+    let mut namespaces_by_id: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    for proxy in &config.proxies {
+        namespaces_by_id
+            .entry(proxy.id.as_str())
+            .or_default()
+            .insert(proxy.namespace.as_str());
+    }
+    let mut unique_destination_ids: Vec<&str> = Vec::new();
+    let mut colliding_destination_ids: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (namespace, id) in refused_destination_routes {
+        if namespaces_by_id
+            .get(id.as_str())
+            .is_none_or(|namespaces| namespaces.len() == 1)
+        {
+            unique_destination_ids.push(id.as_str());
+        } else {
+            colliding_destination_ids
+                .entry(namespace.as_str())
+                .or_default()
+                .push(id.as_str());
+        }
+    }
+    unique_destination_ids.sort_unstable();
+    unique_destination_ids.dedup();
+    leaves.extend(proxy_id_trigger_leaves(&unique_destination_ids));
+    for (namespace, mut ids) in colliding_destination_ids {
+        ids.sort_unstable();
+        ids.dedup();
+        leaves.extend(proxy_id_trigger_leaves(&ids).into_iter().map(|leaf| {
+            serde_json::json!({
+                "all": [{ "match": { "namespace": [namespace] } }, leaf]
+            })
+        }));
+    }
+    // One trigger holds at most `MAX_TRIGGER_LIST_LEN` leaves under an `any`
+    // and at most 128 total nodes (a plain `match` leaf costs 1 node; a
+    // namespace-pinned `all[match, match]` leaf costs 3). Split across
+    // additional forced instances rather than pushing into the unscoped
     // fallback, which would refuse healthy destinations too.
-    let partitions: Vec<Vec<serde_json::Value>> = leaves
-        .chunks(crate::config::plugin_trigger::MAX_TRIGGER_LIST_LEN)
-        .map(<[serde_json::Value]>::to_vec)
-        .collect();
+    const MAX_PARTITION_NODES: usize = 120;
+    let mut partitions: Vec<Vec<serde_json::Value>> = Vec::new();
+    let mut current: Vec<serde_json::Value> = Vec::new();
+    let mut current_nodes = 1usize; // outer `any`
+    for leaf in leaves {
+        let leaf_nodes = if leaf.get("all").is_some() { 3 } else { 1 };
+        if !current.is_empty()
+            && (current.len() >= crate::config::plugin_trigger::MAX_TRIGGER_LIST_LEN
+                || current_nodes + leaf_nodes > MAX_PARTITION_NODES)
+        {
+            partitions.push(std::mem::take(&mut current));
+            current_nodes = 1;
+        }
+        current.push(leaf);
+        current_nodes += leaf_nodes;
+    }
+    if !current.is_empty() {
+        partitions.push(current);
+    }
     for (partition_index, partition) in partitions.into_iter().enumerate() {
         let id = if partition_index == 0 {
             MESH_REQUEST_AUTH_REFUSED_PLUGIN_ID.to_string()
@@ -20487,6 +21148,11 @@ pub async fn run(
     // monotonic across reload/SVID rotation; enabling only gates new increments.
     crate::modes::mesh::node_waypoint_observability::set_enabled(
         runtime.topology == MeshTopology::NodeWaypoint,
+    );
+    // ServiceWaypoint L7 termination families (issue #7501): advertised by a
+    // ServiceWaypoint from startup, so dashboards can pin a zero baseline.
+    crate::proxy::service_waypoint_l7_proxy::set_metrics_enabled(
+        runtime.topology == MeshTopology::ServiceWaypoint,
     );
 
     // Configure the process-singleton policy-deny recorder before anything can

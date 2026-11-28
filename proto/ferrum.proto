@@ -190,6 +190,14 @@ message MeshSubscribeRequest {
   // anti-hijack rule). It never widens the bound-Service set or the inbound
   // relay inventory. Absent/false means the slice carries no HTTP routes.
   bool service_waypoint_http_routes = 11;
+  // True when this subscriber is a ServiceWaypoint that terminates L7 HTTP
+  // (issue #7501) and understands the expanded cross-namespace route grant
+  // fields (`proxy_namespace` on `MeshHttpRouteCrossNamespaceTarget` and
+  // `service_name`/`service_namespace` on `MeshHttpRouteDestinationWorkload`).
+  // Kept distinct from `service_waypoint_http_routes` (#7500) so an older #7500
+  // peer that only sends `service_waypoint_http_routes = true` never receives
+  // unknown JSON fields under `deny_unknown_fields`.
+  bool service_waypoint_l7_termination = 12;
 }
 
 // A MeshSubscribe response frame.

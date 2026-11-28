@@ -149,6 +149,11 @@ pub struct ClientWriteStallIo<T> {
     armed: bool,
     /// The bound fired. Sticky: every later write fails the same way.
     expired: bool,
+    /// Optional monotonic byte-progress tracker updated by an underlying async
+    /// send task (such as hyper's `UpgradedSendStreamTask`) so partial writes
+    /// made while `poll_flush` stays `Pending` refresh the stall deadline from
+    /// the actual instant of the most recent advancement.
+    progress: Option<(hyper::upgrade::H2SendProgress, u64)>,
 }
 
 impl<T> ClientWriteStallIo<T> {
@@ -160,6 +165,22 @@ impl<T> ClientWriteStallIo<T> {
         )
     }
 
+    /// Wrap `inner` with an optional async byte-progress tracker whose
+    /// advancement refreshes the stall window from the actual time of the
+    /// latest advancement even while `poll_flush` remains `Pending`.
+    pub fn new_with_progress(
+        inner: T,
+        timeout_seconds: u64,
+        progress: Option<hyper::upgrade::H2SendProgress>,
+    ) -> Self {
+        let mut io = Self::new(inner, timeout_seconds);
+        io.progress = progress.map(|tracker| {
+            let (initial, _) = tracker.snapshot();
+            (tracker, initial)
+        });
+        io
+    }
+
     /// Reconstruct a [`ClientWriteStallIo`] with an already-resolved timeout
     /// (used when re-registering an idle upgraded socket on a relay shard).
     pub fn from_parts(inner: T, timeout: Option<Duration>) -> Self {
@@ -169,6 +190,7 @@ impl<T> ClientWriteStallIo<T> {
             timer: None,
             armed: false,
             expired: false,
+            progress: None,
         }
     }
 
@@ -196,6 +218,36 @@ impl<T> ClientWriteStallIo<T> {
     #[inline]
     fn progress(&mut self) {
         self.armed = false;
+        if let Some((tracker, last)) = self.progress.as_mut() {
+            *last = tracker.snapshot().0;
+        }
+    }
+
+    /// Refresh the stall timer deadline directly from the recorded progress
+    /// instant (`from_std(last_at) + timeout`) if `tracker` has advanced since
+    /// `*last`. Returns `true` when new progress was observed and the timer was
+    /// re-armed (or `None` timeout overflowed, keeping the stall pending).
+    fn refresh_from_progress(&mut self, timeout: Duration) -> bool {
+        let Some((tracker, last)) = self.progress.as_mut() else {
+            return false;
+        };
+        let (current, last_at) = tracker.snapshot();
+        if current == *last {
+            return false;
+        }
+        *last = current;
+        let base = last_at
+            .map(tokio::time::Instant::from_std)
+            .unwrap_or_else(tokio::time::Instant::now);
+        let Some(deadline) = base.checked_add(timeout) else {
+            self.timer = None;
+            return true;
+        };
+        match self.timer.as_mut() {
+            Some(timer) => timer.as_mut().reset(deadline),
+            None => self.timer = Some(Box::pin(tokio::time::sleep_until(deadline))),
+        }
+        true
     }
 
     /// The inner transport refused the write. Start (or continue) the stall
@@ -206,6 +258,9 @@ impl<T> ClientWriteStallIo<T> {
         };
         if !self.armed {
             self.armed = true;
+            if let Some((tracker, last)) = self.progress.as_mut() {
+                *last = tracker.snapshot().0;
+            }
             let now = tokio::time::Instant::now();
             // `checked_add` keeps an unrepresentable timeout from panicking.
             // `EnvConfig::validate` refuses anything above
@@ -218,16 +273,26 @@ impl<T> ClientWriteStallIo<T> {
                 Some(timer) => timer.as_mut().reset(deadline),
                 None => self.timer = Some(Box::pin(tokio::time::sleep_until(deadline))),
             }
+        } else {
+            self.refresh_from_progress(timeout);
         }
-        let Some(timer) = self.timer.as_mut() else {
-            return Poll::Pending;
-        };
-        match timer.as_mut().poll(cx) {
-            Poll::Ready(()) => {
-                self.expired = true;
-                Poll::Ready(Err(stalled_error()))
+        loop {
+            let Some(timer) = self.timer.as_mut() else {
+                return Poll::Pending;
+            };
+            match timer.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    // Recheck progress before committing to expiry in case the
+                    // background send task advanced bytes between the snapshot
+                    // above and polling the timer.
+                    if self.refresh_from_progress(timeout) {
+                        continue;
+                    }
+                    self.expired = true;
+                    return Poll::Ready(Err(stalled_error()));
+                }
+                Poll::Pending => return Poll::Pending,
             }
-            Poll::Pending => Poll::Pending,
         }
     }
 

@@ -1348,7 +1348,8 @@ impl CpGrpcServer {
             // the subscriber's own view.
             if retained {
                 routes.authorized_cross_namespace_targets.retain(|target| {
-                    visible_namespaces.contains(&target.namespace)
+                    (visible_namespaces.contains(&target.namespace)
+                        || request.service_waypoint_l7_termination)
                         && Self::cross_namespace_route_target_allowed_by_scope(
                             &target.namespace,
                             scope,
@@ -1359,17 +1360,33 @@ impl CpGrpcServer {
             }
             retained
         });
-        // Issue #7499: the namespaces of the authorized cross-namespace
-        // destinations that survived the ceilings above. A NodeWaypoint judges
-        // those destinations' AuthorizationPolicy itself, so their namespaces'
-        // policies survive the `mesh_policies` retain below (the slice builder
-        // keeps only those selecting a destination workload).
+        // Issues #7499, #7501: the namespaces (and, for ServiceWaypoint, exact
+        // target Services) of the authorized cross-namespace destinations that
+        // survived the CP-scope and bearer `ns` ceilings above. Both
+        // NodeWaypoint and ServiceWaypoint judge those destinations'
+        // AuthorizationPolicy and RequestAuthentication themselves, so their
+        // namespaces' policies and DestinationRules survive the retains below
+        // (the slice builder keeps only those selecting a destination workload
+        // or matching an authorized target Service). For ServiceWaypoint, only
+        // the exact authorized target Service and its own-namespace workloads
+        // cross this coarse filter so unrelated Services in the target
+        // namespace never enter the filtered config.
         let cross_namespace_destination_namespaces: BTreeSet<String> =
-            if request.node_waypoint_capture_scoping {
+            if request.node_waypoint_capture_scoping || request.service_waypoint_l7_termination {
                 mesh.virtual_service_http_routes
                     .iter()
                     .flat_map(|routes| routes.authorized_cross_namespace_targets.iter())
                     .map(|target| target.namespace.clone())
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+        let service_waypoint_cross_namespace_targets: BTreeSet<(String, String)> =
+            if request.service_waypoint_l7_termination {
+                mesh.virtual_service_http_routes
+                    .iter()
+                    .flat_map(|routes| routes.authorized_cross_namespace_targets.iter())
+                    .map(|target| (target.namespace.clone(), target.name.clone()))
                     .collect()
             } else {
                 BTreeSet::new()
@@ -1546,6 +1563,9 @@ impl CpGrpcServer {
             visible_namespaces.contains(&workload.namespace)
                 || (workload.pod_uid.is_some()
                     && ambient_udp_source_namespaces.contains(&workload.namespace))
+                || (workload.attached_service_namespace() == workload.namespace
+                    && service_waypoint_cross_namespace_targets
+                        .contains(&(workload.namespace.clone(), workload.service_name.clone())))
         });
         if request.ambient_udp_source_scoping {
             // Destination-visible ServiceWaypoint workloads must remain in the
@@ -1562,18 +1582,39 @@ impl CpGrpcServer {
                 }
             }
         }
+        // Capture the authoritative `(namespace, name)` Service ownership set
+        // BEFORE `mesh.services.retain_mut` narrows `mesh.services` to the
+        // waypoint's visible namespaces, so `service_waypoint_http_route_set`
+        // can still strip unbound-Service hostnames (including off-visible
+        // Services) from carried multi-host VirtualServices without placing
+        // that inventory on the wire. Preserved across incremental refilters
+        // once populated.
+        if request.service_waypoint_http_routes
+            && mesh
+                .service_waypoint_authoritative_service_identities
+                .is_empty()
+        {
+            mesh.service_waypoint_authoritative_service_identities = mesh
+                .services
+                .iter()
+                .map(|service| (service.namespace.clone(), service.name.clone()))
+                .collect();
+        }
         let workload_ids: HashSet<_> = mesh
             .workloads
             .iter()
             .map(|workload| workload.spiffe_id.clone())
             .collect();
         mesh.services.retain_mut(|service| {
-            visible_namespaces.contains(&service.namespace) && {
-                service
-                    .workloads
-                    .retain(|workload| workload_ids.contains(&workload.spiffe_id));
-                true
-            }
+            (visible_namespaces.contains(&service.namespace)
+                || service_waypoint_cross_namespace_targets
+                    .contains(&(service.namespace.clone(), service.name.clone())))
+                && {
+                    service
+                        .workloads
+                        .retain(|workload| workload_ids.contains(&workload.spiffe_id));
+                    true
+                }
         });
         mesh.mesh_policies.retain(|policy| {
             Self::policy_scope_can_apply_to_namespace(
@@ -1685,6 +1726,7 @@ impl CpGrpcServer {
             .collect();
         mesh.destination_rules.retain(|rule| {
             visible_namespaces.contains(&rule.namespace)
+                || cross_namespace_destination_namespaces.contains(&rule.namespace)
                 || (!istio_root_namespace.trim().is_empty()
                     && rule.namespace.trim() == istio_root_namespace.trim())
                 || (allow_cross_namespace_mesh_visibility
@@ -4911,6 +4953,7 @@ mod tests {
             node_waypoint_capture_scoping: true,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
             ..MeshSliceRequest::default()
         };
 
@@ -5128,6 +5171,7 @@ mod tests {
             node_waypoint_capture_scoping: true,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
             ..MeshSliceRequest::default()
         };
         let names = |policies: &[MeshPolicy]| {
@@ -5325,6 +5369,7 @@ mod tests {
             node_waypoint_capture_scoping: true,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
             ..MeshSliceRequest::default()
         };
 

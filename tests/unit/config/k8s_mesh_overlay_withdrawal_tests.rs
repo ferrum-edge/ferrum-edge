@@ -1494,6 +1494,10 @@ fn mesh_config_fields_are_accounted_for_in_overlay_ownership() {
         // from the slice on every mesh apply, never Kubernetes-owned.
         service_waypoint_l7_bindings: _,
         service_waypoint_l7_inventory: _,
+        // CP-only authoritative Service identity set captured before namespace
+        // narrowing for ServiceWaypoint multi-host VirtualService host pruning
+        // (issue #7501): runtime-only, never serialized or Kubernetes-owned.
+        service_waypoint_authoritative_service_identities: _,
     } = MeshConfig::default();
 
     // Every namespaced collection is visible to the ownership accounting.

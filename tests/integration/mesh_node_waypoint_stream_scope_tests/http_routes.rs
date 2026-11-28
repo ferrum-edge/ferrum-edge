@@ -249,7 +249,7 @@ fn http_routes_are_not_carried_to_other_topologies_or_namespaces() {
     // section below); Ambient (the L4 data plane) does not, and a
     // ServiceWaypoint with no bound-Service binding (issue #7500) gets none:
     // its projection never fails open
-    // (`mesh_service_waypoint_http_routes_tests`).
+    // (`mesh_service_waypoint_tests::http_routes`).
     for topology in [MeshTopology::Ambient, MeshTopology::ServiceWaypoint] {
         let runtime = runtime_for_topology(topology);
         let slice = MeshSlice::from_gateway_config(&config, runtime.mesh_slice_request());
@@ -264,6 +264,7 @@ fn http_routes_are_not_carried_to_other_topologies_or_namespaces() {
         node_waypoint_capture_scoping: true,
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
+        service_waypoint_l7_termination: false,
         ..node_waypoint_runtime().mesh_slice_request()
     };
     let slice = MeshSlice::from_gateway_config(&config, other_namespace);
@@ -1036,6 +1037,7 @@ fn sidecar_requests_and_receives_bound_routes_their_plugins_and_upstreams() {
     let unflagged = MeshSliceRequest {
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
+        service_waypoint_l7_termination: false,
         ..runtime.mesh_slice_request()
     };
     assert!(

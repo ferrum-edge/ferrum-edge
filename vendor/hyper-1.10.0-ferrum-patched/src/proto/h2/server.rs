@@ -302,7 +302,9 @@ where
                             if content_length.map_or(false, |len| len != 0) {
                                 warn!("h2 connect request with non-zero body not supported");
                                 respond.send_reset(h2::Reason::INTERNAL_ERROR);
-                                return Poll::Ready(Ok(()));
+                                // FERRUM PATCH 010: reset only the invalid CONNECT stream and keep
+                                // serving sibling streams on this HTTP/2 connection.
+                                continue;
                             }
                             let (pending, upgrade) = crate::upgrade::pending();
                             debug_assert!(parts.extensions.get::<OnUpgrade>().is_none());
@@ -1043,6 +1045,22 @@ mod ferrum_response_write_timeout_tests {
         tokio::sync::mpsc::UnboundedSender<u32>,
         impl Fn(bool),
     ) {
+        settings_client_with_windows(io, window, window).await
+    }
+
+    /// Variant of [`settings_client`] that sets the stream and connection
+    /// initial windows independently (useful when testing an exact 65,536-byte
+    /// stream window without hitting h2's connection `WINDOW_UPDATE` threshold
+    /// on the 65,535-byte RFC 9113 default connection window).
+    async fn settings_client_with_windows(
+        io: tokio::io::DuplexStream,
+        stream_window: u32,
+        conn_window: u32,
+    ) -> (
+        h2::client::SendRequest<Bytes>,
+        tokio::sync::mpsc::UnboundedSender<u32>,
+        impl Fn(bool),
+    ) {
         let paused = Arc::new(AtomicBool::new(false));
         let waker = Arc::new(Mutex::new(None::<Waker>));
         let io = Pausable {
@@ -1051,8 +1069,8 @@ mod ferrum_response_write_timeout_tests {
             waker: Arc::clone(&waker),
         };
         let (sender, connection) = h2::client::Builder::new()
-            .initial_window_size(window)
-            .initial_connection_window_size(window)
+            .initial_window_size(stream_window)
+            .initial_connection_window_size(conn_window)
             .handshake::<_, Bytes>(io)
             .await
             .expect("client handshake");
@@ -1178,5 +1196,331 @@ mod ferrum_response_write_timeout_tests {
             .expect("the stream ends")
             .expect_err("no response is served");
         assert_eq!(err.reason(), Some(h2::Reason::INTERNAL_ERROR));
+    }
+
+    /// FERRUM PATCH 008: DATA still queued inside h2's flow-controlled send
+    /// queue while the response body awaits its next frame (`poll_frame`
+    /// pending) stays under the stream's write timeout when the peer shrinks
+    /// its window, resetting only that stream with `CANCEL` while a sibling
+    /// stream succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn queued_data_while_body_is_pending_resets_only_stalled_stream_on_window_shrink() {
+        use std::sync::atomic::AtomicUsize;
+
+        const WINDOW: u32 = 8 * 1024 * 1024;
+        // 16 chunks (256 KiB) exceeds the 16 KiB duplex + 48 KiB codec buffer
+        // + 16 KiB chained frame (80 KiB), leaving ~176 KiB queued in h2's
+        // `pending_send` while still fitting inside hyper's 400 KiB default
+        // send buffer so `poll_frame` reaches `Pending` before the shrink.
+        const CHUNKS: usize = 16;
+        let (client_io, server_io) = tokio::io::duplex(CHUNK);
+        let (body, dropped) = streaming(Some(CHUNKS));
+        let body = Mutex::new(Some(body));
+        let req_count = AtomicUsize::new(0);
+        serve(server_io, true, Some(TIMEOUT), None, move || {
+            match req_count.fetch_add(1, Ordering::SeqCst) {
+                1 => body
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("stalled stream body"),
+                _ => Full::new(Bytes::new()).boxed(),
+            }
+        });
+        let (mut sender, settings, set_paused) = settings_client(client_io, WINDOW).await;
+        // Complete one empty exchange first so the initial SETTINGS ACK has
+        // settled before pausing reads and issuing a new SETTINGS frame.
+        let _ = get(&mut sender).await;
+
+        set_paused(true);
+        let request = http::Request::get("http://t/").body(()).unwrap();
+        let (response_fut, _) = sender.send_request(request, true).expect("send stream 1");
+        tokio::time::sleep(TIMEOUT / 4).await;
+        // Shrink the window to 0 while ~176 KiB remains queued inside h2's
+        // `pending_send` and `poll_frame` is pending on chunk 17, then resume
+        // reads so h2 flushes the codec and applies the new SETTINGS before
+        // draining the remaining `pending_send` frames.
+        let shrunk = tokio::time::Instant::now();
+        settings.send(0).expect("driver alive");
+        tokio::time::sleep(TIMEOUT / 10).await;
+        set_paused(false);
+
+        let response = response_fut.await.expect("stream 1 head");
+        let mut stream = response.into_body();
+        let (received, reset) = drain_withholding_window(&mut stream, TIMEOUT * 10).await;
+        assert!(
+            received < CHUNKS * CHUNK,
+            "stalled tail should be cut before delivering all bytes: {received}"
+        );
+        assert_eq!(reset, Some(h2::Reason::CANCEL));
+        let elapsed = shrunk.elapsed();
+        assert!(elapsed >= TIMEOUT, "reset before a whole closed bound: {elapsed:?}");
+        assert!(elapsed <= TIMEOUT * 2, "reset late: {elapsed:?}");
+        tokio::task::yield_now().await;
+        assert!(dropped.load(Ordering::SeqCst), "the stalled response body is released");
+
+        // Only the stalled stream was reset; a sibling request still succeeds.
+        let sibling_req = http::Request::get("http://t/").body(()).unwrap();
+        let (sibling_resp, _) = sender.send_request(sibling_req, true).expect("sibling");
+        let sibling_resp = sibling_resp.await.expect("connection stays healthy");
+        assert_eq!(sibling_resp.status(), http::StatusCode::OK);
+    }
+
+    /// FERRUM PATCH 008: a final `END_STREAM` DATA tail still queued inside
+    /// h2's flow-controlled `pending_send` queue stays under the stream's
+    /// write timeout if the peer shrinks its window before h2 frames it,
+    /// resetting only that stream with `CANCEL`.
+    #[tokio::test(start_paused = true)]
+    async fn queued_eos_tail_resets_only_stalled_stream_on_window_shrink() {
+        use std::sync::atomic::AtomicUsize;
+
+        const WINDOW: u32 = 8 * 1024 * 1024;
+        const CHUNKS: usize = 16;
+        let (client_io, server_io) = tokio::io::duplex(CHUNK);
+        let req_count = AtomicUsize::new(0);
+        serve(server_io, true, Some(TIMEOUT), None, move || {
+            match req_count.fetch_add(1, Ordering::SeqCst) {
+                1 => Full::new(Bytes::from(vec![b'e'; CHUNKS * CHUNK])).boxed(),
+                _ => Full::new(Bytes::new()).boxed(),
+            }
+        });
+        let (mut sender, settings, set_paused) = settings_client(client_io, WINDOW).await;
+        let _ = get(&mut sender).await;
+
+        set_paused(true);
+        let request = http::Request::get("http://t/").body(()).unwrap();
+        let (response_fut, _) = sender.send_request(request, true).expect("send stream 1");
+        tokio::time::sleep(TIMEOUT / 4).await;
+        let shrunk = tokio::time::Instant::now();
+        settings.send(0).expect("driver alive");
+        tokio::time::sleep(TIMEOUT / 10).await;
+        set_paused(false);
+
+        let response = response_fut.await.expect("stream 1 head");
+        let mut stream = response.into_body();
+        let (received, reset) = drain_withholding_window(&mut stream, TIMEOUT * 10).await;
+        assert!(
+            received < CHUNKS * CHUNK,
+            "stalled EOS tail should be cut before delivering all bytes: {received}"
+        );
+        assert_eq!(reset, Some(h2::Reason::CANCEL));
+        let elapsed = shrunk.elapsed();
+        assert!(elapsed >= TIMEOUT, "reset before a whole closed bound: {elapsed:?}");
+        assert!(elapsed <= TIMEOUT * 2, "reset late: {elapsed:?}");
+
+        let sibling_req = http::Request::get("http://t/").body(()).unwrap();
+        let (sibling_resp, _) = sender.send_request(sibling_req, true).expect("sibling");
+        let sibling_resp = sibling_resp.await.expect("connection stays healthy");
+        assert_eq!(sibling_resp.status(), http::StatusCode::OK);
+    }
+
+    /// FERRUM PATCH 008: when the peer's stream window exactly covers queued
+    /// DATA — both when all chunks have been moved into the codec (`4 * CHUNK`
+    /// with a 128 KiB connection window so h2 sends the initial connection
+    /// `WINDOW_UPDATE` and the 4th frame chains past the 64 KiB coalescing
+    /// buffer while `queued_send_state()` reports `(0, 0)`) and when chunks
+    /// remain in `pending_send` (`16 * CHUNK`, where
+    /// `buffered == assigned > 0`) — transport backpressure while `poll_frame`
+    /// is pending must NOT reset the stream.
+    #[tokio::test(start_paused = true)]
+    async fn queued_data_while_body_is_pending_with_exact_window_survives_transport_backpressure() {
+        use std::sync::atomic::AtomicUsize;
+
+        for chunks in [4usize, 16usize] {
+            let stream_window = (chunks * CHUNK) as u32;
+            let conn_window = stream_window.max(128 * 1024);
+            let (client_io, server_io) = tokio::io::duplex(CHUNK);
+            let (body, dropped) = streaming(Some(chunks));
+            let body = Mutex::new(Some(body));
+            let req_count = AtomicUsize::new(0);
+            serve(server_io, true, Some(TIMEOUT), None, move || {
+                match req_count.fetch_add(1, Ordering::SeqCst) {
+                    1 => body.lock().unwrap().take().expect("stream body"),
+                    _ => Full::new(Bytes::new()).boxed(),
+                }
+            });
+            let (mut sender, _settings, set_paused) =
+                settings_client_with_windows(client_io, stream_window, conn_window).await;
+            let _ = get(&mut sender).await;
+
+            set_paused(true);
+            let request = http::Request::get("http://t/").body(()).unwrap();
+            let (response_fut, _) = sender.send_request(request, true).expect("send stream 1");
+            tokio::time::sleep(TIMEOUT * 4).await;
+            set_paused(false);
+
+            let response = response_fut.await.expect("stream 1 head");
+            let mut stream = response.into_body();
+            let mut received = 0;
+            while received < chunks * CHUNK {
+                let data = stream
+                    .data()
+                    .await
+                    .expect("stream stays open")
+                    .expect("stream is never reset under transport backpressure");
+                received += data.len();
+                stream.flow_control().release_capacity(data.len()).unwrap();
+            }
+            assert_eq!(received, chunks * CHUNK);
+            assert!(!dropped.load(Ordering::SeqCst));
+        }
+    }
+
+    /// FERRUM PATCH 008: when the peer's stream window exactly covers a queued
+    /// `END_STREAM` tail (both `4 * CHUNK` codec-chained with a 128 KiB
+    /// connection window and `16 * CHUNK` `pending_send`-queued), transport
+    /// backpressure must NOT reset the stream.
+    #[tokio::test(start_paused = true)]
+    async fn queued_eos_tail_with_exact_window_survives_transport_backpressure() {
+        use std::sync::atomic::AtomicUsize;
+
+        for chunks in [4usize, 16usize] {
+            let stream_window = (chunks * CHUNK) as u32;
+            let conn_window = stream_window.max(128 * 1024);
+            let (client_io, server_io) = tokio::io::duplex(CHUNK);
+            let req_count = AtomicUsize::new(0);
+            serve(server_io, true, Some(TIMEOUT), None, move || {
+                match req_count.fetch_add(1, Ordering::SeqCst) {
+                    1 => Full::new(Bytes::from(vec![b'e'; chunks * CHUNK])).boxed(),
+                    _ => Full::new(Bytes::new()).boxed(),
+                }
+            });
+            let (mut sender, _settings, set_paused) =
+                settings_client_with_windows(client_io, stream_window, conn_window).await;
+            let _ = get(&mut sender).await;
+
+            set_paused(true);
+            let request = http::Request::get("http://t/").body(()).unwrap();
+            let (response_fut, _) = sender.send_request(request, true).expect("send stream 1");
+            tokio::time::sleep(TIMEOUT * 4).await;
+            set_paused(false);
+
+            let response = response_fut.await.expect("stream 1 head");
+            let mut stream = response.into_body();
+            let mut received = 0;
+            while let Some(data) = stream.data().await {
+                let data = data.expect("EOS tail is never reset under transport backpressure");
+                received += data.len();
+                stream.flow_control().release_capacity(data.len()).unwrap();
+            }
+            assert_eq!(received, chunks * CHUNK);
+        }
+    }
+}
+
+/// FERRUM PATCH 010: regression test proving an HTTP/2 `CONNECT` request with a
+/// nonzero `Content-Length` resets only that stream and keeps the connection
+/// open for sibling streams.
+#[cfg(all(test, feature = "server", feature = "http2"))]
+mod ferrum_connect_content_length_tests {
+    use std::convert::Infallible;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use bytes::Bytes;
+    use http::{Method, Request, Response, StatusCode};
+    use http_body_util::Full;
+
+    use crate::body::Incoming;
+    use crate::rt::{Executor, Read, ReadBufCursor, Write};
+    use crate::server::conn::http2::Builder;
+    use crate::service::service_fn;
+
+    #[derive(Clone)]
+    struct TokioExec;
+
+    impl<F> Executor<F> for TokioExec
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        fn execute(&self, fut: F) {
+            tokio::spawn(fut);
+        }
+    }
+
+    struct TokioIo(tokio::io::DuplexStream);
+
+    impl Read for TokioIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            mut buf: ReadBufCursor<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let n = {
+                let mut read_buf = tokio::io::ReadBuf::uninit(unsafe { buf.as_mut() });
+                match tokio::io::AsyncRead::poll_read(Pin::new(&mut self.0), cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => read_buf.filled().len(),
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            };
+            unsafe { buf.advance(n) };
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Write for TokioIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.0), cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.0), cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.0), cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn ferrum_h2_connect_nonzero_content_length_resets_only_stream() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let service = service_fn(|_req: Request<Incoming>| async move {
+                Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+            });
+            let _ = Builder::new(TokioExec)
+                .serve_connection(TokioIo(server_io), service)
+                .await;
+        });
+
+        let (mut sender, conn) = h2::client::handshake(client_io).await.expect("h2 handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let connect_req = Request::builder()
+            .method(Method::CONNECT)
+            .uri("example.test:443")
+            .header(http::header::CONTENT_LENGTH, "5")
+            .body(())
+            .unwrap();
+        let (connect_resp, _send_stream) = sender
+            .send_request(connect_req, false)
+            .expect("send connect");
+        let err = connect_resp
+            .await
+            .expect_err("CONNECT with nonzero content-length must reset");
+        assert_eq!(err.reason(), Some(h2::Reason::INTERNAL_ERROR));
+
+        // The connection must remain alive for healthy sibling streams.
+        let sibling_req = Request::get("http://example.test/").body(()).unwrap();
+        let (sibling_resp, _) = sender
+            .send_request(sibling_req, true)
+            .expect("send sibling GET");
+        let sibling_resp = sibling_resp
+            .await
+            .expect("sibling GET succeeds after rejected CONNECT");
+        assert_eq!(sibling_resp.status(), StatusCode::OK);
     }
 }

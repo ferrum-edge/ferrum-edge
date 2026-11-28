@@ -432,7 +432,8 @@ impl XdsAdsServer {
         .with_ambient_udp_source_scoping(scoping.ambient_udp_source_scoping)
         .with_node_waypoint_capture_scoping(scoping.node_waypoint_capture_scoping)
         .with_sidecar_http_routes(scoping.sidecar_http_routes)
-        .with_service_waypoint_http_routes(scoping.service_waypoint_http_routes);
+        .with_service_waypoint_http_routes(scoping.service_waypoint_http_routes)
+        .with_service_waypoint_l7_termination(scoping.service_waypoint_l7_termination);
         CpGrpcServer::filter_config_to_mesh_request_for_scope_and_bearer(
             config,
             &request,
@@ -572,7 +573,8 @@ impl XdsAdsServer {
             .with_ambient_udp_source_scoping(scoping.ambient_udp_source_scoping)
             .with_node_waypoint_capture_scoping(scoping.node_waypoint_capture_scoping)
             .with_sidecar_http_routes(scoping.sidecar_http_routes)
-            .with_service_waypoint_http_routes(scoping.service_waypoint_http_routes);
+            .with_service_waypoint_http_routes(scoping.service_waypoint_http_routes)
+            .with_service_waypoint_l7_termination(scoping.service_waypoint_l7_termination);
         let mut config = config.clone();
         config.normalize_fields();
         config.normalize_mesh_fields();
@@ -1511,6 +1513,9 @@ pub(crate) fn config_fingerprint(config: &GatewayConfig) -> XdsConfigFingerprint
                 // Provenance too: a narrowed placeholder and a resolved-empty
                 // inventory have identical vectors but build different slices.
                 mesh.node_waypoint_capture_inventory_state.as_str(),
+                // Off-visible Service ownership used to prune unbound-Service
+                // hostnames from carried ServiceWaypoint multi-host routes.
+                &mesh.service_waypoint_authoritative_service_identities,
             ))
         })
         .transpose()
@@ -3178,6 +3183,7 @@ mod tests {
             node_waypoint_capture_scoping: true,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         };
         let capture_carriers = |server: &XdsAdsServer| {
             server
@@ -3308,6 +3314,7 @@ mod tests {
                     node_waypoint_capture_scoping: true,
                     sidecar_http_routes: false,
                     service_waypoint_http_routes: false,
+                    service_waypoint_l7_termination: false,
                 },
             ),
         };
@@ -3514,6 +3521,7 @@ mod tests {
                 node_waypoint_capture_scoping: false,
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
+                service_waypoint_l7_termination: false,
             },
         ));
         assert!(server.waypoint_names.get(&tenant_key).is_some());
@@ -3600,6 +3608,7 @@ mod tests {
                 node_waypoint_capture_scoping: false,
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
+                service_waypoint_l7_termination: false,
             },
         );
         let bearer_restricted = bearer_restricted_server.filter_config_for_xds_request(
@@ -3611,6 +3620,7 @@ mod tests {
                 node_waypoint_capture_scoping: false,
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
+                service_waypoint_l7_termination: false,
             },
         );
         let bearer_multi_namespace = bearer_multi_namespace_server.filter_config_for_xds_request(
@@ -3622,6 +3632,7 @@ mod tests {
                 node_waypoint_capture_scoping: false,
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
+                service_waypoint_l7_termination: false,
             },
         );
 
@@ -3681,6 +3692,7 @@ mod tests {
                 node_waypoint_capture_scoping: false,
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
+                service_waypoint_l7_termination: false,
             },
         );
         let snapshot =

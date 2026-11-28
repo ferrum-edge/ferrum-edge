@@ -46,7 +46,7 @@ themselves).
 Upgrading from 0.9.21 is a one-time step. Every PostgreSQL, MySQL, SQLite and
 MongoDB database created by a 0.9.x release is rebuilt from a validated logical
 backup, and the
-[ConfigSync protocol revision is now 10](docs/upgrade_guide.md#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500)
+[ConfigSync protocol revision is now 10](docs/upgrade_guide.md#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500-7501)
 (`1.0.0+configsync.r10`), so the control plane and its data planes are upgraded
 together, control plane first. Read
 [Upgrading to 1.0.0](docs/upgrade_guide.md#upgrading-to-100) before updating
@@ -166,7 +166,7 @@ gateways, control planes, mesh data planes, charts or contract consumers.
   (`FERRUM_DB_CONFIG_BACKUP_PATH`) and config migration
   (`FERRUM_MIGRATE_ACTION=config`) (#7487). They match YAML's existing
   duplicate-key refusal instead of keeping the last value.
-- **Mesh / Istio:** Sidecar and NodeWaypoint data planes now serve
+- **Mesh / Istio:** Sidecar, NodeWaypoint, and ServiceWaypoint data planes now serve
   cross-namespace Istio `VirtualService` `http[]` destinations (direct,
   dispatch-rule, and weighted-split legs, with or without a DestinationRule)
   when authorized by a matching Gateway API `ReferenceGrant` in the target
@@ -272,10 +272,13 @@ gateways, control planes, mesh data planes, charts or contract consumers.
   schema, and defines the GA, Beta and Experimental maturity levels.
   `SECURITY.md` lists the supported 1.x releases.
 - Docs: the new `docs/known_limitations.md` lists unsupported shapes with
-  workarounds (#7521). The mesh product deferral index lists open issues
-  #7499, #7500, #7501 and #7503. ServiceWaypoint is described as an HBONE L4
-  relay with destination-scoped authorization that does not apply
-  VirtualService `http[]` routes or GAMMA HTTPRoute Service parents.
+  workarounds (#7521). The mesh product deferral index tracks GAMMA phase 2
+  data-plane support (#7538). ServiceWaypoint automatically terminates HTTP/1.1
+  and HTTP/2 inside HBONE `:15008` tunnels for bound Service HTTP-family ports
+  (#7501), applies VirtualService `http[]` routes (with
+  `mesh_http_routes=sidecar_node_and_service_waypoint` status reporting and
+  ReferenceGrant-authorized cross-namespace destinations), and keeps stream-
+  family ports and unbound destinations on the L4 HBONE relay.
 
 ### Fixed
 - **Database outage detection and failover recovery** (#7484).

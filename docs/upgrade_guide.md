@@ -47,7 +47,7 @@ release is rebuilt from a logical backup
 ([Database rebuild-and-restore](#every-09x-database-is-rebuilt-and-restored-7523)).
 CP/DP must run the same build, and the ConfigSync revision is now `10`
 (`1.0.0+configsync.r10`;
-[ConfigSync revision 10](#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500)).
+[ConfigSync revision 10](#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500-7501)).
 The matching `contracts-edge-1.0.0` release must be cut from the verified
 release commit after the Edge release is published; move downstream contract
 pins when each consumer adopts 1.0.0.
@@ -79,7 +79,7 @@ Do these in order; each step links to the section that explains it.
    rollback
    ([Database rebuild-and-restore](#every-09x-database-is-rebuilt-and-restored-7523)).
 5. **Upgrade the control plane, then every data plane, in one window**
-   ([ConfigSync revision 10](#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500)),
+   ([ConfigSync revision 10](#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500-7501)),
    including native mesh data planes.
 6. **Move contract pins** to `contracts-edge-1.0.0` once it is published and
    each consumer adopts Edge 1.0.0.
@@ -279,15 +279,30 @@ check of the full backup payload; the backup loader is a partial preflight:
   time it is submitted with `POST` / `PUT /api-specs`. Neither check finds such
   a key; review the source spec documents themselves.
 
-### ConfigSync revision 10 and the CP-first upgrade (#7520, #7524, #7499, #7500)
+### ConfigSync revision 10 and the CP-first upgrade (#7520, #7524, #7499, #7500, #7501)
 
 The ConfigSync build identity is now `1.0.0+configsync.r10`. Revision 7 (#7520)
 removed the two passive-health fields and closed the passive object; revision
 8 (#7524) closes the other nested proxy, upstream and mesh objects; revision 9
 (#7499) adds cross-namespace VirtualService destination metadata; revision 10
-(#7500) adds ServiceWaypoint route projection metadata. A 0.9.21 peer
-(`0.9.21+configsync.r6`) or any peer on an earlier 1.0.0 revision is refused at
-`Subscribe` with `ConfigSync build mismatch` (see
+(#7500, #7501) adds ServiceWaypoint route projection and automatic L7
+termination metadata (advertising the `service_waypoint_l7_termination`
+capability so #7500 peers never decode #7501 cross-namespace grant fields).
+ServiceWaypoints now automatically terminate HTTP/1.1 and HTTP/2 inside HBONE
+`:15008` tunnels for bound Service HTTP-family ports (applying VirtualService
+`http[]` routes and reporting
+`mesh_http_routes=sidecar_node_and_service_waypoint` in VirtualService status),
+while keeping stream-family ports and unbound destinations on the L4 relay.
+Because Kubernetes ports classified as HTTP-family (including ports hinted as
+`ws` or `wss`) are now terminated at L7—where inner HTTP/1.1 `Upgrade` /
+WebSocket requests are refused with `405 Method Not Allowed` and HTTP/2 Extended
+CONNECT is disabled (resetting the stream), whereas prior L4 tunnels could carry
+WebSocket upgrades transparently—any WebSocket-only bound Service port that must
+stay on the L4 relay should set `appProtocol: tcp` explicitly on the Service
+port (a recognized HTTP `appProtocol` overrides the port name, and some `tcp-*`
+port names still match HTTP-family hints). A
+0.9.21 peer (`0.9.21+configsync.r6`) or any peer on an earlier 1.0.0 revision
+is refused at `Subscribe` with `ConfigSync build mismatch` (see
 [Build Identity Gate](#build-identity-gate)). Native mesh data planes subscribe
 with `MeshSubscribe`, which refuses a peer with a different major.minor version,
 so a 0.9.x mesh data plane is refused by a 1.0.0 control plane as well.
@@ -315,7 +330,7 @@ repeated members. A `GET /backup` export never contains them.
 
 ### Cross-namespace VirtualService destinations require a ReferenceGrant (#7499)
 
-Sidecar and NodeWaypoint mesh data planes now serve cross-namespace Istio
+Sidecar, NodeWaypoint, and ServiceWaypoint mesh data planes now serve cross-namespace Istio
 `VirtualService` `http[]` destinations (direct, dispatch-rule, and weighted-split
 legs) when authorized by a matching Gateway API `ReferenceGrant` in the target
 Service's namespace (`from: networking.istio.io/VirtualService` in the route's
@@ -637,16 +652,27 @@ mirrors, exactly as on a NodeWaypoint.
   single-port Service, and any rewrite the destination could not route refuses
   the route. Plain Service traffic is unchanged.
 - A carried route whose direct or dispatch-rule destination is a Service in
-  another namespace is refused on every topology, NodeWaypoint included, and its
-  host keeps its Service route when one exists. Before, such a route left a
-  dangling upstream reference that refused the whole configuration.
+  another namespace is refused unless authorized by a Gateway API
+  `ReferenceGrant` (see [Cross-namespace destinations](mesh.md#cross-namespace-destinations);
+  before #7499/#7501 it was refused unconditionally on every topology, and
+  before #7423 such a route left a dangling upstream reference that refused the
+  whole configuration); a refused host keeps its Service route when one exists.
 - Carried traffic shares the destination's DestinationRule `http2MaxRequests`
   and `http1MaxPendingRequests` budgets with plain Service traffic.
-- Destination AuthorizationPolicy and RequestAuthentication still apply at the
-  destination Sidecar. Carried VirtualService routes are never served on any
-  inbound mesh listener, NodeWaypoint included.
-- VirtualService status `status.ferrum.translation.mesh_http_routes` reports
-  `sidecar_and_node_waypoint`.
+- Destination AuthorizationPolicy and RequestAuthentication apply at the
+  destination Sidecar for Sidecar-routed traffic; on NodeWaypoint and
+  ServiceWaypoint, AuthorizationPolicy applies per branch while
+  RequestAuthentication validates the shared policy set before dispatch (routes
+  whose destinations carry disagreeing RequestAuthentication sets are refused).
+  Carried VirtualService routes are never served on direct inbound mesh lookups
+  (Sidecar `:15006`, NodeWaypoint `:15008`, or a direct non-CONNECT request on
+  ServiceWaypoint `:15008`); on ServiceWaypoint, carried routes are served only
+  inside admitted L7-terminated HBONE tunnels.
+- VirtualService status `status.ferrum.translation.mesh_http_routes` was
+  introduced as `sidecar_and_node_waypoint` in #7423 and reports
+  `sidecar_node_and_service_waypoint` as a control-plane capability once the
+  upgraded control plane (#7501) is running (even while older
+  ServiceWaypoints that have not yet upgraded still relay at L4).
 
 **Operator action:** upgrade the control plane and data planes together, and
 review mesh-bound VirtualServices before upgrading Sidecars.

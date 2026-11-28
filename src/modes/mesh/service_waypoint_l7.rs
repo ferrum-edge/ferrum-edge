@@ -1,14 +1,20 @@
 //! ServiceWaypoint L7 bound-Service targets and per-bound-Service route
 //! partitions (issue #7500).
 //!
-//! A `ServiceWaypoint` is the L7 terminator for the Services bound to it. The
-//! data plane materializes, for every HTTP-family port of a bound Service:
+//! A `ServiceWaypoint` is the L7 terminator for the Services bound to it. Every
+//! HTTP-family port of a bound Service gets a route partition; for each such
+//! port with reachable local-cluster backing workloads, the data plane also
+//! materializes:
 //!
 //! * a default L7 Service upstream (`__mesh-sw-upstream-{ns}-{svc}-{port}`)
 //!   holding the Service's local-cluster backing workloads over the mesh
 //!   transport, and
 //! * a default L7 Service route (`__mesh-sw-service-{ns}-{svc}-{port}`) that
 //!   serves the Service when no carried VirtualService route matches.
+//!
+//! A bound Service HTTP port with no reachable local-cluster workloads keeps
+//! its L7 partition without a default route or upstream so attached carried
+//! routes can still match and unmatched inner HTTP requests return `503`.
 //!
 //! The VirtualService `http[]` routes the slice carries for the bound Services
 //! are rebound onto those upstreams by the shared carried-route binding.
@@ -23,14 +29,21 @@
 //!   ambiguous match, or "not an L7 target".
 //! * [`ServiceWaypointL7RoutePartition`] is the route table of one bound
 //!   Service port: its admitted host set, the carried routes bound to that
-//!   Service, and its default route.
+//!   Service, and its optional default route.
 //!
-//! Until issue #7501 lands nothing on the request path terminates HTTP inside
-//! an HBONE tunnel: the `:15008` listener keeps its L4 transparent relay, the
-//! default L7 routes are kept out of the shared route tiers entirely
-//! (`RouterCache::build_route_table`), and
+//! The HBONE `:15008` L7 termination (issue #7501,
+//! `crate::proxy::service_waypoint_l7_proxy`) classifies an outer `CONNECT`
+//! through the index, serves the upgraded stream with an inner HTTP/1.1 and
+//! HTTP/2 server, and resolves every inner request ONLY through the bound
+//! Service's partition ([`ServiceWaypointL7RoutePartition::resolve`]), after
+//! the inner `Host` / `:authority` passed
+//! [`ServiceWaypointL7RoutePartition::admits_request_host`]. The shared route
+//! lookup never serves these routes: the default L7 routes are kept out of the
+//! shared route tiers entirely (`RouterCache::build_route_table`), and
 //! [`super::mesh_route_admitted_for_direction`] refuses both them and every
-//! carried `istio-vs-*` route on every inbound listener.
+//! carried `istio-vs-*` route on every inbound listener, so a direct request
+//! on `:15008` (outside an admitted tunnel), the Sidecar `:15006` and the
+//! NodeWaypoint `:15008` listeners never reach them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
@@ -61,6 +74,18 @@ pub fn service_waypoint_l7_upstream_id(namespace: &str, name: &str, port: u16) -
         .replace(['/', '.'], "-")
 }
 
+/// Id of the tag-free clone of a bound Service port's default L7 upstream
+/// that a carried rule rewriting the authority dials when the Service is
+/// reached over Sidecar mTLS (issue #7501). Keeps the default upstream's
+/// prefix, so every consumer that admits a ServiceWaypoint upstream admits
+/// it, and ends in `-rw`, which no default upstream id (ending in its port)
+/// can.
+pub fn service_waypoint_l7_rewrite_upstream_id(namespace: &str, name: &str, port: u16) -> String {
+    format!(
+        "{}-rw",
+        service_waypoint_l7_upstream_id(namespace, name, port)
+    )
+}
 /// Whether a proxy id names a ServiceWaypoint default L7 Service route.
 /// Operator ids cannot start with `_` (resource-id validation), so only the
 /// mesh materializer creates one.
@@ -68,15 +93,12 @@ pub fn is_service_waypoint_l7_route_id(id: &str) -> bool {
     id.starts_with(SERVICE_WAYPOINT_L7_ROUTE_ID_PREFIX)
 }
 
-/// Whether `proxy_id` names a route a ServiceWaypoint generation materializes
-/// but does not serve yet (issue #7500): a default L7 Service route, or a
-/// carried VirtualService route on a ServiceWaypoint (no listener admits
-/// either until HTTP termination inside the HBONE tunnel lands, issue #7501).
+/// Whether `proxy_id` names a ServiceWaypoint L7 route (a default L7 Service
+/// route or a carried VirtualService route on a ServiceWaypoint).
 ///
 /// Nothing may dial such a route's backends ahead of a request: capability
 /// probes and pool warmup skip them, so a backend never sees a connection the
-/// `:15008` authorization did not admit, and the L4 relay's
-/// authorize-before-dial contract holds.
+/// `:15008` per-request authorization did not admit.
 pub fn service_waypoint_route_unserved(config: &GatewayConfig, proxy_id: &str) -> bool {
     if is_service_waypoint_l7_route_id(proxy_id) {
         return true;
@@ -87,7 +109,6 @@ pub fn service_waypoint_route_unserved(config: &GatewayConfig, proxy_id: &str) -
                 || !mesh.service_waypoint_l7_bindings.is_empty()
         })
 }
-
 /// One HTTP-family port of a Service bound to this ServiceWaypoint.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ServiceWaypointL7Target {
@@ -96,22 +117,72 @@ pub struct ServiceWaypointL7Target {
     pub service_port: u16,
 }
 
+/// The unforgeable, runtime-only provenance of one inner HTTP request served
+/// inside an L7-terminated ServiceWaypoint HBONE tunnel (issue #7501).
+///
+/// Built ONCE per admitted outer `CONNECT`, from facts the outer tunnel
+/// verified, and carried on every inner `RequestContext`
+/// (`RequestContext::service_waypoint_l7`). No outer listener sets it, it is
+/// never serialized, and nothing an inner request carries can change it:
+///
+/// * `target` pins the inner request to its bound Service's route partition;
+/// * `outer_baggage` is the folded `baggage` value of the OUTER `CONNECT`, the
+///   only input `mesh_authz` and `workload_metrics` evaluate a trusted HBONE
+///   `source.principal` assertion from for the inner requests (an inner
+///   request's own `baggage` header is application data, never an HBONE
+///   identity assertion).
+///
+/// The verified outer peer identity itself rides the inner context as its
+/// certificate principal (the outer connection's client certificate), so the
+/// ordinary `spiffe_identity` / `mesh_authz` resolution applies to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceWaypointL7Context {
+    pub target: ServiceWaypointL7Target,
+    pub outer_baggage: Option<String>,
+}
+
+impl ServiceWaypointL7Context {
+    /// The bound Service's namespace.
+    pub fn bound_service_namespace(&self) -> &str {
+        &self.target.namespace
+    }
+
+    /// The bound Service's name.
+    pub fn bound_service_name(&self) -> &str {
+        &self.target.service
+    }
+
+    /// The bound Service port the outer `CONNECT` named: the trusted request
+    /// port for `match.port` / port redirects and the `destination.port`
+    /// fallback when authorization has no selected destination port.
+    pub fn bound_service_port(&self) -> u16 {
+        self.target.service_port
+    }
+}
 /// The materialized L7 surface of one bound Service HTTP port, back-projected
 /// onto the prepared `MeshConfig` (`service_waypoint_l7_bindings`) on every
 /// ServiceWaypoint apply and EMPTY on every other topology.
 ///
 /// Built only from explicit binding evidence
 /// (`MeshSlice::service_waypoint_bound_services`, this runtime's exact
-/// waypoint identity) and only for ports that materialized at least one
-/// reachable backing workload, so the L7 target index can never widen the
-/// inbound relay inventory: a target here is always a bound Service.
+/// waypoint identity), so the L7 target index can never widen the inbound
+/// relay inventory: a target here is always a bound Service. A bound Service
+/// HTTP port with no reachable local-cluster backing workload (for example a
+/// virtual frontend Service routed exclusively by a `VirtualService`) still
+/// carries a binding with `route_id: None` and `upstream_id: None` so outer
+/// `CONNECT` terminates HTTP and dispatches through any attached carried
+/// routes, failing closed with `503` when no carried route matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceWaypointL7Binding {
     pub target: ServiceWaypointL7Target,
-    /// Id of the default L7 route ([`service_waypoint_l7_route_id`]).
-    pub route_id: String,
-    /// Id of the default L7 upstream ([`service_waypoint_l7_upstream_id`]).
-    pub upstream_id: String,
+    /// Id of the default L7 route ([`service_waypoint_l7_route_id`]), or
+    /// `None` when the bound Service HTTP port has no reachable backing
+    /// workloads.
+    pub route_id: Option<String>,
+    /// Id of the default L7 upstream ([`service_waypoint_l7_upstream_id`]), or
+    /// `None` when the bound Service HTTP port has no reachable backing
+    /// workloads.
+    pub upstream_id: Option<String>,
     /// The Service's canonical host variants (ASCII-lowercase, no trailing
     /// dot): the short name, `<svc>.<ns>`, `<svc>.<ns>.svc` and the FQDN.
     pub hosts: Vec<String>,
@@ -119,6 +190,9 @@ pub struct ServiceWaypointL7Binding {
     pub service_addresses: Vec<IpAddr>,
     /// `(backing pod address, resolved target port)` pairs (canonical form).
     pub backing_endpoints: Vec<(IpAddr, u16)>,
+    /// `(backing workload hostname, resolved target port)` pairs for non-IP
+    /// WorkloadEntry addresses (ASCII-lowercase, no trailing dot).
+    pub backing_host_endpoints: Vec<(String, u16)>,
 }
 
 /// One Service bound to this ServiceWaypoint, reachable or not, with its
@@ -152,6 +226,17 @@ pub struct ServiceWaypointRouteAttachment {
 pub struct ServiceWaypointL7Inventory {
     pub bound_services: Vec<ServiceWaypointBoundService>,
     pub route_attachments: Vec<ServiceWaypointRouteAttachment>,
+    /// Backing `(pod IP, resolved targetPort)` endpoints owned by stream-family
+    /// (non-HTTP-family) ports of bound Services. Used by
+    /// [`ServiceWaypointL7TargetIndex`] so a backing endpoint shared by an HTTP
+    /// binding and a stream-family binding is refused as `Ambiguous` rather
+    /// than misclassified as HTTP, while unambiguous stream endpoints stay
+    /// `NotL7Target` on the L4 relay.
+    pub stream_backing_endpoints: Vec<(IpAddr, u16)>,
+    /// Backing `(workload hostname, resolved targetPort)` endpoints owned by
+    /// stream-family (TCP) ports of bound Services, matching the same
+    /// ambiguity rule as [`Self::stream_backing_endpoints`].
+    pub stream_backing_host_endpoints: Vec<(String, u16)>,
 }
 
 /// What an outer HBONE `CONNECT` authority resolves to against the bound
@@ -211,69 +296,130 @@ fn insert_indexed<K: std::hash::Hash + Eq>(
 /// for a canonical host.
 #[derive(Debug, Default)]
 pub struct ServiceWaypointL7TargetIndex {
-    by_service_address: HashMap<(IpAddr, u16), IndexedTarget>,
-    by_backing_endpoint: HashMap<(IpAddr, u16), IndexedTarget>,
-    by_service_host: HashMap<String, Vec<(u16, IndexedTarget)>>,
+    by_address: HashMap<(IpAddr, u16), IndexedTarget>,
+    by_host: HashMap<String, Vec<(u16, IndexedTarget)>>,
     live: BTreeSet<ServiceWaypointL7Target>,
 }
 
 impl ServiceWaypointL7TargetIndex {
     /// Build the index from the generation's back-projected bindings.
     pub fn from_bindings(bindings: &[ServiceWaypointL7Binding]) -> Self {
+        Self::from_bindings_with_inventory(bindings, &[], &[])
+    }
+
+    /// Build the index from the generation's back-projected HTTP-family
+    /// bindings plus IP stream-family backing endpoints owned by bound Services.
+    pub fn from_bindings_with_stream_endpoints(
+        bindings: &[ServiceWaypointL7Binding],
+        stream_backing_endpoints: &[(IpAddr, u16)],
+    ) -> Self {
+        Self::from_bindings_with_inventory(bindings, stream_backing_endpoints, &[])
+    }
+
+    /// Build the index from the generation's back-projected HTTP-family
+    /// bindings plus IP and hostname stream-family backing endpoints owned by
+    /// bound Services. Service addresses/aliases and backing endpoints are
+    /// merged into the same IP and host indices so a Service alias or IP can
+    /// never mask a conflicting HTTP or TCP backing-endpoint claim: any
+    /// destination claimed by two distinct HTTP targets or by both an HTTP
+    /// target and a stream-family port becomes
+    /// [`ServiceWaypointConnectMode::Ambiguous`], while an unambiguous
+    /// stream-family endpoint stays `NotL7Target` (L4 relay).
+    pub fn from_bindings_with_inventory(
+        bindings: &[ServiceWaypointL7Binding],
+        stream_backing_endpoints: &[(IpAddr, u16)],
+        stream_backing_host_endpoints: &[(String, u16)],
+    ) -> Self {
         let mut index = Self::default();
+        let insert_host = |by_host: &mut HashMap<String, Vec<(u16, IndexedTarget)>>,
+                           host: String,
+                           port: u16,
+                           target: &Arc<ServiceWaypointL7Target>| {
+            let ports = by_host.entry(host).or_default();
+            match ports.iter_mut().find(|(p, _)| *p == port) {
+                Some((_, existing)) => existing.merge(target),
+                None => ports.push((port, IndexedTarget::Target(Arc::clone(target)))),
+            }
+        };
         for binding in bindings {
             let target = &Arc::new(binding.target.clone());
             index.live.insert(binding.target.clone());
             for address in &binding.service_addresses {
                 insert_indexed(
-                    &mut index.by_service_address,
+                    &mut index.by_address,
                     (address.to_canonical(), target.service_port),
                     target,
                 );
             }
             for (address, port) in &binding.backing_endpoints {
                 insert_indexed(
-                    &mut index.by_backing_endpoint,
+                    &mut index.by_address,
                     (address.to_canonical(), *port),
                     target,
                 );
             }
-            for host in &binding.hosts {
-                let ports = index.by_service_host.entry(host.clone()).or_default();
-                match ports
-                    .iter_mut()
-                    .find(|(port, _)| *port == target.service_port)
-                {
-                    Some((_, existing)) => existing.merge(target),
-                    None => ports.push((
-                        target.service_port,
-                        IndexedTarget::Target(Arc::clone(target)),
-                    )),
+            for (raw_host, port) in &binding.backing_host_endpoints {
+                let host = canonical_host(raw_host);
+                if !host.is_empty() {
+                    insert_host(&mut index.by_host, host, *port, target);
                 }
+            }
+            for host in &binding.hosts {
+                let host = canonical_host(host);
+                if !host.is_empty() {
+                    insert_host(&mut index.by_host, host, target.service_port, target);
+                }
+            }
+        }
+        for &(address, port) in stream_backing_endpoints {
+            if let Some(existing) = index.by_address.get_mut(&(address.to_canonical(), port)) {
+                *existing = IndexedTarget::Ambiguous;
+            }
+        }
+        for (raw_host, port) in stream_backing_host_endpoints {
+            let host = canonical_host(raw_host);
+            if let Some(ports) = index.by_host.get_mut(&host)
+                && let Some((_, existing)) = ports.iter_mut().find(|(p, _)| *p == *port)
+            {
+                *existing = IndexedTarget::Ambiguous;
             }
         }
         index
     }
 
     /// Classify an outer `CONNECT` authority `host:port`. `host` may be a
-    /// bracketed or bare IP literal or a Service host; a host is compared
-    /// ASCII-case-insensitively without a trailing dot.
+    /// bracketed or bare IP literal, a Service host, or a declared backing
+    /// workload hostname; a host is compared ASCII-case-insensitively without
+    /// a trailing dot.
     pub fn classify_authority(&self, host: &str, port: u16) -> ServiceWaypointConnectMode {
-        let bare = host
+        let (bare, bracketed_ipv6) = if let Some(inner) = host
             .strip_prefix('[')
             .and_then(|inner| inner.strip_suffix(']'))
-            .unwrap_or(host);
-        if let Ok(address) = bare.parse::<IpAddr>() {
+        {
+            match inner.parse::<std::net::Ipv6Addr>() {
+                Ok(address) => (inner, Some(IpAddr::V6(address))),
+                Err(_) => return ServiceWaypointConnectMode::NotL7Target,
+            }
+        } else {
+            (host, None)
+        };
+        // ServiceWaypoint loopback CONNECT authorities (loopback IP literals,
+        // `localhost`, and `*.localhost`) must always fail closed through the
+        // relay destination guard, never receiving a `200` L7 tunnel even if a
+        // bound Service lists a loopback IP or hostname.
+        if super::config::inbound_relay_host_is_loopback_namespace(bare) {
+            return ServiceWaypointConnectMode::NotL7Target;
+        }
+        if let Some(address) = bracketed_ipv6.or_else(|| bare.parse::<IpAddr>().ok()) {
             let key = (address.to_canonical(), port);
             return self
-                .by_service_address
+                .by_address
                 .get(&key)
-                .or_else(|| self.by_backing_endpoint.get(&key))
                 .map_or(ServiceWaypointConnectMode::NotL7Target, IndexedTarget::mode);
         }
         let trimmed = bare.strip_suffix('.').unwrap_or(bare);
         let lookup = |candidate: &str| {
-            self.by_service_host.get(candidate).and_then(|ports| {
+            self.by_host.get(candidate).and_then(|ports| {
                 ports
                     .iter()
                     .find(|(candidate_port, _)| *candidate_port == port)
@@ -304,6 +450,27 @@ impl ServiceWaypointL7TargetIndex {
     }
 }
 
+/// The carried-route router of one partition: a dedicated route table over the
+/// partition's carried routes only, built once per generation, so an inner
+/// request is matched with exactly the shared router's host-tier, prefix,
+/// exact (`=`) and regex (`~`) semantics without ever consulting a route of
+/// another bound Service.
+#[derive(Clone)]
+struct PartitionRouter(Arc<crate::router_cache::RouterCache>);
+
+impl std::fmt::Debug for PartitionRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PartitionRouter")
+            .field("routes", &self.0.route_count())
+            .finish()
+    }
+}
+
+/// Route-cache capacity of one partition router: one partition carries at
+/// most the routes of one Service, so a small bounded cache suffices.
+const PARTITION_ROUTER_CACHE_ENTRIES: usize = 256;
+/// Shard count of one partition router's caches (power of two, >= 2).
+const PARTITION_ROUTER_SHARDS: usize = 2;
 /// The route table of one bound Service HTTP port.
 #[derive(Debug, Clone)]
 pub struct ServiceWaypointL7RoutePartition {
@@ -319,8 +486,13 @@ pub struct ServiceWaypointL7RoutePartition {
     /// plane's binding, in configuration order. They shadow the default route
     /// on the paths they match.
     pub carried_routes: Vec<Arc<Proxy>>,
-    /// The default L7 Service route, used when no carried route matches.
-    pub default_route: Arc<Proxy>,
+    /// The default L7 Service route, used when no carried route matches, or
+    /// `None` when the bound Service HTTP port has no reachable backing
+    /// workloads.
+    pub default_route: Option<Arc<Proxy>>,
+    /// Router over `carried_routes` only; `None` when the partition carries
+    /// none.
+    carried_router: Option<PartitionRouter>,
 }
 
 impl ServiceWaypointL7RoutePartition {
@@ -333,6 +505,40 @@ impl ServiceWaypointL7RoutePartition {
             .any(|admitted| admitted.eq_ignore_ascii_case(trimmed))
     }
 
+    /// Whether an inner request may be served by this bound Service at all
+    /// (issue #7501 host pinning): its normalized `Host` / `:authority` host
+    /// must be one this Service admits, and an explicit authority port must be
+    /// the bound Service port the outer `CONNECT` named. A request with no
+    /// host at all is refused (fail closed): it cannot be shown to address
+    /// this Service.
+    pub fn admits_request_host(&self, host: Option<&str>, authority_port: Option<u16>) -> bool {
+        let Some(host) = host else {
+            return false;
+        };
+        if authority_port.is_some_and(|port| port != self.target.service_port) {
+            return false;
+        }
+        self.admits_host(host)
+    }
+
+    /// Resolve an admitted inner request to a route of THIS partition only:
+    /// the carried VirtualService route matching `host` and `path` (shared
+    /// router semantics), else the bound Service's default L7 route if it has
+    /// reachable backing workloads. Never a route of another bound Service,
+    /// never a route of the shared table.
+    pub fn resolve(&self, host: &str, path: &str) -> Option<crate::router_cache::RouteMatch> {
+        if let Some(router) = self.carried_router.as_ref()
+            && let Some(matched) = router.0.find_proxy(Some(host), path)
+        {
+            return Some(matched);
+        }
+        let default_route = self.default_route.as_ref()?;
+        Some(crate::router_cache::RouteMatch {
+            proxy: Arc::clone(default_route),
+            path_params: Vec::new(),
+            matched_prefix_len: default_route.listen_path.as_deref().map_or(0, str::len),
+        })
+    }
     /// Number of carried VirtualService routes bound to this Service port.
     pub fn virtual_service_route_count(&self) -> usize {
         self.carried_routes.len()
@@ -343,7 +549,8 @@ impl ServiceWaypointL7RoutePartition {
 /// `GET /service-waypoint/services`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ServiceWaypointL7ServiceSummary {
-    /// HTTP-family ports with a materialized default L7 route, ascending.
+    /// Bound Service HTTP-family ports in the L7 target index (with a
+    /// materialized default L7 route or an unbacked L7 partition), ascending.
     pub l7_http_ports: Vec<u16>,
     /// Distinct materialized VirtualService route proxies attached to the
     /// Service (not authored `http[]` entries: one entry with several
@@ -375,8 +582,12 @@ impl ServiceWaypointL7Routes {
         if bindings.is_empty() {
             return Self::default();
         }
-        let index = ServiceWaypointL7TargetIndex::from_bindings(bindings);
         let inventory = &mesh.service_waypoint_l7_inventory;
+        let index = ServiceWaypointL7TargetIndex::from_bindings_with_inventory(
+            bindings,
+            &inventory.stream_backing_endpoints,
+            &inventory.stream_backing_host_endpoints,
+        );
         // Every bound Service's host variants (reachable or not), keyed to
         // the Service, so a carried route host naming another bound Service
         // is never admitted on this one.
@@ -400,13 +611,18 @@ impl ServiceWaypointL7Routes {
         let mut partitions = BTreeMap::new();
         for binding in bindings {
             let target = &binding.target;
-            let Some(default_route) = config
-                .proxies
-                .iter()
-                .find(|proxy| proxy.namespace == target.namespace && proxy.id == binding.route_id)
-            else {
-                continue;
-            };
+            let default_route =
+                match binding.route_id.as_deref() {
+                    Some(route_id) => {
+                        let Some(proxy) = config.proxies.iter().find(|proxy| {
+                            proxy.namespace == target.namespace && proxy.id == route_id
+                        }) else {
+                            continue;
+                        };
+                        Some(Arc::new(proxy.clone()))
+                    }
+                    None => None,
+                };
             let attached: BTreeSet<(&str, &str)> = inventory
                 .route_attachments
                 .iter()
@@ -446,13 +662,80 @@ impl ServiceWaypointL7Routes {
                     }
                 }
             }
+            // A dedicated route table over the carried routes only. Built from
+            // a configuration with no `mesh` block, so it can never build
+            // partitions of its own. Expand any carried route whose hosts name
+            // THIS bound Service to cover all canonical aliases of the Service
+            // (short name, `<svc>.<ns>`, `<svc>.<ns>.svc`, FQDN) so an inner
+            // request carrying any admitted alias selects the bound
+            // VirtualService instead of falling through to `default_route`.
+            let service_aliases: BTreeSet<String> = binding
+                .hosts
+                .iter()
+                .map(|host| canonical_host(host))
+                .filter(|host| !host.is_empty())
+                .collect();
+            // Reserve every explicit `(host, path_key)` pair declared across
+            // the partition's carried routes before alias expansion so
+            // expanding one carried route across unclaimed Service aliases can
+            // never shadow another carried route's explicit host at the same
+            // path.
+            let mut explicit_host_paths: BTreeSet<(String, &str)> = BTreeSet::new();
+            for route in &carried_routes {
+                let path_key = route.listen_path.as_deref().unwrap_or("/");
+                for host in &route.hosts {
+                    let host = canonical_host(host);
+                    if !host.is_empty() {
+                        explicit_host_paths.insert((host, path_key));
+                    }
+                }
+            }
+            let carried_router = (!carried_routes.is_empty()).then(|| {
+                let carried_config = GatewayConfig {
+                    proxies: carried_routes
+                        .iter()
+                        .map(|route| {
+                            let mut cloned = route.as_ref().clone();
+                            let path_key = route.listen_path.as_deref().unwrap_or("/");
+                            let names_this_service = cloned
+                                .hosts
+                                .iter()
+                                .any(|host| service_aliases.contains(&canonical_host(host)));
+                            if names_this_service {
+                                let mut seen: BTreeSet<String> = cloned
+                                    .hosts
+                                    .iter()
+                                    .map(|host| canonical_host(host))
+                                    .collect();
+                                for alias in &service_aliases {
+                                    if !explicit_host_paths.contains(&(alias.clone(), path_key))
+                                        && seen.insert(alias.clone())
+                                    {
+                                        cloned.hosts.push(alias.clone());
+                                    }
+                                }
+                            }
+                            cloned
+                        })
+                        .collect(),
+                    ..GatewayConfig::default()
+                };
+                PartitionRouter(Arc::new(
+                    crate::router_cache::RouterCache::with_shard_amount(
+                        &carried_config,
+                        PARTITION_ROUTER_CACHE_ENTRIES,
+                        PARTITION_ROUTER_SHARDS,
+                    ),
+                ))
+            });
             partitions.insert(
                 target.clone(),
                 ServiceWaypointL7RoutePartition {
                     target: target.clone(),
                     admitted_hosts: admitted_hosts.into_iter().collect(),
                     carried_routes,
-                    default_route: Arc::new(default_route.clone()),
+                    default_route,
+                    carried_router,
                 },
             );
         }
@@ -508,5 +791,95 @@ impl ServiceWaypointL7Routes {
             l7_http_ports,
             virtual_service_route_count: routes.len(),
         }
+    }
+}
+
+#[cfg(test)]
+mod alias_expansion_tests {
+    use super::*;
+    use crate::modes::mesh::config::MeshConfig;
+
+    #[test]
+    fn alias_expansion_does_not_shadow_explicit_carried_route_host() {
+        let target = ServiceWaypointL7Target {
+            namespace: "shop".to_string(),
+            service: "reviews".to_string(),
+            service_port: 9080,
+        };
+        let short_proxy: Proxy = serde_json::from_value(serde_json::json!({
+            "id": "istio-vs-shop-short-0",
+            "namespace": "shop",
+            "hosts": ["reviews"],
+            "listen_path": "/api",
+            "backend_host": "127.0.0.1",
+            "backend_port": 9081
+        }))
+        .expect("short host proxy");
+        let fqdn_proxy: Proxy = serde_json::from_value(serde_json::json!({
+            "id": "istio-vs-shop-fqdn-0",
+            "namespace": "shop",
+            "hosts": ["reviews.shop.svc.cluster.local"],
+            "listen_path": "/api",
+            "backend_host": "127.0.0.1",
+            "backend_port": 9082
+        }))
+        .expect("fqdn host proxy");
+        let hosts = vec![
+            "reviews".to_string(),
+            "reviews.shop".to_string(),
+            "reviews.shop.svc".to_string(),
+            "reviews.shop.svc.cluster.local".to_string(),
+        ];
+        let mut mesh = MeshConfig::default();
+        mesh.service_waypoint_l7_bindings
+            .push(ServiceWaypointL7Binding {
+                target: target.clone(),
+                route_id: None,
+                upstream_id: None,
+                hosts: hosts.clone(),
+                service_addresses: Vec::new(),
+                backing_endpoints: Vec::new(),
+                backing_host_endpoints: Vec::new(),
+            });
+        mesh.service_waypoint_l7_inventory
+            .bound_services
+            .push(ServiceWaypointBoundService {
+                namespace: "shop".to_string(),
+                service: "reviews".to_string(),
+                hosts,
+            });
+        for route_id in ["istio-vs-shop-short-0", "istio-vs-shop-fqdn-0"] {
+            mesh.service_waypoint_l7_inventory.route_attachments.push(
+                ServiceWaypointRouteAttachment {
+                    route_namespace: "shop".to_string(),
+                    route_id: route_id.to_string(),
+                    service_namespace: "shop".to_string(),
+                    service_name: "reviews".to_string(),
+                },
+            );
+        }
+        let config = GatewayConfig {
+            mesh: Some(Box::new(mesh)),
+            proxies: vec![short_proxy, fqdn_proxy],
+            ..GatewayConfig::default()
+        };
+
+        let routes = ServiceWaypointL7Routes::build(&config);
+        let partition = routes.partition(&target).expect("service partition");
+
+        let short_match = partition
+            .resolve("reviews", "/api")
+            .expect("explicit short host resolves");
+        assert_eq!(short_match.proxy.id, "istio-vs-shop-short-0");
+
+        let fqdn_match = partition
+            .resolve("reviews.shop.svc.cluster.local", "/api")
+            .expect("explicit fqdn host resolves without being shadowed");
+        assert_eq!(fqdn_match.proxy.id, "istio-vs-shop-fqdn-0");
+
+        let alias_match = partition
+            .resolve("reviews.shop.svc", "/api")
+            .expect("unclaimed service alias still expands");
+        assert_eq!(alias_match.proxy.id, "istio-vs-shop-short-0");
     }
 }

@@ -17,7 +17,7 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
 --- a/src/proto/h2/mod.rs
 +++ b/src/proto/h2/mod.rs
 @@ -3,8 +3,9 @@ use std::future::Future;
- use std::io::{Cursor, IoSlice};
+ use std::io::IoSlice;
  use std::pin::Pin;
  use std::task::{Context, Poll};
 +use std::time::Duration;
@@ -281,7 +281,7 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
                      .map_err(crate::Error::new_body_write)?;
 @@ -334,6 +512,9 @@ enum SendBuf<B> {
      Buf(B),
-     Cursor(Cursor<Box<[u8]>>),
+     Cursor(upgrade::TrackedCursor),
      None,
 +    // FERRUM PATCH 005: the leading part of a chunk split at the assigned
 +    // capacity.

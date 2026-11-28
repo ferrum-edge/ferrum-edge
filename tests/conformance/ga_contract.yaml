@@ -158,7 +158,8 @@ capabilities:
     docs_anchor: docs/mesh.md#mesh-data-planes-nodewaypoint-route-carriage
     owner: mesh
     exclusions:
-      - Ambient and ServiceWaypoint data planes apply no mesh http[] routes and are excluded.
+      - Ambient data planes apply no mesh http[] routes and are excluded.
+      - ServiceWaypoint L7 route carriage is verified by its own integration suite and live ServiceWaypoint e2e workflow rather than this Sidecar fixture row.
       - NodeWaypoint route carriage is Experimental with its topology and is not covered by this live row.
       - Cross-namespace carried destinations (served only when a ReferenceGrant in the destination namespace admits them, issue #7499) are proven on a second, multi-namespace control plane in their own namespaces; the main fixture's control plane stays single-namespace.
       - The live split rides one Sidecar client in one namespace; DestinationRule-governed leg-by-leg dispatch is covered by integration tests only.

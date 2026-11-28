@@ -55,13 +55,14 @@
     },
     {
       "id": "hyper-h2-body-progress-and-timeout",
-      "description": "Hyper patches 004 and 005 depend on patch 002's pending-body implementation, and patch 005 rewrites the loop patch 004 extended. Retire them together after adopting an equivalent write-stall bound that preserves positive-capacity progress, or moving the HTTP/2 client off Hyper; patch 005 may retire earlier once hyper or h2 coalesces small window increments itself. Hyper patch 008 applies patch 004's timer to the server response pipe and changes patch 005's whole-chunk condition, and hyper-util patch 002 only forwards patch 008's setting, so both retire with the group.",
+      "description": "Hyper patches 004 and 005 depend on patch 002's pending-body implementation, and patch 005 rewrites the loop patch 004 extended. Retire them together after adopting an equivalent write-stall bound that preserves positive-capacity progress, or moving the HTTP/2 client off Hyper; patch 005 may retire earlier once hyper or h2 coalesces small window increments itself. Hyper patch 008 applies patch 004's timer to the server response pipe and changes patch 005's whole-chunk condition, hyper-util patch 002 only forwards patch 008's setting, and h2 patch 003 supplies the assigned-window, queued-DATA state, and lock-atomic conditional reset APIs required by patches 005 and 008 (h2 patch 003 may retire earlier only when an upstream h2 release exposes equivalent APIs), so all retire with the group.",
       "patch_ids": [
         "hyper-002-min-data-frame-capacity",
         "hyper-004-h2-body-write-timeout",
         "hyper-005-h2-small-window-coalescing",
         "hyper-008-h2-response-write-timeout",
-        "hyper-util-002-forward-h2-response-write-timeout"
+        "hyper-util-002-forward-h2-response-write-timeout",
+        "h2-003-assigned-send-capacity"
       ]
     }
   ],
@@ -1003,7 +1004,7 @@
       "docs_path": "docs/upstream-hyper-patches/008-h2-response-write-timeout/",
       "owner": "Ferrum Edge maintainers",
       "owner_github": null,
-      "reason": "hyper's HTTP/2 server response pipe parks in poll_capacity while the client grants no flow-control window, and polls nothing else; a client that keeps its connection alive but never sends WINDOW_UPDATE held the response body and the backend connection behind it indefinitely, out of reach of the transport-level FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS bound (#6998 follow-up). hyper::server::conn::http2::Builder::response_write_timeout runs patch 004's write-stall timer in the response pipe only while a ready chunk has no window assigned, and resets the stream with CANCEL when it fires.",
+      "reason": "hyper's HTTP/2 server response pipe parks in poll_capacity while the client grants no flow-control window, and polls nothing else; a client that keeps its connection alive but never sends WINDOW_UPDATE (or shrinks its window via SETTINGS_INITIAL_WINDOW_SIZE while DATA sits queued in h2's pending_send queue) held the response body and the backend connection behind it indefinitely, out of reach of the transport-level FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS bound (#6998 follow-up). hyper::server::conn::http2::Builder::response_write_timeout runs patch 004's write-stall timer in the response pipe while either a ready chunk has no window assigned or queued DATA remains in h2's flow-controlled pending_send queue with zero assigned window, and atomically resets only that stream with CANCEL under the h2 lock when it fires.",
       "upstream": {
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/hyper",
@@ -1058,6 +1059,36 @@
       ]
     },
     {
+      "id": "hyper-010-h2-connect-content-length-stream-reset",
+      "label": "hyper HTTP/2 server resets only the stream on CONNECT with nonzero Content-Length",
+      "crate": "hyper",
+      "vendored_version": "1.10.0",
+      "vendor_path": "vendor/hyper-1.10.0-ferrum-patched",
+      "docs_path": "docs/upstream-hyper-patches/010-h2-connect-content-length-stream-reset/",
+      "owner": "Ferrum Edge maintainers",
+      "owner_github": null,
+      "reason": "In hyper 1.10.0 proto::h2::server, an HTTP/2 CONNECT request carrying a nonzero Content-Length header called respond.send_reset(INTERNAL_ERROR) and immediately returned Poll::Ready(Ok(())) from the connection accept loop, tearing down healthy sibling streams on multiplexed connections (including ServiceWaypoint L7 HBONE tunnels) as a clean close. Continuing the accept loop resets only the malformed stream.",
+      "upstream": {
+        "filing": "deliberate_fork_unfiled",
+        "github_repo": "hyperium/hyper",
+        "pr_number": null,
+        "issue_number": null,
+        "fork_ref": null
+      },
+      "reaffirmation": null,
+      "retirement": {
+        "trigger": "An upstream hyper release continues the HTTP/2 server accept loop after resetting a CONNECT request with nonzero Content-Length, or the vendored hyper is retired.",
+        "co_retirement_group": null,
+        "compatible_release_test": {
+          "status": "not_started",
+          "notes": null
+        }
+      },
+      "regression_tests": [
+        "vendor/hyper-1.10.0-ferrum-patched (proto::h2::server::ferrum_connect_content_length_tests)"
+      ]
+    },
+    {
       "id": "h2-001-coalesce-data-frame-writes",
       "label": "h2 writes several DATA frames per write call",
       "crate": "h2",
@@ -1096,7 +1127,7 @@
       "docs_path": "docs/upstream-h2-patches/003-assigned-send-capacity/",
       "owner": "Ferrum Edge maintainers",
       "owner_github": null,
-      "reason": "SendStream::capacity() is capped by the per-stream send buffer as well as the window, so Hyper patch 005 could not tell a short peer window from a full send buffer and split every chunk larger than the buffer. A 1 MiB backend response chunk against the 400 KiB default buffer then stalled the frontend response pipe mid-chunk. The read-only capacity_and_assigned() accessor, which reads both values under one lock, lets the pipe split only when the window is short.",
+      "reason": "SendStream::capacity() is capped by the per-stream send buffer as well as the window, so Hyper patch 005 could not tell a short peer window from a full send buffer and split every chunk larger than the buffer. Hyper patch 008 also needs atomic (buffered_send_data, assigned_send_window) snapshots and lock-atomic conditional resets (reset_if_no_capacity, reset_if_queued_stalled) so response write timeouts distinguish flow-control stalls from codec transport backpressure and never race a concurrent WINDOW_UPDATE or partial drain.",
       "upstream": {
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/h2",
@@ -1106,8 +1137,8 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "Retire with Hyper patch 005, or earlier when an h2 release exposes the assigned send window (or Hyper stops splitting chunks at send capacity). Retiring it alone falls Hyper patch 005 back to splitting at capacity(), a throughput cost, not a correctness one.",
-        "co_retirement_group": null,
+        "trigger": "Co-retire with Hyper patches 005 and 008 (group hyper-h2-body-progress-and-timeout), or earlier when an h2 release exposes equivalent assigned-window, flow-controlled queue state, and lock-atomic stall-reset semantics (or Hyper adopts equivalent timeout and coalescing behavior). Hyper patch 008 relies on these APIs for timeout correctness, not only throughput.",
+        "co_retirement_group": "hyper-h2-body-progress-and-timeout",
         "compatible_release_test": {
           "status": "not_started",
           "notes": null

@@ -5680,6 +5680,17 @@ pub struct MeshConfig {
     #[serde(skip)]
     pub service_waypoint_l7_inventory:
         crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7Inventory,
+    /// Runtime-only authoritative `(namespace, name)` Service ownership set
+    /// captured by the control plane BEFORE `filter_mesh_config_to_request`
+    /// narrows `mesh.services` to the subscriber's visible namespaces (issue
+    /// #7501). Used solely by `service_waypoint_http_route_set` to prune
+    /// unbound-Service hostnames from carried multi-host VirtualServices even
+    /// when those unbound Services live outside the waypoint's visible
+    /// namespaces. `serde(skip)`: never operator-settable and never on the
+    /// `config_json` wire or `MeshSlice`.
+    #[serde(skip)]
+    pub service_waypoint_authoritative_service_identities:
+        std::collections::BTreeSet<(String, String)>,
 }
 
 /// One destination the authenticated inbound CONNECT terminator may relay to,
@@ -6146,7 +6157,7 @@ pub fn inbound_relay_resolved_ip_is_loopback_namespace(ip: std::net::IpAddr) -> 
 /// that form in the loopback-namespace arm and out of accepted-local-address
 /// and inventory matching. Ordinary mapped non-loopback (`::ffff:10.1.2.3`)
 /// stays non-loopback so canonical equivalence is preserved there.
-fn inbound_relay_host_is_loopback_namespace(host: &str) -> bool {
+pub(crate) fn inbound_relay_host_is_loopback_namespace(host: &str) -> bool {
     let host = host.strip_suffix('.').unwrap_or(host);
     const LOCALHOST_SUFFIX: &str = ".localhost";
     if host.eq_ignore_ascii_case("localhost")
@@ -6792,6 +6803,7 @@ impl Default for MeshConfig {
             inbound_relay_node_local_registry: Default::default(),
             service_waypoint_l7_bindings: Vec::new(),
             service_waypoint_l7_inventory: Default::default(),
+            service_waypoint_authoritative_service_identities: std::collections::BTreeSet::new(),
         }
     }
 }

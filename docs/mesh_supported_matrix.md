@@ -128,24 +128,25 @@ enrolled rows and required live assertion IDs; fixture detail is in the
   `networking.istio.io/VirtualService` to core `Service`), an existing
   non-`ExternalName` Service declaring the port, and EndpointSlice attribution,
   or the VirtualService is refused (`FerrumAccepted=False`, `RefNotPermitted`);
-  an admitted destination is routed by a Sidecar or NodeWaypoint that sees the
-  Service (a NodeWaypoint authorizes it against the destination namespace's
-  AuthorizationPolicy and RequestAuthentication), and the grant never makes the
-  Service reachable through ordinary capture (issue #7499; see [mesh.md →
+  an admitted destination is routed by a Sidecar, NodeWaypoint, or
+  ServiceWaypoint that sees the Service (a NodeWaypoint or ServiceWaypoint
+  authorizes it against the destination namespace's AuthorizationPolicy and
+  RequestAuthentication), and the grant never makes the Service reachable
+  through ordinary capture (issues #7499, #7501; see [mesh.md →
   Cross-namespace destinations](mesh.md#cross-namespace-destinations)).
 
   | Topology | Mesh-bound VirtualService `http[]` routes |
   |---|---|
   | NodeWaypoint | Applied (Experimental). |
   | Sidecar | Applied (Experimental), client-side on the outbound capture listener, over SVID-mTLS to each destination workload. Never served on the inbound `:15006` listener. Live-gated in `mesh-e2e-sidecar` (issue #7502): a Kubernetes VirtualService that the control plane translates (`FerrumAccepted=True`) and serves over native `MeshSubscribe` splits 1000 captured requests 90/10 (85-95% window) on a Sidecar client across two STRICT-mTLS destinations and dispatches its `x-canary` header rule. Other `http[]` actions (rewrites, retries, timeouts, faults, mirrors, DestinationRule leg-by-leg dispatch) have deterministic integration coverage only. |
-  | ServiceWaypoint (GAMMA) | **Not applied** yet — the control plane projects the bound Services' routes (gated on a `waypoint_for: service`/`all` binding, with the anti-hijack namespace rule, admitting bound Service destinations in the route's own namespace and external hosts) and the data plane materializes them per bound Service (issue #7500), but the HBONE `:15008` listener stays an L4 relay and serves none of them until HTTP termination inside the tunnel lands (#7501). Cross-namespace Service destinations remain excluded from ServiceWaypoint projection even when ReferenceGrant-admitted for Sidecar and NodeWaypoint under #7499. |
+  | ServiceWaypoint (GAMMA) | Applied (Beta) — the control plane projects the bound Services' routes (gated on a `waypoint_for: service`/`all` binding, with the anti-hijack namespace rule, including ReferenceGrant-admitted cross-namespace destinations under #7499), the data plane materializes them per bound Service (issue #7500), and the HBONE `:15008` listener terminates HTTP/1.1 and HTTP/2 inside an authenticated `CONNECT` to a bound Service HTTP port and serves each inner request through that Service's partition (issue #7501): host pinning, destination-scoped per-branch authorization, admission-fence revocation. Stream-family ports and `connect-udp` stay L4 relays. Covered by deterministic integration tests and the `mesh-e2e-service-waypoint-live.yml` kind suite (#7503). |
   | Ambient | **Not applied** — as in Istio, the L4 ambient data plane does not do L7 routing; bind a waypoint. |
   | Ingress gateways (`spec.gateways` naming a Gateway) | Applied as gateway routes; unrelated to the mesh slice. |
 
   The Kubernetes status of a mesh-bound VirtualService with `http[]` routes
-  says so: `status.ferrum.translation.mesh_http_routes: sidecar_and_node_waypoint`
-  and a `FerrumAccepted` message note naming the data planes that ignore them
-  (issues #7390, #7423). See [mesh.md → Mesh data planes: NodeWaypoint route
+  says so: `status.ferrum.translation.mesh_http_routes: sidecar_node_and_service_waypoint`
+  and a `FerrumAccepted` message note naming the data plane that ignores them
+  (Ambient; issues #7390, #7423, #7501). See [mesh.md → Mesh data planes: NodeWaypoint route
   carriage](mesh.md#mesh-data-planes-nodewaypoint-route-carriage).
 
 ## Wildcard-host egress ServiceEntries
@@ -348,9 +349,7 @@ ledger unless they change the support contract.
 
 | Deferral | Issue | Doc anchor |
 |---|---|---|
-| ServiceWaypoint `http_routes` projection of authorized cross-namespace legs (today the bound Services' same-namespace routes are projected and materialized; a route with a cross-namespace destination is not carried onto a ServiceWaypoint yet, even when ReferenceGrant-admitted for Sidecar and NodeWaypoint under #7499) | [#7500](https://github.com/ferrum-edge/ferrum-edge/issues/7500) | [mesh.md → ServiceWaypoint route projection](mesh.md#servicewaypoint-route-projection) |
-| ServiceWaypoint L7 HTTP/1.1 and HTTP/2 termination and bound-Service dispatch on HBONE `:15008` (today an L4 relay only) | [#7501](https://github.com/ferrum-edge/ferrum-edge/issues/7501) | [mesh.md → Service Waypoint](mesh.md#service-waypoint) |
-| Live ServiceWaypoint end-to-end L7 assertions in kind (today `mesh-e2e-service-waypoint-live.yml` verifies bound-Service projection and explicitly skips L7 assertions until #7501 ships) | [#7503](https://github.com/ferrum-edge/ferrum-edge/issues/7503) | [mesh.md → Topology maturity](mesh.md#topology-maturity) |
+| Live ServiceWaypoint end-to-end suite release-blocking promotion (`mesh-e2e-service-waypoint-live.yml` verifies bound-Service projection, 90/10 split, header dispatch, host pinning, authz, and ReferenceGrant cross-namespace legs in kind) | [#7503](https://github.com/ferrum-edge/ferrum-edge/issues/7503) | [mesh.md → Topology maturity](mesh.md#topology-maturity) |
 
 All mesh limitations, including these, are also summarized with workarounds in
 [known_limitations.md](known_limitations.md#service-mesh).

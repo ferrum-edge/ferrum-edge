@@ -214,6 +214,9 @@ pub struct XdsClientConfig {
     /// `http[]` routes of its bound Services (issue #7500); advertised in
     /// `Node.metadata` so the CP carries them on the slice.
     pub service_waypoint_http_routes: bool,
+    /// ServiceWaypoint L7 termination and cross-namespace grant payload
+    /// capability (issue #7501).
+    pub service_waypoint_l7_termination: bool,
     pub stream_channel_capacity: usize,
     pub primary_retry_secs: u64,
     /// Client connection timeout. `0` disables tonic's explicit connect timeout.
@@ -1120,6 +1123,7 @@ async fn run_ads_stream_with_auth(
             node_waypoint_capture_scoping: config.node_waypoint_capture_scoping,
             sidecar_http_routes: config.sidecar_http_routes,
             service_waypoint_http_routes: config.service_waypoint_http_routes,
+            service_waypoint_l7_termination: config.service_waypoint_l7_termination,
         },
     ) {
         send_ads_request(&tx, request, timings.outbound).await?;
@@ -2963,6 +2967,7 @@ mod tests {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
             stream_channel_capacity: 32,
             primary_retry_secs: 300,
             connect_timeout_seconds: 10,

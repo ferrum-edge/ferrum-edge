@@ -1442,6 +1442,90 @@ impl<B> StreamRef<B> {
         me.actions.send.capacity_and_assigned(&mut stream)
     }
 
+    // FERRUM PATCH 003: see `SendStream::queued_send_state`.
+    pub fn queued_send_state(&self) -> (usize, WindowSize) {
+        let mut me = self.opaque.inner.lock().unwrap();
+        let me = &mut *me;
+
+        let mut stream = me.store.resolve(self.opaque.key);
+
+        me.actions.send.queued_send_state(&mut stream)
+    }
+
+    // FERRUM PATCH 003: atomically check under the streams lock whether the
+    // stream still has zero send capacity — and, when `require_zero_assigned`
+    // is true, zero assigned flow-control window (both unclaimed and total
+    // covering queued DATA) plus no reduction in `buffered_send_data` below
+    // `expected_buffered` — then invoke `before_reset` (so timeout signals are
+    // published before waking the peer/response task) and issue `RST_STREAM`.
+    pub fn reset_if_no_capacity(
+        &mut self,
+        reason: Reason,
+        require_zero_assigned: bool,
+        expected_buffered: Option<usize>,
+        before_reset: impl FnOnce(),
+    ) -> bool {
+        let mut me = self.opaque.inner.lock().unwrap();
+        let me = &mut *me;
+
+        let mut stream = me.store.resolve(self.opaque.key);
+        if stream.state.is_reset() || stream.is_closed() {
+            return false;
+        }
+        let (capacity, unclaimed_assigned) = me.actions.send.capacity_and_assigned(&mut stream);
+        let (buffered, total_assigned) = me.actions.send.queued_send_state(&mut stream);
+        if capacity > 0
+            || (require_zero_assigned && (unclaimed_assigned > 0 || total_assigned > 0))
+            || expected_buffered.is_some_and(|exp| buffered < exp)
+        {
+            return false;
+        }
+        before_reset();
+        let mut send_buffer = self.send_buffer.inner.lock().unwrap();
+        let send_buffer = &mut *send_buffer;
+
+        match me
+            .actions
+            .send_reset(stream, reason, Initiator::User, &mut me.counts, send_buffer)
+        {
+            Ok(()) => true,
+            Err(crate::proto::error::GoAway { .. }) => {
+                unreachable!();
+            }
+        }
+    }
+
+    // FERRUM PATCH 003: atomically check under the streams lock whether
+    // flow-controlled queued DATA is still present without having drained below
+    // `expected_buffered` and with zero assigned window
+    // (`buffered_send_data >= expected_buffered && buffered_send_data > 0 && send_flow.available() == 0`)
+    // before issuing `RST_STREAM`.
+    pub fn reset_if_queued_stalled(&mut self, reason: Reason, expected_buffered: usize) -> bool {
+        let mut me = self.opaque.inner.lock().unwrap();
+        let me = &mut *me;
+
+        let mut stream = me.store.resolve(self.opaque.key);
+        if stream.state.is_reset() || stream.is_closed() {
+            return false;
+        }
+        let (buffered, assigned) = me.actions.send.queued_send_state(&mut stream);
+        if buffered == 0 || assigned > 0 || buffered < expected_buffered {
+            return false;
+        }
+        let mut send_buffer = self.send_buffer.inner.lock().unwrap();
+        let send_buffer = &mut *send_buffer;
+
+        match me
+            .actions
+            .send_reset(stream, reason, Initiator::User, &mut me.counts, send_buffer)
+        {
+            Ok(()) => true,
+            Err(crate::proto::error::GoAway { .. }) => {
+                unreachable!();
+            }
+        }
+    }
+
     /// Request to be notified when the stream's capacity increases
     pub fn poll_capacity(&mut self, cx: &Context) -> Poll<Option<Result<WindowSize, UserError>>> {
         let mut me = self.opaque.inner.lock().unwrap();

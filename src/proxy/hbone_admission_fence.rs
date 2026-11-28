@@ -377,8 +377,8 @@ impl HboneRevocationReason {
 
 /// Which relay-destination ownership guard admitted the tunnel, so the sweep
 /// re-applies exactly that guard (`handle_hbone_request` /
-/// `handle_hbone_udp_request` parity).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `handle_hbone_udp_request` / ServiceWaypoint L7 termination parity).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HboneRelayDestinationGate {
     /// Synthesized Ambient/NodeWaypoint/ServiceWaypoint inbound relay: the
     /// destination must remain one this proxy terminates for.
@@ -394,6 +394,30 @@ pub enum HboneRelayDestinationGate {
     /// CONNECT that matched an HTTP route on the inbound listener (issue
     /// #6110).
     Configured,
+    /// ServiceWaypoint L7 termination (issue #7501): the tunnel carries inner
+    /// HTTP requests for this bound Service HTTP port, each of which runs the
+    /// full plugin chain against the generation current when it arrives. The
+    /// sweep therefore re-applies no authorize chain to the outer tunnel (an
+    /// `AuthorizationPolicy` with HTTP-only rules cannot be judged against a
+    /// tunnel), only the credential and PeerAuthentication gates and this
+    /// gate: the original CONNECT authority must still classify to this exact
+    /// bound Service HTTP port in the current generation's
+    /// `ServiceWaypointL7TargetIndex`, or the tunnel is revoked as
+    /// `relay_destination` (binding withdrawn, Service removed, port no longer
+    /// HTTP-family, or backing pod endpoint withdrawn for an endpoint-addressed
+    /// CONNECT).
+    ServiceWaypointL7(
+        crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7Target,
+        Option<(String, u16)>,
+    ),
+}
+
+impl HboneRelayDestinationGate {
+    /// Whether this tunnel terminates HTTP inside itself (issue #7501), so
+    /// its outer CONNECT carries no authorize-chain verdict to re-issue.
+    pub fn terminates_l7(&self) -> bool {
+        matches!(self, Self::ServiceWaypointL7(..))
+    }
 }
 
 /// The peer credential an HBONE CONNECT was admitted on, retained so a sweep
@@ -726,6 +750,11 @@ pub struct HboneAdmissionSnapshot {
     pub has_verified_peer_certificate: bool,
     pub mesh_inbound_pre_handshake_app_port: Option<u16>,
     pub destination_gate: HboneRelayDestinationGate,
+    /// Original outer CONNECT `(host, port)` for inbound byte-stream tunnels so
+    /// a ServiceWaypoint sweep can re-classify it against the current
+    /// generation's `ServiceWaypointL7TargetIndex` and revoke a live L4 relay
+    /// if a reload moves its destination to L7 termination or ambiguity.
+    pub connect_authority: Option<(String, u16)>,
     /// The address the relay actually dialled, when one was resolved. The
     /// ordinary inbound relay screens post-DNS loopback answers before the
     /// dial, and the sweep re-applies that screen to this address — authority
@@ -2129,6 +2158,43 @@ impl HboneAdmissionFence {
             return Some(reason);
         }
 
+        // ServiceWaypoint L7 termination (issue #7501): every inner request
+        // runs the whole plugin chain against the generation current when it
+        // arrives, so the outer tunnel has no authorize verdict to re-issue and
+        // no reuse classification to re-fold. Only the transport and
+        // bound-Service gates apply, in the CONNECT path's order.
+        if let HboneRelayDestinationGate::ServiceWaypointL7(target, connect_authority) =
+            &snapshot.destination_gate
+        {
+            if mesh_inbound_peer_auth_transport_mismatch_for_policy(
+                policy,
+                snapshot.ctx.mesh_direction,
+                snapshot.mesh_inbound_pre_handshake_app_port,
+                proxy,
+                snapshot.upstream_target.as_deref(),
+                snapshot.is_tls,
+                snapshot.has_verified_peer_certificate,
+            )
+            .is_some()
+            {
+                return Some(HboneRevocationReason::PeerAuthTransport);
+            }
+            let index = epoch.route_table.service_waypoint_l7_routes().index();
+            let still_admitted = match connect_authority {
+                Some((host, port)) => matches!(
+                    index.classify_authority(host, *port),
+                    crate::modes::mesh::service_waypoint_l7::ServiceWaypointConnectMode::TerminateL7(
+                        ref current,
+                    ) if current.as_ref() == target
+                ),
+                None => index.contains(target),
+            };
+            if !still_admitted {
+                return Some(HboneRevocationReason::RelayDestination);
+            }
+            return None;
+        }
+
         // Resolved ONCE, from the generation now current, and shared by the two
         // gates below that need it. `authorize_chain_denies` resolved it
         // unconditionally before the reuse gate existed — including for the
@@ -2180,7 +2246,8 @@ impl HboneAdmissionFence {
         }
 
         let mesh = epoch.config.mesh.as_deref();
-        let destination_owned = match snapshot.destination_gate {
+        let l7_index = epoch.route_table.service_waypoint_l7_routes().index();
+        let destination_owned = match &snapshot.destination_gate {
             HboneRelayDestinationGate::InboundRelay => {
                 let authority_owned = inbound_hbone_relay_effective_destination_decision(
                     proxy,
@@ -2189,7 +2256,22 @@ impl HboneAdmissionFence {
                     snapshot.ctx.mesh_inbound_terminator_ip,
                 )
                 .is_ok();
-                authority_owned && inbound_relay_resolved_ip_admitted(mesh, snapshot.resolved_ip)
+                let still_l4 = if l7_index.is_empty() {
+                    true
+                } else {
+                    let (orig_host, orig_port) = snapshot
+                        .connect_authority
+                        .as_ref()
+                        .map(|(h, p)| (h.as_str(), *p))
+                        .unwrap_or((proxy.backend_host.as_str(), proxy.backend_port));
+                    matches!(
+                        l7_index.classify_authority(orig_host, orig_port),
+                        crate::modes::mesh::service_waypoint_l7::ServiceWaypointConnectMode::NotL7Target
+                    )
+                };
+                authority_owned
+                    && inbound_relay_resolved_ip_admitted(mesh, snapshot.resolved_ip)
+                    && still_l4
             }
             HboneRelayDestinationGate::IngressRelay => {
                 inbound_ingress_relay_effective_destination_allowed(
@@ -2217,9 +2299,36 @@ impl HboneAdmissionFence {
             HboneRelayDestinationGate::Configured => {
                 // A configured route has no ownership guard, but a reload can
                 // make it an HTTP route on the Sidecar inbound listener, where
-                // the peer's next bare CONNECT would be refused (issue #6110).
+                // the peer's next bare CONNECT would be refused (issue #6110),
+                // or make its original CONNECT authority a ServiceWaypoint L7
+                // target / ambiguous target (issue #7501).
                 let direction = snapshot.ctx.mesh_direction;
-                !sidecar_inbound_refuses_matched_http_connect(proxy, direction, mesh)
+                let still_l4 = if direction
+                    == Some(crate::modes::mesh::MeshTrafficDirection::Inbound)
+                    && !l7_index.is_empty()
+                    && let Some((orig_host, orig_port)) = snapshot.connect_authority.as_ref()
+                {
+                    matches!(
+                        l7_index.classify_authority(orig_host, *orig_port),
+                        crate::modes::mesh::service_waypoint_l7::ServiceWaypointConnectMode::NotL7Target
+                    )
+                } else {
+                    true
+                };
+                !sidecar_inbound_refuses_matched_http_connect(proxy, direction, mesh) && still_l4
+            }
+            // Decided before the authorize chain above, and never reaches here.
+            HboneRelayDestinationGate::ServiceWaypointL7(target, connect_authority) => {
+                let index = epoch.route_table.service_waypoint_l7_routes().index();
+                match connect_authority {
+                    Some((host, port)) => matches!(
+                        index.classify_authority(host, *port),
+                        crate::modes::mesh::service_waypoint_l7::ServiceWaypointConnectMode::TerminateL7(
+                            ref current,
+                        ) if current.as_ref() == target
+                    ),
+                    None => index.contains(target),
+                }
             }
         };
         if !destination_owned {

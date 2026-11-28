@@ -1478,7 +1478,8 @@ impl<T> NamespacedUpstreamMap<T> {
 /// (`crate::modes::mesh`) builds the same index so both decide "which
 /// workloads does this route reach" identically.
 #[derive(Default)]
-pub(crate) struct DestinationPolicyScopeIndex {
+#[doc(hidden)]
+pub struct DestinationPolicyScopeIndex {
     by_upstream: NamespacedUpstreamMap<Vec<crate::modes::mesh::runtime::PolicyScopeCache>>,
     by_backend: HashMap<DestinationBackendKey, Vec<crate::modes::mesh::runtime::PolicyScopeCache>>,
     by_namespaced_backend: HashMap<
@@ -1507,7 +1508,8 @@ impl DestinationPolicyScopeIndex {
     /// the upstream index alone, and a direct backend by its qualified alias
     /// first, then by its name in `namespace`. `None` means the target is not
     /// a modeled destination (or not fully resolvable).
-    pub(crate) fn scopes_for_target(
+    #[doc(hidden)]
+    pub fn scopes_for_target(
         &self,
         namespace: &str,
         upstream_id: Option<&str>,
@@ -1537,7 +1539,8 @@ impl DestinationPolicyScopeIndex {
     /// scope means "unresolved" rather than "not a mesh workload". Mirrors
     /// `MeshAuthz::proxy_requires_destination_scope` for an index built with
     /// route-upstream metadata.
-    pub(crate) fn target_requires_scope(
+    #[doc(hidden)]
+    pub fn target_requires_scope(
         &self,
         namespace: &str,
         upstream_id: Option<&str>,
@@ -1545,6 +1548,9 @@ impl DestinationPolicyScopeIndex {
     ) -> bool {
         if let Some(upstream_id) = upstream_id {
             return upstream_id.starts_with("__mesh-out-upstream-")
+                || upstream_id.starts_with(
+                    crate::modes::mesh::service_waypoint_l7::SERVICE_WAYPOINT_L7_UPSTREAM_ID_PREFIX,
+                )
                 || (node_waypoint_generated_route_upstream_id(upstream_id)
                     && self
                         .route_upstreams_requiring_scope
@@ -1564,7 +1570,8 @@ impl DestinationPolicyScopeIndex {
 /// Build the NodeWaypoint destination scope index from the same config keys
 /// the `mesh_authz` instance reads (`cluster_domain`, `cluster_domains`,
 /// `node_waypoint_route_upstreams`).
-pub(crate) fn node_waypoint_destination_scope_index(
+#[doc(hidden)]
+pub fn node_waypoint_destination_scope_index(
     slice: &MeshSlice,
     config: &Value,
 ) -> Result<DestinationPolicyScopeIndex, String> {
@@ -1873,14 +1880,18 @@ fn destination_policy_scopes_for_service_port(
     service_port: &crate::modes::mesh::config::ServicePort,
     workloads: &[crate::modes::mesh::config::Workload],
     multi_cluster: Option<&crate::modes::mesh::config::MultiClusterConfig>,
+    exact_service_attachment: bool,
 ) -> ServicePortDestinationScopes {
     let mut scopes = DestinationScopeSet::default();
     let mut endpoint_backends = HashSet::new();
     let mut endpoint_scopes: HashMap<_, Vec<crate::modes::mesh::runtime::PolicyScopeCache>> =
         HashMap::new();
-    for workload in
+    let matched = if exact_service_attachment {
+        crate::modes::mesh::matched_local_service_workloads_exact(service, workloads, multi_cluster)
+    } else {
         crate::modes::mesh::matched_local_service_workloads(service, workloads, multi_cluster)
-    {
+    };
+    for workload in matched {
         if workload.addresses.is_empty() {
             continue;
         }
@@ -2124,11 +2135,30 @@ fn destination_policy_scope_index(
                 ),
                 Some(service_port.port),
             );
+            index.upstream_policy_ports.insert(
+                &service.namespace,
+                crate::modes::mesh::service_waypoint_l7::service_waypoint_l7_upstream_id(
+                    &service.namespace,
+                    &service.name,
+                    service_port.port,
+                ),
+                Some(service_port.port),
+            );
+            index.upstream_policy_ports.insert(
+                &service.namespace,
+                crate::modes::mesh::service_waypoint_l7::service_waypoint_l7_rewrite_upstream_id(
+                    &service.namespace,
+                    &service.name,
+                    service_port.port,
+                ),
+                Some(service_port.port),
+            );
             let scopes = destination_policy_scopes_for_service_port(
                 service,
                 service_port,
                 &slice.workloads,
                 slice.multi_cluster.as_ref(),
+                !slice.service_waypoint_bound_services.is_empty(),
             );
             if scopes.scopes.is_empty() {
                 continue;
@@ -2138,6 +2168,27 @@ fn destination_policy_scope_index(
             index.by_upstream.insert(
                 &service.namespace,
                 crate::modes::mesh::mesh_outbound_upstream_id(
+                    &service.namespace,
+                    &service.name,
+                    service_port.port,
+                ),
+                scopes.scopes.clone(),
+            );
+            // The ServiceWaypoint default L7 upstream of the same Service port
+            // (issues #7500, #7501) reaches exactly the same backing workloads.
+            index.by_upstream.insert(
+                &service.namespace,
+                crate::modes::mesh::service_waypoint_l7::service_waypoint_l7_upstream_id(
+                    &service.namespace,
+                    &service.name,
+                    service_port.port,
+                ),
+                scopes.scopes.clone(),
+            );
+            // Its authority-rewrite clone (Sidecar-mTLS destinations) too.
+            index.by_upstream.insert(
+                &service.namespace,
+                crate::modes::mesh::service_waypoint_l7::service_waypoint_l7_rewrite_upstream_id(
                     &service.namespace,
                     &service.name,
                     service_port.port,
@@ -2191,12 +2242,20 @@ fn destination_policy_scope_index(
     // Review F4 (round 5): every ordinary Service upstream above is scoped
     // from the routing view alone, exactly as without any grant. Only a
     // cross-namespace destination clone (issue #7499) also reaches the
-    // workloads the data plane holds apart for authorized routes, so only its
-    // targets resolve against the complete destination view.
+    // workloads the data plane holds apart for authorized routes, and is
+    // bounded to workloads of the target Service's own namespace or the
+    // subscriber/waypoint namespace (mirroring `narrow_cross_namespace_target_service_refs`
+    // and `materialize_cross_namespace_destination_sources`) even when an
+    // already-bound Service keeps third-namespace WorkloadEntries for ordinary
+    // routing.
     let mut clone_service_port_scopes = HashMap::new();
     let mut clone_service_port_endpoints = HashMap::new();
     let mut clone_workload_backend_hosts = workload_backend_hosts.clone();
-    if !destination_workloads.is_empty() {
+    let has_cross_namespace_clones = route_upstreams.iter().any(|upstream| {
+        crate::modes::mesh::is_cross_namespace_destination_clone_id(&upstream.id)
+            || crate::modes::mesh::is_cross_namespace_destination_source_id(&upstream.id)
+    });
+    if !destination_workloads.is_empty() || has_cross_namespace_clones {
         let complete: Vec<crate::modes::mesh::config::Workload> = slice
             .workloads
             .iter()
@@ -2211,12 +2270,18 @@ fn destination_policy_scope_index(
             }
         }
         for service in &slice.services {
+            let granted_workloads: Vec<crate::modes::mesh::config::Workload> = complete
+                .iter()
+                .filter(|w| w.namespace == service.namespace || w.namespace == slice.namespace)
+                .cloned()
+                .collect();
             for service_port in &service.ports {
                 let scopes = destination_policy_scopes_for_service_port(
                     service,
                     service_port,
-                    &complete,
+                    &granted_workloads,
                     slice.multi_cluster.as_ref(),
+                    !slice.service_waypoint_bound_services.is_empty(),
                 );
                 if scopes.scopes.is_empty() {
                     continue;
@@ -2228,8 +2293,8 @@ fn destination_policy_scope_index(
         }
     }
     for upstream in route_upstreams {
-        let clone = !destination_workloads.is_empty()
-            && crate::modes::mesh::is_cross_namespace_destination_clone_id(&upstream.id);
+        let clone = crate::modes::mesh::is_cross_namespace_destination_clone_id(&upstream.id)
+            || crate::modes::mesh::is_cross_namespace_destination_source_id(&upstream.id);
         let (service_port_scopes, service_port_endpoints, workload_backend_hosts) = if clone {
             (
                 &clone_service_port_scopes,
@@ -2323,6 +2388,17 @@ fn destination_policy_scope_index(
         }
     }
     index
+}
+
+/// How a carried route's alternative candidate destinations are judged.
+#[derive(Clone, Copy)]
+enum RouteBranchJudge<'a> {
+    /// NodeWaypoint per-pod scoping: the request's source pod scope, `None`
+    /// when absent (candidates are then judged on mesh-wide policies only).
+    NodeWaypoint(Option<&'a crate::modes::mesh::runtime::PolicyScopeCache>),
+    /// An inner request of an L7-terminated ServiceWaypoint tunnel (issue
+    /// #7501): each candidate on its own destination workloads.
+    ServiceWaypoint,
 }
 
 /// Evaluate every applicable destination scope, in Istio's CUSTOM → DENY →
@@ -3250,16 +3326,21 @@ impl MeshAuthz {
         // destinations' scopes, but never the source-scope census: without the
         // grant they would not be loaded, and a grant changes only the routes
         // that name its target.
-        let route_destination_policies = if per_pod_policy_scoping {
-            parse_node_waypoint_route_destination_policies(config)?
-        } else {
-            RouteDestinationPolicies::default()
-        };
-        let route_destination_workloads = if per_pod_policy_scoping {
-            parse_node_waypoint_route_destination_workloads(config)?
-        } else {
-            Vec::new()
-        };
+        let ambient_udp_source_scoping = parse_scoping_flag(config, "ambient_udp_source_scoping")?;
+        let service_waypoint_destination_scope_required =
+            ambient_udp_source_scoping && slice.waypoint_name.is_some();
+        let route_destination_policies =
+            if per_pod_policy_scoping || service_waypoint_destination_scope_required {
+                parse_node_waypoint_route_destination_policies(config)?
+            } else {
+                RouteDestinationPolicies::default()
+            };
+        let route_destination_workloads =
+            if per_pod_policy_scoping || service_waypoint_destination_scope_required {
+                parse_node_waypoint_route_destination_workloads(config)?
+            } else {
+                Vec::new()
+            };
         let has_scoped_ordinary_policies = per_pod_policy_scoping && {
             let ordinary: Vec<MeshPolicy> = slice
                 .mesh_policies
@@ -3297,7 +3378,6 @@ impl MeshAuthz {
         validate_policy_ip_inputs(&slice.mesh_policies)?;
         validate_policy_request_matchers(&slice.mesh_policies)?;
         validate_waypoint_target_ref_evidence(&slice)?;
-        let ambient_udp_source_scoping = parse_scoping_flag(config, "ambient_udp_source_scoping")?;
         let mut relay_policy_superset = if ambient_udp_source_scoping {
             slice.mesh_policies.clone()
         } else {
@@ -3362,8 +3442,6 @@ impl MeshAuthz {
         // Computed BEFORE the capture merge above, over the ordinary set only;
         // `has_scoped_capture_destination_policies` covers the capture inventory.
         let has_scoped_policies = has_scoped_ordinary_policies;
-        let service_waypoint_destination_scope_required =
-            ambient_udp_source_scoping && slice.waypoint_name.is_some();
         let refused_request_auth_scopes: Vec<PolicyScope> =
             if per_pod_policy_scoping || service_waypoint_destination_scope_required {
                 slice
@@ -3388,14 +3466,12 @@ impl MeshAuthz {
         let destination_policy_scope_index =
             if per_pod_policy_scoping || service_waypoint_destination_scope_required {
                 let cluster_domains = normalized_cluster_domains(config);
-                let route_upstreams = if per_pod_policy_scoping {
-                    let (route_metadata_present, route_upstreams) =
-                        parse_node_waypoint_route_upstreams(config)?;
-                    has_route_upstream_metadata = route_metadata_present;
-                    route_upstreams
-                } else {
-                    Vec::new()
-                };
+                // NodeWaypoint and ServiceWaypoint (issue #7501) both serve
+                // carried VirtualService routes, whose route upstreams this
+                // index resolves to destination workloads.
+                let (route_metadata_present, route_upstreams) =
+                    parse_node_waypoint_route_upstreams(config)?;
+                has_route_upstream_metadata = route_metadata_present;
                 destination_policy_scope_index(
                     &slice,
                     &cluster_domains,
@@ -3593,7 +3669,7 @@ impl MeshAuthz {
             waypoint_gateway_class,
             udp_principal_pod_mismatch_warn_last_ms: std::sync::atomic::AtomicU64::new(0),
         };
-        if per_pod_policy_scoping {
+        if per_pod_policy_scoping || service_waypoint_destination_scope_required {
             authz.route_branches_evaluate_always = route_branch_configs
                 .iter()
                 .any(|config| config.weighted_split || config.own_is_weighted_split);
@@ -3661,6 +3737,28 @@ impl MeshAuthz {
             );
         }
         tables
+    }
+
+    /// Whether a policy applies to EVERY request this waypoint serves,
+    /// whatever its destination: a mesh-wide policy, or one whose `targetRefs`
+    /// name this waypoint's `Gateway` or `GatewayClass`. The policy set a
+    /// ServiceWaypoint judges an external (non-workload) destination on
+    /// (issue #7501).
+    fn waypoint_wide_policy(&self, policy: &MeshPolicy) -> bool {
+        match &policy.scope {
+            PolicyScope::MeshWide => true,
+            PolicyScope::TargetRefs { attachments } => {
+                let waypoint = self.waypoint_attachment();
+                attachments.iter().any(|attachment| match attachment {
+                    crate::modes::mesh::config::PolicyTargetAttachment::Gateway { .. }
+                    | crate::modes::mesh::config::PolicyTargetAttachment::GatewayClass { .. } => {
+                        waypoint.matches(attachment)
+                    }
+                    crate::modes::mesh::config::PolicyTargetAttachment::Service { .. } => false,
+                })
+            }
+            _ => false,
+        }
     }
 
     /// This proxy's authoritative waypoint identity for `targetRefs` matching.
@@ -4167,7 +4265,7 @@ impl MeshAuthz {
         &self,
         table: &Arc<NodeWaypointRouteBranches>,
         request: &mut MeshAuthzRequest,
-        source_scope: Option<&crate::modes::mesh::runtime::PolicyScopeCache>,
+        judge: RouteBranchJudge<'_>,
     ) -> (
         NodeWaypointRouteBranchAuthz,
         Vec<(usize, MeshAuthzCustomDelegation)>,
@@ -4190,8 +4288,7 @@ impl MeshAuthz {
         {
             let bit = 1u64 << index;
             record.evaluated |= bit;
-            let (allowed, outcome, delegation) =
-                self.evaluate_route_branch(branch, request, source_scope);
+            let (allowed, outcome, delegation) = self.evaluate_route_branch(branch, request, judge);
 
             if allowed {
                 record.allowed |= bit;
@@ -4215,7 +4312,7 @@ impl MeshAuthz {
         &self,
         branch: &NodeWaypointRouteBranch,
         request: &mut MeshAuthzRequest,
-        source_scope: Option<&crate::modes::mesh::runtime::PolicyScopeCache>,
+        judge: RouteBranchJudge<'_>,
     ) -> (
         bool,
         Option<NodeWaypointBranchOutcome>,
@@ -4238,7 +4335,12 @@ impl MeshAuthz {
         // enforcing scoped policy exists); every candidate is judged the same
         // way. An unresolved modeled destination refuses only where the own
         // destination's would (`has_scoped_policies`).
-        if branch.scopes.is_none() && branch.requires_scope && self.has_scoped_policies {
+        // A ServiceWaypoint (issue #7501) has no source scope to fall back on:
+        // an unresolved modeled destination always refuses.
+        if branch.scopes.is_none()
+            && branch.requires_scope
+            && (matches!(judge, RouteBranchJudge::ServiceWaypoint) || self.has_scoped_policies)
+        {
             return (
                 false,
                 Some(NodeWaypointBranchOutcome::Deny {
@@ -4248,15 +4350,41 @@ impl MeshAuthz {
                 None,
             );
         }
-        let saved = self.enter_candidate_destination(request, policy_port);
-        let evaluation = match (source_scope, branch.scopes.as_deref()) {
-            (Some(_), Some(scopes)) => evaluate_destination_policy_scopes(
-                &self.slice.mesh_policies,
-                scopes,
-                self.waypoint_attachment(),
+        let condition_keys = match judge {
+            RouteBranchJudge::ServiceWaypoint => &self.relay_policy_superset_condition_keys,
+            RouteBranchJudge::NodeWaypoint(_) => &self.condition_keys,
+        };
+        let saved = Self::enter_candidate_destination(request, policy_port, condition_keys);
+        let evaluation = match (judge, branch.scopes.as_deref()) {
+            // ServiceWaypoint (issue #7501): every candidate is judged on its
+            // OWN destination workloads against the full destination-policy
+            // superset (the waypoint's own namespace filter never applies to
+            // a destination it fronts), and an external candidate on the
+            // waypoint-wide policies (mesh-wide, or attached to this
+            // waypoint's Gateway / GatewayClass).
+            (RouteBranchJudge::ServiceWaypoint, Some(scopes)) => {
+                evaluate_destination_policy_scopes(
+                    &self.relay_policy_superset,
+                    scopes,
+                    self.waypoint_attachment(),
+                    request,
+                )
+            }
+            (RouteBranchJudge::ServiceWaypoint, None) => evaluate_mesh_authorization_full(
+                self.relay_policy_superset
+                    .iter()
+                    .filter(|policy| self.waypoint_wide_policy(policy)),
                 request,
             ),
-            _ => evaluate_mesh_authorization_full(
+            (RouteBranchJudge::NodeWaypoint(Some(_)), Some(scopes)) => {
+                evaluate_destination_policy_scopes(
+                    &self.slice.mesh_policies,
+                    scopes,
+                    self.waypoint_attachment(),
+                    request,
+                )
+            }
+            (RouteBranchJudge::NodeWaypoint(source_scope), _) => evaluate_mesh_authorization_full(
                 self.slice
                     .mesh_policies
                     .iter()
@@ -4285,9 +4413,9 @@ impl MeshAuthz {
     /// and are untouched. Allocates only to name a port in a
     /// `destination.port` attribute that differs from the arrival one.
     fn enter_candidate_destination(
-        &self,
         request: &mut MeshAuthzRequest,
         port: u16,
+        condition_keys: &ConditionAttributeKeys,
     ) -> CandidateDestinationFacts {
         let mut saved = CandidateDestinationFacts {
             port: request.port,
@@ -4297,7 +4425,7 @@ impl MeshAuthz {
         };
         if request.port != Some(port) {
             request.port = Some(port);
-            if self.condition_keys.destination_port {
+            if condition_keys.destination_port {
                 let value = MeshAuthzAttribute::Scalar(port.to_string());
                 saved.port_attribute = match request.attributes.get_mut(ATTR_DESTINATION_PORT) {
                     Some(existing) => {
@@ -4312,7 +4440,7 @@ impl MeshAuthz {
                 };
             }
         }
-        if self.condition_keys.destination_ip {
+        if condition_keys.destination_ip {
             request.destination_ip = None;
             saved.destination_ip_attribute = request.attributes.remove_entry(ATTR_DESTINATION_IP);
         }
@@ -4358,10 +4486,10 @@ impl MeshAuthz {
         table: &Arc<NodeWaypointRouteBranches>,
         evaluation: &MeshAuthzEvaluation,
         request: &mut MeshAuthzRequest,
-        source_scope: Option<&crate::modes::mesh::runtime::PolicyScopeCache>,
+        judge: RouteBranchJudge<'_>,
         source_for_log: Option<&str>,
     ) -> Option<bool> {
-        let (mut record, mut pending) = self.route_branch_record(table, request, source_scope);
+        let (mut record, mut pending) = self.route_branch_record(table, request, judge);
         if !table.own_admissible {
             // The own destination is a weighted split (issue #7387): it is
             // never reached unselected, so it has no verdict, and the request
@@ -4448,7 +4576,11 @@ impl MeshAuthz {
         backend_port: u16,
     ) -> bool {
         if let Some(upstream_id) = upstream_id {
-            if upstream_id.starts_with("__mesh-out-upstream-") {
+            if upstream_id.starts_with("__mesh-out-upstream-")
+                || upstream_id.starts_with(
+                    crate::modes::mesh::service_waypoint_l7::SERVICE_WAYPOINT_L7_UPSTREAM_ID_PREFIX,
+                )
+            {
                 return true;
             }
             if node_waypoint_generated_route_upstream_id(upstream_id) {
@@ -5003,6 +5135,16 @@ impl Plugin for MeshAuthz {
         }
         let relay_policy_superset_request =
             ambient_udp_source_scope_request || service_waypoint_destination_scope_request;
+        // An inner HTTP request of an L7-terminated ServiceWaypoint tunnel
+        // (issue #7501): judged at L7 on its matched route's DESTINATION
+        // workloads (and each `mesh_route_dispatch` branch / weighted-split
+        // leg on its own), against the full destination-policy superset,
+        // never against the waypoint's own namespace filter.
+        let service_waypoint_l7_request = self.service_waypoint_destination_scope_required
+            && ctx.service_waypoint_l7.is_some()
+            && !inbound_hbone_relay_request;
+        let destination_superset_request =
+            relay_policy_superset_request || service_waypoint_l7_request;
         let unauthenticated_hbone_baggage = is_hbone_request(ctx)
             && has_baggage_header_from_request(ctx)
             && !is_authenticated_hbone_request(ctx);
@@ -5014,6 +5156,13 @@ impl Plugin for MeshAuthz {
             );
         }
         let (mut source_principal, baggage_outcome) = self.resolve_source_principal(ctx);
+        // ServiceWaypoint L7 (issue #7501): the honored caller of the outer
+        // tunnel is what source-based routing and the outbound HBONE asserted
+        // source act as (`RequestContext::mesh_source_principal`), never the
+        // asserting transport peer.
+        if service_waypoint_l7_request && baggage_outcome == BaggageOutcome::Honored {
+            ctx.mesh_asserted_source_principal = source_principal.clone();
+        }
         let ambient_udp_source_scope =
             if ambient_udp_source_scope_request && baggage_outcome == BaggageOutcome::Honored {
                 match self.ambient_udp_source_scope(ctx, source_principal.as_ref()) {
@@ -5200,7 +5349,7 @@ impl Plugin for MeshAuthz {
             .map(str::to_string);
         let header_rule_names: &[String] = if connect_relay {
             &[]
-        } else if relay_policy_superset_request {
+        } else if destination_superset_request {
             &self.relay_policy_superset_header_rule_names
         } else {
             &self.header_rule_names
@@ -5230,14 +5379,37 @@ impl Plugin for MeshAuthz {
             BTreeMap::new()
         };
         let request_principal = ctx.metadata.get("mesh.request_principal").cloned();
-        let port = mesh_authz_destination_port(
-            ctx.mesh_direction,
-            ctx.matched_proxy.as_deref(),
-            ctx.mesh_inbound_listener_authz_port,
-            ctx.mesh_outbound_destination_authz_port,
-            ctx.orig_dst,
-            ctx.frontend_listen_port,
-        );
+        let port = match ctx.service_waypoint_l7.as_deref() {
+            // A ServiceWaypoint inner request (issue #7501) is judged on the
+            // destination port of the Service its matched route dispatches to
+            // (a default L7 route's is the bound Service port the outer
+            // CONNECT named), never on `:15008` or a client-supplied `Host`.
+            Some(service_waypoint) => Some(
+                ctx.matched_proxy
+                    .as_ref()
+                    .and_then(|proxy| {
+                        proxy
+                            .upstream_id
+                            .as_deref()
+                            .and_then(|upstream_id| {
+                                self.destination_upstream_policy_ports
+                                    .get(&proxy.namespace, upstream_id)
+                                    .copied()
+                                    .flatten()
+                            })
+                            .or_else(|| (proxy.backend_port > 0).then_some(proxy.backend_port))
+                    })
+                    .unwrap_or(service_waypoint.bound_service_port()),
+            ),
+            None => mesh_authz_destination_port(
+                ctx.mesh_direction,
+                ctx.matched_proxy.as_deref(),
+                ctx.mesh_inbound_listener_authz_port,
+                ctx.mesh_outbound_destination_authz_port,
+                ctx.orig_dst,
+                ctx.frontend_listen_port,
+            ),
+        };
         // Istio source IP matchers. `source.ip` is the immediate downstream
         // socket peer captured before trusted-proxy rewriting; `remote.ip` is
         // the gateway-resolved client IP after XFF / real-IP resolution.
@@ -5249,7 +5421,7 @@ impl Plugin for MeshAuthz {
         // the keys some loaded policy references (`condition_keys`). Without
         // this, condition-gated DENY rules never fired and condition-gated
         // ALLOW rules never matched — a fail-open hole this closes.
-        let condition_keys = if relay_policy_superset_request {
+        let condition_keys = if destination_superset_request {
             &self.relay_policy_superset_condition_keys
         } else {
             &self.condition_keys
@@ -5361,17 +5533,34 @@ impl Plugin for MeshAuthz {
         // the census below and judged mesh-wide, like the own destination.
         // A weighted-split route (issue #7387) records verdicts even with no
         // policy loaded, so a split no leg was selected for is never admitted.
-        let route_branches = if self.per_pod_policy_scoping
-            && (!self.slice.mesh_policies.is_empty() || self.route_branches_evaluate_always)
+        let branch_policies_empty = if service_waypoint_l7_request {
+            self.relay_policy_superset.is_empty()
+        } else {
+            self.slice.mesh_policies.is_empty()
+        };
+        //
+        // A ServiceWaypoint L7 request (issue #7501) ALWAYS records verdicts on
+        // a route with alternative destinations, whatever is loaded and even
+        // when the tunnel's outer assertion was discarded: its source
+        // principal is then the verified certificate principal (the
+        // assertion never applied), and every candidate is judged on it. A
+        // route override is then admitted only by the selected candidate's
+        // own verdict, never by the absence of one.
+        let route_branches = if (self.per_pod_policy_scoping || service_waypoint_l7_request)
+            && (service_waypoint_l7_request
+                || !branch_policies_empty
+                || self.route_branches_evaluate_always)
             && !relay_policy_superset_request
             && !connect_relay
-            && !asserted_identity_rejected
+            && (service_waypoint_l7_request || !asserted_identity_rejected)
             && !live_admission_reevaluation
         {
             ctx.matched_proxy
                 .as_ref()
                 .and_then(|proxy| self.route_branch_table_for_proxy(proxy))
-                .filter(|table| !self.slice.mesh_policies.is_empty() || table.evaluate_always)
+                .filter(|table| {
+                    service_waypoint_l7_request || !branch_policies_empty || table.evaluate_always
+                })
         } else {
             None
         };
@@ -5494,6 +5683,106 @@ impl Plugin for MeshAuthz {
                     &request,
                 )
             }
+        } else if service_waypoint_l7_request {
+            // ServiceWaypoint L7 (issue #7501): the matched route of the
+            // bound Service's partition names the destination this request
+            // reaches by default; its workloads' policies decide, with full L7
+            // attributes and the tunnel's resolved source principal. Missing
+            // destination evidence fails closed, never to waypoint-namespace
+            // filtering.
+            //
+            // Scoped authorization is always active here: a route override to a
+            // destination that needs authorization is refused unless an
+            // authorized destination was stamped or a per-destination verdict
+            // admits it (`reject_node_waypoint_authz_destination_override`).
+            ctx.metadata.insert(
+                NODE_WAYPOINT_SCOPED_AUTHZ_ACTIVE_METADATA.to_string(),
+                "true".to_string(),
+            );
+            let matched_proxy = ctx.matched_proxy.clone();
+            let destination_scope_match = matched_proxy
+                .as_deref()
+                .and_then(|proxy| self.destination_scope_match_for_proxy(proxy));
+            match destination_scope_match {
+                Some(destination_scope_match) => {
+                    authorized_destination =
+                        Some(destination_scope_match.authorized_destination.clone());
+                    if own_is_weighted_split {
+                        // Never used: `defer_route_branches` judges the legs.
+                        MeshAuthzEvaluation {
+                            custom: None,
+                            custom_provider_conflict: false,
+                            decision: MeshAuthzDecision::Allow,
+                        }
+                    } else {
+                        evaluate_destination_policy_scopes(
+                            &self.relay_policy_superset,
+                            destination_scope_match.scopes,
+                            self.waypoint_attachment(),
+                            &request,
+                        )
+                    }
+                }
+                None if matched_proxy
+                    .as_deref()
+                    .is_some_and(|proxy| self.proxy_requires_destination_scope(proxy)) =>
+                {
+                    // The route's own destination cannot be resolved, but
+                    // route dispatch may still select another candidate:
+                    // record the own destination as refused and let each
+                    // candidate's verdict decide.
+                    if let Some(table) = route_branches.as_ref() {
+                        let (mut record, pending) = self.route_branch_record(
+                            table,
+                            &mut request,
+                            RouteBranchJudge::ServiceWaypoint,
+                        );
+                        if record.allowed != 0 || own_is_weighted_split {
+                            if !own_is_weighted_split {
+                                record.evaluated |= 1;
+                                record.outcomes.push((
+                                    0,
+                                    NodeWaypointBranchOutcome::Deny {
+                                        policy: "destination_scope_missing".to_string(),
+                                        kind: NodeWaypointBranchDenyKind::DestinationScopeMissing,
+                                    },
+                                ));
+                            }
+                            self.install_route_branch_record(
+                                ctx,
+                                record,
+                                pending,
+                                &request,
+                                source_for_log.as_deref(),
+                            );
+                            return PluginResult::Continue;
+                        }
+                    }
+                    ctx.metadata.insert(
+                        "mesh_authz.destination_scope_missing".to_string(),
+                        "true".to_string(),
+                    );
+                    ctx.metadata.insert(
+                        "mesh_authz.deny_policy".to_string(),
+                        "destination_scope_missing".to_string(),
+                    );
+                    self.record_policy_deny(&ctx.metadata, source_for_log.as_deref());
+                    return PluginResult::Reject {
+                        status_code: 403,
+                        body: r#"{"error":"Mesh authorization denied: missing destination policy scope"}"#
+                            .into(),
+                        headers: HashMap::new(),
+                    };
+                }
+                // A destination that is no mesh workload (an external host a
+                // carried route names): the waypoint-wide policies decide.
+                None => evaluate_mesh_authorization_full(
+                    self.relay_policy_superset
+                        .iter()
+                        .filter(|policy| self.waypoint_wide_policy(policy)),
+                    &request,
+                ),
+            }
         } else if self.per_pod_policy_scoping {
             // The synthesized inbound relay's destination is a capture
             // destination (the NodeWaypoint relay guard admits only those), so
@@ -5598,7 +5887,7 @@ impl Plugin for MeshAuthz {
                         let (mut record, pending) = self.route_branch_record(
                             table,
                             &mut request,
-                            branch_source_scope.as_deref(),
+                            RouteBranchJudge::NodeWaypoint(branch_source_scope.as_deref()),
                         );
                         // A weighted-split own destination is never reached,
                         // so its missing scope refuses nothing: the selected
@@ -5669,7 +5958,11 @@ impl Plugin for MeshAuthz {
                 table,
                 &evaluation,
                 &mut request,
-                branch_source_scope.as_deref(),
+                if service_waypoint_l7_request {
+                    RouteBranchJudge::ServiceWaypoint
+                } else {
+                    RouteBranchJudge::NodeWaypoint(branch_source_scope.as_deref())
+                },
                 source_for_log.as_deref(),
             ),
             None => None,
@@ -6437,9 +6730,11 @@ impl MeshAuthz {
         let Some(peer) = ctx.peer_spiffe_id.as_ref() else {
             return (None, BaggageOutcome::NoBaggageOrNonHbone);
         };
-        let baggage_principal =
-            hbone_baggage_identity(ctx, ctx.headers.get(BAGGAGE_HEADER).map(String::as_str))
-                .source_principal;
+        // An inner request of an L7-terminated ServiceWaypoint tunnel (issue
+        // #7501) is judged on the OUTER CONNECT's assertion only: its own
+        // `baggage` header is application data and never an HBONE identity
+        // assertion (`request_hbone_assertion`).
+        let baggage_principal = request_hbone_assertion(ctx).source_principal;
         // No asserted identity means there is nothing to authorize and nothing
         // observable for operators to triage — the assertor relation is not
         // consulted at all, so ordinary non-assertor HBONE flows stay quiet.
@@ -7051,7 +7346,27 @@ pub(crate) fn parse_trust_domain_aliases(config: &Value) -> Result<Vec<TrustDoma
 }
 
 fn is_authenticated_hbone_request(ctx: &RequestContext) -> bool {
-    ctx.peer_spiffe_id.is_some() && is_hbone_request(ctx)
+    ctx.peer_spiffe_id.is_some() && (is_hbone_request(ctx) || ctx.service_waypoint_l7.is_some())
+}
+
+/// The HBONE identity assertion a request carries, read from the one place an
+/// assertion may come from.
+///
+/// An HBONE CONNECT asserts through its own pristine wire `baggage` (plus the
+/// folded request-map value, [`hbone_baggage_identity`]). An inner request of
+/// an L7-terminated ServiceWaypoint tunnel (issue #7501) carries the assertion
+/// of its OUTER `CONNECT`, captured once when the tunnel was admitted
+/// (`ServiceWaypointL7Context::outer_baggage`); the inner request's own
+/// `baggage` header is ignored entirely, so nothing a client writes inside the
+/// tunnel can assert an identity. The trusted-assertor and trust-domain gates
+/// then apply exactly as to the CONNECT itself.
+pub(crate) fn request_hbone_assertion(ctx: &RequestContext) -> HboneIdentity {
+    match ctx.service_waypoint_l7.as_deref() {
+        Some(service_waypoint) => {
+            HboneIdentity::from_baggage_values(service_waypoint.outer_baggage.as_deref())
+        }
+        None => hbone_baggage_identity(ctx, ctx.headers.get(BAGGAGE_HEADER).map(String::as_str)),
+    }
 }
 
 fn can_use_inbound_relay_destination_scope_without_source_scope(
@@ -8001,6 +8316,90 @@ mod tests {
                 .len(),
             1,
             "a route over two ports of one Service evaluates its scope once"
+        );
+    }
+
+    #[test]
+    fn cross_namespace_clone_scopes_exclude_third_namespace_workload_entries_on_bound_service() {
+        use super::{NodeWaypointRouteUpstreamConfig, destination_policy_scope_index};
+
+        let tenant_pod: crate::modes::mesh::config::Workload =
+            serde_json::from_value(serde_json::json!({
+                "spiffe_id": "spiffe://cluster.local/ns/tenant/sa/orders",
+                "selector": {"labels": {"app": "orders"}},
+                "service_name": "orders",
+                "addresses": ["10.2.0.10"],
+                "trust_domain": "cluster.local",
+                "namespace": "tenant"
+            }))
+            .expect("tenant workload");
+        let legacy_we: crate::modes::mesh::config::Workload =
+            serde_json::from_value(serde_json::json!({
+                "spiffe_id": "spiffe://cluster.local/ns/legacy/sa/orders",
+                "selector": {"labels": {"app": "orders-legacy"}},
+                "service_name": "orders",
+                "service_namespace": "tenant",
+                "addresses": ["10.8.0.77"],
+                "trust_domain": "cluster.local",
+                "namespace": "legacy"
+            }))
+            .expect("legacy workload");
+        let orders_service: crate::modes::mesh::config::MeshService =
+            serde_json::from_value(serde_json::json!({
+                "name": "orders",
+                "namespace": "tenant",
+                "ports": [{"port": 8080}],
+                "workloads": [
+                    {"spiffe_id": "spiffe://cluster.local/ns/tenant/sa/orders"},
+                    {"spiffe_id": "spiffe://cluster.local/ns/legacy/sa/orders"}
+                ]
+            }))
+            .expect("orders service");
+        let slice = crate::modes::mesh::slice::MeshSlice {
+            namespace: "default".to_string(),
+            services: vec![orders_service],
+            workloads: vec![tenant_pod, legacy_we],
+            ..crate::modes::mesh::slice::MeshSlice::default()
+        };
+        let xns_clone: NodeWaypointRouteUpstreamConfig =
+            serde_json::from_value(serde_json::json!({
+                "id": "__mesh-out-vs-xns-upstream-deadbeef",
+                "namespace": "default",
+                "targets": [
+                    {"host": "10.2.0.10", "port": 8080, "service_namespace": "tenant", "service_name": "orders", "service_port": 8080}
+                ]
+            }))
+            .expect("xns clone upstream");
+
+        let index = destination_policy_scope_index(&slice, &[], &[xns_clone], &[]);
+
+        let ordinary_id = crate::modes::mesh::service_waypoint_l7::service_waypoint_l7_upstream_id(
+            "tenant", "orders", 8080,
+        );
+        let ordinary_scopes = index
+            .by_upstream
+            .get("tenant", &ordinary_id)
+            .expect("ordinary bound upstream scopes");
+        assert!(
+            ordinary_scopes.iter().any(|s| s.namespace == "legacy"),
+            "ordinary bound Service upstream keeps the third-namespace WorkloadEntry scope"
+        );
+        assert!(
+            ordinary_scopes.iter().any(|s| s.namespace == "tenant"),
+            "ordinary bound Service upstream includes the target-namespace scope"
+        );
+
+        let clone_scopes = index
+            .by_upstream
+            .get("default", "__mesh-out-vs-xns-upstream-deadbeef")
+            .expect("granted clone scopes");
+        assert!(
+            clone_scopes.iter().any(|s| s.namespace == "tenant"),
+            "granted clone includes the target-namespace workload scope"
+        );
+        assert!(
+            !clone_scopes.iter().any(|s| s.namespace == "legacy"),
+            "granted clone excludes third-namespace WorkloadEntry scope so legacy DENY/RequestAuth cannot block it"
         );
     }
 }

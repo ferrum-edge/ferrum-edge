@@ -307,6 +307,49 @@ impl<B: Buf> SendStream<B> {
         (capacity as usize, assigned as usize)
     }
 
+    /// FERRUM PATCH 003: atomic snapshot of `(buffered_send_data, assigned_send_window)`
+    /// under one acquisition of the streams lock. `buffered_send_data` counts bytes
+    /// still waiting in this stream's flow-controlled `pending_send` queue (excluding
+    /// bytes already moved into the codec after flow-control debit). Queued DATA is
+    /// blocked on flow control only when `buffered_send_data > 0 && assigned_send_window == 0`.
+    pub fn queued_send_state(&self) -> (usize, usize) {
+        let (buffered, assigned) = self.inner.queued_send_state();
+        (buffered, assigned as usize)
+    }
+
+    /// FERRUM PATCH 003: atomically reset this stream under the streams lock
+    /// only if it still has zero send capacity — and, when
+    /// `require_zero_assigned` is true, zero assigned flow-control window (both
+    /// unclaimed and total covering queued DATA) plus `buffered_send_data` not
+    /// reduced below `expected_buffered`. Invokes `before_reset` under the lock
+    /// right before sending `RST_STREAM` so timeout signals are visible before
+    /// the reset wakes any response task.
+    pub fn reset_if_no_capacity(
+        &mut self,
+        reason: Reason,
+        require_zero_assigned: bool,
+        expected_buffered: Option<usize>,
+        before_reset: impl FnOnce(),
+    ) -> bool {
+        self.inner.reset_if_no_capacity(
+            reason,
+            require_zero_assigned,
+            expected_buffered,
+            before_reset,
+        )
+    }
+
+    /// FERRUM PATCH 003: atomically reset this stream under the streams lock
+    /// only if flow-controlled queued DATA is still present without having
+    /// drained below `expected_buffered` and with zero assigned window
+    /// (`buffered_send_data >= expected_buffered && buffered_send_data > 0 && assigned_send_window == 0`).
+    /// Returns `true` if the reset was issued and `false` if queued bytes
+    /// drained or window opened before locking.
+    pub fn reset_if_queued_stalled(&mut self, reason: Reason, expected_buffered: usize) -> bool {
+        self.inner
+            .reset_if_queued_stalled(reason, expected_buffered)
+    }
+
     /// Requests to be notified when the stream's capacity increases.
     ///
     /// Before calling this, capacity should be requested with
@@ -711,6 +754,234 @@ mod ferrum_assigned_capacity_tests {
             .send_data(Bytes::from(vec![b'x'; BUFFERED]), false)
             .unwrap();
         assert_eq!(stream.capacity_and_assigned(), (0, RESERVED - BUFFERED));
+        assert_eq!(stream.queued_send_state(), (BUFFERED, RESERVED));
+
+        // While queued DATA is covered by assigned window (total_assigned > 0),
+        // neither `reset_if_queued_stalled` nor `reset_if_no_capacity` resets.
+        assert!(!stream.reset_if_queued_stalled(Reason::CANCEL, BUFFERED));
+        let mut hook_ran = false;
+        assert!(!stream.reset_if_no_capacity(Reason::CANCEL, true, Some(BUFFERED), || {
+            hook_ran = true;
+        }));
+        assert!(!hook_ran);
+
+        drop(stream);
+        drop(client);
+        drop(conn);
+        let _ = server.await;
+    }
+
+    /// `reset_if_no_capacity` checks total assigned window (including window
+    /// covering queued DATA) and `expected_buffered`, and runs `before_reset`
+    /// before issuing `RST_STREAM`; `reset_if_queued_stalled` skips reset if
+    /// queued bytes shrank below `expected_buffered`.
+    #[tokio::test]
+    async fn atomic_conditional_resets_honor_progress_and_total_assigned_window() {
+        const WINDOW: usize = 4096;
+
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_accepted = Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            let mut conn = crate::server::Builder::new()
+                .initial_window_size(WINDOW as u32)
+                .initial_connection_window_size(WINDOW as u32)
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            let mut held = Vec::new();
+            while let Some(request) = conn.accept().await {
+                held.push(request);
+                server_accepted.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let (mut client, mut conn) = crate::client::Builder::new()
+            .max_send_buffer_size(WINDOW)
+            .handshake::<_, Bytes>(client_io)
+            .await
+            .unwrap();
+        drive_until(&mut conn, || {
+            matches!(poll_ready_now(&mut client), Poll::Ready(Ok(())))
+        })
+        .await;
+        let request = http::Request::post("https://example.com/")
+            .body(())
+            .unwrap();
+        let mut stream = client.send_request(request, false).unwrap().1;
+        drive_until(&mut conn, || {
+            accepted.load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+        stream.reserve_capacity(WINDOW);
+        drive_until(&mut conn, || stream.capacity_and_assigned().1 == WINDOW).await;
+
+        // Queue exactly WINDOW bytes without polling the connection yet:
+        // `capacity == 0` and `unclaimed_assigned == 0`, while total assigned
+        // window is still `WINDOW > 0` covering the queued DATA.
+        stream
+            .send_data(Bytes::from(vec![b'a'; WINDOW]), false)
+            .unwrap();
+        assert_eq!(stream.capacity_and_assigned(), (0, 0));
+        assert_eq!(stream.queued_send_state(), (WINDOW, WINDOW));
+        let mut hook_ran = false;
+        assert!(
+            !stream.reset_if_no_capacity(Reason::CANCEL, true, Some(WINDOW), || {
+                hook_ran = true;
+            }),
+            "total assigned window covering queued DATA must prevent response timeout reset"
+        );
+        assert!(!hook_ran);
+
+        // Drain the first WINDOW bytes and queue more DATA with zero window left.
+        drive_until(&mut conn, || stream.queued_send_state() == (0, 0)).await;
+        stream
+            .send_data(Bytes::from(vec![b'b'; 512]), false)
+            .unwrap();
+        assert_eq!(stream.queued_send_state(), (512, 0));
+
+        // If the caller observed a larger queue (e.g. 1024 bytes) before a
+        // partial drain brought it to 512, progress occurred: skip reset.
+        assert!(
+            !stream.reset_if_queued_stalled(Reason::CANCEL, 1024),
+            "shrunk queued_send_data must be treated as progress and skip reset"
+        );
+        assert!(
+            !stream.reset_if_no_capacity(Reason::CANCEL, true, Some(1024), || {
+                hook_ran = true;
+            }),
+            "shrunk queued_send_data must skip held-chunk reset too"
+        );
+        assert!(!hook_ran);
+
+        // With no progress (buffered == 512, assigned == 0), reset fires and
+        // invokes `before_reset` before sending `RST_STREAM`.
+        assert!(stream.reset_if_no_capacity(Reason::CANCEL, true, Some(512), || {
+            hook_ran = true;
+        }));
+        assert!(hook_ran);
+
+        drop(stream);
+        drop(client);
+        drop(conn);
+        let _ = server.await;
+    }
+
+    /// A peer reset that lands before the timeout acquires the streams lock
+    /// must not run `before_reset` or overwrite the peer's reset reason.
+    #[tokio::test]
+    async fn peer_reset_leaves_before_reset_hook_clear_and_preserves_reason() {
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let mut conn = crate::server::Builder::new()
+                .initial_window_size(0)
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                respond.send_reset(Reason::REFUSED_STREAM);
+            }
+            // Drive the connection so the RST_STREAM frame flushes to client.
+            while conn.accept().await.is_some() {}
+        });
+
+        let (mut client, mut conn) = crate::client::Builder::new()
+            .handshake::<_, Bytes>(client_io)
+            .await
+            .unwrap();
+        drive_until(&mut conn, || {
+            matches!(poll_ready_now(&mut client), Poll::Ready(Ok(())))
+        })
+        .await;
+        let request = http::Request::post("https://example.com/")
+            .body(())
+            .unwrap();
+        let mut stream = client.send_request(request, false).unwrap().1;
+        stream.reserve_capacity(1024);
+
+        let mut peer_reason = None;
+        drive_until(&mut conn, || {
+            match stream.poll_reset(&mut Context::from_waker(std::task::Waker::noop())) {
+                Poll::Ready(Ok(reason)) => {
+                    peer_reason = Some(reason);
+                    true
+                }
+                _ => false,
+            }
+        })
+        .await;
+        assert_eq!(peer_reason, Some(Reason::REFUSED_STREAM));
+
+        let mut hook_ran = false;
+        assert!(!stream.reset_if_no_capacity(Reason::CANCEL, false, None, || {
+            hook_ran = true;
+        }));
+        assert!(!hook_ran);
+        assert!(!stream.reset_if_queued_stalled(Reason::CANCEL, 0));
+        assert_eq!(
+            match stream.poll_reset(&mut Context::from_waker(std::task::Waker::noop())) {
+                Poll::Ready(Ok(r)) => Some(r),
+                _ => None,
+            },
+            Some(Reason::REFUSED_STREAM)
+        );
+
+        drop(stream);
+        drop(client);
+        drop(conn);
+        let _ = server.await;
+    }
+
+    /// A cleanly closed, fully drained stream must not run `before_reset` or
+    /// claim that a `RST_STREAM` was sent.
+    #[tokio::test]
+    async fn cleanly_closed_drained_stream_leaves_before_reset_hook_clear() {
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let mut conn = crate::server::Builder::new()
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                let _ = respond.send_response(http::Response::new(()), true);
+            }
+            while conn.accept().await.is_some() {}
+        });
+
+        let (mut client, mut conn) = crate::client::Builder::new()
+            .handshake::<_, Bytes>(client_io)
+            .await
+            .unwrap();
+        drive_until(&mut conn, || {
+            matches!(poll_ready_now(&mut client), Poll::Ready(Ok(())))
+        })
+        .await;
+        let request = http::Request::get("https://example.com/")
+            .body(())
+            .unwrap();
+        let (mut resp_fut, mut stream) = client.send_request(request, true).unwrap();
+
+        let mut got_response = false;
+        drive_until(&mut conn, || {
+            if !got_response
+                && matches!(
+                    Pin::new(&mut resp_fut)
+                        .poll(&mut Context::from_waker(std::task::Waker::noop())),
+                    Poll::Ready(Ok(_))
+                )
+            {
+                got_response = true;
+            }
+            got_response
+        })
+        .await;
+
+        let mut hook_ran = false;
+        assert!(!stream.reset_if_no_capacity(Reason::CANCEL, false, None, || {
+            hook_ran = true;
+        }));
+        assert!(!hook_ran);
+        assert!(!stream.reset_if_queued_stalled(Reason::CANCEL, 0));
 
         drop(stream);
         drop(client);

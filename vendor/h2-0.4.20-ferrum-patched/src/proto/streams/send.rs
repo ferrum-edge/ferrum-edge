@@ -422,6 +422,18 @@ impl Send {
         )
     }
 
+    // FERRUM PATCH 003: atomic snapshot of `(buffered_send_data, assigned_send_window)`
+    // under the streams lock. Once h2 moves DATA from `pending_send` into the codec
+    // (debiting `send_flow`), `buffered_send_data` drops to 0 even if the codec
+    // chains the last frame under transport backpressure. Queued DATA is blocked on
+    // flow control only while `buffered_send_data > 0 && assigned_send_window == 0`.
+    pub fn queued_send_state(&self, stream: &mut store::Ptr) -> (usize, WindowSize) {
+        (
+            stream.buffered_send_data,
+            stream.send_flow.available().as_size(),
+        )
+    }
+
     pub fn poll_reset(
         &self,
         cx: &Context,

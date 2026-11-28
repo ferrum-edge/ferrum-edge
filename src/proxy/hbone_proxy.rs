@@ -1322,11 +1322,16 @@ pub(super) async fn handle_hbone_request(
     // the guard releases the slot NEUTRALLY instead of wedging the breaker.
     let cb_probe = crate::proxy::HalfOpenProbeGuard::new(cb_admitted.as_ref(), cb_probe_ticket);
 
-    let hbone_on_upgrade = match client_request_body {
+    let (hbone_on_upgrade, connect_authority) = match client_request_body {
         ClientRequestBody::Streaming(request) => {
             let (mut parts, _body) = (*request).into_parts();
+            let connect_authority = parts.uri.authority().and_then(|authority| {
+                authority
+                    .port_u16()
+                    .map(|port| (authority.host().to_string(), port))
+            });
             match parts.extensions.remove::<OnUpgrade>() {
-                Some(on_upgrade) => on_upgrade,
+                Some(on_upgrade) => (on_upgrade, connect_authority),
                 None => {
                     error!(
                         proxy_id = %proxy.id,
@@ -1536,6 +1541,7 @@ pub(super) async fn handle_hbone_request(
         } else {
             HboneRelayDestinationGate::Configured
         },
+        connect_authority,
         // The address `connect_backend` actually dialled, so a sweep can
         // re-apply its post-DNS loopback screen.
         resolved_ip: backend_resolved_ip
@@ -2307,6 +2313,7 @@ pub(super) async fn handle_hbone_udp_request(
         has_verified_peer_certificate: ctx.tls_client_cert_der.is_some(),
         mesh_inbound_pre_handshake_app_port,
         destination_gate: HboneRelayDestinationGate::Datagram,
+        connect_authority: None,
         // The local socket's dialled peer. The datagram gate re-checks the
         // terminator-owned / external-UDP destination by authority, so nothing
         // consumes this today; it is captured for parity with the byte-stream

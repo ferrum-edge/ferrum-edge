@@ -394,12 +394,14 @@ fn service_waypoint_requests_http_routes_on_its_own_flag() {
 fn xds_node_metadata_carries_the_service_waypoint_flag() {
     let scoping = XdsNodeScoping {
         service_waypoint_http_routes: true,
+        service_waypoint_l7_termination: true,
         ..XdsNodeScoping::default()
     };
     assert!(!scoping.is_default());
     let bytes = encode_node_metadata_with_scoping(None, Some(WAYPOINT_NAME), scoping);
     let metadata = decode_node_metadata(&bytes);
     assert!(metadata.service_waypoint_http_routes);
+    assert!(metadata.service_waypoint_l7_termination);
     assert!(!metadata.sidecar_http_routes);
     assert_eq!(XdsNodeScoping::from(&metadata), scoping);
 
@@ -407,11 +409,13 @@ fn xds_node_metadata_carries_the_service_waypoint_flag() {
     let bare = encode_node_metadata_with_scoping(None, None, scoping);
     assert!(!bare.is_empty());
     assert!(decode_node_metadata(&bare).service_waypoint_http_routes);
+    assert!(decode_node_metadata(&bare).service_waypoint_l7_termination);
 
     // An older DP that never sets it encodes nothing for it.
     let none = encode_node_metadata_with_scoping(None, None, XdsNodeScoping::default());
     assert!(none.is_empty());
     assert!(!decode_node_metadata(&none).service_waypoint_http_routes);
+    assert!(!decode_node_metadata(&none).service_waypoint_l7_termination);
 }
 
 #[test]
@@ -448,6 +452,7 @@ fn native_and_xds_round_trips_give_identical_service_waypoint_slices() {
         node_waypoint_capture_scoping: false,
         sidecar_http_routes: false,
         service_waypoint_http_routes: true,
+        service_waypoint_l7_termination: true,
         stream_channel_capacity: 1,
         primary_retry_secs: 0,
         connect_timeout_seconds: 0,
@@ -513,6 +518,7 @@ fn content_eq_and_xds_fingerprint_cover_service_waypoint_http_routes() {
         &config,
         &MeshSliceRequest {
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
             ..request.clone()
         },
     );
@@ -617,6 +623,7 @@ fn missing_binding_and_non_service_waypoint_for_project_no_http_routes() {
         &cp_config(Some(binding("service")), &default_virtual_services()),
         &MeshSliceRequest {
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
             ..request.clone()
         },
     );
@@ -711,12 +718,32 @@ fn waypoint_namespace_route_on_a_tenant_service_needs_export_to_that_tenant() {
         "istio.io/use-waypoint-namespace: the waypoint namespace may route its bound \
          tenant Service when it exports the route to that tenant"
     );
-    // Review round 2 F5: even when a ReferenceGrant admits the cross-namespace
-    // destination at translation (#7499), ServiceWaypoint projection (#7500)
-    // still refuses cross-namespace destinations.
+    // With a ReferenceGrant admitting the cross-namespace destination
+    // (#7499 / #7501), ServiceWaypoint carries the route when exported to the
+    // tenant; when the binding lacks cross-namespace target authorization
+    // (for example, stripped by a narrow bearer `ns` claim), projection
+    // refuses it.
     assert!(
-        !carried(&[".", TENANT_NAMESPACE], &host("orders", TENANT_NAMESPACE)),
-        "a cross-namespace destination is not carried on ServiceWaypoint"
+        carried(&[".", TENANT_NAMESPACE], &host("orders", TENANT_NAMESPACE)),
+        "a ReferenceGrant-authorized cross-namespace destination is carried on ServiceWaypoint"
+    );
+    let mut ungranted_config = cp_config(
+        Some(binding("service")),
+        &route(&[".", TENANT_NAMESPACE], &host("orders", TENANT_NAMESPACE)),
+    );
+    for entry in &mut ungranted_config
+        .mesh
+        .as_mut()
+        .expect("mesh block")
+        .virtual_service_http_routes
+    {
+        entry.authorized_cross_namespace_targets.clear();
+    }
+    assert!(
+        !carried_route_ids(&served_slice(&ungranted_config, &request))
+            .iter()
+            .any(|id| id.contains("orders-from-waypoint")),
+        "an unauthorized cross-namespace destination is refused on ServiceWaypoint"
     );
 }
 
@@ -745,6 +772,7 @@ fn workload_mesh_transport_rides_only_to_service_waypoint_subscribers() {
     for request in [
         MeshSliceRequest {
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
             ..request.clone()
         },
         runtime_for_topology(MeshTopology::Sidecar).mesh_slice_request(),
@@ -838,9 +866,9 @@ fn routes_on_unbound_hosts_or_to_unbound_services_are_not_carried() {
                     None,
                 ),
             ),
-            // A route on a bound Service with a leg in another namespace
-            // (ReferenceGrant-admitted for Sidecar/NodeWaypoint under #7499,
-            // still excluded by ServiceWaypoint projection under #7500).
+            // A route on a bound Service with a leg in another namespace whose
+            // binding lacks cross-namespace target authorization (stripped
+            // below, simulating a narrow bearer `ns` claim) is refused.
             k8s_service("billing", PAYMENTS_NAMESPACE),
             reference_grant(
                 "allow-billing",
@@ -860,10 +888,16 @@ fn routes_on_unbound_hosts_or_to_unbound_services_are_not_carried() {
             ),
         ],
     )];
-    let slice = served_slice(
-        &cp_config(Some(binding("service")), &namespaces),
-        &service_waypoint_runtime().mesh_slice_request(),
-    );
+    let mut config = cp_config(Some(binding("service")), &namespaces);
+    for entry in &mut config
+        .mesh
+        .as_mut()
+        .expect("mesh block")
+        .virtual_service_http_routes
+    {
+        entry.authorized_cross_namespace_targets.clear();
+    }
+    let slice = served_slice(&config, &service_waypoint_runtime().mesh_slice_request());
     assert!(
         slice.http_routes.is_empty(),
         "no route reaches a Service this waypoint is not bound to: {:?}",
@@ -937,42 +971,70 @@ fn inbound_relay_destinations_never_widen_to_cross_namespace_split_legs() {
     let config = cp_config(Some(binding("service")), &namespaces);
     let slice = served_slice(&config, &request);
     assert_eq!(
-        slice.service_waypoint_bound_services,
-        baseline.service_waypoint_bound_services
+        slice.service_waypoint_bound_services, baseline.service_waypoint_bound_services,
+        "a ReferenceGrant-authorized cross-namespace leg never widens bound_services"
     );
     assert!(
-        !slice.workloads.iter().any(|workload| workload
+        carried_route_ids(&slice)
+            .iter()
+            .any(|id| id.contains("ratings-to-billing")),
+        "a ReferenceGrant-authorized cross-namespace leg is carried onto the ServiceWaypoint slice"
+    );
+    assert!(
+        slice
+            .http_routes
+            .authorized_cross_namespace_targets
+            .iter()
+            .any(|target| target.namespace == PAYMENTS_NAMESPACE && target.name == "billing"),
+        "the slice carries explicit cross-namespace target authorization for payments/billing"
+    );
+    assert!(
+        !slice
+            .http_routes
+            .cross_namespace_destination_workloads
+            .is_empty(),
+        "the cross-namespace leg's workload is marked as grant-only destination evidence"
+    );
+
+    let granted_prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+        .expect("ReferenceGrant-authorized cross-namespace route materializes");
+    assert!(
+        granted_prepared
+            .proxies
+            .iter()
+            .any(|proxy| proxy.id.contains("ratings-to-billing")),
+        "the authorized cross-namespace route is materialized on the ServiceWaypoint"
+    );
+    assert_eq!(
+        backing_addresses(&granted_prepared),
+        baseline_relay,
+        "inbound_relay_destinations never widens to a cross-namespace split leg"
+    );
+    assert!(
+        !backing_addresses(&granted_prepared)
+            .iter()
+            .any(|address| address.contains(BILLING_IP))
+    );
+    let granted_mesh = granted_prepared.mesh.as_deref().expect("mesh block");
+    assert!(
+        !granted_mesh.workloads.iter().any(|workload| workload
             .addresses
             .iter()
             .any(|address| address == BILLING_IP)),
-        "the cross-namespace leg's workloads are not carried"
+        "the cross-namespace leg's workload is split off the ordinary routing view"
+    );
+    assert!(
+        granted_mesh
+            .service_waypoint_l7_bindings
+            .iter()
+            .all(|binding| binding.target.namespace != PAYMENTS_NAMESPACE),
+        "the L7 target set is the bound Services only"
     );
 
-    // Even a producer that DID carry such a route (here, the NodeWaypoint
-    // projection of the same namespace, which admits #7499 cross-namespace
-    // targets) cannot widen the ServiceWaypoint data plane:
-    // 1. carrying #7499 cross-namespace metadata onto ServiceWaypoint is
-    //    rejected fail-closed at decode;
-    // 2. stripping that metadata leaves the cross-namespace route refused at
-    //    binding without widening the relay inventory.
-    let node_waypoint_request = MeshRuntimeConfig {
-        sidecar_enforced: true,
-        ..runtime_for_topology(MeshTopology::NodeWaypoint)
-    }
-    .mesh_slice_request();
-    let node_waypoint = MeshSlice::from_gateway_config(&config, node_waypoint_request);
-    assert!(
-        carried_route_ids(&node_waypoint)
-            .iter()
-            .any(|id| id.contains("ratings-to-billing")),
-        "fixture: the unbounded projection carries the cross-namespace leg"
-    );
+    // Stripping the cross-namespace authorization metadata leaves the
+    // cross-namespace route refused fail-closed at binding without widening
+    // the relay inventory or L7 target set.
     let mut forged = slice.clone();
-    forged.http_routes = node_waypoint.http_routes.clone();
-    assert!(
-        prepare_gateway_config_from_mesh_slice(&forged, &runtime).is_err(),
-        "ServiceWaypoint rejects #7499 cross-namespace metadata at decode"
-    );
     forged
         .http_routes
         .authorized_cross_namespace_targets
@@ -1006,7 +1068,7 @@ fn inbound_relay_destinations_never_widen_to_cross_namespace_split_legs() {
             .proxies
             .iter()
             .any(|proxy| proxy.id.contains("ratings-to-billing")),
-        "the cross-namespace route is refused on the ServiceWaypoint"
+        "an unauthorized cross-namespace route is refused on the ServiceWaypoint"
     );
     let mesh = prepared.mesh.as_deref().expect("mesh block");
     assert!(
@@ -1036,6 +1098,8 @@ fn service_waypoint_rejects_cross_namespace_destination_workloads_at_decode() {
         .push(MeshHttpRouteDestinationWorkload {
             namespace: tenant_workload.namespace,
             spiffe_id: tenant_workload.spiffe_id.as_str().to_string(),
+            service_name: String::new(),
+            service_namespace: String::new(),
         });
     assert!(
         prepare_gateway_config_from_mesh_slice(&slice, &runtime).is_err(),
@@ -1335,7 +1399,11 @@ fn router_builds_the_target_index_and_per_bound_service_partitions() {
 
     let partition = routes.partition(&reviews).expect("reviews partition");
     assert_eq!(
-        partition.default_route.id,
+        partition
+            .default_route
+            .as_ref()
+            .expect("reviews default route")
+            .id,
         service_waypoint_l7_route_id(WAYPOINT_NAMESPACE, "reviews", 8080)
     );
     let carried: Vec<&str> = partition
@@ -1396,11 +1464,20 @@ fn target_index_refuses_an_ambiguous_backing_endpoint() {
             service: service.to_string(),
             service_port: 8080,
         },
-        route_id: service_waypoint_l7_route_id(WAYPOINT_NAMESPACE, service, 8080),
-        upstream_id: service_waypoint_l7_upstream_id(WAYPOINT_NAMESPACE, service, 8080),
+        route_id: Some(service_waypoint_l7_route_id(
+            WAYPOINT_NAMESPACE,
+            service,
+            8080,
+        )),
+        upstream_id: Some(service_waypoint_l7_upstream_id(
+            WAYPOINT_NAMESPACE,
+            service,
+            8080,
+        )),
         hosts: vec![host(service, WAYPOINT_NAMESPACE)],
         service_addresses: Vec::new(),
         backing_endpoints: vec![(address, 8080)],
+        backing_host_endpoints: Vec::new(),
     };
     let index = ServiceWaypointL7TargetIndex::from_bindings(&[
         binding_for("frontend"),
@@ -1424,6 +1501,168 @@ fn target_index_refuses_an_ambiguous_backing_endpoint() {
             service_port: 8080,
         })),
         "the Service host still names exactly one Service"
+    );
+}
+
+#[test]
+fn target_index_classifies_hostname_backed_endpoints_and_handles_http_tcp_ambiguity() {
+    let target_a = ServiceWaypointL7Target {
+        namespace: WAYPOINT_NAMESPACE.to_string(),
+        service: "vm-http".to_string(),
+        service_port: 8080,
+    };
+    let target_b = ServiceWaypointL7Target {
+        namespace: WAYPOINT_NAMESPACE.to_string(),
+        service: "vm-http-other".to_string(),
+        service_port: 8080,
+    };
+    let binding_a = ServiceWaypointL7Binding {
+        target: target_a.clone(),
+        route_id: Some(service_waypoint_l7_route_id(
+            WAYPOINT_NAMESPACE,
+            "vm-http",
+            8080,
+        )),
+        upstream_id: Some(service_waypoint_l7_upstream_id(
+            WAYPOINT_NAMESPACE,
+            "vm-http",
+            8080,
+        )),
+        hosts: vec![host("vm-http", WAYPOINT_NAMESPACE)],
+        service_addresses: Vec::new(),
+        backing_endpoints: Vec::new(),
+        backing_host_endpoints: vec![
+            ("vm-only-http.internal".to_string(), 8080),
+            ("vm-shared-http.internal".to_string(), 8080),
+            ("vm-mixed.internal".to_string(), 8080),
+        ],
+    };
+    let binding_b = ServiceWaypointL7Binding {
+        target: target_b,
+        route_id: Some(service_waypoint_l7_route_id(
+            WAYPOINT_NAMESPACE,
+            "vm-http-other",
+            8080,
+        )),
+        upstream_id: Some(service_waypoint_l7_upstream_id(
+            WAYPOINT_NAMESPACE,
+            "vm-http-other",
+            8080,
+        )),
+        hosts: vec![
+            host("vm-http-other", WAYPOINT_NAMESPACE),
+            "alias-collides-tcp.internal".to_string(),
+        ],
+        service_addresses: Vec::new(),
+        backing_endpoints: Vec::new(),
+        backing_host_endpoints: vec![
+            ("vm-shared-http.internal".to_string(), 8080),
+            (host("vm-http", WAYPOINT_NAMESPACE), 8080),
+        ],
+    };
+    let index = ServiceWaypointL7TargetIndex::from_bindings_with_inventory(
+        &[binding_a, binding_b],
+        &[],
+        &[
+            ("vm-mixed.internal".to_string(), 8080),
+            ("vm-only-tcp.internal".to_string(), 9090),
+            ("alias-collides-tcp.internal".to_string(), 8080),
+        ],
+    );
+    assert_eq!(
+        index.classify_authority("VM-ONLY-HTTP.INTERNAL.", 8080),
+        ServiceWaypointConnectMode::TerminateL7(Arc::new(target_a)),
+        "declared WorkloadEntry HTTP hostname must terminate at L7 case-insensitively"
+    );
+    assert_eq!(
+        index.classify_authority("vm-shared-http.internal", 8080),
+        ServiceWaypointConnectMode::Ambiguous,
+        "hostname shared by two bound HTTP Services must be refused as Ambiguous"
+    );
+    assert_eq!(
+        index.classify_authority(&host("vm-http", WAYPOINT_NAMESPACE), 8080),
+        ServiceWaypointConnectMode::Ambiguous,
+        "Service alias that also names another Service's backing host must be refused as Ambiguous"
+    );
+    assert_eq!(
+        index.classify_authority("alias-collides-tcp.internal", 8080),
+        ServiceWaypointConnectMode::Ambiguous,
+        "Service alias that also names a TCP backing endpoint must be refused as Ambiguous"
+    );
+    assert_eq!(
+        index.classify_authority("vm-mixed.internal", 8080),
+        ServiceWaypointConnectMode::Ambiguous,
+        "hostname shared by bound HTTP and TCP Services must be refused as Ambiguous"
+    );
+    assert_eq!(
+        index.classify_authority("vm-only-tcp.internal", 9090),
+        ServiceWaypointConnectMode::NotL7Target,
+        "unambiguous TCP hostname stays on the L4 relay"
+    );
+
+    // End-to-end materialization: a backendless TCP Service whose ClusterIP or
+    // host alias collides with a bound HTTP Service's backing endpoint at the
+    // TCP Service's declared port must turn that authority into Ambiguous.
+    let runtime = service_waypoint_runtime();
+    let (mut slice, _) = prepared_service_waypoint(&runtime);
+    let http_ip: IpAddr = "10.99.0.10".parse().expect("ip");
+    let tcp_only_ip: IpAddr = "10.99.0.20".parse().expect("ip");
+    let mut tcp_svc = slice
+        .services
+        .iter()
+        .find(|s| s.name == "reviews")
+        .expect("reviews service")
+        .clone();
+    tcp_svc.name = "tcp-shadow".to_string();
+    tcp_svc.cluster_ips = vec![http_ip.to_string(), tcp_only_ip.to_string()];
+    tcp_svc.ports = vec![ferrum_edge::modes::mesh::config::ServicePort {
+        name: Some("tcp".to_string()),
+        port: 8080,
+        target_port: Some(ferrum_edge::modes::mesh::config::ServiceTargetPort::Number(
+            8080,
+        )),
+        protocol: ferrum_edge::modes::mesh::config::AppProtocol::Tcp,
+    }];
+    tcp_svc.workloads.clear();
+    slice.services.push(tcp_svc);
+    slice.service_waypoint_bound_services.push(
+        ferrum_edge::modes::mesh::config::MeshWaypointServiceRef {
+            namespace: WAYPOINT_NAMESPACE.to_string(),
+            name: "tcp-shadow".to_string(),
+        },
+    );
+    if let Some(wl) = slice
+        .workloads
+        .iter_mut()
+        .find(|w| w.service_name == "reviews")
+    {
+        wl.addresses.push(http_ip.to_string());
+        wl.addresses.push(host("tcp-shadow", WAYPOINT_NAMESPACE));
+    }
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+        .expect("slice with backendless colliding TCP Service materializes");
+    let routes =
+        ferrum_edge::modes::mesh::service_waypoint_l7::ServiceWaypointL7Routes::build(&prepared);
+    assert_eq!(
+        routes
+            .index()
+            .classify_authority(&http_ip.to_string(), 8080),
+        ServiceWaypointConnectMode::Ambiguous,
+        "backendless TCP Service ClusterIP colliding with HTTP backing endpoint must be Ambiguous"
+    );
+    assert_eq!(
+        routes
+            .index()
+            .classify_authority(&host("tcp-shadow", WAYPOINT_NAMESPACE), 8080),
+        ServiceWaypointConnectMode::Ambiguous,
+        "backendless TCP Service alias colliding with HTTP backing hostname must be Ambiguous"
+    );
+    assert_eq!(
+        routes
+            .index()
+            .classify_authority(&tcp_only_ip.to_string(), 8080),
+        ServiceWaypointConnectMode::NotL7Target,
+        "unambiguous TCP Service ClusterIP stays on L4 relay"
     );
 }
 
@@ -1950,12 +2189,18 @@ fn partition_refuses_the_hosts_of_an_unreachable_bound_service() {
     let prepared =
         prepare_gateway_config_from_mesh_slice(&slice, &runtime).expect("slice materializes");
     let routes = RouterCache::new(&prepared, 1024).service_waypoint_l7_routes();
+    let ratings = ServiceWaypointL7Target {
+        namespace: WAYPOINT_NAMESPACE.to_string(),
+        service: "ratings".to_string(),
+        service_port: 8080,
+    };
     assert!(
         routes
-            .service_summary(WAYPOINT_NAMESPACE, "ratings")
-            .l7_http_ports
-            .is_empty(),
-        "fixture: ratings has no L7 route"
+            .partition(&ratings)
+            .expect("ratings keeps an unbacked L7 partition")
+            .default_route
+            .is_none(),
+        "fixture: ratings has no default L7 route"
     );
     let reviews = ServiceWaypointL7Target {
         namespace: WAYPOINT_NAMESPACE.to_string(),
@@ -2193,8 +2438,12 @@ mod admin_endpoint {
         .expect("the ServiceWaypoint generation is accepted by the proxy runtime");
         let live = proxy_state.router_cache.service_waypoint_l7_routes();
         assert!(
-            live.partitions()
-                .all(|partition| is_service_waypoint_l7_route_id(&partition.default_route.id)),
+            live.partitions().all(|partition| {
+                partition
+                    .default_route
+                    .as_ref()
+                    .is_some_and(|route| is_service_waypoint_l7_route_id(&route.id))
+            }),
             "the serving generation carries the partitions"
         );
         assert!(!live.is_empty());
@@ -2379,6 +2628,7 @@ mod transport_round_trip {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: flag,
+            service_waypoint_l7_termination: flag,
         };
         let mut stream = client
             .mesh_subscribe(tonic::Request::new(request))
@@ -2414,6 +2664,7 @@ mod transport_round_trip {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: flag,
+            service_waypoint_l7_termination: flag,
             stream_channel_capacity: 32,
             primary_retry_secs: 0,
             connect_timeout_seconds: 5,
@@ -2507,4 +2758,1352 @@ mod transport_round_trip {
 
         server.abort();
     }
+}
+
+#[test]
+fn unbacked_bound_service_http_port_terminates_l7_and_serves_carried_routes() {
+    let spec = direct_spec(
+        &host("ratings", WAYPOINT_NAMESPACE),
+        &host("reviews", WAYPOINT_NAMESPACE),
+        None,
+    );
+    let namespaces = vec![(
+        WAYPOINT_NAMESPACE,
+        vec![virtual_service(
+            "ratings-to-reviews",
+            WAYPOINT_NAMESPACE,
+            spec,
+        )],
+    )];
+    let mut config = cp_config(Some(binding("service")), &namespaces);
+    config
+        .mesh
+        .as_mut()
+        .expect("mesh block")
+        .workloads
+        .retain(|workload| workload.service_name != "ratings");
+    let runtime = service_waypoint_runtime();
+    let slice = served_slice(&config, &runtime.mesh_slice_request());
+    let prepared =
+        prepare_gateway_config_from_mesh_slice(&slice, &runtime).expect("slice materializes");
+    let routes = RouterCache::new(&prepared, 1024).service_waypoint_l7_routes();
+    let ratings = ServiceWaypointL7Target {
+        namespace: WAYPOINT_NAMESPACE.to_string(),
+        service: "ratings".to_string(),
+        service_port: 8080,
+    };
+    assert_eq!(
+        routes
+            .index()
+            .classify_authority(&host("ratings", WAYPOINT_NAMESPACE), 8080),
+        ServiceWaypointConnectMode::TerminateL7(Arc::new(ratings.clone())),
+        "unbacked bound Service HTTP port terminates L7 instead of falling through to L4 relay"
+    );
+    let partition = routes.partition(&ratings).expect("unbacked partition");
+    assert!(
+        partition.default_route.is_none(),
+        "an unbacked bound Service has no default backing route"
+    );
+    let matched = partition
+        .resolve(&host("ratings", WAYPOINT_NAMESPACE), "/api")
+        .expect("carried VirtualService serves the unbacked Service");
+    assert!(matched.proxy.id.contains("ratings-to-reviews"));
+    assert!(
+        partition
+            .resolve(&host("ratings", WAYPOINT_NAMESPACE), "/")
+            .is_none(),
+        "unmatched path on an unbacked Service misses (503) instead of falling through"
+    );
+    assert_eq!(
+        routes
+            .service_summary(WAYPOINT_NAMESPACE, "ratings")
+            .l7_http_ports,
+        vec![8080]
+    );
+
+    // Without a carried route, the unbacked partition still exists and resolves
+    // to None (503) instead of refusing outer CONNECT at the L4 relay guard.
+    let mut empty_config = cp_config(Some(binding("service")), &[]);
+    empty_config
+        .mesh
+        .as_mut()
+        .expect("mesh block")
+        .workloads
+        .retain(|workload| workload.service_name != "ratings");
+    let empty_slice = served_slice(&empty_config, &runtime.mesh_slice_request());
+    let empty_prepared =
+        prepare_gateway_config_from_mesh_slice(&empty_slice, &runtime).expect("slice materializes");
+    let empty_routes = RouterCache::new(&empty_prepared, 1024).service_waypoint_l7_routes();
+    let empty_partition = empty_routes
+        .partition(&ratings)
+        .expect("unbacked partition without carried routes");
+    assert!(empty_partition.default_route.is_none());
+    assert!(
+        empty_partition
+            .resolve(&host("ratings", WAYPOINT_NAMESPACE), "/")
+            .is_none()
+    );
+}
+
+#[test]
+fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shared_spiffe_and_route_ids()
+ {
+    use ferrum_edge::modes::mesh::config::{
+        MeshPolicy, MeshRule, PolicyAction, PolicyScope, PolicyTargetAttachment, WorkloadRef,
+    };
+    use ferrum_edge::modes::mesh::slice::MeshHttpRouteCrossNamespaceTarget;
+
+    let runtime = service_waypoint_runtime();
+    let request = runtime.mesh_slice_request();
+
+    // 1. Service-targeted DENY policy on the grant-only destination `payments/billing`
+    //    must survive projection with grant-only provenance (`cross_namespace_destination_policies`)
+    //    and be threaded into `__mesh_authz`.
+    let mut namespaces = default_virtual_services();
+    namespaces[0]
+        .1
+        .push(k8s_service("billing", PAYMENTS_NAMESPACE));
+    namespaces[0].1.push(reference_grant(
+        "allow-billing",
+        PAYMENTS_NAMESPACE,
+        WAYPOINT_NAMESPACE,
+        "billing",
+    ));
+    namespaces[0].1.push(virtual_service(
+        "ratings-to-billing",
+        WAYPOINT_NAMESPACE,
+        direct_spec(
+            &host("ratings", WAYPOINT_NAMESPACE),
+            &host("billing", PAYMENTS_NAMESPACE),
+            None,
+        ),
+    ));
+    let mut svc_binding = binding("service");
+    svc_binding.services.push(MeshWaypointServiceRef {
+        namespace: TENANT_NAMESPACE.to_string(),
+        name: "billing".to_string(),
+    });
+    // Also bind an unrelated Service in `payments` so `payments` is a namespace
+    // this waypoint serves (`visible_namespaces`), while `payments/billing`
+    // remains UNBOUND and reachable only through the ReferenceGrant.
+    svc_binding.services.push(MeshWaypointServiceRef {
+        namespace: PAYMENTS_NAMESPACE.to_string(),
+        name: "audit".to_string(),
+    });
+    let mut config = cp_config(Some(svc_binding), &namespaces);
+    // Attach a Service-targeted DENY policy with an active rule to `payments/billing`.
+    config
+        .mesh
+        .as_mut()
+        .expect("mesh block")
+        .mesh_policies
+        .push(MeshPolicy {
+            name: "deny-billing-service".to_string(),
+            namespace: PAYMENTS_NAMESPACE.to_string(),
+            scope: PolicyScope::TargetRefs {
+                attachments: vec![PolicyTargetAttachment::Service {
+                    namespace: PAYMENTS_NAMESPACE.to_string(),
+                    name: "billing".to_string(),
+                }],
+            },
+            rules: vec![MeshRule {
+                action: PolicyAction::Deny,
+                ..MeshRule::default()
+            }],
+        });
+    // Exercise the exact 3-field collision: TWO workloads in `payments` with
+    // the SAME `service_name` ("billing") and the SAME SPIFFE ID:
+    //   - one cross-namespace WorkloadEntry attached to bound `tenant/billing` (10.0.9.88)
+    //   - one own-namespace pod backing grant-only `payments/billing` (10.0.9.99)
+    // Ordinary narrowing and DP split must preserve `tenant/billing` (10.0.9.88)
+    // while keeping grant-only `payments/billing` (10.0.9.99) out of ordinary routing.
+    {
+        let mesh = config.mesh.as_mut().expect("mesh block");
+        let audit_workload = workload_for(
+            "audit",
+            PAYMENTS_NAMESPACE,
+            [("app", "audit")],
+            ["10.0.9.50"],
+        );
+        mesh.services
+            .push(service_for("audit", PAYMENTS_NAMESPACE, &[&audit_workload]));
+        mesh.workloads.push(audit_workload);
+        let shared_spiffe = mesh
+            .workloads
+            .iter()
+            .find(|w| w.namespace == PAYMENTS_NAMESPACE && w.service_name == "billing")
+            .expect("billing workload")
+            .spiffe_id
+            .clone();
+        let mut bound_tenant_billing_we = mesh
+            .workloads
+            .iter()
+            .find(|w| w.namespace == PAYMENTS_NAMESPACE && w.service_name == "billing")
+            .expect("billing workload")
+            .clone();
+        bound_tenant_billing_we.service_namespace = Some(TENANT_NAMESPACE.to_string());
+        bound_tenant_billing_we.addresses = vec!["10.0.9.88".to_string()];
+        let tenant_billing_svc =
+            service_for("billing", TENANT_NAMESPACE, &[&bound_tenant_billing_we]);
+        mesh.services.push(tenant_billing_svc);
+        mesh.workloads.push(bound_tenant_billing_we);
+
+        let mut shared_id_grant_billing = mesh
+            .workloads
+            .iter()
+            .find(|w| {
+                w.namespace == PAYMENTS_NAMESPACE
+                    && w.service_name == "billing"
+                    && w.service_namespace.is_none()
+            })
+            .expect("own-namespace billing workload")
+            .clone();
+        shared_id_grant_billing.spiffe_id = shared_spiffe.clone();
+        shared_id_grant_billing.addresses = vec!["10.0.9.99".to_string()];
+        mesh.workloads.push(shared_id_grant_billing);
+        let billing_svc = mesh
+            .services
+            .iter_mut()
+            .find(|s| s.namespace == PAYMENTS_NAMESPACE && s.name == "billing")
+            .expect("billing service");
+        billing_svc.workloads.push(WorkloadRef {
+            spiffe_id: shared_spiffe,
+        });
+    }
+
+    let slice = served_slice(&config, &request);
+    assert!(
+        slice
+            .mesh_policies
+            .iter()
+            .any(|p| p.namespace == PAYMENTS_NAMESPACE && p.name == "deny-billing-service"),
+        "Service-targeted DENY policy on the grant-only destination must be carried"
+    );
+    assert!(
+        slice
+            .http_routes
+            .cross_namespace_destination_policies
+            .iter()
+            .any(|p| p.namespace == PAYMENTS_NAMESPACE && p.name == "deny-billing-service"),
+        "Service-targeted policy keeps explicit grant-only provenance"
+    );
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+        .expect("slice with Service targetRef policy and shared SPIFFE materializes");
+    let authz = prepared
+        .plugin_configs
+        .iter()
+        .find(|p| p.plugin_name == "mesh_authz")
+        .expect("managed mesh_authz instance");
+    let dest_policies = authz
+        .config
+        .get("node_waypoint_route_destination_policies")
+        .and_then(serde_json::Value::as_array)
+        .expect("destination policies threaded into mesh_authz");
+    assert!(
+        dest_policies.iter().any(|entry| {
+            entry.get("namespace").and_then(serde_json::Value::as_str) == Some(PAYMENTS_NAMESPACE)
+                && entry.get("name").and_then(serde_json::Value::as_str)
+                    == Some("deny-billing-service")
+        }),
+        "Service-targeted DENY policy reaches mesh_authz destination policy list"
+    );
+    let mesh = prepared.mesh.as_deref().expect("mesh block");
+    assert!(
+        !mesh.workloads.iter().any(|w| w
+            .addresses
+            .iter()
+            .any(|a| a == "10.0.9.99" || a == BILLING_IP)),
+        "grant-only payments/billing workloads must not enter ordinary workloads"
+    );
+    assert!(
+        mesh.workloads.iter().any(|w| {
+            w.namespace == PAYMENTS_NAMESPACE
+                && w.attached_service_namespace() == TENANT_NAMESPACE
+                && w.service_name == "billing"
+                && w.addresses.iter().any(|a| a == "10.0.9.88")
+        }),
+        "bound tenant/billing WorkloadEntry in payments sharing SPIFFE ID and service name stays intact"
+    );
+    let tenant_billing_upstream = prepared
+        .upstreams
+        .iter()
+        .find(|u| u.id == service_waypoint_l7_upstream_id(TENANT_NAMESPACE, "billing", 8080))
+        .expect("bound tenant/billing upstream");
+    assert!(
+        tenant_billing_upstream
+            .targets
+            .iter()
+            .any(|t| t.host == "10.0.9.88"),
+        "bound tenant/billing ordinary upstream keeps its payments WorkloadEntry"
+    );
+
+    // 2. When a bound Service (`tenant/orders`) with a third-namespace WorkloadEntry
+    //    (`legacy`) also becomes a ReferenceGrant target of a `default` route, the
+    //    bound Service keeps its third-namespace WorkloadEntry for ordinary routing
+    //    while the granted route's destination source excludes the third-namespace entry.
+    {
+        let mut grant_bound_ns = default_virtual_services();
+        grant_bound_ns[0]
+            .1
+            .push(k8s_service("orders", TENANT_NAMESPACE));
+        grant_bound_ns[0].1.push(reference_grant(
+            "allow-orders",
+            TENANT_NAMESPACE,
+            WAYPOINT_NAMESPACE,
+            "orders",
+        ));
+        grant_bound_ns[0].1.push(virtual_service(
+            "ratings-to-orders",
+            WAYPOINT_NAMESPACE,
+            direct_spec(
+                &host("ratings", WAYPOINT_NAMESPACE),
+                &host("orders", TENANT_NAMESPACE),
+                None,
+            ),
+        ));
+        let mut legacy_binding = binding("service");
+        legacy_binding.services.push(MeshWaypointServiceRef {
+            namespace: "legacy".to_string(),
+            name: "helper".to_string(),
+        });
+        let mut bound_cfg = cp_config(Some(legacy_binding), &grant_bound_ns);
+        {
+            use ferrum_edge::modes::mesh::config::{
+                MeshJwtRule, MeshRequestAuthentication, WorkloadSelector,
+            };
+            let mesh = bound_cfg.mesh.as_mut().expect("mesh block");
+            let helper_workload =
+                workload_for("helper", "legacy", [("app", "helper")], ["10.0.8.50"]);
+            mesh.services
+                .push(service_for("helper", "legacy", &[&helper_workload]));
+            mesh.workloads.push(helper_workload);
+            let mut legacy_we = workload_for(
+                "orders",
+                "legacy",
+                [("app", "orders-legacy")],
+                ["10.0.8.77"],
+            );
+            legacy_we.service_namespace = Some(TENANT_NAMESPACE.to_string());
+            let legacy_ref = WorkloadRef {
+                spiffe_id: legacy_we.spiffe_id.clone(),
+            };
+            mesh.workloads.push(legacy_we);
+            let orders_svc = mesh
+                .services
+                .iter_mut()
+                .find(|s| s.namespace == TENANT_NAMESPACE && s.name == "orders")
+                .expect("orders service");
+            orders_svc.workloads.push(legacy_ref);
+            // Attach a RequestAuthentication scoped ONLY to the `legacy` WorkloadEntry:
+            // if the granted route's scope index still saw `legacy`, RequestAuthentication
+            // destination scoping would refuse `ratings-to-orders` as divergent (503).
+            let jwks = json!({"keys": [{
+                "kty": "EC",
+                "crv": "P-256",
+                "x": "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+                "y": "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+                "use": "sig",
+                "alg": "ES256",
+                "kid": "1"
+            }]})
+            .to_string();
+            mesh.request_authentications
+                .push(MeshRequestAuthentication {
+                    name: "legacy-only-jwt".to_string(),
+                    namespace: "legacy".to_string(),
+                    scope: PolicyScope::WorkloadSelector {
+                        selector: WorkloadSelector {
+                            labels: [("app".to_string(), "orders-legacy".to_string())]
+                                .into_iter()
+                                .collect(),
+                            namespace: Some("legacy".to_string()),
+                        },
+                    },
+                    jwt_rules: vec![MeshJwtRule {
+                        issuer: "https://legacy.example".to_string(),
+                        audiences: Vec::new(),
+                        jwks_uri: None,
+                        jwks: Some(jwks),
+                        from_headers: Vec::new(),
+                        from_params: Vec::new(),
+                        forward_original_token: false,
+                        output_claim_to_headers: Vec::new(),
+                    }],
+                    refused: false,
+                });
+        }
+        let bound_slice = served_slice(&bound_cfg, &request);
+        let bound_prepared = prepare_gateway_config_from_mesh_slice(&bound_slice, &runtime)
+            .expect("bound Service as cross-namespace grant destination materializes");
+        let orders_ordinary = bound_prepared
+            .upstreams
+            .iter()
+            .find(|u| u.id == service_waypoint_l7_upstream_id(TENANT_NAMESPACE, "orders", 8080))
+            .expect("ordinary bound tenant/orders upstream");
+        assert!(
+            orders_ordinary
+                .targets
+                .iter()
+                .any(|t| t.host == "10.0.8.77"),
+            "grant must not prune an existing third-namespace WorkloadEntry from a bound Service"
+        );
+        let xns_source = bound_prepared
+            .upstreams
+            .iter()
+            .find(|u| {
+                u.namespace == TENANT_NAMESPACE
+                    && u.id.starts_with("__mesh-out-vs-xns-src-upstream-")
+            })
+            .expect("cross-namespace destination source for tenant/orders");
+        assert!(
+            xns_source.targets.iter().any(|t| t.host == ORDERS_IP),
+            "granted route reaches tenant/orders own-namespace backend"
+        );
+        assert!(
+            !xns_source.targets.iter().any(|t| t.host == "10.0.8.77"),
+            "granted route does not dial the third-namespace WorkloadEntry"
+        );
+        let granted_proxy = bound_prepared
+            .proxies
+            .iter()
+            .find(|p| p.namespace == WAYPOINT_NAMESPACE && p.id.contains("ratings-to-orders"))
+            .expect("granted route materializes");
+        assert!(
+            !granted_proxy.plugins.iter().any(|assoc| {
+                assoc.plugin_config_id.starts_with(
+                    ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_DESTINATION_PLUGIN_ID_PREFIX,
+                ) || assoc.plugin_config_id == ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_PLUGIN_ID
+            }),
+            "legacy-only RequestAuthentication must not attach to the granted route"
+        );
+        let refusal_triggers: Vec<String> = bound_prepared
+            .plugin_configs
+            .iter()
+            .filter(|plugin| {
+                plugin.id == ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_REFUSED_PLUGIN_ID
+                    || plugin.id.starts_with(
+                        ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_REFUSED_PARTITION_ID_PREFIX,
+                    )
+            })
+            .map(|plugin| {
+                assert!(
+                    plugin.trigger.is_some(),
+                    "RequestAuthentication refusal must stay scoped, never global"
+                );
+                serde_json::to_string(&plugin.trigger).expect("serialize refusal trigger")
+            })
+            .collect();
+        assert!(
+            !refusal_triggers
+                .iter()
+                .any(|trigger| trigger.contains(&granted_proxy.id)),
+            "legacy-only RequestAuthentication must not emit a scoped 503 refusal trigger for the granted route: {refusal_triggers:?}"
+        );
+        assert!(
+            refusal_triggers.iter().any(|trigger| {
+                trigger.contains(&service_waypoint_l7_route_id(
+                    TENANT_NAMESPACE,
+                    "orders",
+                    8080,
+                ))
+            }),
+            "bound tenant/orders ordinary L7 route still fails closed on its divergent legacy WorkloadEntry: {refusal_triggers:?}"
+        );
+    }
+
+    // 3. Equal bare `proxy_id` across two bound namespaces (`default` and `tenant`)
+    //    must be disambiguated by `proxy_namespace` at decode and rebinding.
+    let mut dup_slice = slice.clone();
+    let default_route = dup_slice
+        .http_routes
+        .proxies
+        .iter()
+        .find(|p| {
+            p.get("namespace").and_then(serde_json::Value::as_str) == Some(WAYPOINT_NAMESPACE)
+                && p.get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| id.contains("ratings-to-billing"))
+        })
+        .expect("default ratings-to-billing route")
+        .clone();
+    let shared_proxy_id = default_route
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .expect("proxy id")
+        .to_string();
+    let mut tenant_route = default_route.clone();
+    tenant_route["namespace"] = serde_json::json!(TENANT_NAMESPACE);
+    tenant_route["hosts"] = serde_json::json!([host("orders", TENANT_NAMESPACE)]);
+    // Keep only the proxy itself (no plugins needed for this direct backend).
+    tenant_route["plugins"] = serde_json::json!([]);
+    dup_slice.http_routes.proxies.push(tenant_route);
+    dup_slice.http_routes.service_waypoint_attachments.push(
+        ferrum_edge::modes::mesh::slice::MeshHttpRouteServiceAttachment {
+            proxy_namespace: TENANT_NAMESPACE.to_string(),
+            proxy_id: shared_proxy_id.clone(),
+            service_namespace: TENANT_NAMESPACE.to_string(),
+            service_name: "orders".to_string(),
+        },
+    );
+    // Grant ONLY `default`'s route first: `tenant`'s equal-ID route must be refused.
+    let one_granted = prepare_gateway_config_from_mesh_slice(&dup_slice, &runtime)
+        .expect("distinct namespaces with equal bare proxy_id decode cleanly");
+    assert!(
+        one_granted
+            .proxies
+            .iter()
+            .any(|p| p.namespace == WAYPOINT_NAMESPACE && p.id == shared_proxy_id),
+        "granted default route materializes"
+    );
+    assert!(
+        !one_granted
+            .proxies
+            .iter()
+            .any(|p| p.namespace == TENANT_NAMESPACE && p.id == shared_proxy_id),
+        "ungranted tenant route with the same bare proxy_id is refused"
+    );
+    // Now also grant `tenant`'s route: both decode without duplicate error and both materialize.
+    dup_slice
+        .http_routes
+        .authorized_cross_namespace_targets
+        .push(MeshHttpRouteCrossNamespaceTarget {
+            proxy_namespace: TENANT_NAMESPACE.to_string(),
+            proxy_id: shared_proxy_id.clone(),
+            namespace: PAYMENTS_NAMESPACE.to_string(),
+            name: "billing".to_string(),
+        });
+    let both_granted = prepare_gateway_config_from_mesh_slice(&dup_slice, &runtime)
+        .expect("both namespaces' grants with equal bare proxy_id decode without duplicate error");
+    assert!(
+        both_granted
+            .proxies
+            .iter()
+            .any(|p| p.namespace == TENANT_NAMESPACE && p.id == shared_proxy_id),
+        "tenant route materializes once granted for its own proxy_namespace"
+    );
+
+    // 4. When two bound namespaces share the same bare `proxy_id` and ONLY one
+    //    route has a refused RequestAuthentication, the refusal trigger must
+    //    pin the refused route's namespace so the healthy namespace's route
+    //    is not refused too.
+    let mut colliding_ra_slice = dup_slice.clone();
+    colliding_ra_slice.request_authentications.push(
+        ferrum_edge::modes::mesh::config::MeshRequestAuthentication {
+            name: "refused-orders-jwt".to_string(),
+            namespace: TENANT_NAMESPACE.to_string(),
+            scope: PolicyScope::WorkloadSelector {
+                selector: ferrum_edge::modes::mesh::config::WorkloadSelector {
+                    labels: [("app".to_string(), "orders".to_string())]
+                        .into_iter()
+                        .collect(),
+                    namespace: Some(TENANT_NAMESPACE.to_string()),
+                },
+            },
+            jwt_rules: Vec::new(),
+            refused: true,
+        },
+    );
+    // Point the tenant colliding route at `orders` (which has the refused RA),
+    // while the default colliding route still targets `payments/billing` (no refused RA).
+    let tenant_colliding = colliding_ra_slice
+        .http_routes
+        .proxies
+        .iter_mut()
+        .find(|p| {
+            p.get("namespace").and_then(serde_json::Value::as_str) == Some(TENANT_NAMESPACE)
+                && p.get("id").and_then(serde_json::Value::as_str) == Some(shared_proxy_id.as_str())
+        })
+        .expect("tenant colliding proxy");
+    tenant_colliding["backend_host"] = serde_json::json!(host("orders", TENANT_NAMESPACE));
+    tenant_colliding["backend_port"] = serde_json::json!(8080);
+    let colliding_ra_prepared =
+        prepare_gateway_config_from_mesh_slice(&colliding_ra_slice, &runtime)
+            .expect("colliding proxy_id with one-namespace refused RA materializes");
+    let refusal = colliding_ra_prepared
+        .plugin_configs
+        .iter()
+        .find(|p| p.id == ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_REFUSED_PLUGIN_ID)
+        .expect("scoped RequestAuthentication refusal plugin emitted");
+    let trigger_val = serde_json::to_value(&refusal.trigger).expect("serialize trigger");
+    fn collect_namespace_matches<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(m) = map.get("match").and_then(serde_json::Value::as_object)
+                    && let Some(ns_arr) = m.get("namespace").and_then(serde_json::Value::as_array)
+                {
+                    for ns in ns_arr.iter().filter_map(serde_json::Value::as_str) {
+                        out.push(ns);
+                    }
+                }
+                for child in map.values() {
+                    collect_namespace_matches(child, out);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for child in arr {
+                    collect_namespace_matches(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn has_conjoined_ns_and_proxy(v: &serde_json::Value, ns: &str, proxy_id: &str) -> bool {
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(all) = map.get("all").and_then(serde_json::Value::as_array) {
+                    let has_ns = all.iter().any(|item| {
+                        item.get("match")
+                            .and_then(|m| m.get("namespace"))
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|arr| arr.len() == 1 && arr[0].as_str() == Some(ns))
+                    });
+                    let has_id = all.iter().any(|item| {
+                        item.get("match")
+                            .and_then(|m| m.get("proxy_id"))
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|arr| arr.len() == 1 && arr[0].as_str() == Some(proxy_id))
+                    });
+                    if has_ns && has_id {
+                        return true;
+                    }
+                }
+                map.values()
+                    .any(|child| has_conjoined_ns_and_proxy(child, ns, proxy_id))
+            }
+            serde_json::Value::Array(arr) => arr
+                .iter()
+                .any(|child| has_conjoined_ns_and_proxy(child, ns, proxy_id)),
+            _ => false,
+        }
+    }
+    assert!(
+        has_conjoined_ns_and_proxy(&trigger_val, TENANT_NAMESPACE, &shared_proxy_id),
+        "refusal trigger must conjoin tenant namespace with colliding proxy_id: {trigger_val}"
+    );
+    let mut matched_namespaces = Vec::new();
+    collect_namespace_matches(&trigger_val, &mut matched_namespaces);
+    assert!(
+        !matched_namespaces.contains(&WAYPOINT_NAMESPACE),
+        "refusal trigger must not match the healthy default namespace: {trigger_val}"
+    );
+
+    // 5. Dialing (`build_service_waypoint_l7_targets`) and policy evaluation
+    //    (`matched_local_service_workloads`) consume one workload per Service
+    //    `WorkloadRef`, so an extra unreferenced workload sharing a SPIFFE ID
+    //    is never dialed without its policies being evaluated.
+    let mut dup_wl_cfg = cp_config(Some(binding("service")), &default_virtual_services());
+    {
+        let mesh = dup_wl_cfg.mesh.as_mut().expect("mesh block");
+        let mut extra = mesh
+            .workloads
+            .iter()
+            .find(|w| w.namespace == WAYPOINT_NAMESPACE && w.service_name == "reviews")
+            .expect("reviews workload")
+            .clone();
+        extra.addresses = vec!["10.0.9.222".to_string()];
+        // Intentionally do NOT add a second WorkloadRef to `reviews`.
+        mesh.workloads.push(extra);
+    }
+    let dup_wl_slice = served_slice(&dup_wl_cfg, &request);
+    let dup_wl_prepared = prepare_gateway_config_from_mesh_slice(&dup_wl_slice, &runtime)
+        .expect("single-ref duplicate-SPIFFE slice materializes");
+    let reviews_upstream = dup_wl_prepared
+        .upstreams
+        .iter()
+        .find(|u| u.id == service_waypoint_l7_upstream_id(WAYPOINT_NAMESPACE, "reviews", 8080))
+        .expect("reviews L7 upstream");
+    assert!(
+        reviews_upstream
+            .targets
+            .iter()
+            .any(|t| t.host == REVIEWS_IP),
+        "the referenced reviews workload is dialed"
+    );
+    assert!(
+        !reviews_upstream
+            .targets
+            .iter()
+            .any(|t| t.host == "10.0.9.222"),
+        "an unreferenced second workload sharing a SPIFFE ID must not be dialed"
+    );
+
+    // Also verify an unbacked bound Service (`ratings`) carrying a stale
+    // WorkloadRef with `reviews`'s SPIFFE ID does NOT borrow `reviews`'s
+    // workload for dialing, AuthorizationPolicy, OR RequestAuthentication.
+    let stale_ratings_vs = vec![(
+        WAYPOINT_NAMESPACE,
+        vec![virtual_service(
+            "ratings-route",
+            WAYPOINT_NAMESPACE,
+            json!({
+                "hosts": [host("ratings", WAYPOINT_NAMESPACE)],
+                "http": [{
+                    "route": [{
+                        "destination": {
+                            "host": host("ratings", WAYPOINT_NAMESPACE),
+                            "port": {"number": 8080}
+                        }
+                    }]
+                }]
+            }),
+        )],
+    )];
+    let mut stale_ref_cfg = cp_config(Some(binding("service")), &stale_ratings_vs);
+    {
+        let mesh = stale_ref_cfg.mesh.as_mut().expect("mesh block");
+        let reviews_spiffe = mesh
+            .workloads
+            .iter()
+            .find(|w| w.namespace == WAYPOINT_NAMESPACE && w.service_name == "reviews")
+            .expect("reviews workload")
+            .spiffe_id
+            .clone();
+        mesh.workloads.retain(|w| w.service_name != "ratings");
+        let ratings_svc = mesh
+            .services
+            .iter_mut()
+            .find(|s| s.namespace == WAYPOINT_NAMESPACE && s.name == "ratings")
+            .expect("ratings service");
+        ratings_svc.workloads = vec![WorkloadRef {
+            spiffe_id: reviews_spiffe,
+        }];
+        mesh.mesh_policies.push(MeshPolicy {
+            name: "deny-reviews-only".to_string(),
+            namespace: WAYPOINT_NAMESPACE.to_string(),
+            scope: PolicyScope::WorkloadSelector {
+                selector: ferrum_edge::modes::mesh::config::WorkloadSelector {
+                    labels: [("app".to_string(), "reviews".to_string())]
+                        .into_iter()
+                        .collect(),
+                    namespace: Some(WAYPOINT_NAMESPACE.to_string()),
+                },
+            },
+            rules: vec![MeshRule {
+                action: PolicyAction::Deny,
+                ..MeshRule::default()
+            }],
+        });
+        mesh.request_authentications.push(
+            ferrum_edge::modes::mesh::config::MeshRequestAuthentication {
+                name: "refused-reviews-jwt".to_string(),
+                namespace: WAYPOINT_NAMESPACE.to_string(),
+                scope: PolicyScope::WorkloadSelector {
+                    selector: ferrum_edge::modes::mesh::config::WorkloadSelector {
+                        labels: [("app".to_string(), "reviews".to_string())]
+                            .into_iter()
+                            .collect(),
+                        namespace: Some(WAYPOINT_NAMESPACE.to_string()),
+                    },
+                },
+                jwt_rules: Vec::new(),
+                refused: true,
+            },
+        );
+    }
+    let stale_ref_slice = served_slice(&stale_ref_cfg, &request);
+    let stale_ref_prepared = prepare_gateway_config_from_mesh_slice(&stale_ref_slice, &runtime)
+        .expect("unbacked Service with stale ref materializes");
+    assert!(
+        !stale_ref_prepared
+            .upstreams
+            .iter()
+            .any(|u| u.id == service_waypoint_l7_upstream_id(WAYPOINT_NAMESPACE, "ratings", 8080)),
+        "an unbacked bound Service with a stale ref sharing another Service's SPIFFE ID must not borrow its workload"
+    );
+    assert!(
+        !stale_ref_prepared.proxies.iter().any(|p| {
+            p.namespace == WAYPOINT_NAMESPACE
+                && ferrum_edge::modes::mesh::config::is_virtual_service_http_route_proxy_id(&p.id)
+                && p.hosts.iter().any(|h| h.contains("ratings"))
+        }),
+        "a carried route targeting unbacked ratings must be dropped rather than borrowing reviews"
+    );
+    // Independently verify RequestAuthentication destination-scope resolution
+    // (`node_waypoint_destination_scope_index`, used by
+    // `scope_request_auth_to_node_waypoint_destinations`) resolves `reviews`
+    // while leaving unbacked `ratings` unresolved (never borrowing `reviews`'s
+    // workload via the stale `WorkloadRef`).
+    let stale_ra_refusal = stale_ref_prepared
+        .plugin_configs
+        .iter()
+        .find(|p| p.id == ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_REFUSED_PLUGIN_ID)
+        .expect("reviews refused RequestAuthentication plugin emitted");
+    let stale_ra_trigger = serde_json::to_string(&stale_ra_refusal.trigger).expect("serialize");
+    assert!(
+        stale_ra_trigger.contains(&service_waypoint_l7_route_id(
+            WAYPOINT_NAMESPACE,
+            "reviews",
+            8080
+        )),
+        "RequestAuthentication refusal still targets reviews's own L7 route: {stale_ra_trigger}"
+    );
+    assert!(
+        !stale_ra_trigger.contains(&service_waypoint_l7_route_id(
+            WAYPOINT_NAMESPACE,
+            "ratings",
+            8080
+        )),
+        "RequestAuthentication refusal must NOT target unbacked ratings: {stale_ra_trigger}"
+    );
+    let authz_cfg = stale_ref_prepared
+        .plugin_configs
+        .iter()
+        .find(|p| p.id == "__mesh_authz")
+        .expect("__mesh_authz plugin config");
+    let scope_index = ferrum_edge::plugins::mesh::authz::node_waypoint_destination_scope_index(
+        &stale_ref_slice,
+        &authz_cfg.config,
+    )
+    .expect("destination scope index builds");
+    assert!(
+        scope_index
+            .scopes_for_target(
+                WAYPOINT_NAMESPACE,
+                None,
+                &host("reviews", WAYPOINT_NAMESPACE),
+                8080
+            )
+            .is_some_and(|scopes| !scopes.is_empty()),
+        "destination scope index must resolve reviews:8080 to reviews's workload"
+    );
+    assert!(
+        scope_index.target_requires_scope(
+            WAYPOINT_NAMESPACE,
+            None,
+            &host("ratings", WAYPOINT_NAMESPACE)
+        ),
+        "modeled Service ratings must require destination scope"
+    );
+    assert!(
+        scope_index
+            .scopes_for_target(
+                WAYPOINT_NAMESPACE,
+                None,
+                &host("ratings", WAYPOINT_NAMESPACE),
+                8080
+            )
+            .is_none(),
+        "RequestAuthentication / authz destination scope lookup must leave unbacked ratings unresolved instead of borrowing reviews"
+    );
+    // Independently verify AuthorizationPolicy scoping (`MeshAuthz`) cannot
+    // borrow `reviews`'s workload for unbacked `ratings:8080`: evaluating an
+    // inner ServiceWaypoint request with an explicit unresolved `ratings:8080`
+    // destination must fail closed with `destination_scope_missing`, never
+    // `deny-reviews-only`.
+    let authz_plugin = ferrum_edge::plugins::mesh::authz::MeshAuthz::new(&authz_cfg.config)
+        .expect("MeshAuthz builds");
+    let mut ratings_probe_proxy = stale_ref_prepared
+        .proxies
+        .iter()
+        .find(|p| p.id == service_waypoint_l7_route_id(WAYPOINT_NAMESPACE, "reviews", 8080))
+        .expect("reviews default L7 route")
+        .clone();
+    ratings_probe_proxy.id = "ratings-unresolved-probe".to_string();
+    ratings_probe_proxy.upstream_id = None;
+    ratings_probe_proxy.backend_host = host("ratings", WAYPOINT_NAMESPACE);
+    ratings_probe_proxy.backend_port = 8080;
+    let mut ratings_ctx =
+        ferrum_edge::plugins::RequestContext::new("127.0.0.1".into(), "GET".into(), "/".into());
+    ratings_ctx.mesh_direction = Some(MeshTrafficDirection::Inbound);
+    ratings_ctx.peer_spiffe_id = Some(
+        ferrum_edge::identity::spiffe::SpiffeId::new("spiffe://cluster.local/ns/default/sa/client")
+            .expect("valid SPIFFE ID"),
+    );
+    ratings_ctx.matched_proxy = Some(Arc::new(ratings_probe_proxy));
+    ratings_ctx.service_waypoint_l7 = Some(Arc::new(
+        ferrum_edge::modes::mesh::service_waypoint_l7::ServiceWaypointL7Context {
+            target: ServiceWaypointL7Target {
+                namespace: WAYPOINT_NAMESPACE.to_string(),
+                service: "ratings".to_string(),
+                service_port: 8080,
+            },
+            outer_baggage: None,
+        },
+    ));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let authz_result = rt.block_on(ferrum_edge::plugins::Plugin::authorize(
+        &authz_plugin,
+        &mut ratings_ctx,
+    ));
+    assert!(
+        matches!(
+            authz_result,
+            ferrum_edge::plugins::PluginResult::Reject {
+                status_code: 403,
+                ..
+            }
+        ),
+        "unbacked ratings must fail closed 403 under ServiceWaypoint authz: {authz_result:?}"
+    );
+    assert_eq!(
+        ratings_ctx
+            .metadata
+            .get("mesh_authz.deny_policy")
+            .map(String::as_str),
+        Some("destination_scope_missing"),
+        "AuthorizationPolicy scope lookup must NOT borrow reviews's workload for unbacked ratings"
+    );
+
+    // 6. A #7500 peer (`service_waypoint_http_routes: true`,
+    //    `service_waypoint_l7_termination: false`) receives none of the #7501
+    //    cross-namespace grant arrays (`authorized_cross_namespace_targets`,
+    //    `cross_namespace_destination_workloads`), while ordinary #7500
+    //    `service_waypoint_attachments` still survive intact.
+    let mut legacy_request = request.clone();
+    legacy_request.service_waypoint_l7_termination = false;
+    let legacy_slice = served_slice(&config, &legacy_request);
+    assert!(
+        legacy_slice
+            .http_routes
+            .authorized_cross_namespace_targets
+            .is_empty(),
+        "a #7500 peer without service_waypoint_l7_termination receives no cross-ns grants"
+    );
+    assert!(
+        legacy_slice
+            .http_routes
+            .cross_namespace_destination_workloads
+            .is_empty(),
+        "a #7500 peer without service_waypoint_l7_termination receives no cross-ns workloads"
+    );
+    let legacy_same_ns_cfg = cp_config(Some(binding("service")), &default_virtual_services());
+    let legacy_same_ns_slice = served_slice(&legacy_same_ns_cfg, &legacy_request);
+    assert!(
+        !legacy_same_ns_slice
+            .http_routes
+            .service_waypoint_attachments
+            .is_empty(),
+        "ordinary #7500 service_waypoint_attachments still survive for a #7500 peer"
+    );
+    assert!(
+        legacy_same_ns_slice
+            .http_routes
+            .authorized_cross_namespace_targets
+            .is_empty()
+            && legacy_same_ns_slice
+                .http_routes
+                .cross_namespace_destination_workloads
+                .is_empty(),
+        "#7500 peer never receives #7501 cross-namespace grant arrays"
+    );
+}
+
+/// Sol r7 P2: when a bound HTTP Service and a bound stream-family (TCP) Service
+/// share a backing pod `address:targetPort`, classifying that endpoint returns
+/// `Ambiguous` (never misclassified as HTTP), while an unambiguous stream-family
+/// endpoint stays `NotL7Target` (L4 relay).
+#[test]
+fn mixed_http_and_stream_backing_endpoint_is_ambiguous_while_unambiguous_l4_stays_not_l7() {
+    use ferrum_edge::modes::mesh::config::{
+        AppProtocol, ServicePort, ServiceTargetPort, WorkloadPort, WorkloadRef,
+    };
+    use ferrum_edge::modes::mesh::service_waypoint_l7::ServiceWaypointL7Routes;
+
+    let mut cfg = cp_config(Some(binding("service")), &[]);
+    {
+        let mesh = cfg.mesh.as_mut().expect("mesh block");
+        let reviews_wl = mesh
+            .workloads
+            .iter_mut()
+            .find(|w| w.namespace == WAYPOINT_NAMESPACE && w.service_name == "reviews")
+            .expect("reviews workload");
+        reviews_wl.ports = vec![
+            WorkloadPort {
+                port: 9001,
+                protocol: AppProtocol::Http,
+                name: Some("http".to_string()),
+            },
+            WorkloadPort {
+                port: 9002,
+                protocol: AppProtocol::Tcp,
+                name: Some("tcp-only".to_string()),
+            },
+        ];
+        let reviews_spiffe = reviews_wl.spiffe_id.clone();
+        let reviews_svc = mesh
+            .services
+            .iter_mut()
+            .find(|s| s.namespace == WAYPOINT_NAMESPACE && s.name == "reviews")
+            .expect("reviews service");
+        reviews_svc.ports = vec![
+            ServicePort {
+                port: 8080,
+                protocol: AppProtocol::Http,
+                name: Some("http".to_string()),
+                target_port: Some(ServiceTargetPort::Number(9001)),
+            },
+            // Stream-family port sharing targetPort 9001 with HTTP port 8080
+            // PLUS an unambiguous stream-family port on targetPort 9002.
+            ServicePort {
+                port: 9000,
+                protocol: AppProtocol::Tcp,
+                name: Some("tcp-shared".to_string()),
+                target_port: Some(ServiceTargetPort::Number(9001)),
+            },
+            ServicePort {
+                port: 9002,
+                protocol: AppProtocol::Tcp,
+                name: Some("tcp-only".to_string()),
+                target_port: Some(ServiceTargetPort::Number(9002)),
+            },
+            // UDP sharing targetPort 9001 with HTTP must NOT make HTTP ambiguous
+            // (UDP uses connect-udp, never byte-stream HBONE CONNECT).
+            ServicePort {
+                port: 5353,
+                protocol: AppProtocol::Udp,
+                name: Some("udp-shared".to_string()),
+                target_port: Some(ServiceTargetPort::Number(9003)),
+            },
+            ServicePort {
+                port: 8081,
+                protocol: AppProtocol::Http,
+                name: Some("http-beside-udp".to_string()),
+                target_port: Some(ServiceTargetPort::Number(9003)),
+            },
+        ];
+        reviews_svc.workloads = vec![WorkloadRef {
+            spiffe_id: reviews_spiffe,
+        }];
+    }
+    let runtime = service_waypoint_runtime();
+    let slice = served_slice(&cfg, &runtime.mesh_slice_request());
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+        .expect("mixed HTTP/TCP bound Service materializes");
+    let routes = ServiceWaypointL7Routes::build(&prepared);
+    let index = routes.index();
+    assert_eq!(
+        index.classify_authority(REVIEWS_IP, 9001),
+        ServiceWaypointConnectMode::Ambiguous,
+        "a backing endpoint shared by bound HTTP and TCP ports must be refused as Ambiguous"
+    );
+    assert_eq!(
+        index.classify_authority(REVIEWS_IP, 9002),
+        ServiceWaypointConnectMode::NotL7Target,
+        "an unambiguous stream-family backing endpoint must stay NotL7Target for the L4 relay"
+    );
+    assert!(
+        matches!(
+            index.classify_authority(&host("reviews", WAYPOINT_NAMESPACE), 8080),
+            ServiceWaypointConnectMode::TerminateL7(ref t) if t.service == "reviews" && t.service_port == 8080
+        ),
+        "the unambiguous HTTP Service host:port still terminates L7"
+    );
+    assert!(
+        matches!(
+            index.classify_authority(REVIEWS_IP, 9003),
+            ServiceWaypointConnectMode::TerminateL7(ref t) if t.service == "reviews" && t.service_port == 8081
+        ),
+        "a UDP port sharing a numeric targetPort with an HTTP port must NOT make byte-stream HBONE ambiguous"
+    );
+}
+
+/// Sol r19 P2: an unbound ReferenceGrant cross-namespace target Service whose
+/// sole backend is a waypoint-namespace WorkloadEntry must retain that
+/// authorized attachment as a grant-only destination workload so the granted
+/// leg materializes its upstream without leaking into ordinary routing or
+/// `inbound_relay_destinations`.
+#[test]
+fn service_waypoint_unbound_granted_destination_preserves_waypoint_namespace_workload_entry() {
+    use ferrum_edge::identity::spiffe::SpiffeId;
+    use ferrum_edge::modes::mesh::config::WorkloadRef;
+
+    const WORKLOAD_ENTRY_IP: &str = "10.42.9.9";
+
+    let runtime = service_waypoint_runtime();
+    let request = runtime.mesh_slice_request();
+    let mut namespaces = default_virtual_services();
+    namespaces[0]
+        .1
+        .push(k8s_service("billing", PAYMENTS_NAMESPACE));
+    namespaces[0].1.push(reference_grant(
+        "allow-billing",
+        PAYMENTS_NAMESPACE,
+        WAYPOINT_NAMESPACE,
+        "billing",
+    ));
+    namespaces[0].1.push(K8sObject {
+        api_version: "networking.istio.io/v1".to_string(),
+        kind: "Sidecar".to_string(),
+        metadata: K8sMetadata {
+            name: "default".to_string(),
+            uid: String::new(),
+            namespace: WAYPOINT_NAMESPACE.to_string(),
+            generation: None,
+            labels: Default::default(),
+            annotations: Default::default(),
+            creation_timestamp: None,
+            deletion_timestamp: None,
+        },
+        spec: json!({"egress": [{"hosts": ["./*", format!("{PAYMENTS_NAMESPACE}/*")]}]}),
+        status: serde_json::Value::Object(serde_json::Map::new()),
+    });
+    namespaces[0].1.push(virtual_service(
+        "ratings-to-billing",
+        WAYPOINT_NAMESPACE,
+        split_spec(
+            &host("ratings", WAYPOINT_NAMESPACE),
+            (&host("ratings", WAYPOINT_NAMESPACE), 90),
+            (&host("billing", PAYMENTS_NAMESPACE), 10),
+            None,
+        ),
+    ));
+
+    let mut cfg = cp_config(Some(binding("service")), &namespaces);
+    {
+        let mesh = cfg.mesh.as_mut().expect("mesh block");
+        let mut we = mesh
+            .workloads
+            .iter()
+            .find(|w| w.namespace == PAYMENTS_NAMESPACE && w.service_name == "billing")
+            .expect("billing workload")
+            .clone();
+        // Replace payments/billing's backends with solely a WorkloadEntry in
+        // the waypoint's own namespace attached across namespaces to
+        // payments/billing.
+        mesh.workloads
+            .retain(|w| !(w.namespace == PAYMENTS_NAMESPACE && w.service_name == "billing"));
+        let we_spiffe = SpiffeId::new(format!(
+            "spiffe://cluster.local/ns/{WAYPOINT_NAMESPACE}/sa/billing-we"
+        ))
+        .expect("valid SPIFFE ID");
+        we.namespace = WAYPOINT_NAMESPACE.to_string();
+        we.service_namespace = Some(PAYMENTS_NAMESPACE.to_string());
+        we.service_name = "billing".to_string();
+        we.addresses = vec![WORKLOAD_ENTRY_IP.to_string()];
+        we.spiffe_id = we_spiffe.clone();
+        mesh.workloads.push(we);
+
+        let billing_svc = mesh
+            .services
+            .iter_mut()
+            .find(|s| s.namespace == PAYMENTS_NAMESPACE && s.name == "billing")
+            .expect("billing service");
+        billing_svc.workloads = vec![WorkloadRef {
+            spiffe_id: we_spiffe,
+        }];
+    }
+
+    let slice = served_slice(&cfg, &request);
+    assert!(
+        slice
+            .http_routes
+            .cross_namespace_destination_workloads
+            .iter()
+            .any(|key| {
+                key.namespace == WAYPOINT_NAMESPACE
+                    && key.service_namespace == PAYMENTS_NAMESPACE
+                    && key.service_name == "billing"
+            }),
+        "waypoint-namespace WorkloadEntry backing unbound granted target is recorded as grant-only"
+    );
+
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime).expect(
+        "unbound granted destination with sole waypoint-namespace WorkloadEntry materializes",
+    );
+    assert!(
+        prepared
+            .proxies
+            .iter()
+            .any(|p| p.namespace == WAYPOINT_NAMESPACE && p.id.contains("ratings-to-billing")),
+        "granted route materializes on the ServiceWaypoint"
+    );
+    let xns_source = prepared
+        .upstreams
+        .iter()
+        .find(|u| {
+            u.namespace == PAYMENTS_NAMESPACE && u.id.starts_with("__mesh-out-vs-xns-src-upstream-")
+        })
+        .expect("cross-namespace destination source for payments/billing");
+    assert!(
+        xns_source
+            .targets
+            .iter()
+            .any(|t| t.host == WORKLOAD_ENTRY_IP),
+        "granted destination upstream targets the permitted waypoint-namespace WorkloadEntry"
+    );
+    assert!(
+        !backing_addresses(&prepared)
+            .iter()
+            .any(|address| address.contains(WORKLOAD_ENTRY_IP)),
+        "grant-only WorkloadEntry must not leak into inbound_relay_destinations"
+    );
+    let mesh = prepared.mesh.as_deref().expect("mesh block");
+    assert!(
+        !mesh
+            .workloads
+            .iter()
+            .any(|w| w.addresses.iter().any(|a| a == WORKLOAD_ENTRY_IP)),
+        "grant-only WorkloadEntry must stay split off the ordinary routing view"
+    );
+}
+
+/// Sol r20 P2: a carried VirtualService route declared for one canonical alias
+/// of a bound Service (e.g. `reviews.<ns>.svc.cluster.local`) must match inner
+/// requests carrying any admitted alias of that Service (`reviews`,
+/// `reviews.<ns>`, `reviews.<ns>.svc`, FQDN) rather than falling through to
+/// `default_route`.
+#[test]
+fn service_waypoint_carried_route_matches_every_admitted_service_alias() {
+    use ferrum_edge::modes::mesh::service_waypoint_l7::{
+        ServiceWaypointL7Routes, ServiceWaypointL7Target,
+    };
+
+    let runtime = service_waypoint_runtime();
+    let cfg = cp_config(
+        Some(binding("service")),
+        &[(
+            WAYPOINT_NAMESPACE,
+            vec![virtual_service(
+                "reviews-fqdn-split",
+                WAYPOINT_NAMESPACE,
+                split_spec(
+                    &host("reviews", WAYPOINT_NAMESPACE),
+                    (&host("reviews", WAYPOINT_NAMESPACE), 90),
+                    (&host("ratings", WAYPOINT_NAMESPACE), 10),
+                    None,
+                ),
+            )],
+        )],
+    );
+    let slice = served_slice(&cfg, &runtime.mesh_slice_request());
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+        .expect("ServiceWaypoint FQDN VirtualService materializes");
+    let routes = ServiceWaypointL7Routes::build(&prepared);
+    let partition = routes
+        .partition(&ServiceWaypointL7Target {
+            namespace: WAYPOINT_NAMESPACE.to_string(),
+            service: "reviews".to_string(),
+            service_port: 8080,
+        })
+        .expect("reviews partition");
+
+    for alias in [
+        "reviews".to_string(),
+        format!("reviews.{WAYPOINT_NAMESPACE}"),
+        format!("reviews.{WAYPOINT_NAMESPACE}.svc"),
+        host("reviews", WAYPOINT_NAMESPACE),
+    ] {
+        assert!(
+            partition.admits_request_host(Some(&alias), Some(8080)),
+            "partition must admit alias {alias}"
+        );
+        let matched = partition
+            .resolve(&alias, "/api")
+            .expect("alias resolves in partition");
+        assert!(
+            matched.proxy.id.contains("reviews-fqdn-split"),
+            "admitted alias {alias} must select the bound VirtualService route, not default_route (got {})",
+            matched.proxy.id
+        );
+    }
+}
+
+/// Sol r22/r23 P2: loopback IPs and `localhost` / `*.localhost` hostnames
+/// listed as bound HTTP backing endpoints must never classify as `TerminateL7`
+/// — all loopback-namespace CONNECT authorities fail closed through the relay
+/// destination guard.
+#[test]
+fn service_waypoint_loopback_backing_endpoint_never_classifies_as_l7() {
+    use ferrum_edge::modes::mesh::service_waypoint_l7::ServiceWaypointL7Routes;
+
+    let mut cfg = cp_config(Some(binding("service")), &[]);
+    {
+        let mesh = cfg.mesh.as_mut().expect("mesh block");
+        let reviews_wl = mesh
+            .workloads
+            .iter_mut()
+            .find(|w| w.namespace == WAYPOINT_NAMESPACE && w.service_name == "reviews")
+            .expect("reviews workload");
+        reviews_wl.addresses = vec![
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+            "localhost".to_string(),
+            "app.localhost".to_string(),
+        ];
+    }
+    let runtime = service_waypoint_runtime();
+    let slice = served_slice(&cfg, &runtime.mesh_slice_request());
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+        .expect("slice with loopback workload materializes");
+    let routes = ServiceWaypointL7Routes::build(&prepared);
+    let index = routes.index();
+    for authority_host in [
+        "127.0.0.1",
+        "[::1]",
+        "::1",
+        "::ffff:127.0.0.1",
+        "localhost",
+        "localhost.",
+        "LocalHost",
+        "app.localhost",
+        "APP.localhost.",
+        "[10.96.0.10]",
+        "[reviews.shop.svc.cluster.local]",
+    ] {
+        assert_eq!(
+            index.classify_authority(authority_host, 8080),
+            ServiceWaypointConnectMode::NotL7Target,
+            "loopback or malformed bracketed CONNECT authority {authority_host}:8080 must never classify as TerminateL7"
+        );
+    }
+}
+
+/// Sol r23 P2: a multi-host VirtualService attached to a bound Service must not
+/// carry an unbound Service's hostname into that bound Service's L7 partition
+/// (`admits_request_host` must refuse the unbound Service's hostnames).
+#[test]
+fn service_waypoint_multi_host_virtual_service_strips_unbound_service_hosts() {
+    use ferrum_edge::modes::mesh::service_waypoint_l7::{
+        ServiceWaypointL7Routes, ServiceWaypointL7Target,
+    };
+
+    let runtime = service_waypoint_runtime();
+    let mut spec = direct_spec(
+        &host("reviews", WAYPOINT_NAMESPACE),
+        &host("reviews", WAYPOINT_NAMESPACE),
+        None,
+    );
+    spec["hosts"] = json!([
+        host("reviews", WAYPOINT_NAMESPACE),
+        host("billing", PAYMENTS_NAMESPACE),
+        "billing.payments",
+    ]);
+    let cfg = cp_config(
+        Some(binding("service")),
+        &[(
+            WAYPOINT_NAMESPACE,
+            vec![virtual_service(
+                "reviews-multi-host",
+                WAYPOINT_NAMESPACE,
+                spec,
+            )],
+        )],
+    );
+    let slice = served_slice(&cfg, &runtime.mesh_slice_request());
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+        .expect("multi-host VirtualService materializes");
+    let routes = ServiceWaypointL7Routes::build(&prepared);
+    let partition = routes
+        .partition(&ServiceWaypointL7Target {
+            namespace: WAYPOINT_NAMESPACE.to_string(),
+            service: "reviews".to_string(),
+            service_port: 8080,
+        })
+        .expect("reviews partition");
+
+    assert!(
+        partition.admits_request_host(Some(&host("reviews", WAYPOINT_NAMESPACE)), Some(8080)),
+        "bound Service host stays admitted"
+    );
+    assert!(
+        !partition.admits_request_host(Some(&host("billing", PAYMENTS_NAMESPACE)), Some(8080)),
+        "unbound Service FQDN must be stripped from bound Service partition"
+    );
+    assert!(
+        !partition.admits_request_host(Some("billing.payments"), Some(8080)),
+        "unbound Service short alias must be stripped from bound Service partition"
+    );
 }
