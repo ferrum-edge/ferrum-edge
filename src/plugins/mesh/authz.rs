@@ -4346,7 +4346,11 @@ impl MeshAuthz {
                 None,
             );
         }
-        let saved = self.enter_candidate_destination(request, policy_port);
+        let condition_keys = match judge {
+            RouteBranchJudge::ServiceWaypoint => &self.relay_policy_superset_condition_keys,
+            RouteBranchJudge::NodeWaypoint(_) => &self.condition_keys,
+        };
+        let saved = Self::enter_candidate_destination(request, policy_port, condition_keys);
         let evaluation = match (judge, branch.scopes.as_deref()) {
             // ServiceWaypoint (issue #7501): every candidate is judged on its
             // OWN destination workloads against the full destination-policy
@@ -4405,9 +4409,9 @@ impl MeshAuthz {
     /// and are untouched. Allocates only to name a port in a
     /// `destination.port` attribute that differs from the arrival one.
     fn enter_candidate_destination(
-        &self,
         request: &mut MeshAuthzRequest,
         port: u16,
+        condition_keys: &ConditionAttributeKeys,
     ) -> CandidateDestinationFacts {
         let mut saved = CandidateDestinationFacts {
             port: request.port,
@@ -4417,7 +4421,7 @@ impl MeshAuthz {
         };
         if request.port != Some(port) {
             request.port = Some(port);
-            if self.condition_keys.destination_port {
+            if condition_keys.destination_port {
                 let value = MeshAuthzAttribute::Scalar(port.to_string());
                 saved.port_attribute = match request.attributes.get_mut(ATTR_DESTINATION_PORT) {
                     Some(existing) => {
@@ -4432,7 +4436,7 @@ impl MeshAuthz {
                 };
             }
         }
-        if self.condition_keys.destination_ip {
+        if condition_keys.destination_ip {
             request.destination_ip = None;
             saved.destination_ip_attribute = request.attributes.remove_entry(ATTR_DESTINATION_IP);
         }
@@ -5380,12 +5384,16 @@ impl Plugin for MeshAuthz {
                 ctx.matched_proxy
                     .as_ref()
                     .and_then(|proxy| {
-                        proxy.upstream_id.as_deref().and_then(|upstream_id| {
-                            self.destination_upstream_policy_ports
-                                .get(&proxy.namespace, upstream_id)
-                                .copied()
-                                .flatten()
-                        })
+                        proxy
+                            .upstream_id
+                            .as_deref()
+                            .and_then(|upstream_id| {
+                                self.destination_upstream_policy_ports
+                                    .get(&proxy.namespace, upstream_id)
+                                    .copied()
+                                    .flatten()
+                            })
+                            .or_else(|| (proxy.backend_port > 0).then_some(proxy.backend_port))
                     })
                     .unwrap_or(service_waypoint.bound_service_port()),
             ),

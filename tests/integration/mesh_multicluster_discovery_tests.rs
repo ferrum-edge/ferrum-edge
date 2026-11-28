@@ -579,6 +579,7 @@ mod audience_binding {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         };
         client.mesh_subscribe(tonic::Request::new(request)).await?;
         Ok(())

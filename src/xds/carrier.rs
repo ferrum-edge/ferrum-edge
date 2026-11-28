@@ -1077,6 +1077,12 @@ pub struct XdsNodeMetadata {
     /// service traffic. Absent on other topologies, which receive none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub service_waypoint_http_routes: bool,
+    /// This node is a ServiceWaypoint that terminates L7 HTTP (issue #7501) and
+    /// understands the expanded cross-namespace grant fields (`proxy_namespace`
+    /// and `service_name`). Distinct from `service_waypoint_http_routes` so
+    /// older #7500 peers never see unknown fields under `deny_unknown_fields`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub service_waypoint_l7_termination: bool,
 }
 
 /// Per-node scoping flags the CP remembers for an ADS stream and replays into
@@ -1098,6 +1104,9 @@ pub struct XdsNodeScoping {
     /// Gated CP-side on the waypoint's bound-Service evidence; it widens no
     /// bound-Service set and no inbound relay inventory.
     pub service_waypoint_http_routes: bool,
+    /// ServiceWaypoint L7 termination and cross-namespace grant payload
+    /// support (issue #7501).
+    pub service_waypoint_l7_termination: bool,
 }
 
 impl XdsNodeScoping {
@@ -1108,6 +1117,7 @@ impl XdsNodeScoping {
             && !self.node_waypoint_capture_scoping
             && !self.sidecar_http_routes
             && !self.service_waypoint_http_routes
+            && !self.service_waypoint_l7_termination
     }
 }
 
@@ -1118,6 +1128,7 @@ impl From<&XdsNodeMetadata> for XdsNodeScoping {
             node_waypoint_capture_scoping: metadata.node_waypoint_capture_scoping,
             sidecar_http_routes: metadata.sidecar_http_routes,
             service_waypoint_http_routes: metadata.service_waypoint_http_routes,
+            service_waypoint_l7_termination: metadata.service_waypoint_l7_termination,
         }
     }
 }
@@ -1140,6 +1151,7 @@ pub fn encode_node_metadata_with_scoping(
         node_waypoint_capture_scoping: scoping.node_waypoint_capture_scoping,
         sidecar_http_routes: scoping.sidecar_http_routes,
         service_waypoint_http_routes: scoping.service_waypoint_http_routes,
+        service_waypoint_l7_termination: scoping.service_waypoint_l7_termination,
     };
     if metadata.workload_spiffe_id.is_none()
         && metadata.waypoint_name.is_none()
@@ -1316,6 +1328,7 @@ mod tests {
                 node_waypoint_capture_scoping: false,
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
+                service_waypoint_l7_termination: false,
             },
         ));
         assert!(udp_scope.ambient_udp_source_scoping);
@@ -1327,6 +1340,7 @@ mod tests {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: true,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         };
         let sidecar_bytes = encode_node_metadata_with_scoping(None, None, sidecar_routes);
         assert!(!sidecar_bytes.is_empty());

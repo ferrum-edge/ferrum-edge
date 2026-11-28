@@ -1349,7 +1349,7 @@ impl CpGrpcServer {
             if retained {
                 routes.authorized_cross_namespace_targets.retain(|target| {
                     (visible_namespaces.contains(&target.namespace)
-                        || request.service_waypoint_http_routes)
+                        || request.service_waypoint_l7_termination)
                         && Self::cross_namespace_route_target_allowed_by_scope(
                             &target.namespace,
                             scope,
@@ -1372,7 +1372,7 @@ impl CpGrpcServer {
         // cross this coarse filter so unrelated Services in the target
         // namespace never enter the filtered config.
         let cross_namespace_destination_namespaces: BTreeSet<String> =
-            if request.node_waypoint_capture_scoping || request.service_waypoint_http_routes {
+            if request.node_waypoint_capture_scoping || request.service_waypoint_l7_termination {
                 mesh.virtual_service_http_routes
                     .iter()
                     .flat_map(|routes| routes.authorized_cross_namespace_targets.iter())
@@ -1382,7 +1382,7 @@ impl CpGrpcServer {
                 BTreeSet::new()
             };
         let service_waypoint_cross_namespace_targets: BTreeSet<(String, String)> =
-            if request.service_waypoint_http_routes {
+            if request.service_waypoint_l7_termination {
                 mesh.virtual_service_http_routes
                     .iter()
                     .flat_map(|routes| routes.authorized_cross_namespace_targets.iter())
@@ -4935,6 +4935,7 @@ mod tests {
             node_waypoint_capture_scoping: true,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
             ..MeshSliceRequest::default()
         };
 
@@ -5152,6 +5153,7 @@ mod tests {
             node_waypoint_capture_scoping: true,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
             ..MeshSliceRequest::default()
         };
         let names = |policies: &[MeshPolicy]| {
@@ -5349,6 +5351,7 @@ mod tests {
             node_waypoint_capture_scoping: true,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
             ..MeshSliceRequest::default()
         };
 

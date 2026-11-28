@@ -228,19 +228,61 @@ fn record_termination(reason: ServiceWaypointL7TunnelTermination) {
     L7_TUNNEL_TERMINATIONS[reason.index()].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Per-`ProxyState` ServiceWaypoint L7 metrics mirror. Updated in lockstep
+/// with the process-wide Prometheus statics so each proxy instance (and each
+/// parallel test fixture) observes its own exact active tunnels, terminations,
+/// and route refusals without racing other instances in the same process.
+#[derive(Debug, Default)]
+pub struct ServiceWaypointL7InstanceMetrics {
+    active: AtomicU64,
+    terminations: [AtomicU64; ServiceWaypointL7TunnelTermination::ALL.len()],
+    route_refusals: [AtomicU64; ServiceWaypointRouteRefusal::ALL.len()],
+}
+
+impl ServiceWaypointL7InstanceMetrics {
+    pub fn active_tunnels(&self) -> u64 {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    pub fn terminations(&self, reason: ServiceWaypointL7TunnelTermination) -> u64 {
+        self.terminations[reason.index()].load(Ordering::Relaxed)
+    }
+
+    pub fn route_refusals(&self, reason: ServiceWaypointRouteRefusal) -> u64 {
+        self.route_refusals[reason.index()].load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_termination(&self, reason: ServiceWaypointL7TunnelTermination) {
+        self.terminations[reason.index()].fetch_add(1, Ordering::Relaxed);
+        record_termination(reason);
+    }
+
+    pub(crate) fn record_route_refusal(&self, reason: ServiceWaypointRouteRefusal, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.route_refusals[reason.index()].fetch_add(count, Ordering::Relaxed);
+        record_route_refusals(reason, count);
+    }
+}
+
 /// Holds one active-tunnel gauge slot for the life of a served tunnel.
-struct ActiveTunnelGauge;
+struct ActiveTunnelGauge {
+    instance: Arc<ServiceWaypointL7InstanceMetrics>,
+}
 
 impl ActiveTunnelGauge {
-    fn new() -> Self {
+    fn new(instance: Arc<ServiceWaypointL7InstanceMetrics>) -> Self {
         METRICS_ENABLED.store(true, Ordering::Relaxed);
+        instance.active.fetch_add(1, Ordering::Relaxed);
         L7_TUNNELS_ACTIVE.fetch_add(1, Ordering::Relaxed);
-        Self
+        Self { instance }
     }
 }
 
 impl Drop for ActiveTunnelGauge {
     fn drop(&mut self) {
+        self.instance.active.fetch_sub(1, Ordering::Relaxed);
         L7_TUNNELS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -848,13 +890,21 @@ async fn serve_tunnel(
     tunnel: AdmittedHboneTunnel,
     facts: InnerTunnelFacts,
 ) {
-    let _gauge = ActiveTunnelGauge::new();
+    let _gauge = ActiveTunnelGauge::new(Arc::clone(&state.service_waypoint_l7_metrics));
     let activity = Arc::new(TunnelActivity::default());
     activity.touch();
     let io = TunnelIo {
         inner: TokioIo::new(upgraded),
         activity: Arc::clone(&activity),
     };
+    // Bound stalled outer HTTP/2 writes (e.g. a peer that stops granting outer
+    // flow-control credit during a large inner HTTP/1 response): the idle
+    // timer skips in-flight responses, so without this wrapper a stalled peer
+    // could pin the backend and L7 tunnel permit indefinitely.
+    let io = super::client_write_stall::ClientWriteStallIo::new(
+        io,
+        state.env_config.http_client_write_timeout_seconds,
+    );
     // Observe raw HTTP/1 framing exactly as the frontend does: an inner
     // HTTP/1 request with no observer is refused fail closed.
     let (io, h1_framing_signals) = super::h1_framing_guard::H1FramingGuardIo::new(
@@ -996,13 +1046,28 @@ async fn serve_tunnel(
     let mut shutdown_rx = facts.shutdown_rx.clone();
     let revocation = tunnel.revocation_token();
 
+    let classify_conn_result = |result: Result<(), Box<dyn std::error::Error + Send + Sync>>| {
+        match result {
+            Ok(()) => ServiceWaypointL7TunnelTermination::CleanClose,
+            Err(err) => {
+                if super::client_write_stall::is_client_write_stall(err.as_ref()) {
+                    info!(
+                        service_port = facts.context.target.service_port,
+                        timeout_seconds = state.env_config.http_client_write_timeout_seconds,
+                        "Closing ServiceWaypoint L7 HBONE tunnel: outer peer accepted no response bytes within FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS"
+                    );
+                    ServiceWaypointL7TunnelTermination::Overload
+                } else {
+                    ServiceWaypointL7TunnelTermination::InnerProtocolError
+                }
+            }
+        }
+    };
+
     let ending = tokio::select! {
         biased;
         () = revocation.cancelled() => ServiceWaypointL7TunnelTermination::FenceRevoked,
-        result = conn.as_mut() => match result {
-            Ok(()) => ServiceWaypointL7TunnelTermination::CleanClose,
-            Err(_) => ServiceWaypointL7TunnelTermination::InnerProtocolError,
-        },
+        result = conn.as_mut() => classify_conn_result(result),
         () = admission.wait_pre_request_deadline(header_read_timeout_seconds) => {
             ServiceWaypointL7TunnelTermination::IdleTimeout
         }
@@ -1016,10 +1081,7 @@ async fn serve_tunnel(
             tokio::select! {
                 biased;
                 () = revocation.cancelled() => ServiceWaypointL7TunnelTermination::FenceRevoked,
-                result = conn.as_mut() => match result {
-                    Ok(()) => ServiceWaypointL7TunnelTermination::CleanClose,
-                    Err(_) => ServiceWaypointL7TunnelTermination::InnerProtocolError,
-                },
+                result = conn.as_mut() => classify_conn_result(result),
                 () = drain_state.overload.wait_for_drain_wait_end() => {
                     ServiceWaypointL7TunnelTermination::Overload
                 }
@@ -1059,7 +1121,7 @@ async fn serve_tunnel(
     // Dropping the connection drops the transport, which ends (or resets)
     // the outer stream.
     drop(conn);
-    record_termination(ending);
+    state.service_waypoint_l7_metrics.record_termination(ending);
     for _ in 0..parse_rejects {
         record_request(&state, StatusCode::BAD_REQUEST.as_u16());
     }

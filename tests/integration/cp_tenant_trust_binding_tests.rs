@@ -459,6 +459,7 @@ fn mesh_subscribe_request(
         node_waypoint_capture_scoping: false,
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
+        service_waypoint_l7_termination: false,
         remote_discovery,
     }
 }
@@ -1369,6 +1370,7 @@ async fn mesh_subscribe_refuses_tenant_a_credential_signing_a_tenant_b_claim() {
                 node_waypoint_capture_scoping: false,
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
+                service_waypoint_l7_termination: false,
                 remote_discovery: false,
             },
         ))
@@ -2015,6 +2017,7 @@ async fn mesh_subscribe_rejects_trust_bundle_token_with_kid_but_no_ns_claim() {
                 node_waypoint_capture_scoping: false,
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
+                service_waypoint_l7_termination: false,
                 remote_discovery: false,
             },
         ))

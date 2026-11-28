@@ -101,6 +101,13 @@ pub struct MeshSliceRequest {
     /// namespace or in the waypoint's namespace (anti-hijack rule); it never
     /// widens the bound-Service set or the inbound relay inventory.
     pub service_waypoint_http_routes: bool,
+    /// Subscriber is a ServiceWaypoint that terminates L7 HTTP (issue #7501)
+    /// and accepts the expanded cross-namespace route grant fields
+    /// (`proxy_namespace` on `MeshHttpRouteCrossNamespaceGrant` and
+    /// `service_name` on `MeshHttpRouteDestinationWorkload`). Distinct from
+    /// [`Self::service_waypoint_http_routes`] (#7500) so #7500 peers never
+    /// receive unknown fields under `deny_unknown_fields`.
+    pub service_waypoint_l7_termination: bool,
 }
 
 impl Default for MeshSliceRequest {
@@ -119,6 +126,7 @@ impl Default for MeshSliceRequest {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         }
     }
 }
@@ -144,6 +152,7 @@ impl MeshSliceRequest {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         }
     }
 
@@ -167,6 +176,7 @@ impl MeshSliceRequest {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         }
     }
 
@@ -233,6 +243,14 @@ impl MeshSliceRequest {
     /// [`MeshSliceRequest::service_waypoint_http_routes`].
     pub fn with_service_waypoint_http_routes(mut self, enabled: bool) -> Self {
         self.service_waypoint_http_routes = enabled;
+        self
+    }
+
+    /// Returns `self` marked as a ServiceWaypoint that terminates L7 HTTP
+    /// (issue #7501) and understands the expanded cross-namespace grant
+    /// payload. See [`MeshSliceRequest::service_waypoint_l7_termination`].
+    pub fn with_service_waypoint_l7_termination(mut self, enabled: bool) -> Self {
+        self.service_waypoint_l7_termination = enabled;
         self
     }
 
@@ -2077,6 +2095,7 @@ impl MeshSlice {
                 &request.namespace,
                 &service_waypoint_bound_services,
                 &cluster_domain,
+                request.service_waypoint_l7_termination,
             )
         } else if request.node_waypoint_capture_scoping || request.sidecar_http_routes {
             node_waypoint_http_route_set(
@@ -2615,7 +2634,7 @@ impl MeshSlice {
                 &http_routes,
                 &services,
                 mesh,
-                request.service_waypoint_http_routes,
+                request.service_waypoint_l7_termination,
             );
         let http_routes = MeshHttpRouteSet {
             cross_namespace_destination_workloads,
@@ -2630,7 +2649,7 @@ impl MeshSlice {
             request_authentications,
             cross_namespace_destination_policies,
             cross_namespace_destination_request_authentications,
-        ) = if request.node_waypoint_capture_scoping || request.service_waypoint_http_routes {
+        ) = if request.node_waypoint_capture_scoping || request.service_waypoint_l7_termination {
             with_cross_namespace_destination_policies(
                 mesh_policies,
                 request_authentications,
@@ -2638,7 +2657,7 @@ impl MeshSlice {
                 &workloads,
                 &http_routes,
                 &namespace,
-                request.service_waypoint_http_routes,
+                request.service_waypoint_l7_termination,
             )
         } else {
             (
@@ -4684,6 +4703,7 @@ fn service_waypoint_http_route_set(
     waypoint_namespace: &str,
     bound_services: &[MeshWaypointServiceRef],
     cluster_domain: &str,
+    allow_l7_cross_namespace_grants: bool,
 ) -> MeshHttpRouteSet {
     if bound_services.is_empty() {
         return MeshHttpRouteSet::default();
@@ -4759,16 +4779,17 @@ fn service_waypoint_http_route_set(
         // `ns` claims). They never widen `bound_services` or
         // `inbound_relay_destinations`.
         &|target_namespace: &str, target_name: &str, port: u16| {
-            mesh.services.iter().any(|service| {
-                service.namespace == target_namespace
-                    && service.name == target_name
-                    && service
-                        .ports
-                        .iter()
-                        .any(|service_port| service_port.port == port)
-            })
+            allow_l7_cross_namespace_grants
+                && mesh.services.iter().any(|service| {
+                    service.namespace == target_namespace
+                        && service.name == target_name
+                        && service
+                            .ports
+                            .iter()
+                            .any(|service_port| service_port.port == port)
+                })
         },
-        true,
+        allow_l7_cross_namespace_grants,
     );
     // Which bound Service each carried route is admitted for: the data plane
     // builds each Service's route partition from exactly these, since only
@@ -7437,6 +7458,7 @@ mod tests {
                 node_waypoint_capture_scoping: false,
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
+                service_waypoint_l7_termination: false,
                 ..MeshSliceRequest::default()
             },
         );
@@ -7596,6 +7618,7 @@ mod tests {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         }
     }
 
@@ -7617,6 +7640,7 @@ mod tests {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         }
     }
 
@@ -8831,6 +8855,7 @@ mod tests {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         };
         let slice = MeshSlice::from_gateway_config(&config, request);
         // The slice should inherit labels from the matched workload.
@@ -8892,6 +8917,7 @@ mod tests {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         };
 
         let slice = MeshSlice::from_gateway_config(&config, request);
@@ -8977,6 +9003,7 @@ mod tests {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         };
 
         let slice = MeshSlice::from_gateway_config(&config, request);
@@ -9053,6 +9080,7 @@ mod tests {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         };
 
         let slice = MeshSlice::from_gateway_config(&config, request);
@@ -9102,6 +9130,7 @@ mod tests {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         };
         let slice = MeshSlice::from_gateway_config(&config, request);
         // Explicit labels should be used, not the workload's labels.
@@ -9692,6 +9721,7 @@ mod tests {
                 node_waypoint_capture_scoping: false,
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
+                service_waypoint_l7_termination: false,
             },
         );
 
@@ -10524,6 +10554,7 @@ mod tests {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         }
     }
 
@@ -10545,6 +10576,7 @@ mod tests {
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         }
     }
 

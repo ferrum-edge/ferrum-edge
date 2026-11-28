@@ -52,8 +52,7 @@ use ferrum_edge::modes::mesh::{
 };
 use ferrum_edge::proxy::hbone_admission_fence::HboneRevocationReason;
 use ferrum_edge::proxy::service_waypoint_l7_proxy::{
-    ServiceWaypointL7TunnelTermination, ServiceWaypointRouteRefusal, l7_tunnel_terminations,
-    l7_tunnels_active, route_refusals,
+    ServiceWaypointL7TunnelTermination, ServiceWaypointRouteRefusal, route_refusals,
 };
 use ferrum_edge::proxy::{
     ConfigApplyOutcome, ProxyState, start_proxy_listener_with_bound_listener_and_mesh_direction,
@@ -372,8 +371,13 @@ struct Scenario {
     ambiguous_alias: bool,
     /// The waypoint's tunnel idle timeout (`FERRUM_TCP_IDLE_TIMEOUT_SECONDS`).
     tcp_idle_timeout_seconds: Option<u64>,
+    /// The waypoint's client write-stall timeout
+    /// (`FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS`).
+    http_client_write_timeout_seconds: Option<u64>,
     /// Concurrent L7 tunnel semaphore limit (`FERRUM_MAX_CONNECTIONS`; `0` = unbounded).
     max_connections: usize,
+    /// Optional second HTTP port on `ratings` (mapping to `backends.ratings.port()`).
+    ratings_alt_http_port: Option<u16>,
     /// A `trusted_hbone_assertors` value written onto the mesh-managed
     /// `mesh_authz` instance (object grants exist only on a plugin override).
     assertor_grants: Option<serde_json::Value>,
@@ -432,19 +436,23 @@ fn cp_config(backends: &Backends, scenario: &Scenario) -> GatewayConfig {
             ),
         ]
     };
+    let mut ratings_ports = vec![service_port(
+        SERVICE_PORT,
+        AppProtocol::Http,
+        "http",
+        backends.ratings.port(),
+    )];
+    if let Some(alt_port) = scenario.ratings_alt_http_port {
+        ratings_ports.push(service_port(
+            alt_port,
+            AppProtocol::Http,
+            "http-alt",
+            backends.ratings.port(),
+        ));
+    }
     let mut services = vec![
         mesh_service("reviews", REVIEWS_VIP, reviews_service_ports, &reviews),
-        mesh_service(
-            "ratings",
-            RATINGS_VIP,
-            vec![service_port(
-                SERVICE_PORT,
-                AppProtocol::Http,
-                "http",
-                backends.ratings.port(),
-            )],
-            &ratings,
-        ),
+        mesh_service("ratings", RATINGS_VIP, ratings_ports, &ratings),
     ];
     let mut bound = vec!["reviews".to_string()];
     if !scenario.unbind_ratings {
@@ -556,13 +564,14 @@ fn prepared(backends: &Backends, scenario: &Scenario) -> GatewayConfig {
 }
 
 fn build_state(prepared: GatewayConfig) -> ProxyState {
-    build_state_with_dns(prepared, &[], None, 0)
+    build_state_with_dns(prepared, &[], None, None, 0)
 }
 
 fn build_state_with_dns(
     prepared: GatewayConfig,
     loopback_hosts: &[String],
     tcp_idle_timeout_seconds: Option<u64>,
+    http_client_write_timeout_seconds: Option<u64>,
     max_connections: usize,
 ) -> ProxyState {
     let dns = DnsConfig {
@@ -586,6 +595,9 @@ fn build_state_with_dns(
     };
     if let Some(seconds) = tcp_idle_timeout_seconds {
         env_config.tcp_idle_timeout_seconds = seconds;
+    }
+    if let Some(seconds) = http_client_write_timeout_seconds {
+        env_config.http_client_write_timeout_seconds = seconds;
     }
     ProxyState::new(prepared, DnsCache::new(dns), env_config, None, None)
         .expect("the ServiceWaypoint generation is accepted by the proxy runtime")
@@ -618,6 +630,7 @@ impl Waypoint {
             prepared(&backends, &scenario),
             &scenario.dns_overrides,
             scenario.tcp_idle_timeout_seconds,
+            scenario.http_client_write_timeout_seconds,
             scenario.max_connections,
         );
         assert!(
@@ -886,9 +899,10 @@ async fn inner_http1_requests_follow_the_bound_services_90_10_split_over_1000_se
         "the 90/10 split holds over 1000 selections: reviews={reviews} ratings={ratings}"
     );
     assert!(ratings > 0, "the 10% leg is selected");
-    assert!(
-        l7_tunnels_active() >= 1,
-        "the live tunnel holds an active-tunnel gauge slot"
+    assert_eq!(
+        waypoint.state.service_waypoint_l7_metrics.active_tunnels(),
+        1,
+        "the live tunnel holds one active-tunnel gauge slot"
     );
     assert_eq!(waypoint.state.hbone_admission_fence.live_tunnels(), 1);
     waypoint.teardown().await;
@@ -1098,7 +1112,13 @@ async fn inner_host_spoofing_is_refused_403_and_never_reaches_another_bound_serv
             .is_empty(),
         "a spoofed host never reaches the other bound Service"
     );
-    assert_eq!(route_refusals(ServiceWaypointRouteRefusal::HostMismatch), 5);
+    assert_eq!(
+        waypoint
+            .state
+            .service_waypoint_l7_metrics
+            .route_refusals(ServiceWaypointRouteRefusal::HostMismatch),
+        5
+    );
     let denies = ferrum_edge::modes::mesh::policy_deny_log::global().aggregate_recent(cutoff, 50);
     assert!(
         denies
@@ -1122,8 +1142,6 @@ async fn inner_host_spoofing_is_refused_403_and_never_reaches_another_bound_serv
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn non_http_bytes_inside_an_http_port_connect_reset_with_connect_error() {
     let mut waypoint = Waypoint::start(Scenario::default()).await;
-    let protocol_err_before =
-        l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError);
     let (response, mut send) = waypoint
         .connect_with(&format!("{REVIEWS_VIP}:{SERVICE_PORT}"), &[])
         .await;
@@ -1142,8 +1160,11 @@ async fn non_http_bytes_inside_an_http_port_connect_reset_with_connect_error() {
     assert_reset_with_connect_error(&mut recv).await;
     wait_until(
         || {
-            l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError)
-                > protocol_err_before
+            waypoint
+                .state
+                .service_waypoint_l7_metrics
+                .terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError)
+                == 1
         },
         "the inner protocol error termination",
     )
@@ -1156,8 +1177,11 @@ async fn non_http_bytes_inside_an_http_port_connect_reset_with_connect_error() {
         "nothing reached the backing workload: the bytes were never relayed"
     );
     wait_until(
-        || waypoint.state.hbone_admission_fence.live_tunnels() == 0,
-        "the fence entry release",
+        || {
+            waypoint.state.hbone_admission_fence.live_tunnels() == 0
+                && waypoint.state.service_waypoint_l7_metrics.active_tunnels() == 0
+        },
+        "the fence entry and gauge release",
     )
     .await;
     waypoint.teardown().await;
@@ -1168,8 +1192,6 @@ async fn non_http_bytes_inside_an_http_port_connect_reset_with_connect_error() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn withdrawing_the_binding_revokes_the_live_l7_tunnel_with_connect_error() {
     let mut waypoint = Waypoint::start(Scenario::default()).await;
-    let fence_revoked_before =
-        l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::FenceRevoked);
     let (response, send) = waypoint
         .connect_with(&format!("{}:{SERVICE_PORT}", host("ratings")), &[])
         .await;
@@ -1217,8 +1239,11 @@ async fn withdrawing_the_binding_revokes_the_live_l7_tunnel_with_connect_error()
     .await;
     wait_until(
         || {
-            l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::FenceRevoked)
-                > fence_revoked_before
+            waypoint
+                .state
+                .service_waypoint_l7_metrics
+                .terminations(ServiceWaypointL7TunnelTermination::FenceRevoked)
+                == 1
         },
         "the fence_revoked termination",
     )
@@ -1237,8 +1262,6 @@ async fn withdrawing_the_binding_revokes_the_live_l7_tunnel_with_connect_error()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revoking_the_peer_credential_cuts_the_live_l7_tunnel() {
     let mut waypoint = Waypoint::start(Scenario::default()).await;
-    let fence_revoked_before =
-        l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::FenceRevoked);
     // The inbound admission trust the peer's chain anchors in, so the
     // tunnel's credential is judged by the fence for its whole life.
     let slot = ferrum_edge::tls::shared_bundle_slot(Some(inbound_trust_bundle(&waypoint.certs)));
@@ -1273,8 +1296,11 @@ async fn revoking_the_peer_credential_cuts_the_live_l7_tunnel() {
     .await;
     wait_until(
         || {
-            l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::FenceRevoked)
-                > fence_revoked_before
+            waypoint
+                .state
+                .service_waypoint_l7_metrics
+                .terminations(ServiceWaypointL7TunnelTermination::FenceRevoked)
+                == 1
         },
         "the fence_revoked termination",
     )
@@ -1373,11 +1399,6 @@ async fn stream_family_ports_and_connect_udp_stay_on_the_l4_relay() {
         CLIENT_SPIFFE,
     )
     .await;
-    let terminations_before: Vec<(ServiceWaypointL7TunnelTermination, u64)> =
-        ServiceWaypointL7TunnelTermination::ALL
-            .iter()
-            .map(|&reason| (reason, l7_tunnel_terminations(reason)))
-            .collect();
 
     // A raw TCP stream to the reviews-stream workload's stream-family port.
     let tcp_endpoint = waypoint.backends.tcp_echo.to_string();
@@ -1430,10 +1451,17 @@ async fn stream_family_ports_and_connect_udp_stay_on_the_l4_relay() {
             .available_permits(),
         1
     );
-    for (reason, before) in terminations_before {
+    assert_eq!(
+        waypoint.state.service_waypoint_l7_metrics.active_tunnels(),
+        0
+    );
+    for reason in ServiceWaypointL7TunnelTermination::ALL {
         assert_eq!(
-            l7_tunnel_terminations(reason),
-            before,
+            waypoint
+                .state
+                .service_waypoint_l7_metrics
+                .terminations(reason),
+            0,
             "{}",
             reason.as_str()
         );
@@ -1670,7 +1698,6 @@ async fn direct_requests_on_the_waypoint_listener_never_reach_l7_routes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tunnel_the_peer_closes_ends_cleanly_and_releases_its_gauge_slot() {
     let mut waypoint = Waypoint::start(Scenario::default()).await;
-    let clean_close_before = l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::CleanClose);
     let tunnel = waypoint
         .tunnel(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
         .await;
@@ -1684,7 +1711,10 @@ async fn a_tunnel_the_peer_closes_ends_cleanly_and_releases_its_gauge_slot() {
         send_h1(&mut inner, get("/", &host("reviews"))).await.status,
         StatusCode::OK
     );
-    assert!(l7_tunnels_active() >= 1);
+    assert_eq!(
+        waypoint.state.service_waypoint_l7_metrics.active_tunnels(),
+        1
+    );
     drop(inner);
     let parts = tokio::time::timeout(DEADLINE, driver)
         .await
@@ -1698,15 +1728,21 @@ async fn a_tunnel_the_peer_closes_ends_cleanly_and_releases_its_gauge_slot() {
         .expect("send outer H2 END_STREAM");
     wait_until(
         || {
-            l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::CleanClose)
-                > clean_close_before
+            waypoint
+                .state
+                .service_waypoint_l7_metrics
+                .terminations(ServiceWaypointL7TunnelTermination::CleanClose)
+                == 1
         },
         "the clean_close termination",
     )
     .await;
     wait_until(
-        || waypoint.state.hbone_admission_fence.live_tunnels() == 0,
-        "the fence release",
+        || {
+            waypoint.state.hbone_admission_fence.live_tunnels() == 0
+                && waypoint.state.service_waypoint_l7_metrics.active_tunnels() == 0
+        },
+        "the fence and gauge release",
     )
     .await;
     drop(tunnel);
@@ -2552,9 +2588,6 @@ async fn a_split_without_a_destination_rule_is_authorized_leg_by_leg() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_framing_guard_reject_inside_the_tunnel_resets_with_connect_error() {
     let mut waypoint = Waypoint::start(Scenario::default()).await;
-    let protocol_err_before =
-        l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError);
-    let clean_close_before = l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::CleanClose);
     let (response, mut send) = waypoint
         .connect_with(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
         .await;
@@ -2569,15 +2602,21 @@ async fn a_framing_guard_reject_inside_the_tunnel_resets_with_connect_error() {
     assert_reset_with_connect_error(&mut recv).await;
     wait_until(
         || {
-            l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError)
-                > protocol_err_before
+            waypoint
+                .state
+                .service_waypoint_l7_metrics
+                .terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError)
+                == 1
         },
         "the inner protocol error termination",
     )
     .await;
     assert_eq!(
-        l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::CleanClose),
-        clean_close_before
+        waypoint
+            .state
+            .service_waypoint_l7_metrics
+            .terminations(ServiceWaypointL7TunnelTermination::CleanClose),
+        0
     );
     assert!(
         waypoint
@@ -2754,8 +2793,6 @@ async fn a_response_body_pausing_past_the_idle_timeout_is_not_cut() {
         CLIENT_SPIFFE,
     )
     .await;
-    let idle_timeout_before =
-        l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::IdleTimeout);
     let tunnel = waypoint
         .tunnel(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
         .await;
@@ -2767,8 +2804,11 @@ async fn a_response_body_pausing_past_the_idle_timeout_is_not_cut() {
         "the body survives a pause past the idle timeout"
     );
     assert_eq!(
-        l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::IdleTimeout),
-        idle_timeout_before,
+        waypoint
+            .state
+            .service_waypoint_l7_metrics
+            .terminations(ServiceWaypointL7TunnelTermination::IdleTimeout),
+        0,
         "the idle timer did not fire during the active body"
     );
     waypoint.teardown().await;
@@ -2965,9 +3005,11 @@ async fn inner_websocket_upgrade_is_refused_405_and_keeps_fence_and_permit_live(
         "inner HTTP/1.1 WebSocket upgrade must be rejected with 405"
     );
     // Checked after the first inner response so `serve_tunnel` is guaranteed to
-    // have entered and incremented the active gauge (`>= 1` because the metric
-    // is process-wide under parallel `cargo test`).
-    assert!(l7_tunnels_active() >= 1);
+    // have entered and incremented this instance's active-tunnel gauge.
+    assert_eq!(
+        waypoint.state.service_waypoint_l7_metrics.active_tunnels(),
+        1
+    );
 
     let nested_connect = Request::builder()
         .method(Method::CONNECT)
@@ -2987,8 +3029,9 @@ async fn inner_websocket_upgrade_is_refused_405_and_keeps_fence_and_permit_live(
         1,
         "admission fence stays live after refused upgrade and nested CONNECT"
     );
-    assert!(
-        l7_tunnels_active() >= 1,
+    assert_eq!(
+        waypoint.state.service_waypoint_l7_metrics.active_tunnels(),
+        1,
         "active L7 tunnel gauge stays live after refused upgrade and nested CONNECT"
     );
     // With `max_connections = 1`, a second outer HBONE CONNECT must be refused
@@ -3030,6 +3073,292 @@ async fn inner_websocket_upgrade_is_refused_405_and_keeps_fence_and_permit_live(
         reopened_resp.status(),
         StatusCode::OK,
         "permit is released when the first tunnel closes"
+    );
+    waypoint.teardown().await;
+}
+
+/// Sol r7 P1: a selector-scoped DENY on a split leg whose `when: destination.port`
+/// matches the leg's distinct port must fire even when no waypoint-local policy
+/// references `destination.port` (branch evaluation uses the destination policy
+/// superset condition keys).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn destination_only_when_destination_port_deny_fires_on_alt_port_branch() {
+    use ferrum_edge::modes::mesh::config::{ConditionMatch, WorkloadSelector};
+
+    const ALT_PORT: u16 = 8090;
+    let vs = virtual_service(
+        "reviews-alt-port-branch",
+        json!({
+            "hosts": [host("reviews")],
+            "http": [
+                {
+                    "match": [{"headers": {"x-alt": {"exact": "true"}}}],
+                    "route": [{"destination": {"host": host("ratings"), "port": {"number": ALT_PORT}}}]
+                },
+                {
+                    "route": [{"destination": {"host": host("reviews"), "port": {"number": SERVICE_PORT}}}]
+                }
+            ]
+        }),
+    );
+    let deny_ratings_alt_port = MeshPolicy {
+        name: "deny-ratings-alt-port".to_string(),
+        namespace: NAMESPACE.to_string(),
+        scope: PolicyScope::WorkloadSelector {
+            selector: WorkloadSelector {
+                labels: [("app".to_string(), "ratings".to_string())].into(),
+                namespace: Some(NAMESPACE.to_string()),
+            },
+        },
+        rules: vec![MeshRule {
+            action: PolicyAction::Deny,
+            when: vec![ConditionMatch {
+                key: "destination.port".to_string(),
+                values: vec![ALT_PORT.to_string()],
+                not_values: Vec::new(),
+            }],
+            ..MeshRule::default()
+        }],
+        ..MeshPolicy::default()
+    };
+    let mut waypoint = Waypoint::start(Scenario {
+        virtual_services: vec![vs],
+        policies: vec![deny_ratings_alt_port],
+        ratings_alt_http_port: Some(ALT_PORT),
+        ..Scenario::default()
+    })
+    .await;
+    let tunnel = waypoint
+        .tunnel(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
+        .await;
+    let mut inner = inner_http1(tunnel).await;
+
+    let ok_resp = send_h1(&mut inner, get("/", &host("reviews"))).await;
+    assert_eq!(ok_resp.status, StatusCode::OK);
+    assert_eq!(ok_resp.served_by(), "reviews");
+
+    let denied_req = Request::builder()
+        .method(Method::GET)
+        .uri("/")
+        .header("host", host("reviews"))
+        .header("x-alt", "true")
+        .body(Empty::new())
+        .expect("alt-port request");
+    let denied_resp = send_h1(&mut inner, denied_req).await;
+    assert_eq!(
+        denied_resp.status,
+        StatusCode::FORBIDDEN,
+        "selector-scoped DENY on destination.port={ALT_PORT} must fire on the split leg"
+    );
+    assert!(
+        waypoint
+            .backends
+            .requests_to(&waypoint.backends.ratings_log)
+            .is_empty(),
+        "denied alt-port leg must not reach ratings"
+    );
+    waypoint.teardown().await;
+}
+
+/// Sol r7 P2: a route's own direct backend and the same backend reached via a
+/// `mesh_route_dispatch` rule must be authorized on the same configured backend
+/// port (`proxy.backend_port`), not the bound Service port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_backend_and_dispatch_rule_enforce_same_backend_port_policy() {
+    use ferrum_edge::modes::mesh::config::RequestMatch;
+
+    let (ext_responder, ext_log) = marker_responder("ext");
+    let (ext_addr, ext_handle) = start_http_backend(ext_responder).await;
+    let ext_port = ext_addr.port();
+    assert_ne!(ext_port, SERVICE_PORT);
+
+    let vs_direct = virtual_service(
+        "reviews-direct-ext",
+        json!({
+            "hosts": [host("reviews")],
+            "http": [
+                {
+                    "match": [{"uri": {"exact": "/direct"}}],
+                    "route": [{"destination": {"host": "ext-port.example", "port": {"number": ext_port}}}]
+                },
+                {
+                    "match": [{"uri": {"exact": "/dispatched"}, "headers": {"x-ext": {"exact": "true"}}}],
+                    "route": [{"destination": {"host": "ext-port.example", "port": {"number": ext_port}}}]
+                },
+                {
+                    "route": [{"destination": {"host": host("reviews"), "port": {"number": SERVICE_PORT}}}]
+                }
+            ]
+        }),
+    );
+    let deny_ext_port = MeshPolicy {
+        name: "deny-ext-port".to_string(),
+        namespace: ROOT_NAMESPACE.to_string(),
+        scope: PolicyScope::MeshWide,
+        rules: vec![MeshRule {
+            action: PolicyAction::Deny,
+            to: vec![RequestMatch {
+                ports: vec![ext_port],
+                ..RequestMatch::default()
+            }],
+            ..MeshRule::default()
+        }],
+        ..MeshPolicy::default()
+    };
+    let mut backends = start_backends().await;
+    backends.handles.push(ext_handle);
+    let mut waypoint = Waypoint::start_with(
+        backends,
+        Scenario {
+            virtual_services: vec![vs_direct],
+            policies: vec![deny_ext_port],
+            dns_overrides: vec!["ext-port.example".to_string()],
+            ..Scenario::default()
+        },
+        CLIENT_SPIFFE,
+    )
+    .await;
+    let tunnel = waypoint
+        .tunnel(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
+        .await;
+    let mut inner = inner_http1(tunnel).await;
+
+    let direct_resp = send_h1(&mut inner, get("/direct", &host("reviews"))).await;
+    assert_eq!(
+        direct_resp.status,
+        StatusCode::FORBIDDEN,
+        "direct external backend on port {ext_port} must match port-scoped DENY"
+    );
+
+    let dispatched_req = Request::builder()
+        .method(Method::GET)
+        .uri("/dispatched")
+        .header("host", host("reviews"))
+        .header("x-ext", "true")
+        .body(Empty::new())
+        .expect("dispatched ext request");
+    let dispatched_resp = send_h1(&mut inner, dispatched_req).await;
+    assert_eq!(
+        dispatched_resp.status,
+        StatusCode::FORBIDDEN,
+        "dispatch-rule external backend on port {ext_port} must match port-scoped DENY"
+    );
+    assert!(
+        ext_log.lock().map(|g| g.is_empty()).unwrap_or(false),
+        "neither path may reach the denied backend port"
+    );
+
+    let fallback_resp = send_h1(&mut inner, get("/dispatched", &host("reviews"))).await;
+    assert_eq!(fallback_resp.status, StatusCode::OK);
+    assert_eq!(fallback_resp.served_by(), "reviews");
+    waypoint.teardown().await;
+}
+
+/// Sol r7 P2: an outer peer that stops granting HTTP/2 flow-control credit
+/// during a large inner HTTP/1 response must hit `ClientWriteStallIo`, tear
+/// down the tunnel, and release the `FERRUM_MAX_CONNECTIONS` permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_outer_h2_stream_triggers_client_write_stall_and_releases_permit() {
+    let big_body: Arc<Vec<u8>> = Arc::new(vec![b'x'; 512 * 1024]);
+    let body_clone = Arc::clone(&big_body);
+    let responder: BackendResponder = Arc::new(move |_| body_clone.as_ref().clone());
+    let (big_addr, big_handle) = start_http_backend(responder).await;
+    let mut backends = start_backends().await;
+    backends.reviews = big_addr;
+    backends.handles.push(big_handle);
+    let mut waypoint = Waypoint::start_with(
+        backends,
+        Scenario {
+            max_connections: 1,
+            http_client_write_timeout_seconds: Some(1),
+            ..Scenario::default()
+        },
+        CLIENT_SPIFFE,
+    )
+    .await;
+    let authority = format!("{}:{SERVICE_PORT}", host("reviews"));
+    let (response, mut send) = waypoint.connect_with(&authority, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // Deliberately keep `recv` unread without releasing H2 flow-control
+    // capacity so the 512 KiB inner HTTP/1 response stalls outer writes.
+    let _stalled_recv = response.into_body();
+    let req_bytes = format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", host("reviews"));
+    send.send_data(Bytes::from(req_bytes), false)
+        .expect("send inner request");
+
+    let permits = waypoint
+        .state
+        .service_waypoint_l7_tunnels
+        .as_ref()
+        .expect("max_connections=1 initializes tunnel semaphore");
+    wait_until(
+        || {
+            waypoint
+                .state
+                .service_waypoint_l7_metrics
+                .terminations(ServiceWaypointL7TunnelTermination::Overload)
+                == 1
+                && waypoint.state.hbone_admission_fence.live_tunnels() == 0
+                && permits.available_permits() == 1
+        },
+        "client write stall teardown and permit release",
+    )
+    .await;
+
+    let (reopened_resp, _reopened_send) = waypoint.connect_with(&authority, &[]).await;
+    assert_eq!(
+        reopened_resp.status(),
+        StatusCode::OK,
+        "a new tunnel is admitted after the stalled outer stream released its permit"
+    );
+    waypoint.teardown().await;
+}
+
+/// Sol r7 P2: host pinning must check explicit ports on BOTH `Host` and
+/// `req.uri().authority()` so `GET http://reviews:80/` with portless
+/// `Host: reviews` cannot slip past a tunnel bound to port 8080.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inner_request_with_mismatched_uri_authority_port_is_refused_403() {
+    let mut waypoint = Waypoint::start(Scenario::default()).await;
+    let mut tunnel = waypoint
+        .tunnel(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
+        .await;
+    let raw = format!(
+        "GET http://{}:80/ HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        host("reviews"),
+        host("reviews")
+    );
+    tunnel
+        .write_all(raw.as_bytes())
+        .await
+        .expect("write absolute-form request with mismatched URI port");
+    let mut response_bytes = Vec::new();
+    tokio::time::timeout(DEADLINE, tunnel.read_to_end(&mut response_bytes))
+        .await
+        .expect("read response within deadline")
+        .expect("read response bytes");
+    let response_text = String::from_utf8_lossy(&response_bytes);
+    assert!(
+        response_text.starts_with("HTTP/1.1 403 "),
+        "explicit URI port 80 on a port-8080 tunnel must be refused 403: {response_text}"
+    );
+    assert!(
+        response_text.contains("service_waypoint_host_mismatch"),
+        "expected host mismatch refusal body: {response_text}"
+    );
+    assert_eq!(
+        waypoint
+            .state
+            .service_waypoint_l7_metrics
+            .route_refusals(ServiceWaypointRouteRefusal::HostMismatch),
+        1
+    );
+    assert!(
+        waypoint
+            .backends
+            .requests_to(&waypoint.backends.reviews_log)
+            .is_empty(),
+        "refused URI-port-mismatch request must never reach backend"
     );
     waypoint.teardown().await;
 }

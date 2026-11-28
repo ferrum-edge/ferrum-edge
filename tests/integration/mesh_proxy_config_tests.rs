@@ -527,6 +527,7 @@ fn k8s_proxy_config_reaches_native_and_xds_equivalent_mesh_slices() {
         node_waypoint_capture_scoping: false,
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
+        service_waypoint_l7_termination: false,
     };
     let native = MeshSlice::from_gateway_config(&gateway_config, request);
     assert_eq!(native.proxy_configs.len(), 1);
@@ -557,6 +558,7 @@ fn k8s_proxy_config_reaches_native_and_xds_equivalent_mesh_slices() {
         node_waypoint_capture_scoping: false,
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
+        service_waypoint_l7_termination: false,
         stream_channel_capacity: 1,
         primary_retry_secs: 0,
         connect_timeout_seconds: 0,

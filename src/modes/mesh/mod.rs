@@ -390,6 +390,14 @@ impl MeshTopology {
     fn requests_service_waypoint_http_routes(self) -> bool {
         matches!(self, Self::ServiceWaypoint)
     }
+
+    /// Whether this topology terminates L7 HTTP on a ServiceWaypoint and
+    /// understands the expanded cross-namespace grant payload
+    /// (`MeshSliceRequest::service_waypoint_l7_termination`, issue #7501).
+    #[inline]
+    fn requests_service_waypoint_l7_termination(self) -> bool {
+        matches!(self, Self::ServiceWaypoint)
+    }
 }
 
 /// Control-protocol source for mesh runtime config.
@@ -1073,6 +1081,9 @@ impl MeshRuntimeConfig {
             node_waypoint_capture_scoping: self.topology.uses_node_waypoint_capture_scoping(),
             sidecar_http_routes: self.topology.requests_sidecar_http_routes(),
             service_waypoint_http_routes: self.topology.requests_service_waypoint_http_routes(),
+            service_waypoint_l7_termination: self
+                .topology
+                .requests_service_waypoint_l7_termination(),
             labels: self.workload_labels.clone(),
             // Same `FERRUM_DP_CP_FAILOVER_PRIMARY_RETRY_SECS` interval the xDS
             // client uses — the knob is protocol-agnostic failover/failback.
@@ -1127,6 +1138,9 @@ impl MeshRuntimeConfig {
             node_waypoint_capture_scoping: self.topology.uses_node_waypoint_capture_scoping(),
             sidecar_http_routes: self.topology.requests_sidecar_http_routes(),
             service_waypoint_http_routes: self.topology.requests_service_waypoint_http_routes(),
+            service_waypoint_l7_termination: self
+                .topology
+                .requests_service_waypoint_l7_termination(),
             stream_channel_capacity: self.xds_stream_channel_capacity,
             primary_retry_secs: self.xds_primary_retry_secs,
             connect_timeout_seconds: self.xds_connect_timeout_seconds,
@@ -1608,6 +1622,9 @@ impl MeshRuntimeConfig {
             node_waypoint_capture_scoping: self.topology.uses_node_waypoint_capture_scoping(),
             sidecar_http_routes: self.topology.requests_sidecar_http_routes(),
             service_waypoint_http_routes: self.topology.requests_service_waypoint_http_routes(),
+            service_waypoint_l7_termination: self
+                .topology
+                .requests_service_waypoint_l7_termination(),
         }
     }
 
@@ -2582,7 +2599,7 @@ fn materialize_service_waypoint_l7_routes(
     // The full bound-Service inventory, reachable or not: host ownership for
     // every partition reads it. And the routes the control plane attached to
     // each bound Service (validated at decode).
-    let inventory = ServiceWaypointL7Inventory {
+    let mut inventory = ServiceWaypointL7Inventory {
         bound_services: mesh_slice
             .service_waypoint_bound_services
             .iter()
@@ -2610,6 +2627,7 @@ fn materialize_service_waypoint_l7_routes(
                 service_name: attachment.service_name.clone(),
             })
             .collect(),
+        stream_backing_endpoints: Vec::new(),
     };
     let bound: BTreeSet<(&str, &str)> = mesh_slice
         .service_waypoint_bound_services
@@ -2727,7 +2745,38 @@ fn materialize_service_waypoint_l7_routes(
                 backing_endpoints,
             });
         }
+        // Record backing endpoints owned by stream-family (non-HTTP-family)
+        // ports of bound Services so a pod `ip:port` shared between a bound
+        // HTTP Service and a bound TCP/stream Service is refused as
+        // `Ambiguous` rather than misclassified as HTTP, while unambiguous
+        // stream-family ports stay on the L4 relay.
+        for service_port in &service.ports {
+            let protocol = service
+                .protocol_overrides
+                .get(&service_port.port)
+                .copied()
+                .unwrap_or(service_port.protocol);
+            if is_http_family_mesh_protocol(protocol) {
+                continue;
+            }
+            for workload in
+                matched_local_service_workloads_exact(service, &mesh_slice.workloads, multi_cluster)
+            {
+                let Some(app_port) = service_port.backend_port_for(&workload.ports) else {
+                    continue;
+                };
+                for raw_ip in &workload.addresses {
+                    if let Ok(ip) = raw_ip.parse::<std::net::IpAddr>() {
+                        inventory
+                            .stream_backing_endpoints
+                            .push((ip.to_canonical(), app_port));
+                    }
+                }
+            }
+        }
     }
+    inventory.stream_backing_endpoints.sort();
+    inventory.stream_backing_endpoints.dedup();
     if unreachable_ports > 0 {
         debug!(
             unreachable_ports,

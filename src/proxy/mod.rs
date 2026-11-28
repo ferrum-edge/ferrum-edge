@@ -7978,6 +7978,11 @@ pub struct ProxyState {
     /// cannot multiply inner HTTP servers without bound. `None` when
     /// `FERRUM_MAX_CONNECTIONS=0` (unlimited). Held for the tunnel lifetime.
     pub service_waypoint_l7_tunnels: Option<Arc<tokio::sync::Semaphore>>,
+    /// Per-instance mirror of ServiceWaypoint L7 tunnel and route-refusal
+    /// metrics, incremented in lockstep with the process-wide Prometheus
+    /// statics.
+    pub service_waypoint_l7_metrics:
+        Arc<service_waypoint_l7_proxy::ServiceWaypointL7InstanceMetrics>,
     /// Per-client concurrent CONNECT-UDP tunnel counters, keyed by
     /// `connect_udp::connect_udp_client_key` (IPv6 grouped by prefix). `None`
     /// when `FERRUM_HTTP3_CONNECT_UDP_MAX_SESSIONS_PER_IP=0` (disabled). Held
@@ -11788,6 +11793,9 @@ impl ProxyState {
             websocket_conn_limit,
             h3_connect_udp_sessions,
             service_waypoint_l7_tunnels,
+            service_waypoint_l7_metrics: Arc::new(
+                service_waypoint_l7_proxy::ServiceWaypointL7InstanceMetrics::default(),
+            ),
             per_ip_connect_udp_sessions: if http3_connect_udp_max_sessions_per_ip > 0 {
                 Some(Arc::new(dashmap::DashMap::with_shard_amount(
                     pool_shard_amount,
@@ -38552,6 +38560,7 @@ async fn handle_proxy_request_inner(
                 .route_table
                 .service_waypoint_l7_routes()
                 .partition(&service_waypoint.target);
+            let uri_authority_port = req.uri().authority().and_then(|a| a.port_u16());
             let refusal = match partition {
                 None => Some((
                     service_waypoint_l7_proxy::ServiceWaypointRouteRefusal::BindingAbsent,
@@ -38559,7 +38568,9 @@ async fn handle_proxy_request_inner(
                     service_waypoint_l7_proxy::BINDING_ABSENT_BODY,
                 )),
                 Some(partition)
-                    if !partition.admits_request_host(request_host.as_deref(), authority_port) =>
+                    if !partition.admits_request_host(request_host.as_deref(), authority_port)
+                        || uri_authority_port
+                            .is_some_and(|port| port != partition.target.service_port) =>
                 {
                     Some((
                         service_waypoint_l7_proxy::ServiceWaypointRouteRefusal::HostMismatch,
@@ -38576,7 +38587,9 @@ async fn handle_proxy_request_inner(
                     denial = deny_policy,
                     "Refused ServiceWaypoint inner request outside its tunnel's bound Service"
                 );
-                service_waypoint_l7_proxy::record_route_refusals(reason, 1);
+                state
+                    .service_waypoint_l7_metrics
+                    .record_route_refusal(reason, 1);
                 service_waypoint_l7_proxy::record_inner_refusal(&mut ctx, deny_policy);
                 ctx.terminal_record.mark_counted();
                 state.request_count.fetch_add(1, Ordering::Relaxed);

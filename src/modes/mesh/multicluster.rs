@@ -2343,6 +2343,7 @@ async fn fetch_remote_slice(
             node_waypoint_capture_scoping: false,
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
         };
         // Derive the expectation from the request actually sent, so the two can
         // never drift apart.
