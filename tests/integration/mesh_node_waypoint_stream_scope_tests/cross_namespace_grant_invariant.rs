@@ -357,6 +357,9 @@ fn normalize_authz(config: &mut Value, kept_upstreams: &BTreeSet<String>) {
     }
     if let Some(Value::Array(entries)) = object.get_mut("node_waypoint_route_branches") {
         entries.retain(|entry| !entry["proxy_id"].as_str().is_some_and(names_granted_route));
+        if entries.is_empty() {
+            object.remove("node_waypoint_route_branches");
+        }
     }
     let grant_only = |policy: &Value| {
         grant_only_policies.contains(&(
@@ -377,6 +380,9 @@ fn normalize_authz(config: &mut Value, kept_upstreams: &BTreeSet<String>) {
         // (asserted on the proxies' plugin associations below).
         if let Some(Value::Array(resources)) = slice.get_mut("request_authentications") {
             resources.retain(|resource| resource["namespace"].as_str() != Some(OTHER));
+            if resources.is_empty() {
+                slice.remove("request_authentications");
+            }
         }
     }
 }
