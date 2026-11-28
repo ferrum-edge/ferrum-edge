@@ -3596,15 +3596,17 @@ fn narrow_for_service_waypoint(
         .into_iter()
         .filter(|w| {
             // Admit only workloads attached to a BOUND Service by exact
-            // `(attached service namespace, service name, SPIFFE id)` triple.
-            // Matching on SPIFFE id alone would let a workload attached to a
-            // grant-only Service that shares a bound workload's ServiceAccount
-            // survive into the ordinary routing view.
+            // `(attached service namespace, service name, SPIFFE id)` triple
+            // (or `(attached service namespace, SPIFFE id)` when a workload
+            // carries no explicit `service_name` metadata). Matching on SPIFFE
+            // id alone would let a workload attached to a grant-only Service
+            // that shares a bound workload's ServiceAccount survive into the
+            // ordinary routing view.
             let spiffe = &w.spiffe_id;
             let attached_ns = w.attached_service_namespace();
             bound_services_only.iter().any(|svc| {
                 svc.namespace == attached_ns
-                    && svc.name == w.service_name
+                    && (w.service_name.is_empty() || svc.name == w.service_name)
                     && svc.workloads.iter().any(|wref| &wref.spiffe_id == spiffe)
             })
         })

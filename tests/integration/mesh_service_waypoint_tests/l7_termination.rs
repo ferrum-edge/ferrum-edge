@@ -3235,7 +3235,7 @@ async fn direct_backend_and_dispatch_rule_enforce_same_backend_port_policy() {
                     "route": [{"destination": {"host": "ext-port.external.example", "port": {"number": ext_port}}}]
                 },
                 {
-                    "match": [{"uri": {"exact": "/dispatched"}, "headers": {"x-ext": {"exact": "true"}}}],
+                    "match": [{"headers": {"x-ext": {"exact": "true"}}}],
                     "route": [{"destination": {"host": "ext-port.external.example", "port": {"number": ext_port}}}]
                 },
                 {

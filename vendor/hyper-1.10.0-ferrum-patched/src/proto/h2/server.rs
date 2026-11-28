@@ -1299,7 +1299,8 @@ mod ferrum_response_write_timeout_tests {
     }
 
     /// FERRUM PATCH 008: when the peer's window exactly covers queued DATA —
-    /// both when all chunks have been moved into the codec (`4 * CHUNK`, where
+    /// both when all chunks have been moved into the codec (`3 * CHUNK`,
+    /// within the initial 65,535-byte connection window, where
     /// `queued_send_state()` reports `(0, 0)` while the codec chains the last
     /// frame) and when chunks remain in `pending_send` (`16 * CHUNK`, where
     /// `buffered == assigned > 0`) — transport backpressure while `poll_frame`
@@ -1308,7 +1309,7 @@ mod ferrum_response_write_timeout_tests {
     async fn queued_data_while_body_is_pending_with_exact_window_survives_transport_backpressure() {
         use std::sync::atomic::AtomicUsize;
 
-        for chunks in [4usize, 16usize] {
+        for chunks in [3usize, 16usize] {
             let window = (chunks * CHUNK) as u32;
             let (client_io, server_io) = tokio::io::duplex(CHUNK);
             let (body, dropped) = streaming(Some(chunks));
@@ -1347,13 +1348,14 @@ mod ferrum_response_write_timeout_tests {
     }
 
     /// FERRUM PATCH 008: when the peer's window exactly covers a queued
-    /// `END_STREAM` tail (both `4 * CHUNK` codec-chained and `16 * CHUNK`
-    /// `pending_send`-queued), transport backpressure must NOT reset the stream.
+    /// `END_STREAM` tail (both `3 * CHUNK` codec-chained within the initial
+    /// 65,535-byte connection window and `16 * CHUNK` `pending_send`-queued),
+    /// transport backpressure must NOT reset the stream.
     #[tokio::test(start_paused = true)]
     async fn queued_eos_tail_with_exact_window_survives_transport_backpressure() {
         use std::sync::atomic::AtomicUsize;
 
-        for chunks in [4usize, 16usize] {
+        for chunks in [3usize, 16usize] {
             let window = (chunks * CHUNK) as u32;
             let (client_io, server_io) = tokio::io::duplex(CHUNK);
             let req_count = AtomicUsize::new(0);

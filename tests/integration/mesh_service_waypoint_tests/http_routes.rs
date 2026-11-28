@@ -3176,14 +3176,38 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
             }),
             "legacy-only RequestAuthentication must not attach to the granted route"
         );
-        assert!(
-            !bound_prepared.plugin_configs.iter().any(|plugin| {
+        let refusal_triggers: Vec<String> = bound_prepared
+            .plugin_configs
+            .iter()
+            .filter(|plugin| {
                 plugin.id == ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_REFUSED_PLUGIN_ID
                     || plugin.id.starts_with(
                         ferrum_edge::modes::mesh::MESH_REQUEST_AUTH_REFUSED_PARTITION_ID_PREFIX,
                     )
+            })
+            .map(|plugin| {
+                assert!(
+                    plugin.trigger.is_some(),
+                    "RequestAuthentication refusal must stay scoped, never global"
+                );
+                serde_json::to_string(&plugin.trigger).expect("serialize refusal trigger")
+            })
+            .collect();
+        assert!(
+            !refusal_triggers
+                .iter()
+                .any(|trigger| trigger.contains(&granted_proxy.id)),
+            "legacy-only RequestAuthentication must not emit a scoped 503 refusal trigger for the granted route: {refusal_triggers:?}"
+        );
+        assert!(
+            refusal_triggers.iter().any(|trigger| {
+                trigger.contains(&service_waypoint_l7_route_id(
+                    TENANT_NAMESPACE,
+                    "orders",
+                    8080,
+                ))
             }),
-            "legacy-only RequestAuthentication must not emit a scoped 503 refusal trigger for the granted route"
+            "bound tenant/orders ordinary L7 route still fails closed on its divergent legacy WorkloadEntry: {refusal_triggers:?}"
         );
     }
 

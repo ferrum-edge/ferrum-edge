@@ -1,5 +1,5 @@
 diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
-index 0aef9eda9d..5148f0c977 100644
+index 0aef9ed..5148f0c 100644
 --- a/src/proto/h2/mod.rs
 +++ b/src/proto/h2/mod.rs
 @@ -2,11 +2,12 @@ use std::error::Error as StdError;
@@ -1166,7 +1166,7 @@ index 0aef9eda9d..5148f0c977 100644
 +    }
 +}
 diff --git a/src/proto/h2/server.rs b/src/proto/h2/server.rs
-index d826975c77..c43ff6cd55 100644
+index d826975..6744576 100644
 --- a/src/proto/h2/server.rs
 +++ b/src/proto/h2/server.rs
 @@ -58,6 +58,8 @@ pub(crate) struct Config {
@@ -1289,7 +1289,7 @@ index d826975c77..c43ff6cd55 100644
                      } else {
                          reply!(me, res, true);
                          return Poll::Ready(Ok(()));
-@@ -621,3 +654,732 @@ where
+@@ -621,3 +654,734 @@ where
          })
      }
  }
@@ -1936,7 +1936,8 @@ index d826975c77..c43ff6cd55 100644
 +    }
 +
 +    /// FERRUM PATCH 008: when the peer's window exactly covers queued DATA —
-+    /// both when all chunks have been moved into the codec (`4 * CHUNK`, where
++    /// both when all chunks have been moved into the codec (`3 * CHUNK`,
++    /// within the initial 65,535-byte connection window, where
 +    /// `queued_send_state()` reports `(0, 0)` while the codec chains the last
 +    /// frame) and when chunks remain in `pending_send` (`16 * CHUNK`, where
 +    /// `buffered == assigned > 0`) — transport backpressure while `poll_frame`
@@ -1945,7 +1946,7 @@ index d826975c77..c43ff6cd55 100644
 +    async fn queued_data_while_body_is_pending_with_exact_window_survives_transport_backpressure() {
 +        use std::sync::atomic::AtomicUsize;
 +
-+        for chunks in [4usize, 16usize] {
++        for chunks in [3usize, 16usize] {
 +            let window = (chunks * CHUNK) as u32;
 +            let (client_io, server_io) = tokio::io::duplex(CHUNK);
 +            let (body, dropped) = streaming(Some(chunks));
@@ -1984,13 +1985,14 @@ index d826975c77..c43ff6cd55 100644
 +    }
 +
 +    /// FERRUM PATCH 008: when the peer's window exactly covers a queued
-+    /// `END_STREAM` tail (both `4 * CHUNK` codec-chained and `16 * CHUNK`
-+    /// `pending_send`-queued), transport backpressure must NOT reset the stream.
++    /// `END_STREAM` tail (both `3 * CHUNK` codec-chained within the initial
++    /// 65,535-byte connection window and `16 * CHUNK` `pending_send`-queued),
++    /// transport backpressure must NOT reset the stream.
 +    #[tokio::test(start_paused = true)]
 +    async fn queued_eos_tail_with_exact_window_survives_transport_backpressure() {
 +        use std::sync::atomic::AtomicUsize;
 +
-+        for chunks in [4usize, 16usize] {
++        for chunks in [3usize, 16usize] {
 +            let window = (chunks * CHUNK) as u32;
 +            let (client_io, server_io) = tokio::io::duplex(CHUNK);
 +            let req_count = AtomicUsize::new(0);
@@ -2023,7 +2025,7 @@ index d826975c77..c43ff6cd55 100644
 +}
 +
 diff --git a/src/server/conn/http2.rs b/src/server/conn/http2.rs
-index 7d8bdb1741..09c0744d16 100644
+index 7d8bdb1..09c0744 100644
 --- a/src/server/conn/http2.rs
 +++ b/src/server/conn/http2.rs
 @@ -280,6 +280,27 @@ impl<E> Builder<E> {
