@@ -1090,6 +1090,7 @@ fn service_waypoint_rejects_cross_namespace_destination_workloads_at_decode() {
         .push(MeshHttpRouteDestinationWorkload {
             namespace: tenant_workload.namespace,
             spiffe_id: tenant_workload.spiffe_id.as_str().to_string(),
+            service_name: String::new(),
         });
     assert!(
         prepare_gateway_config_from_mesh_slice(&slice, &runtime).is_err(),
@@ -2583,4 +2584,191 @@ mod transport_round_trip {
 
         server.abort();
     }
+}
+
+#[test]
+fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shared_spiffe_and_route_ids()
+ {
+    use ferrum_edge::modes::mesh::config::{MeshPolicy, PolicyScope, PolicyTargetAttachment};
+    use ferrum_edge::modes::mesh::slice::MeshHttpRouteCrossNamespaceTarget;
+
+    let runtime = service_waypoint_runtime();
+    let request = runtime.mesh_slice_request();
+
+    // 1. Service-targeted DENY policy on the grant-only destination `payments/billing`
+    //    must survive projection with grant-only provenance (`cross_namespace_destination_policies`).
+    let mut namespaces = default_virtual_services();
+    namespaces[0]
+        .1
+        .push(k8s_service("billing", PAYMENTS_NAMESPACE));
+    namespaces[0].1.push(reference_grant(
+        "allow-billing",
+        PAYMENTS_NAMESPACE,
+        WAYPOINT_NAMESPACE,
+        "billing",
+    ));
+    namespaces[0].1.push(virtual_service(
+        "ratings-to-billing",
+        WAYPOINT_NAMESPACE,
+        direct_spec(
+            &host("ratings", WAYPOINT_NAMESPACE),
+            &host("billing", PAYMENTS_NAMESPACE),
+            None,
+        ),
+    ));
+    let mut config = cp_config(Some(binding("service")), &namespaces);
+    // Attach a Service-targeted policy to `payments/billing`.
+    config
+        .mesh
+        .as_mut()
+        .expect("mesh block")
+        .mesh_policies
+        .push(MeshPolicy {
+            name: "deny-billing-service".to_string(),
+            namespace: PAYMENTS_NAMESPACE.to_string(),
+            scope: PolicyScope::TargetRefs {
+                attachments: vec![PolicyTargetAttachment::Service {
+                    namespace: PAYMENTS_NAMESPACE.to_string(),
+                    name: "billing".to_string(),
+                }],
+            },
+            rules: Vec::new(),
+        });
+    // Also give a workload attached to `payments/billing` the SAME SPIFFE ID as
+    // a bound workload (`ratings`) to prove ordinary workload narrowing checks
+    // `(attached service namespace, service name, SPIFFE id)` rather than
+    // SPIFFE ID alone.
+    {
+        let mesh = config.mesh.as_mut().expect("mesh block");
+        let bound_spiffe = mesh
+            .workloads
+            .iter()
+            .find(|w| w.namespace == WAYPOINT_NAMESPACE && w.service_name == "ratings")
+            .expect("bound ratings workload")
+            .spiffe_id
+            .clone();
+        let mut shared_id_billing = mesh
+            .workloads
+            .iter()
+            .find(|w| w.namespace == PAYMENTS_NAMESPACE && w.service_name == "billing")
+            .expect("billing workload")
+            .clone();
+        shared_id_billing.spiffe_id = bound_spiffe.clone();
+        shared_id_billing.addresses = vec!["10.0.9.99".to_string()];
+        mesh.workloads.push(shared_id_billing);
+        let billing_svc = mesh
+            .services
+            .iter_mut()
+            .find(|s| s.namespace == PAYMENTS_NAMESPACE && s.name == "billing")
+            .expect("billing service");
+        billing_svc
+            .workloads
+            .push(ferrum_edge::modes::mesh::config::WorkloadRef {
+                spiffe_id: bound_spiffe,
+            });
+    }
+
+    let slice = served_slice(&config, &request);
+    assert!(
+        slice
+            .mesh_policies
+            .iter()
+            .any(|p| p.namespace == PAYMENTS_NAMESPACE && p.name == "deny-billing-service"),
+        "Service-targeted DENY policy on the grant-only destination must be carried"
+    );
+    assert!(
+        slice
+            .http_routes
+            .cross_namespace_destination_policies
+            .iter()
+            .any(|p| p.namespace == PAYMENTS_NAMESPACE && p.name == "deny-billing-service"),
+        "Service-targeted policy keeps explicit grant-only provenance"
+    );
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+        .expect("slice with Service targetRef policy and shared SPIFFE materializes");
+    let mesh = prepared.mesh.as_deref().expect("mesh block");
+    assert!(
+        !mesh.workloads.iter().any(|w| w
+            .addresses
+            .iter()
+            .any(|a| a == "10.0.9.99" || a == BILLING_IP)),
+        "grant-only billing workload sharing a bound SPIFFE ID must not enter ordinary workloads"
+    );
+    assert!(
+        mesh.workloads
+            .iter()
+            .any(|w| w.namespace == WAYPOINT_NAMESPACE && w.service_name == "ratings"),
+        "bound ratings workload stays intact in ordinary workloads"
+    );
+
+    // 2. Equal bare `proxy_id` across two bound namespaces (`default` and `tenant`)
+    //    must be disambiguated by `proxy_namespace` at decode and rebinding.
+    let mut dup_slice = slice.clone();
+    let default_route = dup_slice
+        .http_routes
+        .proxies
+        .iter()
+        .find(|p| {
+            p.get("namespace").and_then(serde_json::Value::as_str) == Some(WAYPOINT_NAMESPACE)
+                && p.get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| id.contains("ratings-to-billing"))
+        })
+        .expect("default ratings-to-billing route")
+        .clone();
+    let shared_proxy_id = default_route
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .expect("proxy id")
+        .to_string();
+    let mut tenant_route = default_route.clone();
+    tenant_route["namespace"] = serde_json::json!(TENANT_NAMESPACE);
+    tenant_route["hosts"] = serde_json::json!([host("orders", TENANT_NAMESPACE)]);
+    // Keep only the proxy itself (no plugins needed for this direct backend).
+    tenant_route["plugins"] = serde_json::json!([]);
+    dup_slice.http_routes.proxies.push(tenant_route);
+    dup_slice.http_routes.service_waypoint_attachments.push(
+        ferrum_edge::modes::mesh::slice::MeshHttpRouteServiceAttachment {
+            proxy_namespace: TENANT_NAMESPACE.to_string(),
+            proxy_id: shared_proxy_id.clone(),
+            service_namespace: TENANT_NAMESPACE.to_string(),
+            service_name: "orders".to_string(),
+        },
+    );
+    // Grant ONLY `default`'s route first: `tenant`'s equal-ID route must be refused.
+    let one_granted = prepare_gateway_config_from_mesh_slice(&dup_slice, &runtime)
+        .expect("distinct namespaces with equal bare proxy_id decode cleanly");
+    assert!(
+        one_granted
+            .proxies
+            .iter()
+            .any(|p| p.namespace == WAYPOINT_NAMESPACE && p.id == shared_proxy_id),
+        "granted default route materializes"
+    );
+    assert!(
+        !one_granted
+            .proxies
+            .iter()
+            .any(|p| p.namespace == TENANT_NAMESPACE && p.id == shared_proxy_id),
+        "ungranted tenant route with the same bare proxy_id is refused"
+    );
+    // Now also grant `tenant`'s route: both decode without duplicate error and both materialize.
+    dup_slice
+        .http_routes
+        .authorized_cross_namespace_targets
+        .push(MeshHttpRouteCrossNamespaceTarget {
+            proxy_namespace: TENANT_NAMESPACE.to_string(),
+            proxy_id: shared_proxy_id.clone(),
+            namespace: PAYMENTS_NAMESPACE.to_string(),
+            name: "billing".to_string(),
+        });
+    let both_granted = prepare_gateway_config_from_mesh_slice(&dup_slice, &runtime)
+        .expect("both namespaces' grants with equal bare proxy_id decode without duplicate error");
+    assert!(
+        both_granted
+            .proxies
+            .iter()
+            .any(|p| p.namespace == TENANT_NAMESPACE && p.id == shared_proxy_id),
+        "tenant route materializes once granted for its own proxy_namespace"
+    );
 }

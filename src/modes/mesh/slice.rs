@@ -809,6 +809,10 @@ pub struct MeshHttpRouteDestinationPolicy {
 pub struct MeshHttpRouteDestinationWorkload {
     pub namespace: String,
     pub spiffe_id: String,
+    /// Attached Service name of the grant-only workload record (issue #7501).
+    /// Empty for legacy records that predate per-Service disambiguation.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub service_name: String,
 }
 
 /// Most `cross_namespace_destination_workloads` entries one carried route set
@@ -816,11 +820,16 @@ pub struct MeshHttpRouteDestinationWorkload {
 pub const MAX_HTTP_ROUTE_CROSS_NAMESPACE_DESTINATION_WORKLOADS: usize = 16_384;
 
 /// One authorized cross-namespace destination of one carried VirtualService
-/// HTTP route (issue #7499): the route `proxy_id` (in the slice namespace) may
-/// reach Service `namespace/name`.
+/// HTTP route (issues #7499, #7501): the route `(proxy_namespace, proxy_id)`
+/// may reach Service `namespace/name`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeshHttpRouteCrossNamespaceTarget {
+    /// Namespace of the carried route proxy. Empty for legacy records on
+    /// single-namespace route sets, accepted only when `proxy_id` resolves
+    /// uniquely.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy_namespace: String,
     pub proxy_id: String,
     pub namespace: String,
     pub name: String,
@@ -3126,12 +3135,17 @@ fn with_cross_namespace_destination_workloads(
                 .push(index);
         }
     }
-    // Workloads already in the view, so none is serialized twice.
-    let present: HashSet<(String, String)> = workloads
+    // Workloads already in the view, keyed by `(workload namespace, attached
+    // service namespace, service name, SPIFFE id)` so a grant-only Service's
+    // workload sharing a SPIFFE identity with an ordinary/bound workload is
+    // still added with its own grant-only marker and never collides with it.
+    let present: HashSet<(String, String, String, String)> = workloads
         .iter()
         .map(|workload| {
             (
                 workload.namespace.clone(),
+                workload.attached_service_namespace().to_string(),
+                workload.service_name.clone(),
                 workload.spiffe_id.as_str().to_string(),
             )
         })
@@ -3158,6 +3172,8 @@ fn with_cross_namespace_destination_workloads(
             if referenced.contains(workload.spiffe_id.as_str())
                 && !present.contains(&(
                     workload.namespace.clone(),
+                    workload.attached_service_namespace().to_string(),
+                    workload.service_name.clone(),
                     workload.spiffe_id.as_str().to_string(),
                 ))
                 && added.insert(index)
@@ -3174,6 +3190,7 @@ fn with_cross_namespace_destination_workloads(
         .map(|workload| MeshHttpRouteDestinationWorkload {
             namespace: workload.namespace.clone(),
             spiffe_id: workload.spiffe_id.as_str().to_string(),
+            service_name: workload.service_name.clone(),
         })
         .collect();
     (workloads, added_keys.into_iter().collect())
@@ -3218,15 +3235,33 @@ fn with_cross_namespace_destination_policies(
     }
     // Only the records added for authorized routes (review F4, round 5): a
     // record the ordinary view already held keeps the resources it had.
-    let added: HashSet<(&str, &str)> = http_routes
+    let added_with_service: HashSet<(&str, &str, &str)> = http_routes
         .cross_namespace_destination_workloads
         .iter()
+        .filter(|key| !key.service_name.is_empty())
+        .map(|key| {
+            (
+                key.namespace.as_str(),
+                key.service_name.as_str(),
+                key.spiffe_id.as_str(),
+            )
+        })
+        .collect();
+    let added_legacy: HashSet<(&str, &str)> = http_routes
+        .cross_namespace_destination_workloads
+        .iter()
+        .filter(|key| key.service_name.is_empty())
         .map(|key| (key.namespace.as_str(), key.spiffe_id.as_str()))
         .collect();
     let destinations: Vec<&Workload> = workloads
         .iter()
         .filter(|workload| {
-            added.contains(&(workload.namespace.as_str(), workload.spiffe_id.as_str()))
+            (added_with_service.contains(&(
+                workload.namespace.as_str(),
+                workload.service_name.as_str(),
+                workload.spiffe_id.as_str(),
+            )) || added_legacy
+                .contains(&(workload.namespace.as_str(), workload.spiffe_id.as_str())))
                 && (service_waypoint || workload.namespace != subscriber_namespace)
                 && workload.attached_service_namespace() == workload.namespace
                 && targets.contains(&(workload.namespace.as_str(), workload.service_name.as_str()))
@@ -3254,10 +3289,29 @@ fn with_cross_namespace_destination_policies(
             || (!root_namespace.is_empty() && resource_namespace == root_namespace))
             && scope_applies_to_workload(scope, &workload.namespace, &workload.selector.labels)
     };
+    let destination_services: BTreeSet<(&str, &str)> = destinations
+        .iter()
+        .map(|workload| (workload.namespace.as_str(), workload.service_name.as_str()))
+        .collect();
     for policy in &mesh.mesh_policies {
-        if destinations
-            .iter()
-            .any(|workload| governs(&policy.namespace, &policy.scope, workload))
+        let target_service_attached = service_waypoint
+            && match &policy.scope {
+                PolicyScope::TargetRefs { attachments } => attachments.iter().any(|attachment| {
+                    destination_services.iter().any(|(target_ns, target_name)| {
+                        policy.namespace == *target_ns
+                            && policy_target_attachment_applies_to_service(
+                                attachment,
+                                target_ns,
+                                target_name,
+                            )
+                    })
+                }),
+                _ => false,
+            };
+        if (target_service_attached
+            || destinations
+                .iter()
+                .any(|workload| governs(&policy.namespace, &policy.scope, workload)))
             && !mesh_policies.contains(policy)
         {
             let record_index = mesh_policies.len();
@@ -3454,15 +3508,18 @@ fn narrow_for_service_waypoint(
         .workloads
         .into_iter()
         .filter(|w| {
-            // Admit any workload whose addresses or SPIFFE identity is
-            // referenced by a BOUND service's `workloads[]` list. This
-            // preserves the per-pod identity routing fans-out from the
-            // narrowed service set without bringing in unrelated pods or
-            // cross-namespace target workloads into the ordinary routing view.
+            // Admit only workloads attached to a BOUND Service by exact
+            // `(attached service namespace, service name, SPIFFE id)` triple.
+            // Matching on SPIFFE id alone would let a workload attached to a
+            // grant-only Service that shares a bound workload's ServiceAccount
+            // survive into the ordinary routing view.
             let spiffe = &w.spiffe_id;
-            bound_services_only
-                .iter()
-                .any(|svc| svc.workloads.iter().any(|wref| &wref.spiffe_id == spiffe))
+            let attached_ns = w.attached_service_namespace();
+            bound_services_only.iter().any(|svc| {
+                svc.namespace == attached_ns
+                    && svc.name == w.service_name
+                    && svc.workloads.iter().any(|wref| &wref.spiffe_id == spiffe)
+            })
         })
         .collect();
     ServiceWaypointNarrowingResources {
@@ -4528,6 +4585,7 @@ fn node_waypoint_http_route_set(
         set.authorized_cross_namespace_targets
             .extend(route_targets.into_iter().map(|(namespace, name)| {
                 MeshHttpRouteCrossNamespaceTarget {
+                    proxy_namespace: proxy.namespace.clone(),
                     proxy_id: proxy.id.clone(),
                     namespace,
                     name,
@@ -4580,12 +4638,12 @@ fn node_waypoint_http_route_set(
 ///   another tenant's waypoint, even with `exportTo: ["*"]`;
 /// - every destination (direct backend, `mesh_route_dispatch` rule
 ///   destination, weighted-split target) is a bound Service in the route's own
-///   namespace or an external host
-///   ([`service_waypoint_route_destination_admitted`]). A destination that is
-///   an unbound in-cluster Service or a Service in another namespace (even
-///   when bound to this waypoint or ReferenceGrant-authorized under issue
-///   #7499 for Sidecar and NodeWaypoint) is refused here; a route never widens
-///   `bound_services` either way.
+///   namespace, an external host, or a ReferenceGrant-authorized Service in
+///   another namespace within the CP scope and bearer `ns` ceiling
+///   ([`service_waypoint_route_destination_admitted`], issues #7499 and #7501).
+///   An unbound same-namespace Service or an unauthorized cross-namespace
+///   Service is refused here; a route never widens `bound_services`, ordinary
+///   `workloads`, or the inbound relay inventory.
 ///
 /// The projection reads only the routes; the bound-Service set itself and the
 /// inbound relay inventory derived from it are never widened by a route.

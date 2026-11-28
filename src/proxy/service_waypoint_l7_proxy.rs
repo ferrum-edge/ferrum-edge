@@ -901,8 +901,7 @@ async fn serve_tunnel(
         ))
         .max_local_error_reset_streams(Some(
             state.env_config.server_http2_max_local_error_reset_streams,
-        ))
-        .enable_connect_protocol();
+        ));
 
     let authorization_closer = crate::proxy::auth_lifetime::AuthorizationConnectionCloser::new();
     let mut authorization_close_rx = authorization_closer.subscribe();
@@ -943,17 +942,32 @@ async fn serve_tunnel(
             ..RequestConnectionMetadata::default()
         };
         async move {
-            let mut response = super::construct_frontend_proxy_request(
-                req,
-                state,
-                facts.remote_addr,
-                true,
-                facts.tls_client_cert_der.clone(),
-                facts.tls_client_cert_chain_der.clone(),
-                facts.mtls_auth_connection_cache.clone(),
-                connection_metadata,
-            )
-            .await;
+            // Reject nested CONNECT (including HTTP/2 Extended CONNECT) and
+            // protocol upgrades (such as HTTP/1.1 WebSocket) BEFORE dispatch so
+            // hyper can never transfer `TunnelIo` out of this supervisor and
+            // let an upgraded stream outlive the HBONE admission fence or the
+            // `FERRUM_MAX_CONNECTIONS` tunnel permit.
+            let mut response = if req.method() == hyper::Method::CONNECT
+                || req.headers().contains_key(hyper::header::UPGRADE)
+            {
+                record_request(&state, StatusCode::METHOD_NOT_ALLOWED.as_u16());
+                Ok(build_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    r#"{"error":"Method not allowed"}"#,
+                ))
+            } else {
+                super::construct_frontend_proxy_request(
+                    req,
+                    state,
+                    facts.remote_addr,
+                    true,
+                    facts.tls_client_cert_der.clone(),
+                    facts.tls_client_cert_chain_der.clone(),
+                    facts.mtls_auth_connection_cache.clone(),
+                    connection_metadata,
+                )
+                .await
+            };
             super::apply_h1_framing_connection_close(&mut response, http1_framing_result);
             if let Some(signals) = response_h1_framing_signals.as_ref()
                 && super::h1_response_ends_framing_observation(&request_method, &response)
@@ -974,8 +988,11 @@ async fn serve_tunnel(
     });
 
     // Boxed (not stack-pinned) so the teardown below drops the connection,
-    // and with it the tunnel transport, at a known point.
-    let mut conn = Box::pin(builder.serve_connection_with_upgrades(io, svc));
+    // and with it the tunnel transport, at a known point. Upgrades are
+    // intentionally disabled (`serve_connection`, never
+    // `serve_connection_with_upgrades`) so hyper can never detach `TunnelIo`
+    // from the admission fence and tunnel permit.
+    let mut conn = Box::pin(builder.serve_connection(io, svc));
     let mut shutdown_rx = facts.shutdown_rx.clone();
     let revocation = tunnel.revocation_token();
 

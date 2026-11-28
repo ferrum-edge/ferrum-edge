@@ -2862,3 +2862,56 @@ fn a_service_waypoint_authority_rewrite_to_a_sidecar_destination_is_forwarded() 
     );
     assert!(route_refusals(ServiceWaypointRouteRefusal::AuthorityRewriteRefused) > before);
 }
+
+/// Inner HTTP/1.1 WebSocket upgrades and nested CONNECT requests must be
+/// rejected with 405 BEFORE dispatch so hyper can never detach `TunnelIo` from
+/// the HBONE admission fence or the `FERRUM_MAX_CONNECTIONS` tunnel permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inner_websocket_upgrade_is_refused_405_and_keeps_fence_and_permit_live() {
+    let mut waypoint = Waypoint::start(Scenario::default()).await;
+    let tunnel = waypoint
+        .tunnel(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
+        .await;
+    let (mut inner, connection): (InnerH1, _) =
+        hyper::client::conn::http1::handshake(TokioIo::new(tunnel))
+            .await
+            .expect("inner HTTP/1.1 handshake");
+    let driver = tokio::spawn(connection);
+    assert_eq!(waypoint.state.hbone_admission_fence.live_tunnels(), 1);
+    assert_eq!(l7_tunnels_active(), 1);
+
+    let ws_upgrade = Request::builder()
+        .method(Method::GET)
+        .uri("/ws")
+        .header("host", format!("{}:{SERVICE_PORT}", host("reviews")))
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(Empty::new())
+        .expect("websocket upgrade request");
+    let upgrade_resp = send_h1(&mut inner, ws_upgrade).await;
+    assert_eq!(
+        upgrade_resp.status,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "inner HTTP/1.1 WebSocket upgrade must be rejected with 405"
+    );
+    assert_eq!(
+        waypoint.state.hbone_admission_fence.live_tunnels(),
+        1,
+        "admission fence stays live after refused upgrade"
+    );
+    assert_eq!(
+        l7_tunnels_active(),
+        1,
+        "tunnel permit stays held after refused upgrade"
+    );
+    // The tunnel remains usable for ordinary inner HTTP requests after the refusal.
+    assert_eq!(
+        send_h1(&mut inner, get("/", &host("reviews"))).await.status,
+        StatusCode::OK
+    );
+    drop(inner);
+    let _ = tokio::time::timeout(DEADLINE, driver).await;
+    waypoint.teardown().await;
+}

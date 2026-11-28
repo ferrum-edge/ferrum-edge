@@ -4962,20 +4962,51 @@ fn decode_http_route_set(
             slice::MAX_HTTP_ROUTE_CROSS_NAMESPACE_TARGETS
         ));
     }
-    let mut seen_targets: HashSet<&slice::MeshHttpRouteCrossNamespaceTarget> = HashSet::new();
+    let mut seen_targets: HashSet<(&str, &str, &str, &str)> = HashSet::new();
     let mut authorized_target_namespaces: HashSet<&str> = HashSet::new();
     for (index, target) in targets.iter().enumerate() {
-        let well_formed = [target.namespace.as_str(), target.name.as_str()]
+        let valid_names = [target.namespace.as_str(), target.name.as_str()]
             .iter()
             .all(|value| {
                 !value.is_empty()
                     && value.trim() == *value
                     && value.len() <= config::MAX_VIRTUAL_SERVICE_CROSS_NAMESPACE_TARGET_LEN
-            })
-            && proxies
-                .iter()
-                .any(|proxy| proxy.id == target.proxy_id && target.namespace != proxy.namespace)
-            && seen_targets.insert(target);
+            });
+        let resolved_proxy_namespace = if !target.proxy_namespace.is_empty() {
+            let valid_ns = target.proxy_namespace.trim() == target.proxy_namespace
+                && target.proxy_namespace.len()
+                    <= config::MAX_VIRTUAL_SERVICE_CROSS_NAMESPACE_TARGET_LEN;
+            if valid_ns
+                && proxies.iter().any(|proxy| {
+                    proxy.namespace == target.proxy_namespace
+                        && proxy.id == target.proxy_id
+                        && target.namespace != proxy.namespace
+                })
+            {
+                Some(target.proxy_namespace.as_str())
+            } else {
+                None
+            }
+        } else {
+            // Legacy record without `proxy_namespace`: accept only when
+            // `proxy_id` resolves uniquely among the carried routes.
+            let mut matching = proxies.iter().filter(|proxy| proxy.id == target.proxy_id);
+            match (matching.next(), matching.next()) {
+                (Some(proxy), None) if target.namespace != proxy.namespace => {
+                    Some(proxy.namespace.as_str())
+                }
+                _ => None,
+            }
+        };
+        let well_formed = valid_names
+            && resolved_proxy_namespace.is_some_and(|proxy_ns| {
+                seen_targets.insert((
+                    proxy_ns,
+                    target.proxy_id.as_str(),
+                    target.namespace.as_str(),
+                    target.name.as_str(),
+                ))
+            });
         if !well_formed {
             return Err(anyhow::anyhow!(
                 "Mesh slice HTTP route cross-namespace target {index} is malformed"
@@ -5005,6 +5036,8 @@ fn decode_http_route_set(
         let well_formed = !entry.namespace.is_empty()
             && entry.namespace.trim() == entry.namespace
             && entry.namespace.len() <= config::MAX_VIRTUAL_SERVICE_CROSS_NAMESPACE_TARGET_LEN
+            && entry.service_name.trim() == entry.service_name
+            && entry.service_name.len() <= config::MAX_VIRTUAL_SERVICE_CROSS_NAMESPACE_TARGET_LEN
             && namespace_allowed
             && crate::identity::spiffe::SpiffeId::new(&entry.spiffe_id).is_ok()
             && seen_destination_workloads.insert(entry);
@@ -5795,20 +5828,39 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
     // name the destination Service, so per-route authorization and
     // RequestAuthentication scoping resolve the destination namespace's set.
     let cross_namespace_routing = runtime.topology.serves_virtual_service_http_routes();
-    let authorized_targets: HashSet<(&str, &str, &str)> = mesh_slice
+    let authorized_targets: HashSet<(String, &str, &str, &str)> = mesh_slice
         .http_routes
         .authorized_cross_namespace_targets
         .iter()
-        .map(|target| {
-            (
+        .filter_map(|target| {
+            let proxy_ns = if !target.proxy_namespace.is_empty() {
+                Some(target.proxy_namespace.clone())
+            } else {
+                let mut matching = config.proxies.iter().filter(|proxy| {
+                    config::is_virtual_service_http_route_proxy_id(&proxy.id)
+                        && proxy.id == target.proxy_id
+                });
+                match (matching.next(), matching.next()) {
+                    (Some(proxy), None) => Some(proxy.namespace.clone()),
+                    _ => None,
+                }
+            }?;
+            Some((
+                proxy_ns,
                 target.proxy_id.as_str(),
                 target.namespace.as_str(),
                 target.name.as_str(),
-            )
+            ))
         })
         .collect();
-    let route_authorizes = |proxy_id: &str, namespace: &str, name: &str| {
-        cross_namespace_routing && authorized_targets.contains(&(proxy_id, namespace, name))
+    let route_authorizes = |route_namespace: &str, proxy_id: &str, namespace: &str, name: &str| {
+        cross_namespace_routing
+            && authorized_targets.contains(&(
+                route_namespace.to_string(),
+                proxy_id,
+                namespace,
+                name,
+            ))
     };
     // The cross-namespace destination source upstream of each authorized
     // `(route namespace, Service, port)`, materialized now from the Service's
@@ -5950,7 +6002,12 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                             .is_some_and(|routes| {
                                 !routes.is_empty()
                                     && routes.iter().all(|route| {
-                                        route_authorizes(route, &service_namespace, &service_name)
+                                        route_authorizes(
+                                            &namespace,
+                                            route,
+                                            &service_namespace,
+                                            &service_name,
+                                        )
                                     })
                             })
                     {
@@ -6285,6 +6342,7 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                         ) {
                             Some(source_id)
                                 if route_authorizes(
+                                    &namespace,
                                     &proxy_id,
                                     &service_namespace,
                                     &service_name,
@@ -6449,7 +6507,12 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                     CarriedRouteHost::UnmodeledService => keep = false,
                     CarriedRouteHost::Service(service_namespace, service_name)
                         if service_namespace != namespace
-                            && !route_authorizes(&proxy_id, &service_namespace, &service_name) =>
+                            && !route_authorizes(
+                                &namespace,
+                                &proxy_id,
+                                &service_namespace,
+                                &service_name,
+                            ) =>
                     {
                         cross_namespace_refused += 1;
                         keep = false;
@@ -6959,17 +7022,41 @@ fn embed_cross_namespace_destination_workloads_in_authz(
     }
 }
 
-/// The `(namespace, SPIFFE id)` keys of the workload records the control
-/// plane added to a slice only for authorized cross-namespace route
-/// destinations (`MeshHttpRouteSet::cross_namespace_destination_workloads`,
-/// issue #7499).
-fn cross_namespace_destination_workload_keys(mesh_slice: &MeshSlice) -> HashSet<(&str, &str)> {
-    mesh_slice
-        .http_routes
-        .cross_namespace_destination_workloads
-        .iter()
-        .map(|key| (key.namespace.as_str(), key.spiffe_id.as_str()))
-        .collect()
+/// The keys of the workload records the control plane added to a slice only
+/// for authorized cross-namespace route destinations
+/// (`MeshHttpRouteSet::cross_namespace_destination_workloads`, issues #7499,
+/// #7501). Scoped by `(namespace, service_name, SPIFFE id)` when `service_name`
+/// is present so a bound workload sharing a SPIFFE identity with a grant-only
+/// Service is never removed from ordinary routing; legacy entries without
+/// `service_name` match `(namespace, SPIFFE id)`.
+struct CrossNamespaceDestinationWorkloadKeys<'a> {
+    by_service: HashSet<(&'a str, &'a str, &'a str)>,
+    legacy: HashSet<(&'a str, &'a str)>,
+}
+
+impl CrossNamespaceDestinationWorkloadKeys<'_> {
+    fn is_empty(&self) -> bool {
+        self.by_service.is_empty() && self.legacy.is_empty()
+    }
+}
+
+fn cross_namespace_destination_workload_keys(
+    mesh_slice: &MeshSlice,
+) -> CrossNamespaceDestinationWorkloadKeys<'_> {
+    let mut by_service = HashSet::new();
+    let mut legacy = HashSet::new();
+    for key in &mesh_slice.http_routes.cross_namespace_destination_workloads {
+        if key.service_name.is_empty() {
+            legacy.insert((key.namespace.as_str(), key.spiffe_id.as_str()));
+        } else {
+            by_service.insert((
+                key.namespace.as_str(),
+                key.service_name.as_str(),
+                key.spiffe_id.as_str(),
+            ));
+        }
+    }
+    CrossNamespaceDestinationWorkloadKeys { by_service, legacy }
 }
 
 /// Whether `workload` is one of the records the control plane added only for
@@ -6977,11 +7064,17 @@ fn cross_namespace_destination_workload_keys(mesh_slice: &MeshSlice) -> HashSet<
 /// data plane merged from a multicluster poller (`remote_provenance`) is
 /// never one, whatever identity it shares (review F3, round 5).
 fn is_cross_namespace_destination_record(
-    keys: &HashSet<(&str, &str)>,
+    keys: &CrossNamespaceDestinationWorkloadKeys<'_>,
     workload: &config::Workload,
 ) -> bool {
     !workload.remote_provenance
-        && keys.contains(&(workload.namespace.as_str(), workload.spiffe_id.as_str()))
+        && (keys.by_service.contains(&(
+            workload.namespace.as_str(),
+            workload.service_name.as_str(),
+            workload.spiffe_id.as_str(),
+        )) || keys
+            .legacy
+            .contains(&(workload.namespace.as_str(), workload.spiffe_id.as_str())))
 }
 
 /// Split the workloads the control plane added to a slice only for an
@@ -19916,11 +20009,25 @@ fn scope_request_auth_to_node_waypoint_destinations(
                 resources[index].name.as_str(),
             ))
     });
-    let authorized_cross_namespace_routes: HashSet<&str> = mesh_slice
+    let authorized_cross_namespace_routes: HashSet<(String, &str)> = mesh_slice
         .http_routes
         .authorized_cross_namespace_targets
         .iter()
-        .map(|target| target.proxy_id.as_str())
+        .filter_map(|target| {
+            let proxy_ns = if !target.proxy_namespace.is_empty() {
+                Some(target.proxy_namespace.clone())
+            } else {
+                let mut matching = config.proxies.iter().filter(|proxy| {
+                    config::is_virtual_service_http_route_proxy_id(&proxy.id)
+                        && proxy.id == target.proxy_id
+                });
+                match (matching.next(), matching.next()) {
+                    (Some(proxy), None) => Some(proxy.namespace.clone()),
+                    _ => None,
+                }
+            }?;
+            Some((proxy_ns, target.proxy_id.as_str()))
+        })
         .collect();
     // Only a secured NodeWaypoint dials through node-waypoint metadata; a
     // ServiceWaypoint dials every local backing workload.
@@ -20170,7 +20277,7 @@ fn scope_request_auth_to_node_waypoint_destinations(
             }
         }
         let proxy_reaches_cross_namespace = authorized_cross_namespace_routes
-            .contains(proxy.id.as_str())
+            .contains(&(proxy.namespace.clone(), proxy.id.as_str()))
             || destinations.iter().any(|(upstream_id, _, _)| {
                 upstream_id.is_some_and(|id| {
                     is_cross_namespace_destination_clone_id(id)

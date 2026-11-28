@@ -42564,6 +42564,15 @@ async fn handle_proxy_request_inner(
     // backend wire protocol is `ws://` or `wss://` depending on scheme.
     // Stream proxies never reach here (the handler only runs for HTTP).
     if request_protocol == ProxyProtocol::WebSocket && proxy.dispatch_kind.is_http_family() {
+        if ctx.service_waypoint_l7.is_some() {
+            cb_probe.release_neutral();
+            ctx.terminal_record.mark_counted();
+            record_request(&state, 405);
+            return Ok(build_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                r#"{"error":"Method not allowed"}"#,
+            ));
+        }
         let initial_response_header_policy_plugins =
             plugin_cache_view.initial_response_header_policy_plugins();
         // Cross-Site WebSocket Hijacking (CSWSH) protection per RFC 6455 §10.2.
