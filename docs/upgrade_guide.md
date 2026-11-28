@@ -664,8 +664,10 @@ mirrors, exactly as on a NodeWaypoint.
   ServiceWaypoint, AuthorizationPolicy applies per branch while
   RequestAuthentication validates the shared policy set before dispatch (routes
   whose destinations carry disagreeing RequestAuthentication sets are refused).
-  Carried VirtualService routes are never served on any inbound mesh listener,
-  NodeWaypoint included.
+  Carried VirtualService routes are never served on direct inbound mesh lookups
+  (Sidecar `:15006`, NodeWaypoint `:15008`, or a direct non-CONNECT request on
+  ServiceWaypoint `:15008`); on ServiceWaypoint, carried routes are served only
+  inside admitted L7-terminated HBONE tunnels.
 - VirtualService status `status.ferrum.translation.mesh_http_routes` was
   introduced as `sidecar_and_node_waypoint` in #7423 and reports
   `sidecar_node_and_service_waypoint` once ServiceWaypoint L7 termination

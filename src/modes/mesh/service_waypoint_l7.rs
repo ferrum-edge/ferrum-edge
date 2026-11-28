@@ -1,14 +1,20 @@
 //! ServiceWaypoint L7 bound-Service targets and per-bound-Service route
 //! partitions (issue #7500).
 //!
-//! A `ServiceWaypoint` is the L7 terminator for the Services bound to it. The
-//! data plane materializes, for every HTTP-family port of a bound Service:
+//! A `ServiceWaypoint` is the L7 terminator for the Services bound to it. Every
+//! HTTP-family port of a bound Service gets a route partition; for each such
+//! port with reachable local-cluster backing workloads, the data plane also
+//! materializes:
 //!
 //! * a default L7 Service upstream (`__mesh-sw-upstream-{ns}-{svc}-{port}`)
 //!   holding the Service's local-cluster backing workloads over the mesh
 //!   transport, and
 //! * a default L7 Service route (`__mesh-sw-service-{ns}-{svc}-{port}`) that
 //!   serves the Service when no carried VirtualService route matches.
+//!
+//! A bound Service HTTP port with no reachable local-cluster workloads keeps
+//! its L7 partition without a default route or upstream so attached carried
+//! routes can still match and unmatched inner HTTP requests return `503`.
 //!
 //! The VirtualService `http[]` routes the slice carries for the bound Services
 //! are rebound onto those upstreams by the shared carried-route binding.
@@ -23,7 +29,7 @@
 //!   ambiguous match, or "not an L7 target".
 //! * [`ServiceWaypointL7RoutePartition`] is the route table of one bound
 //!   Service port: its admitted host set, the carried routes bound to that
-//!   Service, and its default route.
+//!   Service, and its optional default route.
 //!
 //! The HBONE `:15008` L7 termination (issue #7501,
 //! `crate::proxy::service_waypoint_l7_proxy`) classifies an outer `CONNECT`
@@ -146,8 +152,9 @@ impl ServiceWaypointL7Context {
         &self.target.service
     }
 
-    /// The bound Service port the outer `CONNECT` named (the trusted
-    /// `destination.port` of every inner request).
+    /// The bound Service port the outer `CONNECT` named: the trusted request
+    /// port for `match.port` / port redirects and the `destination.port`
+    /// fallback when authorization has no selected destination port.
     pub fn bound_service_port(&self) -> u16 {
         self.target.service_port
     }
