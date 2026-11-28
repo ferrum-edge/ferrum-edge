@@ -38505,10 +38505,13 @@ async fn handle_proxy_request_inner(
     // port of a bound Service is terminated, never relayed at L4 and never
     // routed through the shared table: the outer gates run, the tunnel is
     // fenced, and its inner HTTP requests are served by the bound Service's
-    // route partition. An authority that maps to two bound Services is
-    // refused before any upgrade. Every other CONNECT (stream-family ports,
-    // `connect-udp`, unbound destinations) keeps the L4 relay and its guard
-    // below, unchanged. The index is empty outside a ServiceWaypoint.
+    // route partition. A non-loopback authority that collides across distinct
+    // bound Service HTTP bindings (across Services or across two HTTP ports on
+    // the same Service) or between an HTTP-family and stream-family target is
+    // refused before any upgrade. Every other CONNECT (loopback authorities,
+    // stream-family ports, `connect-udp`, unbound destinations) keeps the L4
+    // relay and its guard below, unchanged. The index is empty outside a
+    // ServiceWaypoint.
     if is_hbone_connect
         && ctx.mesh_direction == Some(crate::modes::mesh::MeshTrafficDirection::Inbound)
     {

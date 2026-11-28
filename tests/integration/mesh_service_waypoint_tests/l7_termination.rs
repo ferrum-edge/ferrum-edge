@@ -1360,14 +1360,21 @@ fn inbound_trust_bundle(certs: &HboneMtlsCerts) -> ferrum_edge::identity::SvidBu
 /// backing endpoint is refused before any upgrade, never guessed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ambiguous_backing_endpoint_authority_is_refused_before_any_upgrade() {
-    let mut waypoint = Waypoint::start(Scenario {
-        ambiguous_alias: true,
-        ..Scenario::default()
-    })
+    let non_loopback_ip = discover_bindable_non_loopback_local_ip().await;
+    let backends = start_backends_at(non_loopback_ip).await;
+    let mut waypoint = Waypoint::start_with(
+        backends,
+        Scenario {
+            ambiguous_alias: true,
+            ..Scenario::default()
+        },
+        CLIENT_SPIFFE,
+    )
     .await;
-    // Both bound Services materialized an L7 binding on the one backing
-    // endpoint, so the ambiguity under test is real.
-    let reviews_port = waypoint.backends.reviews.port();
+    // Both bound Services materialized an L7 binding on the one non-loopback
+    // backing endpoint, so the ambiguity under test exercises the L7
+    // classification branch rather than the L4 loopback guard.
+    let reviews_addr = waypoint.backends.reviews;
     {
         let config = waypoint.state.config.load();
         let bindings = &config
@@ -1381,15 +1388,30 @@ async fn an_ambiguous_backing_endpoint_authority_is_refused_before_any_upgrade()
                     .iter()
                     .any(|binding| binding.target.service == service
                         && binding.backing_endpoints.iter().any(|(address, port)| {
-                            address.is_loopback() && *port == reviews_port
+                            !address.is_loopback()
+                                && *address == reviews_addr.ip()
+                                && *port == reviews_addr.port()
                         })),
-                "fixture: {service} materializes an L7 binding on the shared endpoint"
+                "fixture: {service} materializes an L7 binding on the shared non-loopback endpoint"
             );
         }
     }
-    let reviews_endpoint = format!("127.0.0.1:{reviews_port}");
+    let reviews_endpoint = reviews_addr.to_string();
     let (response, _send) = waypoint.connect_with(&reviews_endpoint, &[]).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let mut recv = response.into_body();
+    let mut body = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(DEADLINE, recv.data())
+        .await
+        .expect("timed out reading ambiguous CONNECT refusal body")
+    {
+        body.extend_from_slice(&chunk.expect("ambiguous CONNECT refusal body chunk"));
+    }
+    let body_text = String::from_utf8_lossy(&body);
+    assert!(
+        body_text.contains("more than one bound Service port"),
+        "expected ambiguity refusal body, got {body_text:?}"
+    );
     assert_eq!(waypoint.state.hbone_admission_fence.live_tunnels(), 0);
     // Each Service's own host stays unambiguous.
     let tunnel = waypoint

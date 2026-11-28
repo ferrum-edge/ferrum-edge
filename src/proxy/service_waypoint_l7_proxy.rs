@@ -347,8 +347,10 @@ pub const SERVICE_WAYPOINT_HOST_MISMATCH_POLICY: &str = "service_waypoint_host_m
 /// `mesh_authz.deny_policy` of an inner request whose bound Service binding
 /// left the current generation before the fence revoked its tunnel.
 pub const SERVICE_WAYPOINT_BINDING_ABSENT_POLICY: &str = "service_waypoint_binding_absent";
-/// `mesh_authz.deny_policy` of an outer `CONNECT` whose authority maps to
-/// more than one bound Service HTTP port.
+/// `mesh_authz.deny_policy` of an outer `CONNECT` whose authority collides
+/// across distinct bound Service HTTP bindings (including two HTTP ports on
+/// the same Service) or between an HTTP-family target and a stream-family
+/// target.
 pub const SERVICE_WAYPOINT_AMBIGUOUS_TARGET_POLICY: &str = "ambiguous_service_waypoint_target";
 /// `mesh_authz.deny_policy` of an inner request whose tunnel's peer
 /// certificate no longer yields an admissible SPIFFE identity.

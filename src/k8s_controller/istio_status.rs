@@ -1444,17 +1444,19 @@ fn accepted_status(
 }
 
 /// `status.ferrum.translation.mesh_http_routes` for a mesh-bound
-/// VirtualService with `http[]` routes (issues #7390, #7423, #7501): mesh data
-/// planes apply those routes on the Sidecar, NodeWaypoint and ServiceWaypoint
-/// topologies (a ServiceWaypoint for the Services bound to it, after HTTP
-/// termination inside its HBONE tunnels).
+/// VirtualService with `http[]` routes (issues #7390, #7423, #7501): the
+/// control plane projects and supports those routes for Sidecar, NodeWaypoint,
+/// and ServiceWaypoint data planes (a ServiceWaypoint for the Services bound to
+/// it, once upgraded to L7 HTTP termination inside HBONE tunnels).
 pub const VIRTUAL_SERVICE_MESH_HTTP_ROUTES_SCOPE: &str = "sidecar_node_and_service_waypoint";
 
-/// The `FerrumAccepted` message note naming the topology that does NOT apply a
-/// mesh-bound VirtualService's `http[]` routes (issues #7390, #7423, #7501).
-pub const VIRTUAL_SERVICE_MESH_HTTP_ROUTES_NOTE: &str = "mesh http[] routes are applied by \
-     Sidecar, NodeWaypoint and ServiceWaypoint data planes; Ambient data planes (the L4 data \
-     plane) ignore them and route to the destination Service";
+/// The `FerrumAccepted` message note describing control-plane mesh HTTP route
+/// support and naming the topology that does NOT apply a mesh-bound
+/// VirtualService's `http[]` routes (issues #7390, #7423, #7501).
+pub const VIRTUAL_SERVICE_MESH_HTTP_ROUTES_NOTE: &str = "control plane supports mesh http[] \
+     routes for Sidecar, NodeWaypoint and ServiceWaypoint data planes (ServiceWaypoints apply \
+     them once upgraded to L7 termination); Ambient data planes (the L4 data plane) ignore them \
+     and route to the destination Service";
 
 /// The `FerrumAccepted` message note for a mesh-bound VirtualService whose
 /// `http[]` routes reach Services in other namespaces (issues #7499, #7501). Those
