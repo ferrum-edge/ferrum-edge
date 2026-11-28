@@ -2774,13 +2774,26 @@ fn materialize_service_waypoint_l7_routes(
                 backing_host_endpoints,
             });
         }
-        // Record backing endpoints owned by TCP stream-family ports of bound
-        // Services (excluding UDP, which uses `connect-udp` rather than
-        // byte-stream HBONE CONNECT) so a pod `ip:port` or WorkloadEntry
-        // `hostname:port` shared between a bound HTTP Service and a bound TCP
-        // stream Service is refused as `Ambiguous` rather than misclassified
-        // as HTTP, while unambiguous stream-family ports stay on the L4 relay.
+        // Record Service ClusterIPs/host aliases AND backing endpoints owned
+        // by TCP stream-family ports of bound Services (excluding UDP, which
+        // uses `connect-udp` rather than byte-stream HBONE CONNECT) so any
+        // `ip:port` or `hostname:port` shared between a bound HTTP Service and
+        // a bound TCP stream Service (even when the TCP Service has no
+        // backends) is refused as `Ambiguous` rather than misclassified as
+        // HTTP, while unambiguous stream-family ports stay on the L4 relay.
         for service_port in service_tcp_stream_ports(service) {
+            for &address in &service_addresses {
+                inventory
+                    .stream_backing_endpoints
+                    .push((address, service_port.port));
+            }
+            for host in &hosts {
+                if !host.is_empty() {
+                    inventory
+                        .stream_backing_host_endpoints
+                        .push((host.clone(), service_port.port));
+                }
+            }
             for workload in
                 matched_local_service_workloads_exact(service, &mesh_slice.workloads, multi_cluster)
             {

@@ -1062,7 +1062,7 @@ mod ferrum_connect_error_reset_tests {
         // Trigger local reset before the queued write is acknowledged; even if
         // `discarded` stayed 0 because the bytes were still in the bridge,
         // `poll_flush` must report an error rather than `Ok(())`.
-        assert!(upgraded.reset_h2_connect_error());
+        assert!(upgraded.reset_with_connect_error());
         tokio::spawn(async move { while server_conn.accept().await.is_some() {} });
 
         let flush_res = tokio::time::timeout(

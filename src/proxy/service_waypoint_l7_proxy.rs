@@ -726,6 +726,19 @@ struct TunnelActivity {
     reset_on_drop: AtomicBool,
     /// Inner requests whose response body has not yet ended.
     requests_in_flight: AtomicUsize,
+    /// Response body chunks already handed to inner HTTP/2 (after the body
+    /// finished) that have not yet been framed and dropped by inner `h2`.
+    /// Kept separate from `requests_in_flight` so `tunnel_idle` never cuts a
+    /// response tail queued inside inner `h2` while `queued_response_write_stall`
+    /// still enforces `http_client_write_timeout_seconds` if the peer stops
+    /// granting inner stream window.
+    queued_response_chunks: AtomicUsize,
+    /// Monotonic milliseconds of the latest queued-chunk enqueue or byte
+    /// advancement inside inner HTTP/2.
+    last_response_chunk_progress_ms: AtomicU64,
+    /// Wakes `queued_response_write_stall` when `queued_response_chunks` rises
+    /// from 0 to 1 so idle tunnels incur zero timer wakeups.
+    queued_response_notify: tokio::sync::Notify,
     /// True from any accepted write until `poll_flush` confirms every queued
     /// byte has cleared outer HTTP/2 flow control. While true, the idle timer
     /// yields to `ClientWriteStallIo` and any forced teardown resets the outer
@@ -834,6 +847,7 @@ async fn tunnel_idle(activity: Arc<TunnelActivity>, timeout: Option<Duration>) {
         // that publishes `touch()` before releasing its flag can never race
         // with an older timestamp here.
         let idle_now = activity.requests_in_flight.load(Ordering::Acquire) == 0
+            && activity.queued_response_chunks.load(Ordering::Acquire) == 0
             && !activity.output_pending.load(Ordering::Acquire);
         let last = activity.last_activity_ms.load(Ordering::Acquire);
         let now = crate::socket_opts::monotonic_now_ms();
@@ -846,6 +860,111 @@ async fn tunnel_idle(activity: Arc<TunnelActivity>, timeout: Option<Duration>) {
             .max(1_000)
             .min(timeout_ms);
         tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+}
+
+/// Resolves when one or more inner response chunks remain queued inside inner
+/// HTTP/2 with zero byte advancement for `timeout_seconds`, so a peer that
+/// shrinks its inner stream window after `PipeToSendStream` hands off the final
+/// DATA frame cannot pin the tunnel permit past the response-write deadline.
+async fn queued_response_write_stall(activity: Arc<TunnelActivity>, timeout_seconds: u64) {
+    if timeout_seconds == 0 {
+        std::future::pending::<()>().await;
+        return;
+    }
+    let timeout_ms = timeout_seconds.saturating_mul(1_000);
+    loop {
+        if activity.queued_response_chunks.load(Ordering::Acquire) == 0 {
+            let notified = activity.queued_response_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if activity.queued_response_chunks.load(Ordering::Acquire) == 0 {
+                notified.await;
+                continue;
+            }
+        }
+        let last = activity
+            .last_response_chunk_progress_ms
+            .load(Ordering::Acquire);
+        let now = crate::socket_opts::monotonic_now_ms();
+        let elapsed = now.saturating_sub(last);
+        if elapsed >= timeout_ms {
+            if activity.queued_response_chunks.load(Ordering::Acquire) > 0 {
+                return;
+            }
+            continue;
+        }
+        let wait = timeout_ms.saturating_sub(elapsed).max(10);
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+}
+
+/// A response body chunk tracked until inner HTTP/1 or HTTP/2 frames and drops
+/// it. Prevents `tunnel_idle` from closing a tunnel while final DATA frames sit
+/// queued in inner `h2`, while refreshing the queued-response write-stall
+/// timestamp on every `Buf::advance`.
+struct TrackedResponseChunk {
+    inner: <ProxyBody as hyper::body::Body>::Data,
+    activity: Arc<TunnelActivity>,
+    tracked: bool,
+}
+
+impl TrackedResponseChunk {
+    fn new(inner: <ProxyBody as hyper::body::Body>::Data, activity: Arc<TunnelActivity>) -> Self {
+        let tracked = bytes::Buf::has_remaining(&inner);
+        if tracked {
+            let now = crate::socket_opts::monotonic_now_ms();
+            activity
+                .last_response_chunk_progress_ms
+                .fetch_max(now, Ordering::Release);
+            let prev = activity
+                .queued_response_chunks
+                .fetch_add(1, Ordering::AcqRel);
+            if prev == 0 {
+                activity.queued_response_notify.notify_one();
+            }
+        }
+        Self {
+            inner,
+            activity,
+            tracked,
+        }
+    }
+}
+
+impl bytes::Buf for TrackedResponseChunk {
+    fn remaining(&self) -> usize {
+        self.inner.remaining()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        self.inner.chunk()
+    }
+
+    fn advance(&mut self, cnt: usize) {
+        self.inner.advance(cnt);
+        if cnt > 0 {
+            let now = crate::socket_opts::monotonic_now_ms();
+            self.activity
+                .last_response_chunk_progress_ms
+                .fetch_max(now, Ordering::Release);
+            self.activity.touch();
+        }
+    }
+
+    fn chunks_vectored<'a>(&'a self, dst: &mut [std::io::IoSlice<'a>]) -> usize {
+        self.inner.chunks_vectored(dst)
+    }
+}
+
+impl Drop for TrackedResponseChunk {
+    fn drop(&mut self) {
+        if self.tracked {
+            self.activity.touch();
+            self.activity
+                .queued_response_chunks
+                .fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -873,14 +992,16 @@ impl Drop for InFlightRequest {
 
 /// An inner response body that keeps its request counted in flight on the
 /// tunnel until the body reaches its end or is dropped (hyper finished or
-/// abandoned the stream). Every frame also counts as tunnel activity.
+/// abandoned the stream). Every emitted data chunk is wrapped in
+/// [`TrackedResponseChunk`] so queued inner HTTP/2 response tails stay visible
+/// to both `tunnel_idle` and `queued_response_write_stall`.
 struct TunnelResponseBody {
     inner: ProxyBody,
     in_flight: InFlightRequest,
 }
 
 impl hyper::body::Body for TunnelResponseBody {
-    type Data = <ProxyBody as hyper::body::Body>::Data;
+    type Data = TrackedResponseChunk;
     type Error = <ProxyBody as hyper::body::Body>::Error;
 
     fn poll_frame(
@@ -890,10 +1011,26 @@ impl hyper::body::Body for TunnelResponseBody {
         // `ProxyBody` and `InFlightRequest` are both `Unpin`.
         let this = self.get_mut();
         let polled = Pin::new(&mut this.inner).poll_frame(cx);
-        if matches!(polled, Poll::Ready(Some(Ok(_)))) {
-            this.in_flight.0.touch();
+        match polled {
+            Poll::Ready(Some(Ok(frame))) => {
+                this.in_flight.0.touch();
+                let activity = Arc::clone(&this.in_flight.0);
+                let mapped = match frame.into_data() {
+                    Ok(data) => hyper::body::Frame::data(TrackedResponseChunk::new(data, activity)),
+                    Err(frame) => match frame.into_trailers() {
+                        Ok(trailers) => hyper::body::Frame::trailers(trailers),
+                        Err(_) => hyper::body::Frame::data(TrackedResponseChunk::new(
+                            bytes::Bytes::new(),
+                            activity,
+                        )),
+                    },
+                };
+                Poll::Ready(Some(Ok(mapped)))
+            }
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
         }
-        polled
     }
 
     fn is_end_stream(&self) -> bool {
@@ -1102,6 +1239,17 @@ async fn serve_tunnel(
         () = tunnel_idle(Arc::clone(&activity), facts.idle_timeout) => {
             ServiceWaypointL7TunnelTermination::IdleTimeout
         }
+        () = queued_response_write_stall(
+            Arc::clone(&activity),
+            state.env_config.http_client_write_timeout_seconds,
+        ) => {
+            info!(
+                service_port = facts.context.target.service_port,
+                timeout_seconds = state.env_config.http_client_write_timeout_seconds,
+                "Closing ServiceWaypoint L7 HBONE tunnel: inner HTTP/2 response tail made no progress within FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS"
+            );
+            ServiceWaypointL7TunnelTermination::Overload
+        }
         () = shutdown_signalled(&mut shutdown_rx) => {
             // Graceful drain: GOAWAY / end keep-alive and let in-flight inner
             // requests finish, bounded by the shutdown drain wait.
@@ -1119,12 +1267,14 @@ async fn serve_tunnel(
             &mut authorization_close_rx,
         ) => {
             conn.as_mut().graceful_shutdown();
-            let _ = tokio::time::timeout(
-                super::AUTHORIZATION_TRANSPORT_CLOSE_SETTLE,
-                conn.as_mut(),
-            )
-            .await;
-            ServiceWaypointL7TunnelTermination::Overload
+            tokio::select! {
+                biased;
+                () = revocation.cancelled() => ServiceWaypointL7TunnelTermination::FenceRevoked,
+                _ = tokio::time::timeout(
+                    super::AUTHORIZATION_TRANSPORT_CLOSE_SETTLE,
+                    conn.as_mut(),
+                ) => ServiceWaypointL7TunnelTermination::Overload,
+            }
         }
     };
 
@@ -1143,7 +1293,10 @@ async fn serve_tunnel(
     } else {
         ending
     };
-    if ending.resets_stream() || activity.output_pending.load(Ordering::Acquire) {
+    if ending.resets_stream()
+        || activity.output_pending.load(Ordering::Acquire)
+        || activity.queued_response_chunks.load(Ordering::Acquire) > 0
+    {
         activity.reset_on_drop.store(true, Ordering::Release);
     }
     // Dropping the connection drops the transport, which ends (or resets)

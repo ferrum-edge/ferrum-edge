@@ -141,6 +141,13 @@ In the vendored crate:
     the reset returns `false` and the client sees `END_STREAM`.
   - `reset_ignores_non_h2_upgrades`: a non-HTTP/2 upgrade is left alone and
     still downcasts.
+  - `flush_waits_until_h2_advances_buffered_bytes_and_updates_progress`:
+    `poll_flush` waits for `TrackedCursor` bytes to clear `h2` flow control and
+    advances `Upgraded::send_progress()`.
+  - `flush_fails_when_peer_reset_discards_buffered_bytes`: a peer `RST_STREAM`
+    that discards buffered `TrackedCursor` bytes fails `poll_flush`.
+  - `flush_fails_after_local_reset_drops_queued_bytes`: a local reset that
+    cancels an unacknowledged flush returns an error rather than `Ok(())`.
 
 The `Vendored Patch Regressions` CI job runs them with
 
@@ -160,22 +167,42 @@ CONNECTs through the gateway with a raw h2 client:
 
 ## Retirement plan
 
-Retire when a hyper release can reset an upgraded HTTP/2 stream with a chosen
-error code (the API in hyperium/hyper#4210, whose text is in
-[`pr-description.md`](pr-description.md), or an equivalent). The vendored
-hyper copy also carries patches 002–009 (see [`../series`](../series)), and
-production code uses Ferrum-only APIs from them (for example patch 004's
-`hyper::ext::Http2BodyWriteTimeout`). So:
+Retire only when an upstream hyper release provides ALL THREE capabilities that
+Ferrum Edge depends on from this patch:
 
-- **While any of patches 002–009 is still needed:** move
-  `end_hbone_connect_stream` in `src/proxy/hbone_proxy.rs` to the upstream API,
-  drop only this patch's hunks from `vendor/hyper-1.10.0-ferrum-patched/`, remove
-  it from `series`, and regenerate the remaining patch stack and the drift
-  manifest. Keep the `[patch.crates-io]` entries and the vendor copy.
+1. Resetting an upgraded HTTP/2 `CONNECT` stream with a chosen error code
+   (`reset_with_connect_error`, as in hyperium/hyper#4210, whose text is in
+   [`pr-description.md`](pr-description.md), or an equivalent), used by both
+   `end_hbone_connect_stream` in `src/proxy/hbone_proxy.rs` and
+   `TunnelIo::drop` in `src/proxy/service_waypoint_l7_proxy.rs`.
+2. A flow-control-aware `poll_flush` barrier on upgraded HTTP/2 streams
+   (`SendItem::Flush` + `TrackedCursor`) that waits until queued bytes advance
+   past `h2` flow control and fails if bytes are discarded or canceled before
+   acknowledgment, required by ServiceWaypoint L7 termination
+   (`src/proxy/service_waypoint_l7_proxy.rs`) so `TunnelIo::poll_flush` and
+   `ClientWriteStallIo` never clear pending output or release tunnel permits
+   early.
+3. Monotonic outbound byte-progress tracking (`Upgraded::send_progress()` /
+   `H2SendProgress::snapshot()`) updated when `h2` advances queued bytes past
+   flow control, required by `ClientWriteStallIo::new_with_progress`
+   (`src/proxy/client_write_stall.rs`) to refresh write-stall deadlines on
+   partial progress without extending them past the configured timeout.
+
+The vendored hyper copy also carries patches 002–009 (see
+[`../series`](../series)), and production code uses Ferrum-only APIs from them
+(for example patch 004's `hyper::ext::Http2BodyWriteTimeout`). So:
+
+- **While any of patches 002–009 is still needed:** migrate
+  `src/proxy/hbone_proxy.rs`, `src/proxy/service_waypoint_l7_proxy.rs`, and
+  `src/proxy/client_write_stall.rs` to the upstream reset, flush-barrier, and
+  send-progress APIs, drop only this patch's hunks from
+  `vendor/hyper-1.10.0-ferrum-patched/`, remove it from `series`, and
+  regenerate the remaining patch stack and the drift manifest. Keep the
+  `[patch.crates-io]` entries and the vendor copy.
 - **Only when every hyper patch has an adopted upstream replacement:**
 
-1. Move `end_hbone_connect_stream` in `src/proxy/hbone_proxy.rs` to the
-   upstream API.
+1. Migrate `src/proxy/hbone_proxy.rs`, `src/proxy/service_waypoint_l7_proxy.rs`,
+   and `src/proxy/client_write_stall.rs` to the upstream APIs.
 2. Remove the `hyper` line from `[patch.crates-io]` in `Cargo.toml`,
    `fuzz/Cargo.toml` and `tests/performance/mesh/Cargo.toml`.
 3. Restore the registry `source`/`checksum` lines in `Cargo.lock`,

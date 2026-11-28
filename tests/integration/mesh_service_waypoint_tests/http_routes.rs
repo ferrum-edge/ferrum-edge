@@ -1598,6 +1598,71 @@ fn target_index_classifies_hostname_backed_endpoints_and_handles_http_tcp_ambigu
         ServiceWaypointConnectMode::NotL7Target,
         "unambiguous TCP hostname stays on the L4 relay"
     );
+
+    // End-to-end materialization: a backendless TCP Service whose ClusterIP or
+    // host alias collides with a bound HTTP Service's backing endpoint at the
+    // TCP Service's declared port must turn that authority into Ambiguous.
+    let runtime = service_waypoint_runtime();
+    let (mut slice, _) = prepared_service_waypoint(&runtime);
+    let http_ip: IpAddr = "10.99.0.10".parse().expect("ip");
+    let tcp_only_ip: IpAddr = "10.99.0.20".parse().expect("ip");
+    let mut tcp_svc = slice
+        .services
+        .iter()
+        .find(|s| s.name == "reviews")
+        .expect("reviews service")
+        .clone();
+    tcp_svc.name = "tcp-shadow".to_string();
+    tcp_svc.cluster_ips = vec![http_ip.to_string(), tcp_only_ip.to_string()];
+    tcp_svc.ports = vec![ferrum_edge::modes::mesh::config::ServicePort {
+        name: Some("tcp".to_string()),
+        port: 8080,
+        target_port: Some(ferrum_edge::modes::mesh::config::ServiceTargetPort::Number(
+            8080,
+        )),
+        protocol: ferrum_edge::modes::mesh::config::AppProtocol::Tcp,
+    }];
+    tcp_svc.workloads.clear();
+    slice.services.push(tcp_svc);
+    slice.service_waypoint_bound_services.push(
+        ferrum_edge::modes::mesh::slice::MeshWaypointServiceRef {
+            namespace: WAYPOINT_NAMESPACE.to_string(),
+            name: "tcp-shadow".to_string(),
+        },
+    );
+    if let Some(wl) = slice
+        .workloads
+        .iter_mut()
+        .find(|w| w.service_name == "reviews")
+    {
+        wl.addresses.push(http_ip.to_string());
+        wl.addresses.push(host("tcp-shadow", WAYPOINT_NAMESPACE));
+    }
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+        .expect("slice with backendless colliding TCP Service materializes");
+    let routes =
+        ferrum_edge::modes::mesh::service_waypoint_l7::ServiceWaypointL7Routes::build(&prepared);
+    assert_eq!(
+        routes
+            .index()
+            .classify_authority(&http_ip.to_string(), 8080),
+        ServiceWaypointConnectMode::Ambiguous,
+        "backendless TCP Service ClusterIP colliding with HTTP backing endpoint must be Ambiguous"
+    );
+    assert_eq!(
+        routes
+            .index()
+            .classify_authority(&host("tcp-shadow", WAYPOINT_NAMESPACE), 8080),
+        ServiceWaypointConnectMode::Ambiguous,
+        "backendless TCP Service alias colliding with HTTP backing hostname must be Ambiguous"
+    );
+    assert_eq!(
+        routes
+            .index()
+            .classify_authority(&tcp_only_ip.to_string(), 8080),
+        ServiceWaypointConnectMode::NotL7Target,
+        "unambiguous TCP Service ClusterIP stays on L4 relay"
+    );
 }
 
 #[test]
