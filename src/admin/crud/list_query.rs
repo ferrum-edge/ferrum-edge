@@ -568,9 +568,12 @@ fn compute_cached_collection_revision<R: QueryableListResource>(
     hasher.update([role_memo_key(role)]);
     for item in items {
         let projection = super::response_body_for_role(item, role);
-        // serde_json orders object keys (no `preserve_order` feature), so the
-        // bytes are canonical for a given value.
-        let bytes = serde_json::to_vec(&projection).unwrap_or_default();
+        // Canonicalize object keys recursively before hashing: `serde_json`'s
+        // `preserve_order` feature is enabled transitively by `bson`, so plain
+        // `to_vec` would depend on `HashMap` iteration order (e.g. Upstream
+        // `source_labels` / `port_overrides`) across replicas.
+        let mut bytes = Vec::new();
+        let _ = crate::admin::preconditions::write_canonical_json_to(&projection, &mut bytes);
         hasher.update((bytes.len() as u64).to_be_bytes());
         hasher.update(&bytes);
     }
@@ -692,10 +695,31 @@ mod tests {
 
     #[tokio::test]
     async fn cached_list_sorts_canonically_by_id_independent_of_config_order() {
-        let mut cfg_ab = GatewayConfig::default();
-        cfg_ab.upstreams = vec![make_upstream("u-a"), make_upstream("u-b")];
-        let mut cfg_ba = GatewayConfig::default();
-        cfg_ba.upstreams = vec![make_upstream("u-b"), make_upstream("u-a")];
+        let mut u_a_1 = make_upstream("u-a");
+        u_a_1
+            .source_labels
+            .insert("k1".to_string(), "v1".to_string());
+        u_a_1
+            .source_labels
+            .insert("k2".to_string(), "v2".to_string());
+        let mut u_a_2 = u_a_1.clone();
+        u_a_2.source_labels.clear();
+        u_a_2
+            .source_labels
+            .insert("k2".to_string(), "v2".to_string());
+        u_a_2
+            .source_labels
+            .insert("k1".to_string(), "v1".to_string());
+        let u_b = make_upstream("u-b");
+
+        let cfg_ab = GatewayConfig {
+            upstreams: vec![u_a_1, u_b.clone()],
+            ..GatewayConfig::default()
+        };
+        let cfg_ba = GatewayConfig {
+            upstreams: vec![u_b, u_a_2],
+            ..GatewayConfig::default()
+        };
 
         let state_ab = make_test_admin_state(cfg_ab, None);
         let state_ba = make_test_admin_state(cfg_ba, None);
@@ -752,7 +776,6 @@ mod tests {
     fn cached_revision_is_role_scoped_for_redacted_secrets() {
         let ts = crate::time_compat::UtcTimestamp::now();
         let make_cfg = |secret: &str| {
-            let mut cfg = GatewayConfig::default();
             let mut pc: PluginConfig = serde_json::from_value(json!({
                 "id": "pc-auth",
                 "namespace": "ferrum",
@@ -766,32 +789,73 @@ mod tests {
             pc.scope = PluginScope::Global;
             pc.created_at = ts;
             pc.updated_at = ts;
-            cfg.plugin_configs.push(pc);
-            Arc::new(cfg)
+            let mut proxy: Proxy = serde_json::from_value(json!({
+                "id": "px-userinfo",
+                "namespace": "ferrum",
+                "name": format!("https://user:{secret}@upstream.example"),
+                "backend_host": "127.0.0.1",
+                "backend_port": 8080
+            }))
+            .unwrap();
+            proxy.normalize_fields();
+            proxy.created_at = ts;
+            proxy.updated_at = ts;
+            Arc::new(GatewayConfig {
+                plugin_configs: vec![pc],
+                proxies: vec![proxy],
+                ..GatewayConfig::default()
+            })
         };
         let cfg1 = make_cfg("secret-one-value");
         let cfg2 = make_cfg("secret-two-value");
 
-        // Viewer never observes redacted secret changes (no oracle).
+        // Alternating roles on the same Arc must keep distinct memo entries.
+        let pc_viewer_1 =
+            cached_collection_revision::<PluginConfig>(&cfg1, "ferrum", AdminRole::Viewer);
+        let pc_operator_1 =
+            cached_collection_revision::<PluginConfig>(&cfg1, "ferrum", AdminRole::Operator);
+        let pc_admin_1 =
+            cached_collection_revision::<PluginConfig>(&cfg1, "ferrum", AdminRole::Admin);
+        assert_ne!(pc_viewer_1, pc_operator_1);
+        assert_ne!(pc_operator_1, pc_admin_1);
+
+        // Both Viewer and Operator redact plugin-config secrets (no oracle).
         assert_eq!(
-            cached_collection_revision::<PluginConfig>(&cfg1, "ferrum", AdminRole::Viewer),
+            pc_viewer_1,
             cached_collection_revision::<PluginConfig>(&cfg2, "ferrum", AdminRole::Viewer)
         );
-        // Privileged roles observe secret changes even with unchanged updated_at.
+        assert_eq!(
+            pc_operator_1,
+            cached_collection_revision::<PluginConfig>(&cfg2, "ferrum", AdminRole::Operator)
+        );
+        // Admin observes plugin-config secret changes even with unchanged updated_at.
         assert_ne!(
-            cached_collection_revision::<PluginConfig>(&cfg1, "ferrum", AdminRole::Admin),
+            pc_admin_1,
             cached_collection_revision::<PluginConfig>(&cfg2, "ferrum", AdminRole::Admin)
         );
+
+        // Proxy URL userinfo is redacted for Viewer, but visible to Operator and Admin.
+        let px_viewer_1 = cached_collection_revision::<Proxy>(&cfg1, "ferrum", AdminRole::Viewer);
+        let px_operator_1 =
+            cached_collection_revision::<Proxy>(&cfg1, "ferrum", AdminRole::Operator);
+        let px_admin_1 = cached_collection_revision::<Proxy>(&cfg1, "ferrum", AdminRole::Admin);
+        assert_eq!(
+            px_viewer_1,
+            cached_collection_revision::<Proxy>(&cfg2, "ferrum", AdminRole::Viewer)
+        );
         assert_ne!(
-            cached_collection_revision::<PluginConfig>(&cfg1, "ferrum", AdminRole::Operator),
-            cached_collection_revision::<PluginConfig>(&cfg2, "ferrum", AdminRole::Operator)
+            px_operator_1,
+            cached_collection_revision::<Proxy>(&cfg2, "ferrum", AdminRole::Operator)
+        );
+        assert_ne!(
+            px_admin_1,
+            cached_collection_revision::<Proxy>(&cfg2, "ferrum", AdminRole::Admin)
         );
     }
 
     #[tokio::test]
     async fn cached_applies_to_proxy_checks_if_revision_before_miss_and_returns_503_on_db_fallback()
     {
-        let mut cfg = GatewayConfig::default();
         let mut p: Proxy = serde_json::from_value(json!({
             "id": "px-1",
             "namespace": "ferrum",
@@ -801,7 +865,10 @@ mod tests {
         }))
         .unwrap();
         p.normalize_fields();
-        cfg.proxies.push(p);
+        let cfg = GatewayConfig {
+            proxies: vec![p],
+            ..GatewayConfig::default()
+        };
         let state = make_test_admin_state(cfg.clone(), None);
         let pagination = PaginationParams::default();
 

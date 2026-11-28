@@ -7474,10 +7474,7 @@ paths:
         the next page to get `409` instead of a page from a changed collection.
         See `docs/admin_api.md` ("List search, bulk ids and revisions").
 
-        `applies_to_proxy=<id>` returns the plugin configs the data plane's
-        plugin cache applies to that proxy: enabled `global` configs that no
-        attached scoped config of the same plugin shadows, plus the enabled
-        `applies_to_proxy` narrows the list to the effective plugin configs of
+        `applies_to_proxy=<id>` narrows the list to the effective plugin configs of
         one proxy **within the proxy's namespace**: every enabled `global`
         config in that namespace not shadowed by an attached scoped config of
         the same plugin, plus the enabled `proxy`-scoped and `proxy_group`
@@ -7487,9 +7484,11 @@ paths:
         tenant namespace) are not exposed across the `X-Ferrum-Namespace`
         authorization boundary. It is computed by the plugin cache's own
         scope rule (`plugin_cache::plugin_configs_applied_to_proxy`), ordered by
-        id, and combines with `q`, `ids` and `proxy_id` (all ANDed). An unknown
-        proxy id answers `404` (or `503` when the database read fell back to a
-        cached snapshot and absence is uncertain).
+        id, and combines with `q`, `ids` and `proxy_id` (all ANDed). When
+        `if_revision` is supplied, a stale revision answers `409` before
+        checking whether the target proxy exists; otherwise an unknown proxy id
+        answers `404` (or `503` when the database read fell back to a cached
+        snapshot and absence is uncertain).
       tags: [Plugins]
       parameters:
         - $ref: "#/components/parameters/PaginationOffset"
@@ -10005,9 +10004,11 @@ components:
         The value is a literal (no wildcard or regex syntax) and is not
         trimmed. An empty value means no search. More than 256 UTF-8 bytes, a
         control character, or a repeated `q` is `400`. `pagination.total`
-        counts the matches. For a `viewer` token, proxy and upstream `name`
-        values containing `@` never match (their URL userinfo is withheld from
-        that role).
+        counts the matches. For a `viewer` token, proxy `name` or `listen_path`
+        values containing `@`, any proxy whose `hosts` list contains an `@`
+        entry (excluding the whole `hosts` field from search), and upstream
+        `name` values containing `@` never match (their URL userinfo is
+        withheld from that role).
     ListIds:
       name: ids
       in: query
@@ -10017,8 +10018,10 @@ components:
       description: |
         Comma-separated resource ids (at most 100) to resolve in one request.
         Ids that do not exist in the namespace are simply absent from `data`.
-        An empty value or element, a duplicate id, more than 100 ids, an id
-        that breaks the resource-id rules, or a repeated `ids` is `400`.
+        Accepts write-admitted resource ids as well as system/mesh-generated
+        read-side ids (1 to 254 ASCII `[A-Za-z0-9._:-]` characters without
+        `..`). An empty value or element, a duplicate id, more than 100 ids, an
+        id that violates that grammar, or a repeated `ids` is `400`.
         Combines with `q` and the other filters (ANDed); results are
         paginated like any list.
     ListIfRevision:
@@ -10283,19 +10286,23 @@ components:
               - $ref: "#/components/schemas/DeploymentMutationAcknowledgement"
     CollectionRevisionConflict:
       description: >-
-        `if_revision` no longer equals the collection revision: a create,
-        update or delete committed in the listed collection (for
-        `applies_to_proxy`, in plugin configs or proxies) of this namespace
-        since that revision was issued. Restart the walk from `revision`.
+        `if_revision` no longer equals the collection revision — for example, a
+        create, update or delete committed in the listed collection (for
+        `applies_to_proxy`, in plugin configs or proxies) of this namespace,
+        change-log compaction advanced the baseline, or the serving source
+        changed between database and cached fallback since that revision was
+        issued. Restart the walk from `revision`.
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/CollectionRevisionConflictBody"
     ListServiceUnavailable:
       description: >-
-        No database and no cached config are available, or the collection
-        changed on every one of five consecutive attempts to read a page
-        consistent with a single revision (retry the request).
+        No database and no cached config are available, the collection changed
+        on every one of five consecutive attempts to read a page consistent
+        with a single revision (retry the request), or a database-outage cached
+        fallback could not confirm absence of the target proxy for
+        `applies_to_proxy`.
       content:
         application/json:
           schema:
