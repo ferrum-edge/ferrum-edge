@@ -380,6 +380,13 @@ where
                 }
             }
             let cap = me.h2_tx.capacity();
+            if cap == 0 {
+                // A concurrent `SETTINGS_INITIAL_WINDOW_SIZE` decrease can
+                // revoke capacity between `poll_capacity` and this snapshot;
+                // loop back to reserve/poll instead of queuing an empty DATA
+                // frame without advancing `pending_chunk`.
+                continue;
+            }
             if cap >= remaining {
                 let cursor = me.pending_chunk.take().expect("pending_chunk present");
                 let tracked = TrackedCursor::new(cursor, Arc::clone(me.progress));

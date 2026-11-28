@@ -1,5 +1,5 @@
 diff --git a/src/common/io/rewind.rs b/src/common/io/rewind.rs
-index b692f43..533a85a 100644
+index b692f438ee..533a85a074 100644
 --- a/src/common/io/rewind.rs
 +++ b/src/common/io/rewind.rs
 @@ -47,9 +47,10 @@ impl<T> Rewind<T> {
@@ -17,7 +17,7 @@ index b692f43..533a85a 100644
  
  impl<T> Read for Rewind<T>
 diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
-index f3159cf..e858d26 100644
+index f3159cf96c..e858d26f18 100644
 --- a/src/proto/h2/mod.rs
 +++ b/src/proto/h2/mod.rs
 @@ -1,6 +1,6 @@
@@ -38,7 +38,7 @@ index f3159cf..e858d26 100644
  }
  
 diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
-index 80a110b..a4d3383 100644
+index 80a110b5c2..fc50cbf25d 100644
 --- a/src/proto/h2/upgrade.rs
 +++ b/src/proto/h2/upgrade.rs
 @@ -1,7 +1,9 @@
@@ -305,7 +305,7 @@ index 80a110b..a4d3383 100644
 +                    return Poll::Ready(Ok(()));
 +                }
 +            }
-+
+ 
 +            // Acknowledge a flush barrier only after every previously handed-off
 +            // chunk has been advanced past h2 flow control (so a peer shrinking
 +            // SETTINGS_INITIAL_WINDOW_SIZE mid-flush keeps flush pending). If
@@ -381,7 +381,7 @@ index 80a110b..a4d3383 100644
 +                    }
 +                }
 +            }
- 
++
 +            // Wait for actual flow-control capacity before handing bytes to
 +            // `h2`, and never send more than `capacity()`. When the peer stops
 +            // granting window, `pending_chunk` holds the single chunk and `rx`
@@ -404,7 +404,7 @@ index 80a110b..a4d3383 100644
                      match me.h2_tx.poll_capacity(cx) {
                          Poll::Ready(Some(Ok(0))) => {}
                          Poll::Ready(Some(Ok(_))) => break,
-@@ -95,39 +375,25 @@ where
+@@ -95,39 +375,32 @@ where
                                  "send stream capacity unexpectedly closed",
                              )));
                          }
@@ -425,7 +425,14 @@ index 80a110b..a4d3383 100644
 -                    return Poll::Ready(Err(crate::Error::new_body_write(err)))
 -                }
 -                Poll::Pending => (),
--            }
++            let cap = me.h2_tx.capacity();
++            if cap == 0 {
++                // A concurrent `SETTINGS_INITIAL_WINDOW_SIZE` decrease can
++                // revoke capacity between `poll_capacity` and this snapshot;
++                // loop back to reserve/poll instead of queuing an empty DATA
++                // frame without advancing `pending_chunk`.
++                continue;
+             }
 -
 -            match me.rx.as_mut().poll_next(cx) {
 -                Poll::Ready(Some(cursor)) => {
@@ -442,7 +449,6 @@ index 80a110b..a4d3383 100644
 -                Poll::Pending => {
 -                    return Poll::Pending;
 -                }
-+            let cap = me.h2_tx.capacity();
 +            if cap >= remaining {
 +                let cursor = me.pending_chunk.take().expect("pending_chunk present");
 +                let tracked = TrackedCursor::new(cursor, Arc::clone(me.progress));
@@ -460,7 +466,7 @@ index 80a110b..a4d3383 100644
              }
          }
      }
-@@ -155,6 +421,28 @@ where
+@@ -155,6 +428,28 @@ where
  
  // ===== impl H2Upgraded =====
  
@@ -489,7 +495,7 @@ index 80a110b..a4d3383 100644
  impl Read for H2Upgraded {
      fn poll_read(
          mut self: Pin<&mut Self>,
-@@ -219,8 +507,12 @@ impl Write for H2Upgraded {
+@@ -219,8 +514,12 @@ impl Write for H2Upgraded {
          }
  
          let n = buf.len();
@@ -504,7 +510,7 @@ index 80a110b..a4d3383 100644
              Err(_task_dropped) => {
                  // if the task dropped, check if there was an error
                  // otherwise i guess its a broken pipe
-@@ -239,14 +531,61 @@ impl Write for H2Upgraded {
+@@ -239,14 +538,61 @@ impl Write for H2Upgraded {
          mut self: Pin<&mut Self>,
          cx: &mut Context<'_>,
      ) -> Poll<Result<(), std::io::Error>> {
@@ -572,7 +578,7 @@ index 80a110b..a4d3383 100644
                      Poll::Pending => Poll::Pending,
                  }
              }
-@@ -279,3 +618,543 @@ fn h2_to_io_error(e: h2::Error) -> std::io::Error {
+@@ -279,3 +625,543 @@ fn h2_to_io_error(e: h2::Error) -> std::io::Error {
          std::io::Error::new(std::io::ErrorKind::Other, e)
      }
  }
@@ -1117,7 +1123,7 @@ index 80a110b..a4d3383 100644
 +    }
 +}
 diff --git a/src/upgrade.rs b/src/upgrade.rs
-index 352ed5e..b69b1ca 100644
+index 352ed5e1c7..b69b1caf75 100644
 --- a/src/upgrade.rs
 +++ b/src/upgrade.rs
 @@ -131,6 +131,9 @@ pub(super) fn pending() -> (Pending, OnUpgrade) {

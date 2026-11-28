@@ -668,12 +668,28 @@ impl ServiceWaypointL7Routes {
                 .map(|host| canonical_host(host))
                 .filter(|host| !host.is_empty())
                 .collect();
+            // Reserve every explicit `(host, path_key)` pair declared across
+            // the partition's carried routes before alias expansion so
+            // expanding one carried route across unclaimed Service aliases can
+            // never shadow another carried route's explicit host at the same
+            // path.
+            let mut explicit_host_paths: BTreeSet<(String, &str)> = BTreeSet::new();
+            for route in &carried_routes {
+                let path_key = route.listen_path.as_deref().unwrap_or("/");
+                for host in &route.hosts {
+                    let host = canonical_host(host);
+                    if !host.is_empty() {
+                        explicit_host_paths.insert((host, path_key));
+                    }
+                }
+            }
             let carried_router = (!carried_routes.is_empty()).then(|| {
                 let carried_config = GatewayConfig {
                     proxies: carried_routes
                         .iter()
                         .map(|route| {
                             let mut cloned = route.as_ref().clone();
+                            let path_key = route.listen_path.as_deref().unwrap_or("/");
                             let names_this_service = cloned
                                 .hosts
                                 .iter()
@@ -685,7 +701,9 @@ impl ServiceWaypointL7Routes {
                                     .map(|host| canonical_host(host))
                                     .collect();
                                 for alias in &service_aliases {
-                                    if seen.insert(alias.clone()) {
+                                    if !explicit_host_paths.contains(&(alias.clone(), path_key))
+                                        && seen.insert(alias.clone())
+                                    {
                                         cloned.hosts.push(alias.clone());
                                     }
                                 }
@@ -766,5 +784,93 @@ impl ServiceWaypointL7Routes {
             l7_http_ports,
             virtual_service_route_count: routes.len(),
         }
+    }
+}
+
+#[cfg(test)]
+mod alias_expansion_tests {
+    use super::*;
+    use crate::modes::mesh::config::MeshConfig;
+
+    #[test]
+    fn alias_expansion_does_not_shadow_explicit_carried_route_host() {
+        let target = ServiceWaypointL7Target {
+            namespace: "shop".to_string(),
+            service: "reviews".to_string(),
+            service_port: 9080,
+        };
+        let short_proxy: Proxy = serde_json::from_value(serde_json::json!({
+            "id": "istio-vs-shop-short-0",
+            "namespace": "shop",
+            "hosts": ["reviews"],
+            "listen_path": "/api",
+            "backends": ["http://127.0.0.1:9081"]
+        }))
+        .expect("short host proxy");
+        let fqdn_proxy: Proxy = serde_json::from_value(serde_json::json!({
+            "id": "istio-vs-shop-fqdn-0",
+            "namespace": "shop",
+            "hosts": ["reviews.shop.svc.cluster.local"],
+            "listen_path": "/api",
+            "backends": ["http://127.0.0.1:9082"]
+        }))
+        .expect("fqdn host proxy");
+        let hosts = vec![
+            "reviews".to_string(),
+            "reviews.shop".to_string(),
+            "reviews.shop.svc".to_string(),
+            "reviews.shop.svc.cluster.local".to_string(),
+        ];
+        let mut mesh = MeshConfig::default();
+        mesh.service_waypoint_l7_bindings
+            .push(ServiceWaypointL7Binding {
+                target: target.clone(),
+                route_id: None,
+                upstream_id: None,
+                hosts: hosts.clone(),
+                service_addresses: Vec::new(),
+                backing_endpoints: Vec::new(),
+                backing_host_endpoints: Vec::new(),
+            });
+        mesh.service_waypoint_l7_inventory
+            .bound_services
+            .push(ServiceWaypointBoundService {
+                namespace: "shop".to_string(),
+                service: "reviews".to_string(),
+                hosts,
+            });
+        for route_id in ["istio-vs-shop-short-0", "istio-vs-shop-fqdn-0"] {
+            mesh.service_waypoint_l7_inventory.route_attachments.push(
+                ServiceWaypointRouteAttachment {
+                    route_namespace: "shop".to_string(),
+                    route_id: route_id.to_string(),
+                    service_namespace: "shop".to_string(),
+                    service_name: "reviews".to_string(),
+                },
+            );
+        }
+        let config = GatewayConfig {
+            mesh: Some(Box::new(mesh)),
+            proxies: vec![short_proxy, fqdn_proxy],
+            ..GatewayConfig::default()
+        };
+
+        let routes = ServiceWaypointL7Routes::build(&config);
+        let partition = routes.partition(&target).expect("service partition");
+
+        let short_match = partition
+            .resolve("reviews", "/api")
+            .expect("explicit short host resolves");
+        assert_eq!(short_match.proxy.id, "istio-vs-shop-short-0");
+
+        let fqdn_match = partition
+            .resolve("reviews.shop.svc.cluster.local", "/api")
+            .expect("explicit fqdn host resolves without being shadowed");
+        assert_eq!(fqdn_match.proxy.id, "istio-vs-shop-fqdn-0");
+
+        let alias_match = partition
+            .resolve("reviews.shop.svc", "/api")
+            .expect("unclaimed service alias still expands");
+        assert_eq!(alias_match.proxy.id, "istio-vs-shop-short-0");
     }
 }

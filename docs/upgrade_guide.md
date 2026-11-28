@@ -659,9 +659,11 @@ mirrors, exactly as on a NodeWaypoint.
   whole configuration); a refused host keeps its Service route when one exists.
 - Carried traffic shares the destination's DestinationRule `http2MaxRequests`
   and `http1MaxPendingRequests` budgets with plain Service traffic.
-- Destination AuthorizationPolicy and RequestAuthentication still apply at the
-  destination Sidecar (and per-branch on NodeWaypoint and ServiceWaypoint).
-  Carried VirtualService routes are never served on any inbound mesh listener,
+- Destination AuthorizationPolicy applies at the destination Sidecar (and
+  per-branch on NodeWaypoint and ServiceWaypoint), while RequestAuthentication
+  validates the shared policy set before dispatch (routes whose destinations
+  carry disagreeing RequestAuthentication sets are refused). Carried
+  VirtualService routes are never served on any inbound mesh listener,
   NodeWaypoint included.
 - VirtualService status `status.ferrum.translation.mesh_http_routes` was
   introduced as `sidecar_and_node_waypoint` in #7423 and reports
