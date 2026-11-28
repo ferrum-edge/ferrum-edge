@@ -222,9 +222,9 @@ impl<B> Drop for QueuedBuf<B> {
 }
 
 /// FERRUM PATCH 008: check whether response DATA already queued in `h2` is
-/// stalled on a closed inner flow-control window (`assigned == 0`) with zero
-/// byte advancement for the full `write_timeout` bound.
-fn poll_queued_write_timeout<B>(
+/// stalled on a closed inner flow-control window (`assigned_send_window == 0`)
+/// with zero byte advancement for the full `write_timeout` bound.
+fn poll_queued_write_timeout<B: Buf>(
     body_tx: &mut SendStream<SendBuf<B>>,
     write_timeout: &mut WriteTimeout,
     progress: &QueuedSendProgress,
@@ -236,8 +236,7 @@ fn poll_queued_write_timeout<B>(
         *last_advanced = cur_advanced;
         write_timeout.progressed();
     }
-    let (_capacity, assigned) = body_tx.capacity_and_assigned();
-    if assigned > 0 {
+    if body_tx.assigned_send_window() > 0 {
         write_timeout.progressed();
         write_timeout.keep_awake(cx);
         return false;
@@ -248,6 +247,11 @@ fn poll_queued_write_timeout<B>(
             *last_advanced = recheck;
             write_timeout.progressed();
             return write_timeout.poll_stalled(cx);
+        }
+        if body_tx.assigned_send_window() > 0 {
+            write_timeout.progressed();
+            write_timeout.keep_awake(cx);
+            return false;
         }
         return true;
     }
@@ -356,12 +360,20 @@ trait CapacityAndAssigned {
     // Unused when the inherent method exists, which is the point.
     #[allow(dead_code)]
     fn capacity_and_assigned(&self) -> (usize, usize);
+
+    // Unused when the inherent method exists on vendored h2 (h2 patch 003).
+    #[allow(dead_code)]
+    fn assigned_send_window(&self) -> usize;
 }
 
 impl<B: Buf> CapacityAndAssigned for SendStream<B> {
     fn capacity_and_assigned(&self) -> (usize, usize) {
         let capacity = self.capacity();
         (capacity, capacity)
+    }
+
+    fn assigned_send_window(&self) -> usize {
+        self.capacity()
     }
 }
 

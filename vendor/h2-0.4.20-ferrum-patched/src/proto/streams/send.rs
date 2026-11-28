@@ -422,6 +422,14 @@ impl Send {
         )
     }
 
+    // FERRUM PATCH 003: total flow-control window currently assigned to this
+    // stream (including window covering already-buffered DATA). Zero while
+    // DATA is buffered means queued DATA is blocked by flow control rather
+    // than transport backpressure.
+    pub fn assigned_send_window(&self, stream: &mut store::Ptr) -> WindowSize {
+        stream.send_flow.available().as_size()
+    }
+
     pub fn poll_reset(
         &self,
         cx: &Context,

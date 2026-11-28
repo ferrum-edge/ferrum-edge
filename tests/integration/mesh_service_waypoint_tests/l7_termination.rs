@@ -3424,7 +3424,7 @@ async fn stalled_inner_h2_stream_resets_only_that_stream_and_preserves_healthy_s
     .await;
     let authority = format!("{}:{SERVICE_PORT}", host("reviews"));
     let tunnel = waypoint.tunnel(&authority, &[]).await;
-    let (mut client, conn) = h2::client::Builder::new()
+    let (client, conn) = h2::client::Builder::new()
         .initial_window_size(65_535)
         .initial_connection_window_size(1024 * 1024)
         .handshake::<_, Bytes>(tunnel)

@@ -51,6 +51,11 @@ changes no state:
   and `Send::capacity_and_assigned` (`src/proto/streams/send.rs`), which
   evaluate the existing `Stream::capacity` with and without the buffer
   limit.
+- `SendStream::assigned_send_window()` (`src/share.rs`) returns the total
+  flow-control window currently assigned to the stream (`send_flow.available()`),
+  including window covering already-buffered DATA. Hyper patch 008 reads this
+  to distinguish queued DATA waiting on transport backpressure (positive
+  assigned window) from queued DATA genuinely blocked on flow control (zero).
 
 `capacity()`, `reserve_capacity()`, `poll_capacity()`, flow control and
 framing are unchanged.
