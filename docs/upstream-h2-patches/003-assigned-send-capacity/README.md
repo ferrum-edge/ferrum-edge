@@ -58,12 +58,14 @@ and two lock-atomic conditional reset helpers on `SendStream`:
   flow control), `buffered_send_data` drops to zero even if the codec chains
   the frame under transport backpressure. Hyper patch 008 reads this snapshot
   to time queued DATA only when `buffered_send_data > 0 && assigned_send_window == 0`.
-- `SendStream::reset_if_no_capacity(reason, require_zero_assigned)` and
-  `SendStream::reset_if_queued_stalled(reason)` (`src/share.rs`,
-  `src/proto/streams/streams.rs`) perform the final flow-control stall check
-  and `send_reset(reason)` under a single acquisition of the streams lock, so
-  a concurrent `WINDOW_UPDATE` or frame pop can never lose to a response write
-  timeout between checking capacity and issuing `RST_STREAM`.
+- `SendStream::reset_if_no_capacity(reason, require_zero_assigned, expected_buffered, before_reset)`
+  and `SendStream::reset_if_queued_stalled(reason, expected_buffered)`
+  (`src/share.rs`, `src/proto/streams/streams.rs`) perform the final
+  flow-control stall check (including total assigned window covering queued
+  DATA and queued-byte progress), run `before_reset` so client timeout signals
+  are published before waking response tasks, and issue `send_reset(reason)`
+  under a single acquisition of the streams lock, so a concurrent
+  `WINDOW_UPDATE` or partial drain can never lose to a write timeout.
 
 `capacity()`, `reserve_capacity()`, `poll_capacity()`, flow control and
 framing are unchanged.
@@ -94,9 +96,11 @@ window-aware path.
 
 ## Retirement
 
-Retire together with Hyper patch 005, or earlier when an h2 release exposes the
-assigned send window (or Hyper stops splitting chunks at send capacity). Then
-remove this lifecycle entry and patch document and regenerate
-`vendor/VENDOR_INTEGRITY.sha256`. Against stock h2, Hyper patch 005 falls back
-to `capacity()` and splits as it did before this patch, so retiring this patch
-alone costs throughput, not correctness.
+Co-retire with Hyper patches 005 and 008, or earlier when an h2 release exposes
+equivalent assigned-window, flow-controlled queue state, and lock-atomic
+stall-reset semantics (or Hyper adopts an equivalent timeout and coalescing
+implementation). Then remove this lifecycle entry and patch document and
+regenerate `vendor/VENDOR_INTEGRITY.sha256`. Retiring this patch alone is not
+a throughput-only change: Hyper patch 008 relies on `queued_send_state()`,
+`reset_if_no_capacity()`, and `reset_if_queued_stalled()` for timeout
+correctness and race-free stream resets.

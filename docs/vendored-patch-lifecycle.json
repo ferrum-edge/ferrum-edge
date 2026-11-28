@@ -1126,7 +1126,7 @@
       "docs_path": "docs/upstream-h2-patches/003-assigned-send-capacity/",
       "owner": "Ferrum Edge maintainers",
       "owner_github": null,
-      "reason": "SendStream::capacity() is capped by the per-stream send buffer as well as the window, so Hyper patch 005 could not tell a short peer window from a full send buffer and split every chunk larger than the buffer. A 1 MiB backend response chunk against the 400 KiB default buffer then stalled the frontend response pipe mid-chunk. The read-only capacity_and_assigned() accessor, which reads both values under one lock, lets the pipe split only when the window is short.",
+      "reason": "SendStream::capacity() is capped by the per-stream send buffer as well as the window, so Hyper patch 005 could not tell a short peer window from a full send buffer and split every chunk larger than the buffer. Hyper patch 008 also needs atomic (buffered_send_data, assigned_send_window) snapshots and lock-atomic conditional resets (reset_if_no_capacity, reset_if_queued_stalled) so response write timeouts distinguish flow-control stalls from codec transport backpressure and never race a concurrent WINDOW_UPDATE or partial drain.",
       "upstream": {
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/h2",
@@ -1136,7 +1136,7 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "Retire with Hyper patch 005, or earlier when an h2 release exposes the assigned send window (or Hyper stops splitting chunks at send capacity). Retiring it alone falls Hyper patch 005 back to splitting at capacity(), a throughput cost, not a correctness one.",
+        "trigger": "Co-retire with Hyper patches 005 and 008, or earlier when an h2 release exposes equivalent assigned-window, flow-controlled queue state, and lock-atomic stall-reset semantics (or Hyper adopts equivalent timeout and coalescing behavior). Hyper patch 008 relies on these APIs for timeout correctness, not only throughput.",
         "co_retirement_group": null,
         "compatible_release_test": {
           "status": "not_started",

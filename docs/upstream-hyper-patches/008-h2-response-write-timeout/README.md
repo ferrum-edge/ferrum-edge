@@ -94,10 +94,13 @@ bounds the same pipe on the client side.
   headers are sent, rather than serving a body nothing bounds. Bodiless
   responses are unaffected.
 
-Time the pipe spends waiting on the response body itself (a slow backend, an
-SSE stream between events) never counts: the timer runs only while a chunk is
-ready. Patch 004's lazy timer behavior carries over unchanged. A stall only
-records its start, and the single sleep is re-armed at most once per bound.
+Time the pipe spends waiting on an idle response body with no DATA sitting in
+`h2`'s flow-controlled `pending_send` queue (a slow backend, an SSE stream
+between events) never counts: the timer runs only while a ready chunk is held
+by the pipe or queued DATA remains in `pending_send` with zero assigned
+flow-control window. Patch 004's lazy timer behavior carries over unchanged. A
+stall only records its start, and the single sleep is re-armed at most once per
+bound.
 
 ### Gateway wiring
 

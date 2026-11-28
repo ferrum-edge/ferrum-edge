@@ -288,21 +288,26 @@ fn poll_queued_write_timeout<B: Buf>(
                 return QueuedWritePoll::Waiting;
             }
         }
-        // Atomically recheck `buffered > 0 && assigned == 0` and issue
-        // `RST_STREAM(CANCEL)` under the `h2` streams lock so a concurrent
-        // `WINDOW_UPDATE` or frame pop can never lose to the timeout.
-        if body_tx.reset_if_queued_stalled(h2::Reason::CANCEL) {
+        // Atomically recheck `buffered >= *last_buffered && buffered > 0 && assigned == 0`
+        // and issue `RST_STREAM(CANCEL)` under the `h2` streams lock so a
+        // concurrent `WINDOW_UPDATE` or partial drain can never lose to the
+        // timeout.
+        if body_tx.reset_if_queued_stalled(h2::Reason::CANCEL, *last_buffered) {
             return QueuedWritePoll::TimedOut;
         }
         let after_adv = progress.advanced.load(Ordering::Acquire);
-        let (after_buffered, _) = body_tx.queued_send_state();
+        let (after_buffered, after_assigned) = body_tx.queued_send_state();
         *last_advanced = after_adv;
         *last_buffered = after_buffered;
         write_timeout.progressed();
         if after_buffered == 0 {
             return QueuedWritePoll::Drained;
         }
-        write_timeout.keep_awake(cx);
+        if after_assigned > 0 {
+            write_timeout.keep_awake(cx);
+        } else {
+            let _ = write_timeout.poll_stalled(cx);
+        }
         return QueuedWritePoll::Waiting;
     }
     QueuedWritePoll::Waiting
@@ -417,11 +422,17 @@ trait CapacityAndAssigned {
 
     // Unused when the inherent method exists on vendored h2 (h2 patch 003).
     #[allow(dead_code)]
-    fn reset_if_no_capacity(&mut self, reason: h2::Reason, require_zero_assigned: bool) -> bool;
+    fn reset_if_no_capacity(
+        &mut self,
+        reason: h2::Reason,
+        require_zero_assigned: bool,
+        expected_buffered: Option<usize>,
+        before_reset: impl FnOnce(),
+    ) -> bool;
 
     // Unused when the inherent method exists on vendored h2 (h2 patch 003).
     #[allow(dead_code)]
-    fn reset_if_queued_stalled(&mut self, reason: h2::Reason) -> bool;
+    fn reset_if_queued_stalled(&mut self, reason: h2::Reason, expected_buffered: usize) -> bool;
 }
 
 impl<B: Buf> CapacityAndAssigned for SendStream<B> {
@@ -434,15 +445,22 @@ impl<B: Buf> CapacityAndAssigned for SendStream<B> {
         (usize::MAX, self.capacity())
     }
 
-    fn reset_if_no_capacity(&mut self, reason: h2::Reason, _require_zero_assigned: bool) -> bool {
+    fn reset_if_no_capacity(
+        &mut self,
+        reason: h2::Reason,
+        _require_zero_assigned: bool,
+        _expected_buffered: Option<usize>,
+        before_reset: impl FnOnce(),
+    ) -> bool {
         if self.capacity() > 0 {
             return false;
         }
+        before_reset();
         self.send_reset(reason);
         true
     }
 
-    fn reset_if_queued_stalled(&mut self, reason: h2::Reason) -> bool {
+    fn reset_if_queued_stalled(&mut self, reason: h2::Reason, _expected_buffered: usize) -> bool {
         if self.capacity() > 0 {
             return false;
         }
@@ -805,27 +823,52 @@ where
                                                     }
                                                 }
                                             }
-                                            // Atomically check send capacity
-                                            // (and assigned window for server
-                                            // response pipes) and issue
-                                            // `RST_STREAM(CANCEL)` under the
-                                            // `h2` streams lock so a renewed
-                                            // window can never lose to the
-                                            // timeout.
+                                            // Atomically check send capacity,
+                                            // total assigned window (for server
+                                            // response pipes), and queued-byte
+                                            // progress under the `h2` streams
+                                            // lock; publish any client timeout
+                                            // signal BEFORE `send_reset` wakes
+                                            // the response task.
                                             let require_zero_assigned =
                                                 !write_timeout.times_buffered_bytes();
+                                            let expected_buffered =
+                                                me.queued.as_ref().map(|(_, _, lb)| *lb);
+                                            let signal_ref = write_timeout.signal.as_ref();
                                             if !me.body_tx.reset_if_no_capacity(
                                                 h2::Reason::CANCEL,
                                                 require_zero_assigned,
+                                                expected_buffered,
+                                                || {
+                                                    if let Some(signal) = signal_ref {
+                                                        signal.mark_expired();
+                                                    }
+                                                },
                                             ) {
                                                 (capacity, assigned) =
                                                     me.body_tx.capacity_and_assigned();
+                                                let (after_buffered, after_total_assigned) =
+                                                    me.body_tx.queued_send_state();
+                                                if let Some((
+                                                    progress,
+                                                    last_advanced,
+                                                    last_buffered,
+                                                )) = me.queued.as_mut()
+                                                {
+                                                    *last_advanced =
+                                                        progress.advanced.load(Ordering::Acquire);
+                                                    *last_buffered = after_buffered;
+                                                }
                                                 write_timeout.progressed();
                                                 if capacity > 0 {
                                                     continue;
                                                 }
-                                                if require_zero_assigned && assigned > 0 {
+                                                if require_zero_assigned
+                                                    && (assigned > 0 || after_total_assigned > 0)
+                                                {
                                                     write_timeout.keep_awake(cx);
+                                                } else {
+                                                    let _ = write_timeout.poll_stalled(cx);
                                                 }
                                                 *me.pending_data = Some((chunk, is_eos));
                                                 return Poll::Pending;
@@ -834,10 +877,7 @@ where
                                             // FERRUM PATCH 008: only a client
                                             // request carries a signal.
                                             let message = match write_timeout.signal.as_ref() {
-                                                Some(signal) => {
-                                                    signal.mark_expired();
-                                                    "HTTP/2 request body write timed out"
-                                                }
+                                                Some(_) => "HTTP/2 request body write timed out",
                                                 None => "HTTP/2 response body write timed out",
                                             };
                                             return Poll::Ready(Err(crate::Error::new_body_write(
