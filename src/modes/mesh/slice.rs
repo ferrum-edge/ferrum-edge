@@ -3354,6 +3354,7 @@ fn target_refs_attach_to_waypoint_services(
 /// [`MeshSlice::service_waypoint_bound_services`], which stays empty unless
 /// this exact waypoint identity has a matching binding that claims service
 /// traffic (`waypoint_for=service` or `all`; issue #4251).
+#[allow(clippy::too_many_arguments)]
 fn narrow_for_service_waypoint(
     waypoint_name: &str,
     waypoint_namespace: &str,

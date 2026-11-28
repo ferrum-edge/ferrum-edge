@@ -1380,7 +1380,11 @@ fn router_builds_the_target_index_and_per_bound_service_partitions() {
 
     let partition = routes.partition(&reviews).expect("reviews partition");
     assert_eq!(
-        partition.default_route.id,
+        partition
+            .default_route
+            .as_ref()
+            .expect("reviews default route")
+            .id,
         service_waypoint_l7_route_id(WAYPOINT_NAMESPACE, "reviews", 8080)
     );
     let carried: Vec<&str> = partition
@@ -1441,8 +1445,16 @@ fn target_index_refuses_an_ambiguous_backing_endpoint() {
             service: service.to_string(),
             service_port: 8080,
         },
-        route_id: service_waypoint_l7_route_id(WAYPOINT_NAMESPACE, service, 8080),
-        upstream_id: service_waypoint_l7_upstream_id(WAYPOINT_NAMESPACE, service, 8080),
+        route_id: Some(service_waypoint_l7_route_id(
+            WAYPOINT_NAMESPACE,
+            service,
+            8080,
+        )),
+        upstream_id: Some(service_waypoint_l7_upstream_id(
+            WAYPOINT_NAMESPACE,
+            service,
+            8080,
+        )),
         hosts: vec![host(service, WAYPOINT_NAMESPACE)],
         service_addresses: Vec::new(),
         backing_endpoints: vec![(address, 8080)],
@@ -2238,8 +2250,12 @@ mod admin_endpoint {
         .expect("the ServiceWaypoint generation is accepted by the proxy runtime");
         let live = proxy_state.router_cache.service_waypoint_l7_routes();
         assert!(
-            live.partitions()
-                .all(|partition| is_service_waypoint_l7_route_id(&partition.default_route.id)),
+            live.partitions().all(|partition| {
+                partition
+                    .default_route
+                    .as_ref()
+                    .is_some_and(|route| is_service_waypoint_l7_route_id(&route.id))
+            }),
             "the serving generation carries the partitions"
         );
         assert!(!live.is_empty());

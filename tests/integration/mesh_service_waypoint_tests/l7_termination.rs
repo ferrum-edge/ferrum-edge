@@ -2839,7 +2839,7 @@ fn a_service_waypoint_authority_rewrite_to_a_sidecar_destination_is_forwarded() 
     assert_eq!(
         clone.admission_upstream_id,
         Some(ferrum_edge::config::types::AdmissionUpstreamRef {
-            namespace: WAYPOINT_NAMESPACE.to_string(),
+            namespace: NAMESPACE.to_string(),
             id: default_upstream.clone(),
         }),
         "the clone shares the Service upstream's admission lanes"
