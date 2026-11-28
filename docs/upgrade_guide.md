@@ -670,8 +670,9 @@ mirrors, exactly as on a NodeWaypoint.
   inside admitted L7-terminated HBONE tunnels.
 - VirtualService status `status.ferrum.translation.mesh_http_routes` was
   introduced as `sidecar_and_node_waypoint` in #7423 and reports
-  `sidecar_node_and_service_waypoint` once ServiceWaypoint L7 termination
-  (#7501) is active.
+  `sidecar_node_and_service_waypoint` as a control-plane capability once the
+  upgraded control plane (#7501) is running (even while older
+  ServiceWaypoints that have not yet upgraded still relay at L4).
 
 **Operator action:** upgrade the control plane and data planes together, and
 review mesh-bound VirtualServices before upgrading Sidecars.

@@ -385,16 +385,17 @@ pub(super) fn record_inner_refusal(ctx: &mut RequestContext, deny_policy: &'stat
     );
 }
 
-/// Refuse an outer `CONNECT` whose authority is ambiguous between two bound
-/// Services, before any upgrade.
+/// Refuse an outer `CONNECT` whose authority collides across distinct bound
+/// Service HTTP bindings or between an HTTP-family and stream-family target,
+/// before any upgrade.
 pub(super) fn refuse_ambiguous_connect(
     state: &ProxyState,
     ctx: &mut RequestContext,
 ) -> Response<ProxyBody> {
     warn_sampled!(
         denial = SERVICE_WAYPOINT_AMBIGUOUS_TARGET_POLICY,
-        "Refused HBONE CONNECT whose authority maps to more than one ServiceWaypoint-bound \
-         Service HTTP port"
+        "Refused HBONE CONNECT whose authority collides across multiple ServiceWaypoint-bound \
+         HTTP bindings or between an HTTP-family and stream-family target"
     );
     refuse_connect(
         state,

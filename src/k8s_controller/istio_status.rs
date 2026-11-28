@@ -1528,11 +1528,11 @@ fn virtual_service_status(
                         .collect()
                 })
                 .unwrap_or_default();
-            // Issues #7390, #7423: a mesh-bound VirtualService's `http[]`
-            // routes reach only Sidecar and NodeWaypoint data planes
-            // (`MeshSlice.http_routes`); Ambient and ServiceWaypoint data planes
-            // keep routing to the plain Service. Say so instead of reporting
-            // the route count alone.
+            // Issues #7390, #7423, #7501: a mesh-bound VirtualService's
+            // `http[]` routes reach Sidecar, NodeWaypoint, and ServiceWaypoint
+            // data planes (`MeshSlice.http_routes`), while Ambient data planes
+            // keep routing to the plain Service. Report this control-plane
+            // capability instead of the route count alone.
             let mesh_http_routes = (http_route_count > 0
                 && crate::config_sources::k8s::virtual_service_binds_mesh(object))
             .then_some(VIRTUAL_SERVICE_MESH_HTTP_ROUTES_SCOPE);
