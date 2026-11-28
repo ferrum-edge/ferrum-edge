@@ -3157,13 +3157,13 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
                         item.get("match")
                             .and_then(|m| m.get("namespace"))
                             .and_then(serde_json::Value::as_array)
-                            .is_some_and(|arr| arr.iter().any(|s| s.as_str() == Some(ns)))
+                            .is_some_and(|arr| arr.len() == 1 && arr[0].as_str() == Some(ns))
                     });
                     let has_id = all.iter().any(|item| {
                         item.get("match")
                             .and_then(|m| m.get("proxy_id"))
                             .and_then(serde_json::Value::as_array)
-                            .is_some_and(|arr| arr.iter().any(|s| s.as_str() == Some(proxy_id)))
+                            .is_some_and(|arr| arr.len() == 1 && arr[0].as_str() == Some(proxy_id))
                     });
                     if has_ns && has_id {
                         return true;
@@ -3227,5 +3227,39 @@ fn reference_grant_destination_keeps_service_target_ref_policy_and_isolates_shar
             .iter()
             .any(|t| t.host == "10.0.9.222"),
         "an unreferenced second workload sharing a SPIFFE ID must not be dialed"
+    );
+
+    // Also verify an unbacked bound Service (`ratings`) carrying a stale
+    // WorkloadRef with `reviews`'s SPIFFE ID does NOT borrow `reviews`'s
+    // workload for dialing.
+    let mut stale_ref_cfg = cp_config(Some(binding("service")), &[]);
+    {
+        let mesh = stale_ref_cfg.mesh.as_mut().expect("mesh block");
+        let reviews_spiffe = mesh
+            .workloads
+            .iter()
+            .find(|w| w.namespace == WAYPOINT_NAMESPACE && w.service_name == "reviews")
+            .expect("reviews workload")
+            .spiffe_id
+            .clone();
+        mesh.workloads.retain(|w| w.service_name != "ratings");
+        let ratings_svc = mesh
+            .services
+            .iter_mut()
+            .find(|s| s.namespace == WAYPOINT_NAMESPACE && s.name == "ratings")
+            .expect("ratings service");
+        ratings_svc.workloads = vec![WorkloadRef {
+            spiffe_id: reviews_spiffe,
+        }];
+    }
+    let stale_ref_slice = served_slice(&stale_ref_cfg, &request);
+    let stale_ref_prepared = prepare_gateway_config_from_mesh_slice(&stale_ref_slice, &runtime)
+        .expect("unbacked Service with stale ref materializes");
+    assert!(
+        !stale_ref_prepared
+            .upstreams
+            .iter()
+            .any(|u| u.id == service_waypoint_l7_upstream_id(WAYPOINT_NAMESPACE, "ratings", 8080)),
+        "an unbacked bound Service with a stale ref sharing another Service's SPIFFE ID must not borrow its workload"
     );
 }

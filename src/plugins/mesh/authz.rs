@@ -1876,14 +1876,18 @@ fn destination_policy_scopes_for_service_port(
     service_port: &crate::modes::mesh::config::ServicePort,
     workloads: &[crate::modes::mesh::config::Workload],
     multi_cluster: Option<&crate::modes::mesh::config::MultiClusterConfig>,
+    exact_service_attachment: bool,
 ) -> ServicePortDestinationScopes {
     let mut scopes = DestinationScopeSet::default();
     let mut endpoint_backends = HashSet::new();
     let mut endpoint_scopes: HashMap<_, Vec<crate::modes::mesh::runtime::PolicyScopeCache>> =
         HashMap::new();
-    for workload in
+    let matched = if exact_service_attachment {
+        crate::modes::mesh::matched_local_service_workloads_exact(service, workloads, multi_cluster)
+    } else {
         crate::modes::mesh::matched_local_service_workloads(service, workloads, multi_cluster)
-    {
+    };
+    for workload in matched {
         if workload.addresses.is_empty() {
             continue;
         }
@@ -2150,6 +2154,7 @@ fn destination_policy_scope_index(
                 service_port,
                 &slice.workloads,
                 slice.multi_cluster.as_ref(),
+                !slice.service_waypoint_bound_services.is_empty(),
             );
             if scopes.scopes.is_empty() {
                 continue;
@@ -2272,6 +2277,7 @@ fn destination_policy_scope_index(
                     service_port,
                     &granted_workloads,
                     slice.multi_cluster.as_ref(),
+                    !slice.service_waypoint_bound_services.is_empty(),
                 );
                 if scopes.scopes.is_empty() {
                     continue;

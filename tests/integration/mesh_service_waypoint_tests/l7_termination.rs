@@ -886,11 +886,11 @@ async fn inner_http1_requests_follow_the_bound_services_90_10_split_over_1000_se
         "the 90/10 split holds over 1000 selections: reviews={reviews} ratings={ratings}"
     );
     assert!(ratings > 0, "the 10% leg is selected");
-    assert_eq!(
-        l7_tunnels_active(),
-        1,
-        "the live tunnel holds one active-tunnel gauge slot"
+    assert!(
+        l7_tunnels_active() >= 1,
+        "the live tunnel holds an active-tunnel gauge slot"
     );
+    assert_eq!(waypoint.state.hbone_admission_fence.live_tunnels(), 1);
     waypoint.teardown().await;
 }
 
@@ -1122,6 +1122,8 @@ async fn inner_host_spoofing_is_refused_403_and_never_reaches_another_bound_serv
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn non_http_bytes_inside_an_http_port_connect_reset_with_connect_error() {
     let mut waypoint = Waypoint::start(Scenario::default()).await;
+    let protocol_err_before =
+        l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError);
     let (response, mut send) = waypoint
         .connect_with(&format!("{REVIEWS_VIP}:{SERVICE_PORT}"), &[])
         .await;
@@ -1139,7 +1141,10 @@ async fn non_http_bytes_inside_an_http_port_connect_reset_with_connect_error() {
     .expect("send non-HTTP bytes");
     assert_reset_with_connect_error(&mut recv).await;
     wait_until(
-        || l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError) == 1,
+        || {
+            l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError)
+                > protocol_err_before
+        },
         "the inner protocol error termination",
     )
     .await;
@@ -1150,7 +1155,11 @@ async fn non_http_bytes_inside_an_http_port_connect_reset_with_connect_error() {
             .is_empty(),
         "nothing reached the backing workload: the bytes were never relayed"
     );
-    assert_eq!(l7_tunnels_active(), 0);
+    wait_until(
+        || waypoint.state.hbone_admission_fence.live_tunnels() == 0,
+        "the fence entry release",
+    )
+    .await;
     waypoint.teardown().await;
 }
 
@@ -1159,6 +1168,8 @@ async fn non_http_bytes_inside_an_http_port_connect_reset_with_connect_error() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn withdrawing_the_binding_revokes_the_live_l7_tunnel_with_connect_error() {
     let mut waypoint = Waypoint::start(Scenario::default()).await;
+    let fence_revoked_before =
+        l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::FenceRevoked);
     let (response, send) = waypoint
         .connect_with(&format!("{}:{SERVICE_PORT}", host("ratings")), &[])
         .await;
@@ -1205,7 +1216,10 @@ async fn withdrawing_the_binding_revokes_the_live_l7_tunnel_with_connect_error()
     )
     .await;
     wait_until(
-        || l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::FenceRevoked) == 1,
+        || {
+            l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::FenceRevoked)
+                > fence_revoked_before
+        },
         "the fence_revoked termination",
     )
     .await;
@@ -1223,6 +1237,8 @@ async fn withdrawing_the_binding_revokes_the_live_l7_tunnel_with_connect_error()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revoking_the_peer_credential_cuts_the_live_l7_tunnel() {
     let mut waypoint = Waypoint::start(Scenario::default()).await;
+    let fence_revoked_before =
+        l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::FenceRevoked);
     // The inbound admission trust the peer's chain anchors in, so the
     // tunnel's credential is judged by the fence for its whole life.
     let slot = ferrum_edge::tls::shared_bundle_slot(Some(inbound_trust_bundle(&waypoint.certs)));
@@ -1256,7 +1272,10 @@ async fn revoking_the_peer_credential_cuts_the_live_l7_tunnel() {
     )
     .await;
     wait_until(
-        || l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::FenceRevoked) == 1,
+        || {
+            l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::FenceRevoked)
+                > fence_revoked_before
+        },
         "the fence_revoked termination",
     )
     .await;
@@ -1345,7 +1364,15 @@ async fn an_ambiguous_backing_endpoint_authority_is_refused_before_any_upgrade()
 async fn stream_family_ports_and_connect_udp_stay_on_the_l4_relay() {
     let stream_ip = discover_bindable_non_loopback_local_ip().await;
     let backends = start_backends_at(stream_ip).await;
-    let mut waypoint = Waypoint::start_with(backends, Scenario::default(), CLIENT_SPIFFE).await;
+    let mut waypoint = Waypoint::start_with(
+        backends,
+        Scenario {
+            max_connections: 1,
+            ..Scenario::default()
+        },
+        CLIENT_SPIFFE,
+    )
+    .await;
     let terminations_before: Vec<(ServiceWaypointL7TunnelTermination, u64)> =
         ServiceWaypointL7TunnelTermination::ALL
             .iter()
@@ -1391,8 +1418,18 @@ async fn stream_family_ports_and_connect_udp_stay_on_the_l4_relay() {
         .expect("datagram reply within the deadline");
     assert_eq!(reply, b"pong:datagram");
 
-    // Neither tunnel was terminated at L7.
-    assert_eq!(waypoint.state.hbone_admission_fence.live_tunnels(), 0);
+    // Neither tunnel was terminated at L7: the L7-only semaphore permit stayed
+    // untouched even while both L4 relays are open in the admission fence, and
+    // no L7 termination counters moved.
+    assert_eq!(
+        waypoint
+            .state
+            .service_waypoint_l7_tunnels
+            .as_ref()
+            .expect("max_connections=1 initializes L7 tunnel semaphore")
+            .available_permits(),
+        1
+    );
     for (reason, before) in terminations_before {
         assert_eq!(
             l7_tunnel_terminations(reason),
@@ -1662,7 +1699,7 @@ async fn a_tunnel_the_peer_closes_ends_cleanly_and_releases_its_gauge_slot() {
     wait_until(
         || {
             l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::CleanClose)
-                >= clean_close_before + 1
+                > clean_close_before
         },
         "the clean_close termination",
     )
@@ -2515,6 +2552,9 @@ async fn a_split_without_a_destination_rule_is_authorized_leg_by_leg() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_framing_guard_reject_inside_the_tunnel_resets_with_connect_error() {
     let mut waypoint = Waypoint::start(Scenario::default()).await;
+    let protocol_err_before =
+        l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError);
+    let clean_close_before = l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::CleanClose);
     let (response, mut send) = waypoint
         .connect_with(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
         .await;
@@ -2528,13 +2568,16 @@ async fn a_framing_guard_reject_inside_the_tunnel_resets_with_connect_error() {
         .expect("send the conflicting head");
     assert_reset_with_connect_error(&mut recv).await;
     wait_until(
-        || l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError) == 1,
+        || {
+            l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError)
+                > protocol_err_before
+        },
         "the inner protocol error termination",
     )
     .await;
     assert_eq!(
         l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::CleanClose),
-        0
+        clean_close_before
     );
     assert!(
         waypoint
@@ -2711,6 +2754,8 @@ async fn a_response_body_pausing_past_the_idle_timeout_is_not_cut() {
         CLIENT_SPIFFE,
     )
     .await;
+    let idle_timeout_before =
+        l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::IdleTimeout);
     let tunnel = waypoint
         .tunnel(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
         .await;
@@ -2723,7 +2768,7 @@ async fn a_response_body_pausing_past_the_idle_timeout_is_not_cut() {
     );
     assert_eq!(
         l7_tunnel_terminations(ServiceWaypointL7TunnelTermination::IdleTimeout),
-        0,
+        idle_timeout_before,
         "the idle timer did not fire during the active body"
     );
     waypoint.teardown().await;

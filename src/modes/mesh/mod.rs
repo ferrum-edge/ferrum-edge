@@ -2481,14 +2481,13 @@ fn build_service_waypoint_l7_targets(
     let secured = runtime.service_waypoint_secured_transport_required();
     let mut targets: Vec<UpstreamTarget> = Vec::new();
     let mut backing_endpoints: Vec<(std::net::IpAddr, u16)> = Vec::new();
-    // Use the same `matched_local_service_workloads` matcher that
-    // `AuthorizationPolicy` (`authz.rs`) and `RequestAuthentication`
-    // (`scope_request_auth_to_node_waypoint_destinations`) use, so the
-    // waypoint never dials a workload whose policies it did not evaluate.
-    for workload in matched_local_service_workloads(service, workloads, multi_cluster)
-        .into_iter()
-        .filter(|workload| !workload.remote_provenance)
-    {
+    // Use the exact same `matched_local_service_workloads_exact` matcher that
+    // ServiceWaypoint `AuthorizationPolicy` (`authz.rs`) and
+    // `RequestAuthentication` (`scope_request_auth_to_node_waypoint_destinations`)
+    // use, so dialing and policy evaluation select the exact same attached
+    // workloads and an unbacked Service with a stale `WorkloadRef` never
+    // borrows another Service's workload.
+    for workload in matched_local_service_workloads_exact(service, workloads, multi_cluster) {
         // A declared `targetPort` that does not resolve skips the
         // workload rather than dialing the Service port.
         let Some(app_port) = service_port.backend_port_for(&workload.ports) else {
@@ -9355,18 +9354,43 @@ pub(crate) fn matched_local_service_workloads<'a>(
     workloads: &'a [crate::modes::mesh::config::Workload],
     multi_cluster: Option<&crate::modes::mesh::config::MultiClusterConfig>,
 ) -> Vec<&'a crate::modes::mesh::config::Workload> {
+    matched_local_service_workloads_inner(service, workloads, multi_cluster, false)
+}
+
+/// ServiceWaypoint variant of [`matched_local_service_workloads`] requiring
+/// exact Service attachment (`workload.service_name == service.name` and
+/// `!workload.remote_provenance`), never falling back to a workload attached to
+/// another Service when an unbacked Service carries a stale `WorkloadRef`.
+/// Shared by `build_service_waypoint_l7_targets`, `AuthorizationPolicy`
+/// destination scoping, and `RequestAuthentication` destination scoping.
+pub(crate) fn matched_local_service_workloads_exact<'a>(
+    service: &crate::modes::mesh::config::MeshService,
+    workloads: &'a [crate::modes::mesh::config::Workload],
+    multi_cluster: Option<&crate::modes::mesh::config::MultiClusterConfig>,
+) -> Vec<&'a crate::modes::mesh::config::Workload> {
+    matched_local_service_workloads_inner(service, workloads, multi_cluster, true)
+}
+
+fn matched_local_service_workloads_inner<'a>(
+    service: &crate::modes::mesh::config::MeshService,
+    workloads: &'a [crate::modes::mesh::config::Workload],
+    multi_cluster: Option<&crate::modes::mesh::config::MultiClusterConfig>,
+    exact_service_attachment: bool,
+) -> Vec<&'a crate::modes::mesh::config::Workload> {
     let mut matched = Vec::new();
     let mut used_workload_indices = std::collections::HashSet::new();
 
     for workload_ref in &service.workloads {
-        let has_matching_service_metadata = workloads.iter().any(|workload| {
-            workload.spiffe_id == workload_ref.spiffe_id
-                && workload.attached_service_namespace() == service.namespace
-                && workload.service_name == service.name
-        });
+        let has_matching_service_metadata = exact_service_attachment
+            || workloads.iter().any(|workload| {
+                workload.spiffe_id == workload_ref.spiffe_id
+                    && workload.attached_service_namespace() == service.namespace
+                    && workload.service_name == service.name
+            });
         let Some((workload_index, workload)) =
             workloads.iter().enumerate().find(|(idx, workload)| {
                 !used_workload_indices.contains(idx)
+                    && (!exact_service_attachment || !workload.remote_provenance)
                     && workload.spiffe_id == workload_ref.spiffe_id
                     && workload.attached_service_namespace() == service.namespace
                     && (workload.service_name == service.name || !has_matching_service_metadata)
@@ -20060,11 +20084,19 @@ fn scope_request_auth_to_node_waypoint_destinations(
     let mut dialable_upstream_workloads: HashMap<(&str, String), Vec<&config::Workload>> =
         HashMap::new();
     for service in &mesh_slice.services {
-        let local = matched_local_service_workloads(
-            service,
-            &mesh_slice.workloads,
-            mesh_slice.multi_cluster.as_ref(),
-        );
+        let local = if runtime.topology == MeshTopology::ServiceWaypoint {
+            matched_local_service_workloads_exact(
+                service,
+                &mesh_slice.workloads,
+                mesh_slice.multi_cluster.as_ref(),
+            )
+        } else {
+            matched_local_service_workloads(
+                service,
+                &mesh_slice.workloads,
+                mesh_slice.multi_cluster.as_ref(),
+            )
+        };
         if local.is_empty() {
             continue;
         }
