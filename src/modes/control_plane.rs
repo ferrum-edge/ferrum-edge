@@ -1452,7 +1452,6 @@ pub(crate) fn cas_publish_db_snapshot_with_k8s_overlay(
 /// used, so a normal poll tick still costs exactly one `GatewayConfig` clone.
 /// Only when that combined view is rejected does the per-namespace isolation
 /// pass run, which necessarily clones once per namespace.
-#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn compose_incremental_partitions(
     base: &GatewayConfig,
     partitions: &HashMap<String, IncrementalResult>,
@@ -1560,7 +1559,6 @@ pub(crate) struct PartitionComposeOutcome {
 /// CAS-publish a composed incremental update. On CAS failure, re-compose from
 /// the fresh base so a concurrent K8s reconciler overlay is not reverted
 /// (#2984).
-#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn cas_publish_incremental_partitions(
     config_arc: &ArcSwap<GatewayConfig>,
     partitions: &HashMap<String, IncrementalResult>,
@@ -5561,7 +5559,9 @@ mod tests {
                     "mesh delta must still carry both GAMMA and VS proxies: {mesh_ids:?}"
                 );
             }
-            other => panic!("expected MeshConfigBroadcast::Delta, got {other:?}"),
+            crate::grpc::mesh_server::MeshConfigBroadcast::Full(_) => {
+                panic!("expected MeshConfigBroadcast::Delta, got Full")
+            }
         }
     }
 
