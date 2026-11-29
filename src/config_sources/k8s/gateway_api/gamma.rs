@@ -926,14 +926,9 @@ fn proxy_destinations_statically_admissible_on_waypoint(
     }
     let svc_suffix = (!cluster_domain.is_empty()).then(|| format!(".svc.{cluster_domain}"));
     hosts.into_iter().all(|raw_host| {
-        let trimmed = raw_host.trim();
-        let absolute = trimmed.ends_with('.');
-        let canonical = trimmed.trim_end_matches('.').to_ascii_lowercase();
+        let canonical = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
         if canonical.is_empty() {
             return false;
-        }
-        if absolute && canonical.matches('.').count() == 1 {
-            return true;
         }
         if let Some((svc_name, svc_ns)) =
             crate::config_sources::k8s::istio::service_host_components(
@@ -1303,10 +1298,29 @@ fn finalize_group(
         cross_namespace_targets.insert((service_namespace.to_string(), service_name.to_string()));
     }
 
-    // Never take over a `/` slot another source serves for one of the hosts.
+    // Never take over a `/` slot another source serves for one of the hosts,
+    // except a namespace-private (`exportTo: ["."]`, non-`"*"`) mesh-bound
+    // VirtualService in the producer Service's namespace (which stays local
+    // while this producer GAMMA proxy serves importing namespaces and DP
+    // fallback, issue #7538).
+    let private_vs_proxy_ids: HashSet<&str> = if producer {
+        acc.mesh
+            .virtual_service_http_routes
+            .iter()
+            .filter(|b| {
+                b.namespace == route_namespace
+                    && !b.name.starts_with(GAMMA_ROUTE_BINDING_NAME_PREFIX)
+                    && !b.export_to.iter().any(|t| t == "*")
+            })
+            .flat_map(|b| b.proxy_ids.iter().map(String::as_str))
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let occupied = acc.config.proxies.iter().any(|existing| {
         existing.namespace == route_namespace
             && !is_gamma_route_proxy_id(&existing.id)
+            && !private_vs_proxy_ids.contains(existing.id.as_str())
             && existing.listen_path.as_deref() == Some("/")
             && existing.listen_port.is_none()
             && existing.hosts.iter().any(|host| hosts.contains(host))

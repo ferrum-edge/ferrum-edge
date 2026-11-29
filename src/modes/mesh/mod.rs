@@ -6961,15 +6961,29 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                 }
                 saw_rule && all_source_scoped
             };
+            let proxy_is_root = proxy.listen_path.as_deref().is_none_or(|path| path == "/");
             for host in &proxy.hosts {
                 if let CarriedRouteHost::Service(svc_ns, svc_name) =
                     hosts.classify(&proxy.namespace, host)
                 {
                     let key = (proxy.namespace.clone(), svc_ns, svc_name);
                     if is_source_ns_scoped_nw {
-                        scoped_nw_vs_services
-                            .entry(key)
-                            .or_insert_with(|| (proxy.namespace.clone(), proxy.id.clone()));
+                        if proxy_is_root {
+                            let candidate = (proxy.namespace.clone(), proxy.id.clone());
+                            match scoped_nw_vs_services.get(&key) {
+                                None => {
+                                    scoped_nw_vs_services.insert(key, candidate);
+                                }
+                                Some(existing) if *existing == candidate => {}
+                                Some(_) => {
+                                    // Multiple distinct root scoped VirtualServices
+                                    // target the same Service: suppress GAMMA rather
+                                    // than merging only one and leaving overlapping `/`
+                                    // proxies behind.
+                                    unscoped_vs_services.insert(key);
+                                }
+                            }
+                        }
                     } else {
                         unscoped_vs_services.insert(key);
                     }
@@ -6978,7 +6992,8 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
         }
         if !unscoped_vs_services.is_empty() || !scoped_nw_vs_services.is_empty() {
             // Collect `(gamma_ns, gamma_id, target_vs_ns, target_vs_id)` merges
-            // separately so we can mutate `config.plugin_configs` after scanning.
+            // separately so we can mutate `config.proxies` and `config.plugin_configs`
+            // after scanning.
             let mut nw_merges: Vec<(String, String, String, String)> = Vec::new();
             for proxy in &config.proxies {
                 if !config::is_gamma_http_route_proxy_id(&proxy.id)
@@ -7011,13 +7026,100 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                 }
             }
             for (gamma_ns, gamma_id, vs_ns, vs_id) in nw_merges {
-                let vs_is_root = config
+                // Every `scoped_nw_vs_services` target is a root (`/`) proxy
+                // overlapping GAMMA on `/`. We merge `vs_proxy`'s
+                // `source_namespace`-scoped rules onto `gamma_proxy` (preserving
+                // `gamma_proxy`'s `istio-vs-gamma_` ID for VIP egress indexing,
+                // its single-Service host scope, and its plugins) and drop
+                // `vs_proxy`. Whenever a safe merge is not possible, we drop
+                // `gamma_proxy` instead so VirtualService precedence holds and
+                // two overlapping `/` proxies never remain in `config.proxies`.
+                let Some(gamma_idx) = config
                     .proxies
                     .iter()
-                    .find(|p| p.namespace == vs_ns && p.id == vs_id)
-                    .is_some_and(|p| p.listen_path.as_deref().is_none_or(|path| path == "/"));
-                if !vs_is_root {
-                    // Specific-path VirtualService leaves `/` open for GAMMA.
+                    .position(|p| p.namespace == gamma_ns && p.id == gamma_id)
+                else {
+                    continue;
+                };
+                let Some(vs_idx) = config
+                    .proxies
+                    .iter()
+                    .position(|p| p.namespace == vs_ns && p.id == vs_id)
+                else {
+                    dropped.insert((gamma_ns, gamma_id));
+                    continue;
+                };
+                let gamma_services: HashSet<(String, String)> = config.proxies[gamma_idx]
+                    .hosts
+                    .iter()
+                    .filter_map(|h| match hosts.classify(&gamma_ns, h) {
+                        CarriedRouteHost::Service(ns, name) => Some((ns, name)),
+                        _ => None,
+                    })
+                    .collect();
+                let vs_same_single_service = gamma_services.len() == 1
+                    && !config.proxies[vs_idx].hosts.is_empty()
+                    && config.proxies[vs_idx].hosts.iter().all(|h| {
+                        matches!(
+                            hosts.classify(&vs_ns, h),
+                            CarriedRouteHost::Service(ns, name)
+                                if gamma_services.contains(&(ns, name))
+                        )
+                    });
+                let proxy_settings_compatible = config.proxies[vs_idx].retry
+                    == config.proxies[gamma_idx].retry
+                    && config.proxies[vs_idx].backend_read_timeout_ms
+                        == config.proxies[gamma_idx].backend_read_timeout_ms
+                    && config.proxies[vs_idx].listen_port == config.proxies[gamma_idx].listen_port;
+                if !vs_same_single_service || !proxy_settings_compatible {
+                    dropped.insert((gamma_ns, gamma_id));
+                    continue;
+                }
+                let is_overlay_transformer = |p: &PluginConfig| {
+                    matches!(
+                        p.plugin_name.as_str(),
+                        "request_transformer" | "response_transformer"
+                    ) && p
+                        .config
+                        .get("apply_route_overrides")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                        && p.config
+                            .get("rules")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(Vec::is_empty)
+                };
+                let mut vs_needs_req_xform = false;
+                let mut vs_needs_resp_xform = false;
+                let mut unsupported_plugin = false;
+                for plugin in &config.plugin_configs {
+                    if plugin.namespace == vs_ns
+                        && plugin.proxy_id.as_deref() == Some(vs_id.as_str())
+                    {
+                        if plugin.plugin_name == "mesh_route_dispatch" {
+                            continue;
+                        }
+                        if is_overlay_transformer(plugin) {
+                            if plugin.plugin_name == "request_transformer" {
+                                vs_needs_req_xform = true;
+                            } else {
+                                vs_needs_resp_xform = true;
+                            }
+                        } else {
+                            unsupported_plugin = true;
+                            break;
+                        }
+                    } else if plugin.namespace == gamma_ns
+                        && plugin.proxy_id.as_deref() == Some(gamma_id.as_str())
+                        && plugin.plugin_name != "mesh_route_dispatch"
+                        && !is_overlay_transformer(plugin)
+                    {
+                        unsupported_plugin = true;
+                        break;
+                    }
+                }
+                if unsupported_plugin {
+                    dropped.insert((gamma_ns, gamma_id));
                     continue;
                 }
                 let Some(gamma_dispatch_idx) = config.plugin_configs.iter().position(|p| {
@@ -7025,6 +7127,7 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                         && p.plugin_name == "mesh_route_dispatch"
                         && p.proxy_id.as_deref() == Some(gamma_id.as_str())
                 }) else {
+                    dropped.insert((gamma_ns, gamma_id));
                     continue;
                 };
                 let Some(vs_dispatch_idx) = config.plugin_configs.iter().position(|p| {
@@ -7032,8 +7135,26 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                         && p.plugin_name == "mesh_route_dispatch"
                         && p.proxy_id.as_deref() == Some(vs_id.as_str())
                 }) else {
+                    dropped.insert((gamma_ns, gamma_id));
                     continue;
                 };
+                let proxy_default_dest = |p: &Proxy| {
+                    if let Some(uid) = p.upstream_id.as_deref() {
+                        Some(serde_json::json!({ "upstream_id": uid }))
+                    } else if !p.backend_host.trim().is_empty() && p.backend_port != 0 {
+                        Some(serde_json::json!({
+                            "backend_host": p.backend_host,
+                            "backend_port": p.backend_port,
+                        }))
+                    } else {
+                        None
+                    }
+                };
+                let Some(gamma_own_dest) = proxy_default_dest(&config.proxies[gamma_idx]) else {
+                    dropped.insert((gamma_ns, gamma_id));
+                    continue;
+                };
+                let vs_default_dest = proxy_default_dest(&config.proxies[vs_idx]);
                 let gamma_rules = config.plugin_configs[gamma_dispatch_idx]
                     .config
                     .get("rules")
@@ -7046,159 +7167,246 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                     .and_then(serde_json::Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                let existing_vs_splits = config.plugin_configs[vs_dispatch_idx]
+                let vs_splits = config.plugin_configs[vs_dispatch_idx]
                     .config
                     .get("weighted_splits")
                     .and_then(serde_json::Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                let mut combined_splits = existing_vs_splits;
-                for split in gamma_splits {
+                let mut combined_splits = gamma_splits;
+                let mut split_conflict = false;
+                for split in vs_splits {
+                    if let Some(uid) = split.get("upstream_id").and_then(serde_json::Value::as_str)
+                        && let Some(existing) = combined_splits.iter().find(|s| {
+                            s.get("upstream_id").and_then(serde_json::Value::as_str) == Some(uid)
+                        })
+                    {
+                        if existing != &split {
+                            split_conflict = true;
+                            break;
+                        }
+                        continue;
+                    }
                     if !combined_splits.contains(&split) {
                         combined_splits.push(split);
                     }
                 }
-                if combined_splits.len() > crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
+                if split_conflict
+                    || combined_splits.len()
+                        > crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
                 {
+                    dropped.insert((gamma_ns, gamma_id));
                     continue;
                 }
-                let vs_default_dest = config
-                    .proxies
-                    .iter()
-                    .find(|p| p.namespace == vs_ns && p.id == vs_id)
-                    .and_then(|p| {
-                        if let Some(uid) = p.upstream_id.as_deref() {
-                            Some(serde_json::json!({ "upstream_id": uid }))
-                        } else if !p.backend_host.trim().is_empty() && p.backend_port != 0 {
-                            Some(serde_json::json!({
-                                "backend_host": p.backend_host,
-                                "backend_port": p.backend_port,
-                            }))
-                        } else {
-                            None
-                        }
-                    });
-                // Guard `MAX_NODE_WAYPOINT_ROUTE_BRANCHES` before merging so
-                // `thread_node_waypoint_route_branches_to_authz` never omits
-                // the merged proxy from per-branch authorization.
-                let mut combined_branches: HashSet<String> = HashSet::new();
-                if let Some(ref default_dest) = vs_default_dest {
-                    combined_branches.insert(default_dest.to_string());
-                }
-                for split in &combined_splits {
-                    if let Some(legs) = split.get("legs").and_then(serde_json::Value::as_array) {
-                        for leg in legs {
-                            if let Some(uid) =
-                                leg.get("upstream_id").and_then(serde_json::Value::as_str)
-                            {
-                                combined_branches
-                                    .insert(serde_json::json!({ "upstream_id": uid }).to_string());
-                            }
-                        }
-                    }
-                }
-                let expanded_split_ids: HashSet<&str> = combined_splits
-                    .iter()
-                    .filter_map(|s| s.get("upstream_id").and_then(serde_json::Value::as_str))
-                    .collect();
-                let vs_existing_rules = config.plugin_configs[vs_dispatch_idx]
+                let vs_reject_unmatched = config.plugin_configs[vs_dispatch_idx]
+                    .config
+                    .get("reject_unmatched")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let mut merged_rules = config.plugin_configs[vs_dispatch_idx]
                     .config
                     .get("rules")
                     .and_then(serde_json::Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                for rule in vs_existing_rules.iter().chain(gamma_rules.iter()) {
-                    let Some(dest) = rule.get("destination") else {
-                        continue;
-                    };
-                    if let Some(uid) = dest.get("upstream_id").and_then(serde_json::Value::as_str) {
-                        if !expanded_split_ids.contains(uid) {
-                            combined_branches
-                                .insert(serde_json::json!({ "upstream_id": uid }).to_string());
+                let mut rule_dest_missing = false;
+                for rule in &mut merged_rules {
+                    let has_explicit_dest = rule.get("destination").is_some_and(|d| {
+                        d.get("upstream_id")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some()
+                            || (d
+                                .get("backend_host")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some()
+                                && d.get("backend_port")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .is_some())
+                    });
+                    let has_redirect = rule.get("redirect").is_some_and(|r| !r.is_null());
+                    if !has_explicit_dest && !has_redirect {
+                        if let (Some(obj), Some(default_dest)) =
+                            (rule.as_object_mut(), vs_default_dest.as_ref())
+                        {
+                            obj.insert("destination".to_string(), default_dest.clone());
+                        } else {
+                            rule_dest_missing = true;
+                            break;
                         }
-                    } else if let (Some(h), Some(p)) = (
-                        dest.get("backend_host").and_then(serde_json::Value::as_str),
-                        dest.get("backend_port").and_then(serde_json::Value::as_u64),
-                    ) {
-                        combined_branches.insert(
-                            serde_json::json!({ "backend_host": h, "backend_port": p }).to_string(),
-                        );
                     }
                 }
-                if config.plugin_configs[vs_dispatch_idx]
-                    .config
-                    .get("reject_unmatched")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    combined_branches.insert(
-                        serde_json::json!({
-                            "backend_host": config::GAMMA_NO_FORWARD_HOST,
-                            "backend_port": config::GAMMA_NO_FORWARD_PORT,
+                if rule_dest_missing {
+                    dropped.insert((gamma_ns, gamma_id));
+                    continue;
+                }
+                let scoped_namespaces: BTreeSet<String> = merged_rules
+                    .iter()
+                    .filter_map(|r| {
+                        r.pointer("/match/source_namespace")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .collect();
+                // Preserve unmatched-request handling for the VS's own
+                // matched source namespaces before falling through to
+                // GAMMA's producer rules for every other namespace.
+                let mut fallback_missing_dest = false;
+                for src_ns in scoped_namespaces {
+                    if vs_reject_unmatched {
+                        merged_rules.push(serde_json::json!({
+                            "match": { "source_namespace": src_ns },
+                            "fault": { "abort": { "status_code": 404, "percentage": 100.0 } },
+                            "destination": {
+                                "backend_host": config::GAMMA_NO_FORWARD_HOST,
+                                "backend_port": config::GAMMA_NO_FORWARD_PORT,
+                            },
+                        }));
+                    } else if let Some(ref default_dest) = vs_default_dest {
+                        merged_rules.push(serde_json::json!({
+                            "match": { "source_namespace": src_ns },
+                            "destination": default_dest,
+                        }));
+                    } else {
+                        fallback_missing_dest = true;
+                        break;
+                    }
+                }
+                if fallback_missing_dest {
+                    dropped.insert((gamma_ns, gamma_id));
+                    continue;
+                }
+                merged_rules.extend(gamma_rules);
+                // Guard `MAX_NODE_WAYPOINT_ROUTE_BRANCHES` using the exact
+                // destination-counting algorithm of
+                // `thread_node_waypoint_route_branches_to_authz` so the merged
+                // GAMMA proxy is never omitted from per-branch authorization.
+                let split_legs = |upstream_id: &str| {
+                    combined_splits
+                        .iter()
+                        .find(|split| {
+                            split.get("upstream_id").and_then(serde_json::Value::as_str)
+                                == Some(upstream_id)
                         })
-                        .to_string(),
-                    );
+                        .map(|split| {
+                            split
+                                .get("legs")
+                                .and_then(serde_json::Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|leg| {
+                                    leg.get("upstream_id").and_then(serde_json::Value::as_str)
+                                })
+                                .map(|leg| serde_json::json!({ "upstream_id": leg }))
+                                .collect::<Vec<_>>()
+                        })
+                };
+                let mut combined_branches: Vec<serde_json::Value> = vec![gamma_own_dest];
+                if let Some(legs) = config.proxies[gamma_idx]
+                    .upstream_id
+                    .as_deref()
+                    .and_then(split_legs)
+                {
+                    for leg in legs {
+                        if !combined_branches.contains(&leg) {
+                            combined_branches.push(leg);
+                        }
+                    }
+                }
+                for dest in merged_rules
+                    .iter()
+                    .filter_map(|rule| rule.get("destination"))
+                {
+                    let upstream_id = dest.get("upstream_id").and_then(serde_json::Value::as_str);
+                    let backend_host = dest.get("backend_host").and_then(serde_json::Value::as_str);
+                    let backend_port = dest
+                        .get("backend_port")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|port| u16::try_from(port).ok());
+                    if let Some(legs) = upstream_id.and_then(split_legs) {
+                        for leg in legs {
+                            if !combined_branches.contains(&leg) {
+                                combined_branches.push(leg);
+                            }
+                        }
+                        continue;
+                    }
+                    let candidate = match (upstream_id, backend_host, backend_port) {
+                        (Some(uid), None, None) => serde_json::json!({ "upstream_id": uid }),
+                        (None, Some(h), Some(p)) => serde_json::json!({
+                            "backend_host": h,
+                            "backend_port": p,
+                        }),
+                        _ => continue,
+                    };
+                    if !combined_branches.contains(&candidate) {
+                        combined_branches.push(candidate);
+                    }
                 }
                 if combined_branches.len()
                     > crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES
                 {
+                    dropped.insert((gamma_ns, gamma_id));
                     continue;
                 }
-                if let Some(vs_cfg) = config.plugin_configs[vs_dispatch_idx]
+                let Some(gamma_cfg) = config.plugin_configs[gamma_dispatch_idx]
                     .config
                     .as_object_mut()
-                {
-                    let vs_reject_unmatched = vs_cfg
-                        .get("reject_unmatched")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
-                    let mut vs_rules = vs_cfg
-                        .get("rules")
-                        .and_then(serde_json::Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let scoped_namespaces: BTreeSet<String> = vs_rules
-                        .iter()
-                        .filter_map(|r| {
-                            r.pointer("/match/source_namespace")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_string)
-                        })
-                        .collect();
-                    // Preserve unmatched-request handling for the VS's own
-                    // matched source namespaces before falling through to
-                    // GAMMA's producer rules for every other namespace.
-                    for src_ns in scoped_namespaces {
-                        if vs_reject_unmatched {
-                            vs_rules.push(serde_json::json!({
-                                "match": { "source_namespace": src_ns },
-                                "fault": { "abort": { "status_code": 404, "percentage": 100.0 } },
-                                "destination": {
-                                    "backend_host": config::GAMMA_NO_FORWARD_HOST,
-                                    "backend_port": config::GAMMA_NO_FORWARD_PORT,
-                                },
-                            }));
-                        } else if let Some(ref default_dest) = vs_default_dest {
-                            vs_rules.push(serde_json::json!({
-                                "match": { "source_namespace": src_ns },
-                                "destination": default_dest,
-                            }));
-                        }
-                    }
-                    vs_rules.extend(gamma_rules);
-                    vs_cfg.insert("rules".to_string(), serde_json::Value::Array(vs_rules));
-                    vs_cfg.insert(
-                        "reject_unmatched".to_string(),
-                        serde_json::Value::Bool(true),
-                    );
-                    if !combined_splits.is_empty() {
-                        vs_cfg.insert(
-                            "weighted_splits".to_string(),
-                            serde_json::Value::Array(combined_splits),
-                        );
-                    }
+                else {
                     dropped.insert((gamma_ns, gamma_id));
+                    continue;
+                };
+                gamma_cfg.insert("rules".to_string(), serde_json::Value::Array(merged_rules));
+                if !combined_splits.is_empty() {
+                    gamma_cfg.insert(
+                        "weighted_splits".to_string(),
+                        serde_json::Value::Array(combined_splits),
+                    );
                 }
+                if vs_needs_req_xform {
+                    let has_req_xform = config.plugin_configs.iter().any(|p| {
+                        p.namespace == gamma_ns
+                            && p.plugin_name == "request_transformer"
+                            && p.proxy_id.as_deref() == Some(gamma_id.as_str())
+                    });
+                    if !has_req_xform {
+                        let plugin =
+                            crate::config_sources::k8s::route_request_transformer_plugin_for_proxy(
+                                &gamma_id, &gamma_ns,
+                            );
+                        config.proxies[gamma_idx].plugins.push(PluginAssociation {
+                            plugin_config_id: plugin.id.clone(),
+                        });
+                        config.plugin_configs.push(plugin);
+                    }
+                }
+                if vs_needs_resp_xform {
+                    let has_resp_xform = config.plugin_configs.iter().any(|p| {
+                        p.namespace == gamma_ns
+                            && p.plugin_name == "response_transformer"
+                            && p.proxy_id.as_deref() == Some(gamma_id.as_str())
+                    });
+                    if !has_resp_xform {
+                        let plugin =
+                            crate::config_sources::k8s::route_response_transformer_plugin_for_proxy(
+                                &gamma_id, &gamma_ns,
+                            );
+                        config.proxies[gamma_idx].plugins.push(PluginAssociation {
+                            plugin_config_id: plugin.id.clone(),
+                        });
+                        config.plugin_configs.push(plugin);
+                    }
+                }
+                let vs_hosts = config.proxies[vs_idx].hosts.clone();
+                for host in vs_hosts {
+                    if !config.proxies[gamma_idx]
+                        .hosts
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&host))
+                    {
+                        config.proxies[gamma_idx].hosts.push(host);
+                    }
+                }
+                dropped.insert((vs_ns, vs_id));
             }
         }
     }

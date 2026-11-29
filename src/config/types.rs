@@ -4441,6 +4441,27 @@ impl GatewayConfig {
             add_groups(2, crate::modes::mesh::mesh_ingress_listener_groups(mesh));
         }
 
+        // CP-side coexistence of a producer GAMMA proxy and a namespace-private
+        // (`exportTo: ["."]`, non-`"*"`) VirtualService proxy in the same
+        // namespace (issue #7538): importing namespaces receive only the GAMMA
+        // proxy, while the declaring namespace's data plane resolves precedence
+        // after backend binding so only one proxy survives into runtime config.
+        let mut private_vs_proxy_ids: HashSet<(&str, &str)> = HashSet::new();
+        if let Some(mesh) = self.mesh.as_deref() {
+            for binding in &mesh.virtual_service_http_routes {
+                if !crate::modes::mesh::config::is_gamma_http_route_proxy_id(&binding.name)
+                    && !binding
+                        .name
+                        .starts_with(crate::modes::mesh::config::GAMMA_ROUTE_BINDING_NAME_PREFIX)
+                    && !binding.export_to.iter().any(|t| t == "*")
+                {
+                    for id in &binding.proxy_ids {
+                        private_vs_proxy_ids.insert((binding.namespace.as_str(), id.as_str()));
+                    }
+                }
+            }
+        }
+
         for ((_, _, path), group) in &by_path {
             if group.len() < 2 {
                 continue;
@@ -4456,6 +4477,17 @@ impl GatewayConfig {
                             .and_then(|by_id| by_id.get(proxy_b.id.as_str())),
                     ) && owner_a == owner_b
                     {
+                        continue;
+                    }
+                    let gamma_and_private_vs =
+                        (crate::modes::mesh::config::is_gamma_http_route_proxy_id(&proxy_a.id)
+                            && private_vs_proxy_ids
+                                .contains(&(proxy_b.namespace.as_str(), proxy_b.id.as_str())))
+                            || (crate::modes::mesh::config::is_gamma_http_route_proxy_id(
+                                &proxy_b.id,
+                            ) && private_vs_proxy_ids
+                                .contains(&(proxy_a.namespace.as_str(), proxy_a.id.as_str())));
+                    if gamma_and_private_vs {
                         continue;
                     }
                     if ambiguous_path_host_overlap(&proxy_a.hosts, &proxy_b.hosts) {

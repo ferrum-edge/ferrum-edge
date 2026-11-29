@@ -4876,11 +4876,17 @@ fn rule_match_port(rule: &serde_json::Value) -> Option<u16> {
         .and_then(|p| u16::try_from(p).ok())
 }
 
+enum ConsumerGammaPortScope {
+    AllPorts,
+    Ports(BTreeSet<u16>),
+    NoAttachedRules,
+}
+
 fn consumer_gamma_attached_ports(
     local_set: &MeshHttpRouteSet,
     proxy_id: &str,
     parent_fqdn: &str,
-) -> Option<BTreeSet<u16>> {
+) -> ConsumerGammaPortScope {
     let mut ports = BTreeSet::new();
     for plugin in &local_set.plugin_configs {
         if plugin.get("proxy_id").and_then(serde_json::Value::as_str) != Some(proxy_id)
@@ -4904,12 +4910,16 @@ fn consumer_gamma_attached_ports(
                     Some(port) => {
                         ports.insert(port);
                     }
-                    None => return None,
+                    None => return ConsumerGammaPortScope::AllPorts,
                 }
             }
         }
     }
-    (!ports.is_empty()).then_some(ports)
+    if ports.is_empty() {
+        ConsumerGammaPortScope::NoAttachedRules
+    } else {
+        ConsumerGammaPortScope::Ports(ports)
+    }
 }
 
 /// Inspect the local consumer GAMMA proxies that ACTUALLY survived Pass 1
@@ -4943,7 +4953,12 @@ fn admitted_local_consumer_gamma_claims(
             && svc_ns != namespace
         {
             let parent_fqdn = format!("{svc_name}.{svc_ns}.svc.{cluster_domain}");
-            let attached_ports = consumer_gamma_attached_ports(local_set, proxy_id, &parent_fqdn);
+            let attached_ports =
+                match consumer_gamma_attached_ports(local_set, proxy_id, &parent_fqdn) {
+                    ConsumerGammaPortScope::AllPorts => None,
+                    ConsumerGammaPortScope::Ports(ports) => Some(ports),
+                    ConsumerGammaPortScope::NoAttachedRules => continue,
+                };
             consumer_gamma_claims.insert(
                 (svc_ns.to_string(), svc_name.to_string()),
                 ConsumerGammaClaim {
@@ -6367,13 +6382,28 @@ fn node_waypoint_http_route_set(
         };
         let effective_ns_for_ports = rehome_namespace.unwrap_or(proxy_namespace);
         let mut withheld_gamma_ports: BTreeSet<u16> = BTreeSet::new();
-        // Pass A (GAMMA only, issue #7538): identify any port-scoped rules
-        // whose parent Service port OR backend destination is outside this
-        // subscriber's Sidecar egress scope / cross-namespace visibility, and
-        // withhold that port as a unit so adding a route on an excluded port or
-        // targeting an invisible backend never disables healthy routes on other
-        // ports of the same Service.
-        if is_gamma_proxy {
+        // Pass A (GAMMA only, issue #7538): when EVERY rule in the proxy is
+        // port-scoped, identify any port whose parent Service port OR backend
+        // destination is outside this subscriber's Sidecar egress scope /
+        // cross-namespace visibility, and withhold that port as a unit so
+        // adding a route on an excluded port or targeting an invisible backend
+        // never disables healthy routes on other ports of the same Service.
+        // If any rule has no `match.port`, skip partial per-port withholding so
+        // a port-less rule can never match traffic on a withheld port.
+        let all_gamma_rules_port_scoped = is_gamma_proxy
+            && route_plugins
+                .iter()
+                .filter(|plugin| plugin.plugin_name == "mesh_route_dispatch")
+                .flat_map(|plugin| {
+                    plugin
+                        .config
+                        .get("rules")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                })
+                .all(|rule| rule_match_port(rule).is_some());
+        if all_gamma_rules_port_scoped {
             let gamma_dest_admitted = |host: &str, port: u16| -> bool {
                 if host.is_empty()
                     || port == 0
@@ -6461,7 +6491,7 @@ fn node_waypoint_http_route_set(
                 }
             }
         }
-        let mut surviving_gamma_rules: usize = 0;
+        let mut surviving_gamma_attached_rules: usize = 0;
         let mut destinations: Vec<(&str, u16)> = Vec::new();
         if !proxy.backend_host.is_empty()
             && proxy.backend_port != 0
@@ -6500,8 +6530,12 @@ fn node_waypoint_http_route_set(
                 {
                     continue;
                 }
-                if is_gamma_proxy {
-                    surviving_gamma_rules += 1;
+                if is_gamma_proxy
+                    && gamma_parent_fqdn
+                        .as_deref()
+                        .is_none_or(|fqdn| gamma_parent_passthrough_rule_port(rule, fqdn).is_none())
+                {
+                    surviving_gamma_attached_rules += 1;
                 }
                 let Some(destination) = rule.get("destination") else {
                     continue;
@@ -6533,7 +6567,8 @@ fn node_waypoint_http_route_set(
                 }
             }
         }
-        if is_gamma_proxy && !withheld_gamma_ports.is_empty() && surviving_gamma_rules == 0 {
+        if is_gamma_proxy && !withheld_gamma_ports.is_empty() && surviving_gamma_attached_rules == 0
+        {
             continue;
         }
         let mut route_upstreams: Vec<&Upstream> = Vec::with_capacity(upstream_ids.len());

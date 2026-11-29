@@ -1145,16 +1145,34 @@ fn cross_namespace_waypoint_virtual_service_reports_waypoint_conflict_in_gamma_s
     assert_condition(unservable_parent, "Conflicted", "False", "NoConflicts");
 
     // Namespace-private (`exportTo: ["."]`) producer-namespace VirtualService
-    // must keep the producer GAMMA route materialized for importing namespaces
+    // using the exact Service FQDN on `/` must keep the producer GAMMA route
+    // materialized for importing namespaces and pass `GatewayConfig::validate`,
     // while surfacing `Conflicted=True` for the local namespace.
+    let private_fqdn_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "default",
+        "reviews-private-vs",
+        json!({
+            "hosts": [REVIEWS],
+            "exportTo": ["."],
+            "http": [{
+                "route": [{"destination": {"host": RATINGS, "port": {"number": 8080}}}]
+            }]
+        }),
+    );
     let mut private_objects = base_services();
-    private_objects.push(reviews_virtual_service(Some(json!(["."]))));
+    private_objects.push(private_fqdn_vs);
     private_objects.push(route);
     let private_translation = translate(&private_objects);
+    private_translation
+        .config
+        .validate()
+        .expect("CP config with exportTo: [\".\"] FQDN VS and producer GAMMA must validate");
     assert_eq!(
         gamma_proxies(&private_translation.config).len(),
         1,
-        "exportTo: [\".\"] VirtualService must not erase producer GAMMA for importing namespaces"
+        "exportTo: [\".\"] FQDN VirtualService on `/` must not erase producer GAMMA for importing namespaces"
     );
     let private_parents = route_parents_status(&private_objects, "HTTPRoute", "reviews-route");
     let private_parent = mesh_parent(&private_parents);
