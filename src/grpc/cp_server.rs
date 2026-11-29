@@ -2785,9 +2785,27 @@ impl CpGrpcServer {
     /// precedence or know custom cluster domains, so shipping both root proxies
     /// would cause the DP to reject the namespace snapshot; MeshSubscribe and
     /// xDS read the unstripped CP snapshot directly and preserve both routes.
-    fn strip_coexisting_producer_gamma_for_config_sync(snapshot: &mut GatewayConfig) {
+    /// Return whether ordinary ConfigSync projection would strip any coexisting
+    /// producer GAMMA proxy from `namespace` in `config`.
+    pub(crate) fn config_sync_projection_changes_namespace(
+        config: &GatewayConfig,
+        namespace: &str,
+    ) -> bool {
+        if config.mesh.is_none()
+            || !config.proxies.iter().any(|p| {
+                p.namespace == namespace
+                    && crate::modes::mesh::config::is_gamma_http_route_proxy_id(&p.id)
+            })
+        {
+            return false;
+        }
+        let mut filtered = Self::filter_config_to_namespace(config, namespace);
+        Self::strip_coexisting_producer_gamma_for_config_sync(&mut filtered)
+    }
+
+    fn strip_coexisting_producer_gamma_for_config_sync(snapshot: &mut GatewayConfig) -> bool {
         let Some(mesh) = snapshot.mesh.as_deref() else {
-            return;
+            return false;
         };
         let mut producer_gamma_ids: HashSet<(String, String)> = HashSet::new();
         for binding in &mesh.virtual_service_http_routes {
@@ -2804,7 +2822,7 @@ impl CpGrpcServer {
             }
         }
         if producer_gamma_ids.is_empty() {
-            return;
+            return false;
         }
         let canonical_host = |host: &str| host.trim().trim_end_matches('.').to_ascii_lowercase();
         let mut vs_root_hosts_by_ns: HashMap<&str, HashSet<String>> = HashMap::new();
@@ -2823,7 +2841,7 @@ impl CpGrpcServer {
             }
         }
         if vs_root_hosts_by_ns.is_empty() {
-            return;
+            return false;
         }
         let mut removed_gamma: HashSet<(String, String)> = HashSet::new();
         for proxy in &snapshot.proxies {
@@ -2843,7 +2861,7 @@ impl CpGrpcServer {
             }
         }
         if removed_gamma.is_empty() {
-            return;
+            return false;
         }
         let mut candidate_upstreams: HashSet<(String, String)> = HashSet::new();
         for proxy in &snapshot.proxies {
@@ -2906,6 +2924,7 @@ impl CpGrpcServer {
             mesh.virtual_service_http_routes
                 .retain(|binding| !binding.proxy_ids.is_empty());
         }
+        true
     }
 
     fn config_json_for_dp(mut snapshot: GatewayConfig) -> Result<String, String> {
@@ -6257,77 +6276,156 @@ mod tests {
                 "CP snapshot with custom-domain GAMMA + private VS validates under example.org",
             );
 
-        // Precondition: CP snapshot holds BOTH the private VS and producer GAMMA
-        // (with GAMMA's exclusive weighted-split upstream and dispatch plugin).
-        assert!(
-            translated
-                .config
-                .proxies
-                .iter()
-                .any(|p| crate::modes::mesh::config::is_gamma_http_route_proxy_id(&p.id)),
-            "CP snapshot must retain producer GAMMA proxy for MeshSubscribe/xDS"
-        );
-        assert!(
-            translated.config.proxies.iter().any(|p| {
+        // Precondition: capture concrete GAMMA and VirtualService IDs (proxies,
+        // bindings, dispatch plugin, weighted upstream) before projection.
+        let gamma_proxy_id = translated
+            .config
+            .proxies
+            .iter()
+            .find(|p| crate::modes::mesh::config::is_gamma_http_route_proxy_id(&p.id))
+            .map(|p| p.id.clone())
+            .expect("CP snapshot must retain producer GAMMA proxy for MeshSubscribe/xDS");
+        let vs_proxy_id = translated
+            .config
+            .proxies
+            .iter()
+            .find(|p| {
                 crate::modes::mesh::config::is_virtual_service_http_route_proxy_id(&p.id)
                     && !crate::modes::mesh::config::is_gamma_http_route_proxy_id(&p.id)
-            }),
-            "CP snapshot must retain namespace-private VirtualService proxy"
-        );
+            })
+            .map(|p| p.id.clone())
+            .expect("CP snapshot must retain namespace-private VirtualService proxy");
+        let gamma_dispatch_plugin_id = translated
+            .config
+            .plugin_configs
+            .iter()
+            .find(|p| {
+                p.plugin_name == "mesh_route_dispatch"
+                    && p.proxy_id.as_deref() == Some(gamma_proxy_id.as_str())
+            })
+            .map(|p| p.id.clone())
+            .expect("GAMMA proxy must own a mesh_route_dispatch plugin");
+        let gamma_weighted_upstream_id = translated
+            .config
+            .upstreams
+            .iter()
+            .find(|u| {
+                u.id.starts_with(crate::modes::mesh::config::GAMMA_ROUTE_UPSTREAM_ID_PREFIX)
+            })
+            .map(|u| u.id.clone())
+            .expect("GAMMA proxy must own a weighted-split upstream");
+        let cp_mesh = translated.config.mesh.as_deref().expect("CP mesh");
+        let gamma_binding_name = cp_mesh
+            .virtual_service_http_routes
+            .iter()
+            .find(|b| b.proxy_ids.contains(&gamma_proxy_id))
+            .map(|b| b.name.clone())
+            .expect("CP mesh must contain producer GAMMA route binding");
+        let vs_binding_name = cp_mesh
+            .virtual_service_http_routes
+            .iter()
+            .find(|b| b.proxy_ids.contains(&vs_proxy_id))
+            .map(|b| b.name.clone())
+            .expect("CP mesh must contain VirtualService route binding");
 
-        // MeshSubscribe projection preserves BOTH routes for mesh DPs.
-        let mut mesh_req = MeshSliceRequest {
+        // MeshSubscribe slice AND decoded xDS HttpRoutesCarrier both preserve
+        // BOTH routes on the custom `example.org` domain.
+        let mesh_req = MeshSliceRequest {
             namespace: "default".to_string(),
+            cluster_domain: "example.org".to_string(),
+            sidecar_http_routes: true,
             ..MeshSliceRequest::default()
         };
-        mesh_req.sidecar_http_routes = true;
         let mesh_filtered = CpGrpcServer::filter_config_to_mesh_request_for_scope(
             &translated.config,
             &mesh_req,
             &CpScope::All,
         );
+        let slice =
+            crate::modes::mesh::slice::MeshSlice::from_gateway_config(&mesh_filtered, mesh_req);
+        let slice_proxy_ids: Vec<&str> = slice
+            .http_routes
+            .proxies
+            .iter()
+            .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str))
+            .collect();
         assert!(
-            mesh_filtered
-                .proxies
-                .iter()
-                .any(|p| crate::modes::mesh::config::is_gamma_http_route_proxy_id(&p.id)),
-            "MeshSubscribe projection must preserve producer GAMMA proxy"
+            slice_proxy_ids.contains(&gamma_proxy_id.as_str())
+                && slice_proxy_ids.contains(&vs_proxy_id.as_str()),
+            "custom-domain MeshSubscribe slice must carry both GAMMA and VS routes: {slice_proxy_ids:?}"
         );
+        let xds_carrier = crate::xds::carrier::build_slice_carriers(&slice)
+            .into_iter()
+            .find(|c| matches!(c, crate::xds::carrier::MeshSliceCarrier::HttpRoutes(_)))
+            .expect("xDS HttpRoutesCarrier must be emitted");
+        let encoded_xds = xds_carrier.encode_value().expect("encode xDS carrier");
+        let decoded_http_routes = match crate::xds::carrier::MeshSliceCarrier::decode(
+            xds_carrier.type_url(),
+            &encoded_xds,
+        )
+        .expect("decode xDS carrier")
+        .expect("recognized HttpRoutesCarrier")
+        {
+            crate::xds::carrier::MeshSliceCarrier::HttpRoutes(routes) => routes,
+            other => panic!("expected HttpRoutesCarrier, got {other:?}"),
+        };
+        let xds_proxy_ids: Vec<&str> = decoded_http_routes
+            .proxies
+            .iter()
+            .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str))
+            .collect();
         assert!(
-            mesh_filtered.proxies.iter().any(|p| {
-                crate::modes::mesh::config::is_virtual_service_http_route_proxy_id(&p.id)
-                    && !crate::modes::mesh::config::is_gamma_http_route_proxy_id(&p.id)
-            }),
-            "MeshSubscribe projection must preserve private VirtualService proxy"
+            xds_proxy_ids.contains(&gamma_proxy_id.as_str())
+                && xds_proxy_ids.contains(&vs_proxy_id.as_str()),
+            "decoded xDS HttpRoutesCarrier must carry both GAMMA and VS routes: {xds_proxy_ids:?}"
         );
 
         // Ordinary ConfigSync DP projection strips the coexisting producer GAMMA
-        // proxy + its exclusive plugins/upstreams so a DP validating with the
-        // default `cluster.local` domain still accepts the snapshot cleanly.
+        // proxy, its dispatch plugin, its exclusive weighted upstream, and its
+        // mesh route binding, while preserving the VirtualService and its binding.
         let filtered = CpGrpcServer::filter_config_to_namespace(&translated.config, "default");
         let wire_json =
             CpGrpcServer::config_json_for_dp(filtered).expect("ConfigSync snapshot serializes");
         let dp_config: GatewayConfig =
             serde_json::from_str(&wire_json).expect("ConfigSync JSON deserializes cleanly");
         assert!(
-            !dp_config
-                .proxies
-                .iter()
-                .any(|p| crate::modes::mesh::config::is_gamma_http_route_proxy_id(&p.id)),
+            !dp_config.proxies.iter().any(|p| p.id == gamma_proxy_id),
             "ConfigSync DP snapshot must strip coexisting producer GAMMA proxy"
         );
         assert!(
-            dp_config.proxies.iter().any(|p| {
-                crate::modes::mesh::config::is_virtual_service_http_route_proxy_id(&p.id)
-                    && !crate::modes::mesh::config::is_gamma_http_route_proxy_id(&p.id)
-            }),
+            dp_config.proxies.iter().any(|p| p.id == vs_proxy_id),
             "ConfigSync DP snapshot must retain the namespace-private VirtualService proxy"
         );
         assert!(
-            !dp_config.upstreams.iter().any(|u| {
-                u.id.starts_with(crate::modes::mesh::config::GAMMA_ROUTE_UPSTREAM_ID_PREFIX)
+            !dp_config.plugin_configs.iter().any(|p| {
+                p.id == gamma_dispatch_plugin_id
+                    || p.proxy_id.as_deref() == Some(gamma_proxy_id.as_str())
             }),
-            "ConfigSync DP snapshot must drop exclusively GAMMA-owned upstreams"
+            "ConfigSync DP snapshot must drop GAMMA's dispatch plugin"
+        );
+        assert!(
+            !dp_config
+                .upstreams
+                .iter()
+                .any(|u| u.id == gamma_weighted_upstream_id),
+            "ConfigSync DP snapshot must drop GAMMA's exclusively owned weighted upstream"
+        );
+        let dp_mesh = dp_config.mesh.as_deref().expect("DP mesh retained");
+        assert!(
+            !dp_mesh
+                .virtual_service_http_routes
+                .iter()
+                .any(|b| b.name == gamma_binding_name || b.proxy_ids.contains(&gamma_proxy_id)),
+            "ConfigSync DP snapshot must not retain a dangling GAMMA route binding: {:?}",
+            dp_mesh.virtual_service_http_routes
+        );
+        assert!(
+            dp_mesh
+                .virtual_service_http_routes
+                .iter()
+                .any(|b| b.name == vs_binding_name && b.proxy_ids.contains(&vs_proxy_id)),
+            "ConfigSync DP snapshot must preserve the VirtualService route binding: {:?}",
+            dp_mesh.virtual_service_http_routes
         );
         dp_config.validate_unique_listen_paths().expect(
             "ConfigSync DP snapshot must pass default cluster.local unique listen-path validation",

@@ -1452,6 +1452,7 @@ pub(crate) fn cas_publish_db_snapshot_with_k8s_overlay(
 /// used, so a normal poll tick still costs exactly one `GatewayConfig` clone.
 /// Only when that combined view is rejected does the per-namespace isolation
 /// pass run, which necessarily clones once per namespace.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn compose_incremental_partitions(
     base: &GatewayConfig,
     partitions: &HashMap<String, IncrementalResult>,
@@ -1559,14 +1560,34 @@ pub(crate) struct PartitionComposeOutcome {
 /// CAS-publish a composed incremental update. On CAS failure, re-compose from
 /// the fresh base so a concurrent K8s reconciler overlay is not reverted
 /// (#2984).
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn cas_publish_incremental_partitions(
     config_arc: &ArcSwap<GatewayConfig>,
     partitions: &HashMap<String, IncrementalResult>,
     last_change_sequences: &HashMap<String, u64>,
 ) -> PartitionComposeOutcome {
+    let cluster_domain = effective_k8s_cluster_domain();
+    cas_publish_incremental_partitions_with_cluster_domain(
+        config_arc,
+        partitions,
+        last_change_sequences,
+        &cluster_domain,
+    )
+}
+
+pub(crate) fn cas_publish_incremental_partitions_with_cluster_domain(
+    config_arc: &ArcSwap<GatewayConfig>,
+    partitions: &HashMap<String, IncrementalResult>,
+    last_change_sequences: &HashMap<String, u64>,
+    cluster_domain: &str,
+) -> PartitionComposeOutcome {
     let mut old_config = config_arc.load();
     loop {
-        let mut outcome = compose_incremental_partitions(old_config.as_ref(), partitions);
+        let mut outcome = compose_incremental_partitions_with_cluster_domain(
+            old_config.as_ref(),
+            partitions,
+            cluster_domain,
+        );
         if outcome.accepted.is_empty() {
             return outcome;
         }
@@ -2041,30 +2062,90 @@ pub(crate) fn publish_cp_incremental(
     mesh_registry: &crate::grpc::mesh_registry::MeshNodeRegistry,
     last_change_sequences: &HashMap<String, u64>,
 ) -> PartitionComposeOutcome {
+    let cluster_domain = effective_k8s_cluster_domain();
+    publish_cp_incremental_with_cluster_domain(
+        publication_gate,
+        config_arc,
+        partitions,
+        version,
+        sequence_cursor,
+        poll_timestamp,
+        broadcasts,
+        dp_registry,
+        cp_scope,
+        mesh_update_tx,
+        mesh_registry,
+        last_change_sequences,
+        &cluster_domain,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_cp_incremental_with_cluster_domain(
+    publication_gate: &CpPublicationGate,
+    config_arc: &ArcSwap<GatewayConfig>,
+    partitions: &HashMap<String, IncrementalResult>,
+    version: &str,
+    sequence_cursor: u64,
+    poll_timestamp: crate::time_compat::UtcTimestamp,
+    broadcasts: &crate::grpc::cp_server::NamespaceBroadcasts,
+    dp_registry: &crate::grpc::cp_server::DpNodeRegistry,
+    cp_scope: &CpScope,
+    mesh_update_tx: &tokio::sync::broadcast::Sender<crate::grpc::mesh_server::MeshConfigBroadcast>,
+    mesh_registry: &crate::grpc::mesh_registry::MeshNodeRegistry,
+    last_change_sequences: &HashMap<String, u64>,
+    cluster_domain: &str,
+) -> PartitionComposeOutcome {
     publication_gate.publish(|| {
-        let outcome =
-            cas_publish_incremental_partitions(config_arc, partitions, last_change_sequences);
+        let pre_config = config_arc.load_full();
+        let outcome = cas_publish_incremental_partitions_with_cluster_domain(
+            config_arc,
+            partitions,
+            last_change_sequences,
+            cluster_domain,
+        );
         if outcome.accepted.is_empty() {
             return outcome;
         }
+        let committed_config = config_arc.load_full();
 
-        // Broadcast only accepted partitions (#2983).
+        // Broadcast only accepted partitions (#2983). When ordinary ConfigSync
+        // projection changes a namespace's pre- or post-update snapshot (e.g.
+        // stripping a coexisting producer GAMMA root proxy on `/`), send the
+        // committed projected `FULL_SNAPSHOT` so connected ordinary DPs
+        // converge to the exact same config as a fresh subscriber without
+        // rejecting the delta.
         for (namespace, namespace_delta) in &outcome.accepted {
-            CpGrpcServer::broadcast_namespace_delta(
-                broadcasts,
-                namespace,
-                namespace_delta,
-                version,
-                dp_registry,
-                // Resource deltas say nothing about trust. A trust rotation or
-                // revocation escalates to a full reload
-                // (`IncrementalFullReloadReason::GatewayTrustBundleChanges`) and
-                // is published as a FULL_SNAPSHOT whose side channel carries the
-                // complete new state, so an incremental tick must leave the
-                // subscriber's applied trust untouched (issue #3727).
-                crate::config::gateway_trust::GatewayTrustPublication::Unchanged,
-                cp_scope,
-            );
+            if CpGrpcServer::config_sync_projection_changes_namespace(&pre_config, namespace)
+                || CpGrpcServer::config_sync_projection_changes_namespace(
+                    &committed_config,
+                    namespace,
+                )
+            {
+                CpGrpcServer::broadcast_namespace_update(
+                    broadcasts,
+                    namespace,
+                    &committed_config,
+                    dp_registry,
+                    cp_scope,
+                );
+            } else {
+                CpGrpcServer::broadcast_namespace_delta(
+                    broadcasts,
+                    namespace,
+                    namespace_delta,
+                    version,
+                    dp_registry,
+                    // Resource deltas say nothing about trust. A trust rotation or
+                    // revocation escalates to a full reload
+                    // (`IncrementalFullReloadReason::GatewayTrustBundleChanges`) and
+                    // is published as a FULL_SNAPSHOT whose side channel carries the
+                    // complete new state, so an incremental tick must leave the
+                    // subscriber's applied trust untouched (issue #3727).
+                    crate::config::gateway_trust::GatewayTrustPublication::Unchanged,
+                    cp_scope,
+                );
+            }
         }
 
         let mesh_delta = union_accepted_deltas(&outcome, sequence_cursor, poll_timestamp);
@@ -2072,7 +2153,7 @@ pub(crate) fn publish_cp_incremental(
             mesh_update_tx,
             mesh_delta,
             version,
-            config_arc.load_full(),
+            committed_config,
             mesh_registry,
         );
         outcome
@@ -5361,6 +5442,127 @@ mod tests {
             !wrong_domain_outcome.accepted.contains_key("default"),
             "per-namespace isolation pass must reject foreign DNS suffix under cluster.local"
         );
+
+        // End-to-end ConfigSync incremental publication: when an accepted
+        // incremental delta introduces both custom-domain root proxies into
+        // `default`, a connected ordinary ConfigSync DP receives the projected
+        // FULL_SNAPSHOT (identical to a fresh subscriber, valid under default
+        // `cluster.local`), while `mesh_update_tx` still receives the original
+        // delta with both proxies.
+        let config_arc = ArcSwap::from_pointee(base.clone());
+        let publication_gate = CpPublicationGate::new();
+        let broadcasts = crate::grpc::cp_server::NamespaceBroadcasts::new(8);
+        let mut dp_rx = broadcasts.sender_for("default").subscribe();
+        let dp_registry = crate::grpc::cp_server::DpNodeRegistry::new();
+        let (mesh_update_tx, mut mesh_rx) =
+            tokio::sync::broadcast::channel::<crate::grpc::mesh_server::MeshConfigBroadcast>(8);
+        let mesh_registry = crate::grpc::mesh_registry::MeshNodeRegistry::new();
+        let single_partition = HashMap::from([(
+            "default".to_string(),
+            partitions
+                .get("default")
+                .expect("default partition")
+                .clone(),
+        )]);
+        let published = publish_cp_incremental_with_cluster_domain(
+            &publication_gate,
+            &config_arc,
+            &single_partition,
+            "v-gamma-coexist-1",
+            1,
+            crate::time_compat::UtcTimestamp::now(),
+            &broadcasts,
+            &dp_registry,
+            &CpScope::All,
+            &mesh_update_tx,
+            &mesh_registry,
+            &HashMap::new(),
+            "example.org",
+        );
+        assert!(
+            published.accepted.contains_key("default"),
+            "custom-domain incremental publish must accept default partition"
+        );
+        let dp_update = dp_rx
+            .try_recv()
+            .expect("connected ConfigSync DP must receive projected FULL_SNAPSHOT");
+        assert_eq!(
+            dp_update.update_type, 0,
+            "projection-affected namespace must publish FULL_SNAPSHOT (0) to connected DPs"
+        );
+        let connected_dp_cfg: GatewayConfig = serde_json::from_str(&dp_update.config_json)
+            .expect("connected DP FULL_SNAPSHOT JSON deserializes");
+        connected_dp_cfg
+            .validate_unique_listen_paths()
+            .expect("connected DP FULL_SNAPSHOT must pass default cluster.local validation");
+        assert!(
+            !connected_dp_cfg
+                .proxies
+                .iter()
+                .any(|p| p.id == "istio-vs-gamma_service-reviews"),
+            "connected DP must not receive coexisting producer GAMMA proxy"
+        );
+        assert!(
+            connected_dp_cfg
+                .proxies
+                .iter()
+                .any(|p| p.id == "istio-vs-reviews-private"),
+            "connected DP must retain namespace-private VirtualService proxy"
+        );
+        // Compare against a fresh subscriber reading from the committed CP snapshot.
+        let committed = config_arc.load_full();
+        let fresh_filtered = CpGrpcServer::filter_config_to_namespace(&committed, "default");
+        let fresh_tx = broadcasts.sender_for("fresh-compare");
+        let mut fresh_rx = fresh_tx.subscribe();
+        CpGrpcServer::broadcast_update(&fresh_tx, &fresh_filtered);
+        let fresh_update = fresh_rx
+            .try_recv()
+            .expect("fresh subscriber snapshot emitted");
+        let fresh_dp_cfg: GatewayConfig = serde_json::from_str(&fresh_update.config_json)
+            .expect("fresh DP snapshot deserializes");
+        assert_eq!(
+            connected_dp_cfg
+                .proxies
+                .iter()
+                .map(|p| &p.id)
+                .collect::<Vec<_>>(),
+            fresh_dp_cfg
+                .proxies
+                .iter()
+                .map(|p| &p.id)
+                .collect::<Vec<_>>(),
+            "connected DP must converge to the exact same proxy set as a fresh subscriber"
+        );
+        assert_eq!(
+            connected_dp_cfg
+                .mesh
+                .as_deref()
+                .map(|m| &m.virtual_service_http_routes),
+            fresh_dp_cfg
+                .mesh
+                .as_deref()
+                .map(|m| &m.virtual_service_http_routes),
+            "connected DP must converge to the exact same mesh route bindings as a fresh subscriber"
+        );
+        // Mesh channel still receives the original unstripped delta with both proxies.
+        match mesh_rx
+            .try_recv()
+            .expect("mesh broadcast channel must receive original delta")
+        {
+            crate::grpc::mesh_server::MeshConfigBroadcast::Delta { result, .. } => {
+                let mesh_ids: Vec<&str> = result
+                    .added_or_modified_proxies
+                    .iter()
+                    .map(|p| p.id.as_str())
+                    .collect();
+                assert!(
+                    mesh_ids.contains(&"istio-vs-gamma_service-reviews")
+                        && mesh_ids.contains(&"istio-vs-reviews-private"),
+                    "mesh delta must still carry both GAMMA and VS proxies: {mesh_ids:?}"
+                );
+            }
+            other => panic!("expected MeshConfigBroadcast::Delta, got {other:?}"),
+        }
     }
 
     #[test]
