@@ -5483,6 +5483,11 @@ fn prune_proxies_from_route_set(route_set: &mut MeshHttpRouteSet, removed_ids: &
 /// Whether a weighted split upstream expands leg-by-leg on the data plane
 /// (matching `src/modes/mesh/mod.rs:6075-6258`) instead of remaining a single
 /// flattened `upstream_id` entry in the NodeWaypoint authorization table.
+///
+/// Mirrors `admit_destination_rules` lookup-tier filtering so an exported
+/// DestinationRule from an unrelated third namespace never tricks slice
+/// admission into expecting leg expansion when the runtime slice omits that
+/// rule.
 fn split_expands_into_legs(
     targets: &[(&str, u16)],
     mesh: &MeshConfig,
@@ -5494,6 +5499,7 @@ fn split_expands_into_legs(
         return true;
     }
     let cluster_domain_norm = cluster_domain.trim().trim_matches('.').to_ascii_lowercase();
+    let root_namespace = mesh.istio_root_namespace.as_str();
     targets.iter().any(|(host, _)| {
         if let Some((svc_name, svc_ns)) = crate::config_sources::k8s::service_host_components(
             host,
@@ -5506,17 +5512,63 @@ fn split_expands_into_legs(
             let fqdn = format!("{svc_name}.{svc_ns}.svc.{cluster_domain_norm}");
             mesh.destination_rules.iter().any(|rule| {
                 destination_rule_exported_to_namespace(rule, effective_namespace)
+                    && destination_rule_lookup_tier(
+                        rule,
+                        effective_namespace,
+                        Some(svc_ns),
+                        root_namespace,
+                    )
+                    .is_in_lookup_path()
                     && super::destination_rule_host_specificity(&rule.host, &rule.namespace, &fqdn)
                         .is_some()
             })
         } else {
             mesh.destination_rules.iter().any(|rule| {
-                destination_rule_exported_to_namespace(rule, effective_namespace)
-                    && super::destination_rule_host_specificity(&rule.host, &rule.namespace, host)
-                        .is_some()
+                if !destination_rule_exported_to_namespace(rule, effective_namespace)
+                    || super::destination_rule_host_specificity(&rule.host, &rule.namespace, host)
+                        .is_none()
+                {
+                    return false;
+                }
+                let in_lookup =
+                    destination_rule_lookup_tier(rule, effective_namespace, None, root_namespace)
+                        .is_in_lookup_path();
+                in_lookup
+                    || mesh.service_entries.iter().any(|se| {
+                        se.namespace == rule.namespace
+                            && se.hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+                    })
             })
         }
     })
+}
+
+/// Whether an expanded weighted-split leg is dialable on the data plane
+/// (matching `src/modes/mesh/mod.rs:6149`, where a cluster Service with zero
+/// workloads is removed from the leg list instead of entering the NodeWaypoint
+/// authorization branch table).
+fn expanded_split_leg_is_dialable(
+    host: &str,
+    port: u16,
+    mesh: &MeshConfig,
+    effective_namespace: &str,
+    cluster_domain: &str,
+) -> bool {
+    let cluster_domain_norm = cluster_domain.trim().trim_matches('.').to_ascii_lowercase();
+    if let Some((svc_name, svc_ns)) = crate::config_sources::k8s::service_host_components(
+        host,
+        effective_namespace,
+        &cluster_domain_norm,
+    ) {
+        mesh.services.iter().any(|svc| {
+            svc.namespace == svc_ns
+                && svc.name == svc_name
+                && !svc.workloads.is_empty()
+                && svc.ports.iter().any(|p| p.port == port)
+        })
+    } else {
+        true
+    }
 }
 
 /// Return `(referenced_split_upstream_ids, exact_authz_branch_count)` for a
@@ -5607,7 +5659,15 @@ fn rules_split_and_branch_counts(
                 .collect();
             if split_expands_into_legs(&targets, mesh, effective_namespace, cluster_domain, false) {
                 for (host, port) in targets {
-                    authz_branches.insert((host.to_ascii_lowercase(), port));
+                    if expanded_split_leg_is_dialable(
+                        host,
+                        port,
+                        mesh,
+                        effective_namespace,
+                        cluster_domain,
+                    ) {
+                        authz_branches.insert((host.to_ascii_lowercase(), port));
+                    }
                 }
             } else {
                 flattened_split_count += 1;
@@ -5982,7 +6042,15 @@ fn node_waypoint_http_route_set(
                     emit_proxy_namespace,
                 ) {
                     for (host, port) in targets {
-                        authz_branches.insert((host.to_ascii_lowercase(), port));
+                        if expanded_split_leg_is_dialable(
+                            host,
+                            port,
+                            mesh,
+                            effective_ns,
+                            cluster_domain,
+                        ) {
+                            authz_branches.insert((host.to_ascii_lowercase(), port));
+                        }
                     }
                 } else {
                     flattened_split_count += 1;

@@ -288,6 +288,19 @@ fn a_gateway_listener_never_serves_a_gamma_route() {
     );
 }
 
+fn workload_with_owned_ip(
+    name: &str,
+    namespace: &str,
+    ip: &str,
+) -> ferrum_edge::modes::mesh::config::Workload {
+    let mut wl = workload_for(name, namespace, [], []);
+    wl.selector
+        .labels
+        .insert("app".to_string(), name.to_string());
+    wl.addresses = vec![ip.to_string()];
+    wl
+}
+
 fn sidecar_importing(
     namespace: &str,
     name: &str,
@@ -1078,7 +1091,7 @@ fn node_waypoint_gamma_merge_preserves_producer_when_combined_splits_exceed_limi
         .enumerate()
     {
         let ip = format!("10.0.60.{}", idx + 1);
-        let wl = workload_for(name, DEFAULT_NAMESPACE, [("app", name)], [ip.as_str()]);
+        let wl = workload_with_owned_ip(name, DEFAULT_NAMESPACE, &ip);
         mixed_mesh
             .services
             .push(service_for(name, DEFAULT_NAMESPACE, &[&wl]));
@@ -1086,7 +1099,7 @@ fn node_waypoint_gamma_merge_preserves_producer_when_combined_splits_exceed_limi
     }
     for (idx, name) in ["local-a", "local-b"].into_iter().enumerate() {
         let ip = format!("10.0.61.{}", idx + 1);
-        let wl = workload_for(name, "clients", [("app", name)], [ip.as_str()]);
+        let wl = workload_with_owned_ip(name, "clients", &ip);
         mixed_mesh
             .services
             .push(service_for(name, "clients", &[&wl]));
@@ -1248,12 +1261,7 @@ fn node_waypoint_gamma_merge_preserves_producer_when_direct_backends_exceed_bran
         for (prefix, octet) in [("c-svc", 30u8), ("p-svc", 40u8)] {
             let name = format!("{prefix}-{idx}");
             let ip = format!("10.0.{octet}.{}", idx + 1);
-            let wl = workload_for(
-                &name,
-                DEFAULT_NAMESPACE,
-                [("app", name.as_str())],
-                [ip.as_str()],
-            );
+            let wl = workload_with_owned_ip(&name, DEFAULT_NAMESPACE, &ip);
             mesh.services
                 .push(service_for(&name, DEFAULT_NAMESPACE, &[&wl]));
             mesh.workloads.push(wl);
@@ -1337,12 +1345,7 @@ fn node_waypoint_gamma_merge_preserves_producer_when_direct_backends_exceed_bran
     for idx in 0..64usize {
         let name = format!("b-svc-{idx}");
         let ip = format!("10.0.50.{}", idx + 1);
-        let wl = workload_for(
-            &name,
-            DEFAULT_NAMESPACE,
-            [("app", name.as_str())],
-            [ip.as_str()],
-        );
+        let wl = workload_with_owned_ip(&name, DEFAULT_NAMESPACE, &ip);
         b_mesh
             .services
             .push(service_for(&name, DEFAULT_NAMESPACE, &[&wl]));
