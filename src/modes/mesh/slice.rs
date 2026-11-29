@@ -2443,30 +2443,56 @@ impl MeshSlice {
                         }
                     }
                     let mut withheld = project_http_routes(&union_drs);
-                    let final_hosts =
-                        carried_route_destination_hosts(&withheld, &virtual_service_l4_upstreams);
-                    let final_xns_targets = cross_namespace_target_services(&withheld);
-                    let final_xns_ns: BTreeSet<&str> =
-                        final_xns_targets.iter().map(|(ns, _)| *ns).collect();
-                    let final_drs = admit_slice_destination_rules(&final_hosts, &final_xns_ns);
-                    if final_drs != union_drs {
-                        let under_final = project_http_routes(&final_drs);
-                        let valid_under_final: HashSet<String> = under_final
-                            .proxies
-                            .iter()
-                            .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str))
-                            .map(str::to_string)
-                            .collect();
-                        let invalid: HashSet<String> = withheld
-                            .proxies
-                            .iter()
-                            .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str))
-                            .filter(|id| !valid_under_final.contains(*id))
-                            .map(str::to_string)
-                            .collect();
-                        if !invalid.is_empty() {
-                            prune_proxies_from_route_set(&mut withheld, &invalid);
+                    // Strictly monotonic validation loop: validate every
+                    // retained GAMMA proxy's exact dispatch rules and upstreams
+                    // against the DestinationRules admitted by the current
+                    // `withheld` set, pruning any proxy that overflows until
+                    // every carried proxy is valid under the exact emitted
+                    // `slice.destination_rules`.
+                    loop {
+                        let final_hosts = carried_route_destination_hosts(
+                            &withheld,
+                            &virtual_service_l4_upstreams,
+                        );
+                        let final_xns_targets = cross_namespace_target_services(&withheld);
+                        let final_xns_ns: BTreeSet<&str> =
+                            final_xns_targets.iter().map(|(ns, _)| *ns).collect();
+                        let final_drs = admit_slice_destination_rules(&final_hosts, &final_xns_ns);
+                        let check_ctx = SplitBranchContext {
+                            mesh,
+                            admitted_destination_rules: &final_drs,
+                            effective_namespace,
+                            cluster_domain: &cluster_domain,
+                            topology: split_leg_topology,
+                        };
+                        let mut invalid: HashSet<String> = HashSet::new();
+                        for proxy in &withheld.proxies {
+                            let Some(pid) = proxy.get("id").and_then(serde_json::Value::as_str)
+                            else {
+                                continue;
+                            };
+                            if !crate::modes::mesh::config::is_gamma_http_route_proxy_id(pid) {
+                                continue;
+                            }
+                            let rules = producer_dispatch_rules(&withheld, pid);
+                            let (splits, branch_count) = rules_split_and_branch_counts(
+                                &rules,
+                                Some(proxy),
+                                &[&withheld.upstreams],
+                                &check_ctx,
+                            );
+                            if splits.len()
+                                > crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
+                                || branch_count
+                                    > crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES
+                            {
+                                invalid.insert(pid.to_string());
+                            }
                         }
+                        if invalid.is_empty() {
+                            break;
+                        }
+                        prune_proxies_from_route_set(&mut withheld, &invalid);
                     }
                     projected = withheld;
                 }
