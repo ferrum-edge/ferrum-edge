@@ -173,6 +173,15 @@ fn routed_proxy_id(
     }
 }
 
+/// Match a Gateway API `PathPrefix` literal inside serialized `mesh_route_dispatch`
+/// JSON, accounting for `regex::escape` escaping `-` as `\-` (serialized as `\\-`
+/// in JSON).
+fn rule_matches_path_prefix(value: &Value, prefix: &str) -> bool {
+    let text = value.to_string();
+    let regex_json_escaped = prefix.replace('-', r"\\-");
+    text.contains(prefix) || text.contains(&regex_json_escaped)
+}
+
 #[test]
 fn gamma_routes_ride_the_sidecar_and_node_waypoint_slices_only() {
     let config = producer_config();
@@ -1015,7 +1024,7 @@ fn node_waypoint_gamma_merge_preserves_producer_when_combined_splits_exceed_limi
         "standalone producer /api rule must survive unconsumed: {nw_dispatch}"
     );
     assert!(
-        !nw_dispatch.to_string().contains("/c-0"),
+        !rule_matches_path_prefix(nw_dispatch, "/c-0"),
         "oversized consumer merge must be withheld rather than merged into 65 splits: {nw_dispatch}"
     );
     let prepared = prepare_gateway_config_from_mesh_slice(&nw_slice, &clients_nw_runtime)
@@ -1126,11 +1135,11 @@ fn node_waypoint_gamma_merge_preserves_producer_when_combined_splits_exceed_limi
         .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
         .expect("surviving mixed producer dispatch");
     assert!(
-        mixed_dispatch.to_string().contains("/mixed-prod"),
+        rule_matches_path_prefix(mixed_dispatch, "/mixed-prod"),
         "standalone producer /mixed-prod must survive unconsumed: {mixed_dispatch}"
     );
     assert!(
-        !mixed_dispatch.to_string().contains("/ml-0"),
+        !rule_matches_path_prefix(mixed_dispatch, "/ml-0"),
         "mixed-split consumer override must be withheld rather than overflowing NodeWaypoint authz table"
     );
     let mixed_prepared = prepare_gateway_config_from_mesh_slice(&mixed_slice, &clients_nw_runtime)
@@ -1291,11 +1300,11 @@ fn node_waypoint_gamma_merge_preserves_producer_when_direct_backends_exceed_bran
         .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
         .expect("surviving producer dispatch plugin");
     assert!(
-        nw_dispatch.to_string().contains("/pd-0"),
+        rule_matches_path_prefix(nw_dispatch, "/pd-0"),
         "standalone producer direct-backend rules must survive unconsumed"
     );
     assert!(
-        !nw_dispatch.to_string().contains("/cd-0"),
+        !rule_matches_path_prefix(nw_dispatch, "/cd-0"),
         "consumer direct-backend rules must not merge past MAX_NODE_WAYPOINT_ROUTE_BRANCHES"
     );
     let prepared = prepare_gateway_config_from_mesh_slice(&nw_slice, &clients_nw_runtime)
@@ -1375,7 +1384,7 @@ fn node_waypoint_gamma_merge_preserves_producer_when_direct_backends_exceed_bran
         "producer /api route must survive when consumer has 64 direct backends + own placeholder (= 65 > 64): {boundary_dispatch}"
     );
     assert!(
-        !boundary_dispatch.to_string().contains("/b-0"),
+        !rule_matches_path_prefix(boundary_dispatch, "/b-0"),
         "64-direct-backend (+ own placeholder = 65) consumer must be withheld before precedence"
     );
 }
@@ -1471,13 +1480,13 @@ fn port_scoped_consumer_override_preserves_producer_on_other_ports_for_sidecar_a
         .expect("Sidecar merged dispatch");
     let sc_rules = sc_dispatch["config"]["rules"].as_array().expect("rules");
     assert_eq!(sc_rules[0]["match"]["port"], json!(8080));
-    assert!(sc_rules[0].to_string().contains("/cons-8080"));
+    assert!(rule_matches_path_prefix(&sc_rules[0], "/cons-8080"));
     assert_eq!(sc_rules[1]["match"]["port"], json!(8080));
     assert_eq!(sc_rules[1]["fault"]["abort"]["status_code"], json!(404));
     assert!(
-        sc_rules[2..]
-            .iter()
-            .any(|r| { r["match"]["port"] == json!(9090) && r.to_string().contains("/prod-9090") }),
+        sc_rules[2..].iter().any(|r| {
+            r["match"]["port"] == json!(9090) && rule_matches_path_prefix(r, "/prod-9090")
+        }),
         "Sidecar must preserve producer /prod-9090 rule on disjoint port 9090: {sc_rules:?}"
     );
     prepare_gateway_config_from_mesh_slice(&sc_slice, &sidecar_rt)
@@ -1501,7 +1510,7 @@ fn port_scoped_consumer_override_preserves_producer_on_other_ports_for_sidecar_a
     let nw_rules = nw_dispatch["config"]["rules"].as_array().expect("rules");
     assert_eq!(nw_rules[0]["match"]["source_namespace"], json!("clients"));
     assert_eq!(nw_rules[0]["match"]["port"], json!(8080));
-    assert!(nw_rules[0].to_string().contains("/cons-8080"));
+    assert!(rule_matches_path_prefix(&nw_rules[0], "/cons-8080"));
     assert_eq!(nw_rules[1]["match"]["source_namespace"], json!("clients"));
     assert_eq!(nw_rules[1]["match"]["port"], json!(8080));
     assert_eq!(nw_rules[1]["fault"]["abort"]["status_code"], json!(404));
@@ -1509,14 +1518,14 @@ fn port_scoped_consumer_override_preserves_producer_on_other_ports_for_sidecar_a
         nw_rules[2..].iter().any(|r| {
             r["match"]["source_namespace"].is_null()
                 && r["match"]["port"] == json!(9090)
-                && r.to_string().contains("/prod-9090")
+                && rule_matches_path_prefix(r, "/prod-9090")
         }),
         "NodeWaypoint must preserve producer /prod-9090 for all namespaces: {nw_rules:?}"
     );
     // Ensure no consumer 9090 pass-through appears BEFORE `/prod-9090`.
     let prod_idx = nw_rules
         .iter()
-        .position(|r| r.to_string().contains("/prod-9090"))
+        .position(|r| rule_matches_path_prefix(r, "/prod-9090"))
         .expect("producer 9090 rule index");
     assert!(
         nw_rules[..prod_idx]
@@ -2312,11 +2321,11 @@ fn expanded_external_splits_count_per_split_residual_upstreams_against_branch_li
         .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
         .expect("surviving producer dispatch");
     assert!(
-        dispatch.to_string().contains("/prod-ok"),
+        rule_matches_path_prefix(dispatch, "/prod-ok"),
         "standalone producer /prod-ok must survive: {dispatch}"
     );
     assert!(
-        !dispatch.to_string().contains("/ext-split-0"),
+        !rule_matches_path_prefix(dispatch, "/ext-split-0"),
         "consumer route with 66 per-split residual external branches must be withheld: {dispatch}"
     );
     let prepared = prepare_gateway_config_from_mesh_slice(&slice, &clients_nw_runtime)

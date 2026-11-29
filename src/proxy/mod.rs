@@ -38836,7 +38836,7 @@ async fn handle_proxy_request_inner(
     // - A plain outbound Service VIP serves as fallback when `Host` did not
     //   match an explicit route (e.g. IPv6 `[fd00::20]:8080` literal).
     let mut routed_by_vip = false;
-    let route_match = if service_waypoint_partition.is_none()
+    let route_match = if ctx.service_waypoint_l7.is_none()
         && !routed_by_direct_workload
         && ctx.mesh_direction == Some(crate::modes::mesh::MeshTrafficDirection::Outbound)
         && let Some(orig_dst) = ctx.orig_dst

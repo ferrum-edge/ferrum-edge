@@ -365,7 +365,7 @@ fn producer_route_status_reports_the_service_parent_under_the_mesh_controller() 
         .as_str()
         .expect("message");
     assert!(
-        message.contains("Sidecar and NodeWaypoint"),
+        message.contains("Sidecar, NodeWaypoint, and bound ServiceWaypoint"),
         "status names where the route applies: {message}"
     );
 }
