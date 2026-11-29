@@ -59,7 +59,7 @@ Each run writes `target/mesh-e2e-service-waypoint/live-assertions.json`
 
 | Assertion | Proof |
 |---|---|
-| `service_waypoint.binding.bound_services_projected` | `GET /service-waypoint/services` on both waypoint replicas names `swp` and exactly the four bound `(namespace, name)` pairs; any other Service in any namespace fails (required in every run, including the adoption window below) |
+| `service_waypoint.binding.bound_services_projected` | `GET /service-waypoint/services` on both waypoint replicas names `swp` and exactly the four bound `(namespace, name)` pairs; any other Service in any namespace fails |
 | `service_waypoint.status.mesh_http_routes_reported` | the split VirtualService reports `FerrumAccepted=True` with `status.ferrum.translation.mesh_http_routes: sidecar_node_and_service_waypoint` |
 | `service_waypoint.virtual_service.weighted_split_90_10` | **1000** inner requests, each over its own HBONE tunnel to the `swsvc` host, all complete (curl exit 0) with 200 from a leg, with the `swsvc-v1` count in **[850, 950]** (the design's 85-95%). With `X ~ Binomial(1000, 0.9)` (sd 9.49) that is +-5.3 sd: `P(X<850)=2.8e-7`, `P(X>950)=2.8e-9`; 100/0, 50/50 and a 96/4 drift fail. The sample stops as soon as it can no longer pass |
 | `service_waypoint.virtual_service.header_match_and_per_branch_authz` | all **100** `x-canary: true` requests reach `swsvc-v2`; `x-canary: true` + `x-deny: true` is refused **403** by swsvc-v2's own AuthorizationPolicy (`targetRefs` Service `swsvc-v2`, DENY on `request.headers[x-deny]`) and the waypoint's `GET /mesh/policy-denies/recent` records the deny for that policy; `x-stable: true` + `x-deny: true` is still served by `swsvc-v1` (no policy) |

@@ -1655,7 +1655,7 @@ main() {
 
   probe_binding || true
   run_l7_probes
-  # Read by the workflow gate to report the adoption-window state.
+  # Read by the workflow gate, which requires 'present' and fails closed otherwise.
   printf '%s\n' "$L7_STATE" > "$RESULTS_DIR/l7-state.txt"
 
   require_live_assertions
