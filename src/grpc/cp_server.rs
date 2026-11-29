@@ -1719,7 +1719,7 @@ impl CpGrpcServer {
                 .collect();
         }
         let gamma_parent_metadata_services: BTreeSet<(String, String)> =
-            if request.sidecar_http_routes || request.node_waypoint_http_routes {
+            if request.sidecar_http_routes || request.node_waypoint_capture_scoping {
                 mesh.virtual_service_http_routes
                     .iter()
                     .filter(|routes| routes.namespace == namespace)
@@ -6011,7 +6011,7 @@ mod tests {
                     },
                 ],
                 virtual_service_http_routes: vec![MeshVirtualServiceHttpRoutes {
-                    name: "gamma-service-default-reviews".to_string(),
+                    name: "gamma_default_reviews".to_string(),
                     namespace: "clients".to_string(),
                     export_to: vec![".".to_string()],
                     proxy_ids: vec!["istio-vs-gamma_service-clients-default-reviews".to_string()],
@@ -6021,6 +6021,11 @@ mod tests {
             })),
             ..Default::default()
         };
+        assert_eq!(
+            crate::modes::mesh::config::gamma_binding_service_key("gamma_default_reviews"),
+            Some(("default", "reviews")),
+            "fixture must exercise the real GAMMA binding name format"
+        );
 
         // Ordinary ConfigSync namespace filtering (`sidecar_http_routes == false`,
         // `node_waypoint_http_routes == false`) must NEVER retain the foreign

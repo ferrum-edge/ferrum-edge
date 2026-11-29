@@ -1094,6 +1094,83 @@ fn node_waypoint_gamma_merge_preserves_producer_when_direct_backends_exceed_bran
             .iter()
             .any(|p| p.id.starts_with("istio-vs-gamma_"))
     );
+
+    // Exact boundary check: a single consumer GAMMA route with 64 distinct
+    // direct backends plus its own `GAMMA_NO_FORWARD_HOST` placeholder yields
+    // 65 authorization entries (> 64) and must be withheld in Pass 1 BEFORE
+    // consumer-vs-producer precedence so the producer still rides cleanly on
+    // Sidecar as well.
+    let mut boundary_objs = vec![
+        k8s_service(DEFAULT_NAMESPACE, "reviews"),
+        k8s_service(DEFAULT_NAMESPACE, "ratings"),
+    ];
+    let mut consumer_64_rules = Vec::new();
+    for idx in 0..64usize {
+        let name = format!("b-svc-{idx}");
+        boundary_objs.push(k8s_service(DEFAULT_NAMESPACE, &name));
+        consumer_64_rules.push(json!({
+            "matches": [{"path": {"type": "PathPrefix", "value": format!("/b-{idx}")}}],
+            "backendRefs": [{"name": name, "namespace": DEFAULT_NAMESPACE, "port": 8080}]
+        }));
+    }
+    boundary_objs.push(gamma_route(
+        DEFAULT_NAMESPACE,
+        DEFAULT_NAMESPACE,
+        DEFAULT_NAMESPACE,
+    ));
+    boundary_objs.push(object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "clients",
+        "reviews-consumer-64-direct",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080}],
+            "rules": consumer_64_rules
+        }),
+    ));
+    let mut boundary_cfg = translated_config(&boundary_objs);
+    let b_mesh = boundary_cfg.mesh.as_mut().expect("mesh");
+    for idx in 0..64usize {
+        let name = format!("b-svc-{idx}");
+        let ip = format!("10.0.50.{}", idx + 1);
+        let wl = workload_for(
+            &name,
+            DEFAULT_NAMESPACE,
+            [("app", name.as_str())],
+            [ip.as_str()],
+        );
+        b_mesh
+            .services
+            .push(service_for(&name, DEFAULT_NAMESPACE, &[&wl]));
+        b_mesh.workloads.push(wl);
+    }
+    b_mesh.sidecars.push(sidecar_importing(
+        "clients",
+        "clients-imports-default",
+        &["./*", "default/*"],
+    ));
+    boundary_cfg.normalize_fields();
+    boundary_cfg.normalize_mesh_fields();
+
+    let mut sidecar_rt = runtime_for_topology(MeshTopology::Sidecar);
+    sidecar_rt.namespace = "clients".to_string();
+    sidecar_rt.sidecar_enforced = true;
+    let boundary_slice = slice_for(&boundary_cfg, &sidecar_rt);
+    assert_eq!(boundary_slice.http_routes.proxies.len(), 1);
+    let boundary_dispatch = boundary_slice
+        .http_routes
+        .plugin_configs
+        .iter()
+        .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
+        .expect("producer dispatch survives 64+own=65 direct-backend consumer withholding");
+    assert!(
+        boundary_dispatch.to_string().contains("/api"),
+        "producer /api route must survive when consumer has 64 direct backends + own placeholder (= 65 > 64): {boundary_dispatch}"
+    );
+    assert!(
+        !boundary_dispatch.to_string().contains("/b-0"),
+        "64-direct-backend (+ own placeholder = 65) consumer must be withheld before precedence"
+    );
 }
 
 /// Phase 2 (#7538, GEP-1294 port semantics): on a dual-port Service (8080 + 9090),

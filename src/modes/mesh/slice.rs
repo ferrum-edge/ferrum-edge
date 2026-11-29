@@ -4953,7 +4953,17 @@ fn reconcile_consumer_and_producer_gamma_routes(
                 consumer_proxy_id,
                 producer_proxy_id,
             ) {
-                dropped_consumer_proxy_ids.insert(consumer_proxy_id.clone());
+                // Immediately drop consumer and transplant standalone producer
+                // into `local_set` so its freed cross-namespace budget slots
+                // are reserved before `merge_http_route_sets_within_budget`.
+                replace_consumer_with_producer(
+                    local_set,
+                    producer_set,
+                    consumer_proxy_id,
+                    producer_proxy_id,
+                    &mut existing_upstream_ids,
+                );
+                consumed_producer_proxy_ids.insert(producer_proxy_id.clone());
             } else {
                 consumed_producer_proxy_ids.insert(producer_proxy_id.clone());
             }
@@ -5021,15 +5031,23 @@ fn reconcile_consumer_and_producer_gamma_routes(
                     extra_targets,
                 );
                 consumed_producer_proxy_ids.insert(producer_proxy_id.clone());
-            } else if !fits_dp_limits
-                || producer_fits_after_dropping_consumer(
+            } else if producer_fits_after_dropping_consumer(
+                local_set,
+                producer_set,
+                consumer_proxy_id,
+                producer_proxy_id,
+            ) {
+                // Immediately drop consumer and transplant standalone producer
+                // into `local_set` so its freed cross-namespace budget slots
+                // cannot be stolen by an earlier producer in `producer_set`.
+                replace_consumer_with_producer(
                     local_set,
                     producer_set,
                     consumer_proxy_id,
                     producer_proxy_id,
-                )
-            {
-                dropped_consumer_proxy_ids.insert(consumer_proxy_id.clone());
+                    &mut existing_upstream_ids,
+                );
+                consumed_producer_proxy_ids.insert(producer_proxy_id.clone());
             } else {
                 // Dropping the consumer still would not free enough cross-ns
                 // budget for the producer to survive `merge_http_route_sets_within_budget`;
@@ -5335,6 +5353,64 @@ fn copy_producer_aux_and_upstreams(
         .extend(extra_targets);
 }
 
+fn replace_consumer_with_producer(
+    local_set: &mut MeshHttpRouteSet,
+    producer_set: &MeshHttpRouteSet,
+    consumer_proxy_id: &str,
+    producer_proxy_id: &str,
+    existing_upstream_ids: &mut HashSet<String>,
+) {
+    let removed = HashSet::from([consumer_proxy_id.to_string()]);
+    prune_proxies_from_route_set(local_set, &removed);
+    *existing_upstream_ids = local_set
+        .upstreams
+        .iter()
+        .filter_map(|u| u.get("id").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+        .collect();
+    let existing_plugin_ids: HashSet<String> = local_set
+        .plugin_configs
+        .iter()
+        .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+        .collect();
+    if let Some(proxy) = producer_set
+        .proxies
+        .iter()
+        .find(|p| p.get("id").and_then(serde_json::Value::as_str) == Some(producer_proxy_id))
+    {
+        local_set.proxies.push(proxy.clone());
+    }
+    for plugin in &producer_set.plugin_configs {
+        if plugin.get("proxy_id").and_then(serde_json::Value::as_str) == Some(producer_proxy_id)
+            && let Some(pid) = plugin.get("id").and_then(serde_json::Value::as_str)
+            && !existing_plugin_ids.contains(pid)
+        {
+            local_set.plugin_configs.push(plugin.clone());
+        }
+    }
+    let producer_upstreams = referenced_upstream_ids_for_proxy(producer_set, producer_proxy_id);
+    for upstream in &producer_set.upstreams {
+        if let Some(uid) = upstream.get("id").and_then(serde_json::Value::as_str)
+            && producer_upstreams.contains(uid)
+            && existing_upstream_ids.insert(uid.to_string())
+        {
+            local_set.upstreams.push(upstream.clone());
+        }
+    }
+    for target in &producer_set.authorized_cross_namespace_targets {
+        if target.proxy_id == producer_proxy_id
+            && !local_set
+                .authorized_cross_namespace_targets
+                .contains(target)
+        {
+            local_set
+                .authorized_cross_namespace_targets
+                .push(target.clone());
+        }
+    }
+}
+
 fn prune_proxies_from_route_set(route_set: &mut MeshHttpRouteSet, removed_ids: &HashSet<String>) {
     route_set.proxies.retain(|p| {
         p.get("id")
@@ -5385,9 +5461,8 @@ fn rules_split_and_branch_counts(
             .and_then(|p| u16::try_from(p).ok())
             .unwrap_or(0);
         if proxy.get("upstream_id").is_none()
-            && !default_host.is_empty()
+            && !default_host.trim().is_empty()
             && default_port != 0
-            && !default_host.eq_ignore_ascii_case(crate::modes::mesh::config::GAMMA_NO_FORWARD_HOST)
         {
             branches.insert((default_host.to_ascii_lowercase(), default_port));
         }
@@ -5409,10 +5484,7 @@ fn rules_split_and_branch_counts(
             .and_then(serde_json::Value::as_u64)
             .and_then(|p| u16::try_from(p).ok())
             .unwrap_or(default_port);
-        if !host.is_empty()
-            && port != 0
-            && !host.eq_ignore_ascii_case(crate::modes::mesh::config::GAMMA_NO_FORWARD_HOST)
-        {
+        if !host.trim().is_empty() && port != 0 {
             branches.insert((host.to_ascii_lowercase(), port));
         }
     }
@@ -5737,10 +5809,52 @@ fn node_waypoint_http_route_set(
         // consumer-vs-producer precedence is decided so it never suppresses a
         // valid producer GAMMA route.
         if is_gamma_proxy {
-            let distinct_branches: BTreeSet<(String, u16)> = destinations
+            let mut distinct_branches: BTreeSet<(String, u16)> = destinations
                 .iter()
                 .map(|(h, p)| (h.to_ascii_lowercase(), *p))
                 .collect();
+            // The NodeWaypoint authorization branch table (`mod.rs`) always
+            // includes the proxy's own `(backend_host, backend_port)` (even
+            // when it is `GAMMA_NO_FORWARD_HOST`) and every non-empty dispatch
+            // rule destination, so count them here as well.
+            if proxy.upstream_id.is_none()
+                && !proxy.backend_host.trim().is_empty()
+                && proxy.backend_port != 0
+            {
+                distinct_branches
+                    .insert((proxy.backend_host.to_ascii_lowercase(), proxy.backend_port));
+            }
+            for plugin in &route_plugins {
+                if plugin.plugin_name != "mesh_route_dispatch" {
+                    continue;
+                }
+                if let Some(rules) = plugin
+                    .config
+                    .get("rules")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for rule in rules {
+                        let Some(destination) = rule.get("destination") else {
+                            continue;
+                        };
+                        if destination.get("upstream_id").is_some() {
+                            continue;
+                        }
+                        let host = destination
+                            .get("backend_host")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(proxy.backend_host.as_str());
+                        let port = destination
+                            .get("backend_port")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|port| u16::try_from(port).ok())
+                            .unwrap_or(proxy.backend_port);
+                        if !host.trim().is_empty() && port != 0 {
+                            distinct_branches.insert((host.to_ascii_lowercase(), port));
+                        }
+                    }
+                }
+            }
             if route_upstreams.len() > crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
                 || distinct_branches.len()
                     > crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES
@@ -14546,9 +14660,15 @@ mod tests {
     fn reconcile_gamma_cross_namespace_target_ceiling_preserves_survivable_route() {
         let consumer_proxy_id = "istio-vs-gamma_service-clients-default-reviews";
         let producer_proxy_id = "istio-vs-gamma_service-default-default-reviews";
+        let earlier_producer_proxy_id = "istio-vs-gamma_service-default-default-other";
+        assert_eq!(
+            crate::modes::mesh::config::gamma_binding_service_key("gamma_default_reviews"),
+            Some(("default", "reviews")),
+            "fixture must exercise the real GAMMA binding name format"
+        );
         let mesh = MeshConfig {
             virtual_service_http_routes: vec![MeshVirtualServiceHttpRoutes {
-                name: "gamma-service-default-reviews".to_string(),
+                name: "gamma_default_reviews".to_string(),
                 namespace: "default".to_string(),
                 export_to: vec!["*".to_string()],
                 proxy_ids: vec![producer_proxy_id.to_string()],
@@ -14583,6 +14703,7 @@ mod tests {
                     })],
                     upstreams: Vec::new(),
                     authorized_cross_namespace_targets: targets,
+                    ..Default::default()
                 }
             };
         let mut claims = HashMap::new();
@@ -14605,9 +14726,11 @@ mod tests {
         };
 
         // Case A: local_set has MAX-1 filler targets + 1 consumer target (= MAX),
-        // producer needs 1 distinct target. Merging exceeds MAX (MAX+1), while
-        // withholding consumer frees 1 slot so standalone producer fits (MAX) and
-        // survives `merge_http_route_sets_within_budget`.
+        // producer_set has an EARLIER unrelated producer AND the replacement
+        // producer needing 1 distinct target. Merging exceeds MAX (MAX+1),
+        // while reserving the replacement producer immediately upon dropping
+        // the consumer keeps the replacement producer from losing its slot to
+        // the earlier unrelated producer during `merge_http_route_sets_within_budget`.
         let mut local_targets = filler_targets(MAX_HTTP_ROUTE_CROSS_NAMESPACE_TARGETS - 1);
         local_targets.push(MeshHttpRouteCrossNamespaceTarget {
             proxy_namespace: String::new(),
@@ -14617,6 +14740,16 @@ mod tests {
         });
         let mut local_a = make_route_set(consumer_proxy_id, "/cons", local_targets);
         let mut producer_a = make_route_set(
+            earlier_producer_proxy_id,
+            "/earlier",
+            vec![MeshHttpRouteCrossNamespaceTarget {
+                proxy_namespace: String::new(),
+                proxy_id: earlier_producer_proxy_id.to_string(),
+                namespace: "default".to_string(),
+                name: "earlier-svc".to_string(),
+            }],
+        );
+        let replacement_producer = make_route_set(
             producer_proxy_id,
             "/prod",
             vec![MeshHttpRouteCrossNamespaceTarget {
@@ -14626,6 +14759,13 @@ mod tests {
                 name: "ratings".to_string(),
             }],
         );
+        producer_a.proxies.extend(replacement_producer.proxies);
+        producer_a
+            .plugin_configs
+            .extend(replacement_producer.plugin_configs);
+        producer_a
+            .authorized_cross_namespace_targets
+            .extend(replacement_producer.authorized_cross_namespace_targets);
         reconcile_consumer_and_producer_gamma_routes(
             &mut local_a,
             &mut producer_a,
@@ -14643,7 +14783,7 @@ mod tests {
                 .get("id")
                 .and_then(serde_json::Value::as_str),
             Some(producer_proxy_id),
-            "standalone producer must survive final budget merge after withholding consumer"
+            "replacement producer must reserve freed budget before earlier unrelated producers"
         );
         assert_eq!(
             local_a.authorized_cross_namespace_targets.len(),
