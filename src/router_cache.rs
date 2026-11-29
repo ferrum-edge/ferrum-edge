@@ -2391,6 +2391,20 @@ impl RouterCache {
         )
     }
 
+    /// External-test helper returning the resolved proxy ID from the outbound
+    /// Service ClusterIP VIP index (`mesh_http_egress_by_vip`, issue #7538).
+    #[doc(hidden)]
+    pub fn mesh_http_egress_by_vip_proxy_id_for_test(
+        &self,
+        orig_dst: std::net::SocketAddr,
+    ) -> Option<String> {
+        let snapshot = self.route_snapshot.load();
+        match snapshot.table.mesh_http_egress_by_vip_decision(orig_dst) {
+            Some(MeshHttpEgressByVipDecision::Route { proxy, .. }) => Some(proxy.id.clone()),
+            _ => None,
+        }
+    }
+
     /// Standalone route-table variant retained for focused router tests.
     #[cfg(test)]
     pub(crate) fn resolve_route_excluding_wrong_direction(

@@ -1718,21 +1718,51 @@ impl CpGrpcServer {
                 .map(|service| (service.namespace.clone(), service.name.clone()))
                 .collect();
         }
+        let gamma_parent_metadata_services: BTreeSet<(String, String)> =
+            if !request.service_waypoint_http_routes {
+                mesh.virtual_service_http_routes
+                    .iter()
+                    .filter(|routes| routes.namespace == namespace)
+                    .filter_map(|routes| {
+                        crate::modes::mesh::config::gamma_binding_service_key(&routes.name)
+                    })
+                    .filter(|(svc_ns, _)| {
+                        *svc_ns != namespace
+                            && !visible_namespaces.contains(*svc_ns)
+                            && Self::cross_namespace_route_target_allowed_by_scope(svc_ns, scope)
+                            && bearer_namespaces.is_none_or(|allowed| allowed.contains(*svc_ns))
+                    })
+                    .map(|(svc_ns, svc_name)| (svc_ns.to_string(), svc_name.to_string()))
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
         let workload_ids: HashSet<_> = mesh
             .workloads
             .iter()
             .map(|workload| workload.spiffe_id.clone())
             .collect();
         mesh.services.retain_mut(|service| {
-            (visible_namespaces.contains(&service.namespace)
+            let visible_or_sw_target = visible_namespaces.contains(&service.namespace)
                 || service_waypoint_cross_namespace_targets
-                    .contains(&(service.namespace.clone(), service.name.clone())))
-                && {
-                    service
-                        .workloads
-                        .retain(|workload| workload_ids.contains(&workload.spiffe_id));
-                    true
-                }
+                    .contains(&(service.namespace.clone(), service.name.clone()));
+            if visible_or_sw_target {
+                service
+                    .workloads
+                    .retain(|workload| workload_ids.contains(&workload.spiffe_id));
+                true
+            } else if gamma_parent_metadata_services
+                .contains(&(service.namespace.clone(), service.name.clone()))
+            {
+                // Issue #7538: retain a consumer GAMMA route's foreign parent
+                // Service as metadata-only (endpoint-free) when Sidecar
+                // enforcement is off so `MeshSlice` and `RouterCache` still
+                // index its ClusterIP without leaking foreign pod endpoints.
+                service.workloads.clear();
+                true
+            } else {
+                false
+            }
         });
         mesh.mesh_policies.retain(|policy| {
             Self::policy_scope_can_apply_to_namespace(

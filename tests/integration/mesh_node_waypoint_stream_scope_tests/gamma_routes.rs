@@ -288,6 +288,26 @@ fn a_gateway_listener_never_serves_a_gamma_route() {
     );
 }
 
+fn sidecar_importing(
+    namespace: &str,
+    name: &str,
+    hosts: &[&str],
+) -> ferrum_edge::modes::mesh::config::MeshSidecar {
+    ferrum_edge::modes::mesh::config::MeshSidecar {
+        name: name.to_string(),
+        namespace: namespace.to_string(),
+        workload_selector: None,
+        egress: vec![ferrum_edge::modes::mesh::config::MeshSidecarEgress {
+            hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
+            port: None,
+        }],
+        ingress: Vec::new(),
+        ingress_declared: false,
+        outbound_traffic_policy: None,
+        egress_inherits_defaults: false,
+    }
+}
+
 /// Phase 2 (#7538): a cross-namespace consumer route rides ONLY to its own
 /// consumer namespace (authorizing the parent namespace's Service targets on
 /// the slice), never affects other namespaces, and is NEVER admitted onto a
@@ -299,6 +319,16 @@ fn a_cross_namespace_consumer_route_rides_only_its_own_namespace_and_never_servi
         k8s_service(DEFAULT_NAMESPACE, "ratings"),
         gamma_route("clients", DEFAULT_NAMESPACE, DEFAULT_NAMESPACE),
     ]);
+    config
+        .mesh
+        .as_mut()
+        .expect("mesh")
+        .sidecars
+        .push(sidecar_importing(
+            "clients",
+            "clients-imports-default",
+            &["./*", "default/*"],
+        ));
     let node_waypoint = runtime_for_topology(MeshTopology::NodeWaypoint);
     for namespace in [DEFAULT_NAMESPACE, "other"] {
         let request = MeshSliceRequest {
@@ -370,7 +400,18 @@ fn a_cross_namespace_consumer_route_rides_only_its_own_namespace_and_never_servi
 /// consumer route per GEP-1294.
 #[test]
 fn producer_gamma_route_projects_cross_namespace_obeys_sidecar_and_yields_to_consumer_override() {
-    let config = producer_config();
+    let base_config = producer_config();
+    let mut config = base_config.clone();
+    config
+        .mesh
+        .as_mut()
+        .expect("mesh")
+        .sidecars
+        .push(sidecar_importing(
+            "clients",
+            "clients-imports-default",
+            &["./*", "default/*"],
+        ));
 
     // 1. Cross-namespace client in `clients` receives the producer GAMMA route
     //    re-homed into `clients` and materializes it cleanly.
@@ -403,7 +444,7 @@ fn producer_gamma_route_projects_cross_namespace_obeys_sidecar_and_yields_to_con
 
     // 2. Restrictive Sidecar in `clients` that does NOT import `default/reviews`
     //    must not receive the producer GAMMA route.
-    let mut restricted = config.clone();
+    let mut restricted = base_config.clone();
     restricted.mesh.as_mut().expect("mesh").sidecars.push(
         ferrum_edge::modes::mesh::config::MeshSidecar {
             name: "clients-only".to_string(),
@@ -430,7 +471,7 @@ fn producer_gamma_route_projects_cross_namespace_obeys_sidecar_and_yields_to_con
 
     // 3. GEP-1294 consumer override: when `clients` defines a consumer route
     //    for `default/reviews`, `clients` receives ONLY its consumer route
-    //    (targeting `clients/reviews-local`), while `default` still receives
+    //    (targeting `default/reviews`), while `default` still receives
     //    its producer route.
     let consumer_override = object(
         "HTTPRoute",
@@ -445,12 +486,22 @@ fn producer_gamma_route_projects_cross_namespace_obeys_sidecar_and_yields_to_con
             }]
         }),
     );
-    let combined = translated_config(&[
+    let mut combined = translated_config(&[
         k8s_service(DEFAULT_NAMESPACE, "reviews"),
         k8s_service(DEFAULT_NAMESPACE, "ratings"),
         gamma_route(DEFAULT_NAMESPACE, DEFAULT_NAMESPACE, DEFAULT_NAMESPACE),
         consumer_override,
     ]);
+    combined
+        .mesh
+        .as_mut()
+        .expect("mesh")
+        .sidecars
+        .push(sidecar_importing(
+            "clients",
+            "clients-imports-default",
+            &["./*", "default/*"],
+        ));
     let clients_override_slice = slice_for(&combined, &clients_runtime);
     assert_eq!(
         clients_override_slice.http_routes.proxies.len(),
@@ -488,7 +539,7 @@ fn producer_gamma_route_projects_cross_namespace_obeys_sidecar_and_yields_to_con
     //    importing `default/reviews` + `default/ratings` carries the producer GAMMA
     //    route cleanly, whereas restricting egress to a different frontend port
     //    (e.g. 9090) withdraws the GAMMA route covering frontend port 8080.
-    let mut importing_sidecar = config.clone();
+    let mut importing_sidecar = base_config.clone();
     importing_sidecar
         .mesh
         .as_mut()
@@ -517,7 +568,7 @@ fn producer_gamma_route_projects_cross_namespace_obeys_sidecar_and_yields_to_con
         "strict Sidecar importing parent + backend ports must carry cross-ns producer GAMMA route"
     );
 
-    let mut wrong_frontend_port = config.clone();
+    let mut wrong_frontend_port = base_config.clone();
     wrong_frontend_port
         .mesh
         .as_mut()
@@ -761,26 +812,184 @@ fn producer_gamma_route_projects_cross_namespace_obeys_sidecar_and_yields_to_con
     );
 
     // 8. Consumer GAMMA route targeting ONLY local backends while `sidecar_enforced`
-    //    is false: slice retains a metadata-only (endpoint-free) parent
-    //    `MeshService` for `default/reviews` so outbound VIP routing still
-    //    indexes its ClusterIP without leaking foreign pod endpoints.
-    let local_only_consumer = translated_config(&[
+    //    is false: the CP filter AND slice builder retain a metadata-only
+    //    (endpoint-free) parent `MeshService` for `default/reviews` so outbound
+    //    VIP routing (`mesh_http_egress_by_vip`) still indexes its ClusterIP
+    //    without leaking foreign pod endpoints, while respecting CP scope and
+    //    bearer ceilings.
+    let mut local_only_consumer = translated_config(&[
         k8s_service(DEFAULT_NAMESPACE, "reviews"),
         k8s_service("clients", "reviews"),
         k8s_service("clients", "ratings"),
         gamma_route("clients", DEFAULT_NAMESPACE, "clients"),
     ]);
+    let clients_reviews_wl =
+        workload_for("reviews", "clients", [("app", "reviews")], ["10.0.2.11"]);
+    let clients_ratings_wl =
+        workload_for("ratings", "clients", [("app", "ratings")], ["10.0.2.12"]);
+    let local_mesh = local_only_consumer.mesh.as_mut().expect("mesh");
+    local_mesh
+        .services
+        .iter_mut()
+        .find(|s| s.namespace == DEFAULT_NAMESPACE && s.name == "reviews")
+        .expect("default/reviews service")
+        .cluster_ips = vec!["10.96.0.20".to_string()];
+    local_mesh
+        .services
+        .push(service_for("reviews", "clients", &[&clients_reviews_wl]));
+    local_mesh
+        .services
+        .push(service_for("ratings", "clients", &[&clients_ratings_wl]));
+    local_mesh.workloads.push(clients_reviews_wl);
+    local_mesh.workloads.push(clients_ratings_wl);
+    local_only_consumer.normalize_fields();
+    local_only_consumer.normalize_mesh_fields();
+
     let mut unenforced_clients = runtime_for_topology(MeshTopology::Sidecar);
     unenforced_clients.namespace = "clients".to_string();
-    let local_only_slice = slice_for(&local_only_consumer, &unenforced_clients);
+    let unenforced_req = unenforced_clients.mesh_slice_request();
+    let both_ns: std::collections::HashSet<String> =
+        [DEFAULT_NAMESPACE.to_string(), "clients".to_string()].into();
+    let clients_only: std::collections::HashSet<String> = ["clients".to_string()].into();
+
+    // Narrow CP scope or bearer ceiling excluding `default` must NOT retain
+    // `default/reviews` metadata.
+    let denied_parent_cp = ferrum_edge::_test_support::filter_config_to_mesh_request_for_test(
+        &local_only_consumer,
+        &unenforced_req,
+        &ferrum_edge::grpc::cp_server::CpScope::Set(clients_only.clone()),
+        Some(&both_ns),
+    );
+    assert!(
+        MeshSlice::from_gateway_config(&denied_parent_cp, unenforced_req.clone())
+            .services
+            .iter()
+            .all(|s| !(s.namespace == DEFAULT_NAMESPACE && s.name == "reviews")),
+        "CP scope excluding parent namespace must not leak parent Service metadata"
+    );
+    let denied_parent_bearer = ferrum_edge::_test_support::filter_config_to_mesh_request_for_test(
+        &local_only_consumer,
+        &unenforced_req,
+        &ferrum_edge::grpc::cp_server::CpScope::Set(both_ns.clone()),
+        Some(&clients_only),
+    );
+    assert!(
+        MeshSlice::from_gateway_config(&denied_parent_bearer, unenforced_req.clone())
+            .services
+            .iter()
+            .all(|s| !(s.namespace == DEFAULT_NAMESPACE && s.name == "reviews")),
+        "bearer ceiling excluding parent namespace must not leak parent Service metadata"
+    );
+
+    let cp_filtered_local_only = ferrum_edge::_test_support::filter_config_to_mesh_request_for_test(
+        &local_only_consumer,
+        &unenforced_req,
+        &ferrum_edge::grpc::cp_server::CpScope::Set(both_ns),
+        None,
+    );
+    let local_only_slice = MeshSlice::from_gateway_config(&cp_filtered_local_only, unenforced_req);
     let parent_meta = local_only_slice
         .services
         .iter()
         .find(|s| s.namespace == DEFAULT_NAMESPACE && s.name == "reviews")
-        .expect("metadata-only parent Service retained for VIP indexing");
+        .expect("CP-filtered slice retains metadata-only parent Service for VIP indexing");
     assert!(
         parent_meta.workloads.is_empty(),
         "metadata-only parent Service must not leak foreign workloads"
+    );
+    assert_eq!(parent_meta.cluster_ips, vec!["10.96.0.20".to_string()]);
+    let local_only_prepared =
+        prepare_gateway_config_from_mesh_slice(&local_only_slice, &unenforced_clients)
+            .expect("CP-filtered local-only consumer GAMMA slice materializes");
+    let local_only_router = RouterCache::new(&local_only_prepared, 1024);
+    let vip_proxy_id = local_only_router
+        .mesh_http_egress_by_vip_proxy_id_for_test("10.96.0.20:8080".parse().expect("vip"))
+        .expect("CP-filtered local-only consumer GAMMA route must be indexed by parent ClusterIP");
+    assert!(
+        vip_proxy_id.starts_with("istio-vs-gamma_"),
+        "expected consumer GAMMA proxy on parent VIP 10.96.0.20:8080, got {vip_proxy_id}"
+    );
+}
+
+/// Phase 2 (#7538): when merging a consumer GAMMA route (64 splits) and a
+/// producer GAMMA route (1 split) on a shared `NodeWaypoint` would exceed
+/// `MAX_WEIGHTED_SPLITS` (64), slice projection withholds the unmergeable
+/// consumer override rather than emitting an oversized 65-split route that the
+/// data plane would drop, and keeps the standalone producer GAMMA route intact.
+#[test]
+fn node_waypoint_gamma_merge_preserves_producer_when_combined_splits_exceed_limit() {
+    let split_count = ferrum_edge::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS;
+    let consumer_rules: Vec<Value> = (0..split_count)
+        .map(|idx| {
+            let w1 = 1 + idx as u64;
+            let w2 = 200 - w1;
+            json!({
+                "matches": [{"path": {"type": "PathPrefix", "value": format!("/c-{idx}")}}],
+                "backendRefs": [
+                    {"name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": w1},
+                    {"name": "ratings", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": w2}
+                ]
+            })
+        })
+        .collect();
+    let big_consumer = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "clients",
+        "reviews-64-splits",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080}],
+            "rules": consumer_rules
+        }),
+    );
+    let mut combined = translated_config(&[
+        k8s_service(DEFAULT_NAMESPACE, "reviews"),
+        k8s_service(DEFAULT_NAMESPACE, "ratings"),
+        gamma_route(DEFAULT_NAMESPACE, DEFAULT_NAMESPACE, DEFAULT_NAMESPACE),
+        big_consumer,
+    ]);
+    combined
+        .mesh
+        .as_mut()
+        .expect("mesh")
+        .sidecars
+        .push(sidecar_importing(
+            "clients",
+            "clients-imports-default",
+            &["./*", "default/*"],
+        ));
+
+    let mut clients_nw_runtime = runtime_for_topology(MeshTopology::NodeWaypoint);
+    clients_nw_runtime.namespace = "clients".to_string();
+    clients_nw_runtime.sidecar_enforced = true;
+    let nw_slice = slice_for(&combined, &clients_nw_runtime);
+    assert_eq!(
+        nw_slice.http_routes.proxies.len(),
+        1,
+        "standalone producer GAMMA route must survive when consumer+producer merge exceeds MAX_WEIGHTED_SPLITS"
+    );
+    let nw_dispatch = nw_slice
+        .http_routes
+        .plugin_configs
+        .iter()
+        .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
+        .expect("surviving producer dispatch plugin");
+    assert!(
+        nw_dispatch.to_string().contains("/api"),
+        "standalone producer /api rule must survive unconsumed: {nw_dispatch}"
+    );
+    assert!(
+        !nw_dispatch.to_string().contains("/c-0"),
+        "oversized consumer merge must be withheld rather than merged into 65 splits: {nw_dispatch}"
+    );
+    let prepared = prepare_gateway_config_from_mesh_slice(&nw_slice, &clients_nw_runtime)
+        .expect("surviving standalone producer GAMMA route materializes cleanly on NodeWaypoint");
+    assert!(
+        prepared
+            .proxies
+            .iter()
+            .any(|p| p.id.starts_with("istio-vs-gamma_")),
+        "standalone producer GAMMA proxy must pass data-plane admission"
     );
 }
 
@@ -823,6 +1032,11 @@ fn producer_gamma_route_with_reference_grant_projects_and_materializes_cross_nam
     mesh.services
         .push(service_for("proxy", "clients", &[&proxy_wl]));
     mesh.workloads.push(proxy_wl);
+    mesh.sidecars.push(sidecar_importing(
+        DEFAULT_NAMESPACE,
+        "default-imports-clients",
+        &["./*", "clients/*"],
+    ));
     mesh.waypoint_bindings
         .push(ferrum_edge::modes::mesh::config::MeshWaypointBinding {
             name: "waypoint-sw".to_string(),
