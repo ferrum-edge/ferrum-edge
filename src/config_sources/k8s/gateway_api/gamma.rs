@@ -56,7 +56,7 @@
 //! HTTP-family ports of the Service no attached route covers get pass-through
 //! rules to the Service on that port.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
@@ -857,6 +857,111 @@ fn gamma_route_backends(
     })
 }
 
+/// Whether every destination referenced by `proxy` would be admitted onto
+/// ServiceWaypoint `wb` (mirroring `service_waypoint_route_destination_admitted`
+/// in `slice.rs`), so an unservable VirtualService in the waypoint's namespace
+/// never suppresses a valid producer GAMMA route at translation time.
+fn proxy_destinations_admitted_on_waypoint(
+    acc: &K8sAccumulator,
+    proxy: &Proxy,
+    binding: &MeshVirtualServiceHttpRoutes,
+    wb: &crate::modes::mesh::config::MeshWaypointBinding,
+    cluster_domain: &str,
+) -> bool {
+    let mut hosts: Vec<&str> = Vec::new();
+    let mut upstream_ids: HashSet<&str> = HashSet::new();
+    if let Some(uid) = proxy.upstream_id.as_deref() {
+        upstream_ids.insert(uid);
+    } else if !proxy.backend_host.trim().is_empty() {
+        hosts.push(proxy.backend_host.as_str());
+    }
+    let attached_plugins: HashSet<&str> = proxy
+        .plugins
+        .iter()
+        .map(|assoc| assoc.plugin_config_id.as_str())
+        .collect();
+    for plugin in &acc.config.plugin_configs {
+        if plugin.namespace != proxy.namespace
+            || plugin.plugin_name != "mesh_route_dispatch"
+            || (plugin.proxy_id.as_deref() != Some(proxy.id.as_str())
+                && !attached_plugins.contains(plugin.id.as_str()))
+        {
+            continue;
+        }
+        if let Some(rules) = plugin
+            .config
+            .get("rules")
+            .and_then(serde_json::Value::as_array)
+        {
+            for rule in rules {
+                let Some(dest) = rule.get("destination") else {
+                    continue;
+                };
+                if let Some(uid) = dest.get("upstream_id").and_then(serde_json::Value::as_str) {
+                    upstream_ids.insert(uid);
+                } else if let Some(host) = dest
+                    .get("backend_host")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|h| !h.trim().is_empty())
+                {
+                    hosts.push(host);
+                }
+            }
+        }
+    }
+    for uid in upstream_ids {
+        let Some(upstream) = acc
+            .config
+            .upstreams
+            .iter()
+            .find(|u| u.namespace == proxy.namespace && u.id == uid)
+        else {
+            return false;
+        };
+        for target in &upstream.targets {
+            if !target.host.trim().is_empty() {
+                hosts.push(target.host.as_str());
+            }
+        }
+    }
+    let svc_suffix = (!cluster_domain.is_empty()).then(|| format!(".svc.{cluster_domain}"));
+    hosts.into_iter().all(|raw_host| {
+        let trimmed = raw_host.trim();
+        let absolute = trimmed.ends_with('.');
+        let canonical = trimmed.trim_end_matches('.').to_ascii_lowercase();
+        if canonical.is_empty() {
+            return false;
+        }
+        if absolute && canonical.matches('.').count() == 1 {
+            return true;
+        }
+        if let Some((svc_name, svc_ns)) =
+            crate::config_sources::k8s::istio::service_host_components(
+                &canonical,
+                &proxy.namespace,
+                cluster_domain,
+            )
+            && acc.service_exists(svc_ns, svc_name)
+        {
+            if svc_ns == proxy.namespace {
+                return wb
+                    .services
+                    .iter()
+                    .any(|bound| bound.namespace == svc_ns && bound.name == svc_name);
+            }
+            return binding
+                .authorized_cross_namespace_targets
+                .iter()
+                .any(|auth| auth.namespace == svc_ns && auth.name == svc_name);
+        }
+        let names_cluster_service = canonical.ends_with(".svc")
+            || svc_suffix
+                .as_deref()
+                .is_some_and(|suffix| canonical.ends_with(suffix));
+        !names_cluster_service
+    })
+}
+
 /// `(namespace, Service namespace, Service name)` → the mesh-bound
 /// VirtualService `(namespace, name)` whose carried `http[]` route names that
 /// Service there. Only a binding the namespace's own clients receive (its
@@ -913,9 +1018,10 @@ fn virtual_service_service_claims(
                 }
                 // Cross-namespace ServiceWaypoint (#7538): a VirtualService in
                 // the waypoint's own namespace exported to the bound Service's
-                // namespace serves on that waypoint's L7 partition, so it
-                // conflicts with a producer GAMMA route in the Service's
-                // namespace (VirtualService wins; GAMMA reports `Conflicted`).
+                // namespace serves on that waypoint's L7 partition when every
+                // destination is admitted on that waypoint, so it conflicts
+                // with a producer GAMMA route in the Service's namespace
+                // (VirtualService wins; GAMMA reports `Conflicted`).
                 if binding.namespace != namespace
                     && virtual_service_http_routes_exported_to_namespace(binding, namespace)
                     && acc.mesh.waypoint_bindings.iter().any(|wb| {
@@ -926,6 +1032,13 @@ fn virtual_service_service_claims(
                                 .services
                                 .iter()
                                 .any(|svc| svc.namespace == namespace && svc.name == service)
+                            && proxy_destinations_admitted_on_waypoint(
+                                acc,
+                                proxy,
+                                binding,
+                                wb,
+                                &cluster_domain,
+                            )
                     })
                 {
                     claims

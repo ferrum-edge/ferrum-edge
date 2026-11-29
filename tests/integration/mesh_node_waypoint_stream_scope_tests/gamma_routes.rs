@@ -2358,13 +2358,20 @@ fn gamma_route_with_63_reachable_and_1_scaled_to_zero_direct_backend_is_admitted
     ));
     let mut cfg = translated_config(&k8s_objs);
     let mesh = cfg.mesh.as_mut().expect("mesh");
-    // Scale the 64th backend (`direct-b-63`) to zero endpoints.
-    mesh.workloads.retain(|w| w.service_name != "direct-b-63");
-    for svc in &mut mesh.services {
-        if svc.name == "direct-b-63" {
-            svc.workloads.clear();
-        }
+    // Populate 63 reachable direct backends and 1 scaled-to-zero backend
+    // (`direct-b-63` with zero workloads) in the mesh inventory.
+    for idx in 0..63usize {
+        let name = format!("direct-b-{idx}");
+        let ip = format!("10.0.63.{}", idx + 1);
+        let wl = workload_with_owned_ip(&name, DEFAULT_NAMESPACE, &ip);
+        mesh.services
+            .push(service_for(&name, DEFAULT_NAMESPACE, &[&wl]));
+        mesh.workloads.push(wl);
     }
+    mesh.services
+        .push(service_for("direct-b-63", DEFAULT_NAMESPACE, &[]));
+    cfg.normalize_fields();
+    cfg.normalize_mesh_fields();
     let runtime = runtime_for_topology(MeshTopology::NodeWaypoint);
     let slice = slice_for(&cfg, &runtime);
     assert_eq!(

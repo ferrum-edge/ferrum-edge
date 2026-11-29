@@ -5960,12 +5960,17 @@ fn classify_direct_branch(
     }
 }
 
+/// Insert a weighted split's materialized branch identities into `branches`.
+/// Returns `true` when the split stays active on the data plane (`weighted_splits`),
+/// or `false` when every target is a scaled-to-zero Service (so the data plane
+/// rewrites the rule to `GAMMA_NO_FORWARD_HOST:65535` 503 and creates zero
+/// weighted-split dispatch entries, `mod.rs:6237, 6536-6542, 6796-6799`).
 fn insert_split_branches(
     branches: &mut BTreeSet<MaterializedBranch>,
     split_id: &str,
     targets: &[(&str, u16)],
     ctx: &SplitBranchContext<'_>,
-) {
+) -> bool {
     if split_expands_into_legs(
         targets,
         ctx.admitted_destination_rules,
@@ -5975,6 +5980,7 @@ fn insert_split_branches(
     ) {
         let mut external_index: usize = 0;
         let mut added_leg = false;
+        let mut has_unmodeled = false;
         for &(host, port) in targets {
             match classify_branch_host(host, ctx) {
                 ClassifiedBranchHost::Service(svc_ns, svc_name) => {
@@ -5992,7 +5998,9 @@ fn insert_split_branches(
                         added_leg = true;
                     }
                 }
-                ClassifiedBranchHost::UnmodeledService => {}
+                ClassifiedBranchHost::UnmodeledService => {
+                    has_unmodeled = true;
+                }
                 ClassifiedBranchHost::External => {
                     branches.insert(MaterializedBranch::SplitExternalResidual(
                         split_id.to_string(),
@@ -6011,7 +6019,9 @@ fn insert_split_branches(
                 crate::modes::mesh::config::GAMMA_NO_FORWARD_HOST.to_string(),
                 crate::modes::mesh::config::GAMMA_NO_FORWARD_PORT,
             ));
+            return has_unmodeled;
         }
+        true
     } else {
         let mut has_dialable = false;
         let mut has_unmodeled = false;
@@ -6048,20 +6058,23 @@ fn insert_split_branches(
                 crate::modes::mesh::config::GAMMA_NO_FORWARD_HOST.to_string(),
                 crate::modes::mesh::config::GAMMA_NO_FORWARD_PORT,
             ));
+            false
         } else {
             branches.insert(MaterializedBranch::Upstream(split_id.to_string()));
+            true
         }
     }
 }
 
-/// Return `(referenced_split_upstream_ids, exact_authz_branch_count)` for a
+/// Return `(active_split_upstream_ids, exact_authz_branch_count)` for a
 /// GAMMA route's dispatch rules.
 ///
 /// Mirrors the data plane (`src/modes/mesh/mod.rs:6075-6258, 8375, 8471-8595`):
 /// each split upstream independently either expands into its materialized legs
-/// (shared Service port upstreams plus per-split residual external upstreams)
-/// or stays flattened as a single `upstream_id` entry alongside direct
-/// destinations (including the proxy's own `GAMMA_NO_FORWARD_HOST` placeholder).
+/// (shared Service port upstreams plus per-split residual external upstreams),
+/// stays flattened as a single `upstream_id` entry, or (when every target is a
+/// scaled-to-zero Service) collapses into the shared `GAMMA_NO_FORWARD_HOST:65535`
+/// 503 destination without consuming a `weighted_splits` slot.
 fn rules_split_and_branch_counts(
     rules: &[serde_json::Value],
     proxy: Option<&serde_json::Value>,
@@ -6069,6 +6082,7 @@ fn rules_split_and_branch_counts(
     ctx: &SplitBranchContext<'_>,
 ) -> (HashSet<String>, usize) {
     let mut upstream_ids: HashSet<String> = HashSet::new();
+    let mut active_split_ids: HashSet<String> = HashSet::new();
     let mut authz_branches: BTreeSet<MaterializedBranch> = BTreeSet::new();
     let mut default_host = "";
     let mut default_port: u16 = 0;
@@ -6152,10 +6166,12 @@ fn rules_split_and_branch_counts(
                     (!host.trim().is_empty() && port != 0).then_some((host, port))
                 })
                 .collect();
-            insert_split_branches(&mut authz_branches, uid, &targets, ctx);
+            if insert_split_branches(&mut authz_branches, uid, &targets, ctx) {
+                active_split_ids.insert(uid.to_string());
+            }
         }
     }
-    (upstream_ids, authz_branches.len())
+    (active_split_ids, authz_branches.len())
 }
 
 fn referenced_upstream_ids_for_proxy(
@@ -6528,6 +6544,7 @@ fn node_waypoint_http_route_set(
                     }
                 }
             }
+            let mut active_split_count: usize = 0;
             for &upstream in &route_upstreams {
                 let targets: Vec<(&str, u16)> = upstream
                     .targets
@@ -6535,9 +6552,11 @@ fn node_waypoint_http_route_set(
                     .filter(|t| !t.host.trim().is_empty() && t.port != 0)
                     .map(|t| (t.host.as_str(), t.port))
                     .collect();
-                insert_split_branches(&mut authz_branches, &upstream.id, &targets, &branch_ctx);
+                if insert_split_branches(&mut authz_branches, &upstream.id, &targets, &branch_ctx) {
+                    active_split_count += 1;
+                }
             }
-            if route_upstreams.len() > crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
+            if active_split_count > crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
                 || authz_branches.len()
                     > crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES
             {
@@ -15416,7 +15435,7 @@ mod tests {
                     ..Default::default()
                 }
             };
-        let mut claims = HashMap::new();
+        let mut claims = BTreeMap::new();
         claims.insert(
             ("default".to_string(), "reviews".to_string()),
             ConsumerGammaClaim {

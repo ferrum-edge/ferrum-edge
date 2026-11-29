@@ -38864,7 +38864,11 @@ async fn handle_proxy_request_inner(
                 proxy,
                 service_port,
                 is_gamma,
-            }) if *is_gamma || route_match.is_none() => {
+            }) if *is_gamma
+                || route_match.as_ref().is_none_or(|rm| {
+                    crate::modes::mesh::config::is_gamma_http_route_proxy_id(&rm.proxy.id)
+                }) =>
+            {
                 ctx.mesh_outbound_destination_authz_port = Some(*service_port);
                 routed_by_vip = true;
                 Some(crate::router_cache::RouteMatch {

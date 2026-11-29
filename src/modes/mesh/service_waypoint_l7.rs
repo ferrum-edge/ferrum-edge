@@ -646,28 +646,12 @@ impl ServiceWaypointL7Routes {
                 );
             }
         }
-        let mut addr_owner: HashMap<(IpAddr, u16), Option<(&str, &str)>> = HashMap::new();
         for binding in bindings {
             for host in &binding.hosts {
                 host_owner.entry(host.as_str()).or_insert((
                     binding.target.namespace.as_str(),
                     binding.target.service.as_str(),
                 ));
-            }
-            for &raw_addr in &binding.service_addresses {
-                let canonical = raw_addr.to_canonical();
-                let owner = (
-                    binding.target.namespace.as_str(),
-                    binding.target.service.as_str(),
-                );
-                addr_owner
-                    .entry((canonical, binding.target.service_port))
-                    .and_modify(|existing| {
-                        if *existing != Some(owner) {
-                            *existing = None;
-                        }
-                    })
-                    .or_insert(Some(owner));
             }
         }
         let mut partitions = BTreeMap::new();
@@ -806,11 +790,12 @@ impl ServiceWaypointL7Routes {
                 .iter()
                 .map(|raw| raw.to_canonical())
                 .filter(|ip| {
-                    addr_owner
-                        .get(&(*ip, target.service_port))
-                        .copied()
-                        .flatten()
-                        == Some((target.namespace.as_str(), target.service.as_str()))
+                    matches!(
+                        index.by_address.get(&(*ip, target.service_port)),
+                        Some(IndexedTarget::Unique(unique))
+                            if unique.namespace == target.namespace
+                                && unique.service == target.service
+                    )
                 })
                 .collect::<BTreeSet<_>>()
                 .into_iter()
