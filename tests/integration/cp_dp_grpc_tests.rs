@@ -8839,9 +8839,10 @@ mod managed_jwks_distribution {
 #[tokio::test(flavor = "multi_thread")]
 async fn configsync_connected_dp_converges_on_custom_domain_gamma_private_vs_add_and_remove() {
     use ferrum_edge::config::db_backend::{IncrementalResult, NamespacedResourceId};
-    use ferrum_edge::grpc::cp_server::{CpPublicationGate, CpScope, DpNodeRegistry};
+    use ferrum_edge::grpc::cp_server::{CpScope, DpNodeRegistry};
     use ferrum_edge::grpc::mesh_registry::MeshNodeRegistry;
     use ferrum_edge::grpc::mesh_server::MeshConfigBroadcast;
+    use ferrum_edge::k8s_controller::CpPublicationGate;
     use ferrum_edge::modes::mesh::config::{MeshConfig, MeshVirtualServiceHttpRoutes};
     use std::collections::HashMap;
 

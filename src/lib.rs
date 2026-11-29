@@ -20224,7 +20224,7 @@ pub mod _test_support {
     /// Kubernetes cluster DNS domain.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_cp_incremental_with_cluster_domain_for_test(
-        publication_gate: &crate::grpc::cp_server::CpPublicationGate,
+        publication_gate: &CpPublicationGate,
         config_arc: &arc_swap::ArcSwap<crate::config::types::GatewayConfig>,
         partitions: &std::collections::HashMap<
             String,
