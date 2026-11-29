@@ -1128,6 +1128,73 @@ fn node_waypoint_gamma_merge_preserves_producer_when_combined_splits_exceed_limi
             .iter()
             .any(|p| p.id.starts_with("istio-vs-gamma_"))
     );
+
+    // Positive exact 64-entry boundary: a standalone NodeWaypoint route with
+    // 63 flattened local weighted splits over two local Services and no
+    // DestinationRule needs exactly 64 authz entries (1 proxy placeholder + 63
+    // flattened split IDs) and MUST still be admitted and materialized cleanly.
+    let local_63_rules: Vec<Value> = (0..63usize)
+        .map(|idx| {
+            let w1 = 1 + idx as u64;
+            let w2 = 200 - w1;
+            json!({
+                "matches": [{"path": {"type": "PathPrefix", "value": format!("/ok-{idx}")}}],
+                "backendRefs": [
+                    {"name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": w1},
+                    {"name": "ratings", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": w2}
+                ]
+            })
+        })
+        .collect();
+    let ok_63_route = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-63-local-splits",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "port": 8080}],
+            "rules": local_63_rules
+        }),
+    );
+    let ok_63_cfg = translated_config(&[
+        k8s_service(DEFAULT_NAMESPACE, "reviews"),
+        k8s_service(DEFAULT_NAMESPACE, "ratings"),
+        ok_63_route,
+    ]);
+    let default_nw_runtime = runtime_for_topology(MeshTopology::NodeWaypoint);
+    let ok_63_slice = slice_for(&ok_63_cfg, &default_nw_runtime);
+    assert_eq!(
+        ok_63_slice.http_routes.proxies.len(),
+        1,
+        "63 flattened local splits + proxy placeholder (= 64 authz entries) must be admitted"
+    );
+    let ok_63_prepared = prepare_gateway_config_from_mesh_slice(&ok_63_slice, &default_nw_runtime)
+        .expect("63 flattened local splits materialize cleanly on NodeWaypoint");
+    assert!(
+        ok_63_prepared
+            .proxies
+            .iter()
+            .any(|p| p.id.starts_with("istio-vs-gamma_"))
+    );
+    let authz_plugin = ok_63_prepared
+        .plugin_configs
+        .iter()
+        .find(|p| p.plugin_name == "mesh_authz")
+        .expect("NodeWaypoint mesh_authz plugin");
+    let route_tables = authz_plugin.config["node_waypoint_route_branches"]
+        .as_array()
+        .expect("node_waypoint_route_branches table");
+    assert!(
+        route_tables.iter().any(|entry| {
+            entry["proxy_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("istio-vs-gamma_"))
+                && entry["destinations"]
+                    .as_array()
+                    .is_some_and(|d| d.len() == 64)
+        }),
+        "63-split GAMMA route must populate a 64-entry NodeWaypoint authz branch table: {route_tables:?}"
+    );
 }
 
 /// Phase 2 (#7538): the data plane enforces `MAX_NODE_WAYPOINT_ROUTE_BRANCHES`

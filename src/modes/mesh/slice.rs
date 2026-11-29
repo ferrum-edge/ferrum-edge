@@ -4930,6 +4930,9 @@ fn reconcile_consumer_and_producer_gamma_routes(
                 &merged_rules,
                 consumer_proxy_clone.as_ref(),
                 &[&local_set.upstreams, &producer_set.upstreams],
+                mesh,
+                consumer_namespace,
+                cluster_domain,
             );
             let extra_targets = collect_extra_producer_targets(
                 local_set,
@@ -5018,6 +5021,9 @@ fn reconcile_consumer_and_producer_gamma_routes(
                 &merged_rules,
                 consumer_proxy_clone.as_ref(),
                 &[&local_set.upstreams, &producer_set.upstreams],
+                mesh,
+                consumer_namespace,
+                cluster_domain,
             );
             let extra_targets = collect_extra_producer_targets(
                 local_set,
@@ -5075,6 +5081,9 @@ fn reconcile_consumer_and_producer_gamma_routes(
                     &fallback_rules,
                     consumer_proxy_clone.as_ref(),
                     &[&local_set.upstreams],
+                    mesh,
+                    consumer_namespace,
+                    cluster_domain,
                 );
                 if fallback_splits.len() <= crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
                     && fallback_branch_count
@@ -5130,6 +5139,9 @@ fn reconcile_consumer_and_producer_gamma_routes(
                 &merged_rules,
                 consumer_proxy_clone.as_ref(),
                 &[&local_set.upstreams],
+                mesh,
+                consumer_namespace,
+                cluster_domain,
             );
             let target_auth = MeshHttpRouteCrossNamespaceTarget {
                 proxy_namespace: String::new(),
@@ -5468,22 +5480,64 @@ fn prune_proxies_from_route_set(route_set: &mut MeshHttpRouteSet, removed_ids: &
     });
 }
 
-/// Return `(referenced_split_upstream_ids, worst_case_authz_branch_count)` for
-/// a GAMMA route's dispatch rules.
+/// Whether a weighted split upstream expands leg-by-leg on the data plane
+/// (matching `src/modes/mesh/mod.rs:6075-6258`) instead of remaining a single
+/// flattened `upstream_id` entry in the NodeWaypoint authorization table.
+fn split_expands_into_legs(
+    targets: &[(&str, u16)],
+    mesh: &MeshConfig,
+    effective_namespace: &str,
+    cluster_domain: &str,
+    service_waypoint: bool,
+) -> bool {
+    if service_waypoint {
+        return true;
+    }
+    let cluster_domain_norm = cluster_domain.trim().trim_matches('.').to_ascii_lowercase();
+    targets.iter().any(|(host, _)| {
+        if let Some((svc_name, svc_ns)) = crate::config_sources::k8s::service_host_components(
+            host,
+            effective_namespace,
+            &cluster_domain_norm,
+        ) {
+            if svc_ns != effective_namespace {
+                return true;
+            }
+            let fqdn = format!("{svc_name}.{svc_ns}.svc.{cluster_domain_norm}");
+            mesh.destination_rules.iter().any(|rule| {
+                destination_rule_exported_to_namespace(rule, effective_namespace)
+                    && super::destination_rule_host_specificity(&rule.host, &rule.namespace, &fqdn)
+                        .is_some()
+            })
+        } else {
+            mesh.destination_rules.iter().any(|rule| {
+                destination_rule_exported_to_namespace(rule, effective_namespace)
+                    && super::destination_rule_host_specificity(&rule.host, &rule.namespace, host)
+                        .is_some()
+            })
+        }
+    })
+}
+
+/// Return `(referenced_split_upstream_ids, exact_authz_branch_count)` for a
+/// GAMMA route's dispatch rules.
 ///
-/// The NodeWaypoint authorization branch table (`mod.rs`) counts either each
-/// split's expanded leg destinations (when governed by a DestinationRule) OR
-/// each split's distinct `upstream_id` alongside every direct `(host, port)`
-/// destination (including the proxy's own `GAMMA_NO_FORWARD_HOST` placeholder).
-/// Taking the maximum of both representations ensures a route admitted here
-/// never overflows `MAX_NODE_WAYPOINT_ROUTE_BRANCHES` in either mode.
+/// Mirrors the data plane (`src/modes/mesh/mod.rs:6075-6258, 8471-8595`): each
+/// split upstream independently either expands into its distinct leg
+/// destinations (when cross-namespace or governed by a DestinationRule) or
+/// stays flattened as a single `upstream_id` entry alongside direct `(host,
+/// port)` destinations (including the proxy's own `GAMMA_NO_FORWARD_HOST`
+/// placeholder).
 fn rules_split_and_branch_counts(
     rules: &[serde_json::Value],
     proxy: Option<&serde_json::Value>,
     upstream_pools: &[&[serde_json::Value]],
+    mesh: &MeshConfig,
+    effective_namespace: &str,
+    cluster_domain: &str,
 ) -> (HashSet<String>, usize) {
     let mut upstream_ids: HashSet<String> = HashSet::new();
-    let mut direct_branches: BTreeSet<(String, u16)> = BTreeSet::new();
+    let mut authz_branches: BTreeSet<(String, u16)> = BTreeSet::new();
     let mut default_host = "";
     let mut default_port: u16 = 0;
     if let Some(proxy) = proxy {
@@ -5503,7 +5557,7 @@ fn rules_split_and_branch_counts(
             && !default_host.trim().is_empty()
             && default_port != 0
         {
-            direct_branches.insert((default_host.to_ascii_lowercase(), default_port));
+            authz_branches.insert((default_host.to_ascii_lowercase(), default_port));
         }
     }
     for rule in rules {
@@ -5524,45 +5578,43 @@ fn rules_split_and_branch_counts(
             .and_then(|p| u16::try_from(p).ok())
             .unwrap_or(default_port);
         if !host.trim().is_empty() && port != 0 {
-            direct_branches.insert((host.to_ascii_lowercase(), port));
+            authz_branches.insert((host.to_ascii_lowercase(), port));
         }
     }
-    let mut leg_expanded_branches = direct_branches.clone();
+    let mut seen_splits: HashSet<&str> = HashSet::new();
+    let mut flattened_split_count: usize = 0;
     for pool in upstream_pools {
         for upstream in *pool {
-            if let Some(uid) = upstream.get("id").and_then(serde_json::Value::as_str)
-                && upstream_ids.contains(uid)
-                && let Some(targets) = upstream
-                    .get("targets")
-                    .and_then(serde_json::Value::as_array)
-            {
-                for target in targets {
-                    if let Some(host) = target.get("host").and_then(serde_json::Value::as_str)
-                        && let Some(port) = target
-                            .get("port")
-                            .and_then(serde_json::Value::as_u64)
-                            .and_then(|p| u16::try_from(p).ok())
-                        && !host.is_empty()
-                        && port != 0
-                    {
-                        leg_expanded_branches.insert((host.to_ascii_lowercase(), port));
-                    }
+            let Some(uid) = upstream.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if !upstream_ids.contains(uid) || !seen_splits.insert(uid) {
+                continue;
+            }
+            let targets: Vec<(&str, u16)> = upstream
+                .get("targets")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|target| {
+                    let host = target.get("host").and_then(serde_json::Value::as_str)?;
+                    let port = target
+                        .get("port")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|p| u16::try_from(p).ok())?;
+                    (!host.trim().is_empty() && port != 0).then_some((host, port))
+                })
+                .collect();
+            if split_expands_into_legs(&targets, mesh, effective_namespace, cluster_domain, false) {
+                for (host, port) in targets {
+                    authz_branches.insert((host.to_ascii_lowercase(), port));
                 }
+            } else {
+                flattened_split_count += 1;
             }
         }
     }
-    let effective_branch_count = if upstream_ids.is_empty() {
-        direct_branches.len()
-    } else {
-        // NodeWaypoint decides independently per split whether to keep its
-        // `upstream_id` flattened or expand it into legs. For any subset E of
-        // expanded splits: if E is empty the table holds `|direct| + |S|`; if
-        // E is non-empty at most `|S| - 1` splits remain flattened alongside at
-        // most `|leg_expanded|` distinct destinations.
-        (direct_branches.len() + upstream_ids.len())
-            .max(leg_expanded_branches.len() + upstream_ids.len() - 1)
-    };
-    (upstream_ids, effective_branch_count)
+    (upstream_ids, authz_branches.len() + flattened_split_count)
 }
 
 fn referenced_upstream_ids_for_proxy(
@@ -5912,24 +5964,31 @@ fn node_waypoint_http_route_set(
                     }
                 }
             }
-            let mut leg_expanded_branches = direct_branches.clone();
+            let effective_ns = rehome_namespace.unwrap_or(proxy_namespace);
+            let mut authz_branches = direct_branches;
+            let mut flattened_split_count: usize = 0;
             for &upstream in &route_upstreams {
-                for target in &upstream.targets {
-                    if !target.host.trim().is_empty() && target.port != 0 {
-                        leg_expanded_branches
-                            .insert((target.host.to_ascii_lowercase(), target.port));
+                let targets: Vec<(&str, u16)> = upstream
+                    .targets
+                    .iter()
+                    .filter(|t| !t.host.trim().is_empty() && t.port != 0)
+                    .map(|t| (t.host.as_str(), t.port))
+                    .collect();
+                if split_expands_into_legs(
+                    &targets,
+                    mesh,
+                    effective_ns,
+                    cluster_domain,
+                    emit_proxy_namespace,
+                ) {
+                    for (host, port) in targets {
+                        authz_branches.insert((host.to_ascii_lowercase(), port));
                     }
+                } else {
+                    flattened_split_count += 1;
                 }
             }
-            let effective_branch_count = if route_upstreams.is_empty() {
-                direct_branches.len()
-            } else {
-                // Account for mixed routes where some splits stay flattened as
-                // `upstream_id` entries while others expand into legs on
-                // NodeWaypoint.
-                (direct_branches.len() + route_upstreams.len())
-                    .max(leg_expanded_branches.len() + route_upstreams.len() - 1)
-            };
+            let effective_branch_count = authz_branches.len() + flattened_split_count;
             if route_upstreams.len() > crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
                 || effective_branch_count
                     > crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES
