@@ -749,6 +749,10 @@ pub(crate) enum MeshHttpEgressByVipDecision {
         service_port: u16,
         is_gamma: bool,
     },
+    /// Known plain (non-GAMMA) Service ClusterIP:port whose outbound proxy did
+    /// not materialize (e.g. scaled to zero endpoints). Prevents an unrelated
+    /// `Host`-matched GAMMA route from hijacking traffic to this VIP.
+    PlainServiceNoEndpoints,
     Ambiguous,
 }
 
@@ -3167,11 +3171,11 @@ impl RouterCache {
                 let owner = (service.namespace.as_str(), service.name.as_str());
                 for sp in http_ports {
                     let decision = if let Some(gamma_proxy) = gamma_match {
-                        Some(MeshHttpEgressByVipDecision::Route {
+                        MeshHttpEgressByVipDecision::Route {
                             proxy: Arc::clone(gamma_proxy),
                             service_port: sp.port,
                             is_gamma: true,
-                        })
+                        }
                     } else {
                         let outbound_id = crate::modes::mesh::mesh_outbound_proxy_id(
                             &service.namespace,
@@ -3185,9 +3189,7 @@ impl RouterCache {
                                 service_port: sp.port,
                                 is_gamma: false,
                             })
-                    };
-                    let Some(decision) = decision else {
-                        continue;
+                            .unwrap_or(MeshHttpEgressByVipDecision::PlainServiceNoEndpoints)
                     };
                     for &vip in &canonical_vips {
                         let key = (vip, sp.port);

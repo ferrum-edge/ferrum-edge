@@ -792,7 +792,7 @@ impl ServiceWaypointL7Routes {
                 .filter(|ip| {
                     matches!(
                         index.by_address.get(&(*ip, target.service_port)),
-                        Some(IndexedTarget::Unique(unique))
+                        Some(IndexedTarget::Target(unique))
                             if unique.namespace == target.namespace
                                 && unique.service == target.service
                     )

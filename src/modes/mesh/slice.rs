@@ -2495,15 +2495,15 @@ impl MeshSlice {
                                 continue;
                             }
                             let rules = producer_dispatch_rules(&withheld, pid);
-                            let (splits, branch_count) = rules_split_and_branch_counts(
+                            let counts = rules_split_and_branch_counts(
                                 &rules,
                                 Some(proxy),
                                 &[&withheld.upstreams],
                                 &check_ctx,
                             );
-                            if splits.len()
+                            if counts.leg_dispatched_splits
                                 > crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
-                                || branch_count
+                                || counts.authz_branches
                                     > crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES
                             {
                                 invalid.insert(pid.to_string());
@@ -5144,7 +5144,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
                     SplitLegTopology::Sidecar
                 },
             };
-            let (combined_splits, combined_branch_count) = rules_split_and_branch_counts(
+            let combined_counts = rules_split_and_branch_counts(
                 &merged_rules,
                 consumer_proxy_clone.as_ref(),
                 &[&local_set.upstreams, &producer_set.upstreams],
@@ -5156,9 +5156,9 @@ fn reconcile_consumer_and_producer_gamma_routes(
                 producer_proxy_id,
                 consumer_proxy_id,
             );
-            let fits_dp_limits = combined_splits.len()
+            let fits_dp_limits = combined_counts.leg_dispatched_splits
                 <= crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
-                && combined_branch_count
+                && combined_counts.authz_branches
                     <= crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES;
             let fits_xns_budget = local_set.authorized_cross_namespace_targets.len()
                 + extra_targets.len()
@@ -5173,7 +5173,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
                     producer_set,
                     consumer_proxy_id,
                     producer_proxy_id,
-                    &combined_splits,
+                    &combined_counts.referenced_upstreams,
                     &mut existing_upstream_ids,
                     extra_targets,
                 );
@@ -5244,7 +5244,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
                     SplitLegTopology::Sidecar
                 },
             };
-            let (combined_splits, combined_branch_count) = rules_split_and_branch_counts(
+            let combined_counts = rules_split_and_branch_counts(
                 &merged_rules,
                 consumer_proxy_clone.as_ref(),
                 &[&local_set.upstreams, &producer_set.upstreams],
@@ -5256,9 +5256,9 @@ fn reconcile_consumer_and_producer_gamma_routes(
                 producer_proxy_id,
                 consumer_proxy_id,
             );
-            let fits_dp_limits = combined_splits.len()
+            let fits_dp_limits = combined_counts.leg_dispatched_splits
                 <= crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
-                && combined_branch_count
+                && combined_counts.authz_branches
                     <= crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES;
             let fits_xns_budget = local_set.authorized_cross_namespace_targets.len()
                 + extra_targets.len()
@@ -5273,7 +5273,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
                     producer_set,
                     consumer_proxy_id,
                     producer_proxy_id,
-                    &combined_splits,
+                    &combined_counts.referenced_upstreams,
                     &mut existing_upstream_ids,
                     extra_targets,
                 );
@@ -5309,14 +5309,15 @@ fn reconcile_consumer_and_producer_gamma_routes(
                     cluster_domain,
                     topology: SplitLegTopology::NodeWaypoint,
                 };
-                let (fallback_splits, fallback_branch_count) = rules_split_and_branch_counts(
+                let fallback_counts = rules_split_and_branch_counts(
                     &fallback_rules,
                     consumer_proxy_clone.as_ref(),
                     &[&local_set.upstreams],
                     &fallback_ctx,
                 );
-                if fallback_splits.len() <= crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
-                    && fallback_branch_count
+                if fallback_counts.leg_dispatched_splits
+                    <= crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
+                    && fallback_counts.authz_branches
                         <= crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES
                 {
                     set_dispatch_rules(
@@ -5372,7 +5373,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
                 cluster_domain,
                 topology: SplitLegTopology::NodeWaypoint,
             };
-            let (combined_splits, combined_branch_count) = rules_split_and_branch_counts(
+            let combined_counts = rules_split_and_branch_counts(
                 &merged_rules,
                 consumer_proxy_clone.as_ref(),
                 &[&local_set.upstreams],
@@ -5391,9 +5392,9 @@ fn reconcile_consumer_and_producer_gamma_routes(
             let fits_xns_budget = !needs_auth
                 || local_set.authorized_cross_namespace_targets.len()
                     < MAX_HTTP_ROUTE_CROSS_NAMESPACE_TARGETS;
-            let fits_dp_limits = combined_splits.len()
+            let fits_dp_limits = combined_counts.leg_dispatched_splits
                 <= crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
-                && combined_branch_count
+                && combined_counts.authz_branches
                     <= crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES;
             if !fits_xns_budget || !fits_dp_limits {
                 dropped_consumer_proxy_ids.insert(consumer_proxy_id.clone());
@@ -5960,11 +5961,26 @@ fn classify_direct_branch(
     }
 }
 
+struct SplitBranchCounts {
+    /// Every split `upstream_id` referenced by the rules or proxy (all must be
+    /// carried on the slice so upstream-reference validation succeeds before
+    /// data-plane materialization rewrites any unavailable split to 503).
+    referenced_upstreams: HashSet<String>,
+    /// Number of splits that materialize into `mesh_route_dispatch`
+    /// `weighted_splits` entries (leg-dispatched splits with at least one
+    /// active leg; flattened splits and fully unavailable splits do NOT
+    /// consume `MAX_WEIGHTED_SPLITS` slots on the data plane, `mod.rs:6366, 6536`).
+    leg_dispatched_splits: usize,
+    /// Materialized `node_waypoint_route_branches` entry count.
+    authz_branches: usize,
+}
+
 /// Insert a weighted split's materialized branch identities into `branches`.
-/// Returns `true` when the split stays active on the data plane (`weighted_splits`),
-/// or `false` when every target is a scaled-to-zero Service (so the data plane
-/// rewrites the rule to `GAMMA_NO_FORWARD_HOST:65535` 503 and creates zero
-/// weighted-split dispatch entries, `mod.rs:6237, 6536-6542, 6796-6799`).
+/// Returns `true` when the split consumes a leg-dispatched `weighted_splits`
+/// entry on the data plane (`mod.rs:6258, 6366`), or `false` when it stays
+/// flattened (a single upstream ID, never added to `weighted_splits`) or when
+/// every target is a scaled-to-zero Service (rewritten to
+/// `GAMMA_NO_FORWARD_HOST:65535` 503, `mod.rs:6237, 6536-6542, 6796-6799`).
 fn insert_split_branches(
     branches: &mut BTreeSet<MaterializedBranch>,
     split_id: &str,
@@ -6058,31 +6074,29 @@ fn insert_split_branches(
                 crate::modes::mesh::config::GAMMA_NO_FORWARD_HOST.to_string(),
                 crate::modes::mesh::config::GAMMA_NO_FORWARD_PORT,
             ));
-            false
         } else {
             branches.insert(MaterializedBranch::Upstream(split_id.to_string()));
-            true
         }
+        false
     }
 }
 
-/// Return `(active_split_upstream_ids, exact_authz_branch_count)` for a
-/// GAMMA route's dispatch rules.
+/// Return [`SplitBranchCounts`] for a GAMMA route's dispatch rules.
 ///
-/// Mirrors the data plane (`src/modes/mesh/mod.rs:6075-6258, 8375, 8471-8595`):
+/// Mirrors the data plane (`src/modes/mesh/mod.rs:6075-6258, 6366, 8375, 8471-8595`):
 /// each split upstream independently either expands into its materialized legs
-/// (shared Service port upstreams plus per-split residual external upstreams),
-/// stays flattened as a single `upstream_id` entry, or (when every target is a
+/// (consuming a `weighted_splits` slot), stays flattened as a single
+/// `upstream_id` entry (0 `weighted_splits` slots), or (when every target is a
 /// scaled-to-zero Service) collapses into the shared `GAMMA_NO_FORWARD_HOST:65535`
-/// 503 destination without consuming a `weighted_splits` slot.
+/// 503 destination (0 `weighted_splits` slots).
 fn rules_split_and_branch_counts(
     rules: &[serde_json::Value],
     proxy: Option<&serde_json::Value>,
     upstream_pools: &[&[serde_json::Value]],
     ctx: &SplitBranchContext<'_>,
-) -> (HashSet<String>, usize) {
+) -> SplitBranchCounts {
     let mut upstream_ids: HashSet<String> = HashSet::new();
-    let mut active_split_ids: HashSet<String> = HashSet::new();
+    let mut leg_dispatched_splits: usize = 0;
     let mut authz_branches: BTreeSet<MaterializedBranch> = BTreeSet::new();
     let mut default_host = "";
     let mut default_port: u16 = 0;
@@ -6167,11 +6181,15 @@ fn rules_split_and_branch_counts(
                 })
                 .collect();
             if insert_split_branches(&mut authz_branches, uid, &targets, ctx) {
-                active_split_ids.insert(uid.to_string());
+                leg_dispatched_splits += 1;
             }
         }
     }
-    (active_split_ids, authz_branches.len())
+    SplitBranchCounts {
+        referenced_upstreams: upstream_ids,
+        leg_dispatched_splits,
+        authz_branches: authz_branches.len(),
+    }
 }
 
 fn referenced_upstream_ids_for_proxy(

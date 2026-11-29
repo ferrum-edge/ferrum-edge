@@ -38877,6 +38877,13 @@ async fn handle_proxy_request_inner(
                     matched_prefix_len: 0,
                 })
             }
+            Some(crate::router_cache::MeshHttpEgressByVipDecision::PlainServiceNoEndpoints)
+                if route_match.as_ref().is_some_and(|rm| {
+                    crate::modes::mesh::config::is_gamma_http_route_proxy_id(&rm.proxy.id)
+                }) =>
+            {
+                None
+            }
             _ => route_match,
         }
     } else {
