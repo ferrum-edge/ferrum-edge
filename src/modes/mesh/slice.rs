@@ -5551,8 +5551,17 @@ fn rules_split_and_branch_counts(
             }
         }
     }
-    let unsplit_branch_count = direct_branches.len() + upstream_ids.len();
-    let effective_branch_count = leg_expanded_branches.len().max(unsplit_branch_count);
+    let effective_branch_count = if upstream_ids.is_empty() {
+        direct_branches.len()
+    } else {
+        // NodeWaypoint decides independently per split whether to keep its
+        // `upstream_id` flattened or expand it into legs. For any subset E of
+        // expanded splits: if E is empty the table holds `|direct| + |S|`; if
+        // E is non-empty at most `|S| - 1` splits remain flattened alongside at
+        // most `|leg_expanded|` distinct destinations.
+        (direct_branches.len() + upstream_ids.len())
+            .max(leg_expanded_branches.len() + upstream_ids.len() - 1)
+    };
     (upstream_ids, effective_branch_count)
 }
 
@@ -5912,9 +5921,15 @@ fn node_waypoint_http_route_set(
                     }
                 }
             }
-            let effective_branch_count = leg_expanded_branches
-                .len()
-                .max(direct_branches.len() + route_upstreams.len());
+            let effective_branch_count = if route_upstreams.is_empty() {
+                direct_branches.len()
+            } else {
+                // Account for mixed routes where some splits stay flattened as
+                // `upstream_id` entries while others expand into legs on
+                // NodeWaypoint.
+                (direct_branches.len() + route_upstreams.len())
+                    .max(leg_expanded_branches.len() + route_upstreams.len() - 1)
+            };
             if route_upstreams.len() > crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
                 || effective_branch_count
                     > crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES

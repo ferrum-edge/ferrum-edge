@@ -911,14 +911,17 @@ fn producer_gamma_route_projects_cross_namespace_obeys_sidecar_and_yields_to_con
     );
 }
 
-/// Phase 2 (#7538): when merging a consumer GAMMA route (63 splits, valid on
-/// its own with `own` placeholder = 64) and a producer GAMMA route (2 splits)
-/// on a shared `NodeWaypoint` would exceed `MAX_WEIGHTED_SPLITS` (64) /
-/// `MAX_NODE_WAYPOINT_ROUTE_BRANCHES` (64), reconciliation withholds the
-/// unmergeable consumer override and transplants the standalone producer cleanly.
+/// Phase 2 (#7538): when merging a consumer GAMMA route (60 splits, valid on
+/// its own) and a producer GAMMA route (5 splits, valid on its own) on a shared
+/// `NodeWaypoint` would exceed `MAX_WEIGHTED_SPLITS` (64), reconciliation
+/// withholds the unmergeable consumer override and transplants the standalone
+/// producer cleanly. Also verifies the mixed-split branch overflow case: 60
+/// flattened local consumer splits over 2 local Services + 1 producer split
+/// expanding into 4 cross-namespace legs (61 <= 64 splits, but 65 > 64 authz
+/// entries including the proxy placeholder) preserves the standalone producer.
 #[test]
 fn node_waypoint_gamma_merge_preserves_producer_when_combined_splits_exceed_limit() {
-    let split_count = ferrum_edge::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS - 1;
+    let split_count = 60usize;
     let consumer_rules: Vec<Value> = (0..split_count)
         .map(|idx| {
             let w1 = 1 + idx as u64;
@@ -932,36 +935,31 @@ fn node_waypoint_gamma_merge_preserves_producer_when_combined_splits_exceed_limi
             })
         })
         .collect();
-    let producer_two_splits = object(
+    let producer_five_splits = object(
         "HTTPRoute",
         "gateway.networking.k8s.io/v1",
         DEFAULT_NAMESPACE,
         "reviews-producer-splits",
         json!({
             "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "port": 8080}],
-            "rules": [
-                {
-                    "matches": [{"path": {"type": "PathPrefix", "value": "/api"}}],
+            "rules": (0..5usize).map(|idx| {
+                let path = if idx == 0 { "/api".to_string() } else { format!("/api-v{}", idx + 1) };
+                let w1 = 10 + (idx as u64) * 15;
+                json!({
+                    "matches": [{"path": {"type": "PathPrefix", "value": path}}],
                     "backendRefs": [
-                        {"name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": 80},
-                        {"name": "ratings", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": 20}
+                        {"name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": w1},
+                        {"name": "ratings", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": 100 - w1}
                     ]
-                },
-                {
-                    "matches": [{"path": {"type": "PathPrefix", "value": "/api-v2"}}],
-                    "backendRefs": [
-                        {"name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": 30},
-                        {"name": "ratings", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": 70}
-                    ]
-                }
-            ]
+                })
+            }).collect::<Vec<_>>()
         }),
     );
     let big_consumer = object(
         "HTTPRoute",
         "gateway.networking.k8s.io/v1",
         "clients",
-        "reviews-63-splits",
+        "reviews-60-splits",
         json!({
             "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080}],
             "rules": consumer_rules
@@ -970,7 +968,7 @@ fn node_waypoint_gamma_merge_preserves_producer_when_combined_splits_exceed_limi
     let mut combined = translated_config(&[
         k8s_service(DEFAULT_NAMESPACE, "reviews"),
         k8s_service(DEFAULT_NAMESPACE, "ratings"),
-        producer_two_splits,
+        producer_five_splits,
         big_consumer,
     ]);
     combined
@@ -1015,6 +1013,120 @@ fn node_waypoint_gamma_merge_preserves_producer_when_combined_splits_exceed_limi
             .iter()
             .any(|p| p.id.starts_with("istio-vs-gamma_")),
         "standalone producer GAMMA proxy must pass data-plane admission"
+    );
+
+    // Mixed-split branch overflow: 60 flattened local consumer splits over two
+    // local Services + 1 producer split expanding into 4 cross-namespace legs
+    // (61 <= 64 splits, but 65 > 64 NodeWaypoint authz entries including the
+    // proxy placeholder). Must withhold the consumer override and keep the
+    // standalone producer intact.
+    let mixed_consumer_rules: Vec<Value> = (0..60usize)
+        .map(|idx| {
+            let w1 = 1 + idx as u64;
+            let w2 = 200 - w1;
+            json!({
+                "matches": [{"path": {"type": "PathPrefix", "value": format!("/ml-{idx}")}}],
+                "backendRefs": [
+                    {"name": "local-a", "namespace": "clients", "port": 8080, "weight": w1},
+                    {"name": "local-b", "namespace": "clients", "port": 8080, "weight": w2}
+                ]
+            })
+        })
+        .collect();
+    let mixed_producer = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-mixed-producer",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "port": 8080}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/mixed-prod"}}],
+                "backendRefs": [
+                    {"name": "xns-leg-0", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": 25},
+                    {"name": "xns-leg-1", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": 25},
+                    {"name": "xns-leg-2", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": 25},
+                    {"name": "xns-leg-3", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": 25}
+                ]
+            }]
+        }),
+    );
+    let mixed_consumer = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "clients",
+        "reviews-mixed-consumer",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080}],
+            "rules": mixed_consumer_rules
+        }),
+    );
+    let mut mixed_cfg = translated_config(&[
+        k8s_service(DEFAULT_NAMESPACE, "reviews"),
+        k8s_service(DEFAULT_NAMESPACE, "xns-leg-0"),
+        k8s_service(DEFAULT_NAMESPACE, "xns-leg-1"),
+        k8s_service(DEFAULT_NAMESPACE, "xns-leg-2"),
+        k8s_service(DEFAULT_NAMESPACE, "xns-leg-3"),
+        k8s_service("clients", "local-a"),
+        k8s_service("clients", "local-b"),
+        mixed_producer,
+        mixed_consumer,
+    ]);
+    let mixed_mesh = mixed_cfg.mesh.as_mut().expect("mesh");
+    for (idx, name) in ["xns-leg-0", "xns-leg-1", "xns-leg-2", "xns-leg-3"]
+        .into_iter()
+        .enumerate()
+    {
+        let ip = format!("10.0.60.{}", idx + 1);
+        let wl = workload_for(name, DEFAULT_NAMESPACE, [("app", name)], [ip.as_str()]);
+        mixed_mesh
+            .services
+            .push(service_for(name, DEFAULT_NAMESPACE, &[&wl]));
+        mixed_mesh.workloads.push(wl);
+    }
+    for (idx, name) in ["local-a", "local-b"].into_iter().enumerate() {
+        let ip = format!("10.0.61.{}", idx + 1);
+        let wl = workload_for(name, "clients", [("app", name)], [ip.as_str()]);
+        mixed_mesh
+            .services
+            .push(service_for(name, "clients", &[&wl]));
+        mixed_mesh.workloads.push(wl);
+    }
+    mixed_mesh.sidecars.push(sidecar_importing(
+        "clients",
+        "clients-imports-default",
+        &["./*", "default/*"],
+    ));
+    mixed_cfg.normalize_fields();
+    mixed_cfg.normalize_mesh_fields();
+
+    let mixed_slice = slice_for(&mixed_cfg, &clients_nw_runtime);
+    assert_eq!(
+        mixed_slice.http_routes.proxies.len(),
+        1,
+        "mixed flattened+expanded split overflow (61 splits, 65 authz entries) must preserve standalone producer"
+    );
+    let mixed_dispatch = mixed_slice
+        .http_routes
+        .plugin_configs
+        .iter()
+        .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
+        .expect("surviving mixed producer dispatch");
+    assert!(
+        mixed_dispatch.to_string().contains("/mixed-prod"),
+        "standalone producer /mixed-prod must survive unconsumed: {mixed_dispatch}"
+    );
+    assert!(
+        !mixed_dispatch.to_string().contains("/ml-0"),
+        "mixed-split consumer override must be withheld rather than overflowing NodeWaypoint authz table"
+    );
+    let mixed_prepared = prepare_gateway_config_from_mesh_slice(&mixed_slice, &clients_nw_runtime)
+        .expect("surviving standalone producer materializes cleanly");
+    assert!(
+        mixed_prepared
+            .proxies
+            .iter()
+            .any(|p| p.id.starts_with("istio-vs-gamma_"))
     );
 }
 
