@@ -4868,6 +4868,18 @@ fn reconcile_consumer_and_producer_gamma_routes(
                 p.get("id").and_then(serde_json::Value::as_str) == Some(consumer_proxy_id.as_str())
             })
             .cloned();
+        // Match the consumer proxy's placeholder backend_port (65535 in
+        // translated GAMMA proxies) so the generated 404 barrier deduplicates
+        // with the proxy's own `GAMMA_NO_FORWARD_HOST` destination in the
+        // NodeWaypoint authorization branch table rather than adding an extra
+        // branch entry.
+        let barrier_port = consumer_proxy_clone
+            .as_ref()
+            .and_then(|p| p.get("backend_port"))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p != 0)
+            .unwrap_or(65535);
         let existing_consumer_rules: Vec<serde_json::Value> = local_set.plugin_configs
             [consumer_dispatch_idx]
             .get("config")
@@ -4911,10 +4923,10 @@ fn reconcile_consumer_and_producer_gamma_routes(
             }
             let mut merged_rules = consumer_attached;
             for &port in c_ports {
-                merged_rules.push(gamma_consumer_abort_barrier(None, Some(port)));
+                merged_rules.push(gamma_consumer_abort_barrier(None, Some(port), barrier_port));
             }
             merged_rules.extend(producer_kept_rules);
-            let (combined_splits, combined_branches) = rules_split_and_branch_counts(
+            let (combined_splits, combined_branch_count) = rules_split_and_branch_counts(
                 &merged_rules,
                 consumer_proxy_clone.as_ref(),
                 &[&local_set.upstreams, &producer_set.upstreams],
@@ -4927,7 +4939,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
             );
             let fits_dp_limits = combined_splits.len()
                 <= crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
-                && combined_branches.len()
+                && combined_branch_count
                     <= crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES;
             let fits_xns_budget = local_set.authorized_cross_namespace_targets.len()
                 + extra_targets.len()
@@ -4980,12 +4992,16 @@ fn reconcile_consumer_and_producer_gamma_routes(
                     guarded_consumer_rules.push(gamma_consumer_abort_barrier(
                         Some(consumer_namespace),
                         Some(port),
+                        barrier_port,
                     ));
                 }
             }
             None => {
-                guarded_consumer_rules
-                    .push(gamma_consumer_abort_barrier(Some(consumer_namespace), None));
+                guarded_consumer_rules.push(gamma_consumer_abort_barrier(
+                    Some(consumer_namespace),
+                    None,
+                    barrier_port,
+                ));
             }
         }
 
@@ -4998,7 +5014,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
             let producer_rules = producer_dispatch_rules(producer_set, producer_proxy_id);
             let mut merged_rules = guarded_consumer_rules.clone();
             merged_rules.extend(producer_rules);
-            let (combined_splits, combined_branches) = rules_split_and_branch_counts(
+            let (combined_splits, combined_branch_count) = rules_split_and_branch_counts(
                 &merged_rules,
                 consumer_proxy_clone.as_ref(),
                 &[&local_set.upstreams, &producer_set.upstreams],
@@ -5011,7 +5027,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
             );
             let fits_dp_limits = combined_splits.len()
                 <= crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
-                && combined_branches.len()
+                && combined_branch_count
                     <= crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES;
             let fits_xns_budget = local_set.authorized_cross_namespace_targets.len()
                 + extra_targets.len()
@@ -5051,13 +5067,26 @@ fn reconcile_consumer_and_producer_gamma_routes(
             } else {
                 // Dropping the consumer still would not free enough cross-ns
                 // budget for the producer to survive `merge_http_route_sets_within_budget`;
-                // keep the consumer with guarded isolation and drop the producer.
+                // keep the consumer with guarded isolation only if the guarded
+                // rule set still fits data-plane split/branch limits.
                 let mut fallback_rules = guarded_consumer_rules;
                 fallback_rules.extend(consumer_passthrough);
-                set_dispatch_rules(
-                    &mut local_set.plugin_configs[consumer_dispatch_idx],
-                    fallback_rules,
+                let (fallback_splits, fallback_branch_count) = rules_split_and_branch_counts(
+                    &fallback_rules,
+                    consumer_proxy_clone.as_ref(),
+                    &[&local_set.upstreams],
                 );
+                if fallback_splits.len() <= crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
+                    && fallback_branch_count
+                        <= crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES
+                {
+                    set_dispatch_rules(
+                        &mut local_set.plugin_configs[consumer_dispatch_idx],
+                        fallback_rules,
+                    );
+                } else {
+                    dropped_consumer_proxy_ids.insert(consumer_proxy_id.clone());
+                }
                 consumed_producer_proxy_ids.insert(producer_proxy_id.clone());
             }
         } else if let Some(parent_service) = mesh
@@ -5097,7 +5126,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
                     }));
                 }
             }
-            let (combined_splits, combined_branches) = rules_split_and_branch_counts(
+            let (combined_splits, combined_branch_count) = rules_split_and_branch_counts(
                 &merged_rules,
                 consumer_proxy_clone.as_ref(),
                 &[&local_set.upstreams],
@@ -5117,7 +5146,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
                     < MAX_HTTP_ROUTE_CROSS_NAMESPACE_TARGETS;
             let fits_dp_limits = combined_splits.len()
                 <= crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
-                && combined_branches.len()
+                && combined_branch_count
                     <= crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES;
             if !fits_xns_budget || !fits_dp_limits {
                 dropped_consumer_proxy_ids.insert(consumer_proxy_id.clone());
@@ -5153,6 +5182,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
 fn gamma_consumer_abort_barrier(
     source_namespace: Option<&str>,
     port: Option<u16>,
+    barrier_backend_port: u16,
 ) -> serde_json::Value {
     let mut match_obj = serde_json::Map::new();
     if let Some(ns) = source_namespace {
@@ -5168,7 +5198,7 @@ fn gamma_consumer_abort_barrier(
         "match": serde_json::Value::Object(match_obj),
         "destination": {
             "backend_host": crate::modes::mesh::config::GAMMA_NO_FORWARD_HOST,
-            "backend_port": 1,
+            "backend_port": barrier_backend_port,
         },
         "fault": {
             "abort": {
@@ -5438,13 +5468,22 @@ fn prune_proxies_from_route_set(route_set: &mut MeshHttpRouteSet, removed_ids: &
     });
 }
 
+/// Return `(referenced_split_upstream_ids, worst_case_authz_branch_count)` for
+/// a GAMMA route's dispatch rules.
+///
+/// The NodeWaypoint authorization branch table (`mod.rs`) counts either each
+/// split's expanded leg destinations (when governed by a DestinationRule) OR
+/// each split's distinct `upstream_id` alongside every direct `(host, port)`
+/// destination (including the proxy's own `GAMMA_NO_FORWARD_HOST` placeholder).
+/// Taking the maximum of both representations ensures a route admitted here
+/// never overflows `MAX_NODE_WAYPOINT_ROUTE_BRANCHES` in either mode.
 fn rules_split_and_branch_counts(
     rules: &[serde_json::Value],
     proxy: Option<&serde_json::Value>,
     upstream_pools: &[&[serde_json::Value]],
-) -> (HashSet<String>, BTreeSet<(String, u16)>) {
+) -> (HashSet<String>, usize) {
     let mut upstream_ids: HashSet<String> = HashSet::new();
-    let mut branches: BTreeSet<(String, u16)> = BTreeSet::new();
+    let mut direct_branches: BTreeSet<(String, u16)> = BTreeSet::new();
     let mut default_host = "";
     let mut default_port: u16 = 0;
     if let Some(proxy) = proxy {
@@ -5464,7 +5503,7 @@ fn rules_split_and_branch_counts(
             && !default_host.trim().is_empty()
             && default_port != 0
         {
-            branches.insert((default_host.to_ascii_lowercase(), default_port));
+            direct_branches.insert((default_host.to_ascii_lowercase(), default_port));
         }
     }
     for rule in rules {
@@ -5485,9 +5524,10 @@ fn rules_split_and_branch_counts(
             .and_then(|p| u16::try_from(p).ok())
             .unwrap_or(default_port);
         if !host.trim().is_empty() && port != 0 {
-            branches.insert((host.to_ascii_lowercase(), port));
+            direct_branches.insert((host.to_ascii_lowercase(), port));
         }
     }
+    let mut leg_expanded_branches = direct_branches.clone();
     for pool in upstream_pools {
         for upstream in *pool {
             if let Some(uid) = upstream.get("id").and_then(serde_json::Value::as_str)
@@ -5505,13 +5545,15 @@ fn rules_split_and_branch_counts(
                         && !host.is_empty()
                         && port != 0
                     {
-                        branches.insert((host.to_ascii_lowercase(), port));
+                        leg_expanded_branches.insert((host.to_ascii_lowercase(), port));
                     }
                 }
             }
         }
     }
-    (upstream_ids, branches)
+    let unsplit_branch_count = direct_branches.len() + upstream_ids.len();
+    let effective_branch_count = leg_expanded_branches.len().max(unsplit_branch_count);
+    (upstream_ids, effective_branch_count)
 }
 
 fn referenced_upstream_ids_for_proxy(
@@ -5809,19 +5851,18 @@ fn node_waypoint_http_route_set(
         // consumer-vs-producer precedence is decided so it never suppresses a
         // valid producer GAMMA route.
         if is_gamma_proxy {
-            let mut distinct_branches: BTreeSet<(String, u16)> = destinations
-                .iter()
-                .map(|(h, p)| (h.to_ascii_lowercase(), *p))
-                .collect();
             // The NodeWaypoint authorization branch table (`mod.rs`) always
             // includes the proxy's own `(backend_host, backend_port)` (even
-            // when it is `GAMMA_NO_FORWARD_HOST`) and every non-empty dispatch
-            // rule destination, so count them here as well.
+            // when it is `GAMMA_NO_FORWARD_HOST`) and every non-withheld
+            // non-empty dispatch rule destination, PLUS either each split's
+            // expanded legs (when DR-governed) OR each split's distinct
+            // `upstream_id` (when unsplit). Count the maximum of both modes.
+            let mut direct_branches: BTreeSet<(String, u16)> = BTreeSet::new();
             if proxy.upstream_id.is_none()
                 && !proxy.backend_host.trim().is_empty()
                 && proxy.backend_port != 0
             {
-                distinct_branches
+                direct_branches
                     .insert((proxy.backend_host.to_ascii_lowercase(), proxy.backend_port));
             }
             for plugin in &route_plugins {
@@ -5834,6 +5875,13 @@ fn node_waypoint_http_route_set(
                     .and_then(serde_json::Value::as_array)
                 {
                     for rule in rules {
+                        if let Some(parent_fqdn) = gamma_parent_fqdn.as_deref()
+                            && let Some(pt_port) =
+                                gamma_parent_passthrough_rule_port(rule, parent_fqdn)
+                            && withheld_gamma_passthrough_ports.contains(&pt_port)
+                        {
+                            continue;
+                        }
                         let Some(destination) = rule.get("destination") else {
                             continue;
                         };
@@ -5850,13 +5898,25 @@ fn node_waypoint_http_route_set(
                             .and_then(|port| u16::try_from(port).ok())
                             .unwrap_or(proxy.backend_port);
                         if !host.trim().is_empty() && port != 0 {
-                            distinct_branches.insert((host.to_ascii_lowercase(), port));
+                            direct_branches.insert((host.to_ascii_lowercase(), port));
                         }
                     }
                 }
             }
+            let mut leg_expanded_branches = direct_branches.clone();
+            for &upstream in &route_upstreams {
+                for target in &upstream.targets {
+                    if !target.host.trim().is_empty() && target.port != 0 {
+                        leg_expanded_branches
+                            .insert((target.host.to_ascii_lowercase(), target.port));
+                    }
+                }
+            }
+            let effective_branch_count = leg_expanded_branches
+                .len()
+                .max(direct_branches.len() + route_upstreams.len());
             if route_upstreams.len() > crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
-                || distinct_branches.len()
+                || effective_branch_count
                     > crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES
             {
                 debug!(
@@ -14683,8 +14743,8 @@ mod tests {
                         "id": proxy_id,
                         "namespace": "clients",
                         "hosts": ["reviews.default.svc.cluster.local"],
-                        "backend_host": "gamma-no-forward.invalid",
-                        "backend_port": 1,
+                        "backend_host": crate::modes::mesh::config::GAMMA_NO_FORWARD_HOST,
+                        "backend_port": 65535,
                         "plugins": [{"plugin_config_id": format!("disp-{proxy_id}")}],
                     })],
                     plugin_configs: vec![serde_json::json!({

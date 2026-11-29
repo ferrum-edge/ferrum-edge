@@ -911,14 +911,14 @@ fn producer_gamma_route_projects_cross_namespace_obeys_sidecar_and_yields_to_con
     );
 }
 
-/// Phase 2 (#7538): when merging a consumer GAMMA route (64 splits) and a
-/// producer GAMMA route (1 split) on a shared `NodeWaypoint` would exceed
-/// `MAX_WEIGHTED_SPLITS` (64), slice projection withholds the unmergeable
-/// consumer override rather than emitting an oversized 65-split route that the
-/// data plane would drop, and keeps the standalone producer GAMMA route intact.
+/// Phase 2 (#7538): when merging a consumer GAMMA route (63 splits, valid on
+/// its own with `own` placeholder = 64) and a producer GAMMA route (2 splits)
+/// on a shared `NodeWaypoint` would exceed `MAX_WEIGHTED_SPLITS` (64) /
+/// `MAX_NODE_WAYPOINT_ROUTE_BRANCHES` (64), reconciliation withholds the
+/// unmergeable consumer override and transplants the standalone producer cleanly.
 #[test]
 fn node_waypoint_gamma_merge_preserves_producer_when_combined_splits_exceed_limit() {
-    let split_count = ferrum_edge::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS;
+    let split_count = ferrum_edge::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS - 1;
     let consumer_rules: Vec<Value> = (0..split_count)
         .map(|idx| {
             let w1 = 1 + idx as u64;
@@ -932,11 +932,36 @@ fn node_waypoint_gamma_merge_preserves_producer_when_combined_splits_exceed_limi
             })
         })
         .collect();
+    let producer_two_splits = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-producer-splits",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "port": 8080}],
+            "rules": [
+                {
+                    "matches": [{"path": {"type": "PathPrefix", "value": "/api"}}],
+                    "backendRefs": [
+                        {"name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": 80},
+                        {"name": "ratings", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": 20}
+                    ]
+                },
+                {
+                    "matches": [{"path": {"type": "PathPrefix", "value": "/api-v2"}}],
+                    "backendRefs": [
+                        {"name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": 30},
+                        {"name": "ratings", "namespace": DEFAULT_NAMESPACE, "port": 8080, "weight": 70}
+                    ]
+                }
+            ]
+        }),
+    );
     let big_consumer = object(
         "HTTPRoute",
         "gateway.networking.k8s.io/v1",
         "clients",
-        "reviews-64-splits",
+        "reviews-63-splits",
         json!({
             "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080}],
             "rules": consumer_rules
@@ -945,7 +970,7 @@ fn node_waypoint_gamma_merge_preserves_producer_when_combined_splits_exceed_limi
     let mut combined = translated_config(&[
         k8s_service(DEFAULT_NAMESPACE, "reviews"),
         k8s_service(DEFAULT_NAMESPACE, "ratings"),
-        gamma_route(DEFAULT_NAMESPACE, DEFAULT_NAMESPACE, DEFAULT_NAMESPACE),
+        producer_two_splits,
         big_consumer,
     ]);
     combined
