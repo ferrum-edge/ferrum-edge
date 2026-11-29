@@ -581,7 +581,7 @@ fn consumer_route_cross_namespace_backend_needs_no_reference_grant() {
         binding
             .authorized_cross_namespace_targets
             .iter()
-            .any(|target| target.namespace == "default" && target.service_name == "reviews"),
+            .any(|target| target.namespace == "default" && target.name == "reviews"),
         "cross-namespace consumer backend must be recorded in authorized_cross_namespace_targets: {:?}",
         binding.authorized_cross_namespace_targets
     );
@@ -594,6 +594,12 @@ fn consumer_route_cross_namespace_backend_needs_no_reference_grant() {
     assert_condition(parent, "Accepted", "True", "Accepted");
     assert_condition(parent, "ResolvedRefs", "True", "ResolvedRefs");
     assert_condition(parent, "Programmed", "True", "Programmed");
+    assert!(
+        condition(parent, "Programmed")["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("not admitted onto ServiceWaypoint")),
+        "consumer Programmed message must not claim ServiceWaypoint serving"
+    );
 }
 
 /// Port-scoped consumer routes program cleanly in Phase 2 (no longer blocked as
@@ -614,9 +620,14 @@ fn consumer_route_port_scoped_service_parent_is_programmed() {
     let translation = translate(&objects);
     let proxy = gamma_proxy(&translation.config);
     assert_eq!(proxy.namespace, "clients");
-    assert_eq!(proxy.listen_port, Some(8080));
+    let rules = dispatch_rules(&translation.config);
     assert_eq!(
-        outcome(&translation, &route, PARENT),
+        rules[0]["match"]["port"],
+        json!(8080),
+        "port-scoped parentRef guards the dispatch rule on port 8080: {rules:?}"
+    );
+    assert_eq!(
+        outcome(&translation, &route, "core/Service/default/reviews/*/8080"),
         Some(GammaParentOutcome::Programmed { producer: false })
     );
     let parents = route_parents_status(&objects, "HTTPRoute", "reviews-consumer-port");
@@ -677,7 +688,7 @@ fn producer_route_backend_in_another_namespace_needs_a_reference_grant() {
         binding
             .authorized_cross_namespace_targets
             .iter()
-            .any(|target| target.namespace == "clients" && target.service_name == "proxy"),
+            .any(|target| target.namespace == "clients" && target.name == "proxy"),
         "ReferenceGrant-permitted backend must be recorded in authorized_cross_namespace_targets: {:?}",
         binding.authorized_cross_namespace_targets
     );

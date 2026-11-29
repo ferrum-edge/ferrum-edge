@@ -30,9 +30,10 @@ pub use gateway_class::{
 // Issue #7538: the Gateway API status writer reports each GAMMA `Service`
 // parentRef from the outcome translation recorded under the same key.
 pub(crate) use gateway_api::gamma::{
-    GAMMA_ROUTE_PROGRAMMED_SCOPE_NOTE, gamma_parent_ref_key, parent_ref_is_service,
-    route_has_service_parent_ref,
+    GAMMA_CONSUMER_ROUTE_PROGRAMMED_SCOPE_NOTE, GAMMA_PRODUCER_ROUTE_PROGRAMMED_SCOPE_NOTE,
+    gamma_parent_ref_key, parent_ref_is_service, route_has_service_parent_ref,
 };
+pub(crate) use istio::service_host_components;
 // Re-exported for the integration suite's at-cap/over-cap L4 candidate and
 // projection assertions (`tests/integration/mesh_l7_routing_tests.rs`), which
 // must observe the same constants the translator enforces rather than

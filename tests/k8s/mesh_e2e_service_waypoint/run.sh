@@ -1393,7 +1393,9 @@ print("missing")
   local settled_canary
   settled_canary="$(settle "http://$gamma_host:8080/canary" "x-gamma: v2" "$V2_MARKER")"
   printf 'canary settle: %s\n' "$settled_canary" >> "$diagnostics"
-  settled_ok "$settled_canary" || ok=false
+  if ! settled_ok "$settled_canary" || [[ "$(field "$settled_canary" 3)" != "$V2_MARKER" ]]; then
+    ok=false
+  fi
 
   # 3. Probe `/v1` -> 200 swsvc-v1, `/canary` with `x-gamma: v2` +
   #    `x-deny: true` -> 403 (swsvc-v2 AuthorizationPolicy), and `/unmatched`

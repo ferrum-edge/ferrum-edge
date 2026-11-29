@@ -105,11 +105,15 @@ use crate::modes::mesh::config::{
 /// the rule leaves translation.
 const GAMMA_PATH_PRECEDENCE_KEY: &str = "_ferrum_gamma_path_precedence";
 
-/// Where a programmed GAMMA route is applied in this release, for status.
-pub(crate) const GAMMA_ROUTE_PROGRAMMED_SCOPE_NOTE: &str = "applied by Sidecar, NodeWaypoint, \
-     and bound ServiceWaypoint mesh data planes (producer routes apply across namespaces where \
-     visible and not overridden by a consumer route; consumer routes apply to clients in the \
-     route's namespace)";
+/// Where a programmed GAMMA producer route is applied in this release, for status.
+pub(crate) const GAMMA_PRODUCER_ROUTE_PROGRAMMED_SCOPE_NOTE: &str = "applied by Sidecar, \
+     NodeWaypoint, and bound ServiceWaypoint mesh data planes (projected across namespaces where \
+     visible and not overridden by a consumer route)";
+
+/// Where a programmed GAMMA consumer route is applied in this release, for status.
+pub(crate) const GAMMA_CONSUMER_ROUTE_PROGRAMMED_SCOPE_NOTE: &str = "applied by Sidecar and \
+     NodeWaypoint mesh data planes for clients in the route's namespace (not admitted onto \
+     ServiceWaypoint)";
 
 /// Whether `id` is a GAMMA route proxy id.
 pub(crate) fn is_gamma_route_proxy_id(id: &str) -> bool {

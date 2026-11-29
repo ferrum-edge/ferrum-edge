@@ -479,7 +479,7 @@ fn parse_authority_host_ip(host: &str) -> Option<IpAddr> {
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
         .unwrap_or(trimmed);
-    bare.parse::<IpAddr>().ok().map(IpAddr::to_canonical)
+    bare.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
 }
 
 /// The route table of one bound Service HTTP port.
@@ -517,16 +517,20 @@ pub struct ServiceWaypointL7RoutePartition {
 impl ServiceWaypointL7RoutePartition {
     /// Whether an inner request host (port already stripped) belongs to this
     /// bound Service.
+    ///
+    /// Numeric IP authorities (IPv4, bare or bracketed IPv6, IPv4-mapped IPv6)
+    /// ALWAYS go through the canonical, port-aware collision-filtered
+    /// `service_addresses` list — never `admitted_hosts` — so a shared IPv4 or
+    /// IPv6 VIP can never bypass collision checks via a carried route's host
+    /// list (issue #7538).
     pub fn admits_host(&self, host: &str) -> bool {
         let trimmed = host.strip_suffix('.').unwrap_or(host);
-        if self
-            .admitted_hosts
+        if let Some(ip) = parse_authority_host_ip(trimmed) {
+            return self.service_addresses.contains(&ip);
+        }
+        self.admitted_hosts
             .iter()
             .any(|admitted| admitted.eq_ignore_ascii_case(trimmed))
-        {
-            return true;
-        }
-        parse_authority_host_ip(trimmed).is_some_and(|ip| self.service_addresses.contains(&ip))
     }
 
     /// Whether an inner request may be served by this bound Service at all
@@ -551,18 +555,28 @@ impl ServiceWaypointL7RoutePartition {
     /// it has reachable backing workloads. Never a route of another bound
     /// Service, never a route of the shared table.
     pub fn resolve(&self, host: &str, path: &str) -> Option<crate::router_cache::RouteMatch> {
-        if let Some(router) = self.carried_router.as_ref() {
-            if let Some(matched) = router.0.find_proxy(Some(host), path) {
-                return Some(matched);
+        let trimmed = host.strip_suffix('.').unwrap_or(host);
+        if let Some(ip) = parse_authority_host_ip(trimmed) {
+            if !self.service_addresses.contains(&ip) {
+                return None;
             }
-            let trimmed = host.strip_suffix('.').unwrap_or(host);
-            if parse_authority_host_ip(trimmed)
-                .is_some_and(|ip| self.service_addresses.contains(&ip))
+            if let Some(router) = self.carried_router.as_ref()
                 && let Some(canonical_host) = self.canonical_service_host.as_deref()
                 && let Some(matched) = router.0.find_proxy(Some(canonical_host), path)
             {
                 return Some(matched);
             }
+            let default_route = self.default_route.as_ref()?;
+            return Some(crate::router_cache::RouteMatch {
+                proxy: Arc::clone(default_route),
+                path_params: Vec::new(),
+                matched_prefix_len: default_route.listen_path.as_deref().map_or(0, str::len),
+            });
+        }
+        if let Some(router) = self.carried_router.as_ref()
+            && let Some(matched) = router.0.find_proxy(Some(host), path)
+        {
+            return Some(matched);
         }
         let default_route = self.default_route.as_ref()?;
         Some(crate::router_cache::RouteMatch {
@@ -632,7 +646,7 @@ impl ServiceWaypointL7Routes {
                 );
             }
         }
-        let mut addr_owner: HashMap<IpAddr, Option<(&str, &str)>> = HashMap::new();
+        let mut addr_owner: HashMap<(IpAddr, u16), Option<(&str, &str)>> = HashMap::new();
         for binding in bindings {
             for host in &binding.hosts {
                 host_owner.entry(host.as_str()).or_insert((
@@ -647,7 +661,7 @@ impl ServiceWaypointL7Routes {
                     binding.target.service.as_str(),
                 );
                 addr_owner
-                    .entry(canonical)
+                    .entry((canonical, binding.target.service_port))
                     .and_modify(|existing| {
                         if *existing != Some(owner) {
                             *existing = None;
@@ -695,10 +709,21 @@ impl ServiceWaypointL7Routes {
                 })
                 .map(|proxy| Arc::new(proxy.clone()))
                 .collect();
-            let mut admitted_hosts: BTreeSet<String> = binding.hosts.iter().cloned().collect();
+            let mut admitted_hosts: BTreeSet<String> = binding
+                .hosts
+                .iter()
+                .filter(|host| parse_authority_host_ip(host).is_none())
+                .cloned()
+                .collect();
             for route in &carried_routes {
                 for host in &route.hosts {
                     let host = canonical_host(host);
+                    if parse_authority_host_ip(&host).is_some() {
+                        // Numeric IP authorities (IPv4/IPv6/mapped) always go
+                        // through the collision-filtered `service_addresses`
+                        // check, never `admitted_hosts` (issue #7538).
+                        continue;
+                    }
                     let other_bound_service =
                         host_owner
                             .get(host.as_str())
@@ -781,7 +806,10 @@ impl ServiceWaypointL7Routes {
                 .iter()
                 .map(|raw| raw.to_canonical())
                 .filter(|ip| {
-                    addr_owner.get(ip).copied().flatten()
+                    addr_owner
+                        .get(&(*ip, target.service_port))
+                        .copied()
+                        .flatten()
                         == Some((target.namespace.as_str(), target.service.as_str()))
                 })
                 .collect::<BTreeSet<_>>()

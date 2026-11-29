@@ -481,6 +481,191 @@ fn producer_gamma_route_projects_cross_namespace_obeys_sidecar_and_yields_to_con
         default_dispatch.to_string().contains("/api"),
         "producer namespace must retain its /api rule, got {default_dispatch}"
     );
+
+    // 4. Positive strict-Sidecar cross-namespace import (sidecar_enforced = true):
+    //    importing `default/reviews` + `default/ratings` carries the producer GAMMA
+    //    route cleanly, whereas restricting egress to a different frontend port
+    //    (e.g. 9090) withdraws the GAMMA route covering frontend port 8080.
+    let mut importing_sidecar = config.clone();
+    importing_sidecar
+        .mesh
+        .as_mut()
+        .expect("mesh")
+        .sidecars
+        .push(ferrum_edge::modes::mesh::config::MeshSidecar {
+            name: "clients-imports-reviews".to_string(),
+            namespace: "clients".to_string(),
+            workload_selector: None,
+            egress: vec![ferrum_edge::modes::mesh::config::MeshSidecarEgress {
+                hosts: vec![
+                    "default/reviews.default.svc.cluster.local".to_string(),
+                    "default/ratings.default.svc.cluster.local".to_string(),
+                ],
+                port: Some(8080),
+            }],
+            ingress: Vec::new(),
+            ingress_declared: false,
+            outbound_traffic_policy: None,
+            egress_inherits_defaults: false,
+        });
+    let importing_slice = slice_for(&importing_sidecar, &strict_clients_runtime);
+    assert_eq!(
+        carried_ids(&importing_slice.http_routes.proxies).len(),
+        1,
+        "strict Sidecar importing parent + backend ports must carry cross-ns producer GAMMA route"
+    );
+
+    let mut wrong_frontend_port = config.clone();
+    wrong_frontend_port
+        .mesh
+        .as_mut()
+        .expect("mesh")
+        .sidecars
+        .push(ferrum_edge::modes::mesh::config::MeshSidecar {
+            name: "clients-wrong-frontend-port".to_string(),
+            namespace: "clients".to_string(),
+            workload_selector: None,
+            egress: vec![
+                ferrum_edge::modes::mesh::config::MeshSidecarEgress {
+                    hosts: vec!["default/reviews.default.svc.cluster.local".to_string()],
+                    port: Some(9090),
+                },
+                ferrum_edge::modes::mesh::config::MeshSidecarEgress {
+                    hosts: vec!["default/ratings.default.svc.cluster.local".to_string()],
+                    port: Some(8080),
+                },
+            ],
+            ingress: Vec::new(),
+            ingress_declared: false,
+            outbound_traffic_policy: None,
+            egress_inherits_defaults: false,
+        });
+    assert!(
+        slice_for(&wrong_frontend_port, &strict_clients_runtime)
+            .http_routes
+            .is_empty(),
+        "strict Sidecar excluding the GAMMA parent frontend port (8080) must withhold the route"
+    );
+
+    // 5. Unservable local consumer route must NOT suppress a valid producer
+    //    GAMMA route: if the consumer targets a backend (`clients/blocked-svc`)
+    //    excluded by strict Sidecar egress, the producer route for `default/reviews`
+    //    still rides cleanly.
+    let blocked_consumer = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "clients",
+        "reviews-blocked-consumer",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/blocked"}}],
+                "backendRefs": [{"name": "blocked-svc", "namespace": "clients", "port": 8080}]
+            }]
+        }),
+    );
+    let mut blocked_combined = translated_config(&[
+        k8s_service(DEFAULT_NAMESPACE, "reviews"),
+        k8s_service(DEFAULT_NAMESPACE, "ratings"),
+        k8s_service("clients", "blocked-svc"),
+        gamma_route(DEFAULT_NAMESPACE, DEFAULT_NAMESPACE, DEFAULT_NAMESPACE),
+        blocked_consumer,
+    ]);
+    let blocked_wl = workload_for(
+        "blocked-svc",
+        "clients",
+        [("app", "blocked-svc")],
+        ["10.0.1.99"],
+    );
+    let mesh = blocked_combined.mesh.as_mut().expect("mesh");
+    mesh.services
+        .push(service_for("blocked-svc", "clients", &[&blocked_wl]));
+    mesh.workloads.push(blocked_wl);
+    mesh.sidecars
+        .push(ferrum_edge::modes::mesh::config::MeshSidecar {
+            name: "clients-blocks-local-consumer-target".to_string(),
+            namespace: "clients".to_string(),
+            workload_selector: None,
+            egress: vec![ferrum_edge::modes::mesh::config::MeshSidecarEgress {
+                hosts: vec![
+                    "default/reviews.default.svc.cluster.local".to_string(),
+                    "default/ratings.default.svc.cluster.local".to_string(),
+                ],
+                port: Some(8080),
+            }],
+            ingress: Vec::new(),
+            ingress_declared: false,
+            outbound_traffic_policy: None,
+            egress_inherits_defaults: false,
+        });
+    let fallback_producer_slice = slice_for(&blocked_combined, &strict_clients_runtime);
+    let fallback_dispatch = fallback_producer_slice
+        .http_routes
+        .plugin_configs
+        .iter()
+        .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
+        .expect("producer dispatch survives when local consumer is unservable");
+    assert!(
+        fallback_dispatch.to_string().contains("/api"),
+        "unservable consumer must not suppress valid producer route: {fallback_dispatch}"
+    );
+    assert!(
+        !fallback_dispatch.to_string().contains("/blocked"),
+        "unservable consumer rule must not ride: {fallback_dispatch}"
+    );
+
+    // 6. Multi-tenant NodeWaypoint isolation: when `clients` has a consumer
+    //    GAMMA route AND `default` has a producer GAMMA route for `default/reviews`,
+    //    a NodeWaypoint subscribed under `clients` guards the consumer rules
+    //    with `source_namespace: "clients"`, appends a 404 override barrier for
+    //    `clients`, AND retains the producer's `/api` rule for all other source
+    //    namespaces on the same node!
+    let mut clients_nw_runtime = runtime_for_topology(MeshTopology::NodeWaypoint);
+    clients_nw_runtime.namespace = "clients".to_string();
+    let nw_slice = slice_for(&combined, &clients_nw_runtime);
+    assert_eq!(nw_slice.http_routes.proxies.len(), 1);
+    let nw_dispatch = nw_slice
+        .http_routes
+        .plugin_configs
+        .iter()
+        .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
+        .expect("NodeWaypoint merged dispatch plugin");
+    ferrum_edge::plugins::mesh_route_dispatch::MeshRouteDispatchConfig::from_value_normalized(
+        &nw_dispatch["config"],
+    )
+    .expect("NodeWaypoint merged consumer+producer dispatch config passes validation");
+    let nw_rules = nw_dispatch["config"]["rules"]
+        .as_array()
+        .expect("NodeWaypoint rules array");
+    assert!(
+        nw_rules.len() >= 3,
+        "expected consumer rule + 404 barrier + producer rule, got {nw_rules:?}"
+    );
+    assert_eq!(
+        nw_rules[0]["match"]["source_namespace"],
+        json!("clients"),
+        "consumer rule must be guarded by attested source_namespace on NodeWaypoint"
+    );
+    assert_eq!(
+        nw_rules[1]["match"]["source_namespace"],
+        json!("clients"),
+        "consumer override 404 barrier must guard clients"
+    );
+    assert_eq!(nw_rules[1]["fault"]["abort"]["status_code"], json!(404));
+    assert!(
+        nw_rules[2..].iter().any(|rule| {
+            rule["match"]["source_namespace"].is_null() && rule.to_string().contains("/api")
+        }),
+        "producer /api rule must remain reachable for other source namespaces on NodeWaypoint: {nw_rules:?}"
+    );
+    let nw_prepared = prepare_gateway_config_from_mesh_slice(&nw_slice, &clients_nw_runtime)
+        .expect("NodeWaypoint merged consumer+producer GAMMA slice materializes");
+    assert!(
+        nw_prepared
+            .proxies
+            .iter()
+            .any(|p| p.id.starts_with("istio-vs-gamma_"))
+    );
 }
 
 /// Phase 2 (#7538): a producer GAMMA route with a `ReferenceGrant` into a third

@@ -2104,85 +2104,26 @@ impl MeshSlice {
                 request.service_waypoint_l7_termination,
             )
         } else if request.node_waypoint_capture_scoping || request.sidecar_http_routes {
-            // GEP-1294 Consumer Override & local VirtualService precedence
-            // (issue #7538 phase 2): any `(service_namespace, service_name)`
-            // claimed by a consumer GAMMA route or exported VirtualService in
-            // this subscriber's own namespace suppresses the Service's
-            // cross-namespace producer GAMMA route for this subscriber.
-            let local_claimed_services =
-                local_http_route_service_claims(config, mesh, &namespace, &cluster_domain);
-            node_waypoint_http_route_set(
-                config,
-                mesh,
-                &|binding: &MeshVirtualServiceHttpRoutes| {
-                    if resource_namespace_visible(
-                        &service_waypoint_namespaces,
-                        &binding.namespace,
-                        &namespace,
-                    ) && virtual_service_http_routes_exported_to_namespace(binding, &namespace)
-                    {
-                        return true;
-                    }
-                    // Cross-namespace GAMMA producer route: rides to clients in
-                    // another namespace when the producer Service is visible via
-                    // Sidecar egress scope and not overridden by a local
-                    // consumer GAMMA route or VirtualService.
-                    let Some(service_name) =
-                        crate::modes::mesh::config::gamma_producer_binding_service_name(binding)
-                    else {
-                        return false;
-                    };
-                    if binding.namespace == namespace
-                        || !virtual_service_http_routes_exported_to_namespace(binding, &namespace)
-                        || local_claimed_services
-                            .contains(&(binding.namespace.clone(), service_name.to_string()))
-                    {
-                        return false;
-                    }
-                    applicable_sidecar.is_some_and(|sidecar| {
-                        mesh.services.iter().any(|service| {
-                            service.namespace == binding.namespace
-                                && service.name == service_name
-                                && sidecar.narrow_service(service, &cluster_domain).is_some()
-                        })
-                    })
-                },
-                &|_: &MeshVirtualServiceHttpRoutes, _: &Proxy| true,
-                &|proxy_namespace: &str, host: &str, port: u16| {
-                    let Some(sidecar) = applicable_sidecar else {
-                        return true;
-                    };
-                    let host_scope = policy_host_scope(
-                        host,
-                        proxy_namespace,
-                        &cluster_domain,
-                        &mesh_service_identities,
-                        &service_entry_hosts,
-                    );
-                    let host_refs: Vec<&str> = host_scope
-                        .host_candidates
-                        .iter()
-                        .map(String::as_str)
-                        .collect();
-                    sidecar.includes_service(&host_scope.scope_namespace, &host_refs, Some(&[port]))
-                },
-                // A Sidecar forwards an admitted `rewrite.authority` verbatim
-                // (issue #7423), so a port-less one must name a single-port
-                // destination in the destination's full inventory, which the
-                // Sidecar's egress-narrowed view may not show.
-                request
-                    .sidecar_http_routes
-                    .then_some(cluster_domain.as_str()),
-                &cluster_domain,
-                // Issue #7499: an authorized cross-namespace destination rides
-                // to a Sidecar or a NodeWaypoint only when this subscriber sees
-                // its Service port, by the same rule that builds `services`
-                // below (namespace visibility, or the applicable Sidecar egress
-                // scope). A NodeWaypoint slice then also carries the
-                // destination namespace's AuthorizationPolicy and
-                // RequestAuthentication resources selecting the destination's
-                // workloads (`with_cross_namespace_destination_policies`).
-                &|target_namespace: &str, target_name: &str, port: u16| {
+            let destination_admitted = |proxy_namespace: &str, host: &str, port: u16| {
+                let Some(sidecar) = applicable_sidecar else {
+                    return true;
+                };
+                let host_scope = policy_host_scope(
+                    host,
+                    proxy_namespace,
+                    &cluster_domain,
+                    &mesh_service_identities,
+                    &service_entry_hosts,
+                );
+                let host_refs: Vec<&str> = host_scope
+                    .host_candidates
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                sidecar.includes_service(&host_scope.scope_namespace, &host_refs, Some(&[port]))
+            };
+            let cross_namespace_target_visible =
+                |target_namespace: &str, target_name: &str, port: u16| {
                     mesh.services.iter().any(|service| {
                         if service.namespace != target_namespace || service.name != target_name {
                             return false;
@@ -2208,10 +2149,122 @@ impl MeshSlice {
                                 }),
                         }
                     })
+                };
+            let portless_rewrite_cluster_domain = request
+                .sidecar_http_routes
+                .then_some(cluster_domain.as_str());
+
+            // Pass 1: project local-namespace bindings first (checking parent
+            // Service + frontend port visibility under `applicable_sidecar` for
+            // every GAMMA binding so excluded frontend ports can never remain
+            // reachable via Host routing, issue #7538).
+            let mut local_set = node_waypoint_http_route_set(
+                config,
+                mesh,
+                &|binding: &MeshVirtualServiceHttpRoutes| {
+                    if !resource_namespace_visible(
+                        &service_waypoint_namespaces,
+                        &binding.namespace,
+                        &namespace,
+                    ) || !virtual_service_http_routes_exported_to_namespace(binding, &namespace)
+                    {
+                        return false;
+                    }
+                    if crate::modes::mesh::config::gamma_binding_service_key(&binding.name)
+                        .is_some()
+                        && let Some(sidecar) = applicable_sidecar
+                        && !gamma_binding_parent_visible_to_sidecar(
+                            config,
+                            mesh,
+                            binding,
+                            sidecar,
+                            &cluster_domain,
+                        )
+                    {
+                        return false;
+                    }
+                    true
                 },
+                &|_: &MeshVirtualServiceHttpRoutes, _: &Proxy| true,
+                &destination_admitted,
+                portless_rewrite_cluster_domain,
+                &cluster_domain,
+                &cross_namespace_target_visible,
                 false,
                 Some(namespace.as_str()),
-            )
+            );
+
+            // Derive precedence ONLY from bindings whose proxies ACTUALLY
+            // survived Pass 1, so an unservable local consumer GAMMA route
+            // never suppresses a valid producer GAMMA route (issue #7538).
+            let (admitted_vs_claims, admitted_consumer_gamma_claims) =
+                admitted_local_service_claims(&local_set, mesh, &namespace, &cluster_domain);
+
+            // Pass 2: project cross-namespace producer GAMMA bindings visible
+            // to this subscriber (re-homed into `namespace`).
+            // - Sidecar (single-namespace pod): a servable local consumer GAMMA
+            //   route or local VirtualService suppresses the foreign producer.
+            // - NodeWaypoint (multi-tenant node proxy): a servable local
+            //   VirtualService suppresses the foreign producer, while a local
+            //   consumer GAMMA route is guarded by `match.source_namespace` and
+            //   merged ahead of the producer's rules (or plain pass-through
+            //   rules) so other source namespaces on the same node never hit
+            //   this namespace's consumer override.
+            let mut producer_set = node_waypoint_http_route_set(
+                config,
+                mesh,
+                &|binding: &MeshVirtualServiceHttpRoutes| {
+                    let Some(service_name) =
+                        crate::modes::mesh::config::gamma_producer_binding_service_name(binding)
+                    else {
+                        return false;
+                    };
+                    if binding.namespace == namespace
+                        || !virtual_service_http_routes_exported_to_namespace(binding, &namespace)
+                    {
+                        return false;
+                    }
+                    let key = (binding.namespace.clone(), service_name.to_string());
+                    if admitted_vs_claims.contains(&key) {
+                        return false;
+                    }
+                    if !request.node_waypoint_capture_scoping
+                        && admitted_consumer_gamma_claims.contains_key(&key)
+                    {
+                        return false;
+                    }
+                    applicable_sidecar.is_some_and(|sidecar| {
+                        gamma_binding_parent_visible_to_sidecar(
+                            config,
+                            mesh,
+                            binding,
+                            sidecar,
+                            &cluster_domain,
+                        )
+                    })
+                },
+                &|_: &MeshVirtualServiceHttpRoutes, _: &Proxy| true,
+                &destination_admitted,
+                portless_rewrite_cluster_domain,
+                &cluster_domain,
+                &cross_namespace_target_visible,
+                false,
+                Some(namespace.as_str()),
+            );
+
+            if request.node_waypoint_capture_scoping && !admitted_consumer_gamma_claims.is_empty() {
+                apply_node_waypoint_consumer_isolation_and_merge_producers(
+                    &mut local_set,
+                    &mut producer_set,
+                    mesh,
+                    &namespace,
+                    &cluster_domain,
+                    &admitted_consumer_gamma_claims,
+                    &cross_namespace_target_visible,
+                );
+            }
+            merge_http_route_sets_within_budget(&mut local_set, producer_set);
+            local_set
         } else {
             MeshHttpRouteSet::default()
         };
@@ -4441,24 +4494,115 @@ pub(crate) fn mesh_route_dispatch_rule_upstream_ids(config: &serde_json::Value) 
 /// bindings this subscriber sees at all, and `route_admitted` which of a
 /// binding's route proxies it serves (ServiceWaypoint host and owner
 /// admission, issue #7500; every other topology admits them all).
-/// `(service_namespace, service_name)` pairs claimed in `namespace` by a local
-/// consumer GAMMA route or an exported local mesh-bound VirtualService. Used
-/// during Sidecar/NodeWaypoint slice projection to enforce GEP-1294 consumer
-/// override and VirtualService precedence over cross-namespace producer GAMMA
-/// routes (issue #7538 phase 2).
-fn local_http_route_service_claims(
+/// Whether a GAMMA binding's parent Service AND every frontend port covered by
+/// its dispatch rules are admitted by `sidecar` (issue #7538).
+///
+/// Applied uniformly to producer and consumer GAMMA bindings so an excluded
+/// frontend port can never remain reachable via Host routing when a backend
+/// port happens to be imported.
+fn gamma_binding_parent_visible_to_sidecar(
     config: &GatewayConfig,
+    mesh: &MeshConfig,
+    binding: &MeshVirtualServiceHttpRoutes,
+    sidecar: &MeshSidecar,
+    cluster_domain: &str,
+) -> bool {
+    let Some((svc_ns, svc_name)) =
+        crate::modes::mesh::config::gamma_binding_service_key(&binding.name)
+    else {
+        return false;
+    };
+    let Some(parent_service) = mesh
+        .services
+        .iter()
+        .find(|service| service.namespace == svc_ns && service.name == svc_name)
+    else {
+        return false;
+    };
+    let Some(narrowed) = sidecar.narrow_service(parent_service, cluster_domain) else {
+        return false;
+    };
+    let allowed_ports: BTreeSet<u16> = narrowed.ports.iter().map(|p| p.port).collect();
+    if allowed_ports.is_empty() {
+        return false;
+    }
+    let parent_http_ports: BTreeSet<u16> =
+        crate::modes::mesh::service_http_family_ports(parent_service)
+            .into_iter()
+            .map(|p| p.port)
+            .collect();
+    if parent_http_ports.is_empty() {
+        return false;
+    }
+
+    let mut covered_ports: BTreeSet<u16> = BTreeSet::new();
+    let mut has_unscoped_port_rule = false;
+    let mut saw_dispatch_rules = false;
+    for proxy_id in &binding.proxy_ids {
+        for plugin in &config.plugin_configs {
+            if plugin.namespace != binding.namespace
+                || plugin.plugin_name != "mesh_route_dispatch"
+                || plugin.proxy_id.as_deref() != Some(proxy_id.as_str())
+            {
+                continue;
+            }
+            if let Some(rules) = plugin
+                .config
+                .get("rules")
+                .and_then(serde_json::Value::as_array)
+            {
+                saw_dispatch_rules = true;
+                for rule in rules {
+                    let rule_port = rule
+                        .get("match")
+                        .and_then(|m| m.get("port"))
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|p| u16::try_from(p).ok());
+                    match rule_port {
+                        Some(port) => {
+                            covered_ports.insert(port);
+                        }
+                        None => {
+                            has_unscoped_port_rule = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !saw_dispatch_rules || has_unscoped_port_rule || covered_ports.is_empty() {
+        parent_http_ports.is_subset(&allowed_ports)
+    } else {
+        covered_ports.is_subset(&allowed_ports)
+    }
+}
+
+/// Inspect the proxies that ACTUALLY survived Pass 1 local projection so an
+/// unservable local consumer GAMMA route never suppresses a valid producer
+/// GAMMA route (issue #7538).
+///
+/// Returns `(admitted_virtual_service_claims, admitted_consumer_gamma_claims)`,
+/// where `admitted_consumer_gamma_claims` maps `(service_namespace, service_name)`
+/// to the consumer GAMMA route's `proxy_id`.
+fn admitted_local_service_claims(
+    local_set: &MeshHttpRouteSet,
     mesh: &MeshConfig,
     namespace: &str,
     cluster_domain: &str,
-) -> HashSet<(String, String)> {
-    let mut claims = HashSet::new();
+) -> (HashSet<(String, String)>, HashMap<(String, String), String>) {
+    let mut vs_claims = HashSet::new();
+    let mut consumer_gamma_claims = HashMap::new();
     let cluster_domain = cluster_domain.trim().trim_matches('.').to_ascii_lowercase();
-    let proxies: HashMap<&str, &Proxy> = config
+    let admitted_proxies: HashMap<&str, &serde_json::Value> = local_set
         .proxies
         .iter()
-        .filter(|proxy| proxy.namespace == namespace)
-        .map(|proxy| (proxy.id.as_str(), proxy))
+        .filter_map(|value| {
+            value
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(|id| (id, value))
+        })
         .collect();
     for binding in &mesh.virtual_service_http_routes {
         if binding.namespace != namespace
@@ -4469,31 +4613,447 @@ fn local_http_route_service_claims(
         if let Some((svc_ns, svc_name)) =
             crate::modes::mesh::config::gamma_binding_service_key(&binding.name)
         {
-            claims.insert((svc_ns.to_string(), svc_name.to_string()));
+            if let Some(proxy_id) = binding
+                .proxy_ids
+                .iter()
+                .find(|id| admitted_proxies.contains_key(id.as_str()))
+                && svc_ns != namespace
+            {
+                consumer_gamma_claims
+                    .insert((svc_ns.to_string(), svc_name.to_string()), proxy_id.clone());
+            }
             continue;
         }
         for id in &binding.proxy_ids {
-            let Some(proxy) = proxies.get(id.as_str()) else {
+            let Some(proxy) = admitted_proxies.get(id.as_str()) else {
                 continue;
             };
-            for host in &proxy.hosts {
-                let host = host.trim().to_ascii_lowercase();
+            let Some(hosts) = proxy.get("hosts").and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            for host_val in hosts {
+                let Some(raw_host) = host_val.as_str() else {
+                    continue;
+                };
+                let host = raw_host.trim().to_ascii_lowercase();
                 if host.contains('*') {
                     continue;
                 }
                 if let Some((service, service_namespace)) =
-                    crate::config_sources::k8s::istio::service_host_components(
+                    crate::config_sources::k8s::service_host_components(
                         &host,
                         namespace,
                         &cluster_domain,
                     )
                 {
-                    claims.insert((service_namespace.to_string(), service.to_string()));
+                    vs_claims.insert((service_namespace.to_string(), service.to_string()));
                 }
             }
         }
     }
-    claims
+    (vs_claims, consumer_gamma_claims)
+}
+
+/// Enforce GEP-1294 multi-tenant isolation on a shared `NodeWaypoint` (issue
+/// #7538):
+///
+/// 1. Every rule of each consumer GAMMA route in `local_set` is guarded with
+///    `match.source_namespace = <consumer_namespace>` so pods from OTHER
+///    namespaces on the same NodeWaypoint can never match it.
+/// 2. A terminal 100% 404 barrier rule for `source_namespace =
+///    <consumer_namespace>` is appended so unmatched requests from the consumer
+///    namespace still receive 404 per GEP-1294 instead of falling through.
+/// 3. If `producer_set` contains a servable producer GAMMA route for the same
+///    `(service_namespace, service_name)`, its rules (plus upstreams, route
+///    plugins, and cross-namespace target authorizations) are merged right
+///    after the consumer barrier so all other source namespaces keep the
+///    producer route. Otherwise, plain pass-through rules for visible
+///    HTTP-family ports of the parent Service are appended after the barrier so
+///    other source namespaces are unaffected by the consumer route.
+fn apply_node_waypoint_consumer_isolation_and_merge_producers(
+    local_set: &mut MeshHttpRouteSet,
+    producer_set: &mut MeshHttpRouteSet,
+    mesh: &MeshConfig,
+    consumer_namespace: &str,
+    cluster_domain: &str,
+    consumer_gamma_claims: &HashMap<(String, String), String>,
+    cross_namespace_target_visible: &dyn Fn(&str, &str, u16) -> bool,
+) {
+    // Map producer GAMMA proxies in `producer_set` by `(service_namespace, service_name)`.
+    let mut producer_proxy_by_service: HashMap<(String, String), String> = HashMap::new();
+    let producer_proxy_ids: HashSet<String> = producer_set
+        .proxies
+        .iter()
+        .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+        .collect();
+    for binding in &mesh.virtual_service_http_routes {
+        let Some(svc_name) =
+            crate::modes::mesh::config::gamma_producer_binding_service_name(binding)
+        else {
+            continue;
+        };
+        if let Some(pid) = binding
+            .proxy_ids
+            .iter()
+            .find(|id| producer_proxy_ids.contains(id.as_str()))
+        {
+            producer_proxy_by_service.insert(
+                (binding.namespace.clone(), svc_name.to_string()),
+                pid.clone(),
+            );
+        }
+    }
+
+    let mut consumed_producer_proxy_ids: HashSet<String> = HashSet::new();
+    let mut existing_upstream_ids: HashSet<String> = local_set
+        .upstreams
+        .iter()
+        .filter_map(|u| u.get("id").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+        .collect();
+
+    for ((svc_ns, svc_name), consumer_proxy_id) in consumer_gamma_claims {
+        // Guard every consumer rule with `match.source_namespace = consumer_namespace`
+        // and append the GEP-1294 consumer-override 404 barrier.
+        let Some(consumer_dispatch_idx) = local_set.plugin_configs.iter().position(|plugin| {
+            plugin
+                .get("plugin_name")
+                .and_then(serde_json::Value::as_str)
+                == Some("mesh_route_dispatch")
+                && plugin.get("proxy_id").and_then(serde_json::Value::as_str)
+                    == Some(consumer_proxy_id.as_str())
+        }) else {
+            continue;
+        };
+        if let Some(rules) = local_set.plugin_configs[consumer_dispatch_idx]
+            .get_mut("config")
+            .and_then(|cfg| cfg.get_mut("rules"))
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for rule in rules.iter_mut() {
+                if let Some(rule_obj) = rule.as_object_mut() {
+                    let match_entry = rule_obj
+                        .entry("match".to_string())
+                        .or_insert_with(|| serde_json::json!({}));
+                    if let Some(match_obj) = match_entry.as_object_mut() {
+                        match_obj.insert(
+                            "source_namespace".to_string(),
+                            serde_json::Value::String(consumer_namespace.to_string()),
+                        );
+                    }
+                }
+            }
+            // Terminal consumer override barrier: unmatched requests from
+            // `consumer_namespace` receive 404 instead of falling through.
+            rules.push(serde_json::json!({
+                "match": { "source_namespace": consumer_namespace },
+                "destination": {
+                    "backend_host": crate::modes::mesh::config::GAMMA_NO_FORWARD_HOST,
+                    "backend_port": 1,
+                },
+                "fault": {
+                    "abort": {
+                        "status_code": 404,
+                        "percentage": 100.0,
+                    }
+                }
+            }));
+        }
+
+        if let Some(producer_proxy_id) =
+            producer_proxy_by_service.get(&(svc_ns.clone(), svc_name.clone()))
+        {
+            // Collect producer cross-namespace target authorizations and verify budget.
+            let producer_targets: Vec<MeshHttpRouteCrossNamespaceTarget> = producer_set
+                .authorized_cross_namespace_targets
+                .iter()
+                .filter(|t| t.proxy_id == *producer_proxy_id)
+                .map(|t| MeshHttpRouteCrossNamespaceTarget {
+                    proxy_namespace: t.proxy_namespace.clone(),
+                    proxy_id: consumer_proxy_id.clone(),
+                    namespace: t.namespace.clone(),
+                    name: t.name.clone(),
+                })
+                .collect();
+            let extra_targets: Vec<MeshHttpRouteCrossNamespaceTarget> = producer_targets
+                .into_iter()
+                .filter(|t| !local_set.authorized_cross_namespace_targets.contains(t))
+                .collect();
+            if local_set.authorized_cross_namespace_targets.len() + extra_targets.len()
+                <= MAX_HTTP_ROUTE_CROSS_NAMESPACE_TARGETS
+            {
+                let mut producer_rules: Vec<serde_json::Value> = Vec::new();
+                let mut producer_aux_plugins: Vec<serde_json::Value> = Vec::new();
+                for plugin in &producer_set.plugin_configs {
+                    if plugin.get("proxy_id").and_then(serde_json::Value::as_str)
+                        != Some(producer_proxy_id.as_str())
+                    {
+                        continue;
+                    }
+                    if plugin
+                        .get("plugin_name")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("mesh_route_dispatch")
+                    {
+                        if let Some(rules) = plugin
+                            .get("config")
+                            .and_then(|cfg| cfg.get("rules"))
+                            .and_then(serde_json::Value::as_array)
+                        {
+                            producer_rules.extend(rules.iter().cloned());
+                        }
+                    } else {
+                        let plugin_name = plugin
+                            .get("plugin_name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default();
+                        let consumer_already_has =
+                            local_set.plugin_configs.iter().any(|existing| {
+                                existing.get("proxy_id").and_then(serde_json::Value::as_str)
+                                    == Some(consumer_proxy_id.as_str())
+                                    && existing
+                                        .get("plugin_name")
+                                        .and_then(serde_json::Value::as_str)
+                                        == Some(plugin_name)
+                            });
+                        if !consumer_already_has {
+                            let mut cloned = plugin.clone();
+                            if let Some(obj) = cloned.as_object_mut() {
+                                obj.insert(
+                                    "proxy_id".to_string(),
+                                    serde_json::Value::String(consumer_proxy_id.clone()),
+                                );
+                            }
+                            producer_aux_plugins.push(cloned);
+                        }
+                    }
+                }
+                if let Some(rules) = local_set.plugin_configs[consumer_dispatch_idx]
+                    .get_mut("config")
+                    .and_then(|cfg| cfg.get_mut("rules"))
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    rules.extend(producer_rules);
+                }
+                for aux in producer_aux_plugins {
+                    if let Some(aux_id) = aux.get("id").and_then(serde_json::Value::as_str)
+                        && let Some(consumer_proxy) = local_set.proxies.iter_mut().find(|p| {
+                            p.get("id").and_then(serde_json::Value::as_str)
+                                == Some(consumer_proxy_id.as_str())
+                        })
+                        && let Some(plugins_arr) = consumer_proxy
+                            .get_mut("plugins")
+                            .and_then(serde_json::Value::as_array_mut)
+                        && !plugins_arr.iter().any(|v| v.as_str() == Some(aux_id))
+                    {
+                        plugins_arr.push(serde_json::Value::String(aux_id.to_string()));
+                    }
+                    local_set.plugin_configs.push(aux);
+                }
+                // Copy upstreams referenced by the producer proxy/rules.
+                let producer_upstream_ids =
+                    referenced_upstream_ids_for_proxy(producer_set, producer_proxy_id);
+                for upstream in &producer_set.upstreams {
+                    if let Some(uid) = upstream.get("id").and_then(serde_json::Value::as_str)
+                        && producer_upstream_ids.contains(uid)
+                        && existing_upstream_ids.insert(uid.to_string())
+                    {
+                        local_set.upstreams.push(upstream.clone());
+                    }
+                }
+                local_set
+                    .authorized_cross_namespace_targets
+                    .extend(extra_targets);
+            }
+            consumed_producer_proxy_ids.insert(producer_proxy_id.clone());
+        } else if let Some(parent_service) = mesh
+            .services
+            .iter()
+            .find(|s| s.namespace == *svc_ns && s.name == *svc_name)
+        {
+            // No producer GAMMA route for this Service: append plain
+            // pass-through rules for visible HTTP-family ports so pods from
+            // OTHER namespaces on the same NodeWaypoint still reach the parent
+            // Service normally.
+            let visible_ports: Vec<u16> =
+                crate::modes::mesh::service_http_family_ports(parent_service)
+                    .into_iter()
+                    .map(|p| p.port)
+                    .filter(|&port| cross_namespace_target_visible(svc_ns, svc_name, port))
+                    .collect();
+            if !visible_ports.is_empty() {
+                let target_auth = MeshHttpRouteCrossNamespaceTarget {
+                    proxy_namespace: String::new(),
+                    proxy_id: consumer_proxy_id.clone(),
+                    namespace: svc_ns.clone(),
+                    name: svc_name.clone(),
+                };
+                let already_authorized = local_set
+                    .authorized_cross_namespace_targets
+                    .contains(&target_auth);
+                if already_authorized
+                    || local_set.authorized_cross_namespace_targets.len()
+                        < MAX_HTTP_ROUTE_CROSS_NAMESPACE_TARGETS
+                {
+                    let host = format!("{svc_name}.{svc_ns}.svc.{cluster_domain}");
+                    if let Some(rules) = local_set.plugin_configs[consumer_dispatch_idx]
+                        .get_mut("config")
+                        .and_then(|cfg| cfg.get_mut("rules"))
+                        .and_then(serde_json::Value::as_array_mut)
+                    {
+                        for port in visible_ports {
+                            rules.push(serde_json::json!({
+                                "match": { "port": port },
+                                "destination": {
+                                    "backend_host": host,
+                                    "backend_port": port,
+                                    "requires_node_waypoint_authz": true,
+                                }
+                            }));
+                        }
+                    }
+                    if !already_authorized {
+                        local_set
+                            .authorized_cross_namespace_targets
+                            .push(target_auth);
+                    }
+                }
+            }
+        }
+    }
+
+    if !consumed_producer_proxy_ids.is_empty() {
+        producer_set.proxies.retain(|p| {
+            p.get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|id| !consumed_producer_proxy_ids.contains(id))
+        });
+        producer_set.plugin_configs.retain(|p| {
+            p.get("proxy_id")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|id| !consumed_producer_proxy_ids.contains(id))
+        });
+        producer_set
+            .authorized_cross_namespace_targets
+            .retain(|t| !consumed_producer_proxy_ids.contains(&t.proxy_id));
+        let remaining_upstreams: HashSet<String> = producer_set
+            .proxies
+            .iter()
+            .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str))
+            .flat_map(|pid| referenced_upstream_ids_for_proxy(producer_set, pid))
+            .collect();
+        producer_set.upstreams.retain(|u| {
+            u.get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|uid| remaining_upstreams.contains(uid))
+        });
+    }
+}
+
+fn referenced_upstream_ids_for_proxy(
+    route_set: &MeshHttpRouteSet,
+    proxy_id: &str,
+) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for proxy in &route_set.proxies {
+        if proxy.get("id").and_then(serde_json::Value::as_str) == Some(proxy_id)
+            && let Some(uid) = proxy.get("upstream_id").and_then(serde_json::Value::as_str)
+        {
+            ids.insert(uid.to_string());
+        }
+    }
+    for plugin in &route_set.plugin_configs {
+        if plugin.get("proxy_id").and_then(serde_json::Value::as_str) != Some(proxy_id)
+            || plugin
+                .get("plugin_name")
+                .and_then(serde_json::Value::as_str)
+                != Some("mesh_route_dispatch")
+        {
+            continue;
+        }
+        if let Some(rules) = plugin
+            .get("config")
+            .and_then(|cfg| cfg.get("rules"))
+            .and_then(serde_json::Value::as_array)
+        {
+            for rule in rules {
+                if let Some(uid) = rule
+                    .get("destination")
+                    .and_then(|d| d.get("upstream_id"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    ids.insert(uid.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Merge `extra` routes into `base` without exceeding
+/// `MAX_HTTP_ROUTE_CROSS_NAMESPACE_TARGETS`.
+fn merge_http_route_sets_within_budget(base: &mut MeshHttpRouteSet, extra: MeshHttpRouteSet) {
+    let mut existing_proxy_ids: HashSet<String> = base
+        .proxies
+        .iter()
+        .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+        .collect();
+    let mut existing_plugin_ids: HashSet<String> = base
+        .plugin_configs
+        .iter()
+        .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+        .collect();
+    let mut existing_upstream_ids: HashSet<String> = base
+        .upstreams
+        .iter()
+        .filter_map(|u| u.get("id").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+        .collect();
+
+    for proxy in &extra.proxies {
+        let Some(proxy_id) = proxy.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if existing_proxy_ids.contains(proxy_id) {
+            continue;
+        }
+        let extra_targets: Vec<MeshHttpRouteCrossNamespaceTarget> = extra
+            .authorized_cross_namespace_targets
+            .iter()
+            .filter(|t| t.proxy_id == proxy_id)
+            .filter(|t| !base.authorized_cross_namespace_targets.contains(t))
+            .cloned()
+            .collect();
+        if base.authorized_cross_namespace_targets.len() + extra_targets.len()
+            > MAX_HTTP_ROUTE_CROSS_NAMESPACE_TARGETS
+        {
+            continue;
+        }
+        existing_proxy_ids.insert(proxy_id.to_string());
+        base.proxies.push(proxy.clone());
+        base.authorized_cross_namespace_targets
+            .extend(extra_targets);
+        for plugin in &extra.plugin_configs {
+            if plugin.get("proxy_id").and_then(serde_json::Value::as_str) == Some(proxy_id)
+                && let Some(pid) = plugin.get("id").and_then(serde_json::Value::as_str)
+                && existing_plugin_ids.insert(pid.to_string())
+            {
+                base.plugin_configs.push(plugin.clone());
+            }
+        }
+        let upstream_ids = referenced_upstream_ids_for_proxy(&extra, proxy_id);
+        for upstream in &extra.upstreams {
+            if let Some(uid) = upstream.get("id").and_then(serde_json::Value::as_str)
+                && upstream_ids.contains(uid)
+                && existing_upstream_ids.insert(uid.to_string())
+            {
+                base.upstreams.push(upstream.clone());
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

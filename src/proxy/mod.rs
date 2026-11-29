@@ -38826,11 +38826,15 @@ async fn handle_proxy_request_inner(
         other => other,
     };
 
-    // Original-destination Service ClusterIP (IPv4 and IPv6) fallback for
-    // outbound mesh capture (issue #7538 F4): when `Host` is an IPv6 literal
-    // (`[fd00::20]:8080`) or a non-Service hostname (or matched only a
-    // hostless catch-all while `orig_dst` is a GAMMA-routed Service VIP),
-    // resolve via the prebuilt `(canonical_cluster_ip, service_port)` table.
+    // Original-destination Service ClusterIP (IPv4 and IPv6) lookup for
+    // outbound mesh capture (issue #7538 F4):
+    // - Ambiguous ClusterIP:port collisions fail closed with 502 before Host
+    //   fallback so an ambiguous VIP is never misrouted.
+    // - A known GAMMA-routed Service frontend VIP wins over Host routing
+    //   (GEP-1294: GAMMA attaches to the Service frontend and ignores
+    //   `hostnames`).
+    // - A plain outbound Service VIP serves as fallback when `Host` did not
+    //   match an explicit route (e.g. IPv6 `[fd00::20]:8080` literal).
     let mut routed_by_vip = false;
     let route_match = if service_waypoint_partition.is_none()
         && !routed_by_direct_workload
@@ -38838,16 +38842,29 @@ async fn handle_proxy_request_inner(
         && let Some(orig_dst) = ctx.orig_dst
     {
         match epoch.route_table.mesh_http_egress_by_vip_decision(orig_dst) {
+            Some(crate::router_cache::MeshHttpEgressByVipDecision::Ambiguous) => {
+                debug!(
+                    orig_dst = ?ctx.orig_dst,
+                    client_ip = %ctx.client_ip,
+                    "Original-destination Service ClusterIP is shared across multiple mesh Services; failing closed"
+                );
+                ctx.terminal_record.mark_counted();
+                state.request_count.fetch_add(1, Ordering::Relaxed);
+                let response = build_pre_plugin_reject_response(
+                    StatusCode::BAD_GATEWAY,
+                    br#"{"error":"Original destination Service ClusterIP is ambiguous across multiple mesh Services"}"#,
+                    &EMPTY_HEADERS,
+                    request_uses_grpc_content_type,
+                    grpc_web_response_content_type,
+                );
+                record_status(&state, response.status().as_u16());
+                return Ok(response);
+            }
             Some(crate::router_cache::MeshHttpEgressByVipDecision::Route {
                 proxy,
                 service_port,
                 is_gamma,
-            }) if route_match.is_none()
-                || (*is_gamma
-                    && route_match
-                        .as_ref()
-                        .is_some_and(|rm| rm.proxy.hosts.is_empty())) =>
-            {
+            }) if *is_gamma || route_match.is_none() => {
                 ctx.mesh_outbound_destination_authz_port = Some(*service_port);
                 routed_by_vip = true;
                 Some(crate::router_cache::RouteMatch {

@@ -3811,38 +3811,21 @@ async fn gamma_http_route_dispatches_headers_filters_split_404_authz_and_ipv6_cl
     let ratings_deny_policy = MeshPolicy {
         name: "deny-ratings-header".to_string(),
         namespace: NAMESPACE.to_string(),
-        action: PolicyAction::Deny,
-        scope: PolicyScope::Workload,
-        target_selector: None,
-        target_refs: vec![PolicyTargetAttachment {
-            group: String::new(),
-            kind: "Service".to_string(),
-            name: "ratings".to_string(),
-            namespace: None,
-        }],
+        scope: PolicyScope::TargetRefs {
+            attachments: vec![PolicyTargetAttachment::Service {
+                namespace: NAMESPACE.to_string(),
+                name: "ratings".to_string(),
+            }],
+        },
         rules: vec![MeshRule {
-            principals: Vec::new(),
-            not_principals: Vec::new(),
-            namespaces: Vec::new(),
-            not_namespaces: Vec::new(),
-            ip_blocks: Vec::new(),
-            not_ip_blocks: Vec::new(),
-            methods: Vec::new(),
-            not_methods: Vec::new(),
-            hosts: Vec::new(),
-            not_hosts: Vec::new(),
-            paths: Vec::new(),
-            not_paths: Vec::new(),
-            ports: Vec::new(),
-            not_ports: Vec::new(),
-            headers: vec![("x-deny".to_string(), vec!["true".to_string()])],
-            not_headers: Vec::new(),
-            jwt_principals: Vec::new(),
-            not_jwt_principals: Vec::new(),
-            claims: Vec::new(),
-            not_claims: Vec::new(),
+            action: PolicyAction::Deny,
+            when: vec![ferrum_edge::modes::mesh::config::ConditionMatch {
+                key: "request.headers[x-deny]".to_string(),
+                values: vec!["true".to_string()],
+                not_values: Vec::new(),
+            }],
+            ..MeshRule::default()
         }],
-        provider: None,
     };
 
     let scenario = Scenario {
@@ -4015,4 +3998,91 @@ async fn gamma_consumer_http_route_is_never_admitted_onto_service_waypoint_over_
         "consumer route target `ratings` must receive zero traffic"
     );
     waypoint.teardown().await;
+}
+
+/// GAMMA Phase 2 VIP collision guard (issue #7538): when two bound Services
+/// share the same ClusterIP on the same port, numeric IP literals (IPv4, IPv6,
+/// and IPv4-mapped IPv6) must NEVER bypass collision checks via `admitted_hosts`
+/// — an inner request carrying the shared VIP as `Host` on a hostname `CONNECT`
+/// tunnel is refused with `403`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gamma_service_waypoint_refuses_shared_cluster_ip_literal_inner_host() {
+    const SHARED_IPV6: &str = "fd00:10:96::99";
+    let gamma_route = k8s_object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        NAMESPACE,
+        "reviews-gamma-shared-vip",
+        json!({
+            "parentRefs": [{
+                "group": "",
+                "kind": "Service",
+                "name": "reviews",
+                "port": SERVICE_PORT
+            }],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/v1"}}],
+                "backendRefs": [{"name": "reviews", "port": SERVICE_PORT}]
+            }]
+        }),
+    );
+
+    let scenario = Scenario {
+        virtual_services: vec![
+            k8s_service_fixture(NAMESPACE, "reviews", REVIEWS_VIP),
+            k8s_service_fixture(NAMESPACE, "ratings", REVIEWS_VIP),
+            gamma_route,
+        ],
+        reviews_ipv6_cluster_ip: Some(SHARED_IPV6.to_string()),
+        ..Scenario::default()
+    };
+
+    // Build prepared config where BOTH `reviews` and `ratings` share REVIEWS_VIP
+    // and SHARED_IPV6 on SERVICE_PORT.
+    let backends = start_backends().await;
+    let mut cfg = cp_config(&backends, &scenario);
+    for svc in &mut cfg.mesh.as_mut().expect("mesh").services {
+        if svc.name == "ratings" {
+            svc.cluster_ips = vec![REVIEWS_VIP.to_string(), SHARED_IPV6.to_string()];
+        }
+    }
+    let runtime = waypoint_runtime();
+    let request = runtime.mesh_slice_request();
+    let filtered = cp_filter_config_to_mesh_request_for_test(&cfg, &request);
+    let slice = MeshSlice::from_gateway_config(&filtered, request);
+    let prep =
+        prepare_gateway_config_from_mesh_slice(&slice, &runtime).expect("slice materializes");
+    let state = build_state(prep);
+    let partition = state
+        .router_cache
+        .service_waypoint_l7_routes()
+        .partition(
+            &ferrum_edge::modes::mesh::service_waypoint_l7::ServiceWaypointL7Target {
+                namespace: NAMESPACE.to_string(),
+                service: "reviews".to_string(),
+                service_port: SERVICE_PORT,
+            },
+        )
+        .expect("reviews partition exists");
+
+    // Hostname remains admitted; all numeric representations of the shared VIP
+    // fail closed on both `admits_host` and `resolve`.
+    assert!(partition.admits_host(&host("reviews")));
+    for ambiguous_host in [
+        REVIEWS_VIP,
+        SHARED_IPV6,
+        &format!("[{SHARED_IPV6}]"),
+        &format!("::ffff:{REVIEWS_VIP}"),
+        &format!("[::ffff:{REVIEWS_VIP}]"),
+    ] {
+        assert!(
+            !partition.admits_host(ambiguous_host),
+            "shared VIP `{ambiguous_host}` must NOT be admitted via admitted_hosts or service_addresses"
+        );
+        assert!(
+            partition.resolve(ambiguous_host, "/v1").is_none(),
+            "shared VIP `{ambiguous_host}` must fail closed in partition.resolve"
+        );
+    }
+    backends.stop();
 }
