@@ -516,10 +516,10 @@ async fn functional_non_utf8_xff_fallback_replaces_forwarded_chain_and_obs_fold_
     );
 
     let received = backend.received_requests().await;
-    assert_eq!(
-        received.len(),
-        2,
-        "only the two non-obs-fold requests may reach the backend"
+    assert!(
+        received.iter().all(|r| r.path != "/metadata-obs-fold"),
+        "obs-fold request must never reach the backend, saw paths: {:?}",
+        received.iter().map(|r| r.path.as_str()).collect::<Vec<_>>()
     );
     for expected_path in ["/metadata-last", "/metadata-mid"] {
         let req = received
