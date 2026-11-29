@@ -6930,6 +6930,29 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
         // (route_ns, svc_ns, svc_name) -> surviving source-namespace-scoped VS proxy `(ns, id)`.
         let mut scoped_nw_vs_services: HashMap<(String, String, String), (String, String)> =
             HashMap::new();
+        // Map canonical ClusterIPs (IPv4-mapped IPv6 normalized to IPv4) to
+        // modeled Services so VirtualServices whose frontend host is an IP
+        // literal (e.g. a `/admin` VS on `10.96.0.20`) also suppress GAMMA and
+        // are never shadowed by `mesh_http_egress_by_vip`.
+        let mut cluster_ip_services: HashMap<std::net::IpAddr, Vec<(String, String)>> =
+            HashMap::new();
+        for svc in &mesh_slice.services {
+            for raw_ip in &svc.cluster_ips {
+                if let Ok(ip) = raw_ip.trim().parse::<std::net::IpAddr>() {
+                    let canonical = match ip {
+                        std::net::IpAddr::V6(v6) => v6
+                            .to_ipv4_mapped()
+                            .map(std::net::IpAddr::V4)
+                            .unwrap_or(std::net::IpAddr::V6(v6)),
+                        v4 => v4,
+                    };
+                    cluster_ip_services
+                        .entry(canonical)
+                        .or_default()
+                        .push((svc.namespace.clone(), svc.name.clone()));
+                }
+            }
+        }
         for proxy in &config.proxies {
             if !config::is_virtual_service_http_route_proxy_id(&proxy.id)
                 || config::is_gamma_http_route_proxy_id(&proxy.id)
@@ -7009,6 +7032,26 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                         // decision (`mesh_http_egress_by_vip`) never shadows more-specific
                         // VirtualService paths on captured ClusterIP traffic.
                         unscoped_vs_services.insert(key);
+                    }
+                } else {
+                    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+                    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                        let canonical = match ip {
+                            std::net::IpAddr::V6(v6) => v6
+                                .to_ipv4_mapped()
+                                .map(std::net::IpAddr::V4)
+                                .unwrap_or(std::net::IpAddr::V6(v6)),
+                            v4 => v4,
+                        };
+                        if let Some(svcs) = cluster_ip_services.get(&canonical) {
+                            for (svc_ns, svc_name) in svcs {
+                                unscoped_vs_services.insert((
+                                    proxy.namespace.clone(),
+                                    svc_ns.clone(),
+                                    svc_name.clone(),
+                                ));
+                            }
+                        }
                     }
                 }
             }

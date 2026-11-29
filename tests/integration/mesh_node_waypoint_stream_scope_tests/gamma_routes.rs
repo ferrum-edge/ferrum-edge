@@ -2898,9 +2898,74 @@ fn node_waypoint_vip_does_not_shadow_specific_vs_and_respects_unscoped_fallback(
         );
     }
 
-    // Case 2: root VirtualService with a sourceNamespace-scoped rule PLUS an
-    // unscoped fallback (`reject_unmatched: false`) must suppress GAMMA so
-    // non-listed source namespaces keep hitting the VS fallback.
+    // Case 1b: surviving `/admin` VirtualService whose ONLY host is the
+    // Service's IPv4 ClusterIP (`10.96.0.20`) must ALSO suppress GAMMA so
+    // captured VIP traffic with IP-literal authority is not shadowed by GAMMA.
+    let admin_vip_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-admin-vip-vs",
+        json!({
+            "hosts": ["10.96.0.20"],
+            "exportTo": ["."],
+            "http": [{
+                "match": [{"sourceNamespace": "clients", "uri": {"prefix": "/admin"}}],
+                "route": [{"destination": {"host": "ratings.default.svc.cluster.local", "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let mut cfg_admin_vip = translated_config(&[
+        reviews_with_vip.clone(),
+        k8s_service(DEFAULT_NAMESPACE, "ratings"),
+        admin_vip_vs,
+        gamma_route.clone(),
+    ]);
+    for svc in &mut cfg_admin_vip.mesh.as_mut().expect("mesh").services {
+        if svc.namespace == DEFAULT_NAMESPACE && svc.name == "reviews" {
+            svc.cluster_ips = vec!["10.96.0.20".to_string()];
+        }
+    }
+    cfg_admin_vip.normalize_fields();
+    cfg_admin_vip.normalize_mesh_fields();
+    let slice_admin_vip = slice_for(&cfg_admin_vip, &nw_rt);
+    let prepared_admin_vip = prepare_gateway_config_from_mesh_slice(&slice_admin_vip, &nw_rt)
+        .expect("NodeWaypoint config with IP-literal /admin VS materializes cleanly");
+    prepared_admin_vip
+        .validate_unique_listen_paths()
+        .expect("prepared IP-literal /admin config must have unique listen paths");
+    let router_admin_vip = RouterCache::new(&prepared_admin_vip, 1024);
+    let admin_vip_routed = match router_admin_vip.resolve_mesh_scoped_route_for_test(
+        Some("10.96.0.20"),
+        "/admin",
+        None,
+        false,
+        MeshRouteScope {
+            direction: Some(MeshTrafficDirection::Outbound),
+            authority_port: Some(8080),
+            ..MeshRouteScope::default()
+        },
+    ) {
+        MeshScopedResolution::Routed(route) => route.route_match().proxy.id.clone(),
+        other => panic!("expected /admin on IP authority 10.96.0.20 to route, got {other:?}"),
+    };
+    assert!(
+        admin_vip_routed.starts_with("istio-vs-")
+            && !admin_vip_routed.starts_with("istio-vs-gamma_"),
+        "expected /admin on IP authority 10.96.0.20 to hit VirtualService, got {admin_vip_routed}"
+    );
+    if let Some(vip_proxy_id) = router_admin_vip
+        .mesh_http_egress_by_vip_proxy_id_for_test("10.96.0.20:8080".parse().unwrap())
+    {
+        assert!(
+            !vip_proxy_id.starts_with("istio-vs-gamma_"),
+            "GAMMA root must not stay indexed on VIP 10.96.0.20:8080 when IP-literal /admin VS survives, got {vip_proxy_id}"
+        );
+    }
+
+    // Case 2: single root (`/`) VirtualService proxy collapsing a
+    // `sourceNamespace`-scoped `/` branch with an unscoped fallback
+    // (`reject_unmatched: false`) must suppress GAMMA rather than merging.
     let fallback_vs = object(
         "VirtualService",
         "networking.istio.io/v1",
@@ -2911,7 +2976,7 @@ fn node_waypoint_vip_does_not_shadow_specific_vs_and_respects_unscoped_fallback(
             "exportTo": ["."],
             "http": [
                 {
-                    "match": [{"sourceNamespace": "clients", "uri": {"prefix": "/special"}}],
+                    "match": [{"sourceNamespace": "clients", "uri": {"prefix": "/"}}],
                     "route": [{"destination": {"host": "ratings.default.svc.cluster.local", "port": {"number": 8080}}}]
                 },
                 {
@@ -2934,11 +2999,70 @@ fn node_waypoint_vip_does_not_shadow_specific_vs_and_respects_unscoped_fallback(
     cfg_fallback.normalize_fields();
     cfg_fallback.normalize_mesh_fields();
     let slice_fallback = slice_for(&cfg_fallback, &nw_rt);
+    // Verify preconditions BEFORE data-plane binding so this regression truly
+    // exercises the `reject_unmatched: false` classification guard:
+    assert!(
+        slice_fallback.http_routes.proxies.iter().any(|p| {
+            p.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("istio-vs-gamma_"))
+        }),
+        "GAMMA proxy must be carried on the slice prior to DP binding"
+    );
+    let carried_vs_ids: Vec<&str> = slice_fallback
+        .http_routes
+        .proxies
+        .iter()
+        .filter_map(|p| p.get("id").and_then(Value::as_str))
+        .filter(|id| id.starts_with("istio-vs-") && !id.starts_with("istio-vs-gamma_"))
+        .collect();
+    assert_eq!(
+        carried_vs_ids.len(),
+        1,
+        "scoped `/` branch and fallback must collapse into one root VS proxy: {carried_vs_ids:?}"
+    );
+    let carried_vs_dispatch = slice_fallback
+        .http_routes
+        .plugin_configs
+        .iter()
+        .find(|p| {
+            p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch")
+                && p.get("proxy_id").and_then(Value::as_str) == Some(carried_vs_ids[0])
+        })
+        .expect("carried root VS proxy must have mesh_route_dispatch");
+    assert_eq!(
+        carried_vs_dispatch
+            .pointer("/config/reject_unmatched")
+            .and_then(Value::as_bool),
+        Some(false),
+        "collapsed fallback VS must carry reject_unmatched: false"
+    );
+    let carried_vs_rules = carried_vs_dispatch
+        .pointer("/config/rules")
+        .and_then(Value::as_array)
+        .expect("carried VS dispatch rules");
+    assert!(
+        !carried_vs_rules.is_empty()
+            && carried_vs_rules.iter().all(|r| {
+                r.pointer("/match/source_namespace")
+                    .and_then(Value::as_str)
+                    .is_some_and(|ns| !ns.is_empty())
+            }),
+        "carried VS rules must be non-empty and entirely source_namespace-scoped: {carried_vs_rules:?}"
+    );
+
     let prepared_fallback = prepare_gateway_config_from_mesh_slice(&slice_fallback, &nw_rt)
         .expect("NodeWaypoint config with fallback VS materializes cleanly");
     prepared_fallback
         .validate_unique_listen_paths()
         .expect("prepared fallback config must have unique listen paths");
+    assert!(
+        prepared_fallback
+            .proxies
+            .iter()
+            .any(|p| p.id == carried_vs_ids[0]),
+        "root fallback VirtualService must survive"
+    );
     assert!(
         !prepared_fallback
             .proxies

@@ -7494,6 +7494,23 @@ pub(crate) fn gamma_producer_binding_service_name(
     (binding.namespace == service_namespace).then_some(service_name)
 }
 
+/// Whether a carried VirtualService HTTP route binding is strictly
+/// namespace-private — i.e., visible only inside its declaring namespace
+/// (empty `export_to`, or every entry is `"."` or `binding.namespace`, with no
+/// `"*"` or foreign namespace).
+pub(crate) fn is_namespace_private_virtual_service_binding(
+    binding: &MeshVirtualServiceHttpRoutes,
+) -> bool {
+    if binding.name.starts_with(GAMMA_ROUTE_BINDING_NAME_PREFIX) {
+        return false;
+    }
+    let declaring = binding.namespace.trim();
+    binding.export_to.iter().all(|target| {
+        let trimmed = target.trim();
+        trimmed == "." || trimmed == declaring
+    })
+}
+
 /// Whether `id` names a Gateway API GAMMA route proxy.
 pub fn is_gamma_http_route_proxy_id(id: &str) -> bool {
     id.starts_with(GAMMA_HTTP_ROUTE_PROXY_ID_PREFIX)

@@ -100,6 +100,7 @@ use super::{
 const GAMMA_SERVICE_PROXY_READABLE_PREFIX: &str = "istio-vs-gamma_service";
 use crate::modes::mesh::config::{
     GAMMA_NO_FORWARD_HOST, GAMMA_ROUTE_BINDING_NAME_PREFIX, GAMMA_ROUTE_UPSTREAM_ID_PREFIX,
+    is_namespace_private_virtual_service_binding,
 };
 /// Internal path-precedence metadata on a GAMMA dispatch rule; stripped before
 /// the rule leaves translation.
@@ -1001,7 +1002,7 @@ fn collect_virtual_service_claims(acc: &K8sAccumulator) -> VirtualServiceClaimTa
         }
         let exported_to_self =
             virtual_service_http_routes_exported_to_namespace(binding, &binding.namespace);
-        let exported_mesh_wide = binding.export_to.iter().any(|target| target == "*");
+        let is_namespace_private = is_namespace_private_virtual_service_binding(binding);
         for id in &binding.proxy_ids {
             let Some(proxy) = proxies.get(&(binding.namespace.as_str(), id.as_str())) else {
                 continue;
@@ -1022,7 +1023,7 @@ fn collect_virtual_service_claims(acc: &K8sAccumulator) -> VirtualServiceClaimTa
                 };
                 if exported_to_self {
                     let is_producer_group = binding.namespace == namespace;
-                    if !is_producer_group || exported_mesh_wide {
+                    if !is_producer_group || !is_namespace_private {
                         unconditional
                             .entry((
                                 binding.namespace.clone(),
@@ -1319,9 +1320,7 @@ fn finalize_group(
             .virtual_service_http_routes
             .iter()
             .filter(|b| {
-                b.namespace == route_namespace
-                    && !b.name.starts_with(GAMMA_ROUTE_BINDING_NAME_PREFIX)
-                    && !b.export_to.iter().any(|t| t == "*")
+                b.namespace == route_namespace && is_namespace_private_virtual_service_binding(b)
             })
             .flat_map(|b| b.proxy_ids.iter().map(String::as_str))
             .collect()

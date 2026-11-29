@@ -1257,6 +1257,85 @@ fn cross_namespace_waypoint_virtual_service_reports_waypoint_conflict_in_gamma_s
         gamma_proxies(&vip_translation.config).is_empty(),
         "VIP-only private VirtualService must still occupy `/` and block duplicate GAMMA emission"
     );
+
+    // Direct validator rejection checks: `validate_unique_listen_paths` must
+    // reject VIP-only overlap, unrelated-host overlap, and multi-namespace
+    // (`exportTo: [".", "clients"]`) overlap between producer GAMMA and a VS.
+    let mut vip_overlap_cfg = private_translation.config.clone();
+    for proxy in &mut vip_overlap_cfg.proxies {
+        if proxy.id.starts_with("istio-vs-gamma_") {
+            proxy.hosts.push("10.96.0.20".to_string());
+        } else if proxy.id.starts_with("istio-vs-") {
+            proxy.hosts = vec!["10.96.0.20".to_string()];
+        }
+    }
+    assert!(
+        vip_overlap_cfg.validate_unique_listen_paths().is_err(),
+        "validator must reject VIP-only overlap between producer GAMMA and private VS"
+    );
+
+    let mut unrelated_host_cfg = private_translation.config.clone();
+    for proxy in &mut unrelated_host_cfg.proxies {
+        if proxy.id.starts_with("istio-vs-") {
+            proxy.hosts = vec!["api.example.com".to_string()];
+        }
+    }
+    assert!(
+        unrelated_host_cfg.validate_unique_listen_paths().is_err(),
+        "validator must reject unrelated non-parent-FQDN host overlap between producer GAMMA and private VS"
+    );
+
+    let mut multi_ns_export_cfg = private_translation.config.clone();
+    for binding in &mut multi_ns_export_cfg
+        .mesh
+        .as_mut()
+        .expect("mesh")
+        .virtual_service_http_routes
+    {
+        if !binding.name.starts_with("gamma_") {
+            binding.export_to = vec![".".to_string(), "clients".to_string()];
+        }
+    }
+    assert!(
+        multi_ns_export_cfg.validate_unique_listen_paths().is_err(),
+        "validator must reject overlap when VirtualService is also exported to another namespace"
+    );
+
+    // Translation must also treat `exportTo: [".", "clients"]` as non-private
+    // (suppressing producer GAMMA at translation time).
+    let multi_ns_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "default",
+        "reviews-multi-ns-vs",
+        json!({
+            "hosts": [REVIEWS],
+            "exportTo": [".", "clients"],
+            "http": [{
+                "route": [{"destination": {"host": RATINGS, "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let mut multi_ns_objects = base_services();
+    multi_ns_objects.push(multi_ns_vs);
+    multi_ns_objects.push(object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "default",
+        "reviews-route",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews"}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/gamma"}}],
+                "backendRefs": [{"name": "ratings", "port": 8080}]
+            }]
+        }),
+    ));
+    let multi_ns_translation = translate(&multi_ns_objects);
+    assert!(
+        gamma_proxies(&multi_ns_translation.config).is_empty(),
+        "exportTo: [\".\", \"clients\"] VirtualService must not qualify as namespace-private coexistence"
+    );
 }
 
 #[test]
