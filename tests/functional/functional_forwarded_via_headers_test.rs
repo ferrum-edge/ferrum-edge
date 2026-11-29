@@ -538,6 +538,67 @@ async fn functional_non_utf8_xff_fallback_replaces_forwarded_chain_and_obs_fold_
     }
 }
 
+#[tokio::test]
+async fn functional_rejected_custom_real_ip_header_stripped_even_on_passthrough_path() {
+    let reservation = reserve_port().await.expect("reserve backend port");
+    let backend_port = reservation.port;
+    let backend = ScriptedHttp1Backend::builder(reservation.into_listener())
+        .step(HttpStep::ExpectRequest(RequestMatcher::any()))
+        .step(HttpStep::RespondStatus {
+            status: 200,
+            reason: "OK".into(),
+        })
+        .step(HttpStep::RespondHeader {
+            name: "Content-Length".into(),
+            value: "2".into(),
+        })
+        .step(HttpStep::RespondBodyChunk(b"ok".to_vec()))
+        .step(HttpStep::RespondBodyEnd)
+        .spawn()
+        .expect("spawn backend");
+
+    // Plugin-free file-mode route eligible for request-header passthrough:
+    // trusted peer sends a single UTF-8 comma-list CF-Connecting-IP (rejected
+    // by the single-hop contract) alongside a valid X-Forwarded-For.
+    let gateway = TestGateway::builder()
+        .mode_file(build_config(backend_port))
+        .log_level("warn")
+        .env("FERRUM_TRUSTED_PROXIES", "127.0.0.1/32")
+        .env("FERRUM_REAL_IP_HEADER", "CF-Connecting-IP")
+        .env("FERRUM_ADD_VIA_HEADER", "false")
+        .env("FERRUM_ADD_FORWARDED_HEADER", "true")
+        .spawn()
+        .await
+        .expect("start gateway");
+    gateway
+        .wait_for_proxy_port(Duration::from_secs(10))
+        .await
+        .expect("proxy port ready");
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(gateway.proxy_url("/metadata-passthrough-real-ip"))
+        .header("host", "edge.example")
+        .header("cf-connecting-ip", "203.0.113.7, 198.51.100.1")
+        .header("x-forwarded-for", "203.0.113.7")
+        .send()
+        .await
+        .expect("send request");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    let received = backend.received_requests().await;
+    let req = received
+        .iter()
+        .find(|r| r.path == "/metadata-passthrough-real-ip")
+        .expect("backend received request");
+    no_header(req, "cf-connecting-ip");
+    assert_eq!(only_header(req, "x-forwarded-for"), "127.0.0.1");
+    assert_eq!(
+        only_header(req, "forwarded"),
+        "for=127.0.0.1;proto=http;host=edge.example"
+    );
+}
+
 fn write_frontend_certs(scratch: &std::path::Path) -> (String, String) {
     let ca = TestCa::new("forwarded-h3-gateway").expect("gateway CA");
     let (cert, key) = ca.valid().expect("gateway leaf");

@@ -3852,6 +3852,9 @@ async fn handle_h3_request(
     // X-Forwarded-For is read through that same byte-preserving accessor so no
     // field line can leave the chain before it is walked
     // (advisory GHSA-73ff-frj6-cpmp).
+    if let Some(real_ip_name) = state.env_config.real_ip_header.as_deref() {
+        ctx.set_configured_real_ip_header(real_ip_name);
+    }
     if !state.trusted_proxies.is_empty() {
         // Latch the immediate-peer trust verdict for the whole request, before
         // any plugin phase runs — same contract as the H1/H2 frontend. Computed
@@ -3891,12 +3894,12 @@ async fn handle_h3_request(
             == crate::proxy::client_ip::RealIpHeaderOutcome::Rejected
             && let Some(real_ip_name) = state.env_config.real_ip_header.as_deref()
         {
-            ctx.remove_raw_header(real_ip_name);
+            ctx.mark_rejected_real_ip_header(real_ip_name);
         }
     } else if let Some(real_ip_name) = state.env_config.real_ip_header.as_deref() {
         // No trusted proxies configured: strip any inbound copy of the
         // configured authoritative real-IP header (issue #7547).
-        ctx.remove_raw_header(real_ip_name);
+        ctx.mark_rejected_real_ip_header(real_ip_name);
     }
 
     // Per-IP concurrent request limiting (same as HTTP/1.1 and HTTP/2 paths).

@@ -2992,6 +2992,14 @@ pub struct RequestContext {
     /// credential locations above plus every owned gateway-assertion header
     /// (`claim_headers` destinations), precomputed by the plugin cache.
     request_trailer_strip_headers: Option<Arc<Vec<String>>>,
+    /// Lowercase configured `FERRUM_REAL_IP_HEADER` name (if any), stripped
+    /// from late request trailers on every protocol path (issue #7547).
+    configured_real_ip_header: Option<String>,
+    /// Lowercase configured `FERRUM_REAL_IP_HEADER` name when ingress rejected
+    /// it (untrusted peer, empty trust list, duplicate/non-UTF-8/malformed
+    /// lines). Preserved through final egress so a plugin (such as
+    /// `request_transformer`) cannot reintroduce it (issue #7547).
+    rejected_real_ip_header: Option<String>,
     /// Every gateway-assertion request header a plugin on the matched route
     /// owns, whatever any trigger decides (plugin cache view). `None` when the
     /// route owns none.
@@ -4952,6 +4960,8 @@ impl RequestContext {
             plugin_state: None,
             request_headers_to_redact: None,
             request_trailer_strip_headers: None,
+            configured_real_ip_header: None,
+            rejected_real_ip_header: None,
             route_owned_request_assertion_headers: None,
             buffered_initial_response_header_policy_state: None,
             buffered_deadline_response_header_provenance: None,
@@ -6683,6 +6693,8 @@ impl RequestContext {
             cors_state: cors::CorsRequestState::default(),
             request_headers_to_redact: self.request_headers_to_redact.clone(),
             request_trailer_strip_headers: self.request_trailer_strip_headers.clone(),
+            configured_real_ip_header: self.configured_real_ip_header.clone(),
+            rejected_real_ip_header: self.rejected_real_ip_header.clone(),
             route_owned_request_assertion_headers: self
                 .route_owned_request_assertion_headers
                 .clone(),
@@ -7064,10 +7076,52 @@ impl RequestContext {
     /// increment, and `None` when the route configures neither, so an
     /// unauthenticated route carries nothing into its body adapter. A context
     /// that never received the strip list falls back to the credential list.
+    /// Record the configured `FERRUM_REAL_IP_HEADER` name (already lowercase)
+    /// so late request-trailer boundaries strip it on every protocol path.
+    pub fn set_configured_real_ip_header(&mut self, name: &str) {
+        self.configured_real_ip_header = Some(name.to_ascii_lowercase());
+    }
+
+    /// Record that ingress rejected the configured `FERRUM_REAL_IP_HEADER`
+    /// (`name`), stripping it from raw/materialized headers and sealing its
+    /// absence through final backend egress (issue #7547).
+    pub fn mark_rejected_real_ip_header(&mut self, name: &str) {
+        self.remove_raw_header(name);
+        self.rejected_real_ip_header = Some(name.to_ascii_lowercase());
+    }
+
+    /// Lowercase configured `FERRUM_REAL_IP_HEADER` name if ingress rejected
+    /// it for this request.
+    pub fn rejected_real_ip_header(&self) -> Option<&str> {
+        self.rejected_real_ip_header.as_deref()
+    }
+
     pub(crate) fn request_trailer_credential_header_names(&self) -> Option<Arc<Vec<String>>> {
-        self.request_trailer_strip_headers
+        let base = self
+            .request_trailer_strip_headers
             .clone()
-            .or_else(|| self.request_headers_to_redact.clone())
+            .or_else(|| self.request_headers_to_redact.clone());
+        let Some(real_ip_header) = self.configured_real_ip_header.as_deref() else {
+            return base;
+        };
+        match base {
+            Some(existing)
+                if existing.iter().any(|header| {
+                    crate::proxy::headers::field_names_equivalent_for_backends(
+                        header,
+                        real_ip_header,
+                    )
+                }) =>
+            {
+                Some(existing)
+            }
+            Some(existing) => {
+                let mut combined = (*existing).clone();
+                combined.push(real_ip_header.to_string());
+                Some(Arc::new(combined))
+            }
+            None => Some(Arc::new(vec![real_ip_header.to_string()])),
+        }
     }
 
     /// Whether a request trailer named `name` must be dropped at a late
@@ -7078,6 +7132,13 @@ impl RequestContext {
     pub(crate) fn request_trailer_must_be_stripped(&self, name: &str) -> bool {
         use crate::proxy::headers::field_names_equivalent_for_backends;
 
+        if self
+            .configured_real_ip_header
+            .as_deref()
+            .is_some_and(|header| field_names_equivalent_for_backends(name, header))
+        {
+            return true;
+        }
         self.request_trailer_strip_headers
             .as_ref()
             .or(self.request_headers_to_redact.as_ref())

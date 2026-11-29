@@ -389,9 +389,8 @@ pub fn is_proxy_owned_forwarding_header(name: &str, add_forwarded_header: bool) 
 ///
 /// # Forwarded-client consistency contract (issue #7547)
 ///
-/// Every outbound protocol path (HTTP/1.1, HTTP/2, HTTP/3, gRPC, WebSocket
-/// upgrade, and HBONE) must forward client-address metadata that agrees with
-/// the gateway's own ingress decision (`RequestContext::client_ip`):
+/// Across every outbound protocol path (HTTP/1.1, HTTP/2, HTTP/3, HBONE, gRPC,
+/// and WebSocket upgrade):
 ///
 /// - **`X-Forwarded-For` (`crate::proxy::build_xff_value`):** when the direct
 ///   peer is trusted and an inbound chain is materialized, the gateway checks
@@ -402,18 +401,28 @@ pub fn is_proxy_owned_forwarding_header(name: &str, add_forwarded_header: bool) 
 ///   rejected or resolved a different address), the gateway never appends the
 ///   peer to the misleading chain: on fallback to the peer it replaces the
 ///   chain with the direct peer alone, and on a distinct resolved client it
-///   seeds (or replaces with) `client_ip, peer_ip` so a downstream
-///   trusted-proxy walk yields the exact same client the gateway resolved.
+///   seeds (or replaces with) `client_ip, peer_ip`. A downstream trusted-proxy
+///   walk sharing `FERRUM_TRUSTED_PROXIES` therefore never surfaces a spoofed
+///   or discarded untrusted address: it yields `client_ip` whenever `client_ip`
+///   is outside `FERRUM_TRUSTED_PROXIES` (or equals the downstream's immediate
+///   peer), and contains only trusted hops otherwise (failing closed to the
+///   downstream's own peer; enable `FERRUM_ADD_FORWARDED_HEADER=true` when a
+///   downstream needs the exact trusted-hop `client_ip` verbatim in `for=`).
 /// - **`FERRUM_REAL_IP_HEADER`:** whenever the configured authoritative header
 ///   is rejected (untrusted peer, empty trust list, duplicate field lines,
-///   non-UTF-8 bytes, comma list, or unparseable value), it is removed before
-///   header materialization and forwarding.
-/// - **`X-Real-IP` and `Forwarded`:** if any raw field line of `X-Real-IP` or
-///   `Forwarded` is not valid UTF-8, header materialization omits every field
-///   line for that header instead of silently dropping only the non-UTF-8 line
-///   and forwarding surviving UTF-8 siblings. When `FERRUM_ADD_FORWARDED_HEADER`
-///   is enabled, all inbound `Forwarded` lines are discarded and replaced with
-///   the gateway-owned `for=<client_ip>` element.
+///   non-UTF-8 bytes, comma list, or unparseable value), it is stripped at
+///   ingress and its absence is sealed through final backend egress; it is also
+///   stripped from request trailers on every protocol path.
+/// - **`X-Real-IP` and `Forwarded`:** `X-Real-IP` is stripped from untrusted
+///   peers and from all request trailers; from trusted peers, valid UTF-8
+///   `X-Real-IP` passes through when not rejected as `FERRUM_REAL_IP_HEADER`.
+///   When `FERRUM_ADD_FORWARDED_HEADER` is enabled, all inbound `Forwarded`
+///   lines are discarded and replaced with the gateway-owned `for=<client_ip>`
+///   element; when disabled, valid UTF-8 `Forwarded` passes through on
+///   H1/H2/native-H3. On both headers, if any raw field line is not valid
+///   UTF-8, header materialization omits every field line for that header
+///   rather than silently dropping only the non-UTF-8 line and forwarding
+///   surviving UTF-8 siblings.
 #[inline]
 pub fn is_untrusted_real_ip_header(name: &str, peer_trusted: bool) -> bool {
     !peer_trusted && name.eq_ignore_ascii_case("x-real-ip")
@@ -955,6 +964,7 @@ pub(crate) fn is_forbidden_backend_request_trailer_name(name: &str) -> bool {
                 | "host"
                 | "user-agent"
                 | "x-grpc-web"
+                | "x-real-ip"
                 | "authorization"
                 | "cookie"
                 | "x-api-key"

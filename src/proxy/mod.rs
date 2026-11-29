@@ -5843,10 +5843,16 @@ pub(crate) fn build_xff_value(
     build_xff_value_cow(existing_xff, client_ip, peer_ip, trusted_proxies).into_owned()
 }
 
-fn canonical_ip_cow(raw: &str) -> Cow<'_, str> {
-    match raw.parse::<IpAddr>() {
-        Ok(ip) => Cow::Owned(crate::util::client_identity::canonical_ip_string(ip)),
-        Err(_) => Cow::Borrowed(raw),
+fn canonical_ip_eq(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left.parse::<IpAddr>(), right.parse::<IpAddr>()) {
+        (Ok(left), Ok(right)) => {
+            crate::util::client_identity::canonical_ip_string(left)
+                == crate::util::client_identity::canonical_ip_string(right)
+        }
+        _ => false,
     }
 }
 
@@ -5858,16 +5864,21 @@ pub(crate) fn build_xff_value_cow<'a>(
 ) -> Cow<'a, str> {
     // Drop attacker-controlled inbound XFF unless the immediate peer is in
     // the configured trust set. An empty `FERRUM_TRUSTED_PROXIES` matches
-    // no address, so the default edge deployment never forwards a
-    // client-supplied chain.
-    let peer_addr = peer_ip
-        .parse::<IpAddr>()
-        .ok()
-        .filter(|ip| trusted_proxies.contains(ip));
-    let existing_xff = existing_xff
-        .filter(|xff| peer_addr.is_some() && headers_mod::is_wire_forwardable_header_value(xff));
-    let canonical_client = canonical_ip_cow(client_ip);
-    let canonical_peer = canonical_ip_cow(peer_ip);
+    // no address, so the default edge deployment never parses or allocates on
+    // the direct-client hot path.
+    let peer_addr = if trusted_proxies.is_empty() {
+        None
+    } else {
+        peer_ip
+            .parse::<IpAddr>()
+            .ok()
+            .filter(|ip| trusted_proxies.contains(ip))
+    };
+    let existing_xff = existing_xff.filter(|xff| {
+        peer_addr.is_some()
+            && headers_mod::is_wire_forwardable_header_value(xff)
+            && xff.split(',').any(|entry| !entry.trim().is_empty())
+    });
     match (existing_xff, peer_addr) {
         (Some(xff), Some(peer_addr)) => {
             let candidate_resolved = client_ip::resolve_client_ip_parsed(
@@ -5876,18 +5887,19 @@ pub(crate) fn build_xff_value_cow<'a>(
                 Some(xff),
                 trusted_proxies,
             );
-            if candidate_resolved.as_str() == canonical_client.as_ref() {
+            if canonical_ip_eq(&candidate_resolved, client_ip) {
                 let mut val = String::with_capacity(xff.len() + 2 + peer_ip.len());
                 val.push_str(xff);
                 val.push_str(", ");
                 val.push_str(peer_ip);
                 Cow::Owned(val)
-            } else if canonical_client.as_ref() == canonical_peer.as_ref() {
+            } else if canonical_ip_eq(client_ip, peer_ip) {
                 // Gateway fell back to the direct peer (e.g. non-UTF-8 XFF
                 // line dropped during header materialization, or a rejected
                 // FERRUM_REAL_IP_HEADER) while the surviving materialized
                 // chain would resolve to a different client. Replace with the
-                // direct peer so downstream walks match the gateway decision.
+                // direct peer so downstream walks never surface the discarded
+                // client.
                 Cow::Borrowed(peer_ip)
             } else {
                 let client_is_trusted = client_ip
@@ -5917,7 +5929,7 @@ pub(crate) fn build_xff_value_cow<'a>(
                 }
             }
         }
-        _ if canonical_client.as_ref() != canonical_peer.as_ref() => {
+        _ if !canonical_ip_eq(client_ip, peer_ip) => {
             let mut val = String::with_capacity(client_ip.len() + 2 + peer_ip.len());
             val.push_str(client_ip);
             val.push_str(", ");
@@ -19409,6 +19421,11 @@ pub fn refresh_backend_gateway_assertion_headers(
     headers: &mut HashMap<String, String>,
 ) {
     headers_mod::canonicalize_request_header_map(headers);
+    if let Some(rejected_real_ip) = ctx.rejected_real_ip_header() {
+        headers.retain(|name, _| {
+            !headers_mod::field_names_equivalent_for_backends(name, rejected_real_ip)
+        });
+    }
     hop_limit::reassert_outbound_proxy_hops_in_map(
         hop_limit::effective_outbound_proxy_hops(ctx),
         headers,
@@ -19564,11 +19581,17 @@ pub(crate) fn refresh_initial_backend_gateway_assertion_headers(
     );
     let has_principal =
         ctx.backend_consumer_username().is_some() || ctx.backend_authenticated_identity().is_some();
+    let rejected_real_ip = ctx.rejected_real_ip_header();
     let source_has_reserved_assertion = owned_proxy_headers
         .as_ref()
         .unwrap_or(&ctx.headers)
         .keys()
-        .any(|name| headers_mod::is_gateway_assertion_header(name));
+        .any(|name| {
+            headers_mod::is_gateway_assertion_header(name)
+                || rejected_real_ip.is_some_and(|rejected| {
+                    headers_mod::field_names_equivalent_for_backends(name, rejected)
+                })
+        });
     if !has_principal && ctx.backend_geo_country().is_none() && !source_has_reserved_assertion {
         return;
     }
@@ -38369,6 +38392,9 @@ async fn handle_proxy_request_inner(
     // attacker-supplied value (advisory GHSA-fx4w-68hx-mj7r). X-Forwarded-For
     // is read through the same byte-preserving accessor so no field line can
     // leave the chain before it is walked (advisory GHSA-73ff-frj6-cpmp).
+    if let Some(real_ip_name) = state.env_config.real_ip_header.as_deref() {
+        ctx.set_configured_real_ip_header(real_ip_name);
+    }
     if !state.trusted_proxies.is_empty() {
         // Latch the immediate-peer trust verdict for the whole request, before
         // any plugin phase runs. Plugin phases that build their own outbound
@@ -38380,8 +38406,7 @@ async fn handle_proxy_request_inner(
         ctx.forwarding_peer_trusted =
             forwarding_peer_is_trusted(&socket_ip, &state.trusted_proxies);
         let socket_addr: Option<std::net::IpAddr> = socket_ip.parse().ok();
-        let mut strip_rejected_real_ip_header = false;
-        if let Some(ref addr) = socket_addr {
+        let strip_rejected_real_ip_header = if let Some(ref addr) = socket_addr {
             if let Some(forwarded_scheme) =
                 apply_trusted_forwarded_request_scheme(&mut ctx, addr, &state.trusted_proxies)
             {
@@ -38407,22 +38432,21 @@ async fn handle_proxy_request_inner(
             if let Some(resolved) = resolution.client_ip {
                 ctx.client_ip = resolved;
             }
-            strip_rejected_real_ip_header =
-                resolution.real_ip_header_outcome == client_ip::RealIpHeaderOutcome::Rejected;
+            resolution.real_ip_header_outcome == client_ip::RealIpHeaderOutcome::Rejected
         } else {
             // Unparseable socket_ip: keep socket_ip and strip any configured
             // real-IP header because no trust verdict can accept it.
-            strip_rejected_real_ip_header = true;
-        }
+            true
+        };
         if strip_rejected_real_ip_header
             && let Some(real_ip_name) = state.env_config.real_ip_header.as_deref()
         {
-            ctx.remove_raw_header(real_ip_name);
+            ctx.mark_rejected_real_ip_header(real_ip_name);
         }
     } else if let Some(real_ip_name) = state.env_config.real_ip_header.as_deref() {
         // No trusted proxies configured: any inbound copy of the configured
         // authoritative real-IP header is untrusted and rejected (issue #7547).
-        ctx.remove_raw_header(real_ip_name);
+        ctx.mark_rejected_real_ip_header(real_ip_name);
     }
 
     // Per-IP concurrent request limiting. The guard auto-decrements on drop,
@@ -43489,6 +43513,30 @@ async fn handle_proxy_request_inner(
                     egress.backend_header_overlay,
                     &state.mesh_egress_strip_baggage_keys,
                 );
+                // Re-seal gateway-owned forwarding identity (and strip any
+                // rejected configured real-IP header) after a late egress
+                // overlay so buffered native gRPC cannot have X-Forwarded-* or
+                // Forwarded overwritten by a pre-proxy overlay (issue #7547).
+                {
+                    let grpc_proxy_headers =
+                        owned_proxy_headers.as_mut().unwrap_or(&mut ctx.headers);
+                    if let Some(rejected_real_ip) = ctx.rejected_real_ip_header() {
+                        grpc_proxy_headers.retain(|name, _| {
+                            !headers_mod::field_names_equivalent_for_backends(
+                                name,
+                                rejected_real_ip,
+                            )
+                        });
+                    }
+                    apply_effective_backend_scheme_headers(
+                        grpc_proxy_headers,
+                        &ctx.client_ip,
+                        &socket_ip,
+                        &state.trusted_proxies,
+                        ctx.request_is_secure,
+                        state.add_forwarded_header,
+                    );
+                }
                 plugin_execution_ns += egress_start.elapsed().as_nanos() as u64;
                 rejected_by_egress = !matches!(egress.result, PluginResult::Continue);
                 final_body_result = egress.result;

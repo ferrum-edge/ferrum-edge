@@ -7699,7 +7699,7 @@ fn merge_proxy_headers_for_prebuilt_h3_grpc(
         let mut folded = String::new();
         let mut saw_value = false;
         for value in prebuilt.get_all(name) {
-            let Ok(value) = value.to_str() else {
+            let Ok(value) = std::str::from_utf8(value.as_bytes()) else {
                 continue;
             };
             if saw_value {
@@ -16253,6 +16253,36 @@ mod tests {
                 .map(|value| value.as_bytes()),
             Some(&b"10.0.0.7"[..]),
             "fallback to peer must replace a disagreeing inbound XFF chain on H3→gRPC"
+        );
+
+        // Final H3→gRPC merge view (`merge_proxy_headers_for_prebuilt_h3_grpc`)
+        // must preserve a reconciled XFF containing valid UTF-8 obs-text so the
+        // authoritative removal pass in `merge_proxy_headers_and_strip_for_grpc`
+        // does not drop XFF on the wire (issue #7547).
+        let mut obs_headers: HashMap<String, String> = HashMap::new();
+        obs_headers.insert(
+            "x-forwarded-for".to_string(),
+            "\u{00e9}, 203.0.113.50".to_string(),
+        );
+        let mut prebuilt_obs = build_h3_grpc_backend_headers(
+            &trusted_state,
+            &obs_headers,
+            "203.0.113.50",
+            "10.0.0.7",
+            true,
+            false,
+        );
+        let merged_view = merge_proxy_headers_for_prebuilt_h3_grpc(&prebuilt_obs, &obs_headers);
+        crate::proxy::headers::merge_proxy_headers_and_strip_for_grpc(
+            &mut prebuilt_obs,
+            &merged_view,
+        );
+        assert_eq!(
+            prebuilt_obs
+                .get("x-forwarded-for")
+                .map(http::HeaderValue::as_bytes),
+            Some("\u{00e9}, 203.0.113.50, 10.0.0.7".as_bytes()),
+            "H3→gRPC final merge must preserve reconciled UTF-8 obs-text XFF"
         );
 
         // Direct client (no proxy in front): client == peer, single entry.

@@ -23,7 +23,9 @@ use ferrum_edge::proxy::headers::{
     is_non_utf8_fail_closed_forwarding_header, is_wire_forwardable_header_value,
     merge_proxy_headers_and_strip_for_grpc,
 };
+use ferrum_edge::proxy::refresh_backend_gateway_assertion_headers;
 use http::{HeaderMap, HeaderName, HeaderValue};
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 const TRUSTED_CIDRS: &str = "127.0.0.1/32,10.0.0.0/8,2001:db8::/32,::ffff:198.51.100.0/120";
@@ -45,10 +47,12 @@ fn simulate_ingress(
     let mut ctx = RequestContext::new(peer_ip.to_string(), "GET".to_string(), "/".to_string());
     ctx.set_raw_headers(raw_headers);
 
+    if let Some(name) = real_ip_header {
+        ctx.set_configured_real_ip_header(name);
+    }
     if !trusted_proxies.is_empty() {
         let socket_addr: Option<IpAddr> = peer_ip.parse().ok();
-        let mut strip_rejected_real_ip_header = false;
-        if let Some(ref addr) = socket_addr {
+        let strip_rejected_real_ip_header = if let Some(ref addr) = socket_addr {
             ctx.forwarding_peer_trusted = trusted_proxies.contains(addr);
             let resolution = resolve_forwarded_client_ip_detailed(
                 peer_ip,
@@ -63,16 +67,15 @@ fn simulate_ingress(
             if let Some(resolved) = resolution.client_ip {
                 ctx.client_ip = resolved;
             }
-            strip_rejected_real_ip_header =
-                resolution.real_ip_header_outcome == RealIpHeaderOutcome::Rejected;
+            resolution.real_ip_header_outcome == RealIpHeaderOutcome::Rejected
         } else {
-            strip_rejected_real_ip_header = true;
-        }
+            true
+        };
         if strip_rejected_real_ip_header && let Some(name) = real_ip_header {
-            ctx.remove_raw_header(name);
+            ctx.mark_rejected_real_ip_header(name);
         }
     } else if let Some(name) = real_ip_header {
-        ctx.remove_raw_header(name);
+        ctx.mark_rejected_real_ip_header(name);
     }
 
     ctx.materialize_headers();
@@ -218,6 +221,13 @@ fn xff_raw_header_table_matches_downstream_walk_across_all_protocols() {
             xff_lines: &[b"203.0.113.7, garbage, 10.0.0.1"],
             expected_client: "127.0.0.1",
             expected_forwarded: "203.0.113.7, garbage, 10.0.0.1, 127.0.0.1",
+        },
+        Case {
+            label: "IPv4-mapped IPv6 client hop canonicalizes and agrees downstream",
+            peer: TRUSTED_PEER,
+            xff_lines: &[b"::ffff:203.0.113.7, 10.0.0.1"],
+            expected_client: "203.0.113.7",
+            expected_forwarded: "::ffff:203.0.113.7, 10.0.0.1, 127.0.0.1",
         },
         Case {
             label: "untrusted peer drops inbound XFF completely",
@@ -475,8 +485,9 @@ fn accepted_real_ip_header_wins_over_conflicting_xff_even_when_client_appears_ea
     let trusted_proxies = trusted();
     let raw_headers = header_map_from_lines(&[
         ("cf-connecting-ip", b"203.0.113.7"),
-        // Client IP appears earlier, but another untrusted IP sits to its right.
-        ("x-forwarded-for", b"203.0.113.7, 198.51.100.9"),
+        // Client IP appears earlier, but a genuinely untrusted IP (`192.0.2.9`,
+        // outside `TRUSTED_CIDRS`) sits to its right.
+        ("x-forwarded-for", b"203.0.113.7, 192.0.2.9"),
     ]);
     let ctx = simulate_ingress(
         TRUSTED_PEER,
@@ -498,11 +509,93 @@ fn accepted_real_ip_header_wins_over_conflicting_xff_even_when_client_appears_ea
     );
     assert_eq!(
         outbound_xff,
-        "203.0.113.7, 198.51.100.9, 203.0.113.7, 127.0.0.1"
+        "203.0.113.7, 192.0.2.9, 203.0.113.7, 127.0.0.1"
     );
     assert_eq!(
         downstream_walk_xff(&outbound_xff, TRUSTED_PEER, &trusted_proxies),
         "203.0.113.7"
+    );
+}
+
+#[test]
+fn distinct_downstream_peer_never_surfaces_discarded_untrusted_client_on_fallback() {
+    let shared_trust = trusted();
+    let edge_egress_peer = "10.0.0.2";
+    let lb_ingress_peer = "10.0.0.1";
+    let raw_headers = header_map_from_lines(&[
+        ("host", b"api.example"),
+        ("x-forwarded-for", b"203.0.113.7"),
+        ("x-forwarded-for", b"\xff"),
+    ]);
+    let ctx = simulate_ingress(lb_ingress_peer, raw_headers, &shared_trust, None);
+    assert_eq!(ctx.client_ip, lb_ingress_peer);
+
+    let outbound_xff = build_xff_value_for_test(
+        ctx.headers.get("x-forwarded-for").map(String::as_str),
+        &ctx.client_ip,
+        lb_ingress_peer,
+        &shared_trust,
+    );
+    assert_eq!(outbound_xff, lb_ingress_peer);
+
+    // Downstream trusting both Edge (`10.0.0.2`) and the LB (`10.0.0.1`) sees
+    // only trusted hops and fails closed to its own peer (`10.0.0.2`) — NEVER
+    // the discarded untrusted `203.0.113.7`.
+    assert_eq!(
+        downstream_walk_xff(&outbound_xff, edge_egress_peer, &shared_trust),
+        edge_egress_peer
+    );
+    // Downstream trusting ONLY Edge (`10.0.0.2`) resolves `10.0.0.1` verbatim.
+    let edge_only_trust =
+        TrustedProxies::parse_strict(edge_egress_peer, "test").expect("valid edge-only trust");
+    assert_eq!(
+        downstream_walk_xff(&outbound_xff, edge_egress_peer, &edge_only_trust),
+        lb_ingress_peer
+    );
+    // And RFC 7239 Forwarded always carries the exact resolved IP verbatim.
+    let mut scheme_headers = ctx.headers.clone();
+    apply_effective_backend_scheme_headers_for_test(
+        &mut scheme_headers,
+        &ctx.client_ip,
+        lb_ingress_peer,
+        &shared_trust,
+        true,
+        true,
+    );
+    assert_eq!(
+        scheme_headers.get("forwarded").map(String::as_str),
+        Some("for=10.0.0.1;proto=https;host=api.example")
+    );
+}
+
+#[test]
+fn rejected_real_ip_header_stays_stripped_even_if_plugin_reintroduces_it() {
+    let trusted_proxies = trusted();
+    let raw_headers = header_map_from_lines(&[
+        ("cf-connecting-ip", b"203.0.113.7"),
+        ("cf-connecting-ip", b"\xff"),
+    ]);
+    let ctx = simulate_ingress(
+        TRUSTED_PEER,
+        raw_headers,
+        &trusted_proxies,
+        Some("cf-connecting-ip"),
+    );
+    assert_eq!(ctx.rejected_real_ip_header(), Some("cf-connecting-ip"));
+
+    // Simulate a request_transformer add-if-absent rule attempting to re-add
+    // the rejected configured real-IP header (including CGI underscore form).
+    let mut outbound_headers = HashMap::from([
+        ("cf-connecting-ip".to_string(), "192.0.2.5".to_string()),
+        ("cf_connecting_ip".to_string(), "192.0.2.6".to_string()),
+        ("x-keep".to_string(), "ok".to_string()),
+    ]);
+    refresh_backend_gateway_assertion_headers(&ctx, &mut outbound_headers);
+    assert!(!outbound_headers.contains_key("cf-connecting-ip"));
+    assert!(!outbound_headers.contains_key("cf_connecting_ip"));
+    assert_eq!(
+        outbound_headers.get("x-keep").map(String::as_str),
+        Some("ok")
     );
 }
 
