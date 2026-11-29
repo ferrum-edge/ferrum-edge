@@ -2104,15 +2104,48 @@ impl MeshSlice {
                 request.service_waypoint_l7_termination,
             )
         } else if request.node_waypoint_capture_scoping || request.sidecar_http_routes {
+            // GEP-1294 Consumer Override & local VirtualService precedence
+            // (issue #7538 phase 2): any `(service_namespace, service_name)`
+            // claimed by a consumer GAMMA route or exported VirtualService in
+            // this subscriber's own namespace suppresses the Service's
+            // cross-namespace producer GAMMA route for this subscriber.
+            let local_claimed_services =
+                local_http_route_service_claims(config, mesh, &namespace, &cluster_domain);
             node_waypoint_http_route_set(
                 config,
                 mesh,
                 &|binding: &MeshVirtualServiceHttpRoutes| {
-                    resource_namespace_visible(
+                    if resource_namespace_visible(
                         &service_waypoint_namespaces,
                         &binding.namespace,
                         &namespace,
                     ) && virtual_service_http_routes_exported_to_namespace(binding, &namespace)
+                    {
+                        return true;
+                    }
+                    // Cross-namespace GAMMA producer route: rides to clients in
+                    // another namespace when the producer Service is visible via
+                    // Sidecar egress scope and not overridden by a local
+                    // consumer GAMMA route or VirtualService.
+                    let Some(service_name) =
+                        crate::modes::mesh::config::gamma_producer_binding_service_name(binding)
+                    else {
+                        return false;
+                    };
+                    if binding.namespace == namespace
+                        || !virtual_service_http_routes_exported_to_namespace(binding, &namespace)
+                        || local_claimed_services
+                            .contains(&(binding.namespace.clone(), service_name.to_string()))
+                    {
+                        return false;
+                    }
+                    applicable_sidecar.is_some_and(|sidecar| {
+                        mesh.services.iter().any(|service| {
+                            service.namespace == binding.namespace
+                                && service.name == service_name
+                                && sidecar.narrow_service(service, &cluster_domain).is_some()
+                        })
+                    })
                 },
                 &|_: &MeshVirtualServiceHttpRoutes, _: &Proxy| true,
                 &|proxy_namespace: &str, host: &str, port: u16| {
@@ -2177,6 +2210,7 @@ impl MeshSlice {
                     })
                 },
                 false,
+                Some(namespace.as_str()),
             )
         } else {
             MeshHttpRouteSet::default()
@@ -4407,6 +4441,61 @@ pub(crate) fn mesh_route_dispatch_rule_upstream_ids(config: &serde_json::Value) 
 /// bindings this subscriber sees at all, and `route_admitted` which of a
 /// binding's route proxies it serves (ServiceWaypoint host and owner
 /// admission, issue #7500; every other topology admits them all).
+/// `(service_namespace, service_name)` pairs claimed in `namespace` by a local
+/// consumer GAMMA route or an exported local mesh-bound VirtualService. Used
+/// during Sidecar/NodeWaypoint slice projection to enforce GEP-1294 consumer
+/// override and VirtualService precedence over cross-namespace producer GAMMA
+/// routes (issue #7538 phase 2).
+fn local_http_route_service_claims(
+    config: &GatewayConfig,
+    mesh: &MeshConfig,
+    namespace: &str,
+    cluster_domain: &str,
+) -> HashSet<(String, String)> {
+    let mut claims = HashSet::new();
+    let cluster_domain = cluster_domain.trim().trim_matches('.').to_ascii_lowercase();
+    let proxies: HashMap<&str, &Proxy> = config
+        .proxies
+        .iter()
+        .filter(|proxy| proxy.namespace == namespace)
+        .map(|proxy| (proxy.id.as_str(), proxy))
+        .collect();
+    for binding in &mesh.virtual_service_http_routes {
+        if binding.namespace != namespace
+            || !virtual_service_http_routes_exported_to_namespace(binding, namespace)
+        {
+            continue;
+        }
+        if let Some((svc_ns, svc_name)) =
+            crate::modes::mesh::config::gamma_binding_service_key(&binding.name)
+        {
+            claims.insert((svc_ns.to_string(), svc_name.to_string()));
+            continue;
+        }
+        for id in &binding.proxy_ids {
+            let Some(proxy) = proxies.get(id.as_str()) else {
+                continue;
+            };
+            for host in &proxy.hosts {
+                let host = host.trim().to_ascii_lowercase();
+                if host.contains('*') {
+                    continue;
+                }
+                if let Some((service, service_namespace)) =
+                    crate::config_sources::k8s::istio::service_host_components(
+                        &host,
+                        namespace,
+                        &cluster_domain,
+                    )
+                {
+                    claims.insert((service_namespace.to_string(), service.to_string()));
+                }
+            }
+        }
+    }
+    claims
+}
+
 #[allow(clippy::too_many_arguments)]
 fn node_waypoint_http_route_set(
     config: &GatewayConfig,
@@ -4418,6 +4507,7 @@ fn node_waypoint_http_route_set(
     cluster_domain: &str,
     cross_namespace_target_visible: &dyn Fn(&str, &str, u16) -> bool,
     emit_proxy_namespace: bool,
+    rehome_namespace: Option<&str>,
 ) -> MeshHttpRouteSet {
     use crate::config::types::{PluginConfig, Upstream};
     use crate::modes::mesh::config::{
@@ -4592,29 +4682,41 @@ fn node_waypoint_http_route_set(
         {
             continue;
         }
-        // Issue #7499: a destination in another namespace rides only when
-        // every binding listing the route authorizes that Service and this
-        // subscriber sees its port. Anything else withholds the route, leaving
-        // plain Service routing where it already exists; the data plane refuses
-        // a route whose cross-namespace destination arrives without an entry.
+        // Issue #7499 / #7538: a destination in another namespace rides only
+        // when every binding listing the route authorizes that Service (for
+        // targets outside `proxy_namespace`) and this subscriber sees its port
+        // (for targets outside `effective_namespace`). When a cross-namespace
+        // GAMMA producer route is projected onto a Sidecar/NodeWaypoint in
+        // another namespace (`effective_namespace != proxy_namespace`), the
+        // serialized route resources are re-homed into `effective_namespace` so
+        // the data plane dials every backend outside `effective_namespace`
+        // (both the producer's own namespace and ReferenceGrant-granted third
+        // namespaces) through `#7499`'s cross-namespace clone machinery.
+        let effective_namespace = rehome_namespace.unwrap_or(proxy_namespace);
         let mut route_targets: BTreeSet<(String, String)> = BTreeSet::new();
         let mut cross_namespace_withheld = false;
         for (host, port) in &destinations {
-            let Some((target_namespace, target_name)) =
+            if let Some((target_namespace, target_name)) =
                 carried_route_cross_namespace_service(host, proxy_namespace, cluster_domain)
+            {
+                let authorized = bindings.iter().all(|binding| {
+                    virtual_service_http_routes_authorize_target(
+                        binding,
+                        &target_namespace,
+                        &target_name,
+                    )
+                });
+                if !authorized {
+                    cross_namespace_withheld = true;
+                    break;
+                }
+            }
+            let Some((target_namespace, target_name)) =
+                carried_route_cross_namespace_service(host, effective_namespace, cluster_domain)
             else {
                 continue;
             };
-            let authorized = bindings.iter().all(|binding| {
-                virtual_service_http_routes_authorize_target(
-                    binding,
-                    &target_namespace,
-                    &target_name,
-                )
-            });
-            if !authorized
-                || !cross_namespace_target_visible(&target_namespace, &target_name, *port)
-            {
+            if !cross_namespace_target_visible(&target_namespace, &target_name, *port) {
                 cross_namespace_withheld = true;
                 break;
             }
@@ -4639,9 +4741,20 @@ fn node_waypoint_http_route_set(
             cross_namespace_budget_withheld += 1;
             continue;
         }
-        let Ok(proxy_value) = serde_json::to_value(proxy) else {
+        let Ok(mut proxy_value) = serde_json::to_value(proxy) else {
             continue;
         };
+        let rehome_value_namespace = |value: &mut serde_json::Value| {
+            if effective_namespace != proxy_namespace
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert(
+                    "namespace".to_string(),
+                    serde_json::Value::String(effective_namespace.to_string()),
+                );
+            }
+        };
+        rehome_value_namespace(&mut proxy_value);
         let mut plugin_values = Vec::with_capacity(route_plugins.len());
         let mut upstream_values = Vec::with_capacity(route_upstreams.len());
         let mut serialized = true;
@@ -4650,7 +4763,10 @@ fn node_waypoint_http_route_set(
                 continue;
             }
             match serde_json::to_value(plugin) {
-                Ok(value) => plugin_values.push((plugin, value)),
+                Ok(mut value) => {
+                    rehome_value_namespace(&mut value);
+                    plugin_values.push((plugin, value));
+                }
                 Err(_) => serialized = false,
             }
         }
@@ -4659,7 +4775,10 @@ fn node_waypoint_http_route_set(
                 continue;
             }
             match serde_json::to_value(upstream) {
-                Ok(value) => upstream_values.push((upstream, value)),
+                Ok(mut value) => {
+                    rehome_value_namespace(&mut value);
+                    upstream_values.push((upstream, value));
+                }
                 Err(_) => serialized = false,
             }
         }
@@ -4676,7 +4795,7 @@ fn node_waypoint_http_route_set(
             .extend(route_targets.into_iter().map(|(namespace, name)| {
                 MeshHttpRouteCrossNamespaceTarget {
                     proxy_namespace: if emit_proxy_namespace {
-                        proxy.namespace.clone()
+                        effective_namespace.to_string()
                     } else {
                         String::new()
                     },
@@ -4790,21 +4909,17 @@ fn service_waypoint_http_route_set(
                 .any(|(service_namespace, _)| binding_owns_service(binding, service_namespace))
         },
         &|binding: &MeshVirtualServiceHttpRoutes, proxy: &Proxy| {
-            // Gateway API GAMMA routes (issue #7538 phase 1) are not served by
-            // ServiceWaypoint yet and must never enter a bound Service's L7
-            // partition or `virtual_service_route_count`.
-            !crate::modes::mesh::config::is_gamma_http_route_proxy_id(&proxy.id)
-                && proxy.hosts.iter().any(|host| {
-                    bound_hosts.iter().any(|(service_namespace, aliases)| {
-                        binding_owns_service(binding, service_namespace)
-                            && service_alias_names_host(
-                                aliases,
-                                service_namespace,
-                                &proxy.namespace,
-                                host,
-                            )
-                    })
+            proxy.hosts.iter().any(|host| {
+                bound_hosts.iter().any(|(service_namespace, aliases)| {
+                    binding_owns_service(binding, service_namespace)
+                        && service_alias_names_host(
+                            aliases,
+                            service_namespace,
+                            &proxy.namespace,
+                            host,
+                        )
                 })
+            })
         },
         &|proxy_namespace: &str, host: &str, _port: u16| {
             service_waypoint_route_destination_admitted(
@@ -4834,6 +4949,7 @@ fn service_waypoint_http_route_set(
                 })
         },
         allow_l7_cross_namespace_grants,
+        None,
     );
     // Which bound Service each carried route is admitted for: the data plane
     // builds each Service's route partition from exactly these, since only
@@ -4995,6 +5111,17 @@ pub fn service_waypoint_route_owner_admission(
     waypoint_namespace: &str,
     service_namespace: &str,
 ) -> Result<(), ServiceWaypointRouteExclusionReason> {
+    // GAMMA consumer routes (`binding.namespace != service_namespace`) steer
+    // only their own namespace's clients and must NEVER be applied on a
+    // ServiceWaypoint (which serves all clients of the bound Service), even if
+    // the consumer route happens to live in `waypoint_namespace` (issue #7538).
+    if binding
+        .name
+        .starts_with(crate::modes::mesh::config::GAMMA_ROUTE_BINDING_NAME_PREFIX)
+        && binding.namespace != service_namespace
+    {
+        return Err(ServiceWaypointRouteExclusionReason::ForeignNamespace);
+    }
     if binding.namespace == service_namespace {
         if virtual_service_http_routes_exported_to_namespace(binding, waypoint_namespace) {
             Ok(())

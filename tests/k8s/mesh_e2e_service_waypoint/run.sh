@@ -137,6 +137,7 @@ L7_ASSERTIONS=(
   service_waypoint.virtual_service.header_match_and_per_branch_authz
   service_waypoint.virtual_service.host_spoof_rejected
   service_waypoint.virtual_service.cross_namespace_reference_grant
+  service_waypoint.gamma.http_route_dispatch
   service_waypoint.hbone.fence_revocation_on_binding_withdrawal
   service_waypoint.metrics.l7_families_moved
 )
@@ -147,6 +148,7 @@ REQUIRED_LIVE_ASSERTIONS=(
   service_waypoint.virtual_service.header_match_and_per_branch_authz
   service_waypoint.virtual_service.host_spoof_rejected
   service_waypoint.virtual_service.cross_namespace_reference_grant
+  service_waypoint.gamma.http_route_dispatch
   service_waypoint.hbone.fence_revocation_on_binding_withdrawal
   service_waypoint.metrics.l7_families_moved
 )
@@ -471,11 +473,12 @@ SUITE_CRD_FIXTURES=(
   istio_virtualservice_crd:virtualservices.networking.istio.io
   istio_authorizationpolicy_status_crd:authorizationpolicies.security.istio.io
   gateway_api_gateway_crd:gateways.gateway.networking.k8s.io
+  gateway_api_httproute_crd:httproutes.gateway.networking.k8s.io
   gateway_api_referencegrant_crd:referencegrants.gateway.networking.k8s.io
 )
 
 install_crds() {
-  log "installing pinned VirtualService, AuthorizationPolicy, Gateway and ReferenceGrant CRDs"
+  log "installing pinned VirtualService, AuthorizationPolicy, Gateway, HTTPRoute and ReferenceGrant CRDs"
   local entry fixture crd
   local -a crds=()
   for entry in "${SUITE_CRD_FIXTURES[@]}"; do
@@ -1288,6 +1291,159 @@ probe_cross_namespace() {
   fi
 }
 
+# Issue #7538 phase 2: dynamically bind a dedicated frontend Service `swgamma`
+# to the ServiceWaypoint and attach a Gateway API GAMMA HTTPRoute (Service
+# parentRef) routing `/v1` -> `swsvc-v1` and `/canary` (`x-gamma: v2`) ->
+# `swsvc-v2`. Verifies:
+#   1. status.parents[] under ferrum.io/mesh-controller reports Accepted=True,
+#      ResolvedRefs=True, Programmed=True;
+#   2. `/v1` reaches swsvc-v1 over HBONE;
+#   3. `/canary` with `x-gamma: v2` reaches swsvc-v2 (and honors swsvc-v2's
+#      AuthorizationPolicy DENY when `x-deny: true` is present);
+#   4. unmatched `/unmatched` answers 404 (GAMMA reject_unmatched, never
+#      falling through to the bound Service default route).
+probe_gamma_http_route() {
+  log "probing Gateway API GAMMA HTTPRoute on bound Service swgamma over HBONE"
+  local diagnostics="$RESULTS_DIR/swp-gamma.txt"
+  local gamma_svc="swgamma"
+  local gamma_route="swgamma-route"
+  local gamma_host="$gamma_svc.$NS.svc.cluster.local"
+  local ok=true
+
+  kubectl --context "$CONTEXT" --request-timeout="$(cap 60)s" apply -f - >"$diagnostics" 2>&1 <<YAML || ok=false
+apiVersion: v1
+kind: Service
+metadata:
+  name: $gamma_svc
+  namespace: $NS
+  labels:
+    istio.io/use-waypoint: $WAYPOINT
+spec:
+  selector:
+    app: swsvc-v1
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: $gamma_route
+  namespace: $NS
+spec:
+  parentRefs:
+    - group: ""
+      kind: Service
+      name: $gamma_svc
+      port: 8080
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /canary
+          headers:
+            - name: x-gamma
+              value: v2
+      backendRefs:
+        - name: swsvc-v2
+          port: 8080
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+      backendRefs:
+        - name: swsvc-v1
+          port: 8080
+YAML
+
+  # 1. Wait for GAMMA status.parents[] under ferrum.io/mesh-controller.
+  local status_verdict="missing" raw_status
+  while (( $(remaining) > 0 )); do
+    raw_status="$(kubectl --context "$CONTEXT" --request-timeout="$(cap 20)s" -n "$NS" \
+      get httproutes.gateway.networking.k8s.io "$gamma_route" -o json 2>/dev/null || true)"
+    status_verdict="$(printf '%s' "$raw_status" | python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("unparseable"); sys.exit(0)
+for p in (doc.get("status") or {}).get("parents") or []:
+    if p.get("controllerName") == "ferrum.io/mesh-controller":
+        conds = {c.get("type"): (c.get("status"), c.get("reason")) for c in p.get("conditions") or []}
+        acc = conds.get("Accepted", ("", ""))
+        res = conds.get("ResolvedRefs", ("", ""))
+        prg = conds.get("Programmed", ("", ""))
+        if acc[0] == "True" and res[0] == "True" and prg[0] == "True":
+            print("programmed")
+        else:
+            print("pending:Accepted=%s/%s,ResolvedRefs=%s/%s,Programmed=%s/%s" % (acc[0], acc[1], res[0], res[1], prg[0], prg[1]))
+        sys.exit(0)
+print("missing")
+')"
+    [[ "$status_verdict" == "programmed" ]] && break
+    sleep 2
+  done
+  printf 'status: %s\n' "$status_verdict" >> "$diagnostics"
+  [[ "$status_verdict" == "programmed" ]] || ok=false
+
+  # 2. Wait for `/canary` with `x-gamma: v2` to converge to swsvc-v2 over HBONE
+  #    (proving the GAMMA HTTPRoute itself converged, not swgamma's default
+  #    route to swsvc-v1).
+  local settled_canary
+  settled_canary="$(settle "http://$gamma_host:8080/canary" "x-gamma: v2" "$V2_MARKER")"
+  printf 'canary settle: %s\n' "$settled_canary" >> "$diagnostics"
+  settled_ok "$settled_canary" || ok=false
+
+  # 3. Probe `/v1` -> 200 swsvc-v1, `/canary` with `x-gamma: v2` +
+  #    `x-deny: true` -> 403 (swsvc-v2 AuthorizationPolicy), and `/unmatched`
+  #    -> 404 (GAMMA reject_unmatched).
+  local probe_out
+  # shellcheck disable=SC2016
+  probe_out="$(timeout "$(cap 60)" kubectl --context "$CONTEXT" -n "$NS" exec deploy/hbone-client -c curl -- \
+    sh -c '
+      host="$1"; proxy="$2"
+      req() {
+        path="$1"; shift
+        : >/tmp/gbody 2>/dev/null || true
+        rc=0
+        code="$(curl -s -m 10 -o /tmp/gbody -w "%{http_code}" --proxy "$proxy" --proxy-http2 \
+          --proxytunnel --proxy-cert /svid/svid.0.pem --proxy-key /svid/svid.0.key \
+          --proxy-insecure --proxy-header "x-ferrum-mesh-protocol: hbone" \
+          "$@" "http://$host:8080$path" 2>/dev/null)" || rc=$?
+        body="$(tr -d "\r\n\t" </tmp/gbody 2>/dev/null || true)"
+        printf "%s:%s:%s" "$rc" "${code:-000}" "$(printf "%s" "$body" | cut -c1-80)"
+      }
+      v1="$(req /v1)"
+      denied="$(req /canary -H "x-gamma: v2" -H "x-deny: true")"
+      miss="$(req /unmatched)"
+      printf "%s\t%s\t%s\n" "$v1" "$denied" "$miss"
+    ' sh "$gamma_host" "https://$SWP_POD_IP:15008" 2>/dev/null || printf 'err\terr\terr\n')"
+  local v1_res denied_res miss_res
+  v1_res="$(field "$probe_out" 1)"
+  denied_res="$(field "$probe_out" 2)"
+  miss_res="$(field "$probe_out" 3)"
+  printf 'v1=%s denied=%s miss=%s\n' "$v1_res" "$denied_res" "$miss_res" >> "$diagnostics"
+  [[ "$v1_res" == "0:200:$V1_MARKER" ]] || ok=false
+  [[ "$denied_res" == 0:403:* ]] || ok=false
+  [[ "$miss_res" == 0:404:* ]] || ok=false
+
+  timeout "$(cap 60)" kubectl --context "$CONTEXT" -n "$NS" delete \
+    httproutes.gateway.networking.k8s.io "$gamma_route" --ignore-not-found >/dev/null 2>&1 || true
+  timeout "$(cap 60)" kubectl --context "$CONTEXT" -n "$NS" delete \
+    service "$gamma_svc" --ignore-not-found >/dev/null 2>&1 || true
+
+  log "gamma HTTPRoute: status=$status_verdict v1=[$v1_res] denied=[$denied_res] miss=[$miss_res]"
+  if [[ "$ok" == "true" ]]; then
+    record service_waypoint.gamma.http_route_dispatch pass hbone-client "$gamma_svc" \
+      "status=programmed canary=200($V2_MARKER) v1=200($V1_MARKER) denied=403 unmatched=404" swp-gamma.txt
+  else
+    record service_waypoint.gamma.http_route_dispatch fail hbone-client "$gamma_svc" \
+      "status=$status_verdict canary=[${settled_canary//$'\t'/ }] v1=[$v1_res] denied=[$denied_res] miss=[$miss_res]" \
+      swp-gamma.txt
+  fi
+}
+
 # Holds one inner GET /slow on swsvc-v1 (backend answers after 90 s) over an L7
 # tunnel, removes istio.io/use-waypoint from swsvc-v1, and requires the tunnel
 # to be cut with RST_STREAM(CONNECT_ERROR) well before the backend answers.
@@ -1411,6 +1567,8 @@ run_l7_probes() {
   run_phase 30 service_waypoint.virtual_service.host_spoof_rejected probe_host_spoof
   run_phase 120 service_waypoint.virtual_service.cross_namespace_reference_grant \
     probe_cross_namespace
+  run_phase 120 service_waypoint.gamma.http_route_dispatch \
+    probe_gamma_http_route
   # Last: it withdraws swsvc-v1's binding. It needs room for the held request
   # (curl -m 120) plus the revocation window.
   run_phase 170 service_waypoint.hbone.fence_revocation_on_binding_withdrawal \
@@ -1442,7 +1600,7 @@ collect_diagnostics() {
       > "$ARTIFACT_DIR/$ns-events.txt" 2>&1 || true
     kubectl --context "$CONTEXT" -n "$ns" describe pods > "$ARTIFACT_DIR/$ns-pods-describe.txt" 2>&1 || true
   done
-  kubectl --context "$CONTEXT" get virtualservices.networking.istio.io,authorizationpolicies.security.istio.io,gateways.gateway.networking.k8s.io,referencegrants.gateway.networking.k8s.io \
+  kubectl --context "$CONTEXT" get virtualservices.networking.istio.io,authorizationpolicies.security.istio.io,gateways.gateway.networking.k8s.io,httproutes.gateway.networking.k8s.io,referencegrants.gateway.networking.k8s.io \
     -A -o yaml > "$ARTIFACT_DIR/mesh-objects.yaml" 2>&1 || true
   for deploy in ferrum-cp "$WAYPOINT" swsvc-v1 swsvc-v2 hbone-client; do
     kubectl --context "$CONTEXT" -n "$NS" logs "deploy/$deploy" --all-containers --tail=800 \

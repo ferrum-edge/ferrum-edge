@@ -10202,7 +10202,7 @@ pub(crate) fn mesh_route_admitted_for_direction(
     }
 }
 
-fn mesh_outbound_proxy_id(namespace: &str, name: &str, port: u16) -> String {
+pub(crate) fn mesh_outbound_proxy_id(namespace: &str, name: &str, port: u16) -> String {
     format!("{MESH_OUTBOUND_PROXY_ID_PREFIX}{namespace}-{name}-{port}").replace(['/', '.'], "-")
 }
 

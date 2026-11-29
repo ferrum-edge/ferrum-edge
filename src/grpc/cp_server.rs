@@ -1161,6 +1161,14 @@ impl CpGrpcServer {
                 request,
                 Some(scope),
             );
+        } else if request.sidecar_http_routes || request.node_waypoint_capture_scoping {
+            Self::retain_cross_namespace_gamma_producer_route_resources(
+                config,
+                &mut filtered,
+                request,
+                Some(scope),
+                bearer_namespaces,
+            );
         }
         if let Some(mesh) = filtered.mesh.as_mut() {
             Self::filter_mesh_config_to_request(
@@ -1285,6 +1293,96 @@ impl CpGrpcServer {
         );
     }
 
+    /// Keep translator-owned GAMMA producer HTTP route resources from
+    /// cross-namespace Service namespaces visible to a Sidecar or NodeWaypoint
+    /// subscriber (issue #7538 phase 2).
+    ///
+    /// Only producer bindings (`gamma_<svc_ns>_<svc_name>` living in `svc_ns`)
+    /// exported to `request.namespace`, in namespaces visible to this
+    /// subscription and authorized by both CP scope and bearer `ns` claims, are
+    /// copied back into the in-process filtered config; `MeshSlice` then
+    /// enforces Sidecar egress visibility, GEP-1294 consumer override, and
+    /// cross-namespace destination authorization before anything leaves the CP.
+    fn retain_cross_namespace_gamma_producer_route_resources(
+        config: &GatewayConfig,
+        filtered: &mut GatewayConfig,
+        request: &MeshSliceRequest,
+        scope: Option<&CpScope>,
+        bearer_namespaces: Option<&HashSet<String>>,
+    ) {
+        let Some(mesh) = config.mesh.as_deref() else {
+            return;
+        };
+        let mut visible_namespaces = Self::mesh_visible_namespaces(mesh, request, true);
+        Self::constrain_visible_namespaces_to_scope(&mut visible_namespaces, scope);
+        let route_ids: HashSet<(&str, &str)> = mesh
+            .virtual_service_http_routes
+            .iter()
+            .filter(|binding| {
+                binding.namespace != request.namespace
+                    && visible_namespaces.contains(&binding.namespace)
+                    && Self::cross_namespace_route_target_allowed_by_scope(
+                        &binding.namespace,
+                        scope,
+                    )
+                    && bearer_namespaces.is_none_or(|allowed| allowed.contains(&binding.namespace))
+                    && crate::modes::mesh::config::gamma_producer_binding_service_name(binding)
+                        .is_some()
+                    && crate::modes::mesh::config::virtual_service_http_routes_exported_to_namespace(
+                        binding,
+                        &request.namespace,
+                    )
+            })
+            .flat_map(|binding| {
+                binding
+                    .proxy_ids
+                    .iter()
+                    .map(move |id| (binding.namespace.as_str(), id.as_str()))
+            })
+            .collect();
+        if route_ids.is_empty() {
+            return;
+        }
+        let namespaces: BTreeSet<&str> = route_ids.iter().map(|(ns, _)| *ns).collect();
+        filtered.proxies.extend(
+            config
+                .proxies
+                .iter()
+                .filter(|proxy| {
+                    route_ids.contains(&(proxy.namespace.as_str(), proxy.id.as_str()))
+                        && crate::modes::mesh::config::is_gamma_http_route_proxy_id(&proxy.id)
+                })
+                .cloned(),
+        );
+        filtered.upstreams.extend(
+            config
+                .upstreams
+                .iter()
+                .filter(|upstream| {
+                    namespaces.contains(upstream.namespace.as_str())
+                        && upstream
+                            .id
+                            .starts_with(crate::modes::mesh::config::GAMMA_ROUTE_UPSTREAM_ID_PREFIX)
+                })
+                .cloned(),
+        );
+        filtered.plugin_configs.extend(
+            config
+                .plugin_configs
+                .iter()
+                .filter(|plugin| {
+                    namespaces.contains(plugin.namespace.as_str())
+                        && plugin.id.starts_with(
+                            crate::modes::mesh::slice::VIRTUAL_SERVICE_HTTP_ROUTE_PROXY_PLUGIN_PREFIX,
+                        )
+                        && plugin.proxy_id.as_deref().is_some_and(|proxy_id| {
+                            route_ids.contains(&(plugin.namespace.as_str(), proxy_id))
+                        })
+                })
+                .cloned(),
+        );
+    }
+
     fn filter_mesh_config_to_namespace(mesh: &mut MeshConfig, namespace: &str) {
         let request = MeshSliceRequest {
             namespace: namespace.to_string(),
@@ -1327,8 +1425,17 @@ impl CpGrpcServer {
                 BTreeSet::new()
             };
         mesh.virtual_service_http_routes.retain_mut(|routes| {
+            let is_cross_namespace_gamma_producer = !request.service_waypoint_http_routes
+                && routes.namespace != namespace
+                && crate::modes::mesh::config::gamma_producer_binding_service_name(routes)
+                    .is_some();
+            let scope_allows_binding = if is_cross_namespace_gamma_producer {
+                Self::cross_namespace_route_target_allowed_by_scope(&routes.namespace, scope)
+            } else {
+                Self::namespace_allowed_by_scope(&routes.namespace, scope)
+            };
             let retained = visible_namespaces.contains(&routes.namespace)
-                && Self::namespace_allowed_by_scope(&routes.namespace, scope)
+                && scope_allows_binding
                 && (bearer_namespaces.is_none_or(|allowed| allowed.contains(&routes.namespace))
                     || (request.service_waypoint_http_routes
                         && service_waypoint_bound_namespaces.contains(&routes.namespace)))
@@ -1371,16 +1478,27 @@ impl CpGrpcServer {
         // the exact authorized target Service and its own-namespace workloads
         // cross this coarse filter so unrelated Services in the target
         // namespace never enter the filtered config.
-        let cross_namespace_destination_namespaces: BTreeSet<String> =
-            if request.node_waypoint_capture_scoping || request.service_waypoint_l7_termination {
-                mesh.virtual_service_http_routes
-                    .iter()
-                    .flat_map(|routes| routes.authorized_cross_namespace_targets.iter())
-                    .map(|target| target.namespace.clone())
-                    .collect()
-            } else {
-                BTreeSet::new()
-            };
+        let cross_namespace_destination_namespaces: BTreeSet<String> = if request
+            .node_waypoint_capture_scoping
+            || request.service_waypoint_l7_termination
+        {
+            mesh.virtual_service_http_routes
+                .iter()
+                .flat_map(|routes| {
+                    let producer_ns = (routes.namespace != namespace
+                        && crate::modes::mesh::config::gamma_producer_binding_service_name(routes)
+                            .is_some())
+                    .then(|| routes.namespace.clone());
+                    routes
+                        .authorized_cross_namespace_targets
+                        .iter()
+                        .map(|target| target.namespace.clone())
+                        .chain(producer_ns)
+                })
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         let service_waypoint_cross_namespace_targets: BTreeSet<(String, String)> =
             if request.service_waypoint_l7_termination {
                 mesh.virtual_service_http_routes

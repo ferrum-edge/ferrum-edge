@@ -38826,6 +38826,43 @@ async fn handle_proxy_request_inner(
         other => other,
     };
 
+    // Original-destination Service ClusterIP (IPv4 and IPv6) fallback for
+    // outbound mesh capture (issue #7538 F4): when `Host` is an IPv6 literal
+    // (`[fd00::20]:8080`) or a non-Service hostname (or matched only a
+    // hostless catch-all while `orig_dst` is a GAMMA-routed Service VIP),
+    // resolve via the prebuilt `(canonical_cluster_ip, service_port)` table.
+    let mut routed_by_vip = false;
+    let route_match = if service_waypoint_partition.is_none()
+        && !routed_by_direct_workload
+        && ctx.mesh_direction == Some(crate::modes::mesh::MeshTrafficDirection::Outbound)
+        && let Some(orig_dst) = ctx.orig_dst
+    {
+        match epoch.route_table.mesh_http_egress_by_vip_decision(orig_dst) {
+            Some(crate::router_cache::MeshHttpEgressByVipDecision::Route {
+                proxy,
+                service_port,
+                is_gamma,
+            }) if route_match.is_none()
+                || (*is_gamma
+                    && route_match
+                        .as_ref()
+                        .is_some_and(|rm| rm.proxy.hosts.is_empty())) =>
+            {
+                ctx.mesh_outbound_destination_authz_port = Some(*service_port);
+                routed_by_vip = true;
+                Some(crate::router_cache::RouteMatch {
+                    proxy: Arc::clone(proxy),
+                    path_params: Vec::new(),
+                    matched_prefix_len: 0,
+                })
+            }
+            _ => route_match,
+        }
+    } else {
+        route_match
+    };
+    let routed_by_direct_workload = routed_by_direct_workload || routed_by_vip;
+
     // Mesh outbound multi-port disambiguation: host routing picked the
     // service (the route tiers hold one representative per outbound service);
     // the captured original-destination port now picks the per-port sibling.

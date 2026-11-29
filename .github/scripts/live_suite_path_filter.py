@@ -66,6 +66,7 @@ MESH_E2E_SERVICE_WAYPOINT_CRD_FIXTURE_PATHS: frozenset[str] = frozenset(
         "tests/fixtures/k8s/istio_virtualservice_crd.yaml",
         "tests/fixtures/k8s/istio_authorizationpolicy_status_crd.yaml",
         "tests/fixtures/k8s/gateway_api_gateway_crd.yaml",
+        "tests/fixtures/k8s/gateway_api_httproute_crd.yaml",
         "tests/fixtures/k8s/gateway_api_referencegrant_crd.yaml",
     }
 )
@@ -1403,6 +1404,7 @@ def self_test() -> int:
         ("mesh-e2e-service-waypoint", ["tests/k8s/mesh_e2e_service_waypoint/manifests.yaml"], True),
         ("mesh-e2e-service-waypoint", [".github/workflows/mesh-e2e-service-waypoint-live.yml"], True),
         ("mesh-e2e-service-waypoint", ["tests/fixtures/k8s/gateway_api_gateway_crd.yaml"], True),
+        ("mesh-e2e-service-waypoint", ["tests/fixtures/k8s/gateway_api_httproute_crd.yaml"], True),
         ("mesh-e2e-service-waypoint", ["tests/fixtures/k8s/gateway_api_referencegrant_crd.yaml"], True),
         ("mesh-e2e-service-waypoint", ["tests/fixtures/k8s/istio_virtualservice_crd.yaml"], True),
         ("mesh-e2e-service-waypoint", ["tests/fixtures/k8s/istio_authorizationpolicy_status_crd.yaml"], True),

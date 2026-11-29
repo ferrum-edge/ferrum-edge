@@ -552,8 +552,9 @@ fn consumer_route_with_a_local_backend_is_namespace_local() {
 }
 
 /// Consumer routes need no ReferenceGrant for a cross-namespace backendRef
-/// (upstream GAMMA; the MESH-HTTP `MeshConsumerRoute` test relies on it). Cross-namespace
-/// GAMMA backends are unsupported in phase 1, so the route is accepted and `Pending`.
+/// (upstream GAMMA; the MESH-HTTP `MeshConsumerRoute` test relies on it).
+/// Phase 2 programs the route in the consumer namespace with its cross-namespace
+/// destination explicitly authorized on the mesh route binding.
 #[test]
 fn consumer_route_cross_namespace_backend_needs_no_reference_grant() {
     let route = http_route(
@@ -567,20 +568,68 @@ fn consumer_route_cross_namespace_backend_needs_no_reference_grant() {
     let mut objects = base_services();
     objects.push(route.clone());
     let translation = translate(&objects);
-    assert!(gamma_proxies(&translation.config).is_empty());
-    assert!(matches!(
+    let proxy = gamma_proxy(&translation.config);
+    assert_eq!(proxy.namespace, "clients");
+    assert_eq!(proxy.hosts[0], REVIEWS);
+    let binding = gamma_binding(&translation.config, "clients", "gamma_default_reviews")
+        .expect("consumer binding");
+    assert!(
+        binding.export_to.is_empty(),
+        "consumer route remains namespace-local"
+    );
+    assert!(
+        binding
+            .authorized_cross_namespace_targets
+            .iter()
+            .any(|target| target.namespace == "default" && target.service_name == "reviews"),
+        "cross-namespace consumer backend must be recorded in authorized_cross_namespace_targets: {:?}",
+        binding.authorized_cross_namespace_targets
+    );
+    assert_eq!(
         outcome(&translation, &route, PARENT),
-        Some(GammaParentOutcome::Pending { .. })
-    ));
+        Some(GammaParentOutcome::Programmed { producer: false })
+    );
     let parents = route_parents_status(&objects, "HTTPRoute", "reviews-consumer");
     let parent = mesh_parent(&parents);
     assert_condition(parent, "Accepted", "True", "Accepted");
     assert_condition(parent, "ResolvedRefs", "True", "ResolvedRefs");
-    assert_condition(parent, "Programmed", "False", "Pending");
+    assert_condition(parent, "Programmed", "True", "Programmed");
+}
+
+/// Port-scoped consumer routes program cleanly in Phase 2 (no longer blocked as
+/// `Pending` when referencing a cross-namespace Service parent with an explicit
+/// port).
+#[test]
+fn consumer_route_port_scoped_service_parent_is_programmed() {
+    let route = http_route(
+        "clients",
+        "reviews-consumer-port",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "namespace": "default", "port": 8080}],
+            "rules": [{"backendRefs": [{"name": "reviews", "namespace": "default", "port": 8080}]}]
+        }),
+    );
+    let mut objects = base_services();
+    objects.push(route.clone());
+    let translation = translate(&objects);
+    let proxy = gamma_proxy(&translation.config);
+    assert_eq!(proxy.namespace, "clients");
+    assert_eq!(proxy.listen_port, Some(8080));
+    assert_eq!(
+        outcome(&translation, &route, PARENT),
+        Some(GammaParentOutcome::Programmed { producer: false })
+    );
+    let parents = route_parents_status(&objects, "HTTPRoute", "reviews-consumer-port");
+    let parent = mesh_parent(&parents);
+    assert_condition(parent, "Accepted", "True", "Accepted");
+    assert_condition(parent, "ResolvedRefs", "True", "ResolvedRefs");
+    assert_condition(parent, "Programmed", "True", "Programmed");
 }
 
 /// A producer route redirects every client's traffic, so a backendRef into a
-/// third namespace needs that namespace's ReferenceGrant.
+/// third namespace needs that namespace's ReferenceGrant. Once granted, Phase 2
+/// programs the route with the third-namespace target recorded in
+/// `authorized_cross_namespace_targets`.
 #[test]
 fn producer_route_backend_in_another_namespace_needs_a_reference_grant() {
     let route = http_route(
@@ -620,18 +669,26 @@ fn producer_route_backend_in_another_namespace_needs_a_reference_grant() {
         }),
     ));
     let translation = translate(&objects);
-    assert!(gamma_proxies(&translation.config).is_empty());
-    assert!(matches!(
-        outcome(&translation, &route, PARENT),
-        Some(GammaParentOutcome::Pending { .. })
-    ));
-    let parents = route_parents_status(&objects, "HTTPRoute", "reviews-producer");
-    assert_condition(
-        mesh_parent(&parents),
-        "ResolvedRefs",
-        "True",
-        "ResolvedRefs",
+    let proxy = gamma_proxy(&translation.config);
+    assert_eq!(proxy.namespace, "default");
+    let binding = gamma_binding(&translation.config, "default", "gamma_default_reviews")
+        .expect("producer binding");
+    assert!(
+        binding
+            .authorized_cross_namespace_targets
+            .iter()
+            .any(|target| target.namespace == "clients" && target.service_name == "proxy"),
+        "ReferenceGrant-permitted backend must be recorded in authorized_cross_namespace_targets: {:?}",
+        binding.authorized_cross_namespace_targets
     );
+    assert_eq!(
+        outcome(&translation, &route, PARENT),
+        Some(GammaParentOutcome::Programmed { producer: true })
+    );
+    let parents = route_parents_status(&objects, "HTTPRoute", "reviews-producer");
+    let parent = mesh_parent(&parents);
+    assert_condition(parent, "ResolvedRefs", "True", "ResolvedRefs");
+    assert_condition(parent, "Programmed", "True", "Programmed");
 }
 
 /// A consumer route can never route to a Service the control plane does not

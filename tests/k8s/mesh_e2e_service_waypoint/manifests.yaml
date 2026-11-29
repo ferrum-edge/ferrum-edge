@@ -114,14 +114,14 @@ rules:
   - apiGroups: ["security.istio.io"]
     resources: ["authorizationpolicies/status"]
     verbs: ["get", "patch", "update"]
-  # Gateway API watch: the waypoint Gateway and the cross-namespace
-  # ReferenceGrant, plus the core Secret/ConfigMap watch the Gateway API
-  # controller runs per watched namespace.
+  # Gateway API watch: the waypoint Gateway, GAMMA HTTPRoute, and the
+  # cross-namespace ReferenceGrant, plus the core Secret/ConfigMap watch the
+  # Gateway API controller runs per watched namespace.
   - apiGroups: ["gateway.networking.k8s.io"]
-    resources: ["gateways", "referencegrants"]
+    resources: ["gateways", "httproutes", "referencegrants"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["gateway.networking.k8s.io"]
-    resources: ["gateways/status"]
+    resources: ["gateways/status", "httproutes/status"]
     verbs: ["get", "patch", "update"]
   - apiGroups: [""]
     resources: ["secrets", "configmaps"]
@@ -167,14 +167,14 @@ rules:
   - apiGroups: ["security.istio.io"]
     resources: ["authorizationpolicies/status"]
     verbs: ["get", "patch", "update"]
-  # Gateway API watch: the waypoint Gateway and the cross-namespace
-  # ReferenceGrant, plus the core Secret/ConfigMap watch the Gateway API
-  # controller runs per watched namespace.
+  # Gateway API watch: the waypoint Gateway, GAMMA HTTPRoute, and the
+  # cross-namespace ReferenceGrant, plus the core Secret/ConfigMap watch the
+  # Gateway API controller runs per watched namespace.
   - apiGroups: ["gateway.networking.k8s.io"]
-    resources: ["gateways", "referencegrants"]
+    resources: ["gateways", "httproutes", "referencegrants"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["gateway.networking.k8s.io"]
-    resources: ["gateways/status"]
+    resources: ["gateways/status", "httproutes/status"]
     verbs: ["get", "patch", "update"]
   - apiGroups: [""]
     resources: ["secrets", "configmaps"]

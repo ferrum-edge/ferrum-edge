@@ -206,13 +206,13 @@ fn gamma_routes_ride_the_sidecar_and_node_waypoint_slices_only() {
             slice_for(&config, &runtime_for_topology(topology))
                 .http_routes
                 .is_empty(),
-            "{topology:?} is not served GAMMA routes in this release"
+            "unbound {topology:?} is not served GAMMA routes"
         );
     }
 
-    // Even when the GAMMA parent and backend Services are explicitly bound to a
-    // ServiceWaypoint, the ServiceWaypoint projection must exclude GAMMA routes
-    // so they never enter L7 partitions or `virtual_service_route_count`.
+    // Phase 2 (#7538): when the GAMMA parent and backend Services are bound to
+    // a ServiceWaypoint, producer GAMMA routes project onto the ServiceWaypoint
+    // slice so L7 partitions serve them over HBONE.
     let mut bound_config = config;
     bound_config
         .mesh
@@ -242,10 +242,20 @@ fn gamma_routes_ride_the_sidecar_and_node_waypoint_slices_only() {
         !sw_slice.service_waypoint_bound_services.is_empty(),
         "ServiceWaypoint binding projected bound Services"
     );
-    assert!(
-        sw_slice.http_routes.is_empty(),
-        "bound ServiceWaypoint must exclude GAMMA routes from http_routes and attachments: {:?}",
+    let sw_proxy_ids = carried_ids(&sw_slice.http_routes.proxies);
+    assert_eq!(
+        sw_proxy_ids, proxy_ids,
+        "bound ServiceWaypoint must carry producer GAMMA routes: {:?}",
         sw_slice.http_routes
+    );
+    let sw_prepared = prepare_gateway_config_from_mesh_slice(&sw_slice, &sw_runtime)
+        .expect("bound ServiceWaypoint materializes producer GAMMA routes");
+    assert!(
+        sw_prepared
+            .proxies
+            .iter()
+            .any(|proxy| proxy.id == proxy_ids[0]),
+        "bound ServiceWaypoint must materialize producer GAMMA proxy"
     );
 }
 
@@ -278,17 +288,19 @@ fn a_gateway_listener_never_serves_a_gamma_route() {
     );
 }
 
-/// A consumer route whose backend is in another namespace is never carried in
-/// this release, to any namespace.
+/// Phase 2 (#7538): a cross-namespace consumer route rides ONLY to its own
+/// consumer namespace (authorizing the parent namespace's Service targets on
+/// the slice), never affects other namespaces, and is NEVER admitted onto a
+/// ServiceWaypoint (producer-only anti-hijack guard).
 #[test]
-fn a_cross_namespace_consumer_route_is_carried_nowhere() {
-    let config = translated_config(&[
+fn a_cross_namespace_consumer_route_rides_only_its_own_namespace_and_never_service_waypoint() {
+    let mut config = translated_config(&[
         k8s_service(DEFAULT_NAMESPACE, "reviews"),
         k8s_service(DEFAULT_NAMESPACE, "ratings"),
         gamma_route("clients", DEFAULT_NAMESPACE, DEFAULT_NAMESPACE),
     ]);
     let node_waypoint = runtime_for_topology(MeshTopology::NodeWaypoint);
-    for namespace in [DEFAULT_NAMESPACE, "clients", "other"] {
+    for namespace in [DEFAULT_NAMESPACE, "other"] {
         let request = MeshSliceRequest {
             namespace: namespace.to_string(),
             ..node_waypoint.mesh_slice_request()
@@ -300,6 +312,262 @@ fn a_cross_namespace_consumer_route_is_carried_nowhere() {
             "{namespace}: a consumer route never affects another namespace's traffic"
         );
     }
+
+    let mut clients_runtime = runtime_for_topology(MeshTopology::Sidecar);
+    clients_runtime.namespace = "clients".to_string();
+    let clients_slice = slice_for(&config, &clients_runtime);
+    let proxy_ids = carried_ids(&clients_slice.http_routes.proxies);
+    assert_eq!(
+        proxy_ids.len(),
+        1,
+        "consumer namespace receives its cross-namespace consumer GAMMA route: {proxy_ids:?}"
+    );
+    let prepared = prepare_gateway_config_from_mesh_slice(&clients_slice, &clients_runtime)
+        .expect("consumer cross-namespace GAMMA slice materializes cleanly");
+    assert!(
+        prepared
+            .proxies
+            .iter()
+            .any(|proxy| proxy.id == proxy_ids[0]),
+        "consumer GAMMA proxy materializes in consumer namespace"
+    );
+
+    // Binding `default/reviews` to a ServiceWaypoint must NEVER admit the
+    // consumer route from `clients` (neither in `default` nor in `clients`).
+    config.mesh.as_mut().expect("mesh").waypoint_bindings.push(
+        ferrum_edge::modes::mesh::config::MeshWaypointBinding {
+            name: "waypoint-sw".to_string(),
+            namespace: DEFAULT_NAMESPACE.to_string(),
+            waypoint_for: "service".to_string(),
+            gateway_class_name: None,
+            services: vec![
+                ferrum_edge::modes::mesh::config::MeshWaypointServiceRef {
+                    namespace: DEFAULT_NAMESPACE.to_string(),
+                    name: "reviews".to_string(),
+                },
+                ferrum_edge::modes::mesh::config::MeshWaypointServiceRef {
+                    namespace: DEFAULT_NAMESPACE.to_string(),
+                    name: "ratings".to_string(),
+                },
+            ],
+        },
+    );
+    for wp_ns in [DEFAULT_NAMESPACE, "clients"] {
+        let mut sw_runtime = runtime_for_topology(MeshTopology::ServiceWaypoint);
+        sw_runtime.namespace = wp_ns.to_string();
+        sw_runtime.waypoint_name = Some("waypoint-sw".to_string());
+        assert!(
+            slice_for(&config, &sw_runtime).http_routes.is_empty(),
+            "ServiceWaypoint in {wp_ns} must never admit a consumer GAMMA route"
+        );
+    }
+}
+
+/// Phase 2 (#7538): a producer GAMMA route in `default` projects to clients in
+/// `clients` (re-homing the slice to `clients` and authorizing `default`
+/// backends), obeys restrictive Sidecar egress, and yields to a `clients`
+/// consumer route per GEP-1294.
+#[test]
+fn producer_gamma_route_projects_cross_namespace_obeys_sidecar_and_yields_to_consumer_override() {
+    let config = producer_config();
+
+    // 1. Cross-namespace client in `clients` receives the producer GAMMA route
+    //    re-homed into `clients` and materializes it cleanly.
+    let mut clients_runtime = runtime_for_topology(MeshTopology::Sidecar);
+    clients_runtime.namespace = "clients".to_string();
+    let clients_slice = slice_for(&config, &clients_runtime);
+    let producer_ids = carried_ids(&clients_slice.http_routes.proxies);
+    assert_eq!(
+        producer_ids.len(),
+        1,
+        "cross-namespace client receives producer GAMMA route: {producer_ids:?}"
+    );
+    assert_eq!(
+        clients_slice.http_routes.proxies[0]
+            .get("namespace")
+            .and_then(Value::as_str),
+        Some("clients"),
+        "projected producer GAMMA route is re-homed to subscriber namespace"
+    );
+    let prepared = prepare_gateway_config_from_mesh_slice(&clients_slice, &clients_runtime)
+        .expect("re-homed cross-namespace producer GAMMA route materializes");
+    assert!(
+        prepared
+            .proxies
+            .iter()
+            .any(|proxy| proxy.id == producer_ids[0]),
+        "re-homed producer GAMMA proxy materializes for cross-namespace client"
+    );
+
+    // 2. Restrictive Sidecar in `clients` that does NOT import `default/reviews`
+    //    must not receive the producer GAMMA route.
+    let mut restricted = config.clone();
+    restricted.mesh.as_mut().expect("mesh").sidecars.push(
+        ferrum_edge::modes::mesh::config::MeshSidecar {
+            name: "clients-only".to_string(),
+            namespace: "clients".to_string(),
+            workload_selector: None,
+            egress: vec![ferrum_edge::modes::mesh::config::MeshSidecarEgress {
+                hosts: vec!["./*".to_string()],
+                port: None,
+            }],
+            ingress: Vec::new(),
+            ingress_declared: false,
+            outbound_traffic_policy: None,
+            egress_inherits_defaults: false,
+        },
+    );
+    let mut strict_clients_runtime = clients_runtime.clone();
+    strict_clients_runtime.sidecar_enforced = true;
+    assert!(
+        slice_for(&restricted, &strict_clients_runtime)
+            .http_routes
+            .is_empty(),
+        "strict Sidecar that does not import default/reviews must not receive its producer GAMMA route"
+    );
+
+    // 3. GEP-1294 consumer override: when `clients` defines a consumer route
+    //    for `default/reviews`, `clients` receives ONLY its consumer route
+    //    (targeting `clients/reviews-local`), while `default` still receives
+    //    its producer route.
+    let consumer_override = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "clients",
+        "reviews-consumer-override",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/override"}}],
+                "backendRefs": [{"name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080}]
+            }]
+        }),
+    );
+    let combined = translated_config(&[
+        k8s_service(DEFAULT_NAMESPACE, "reviews"),
+        k8s_service(DEFAULT_NAMESPACE, "ratings"),
+        gamma_route(DEFAULT_NAMESPACE, DEFAULT_NAMESPACE, DEFAULT_NAMESPACE),
+        consumer_override,
+    ]);
+    let clients_override_slice = slice_for(&combined, &clients_runtime);
+    assert_eq!(
+        clients_override_slice.http_routes.proxies.len(),
+        1,
+        "GEP-1294 consumer override must suppress the producer route in `clients`"
+    );
+    let clients_dispatch = clients_override_slice
+        .http_routes
+        .plugin_configs
+        .iter()
+        .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
+        .expect("consumer dispatch plugin");
+    assert!(
+        clients_dispatch.to_string().contains("/override"),
+        "consumer namespace must receive its own /override rule, got {clients_dispatch}"
+    );
+    assert!(
+        !clients_dispatch.to_string().contains("/api"),
+        "producer /api rule must be overridden in `clients`, got {clients_dispatch}"
+    );
+
+    let default_slice = slice_for(&combined, &runtime_for_topology(MeshTopology::Sidecar));
+    let default_dispatch = default_slice
+        .http_routes
+        .plugin_configs
+        .iter()
+        .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
+        .expect("producer dispatch plugin");
+    assert!(
+        default_dispatch.to_string().contains("/api"),
+        "producer namespace must retain its /api rule, got {default_dispatch}"
+    );
+}
+
+/// Phase 2 (#7538): a producer GAMMA route with a `ReferenceGrant` into a third
+/// namespace projects and materializes on both Sidecar and bound ServiceWaypoint
+/// slices, and passes through `cp_filter_config_to_mesh_request_for_test`.
+#[test]
+fn producer_gamma_route_with_reference_grant_projects_and_materializes_cross_namespace_target() {
+    let third_ns_route = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-to-clients-proxy",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "port": 8080}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/third-ns"}}],
+                "backendRefs": [{"name": "proxy", "namespace": "clients", "port": 8080}]
+            }]
+        }),
+    );
+    let grant = object(
+        "ReferenceGrant",
+        "gateway.networking.k8s.io/v1beta1",
+        "clients",
+        "allow-default-reviews",
+        json!({
+            "from": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": DEFAULT_NAMESPACE}],
+            "to": [{"group": "", "kind": "Service"}]
+        }),
+    );
+    let mut config = translated_config(&[
+        k8s_service(DEFAULT_NAMESPACE, "reviews"),
+        k8s_service("clients", "proxy"),
+        third_ns_route,
+        grant,
+    ]);
+    let proxy_wl = workload_for("proxy", "clients", [("app", "proxy")], ["10.0.1.20"]);
+    let mesh = config.mesh.as_mut().expect("mesh");
+    mesh.services
+        .push(service_for("proxy", "clients", &[&proxy_wl]));
+    mesh.workloads.push(proxy_wl);
+    mesh.waypoint_bindings
+        .push(ferrum_edge::modes::mesh::config::MeshWaypointBinding {
+            name: "waypoint-sw".to_string(),
+            namespace: DEFAULT_NAMESPACE.to_string(),
+            waypoint_for: "service".to_string(),
+            gateway_class_name: None,
+            services: vec![ferrum_edge::modes::mesh::config::MeshWaypointServiceRef {
+                namespace: DEFAULT_NAMESPACE.to_string(),
+                name: "reviews".to_string(),
+            }],
+        });
+    config.normalize_fields();
+    config.normalize_mesh_fields();
+
+    let sidecar_runtime = runtime_for_topology(MeshTopology::Sidecar);
+    let sidecar_req = sidecar_runtime.mesh_slice_request();
+    let sidecar_filtered = ferrum_edge::_test_support::cp_filter_config_to_mesh_request_for_test(
+        &config,
+        &sidecar_req,
+    );
+    let sidecar_slice = MeshSlice::from_gateway_config(&sidecar_filtered, sidecar_req);
+    assert_eq!(carried_ids(&sidecar_slice.http_routes.proxies).len(), 1);
+    let sidecar_prepared = prepare_gateway_config_from_mesh_slice(&sidecar_slice, &sidecar_runtime)
+        .expect("ReferenceGrant producer GAMMA route materializes on Sidecar");
+    assert!(
+        sidecar_prepared
+            .proxies
+            .iter()
+            .any(|p| p.id.starts_with("istio-vs-gamma_"))
+    );
+
+    let mut sw_runtime = runtime_for_topology(MeshTopology::ServiceWaypoint);
+    sw_runtime.waypoint_name = Some("waypoint-sw".to_string());
+    let sw_req = sw_runtime.mesh_slice_request();
+    let sw_filtered =
+        ferrum_edge::_test_support::cp_filter_config_to_mesh_request_for_test(&config, &sw_req);
+    let sw_slice = MeshSlice::from_gateway_config(&sw_filtered, sw_req);
+    assert_eq!(carried_ids(&sw_slice.http_routes.proxies).len(), 1);
+    let sw_prepared = prepare_gateway_config_from_mesh_slice(&sw_slice, &sw_runtime)
+        .expect("ReferenceGrant producer GAMMA route materializes on ServiceWaypoint");
+    assert!(
+        sw_prepared
+            .proxies
+            .iter()
+            .any(|p| p.id.starts_with("istio-vs-gamma_"))
+    );
 }
 
 #[test]

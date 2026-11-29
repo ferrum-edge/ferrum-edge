@@ -199,19 +199,22 @@ fn route_local_cors_is_refused_when_dispatch_requires_collapse() {
     );
 }
 
-fn translate(config: &mut GatewayConfig, objects: &[K8sObject]) {
+fn translate(config: &mut GatewayConfig, objects: &[K8sObject], extra_namespaces: &[String]) {
     if objects.is_empty() {
         return;
     }
-    let translated = translate_k8s_objects(
-        objects,
-        K8sTranslationOptions::new(
-            NAMESPACE.to_string(),
-            TrustDomain::new("cluster.local").expect("trust domain"),
-        ),
-    )
-    .expect("VirtualService translates")
-    .config;
+    let mut opts = K8sTranslationOptions::new(
+        NAMESPACE.to_string(),
+        TrustDomain::new("cluster.local").expect("trust domain"),
+    );
+    if !extra_namespaces.is_empty() {
+        let mut namespaces = vec![NAMESPACE.to_string()];
+        namespaces.extend(extra_namespaces.iter().cloned());
+        opts = opts.with_source_namespaces(namespaces);
+    }
+    let translated = translate_k8s_objects(objects, opts)
+        .expect("K8s mesh objects translate")
+        .config;
     config.proxies.extend(translated.proxies);
     config.upstreams.extend(translated.upstreams);
     config.plugin_configs.extend(translated.plugin_configs);
@@ -394,11 +397,20 @@ struct Scenario {
     /// A `trusted_hbone_assertors` value written onto the mesh-managed
     /// `mesh_authz` instance (object grants exist only on a plugin override).
     assertor_grants: Option<serde_json::Value>,
+    /// Additional namespaces exposed to `translate_k8s_objects` (e.g. for
+    /// cross-namespace GAMMA consumer or ReferenceGrant tests).
+    extra_source_namespaces: Vec<String>,
+    /// Optional IPv6 ClusterIP appended to `reviews` (dual-stack VIP tests).
+    reviews_ipv6_cluster_ip: Option<String>,
 }
 
 fn cp_config(backends: &Backends, scenario: &Scenario) -> GatewayConfig {
     let mut config = GatewayConfig::default();
-    translate(&mut config, &scenario.virtual_services);
+    translate(
+        &mut config,
+        &scenario.virtual_services,
+        &scenario.extra_source_namespaces,
+    );
     let split_stream_backend = !backends.tcp_echo.ip().is_loopback();
     let mut reviews = workload_for("reviews", NAMESPACE, [("app", "reviews")], []);
     reviews.addresses = vec![backends.reviews.ip().to_string()];
@@ -464,8 +476,12 @@ fn cp_config(backends: &Backends, scenario: &Scenario) -> GatewayConfig {
             backends.ratings.port(),
         ));
     }
+    let mut reviews_svc = mesh_service("reviews", REVIEWS_VIP, reviews_service_ports, &reviews);
+    if let Some(ipv6) = &scenario.reviews_ipv6_cluster_ip {
+        reviews_svc.cluster_ips.push(ipv6.clone());
+    }
     let mut services = vec![
-        mesh_service("reviews", REVIEWS_VIP, reviews_service_ports, &reviews),
+        reviews_svc,
         mesh_service("ratings", RATINGS_VIP, ratings_ports, &ratings),
     ];
     let mut bound = vec!["reviews".to_string()];
@@ -3697,6 +3713,306 @@ async fn inner_request_with_mismatched_uri_authority_port_is_refused_403() {
                 .requests_to(&waypoint.backends.ratings_log)
                 .is_empty(),
         "refused URI-authority-mismatch requests must never reach any backend"
+    );
+    waypoint.teardown().await;
+}
+
+fn k8s_object(
+    kind: &str,
+    api_version: &str,
+    namespace: &str,
+    name: &str,
+    spec: serde_json::Value,
+) -> K8sObject {
+    K8sObject {
+        api_version: api_version.to_string(),
+        kind: kind.to_string(),
+        metadata: K8sMetadata {
+            name: name.to_string(),
+            uid: format!("uid-{namespace}-{name}"),
+            namespace: namespace.to_string(),
+            generation: Some(1),
+            labels: Default::default(),
+            annotations: Default::default(),
+            creation_timestamp: Some("2024-01-01T00:00:00Z".to_string()),
+            deletion_timestamp: None,
+        },
+        spec,
+        status: serde_json::Value::Object(serde_json::Map::new()),
+    }
+}
+
+fn k8s_service_fixture(namespace: &str, name: &str, cluster_ip: &str) -> K8sObject {
+    k8s_object(
+        "Service",
+        "v1",
+        namespace,
+        name,
+        json!({
+            "selector": {"app": name},
+            "clusterIP": cluster_ip,
+            "ports": [{"name": "http", "port": SERVICE_PORT, "protocol": "TCP"}]
+        }),
+    )
+}
+
+/// GAMMA Phase 2 (issue #7538): a producer `HTTPRoute` with a `Service`
+/// `parentRef` runs end to end over a real HBONE `:15008` ServiceWaypoint
+/// tunnel — covering path+header dispatch, `RequestHeaderModifier`, weighted
+/// split, 404 on unmatched paths, per-branch `AuthorizationPolicy` deny, and
+/// dual-stack IPv6 ClusterIP literal `CONNECT` + inner `Host`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gamma_http_route_dispatches_headers_filters_split_404_authz_and_ipv6_cluster_ip_over_hbone()
+ {
+    const REVIEWS_IPV6: &str = "fd00:10:96::11";
+    let gamma_route = k8s_object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        NAMESPACE,
+        "reviews-gamma",
+        json!({
+            "parentRefs": [{
+                "group": "",
+                "kind": "Service",
+                "name": "reviews",
+                "port": SERVICE_PORT
+            }],
+            "rules": [
+                {
+                    "matches": [{
+                        "path": {"type": "PathPrefix", "value": "/canary"},
+                        "headers": [{"name": "x-gamma", "value": "v2"}]
+                    }],
+                    "filters": [{
+                        "type": "RequestHeaderModifier",
+                        "requestHeaderModifier": {
+                            "set": [{"name": "x-gamma-applied", "value": "yes"}]
+                        }
+                    }],
+                    "timeouts": {"request": "2s"},
+                    "backendRefs": [{"name": "ratings", "port": SERVICE_PORT}]
+                },
+                {
+                    "matches": [{"path": {"type": "PathPrefix", "value": "/split"}}],
+                    "backendRefs": [
+                        {"name": "reviews", "port": SERVICE_PORT, "weight": 50},
+                        {"name": "ratings", "port": SERVICE_PORT, "weight": 50}
+                    ]
+                },
+                {
+                    "matches": [{"path": {"type": "PathPrefix", "value": "/v1"}}],
+                    "backendRefs": [{"name": "reviews", "port": SERVICE_PORT}]
+                }
+            ]
+        }),
+    );
+
+    // Per-branch DENY policy attached to `ratings` on header `x-deny: true`.
+    let ratings_deny_policy = MeshPolicy {
+        name: "deny-ratings-header".to_string(),
+        namespace: NAMESPACE.to_string(),
+        action: PolicyAction::Deny,
+        scope: PolicyScope::Workload,
+        target_selector: None,
+        target_refs: vec![PolicyTargetAttachment {
+            group: String::new(),
+            kind: "Service".to_string(),
+            name: "ratings".to_string(),
+            namespace: None,
+        }],
+        rules: vec![MeshRule {
+            principals: Vec::new(),
+            not_principals: Vec::new(),
+            namespaces: Vec::new(),
+            not_namespaces: Vec::new(),
+            ip_blocks: Vec::new(),
+            not_ip_blocks: Vec::new(),
+            methods: Vec::new(),
+            not_methods: Vec::new(),
+            hosts: Vec::new(),
+            not_hosts: Vec::new(),
+            paths: Vec::new(),
+            not_paths: Vec::new(),
+            ports: Vec::new(),
+            not_ports: Vec::new(),
+            headers: vec![("x-deny".to_string(), vec!["true".to_string()])],
+            not_headers: Vec::new(),
+            jwt_principals: Vec::new(),
+            not_jwt_principals: Vec::new(),
+            claims: Vec::new(),
+            not_claims: Vec::new(),
+        }],
+        provider: None,
+    };
+
+    let scenario = Scenario {
+        virtual_services: vec![
+            k8s_service_fixture(NAMESPACE, "reviews", REVIEWS_VIP),
+            k8s_service_fixture(NAMESPACE, "ratings", RATINGS_VIP),
+            gamma_route,
+        ],
+        policies: vec![ratings_deny_policy],
+        reviews_ipv6_cluster_ip: Some(REVIEWS_IPV6.to_string()),
+        ..Scenario::default()
+    };
+
+    let mut waypoint = Waypoint::start(scenario).await;
+
+    // 1. Hostname CONNECT: /canary + x-gamma: v2 -> ratings with RequestHeaderModifier header.
+    let reviews_auth = format!("{}:{SERVICE_PORT}", host("reviews"));
+    let tunnel = waypoint.tunnel(&reviews_auth, &[]).await;
+    let mut h1 = inner_http1(tunnel).await;
+
+    let canary_req = Request::builder()
+        .method(Method::GET)
+        .uri("/canary")
+        .header("host", &reviews_auth)
+        .header("x-gamma", "v2")
+        .body(Empty::new())
+        .expect("canary request");
+    let canary_resp = send_h1(&mut h1, canary_req).await;
+    assert_eq!(canary_resp.status, StatusCode::OK);
+    assert_eq!(canary_resp.served_by(), "ratings");
+    assert!(
+        canary_resp
+            .body
+            .to_ascii_lowercase()
+            .contains("x-gamma-applied: yes"),
+        "RequestHeaderModifier must inject x-gamma-applied on GAMMA route: {}",
+        canary_resp.body
+    );
+
+    // 2. Per-branch AuthorizationPolicy denies ratings branch when x-deny: true,
+    //    while reviews branch (/v1 + x-deny: true) still succeeds.
+    let denied_req = Request::builder()
+        .method(Method::GET)
+        .uri("/canary")
+        .header("host", &reviews_auth)
+        .header("x-gamma", "v2")
+        .header("x-deny", "true")
+        .body(Empty::new())
+        .expect("denied canary request");
+    let denied_resp = send_h1(&mut h1, denied_req).await;
+    assert_eq!(
+        denied_resp.status,
+        StatusCode::FORBIDDEN,
+        "ratings-scoped DENY policy must block GAMMA canary branch"
+    );
+
+    let v1_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1")
+        .header("host", &reviews_auth)
+        .header("x-deny", "true")
+        .body(Empty::new())
+        .expect("v1 request");
+    let v1_resp = send_h1(&mut h1, v1_req).await;
+    assert_eq!(v1_resp.status, StatusCode::OK);
+    assert_eq!(v1_resp.served_by(), "reviews");
+
+    // 3. Unmatched path returns 404 (GAMMA reject_unmatched, never fail-open).
+    let unmatched_resp = send_h1(&mut h1, get("/unmatched", &reviews_auth)).await;
+    assert_eq!(
+        unmatched_resp.status,
+        StatusCode::NOT_FOUND,
+        "unmatched GAMMA path must return 404"
+    );
+
+    // 4. Weighted split (/split 50/50) hits both reviews and ratings.
+    let mut saw_reviews = false;
+    let mut saw_ratings = false;
+    for _ in 0..40 {
+        let resp = send_h1(&mut h1, get("/split", &reviews_auth)).await;
+        assert_eq!(resp.status, StatusCode::OK);
+        match resp.served_by() {
+            "reviews" => saw_reviews = true,
+            "ratings" => saw_ratings = true,
+            other => panic!("unexpected backend marker {other}"),
+        }
+        if saw_reviews && saw_ratings {
+            break;
+        }
+    }
+    assert!(
+        saw_reviews && saw_ratings,
+        "50/50 GAMMA weighted split must dispatch to both reviews and ratings"
+    );
+
+    // 5. IPv6 ClusterIP literal CONNECT + inner Host routes through the same GAMMA partition.
+    let ipv6_auth = format!("[{REVIEWS_IPV6}]:{SERVICE_PORT}");
+    let ipv6_tunnel = waypoint.tunnel(&ipv6_auth, &[]).await;
+    let mut ipv6_h1 = inner_http1(ipv6_tunnel).await;
+    let ipv6_canary = Request::builder()
+        .method(Method::GET)
+        .uri("/canary")
+        .header("host", &ipv6_auth)
+        .header("x-gamma", "v2")
+        .body(Empty::new())
+        .expect("ipv6 canary request");
+    let ipv6_resp = send_h1(&mut ipv6_h1, ipv6_canary).await;
+    assert_eq!(ipv6_resp.status, StatusCode::OK);
+    assert_eq!(
+        ipv6_resp.served_by(),
+        "ratings",
+        "IPv6 ClusterIP literal must dispatch through the bound Service's GAMMA route"
+    );
+
+    waypoint.teardown().await;
+}
+
+/// GAMMA Phase 2 anti-hijack (issue #7538): a consumer `HTTPRoute` in another
+/// namespace (`clients`) referencing `default/reviews` must NEVER be admitted
+/// onto `default`'s ServiceWaypoint — traffic through the ServiceWaypoint still
+/// reaches `reviews`, never the consumer's target (`ratings`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gamma_consumer_http_route_is_never_admitted_onto_service_waypoint_over_hbone() {
+    let consumer_route = k8s_object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "clients",
+        "clients-hijack-attempt",
+        json!({
+            "parentRefs": [{
+                "group": "",
+                "kind": "Service",
+                "name": "reviews",
+                "namespace": NAMESPACE,
+                "port": SERVICE_PORT
+            }],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/"}}],
+                "backendRefs": [{"name": "ratings", "namespace": NAMESPACE, "port": SERVICE_PORT}]
+            }]
+        }),
+    );
+
+    let scenario = Scenario {
+        virtual_services: vec![
+            k8s_service_fixture(NAMESPACE, "reviews", REVIEWS_VIP),
+            k8s_service_fixture(NAMESPACE, "ratings", RATINGS_VIP),
+            consumer_route,
+        ],
+        extra_source_namespaces: vec!["clients".to_string()],
+        ..Scenario::default()
+    };
+
+    let mut waypoint = Waypoint::start(scenario).await;
+    let reviews_auth = format!("{}:{SERVICE_PORT}", host("reviews"));
+    let tunnel = waypoint.tunnel(&reviews_auth, &[]).await;
+    let mut h1 = inner_http1(tunnel).await;
+    let resp = send_h1(&mut h1, get("/check", &reviews_auth)).await;
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(
+        resp.served_by(),
+        "reviews",
+        "consumer GAMMA route from `clients` must never hijack ServiceWaypoint traffic for default/reviews"
+    );
+    assert!(
+        waypoint
+            .backends
+            .requests_to(&waypoint.backends.ratings_log)
+            .is_empty(),
+        "consumer route target `ratings` must receive zero traffic"
     );
     waypoint.teardown().await;
 }

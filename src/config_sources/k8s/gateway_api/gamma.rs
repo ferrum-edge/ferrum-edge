@@ -72,7 +72,8 @@ use crate::config_sources::k8s::{
     upstream_for_route,
 };
 use crate::modes::mesh::config::{
-    MeshVirtualServiceHttpRoutes, virtual_service_http_routes_exported_to_namespace,
+    MeshVirtualServiceHttpRoutes, MeshWaypointServiceRef,
+    virtual_service_http_routes_exported_to_namespace,
 };
 use crate::time_compat::UtcTimestamp;
 
@@ -97,19 +98,18 @@ use super::{
 /// Readable prefix of a group's one route proxy (inside
 /// [`crate::modes::mesh::config::GAMMA_HTTP_ROUTE_PROXY_ID_PREFIX`]).
 const GAMMA_SERVICE_PROXY_READABLE_PREFIX: &str = "istio-vs-gamma_service";
-/// Prefix of the `mesh.virtual_service_http_routes` binding name a GAMMA route
-/// group writes (`gamma_<service namespace>_<service>`). Kubernetes names never
-/// contain `_`, so it never collides with a VirtualService binding.
-pub(crate) const GAMMA_ROUTE_BINDING_NAME_PREFIX: &str = "gamma_";
-use crate::modes::mesh::config::{GAMMA_NO_FORWARD_HOST, GAMMA_ROUTE_UPSTREAM_ID_PREFIX};
+use crate::modes::mesh::config::{
+    GAMMA_NO_FORWARD_HOST, GAMMA_ROUTE_BINDING_NAME_PREFIX, GAMMA_ROUTE_UPSTREAM_ID_PREFIX,
+};
 /// Internal path-precedence metadata on a GAMMA dispatch rule; stripped before
 /// the rule leaves translation.
 const GAMMA_PATH_PRECEDENCE_KEY: &str = "_ferrum_gamma_path_precedence";
 
 /// Where a programmed GAMMA route is applied in this release, for status.
-pub(crate) const GAMMA_ROUTE_PROGRAMMED_SCOPE_NOTE: &str = "applied by Sidecar and NodeWaypoint \
-     mesh data planes to clients in the route's namespace; ServiceWaypoint data planes and \
-     clients in other namespaces are not served yet (issue #7538)";
+pub(crate) const GAMMA_ROUTE_PROGRAMMED_SCOPE_NOTE: &str = "applied by Sidecar, NodeWaypoint, \
+     and bound ServiceWaypoint mesh data planes (producer routes apply across namespaces where \
+     visible and not overridden by a consumer route; consumer routes apply to clients in the \
+     route's namespace)";
 
 /// Whether `id` is a GAMMA route proxy id.
 pub(crate) fn is_gamma_route_proxy_id(id: &str) -> bool {
@@ -185,6 +185,10 @@ struct GammaRouteResources {
     /// [`GAMMA_PATH_PRECEDENCE_KEY`]).
     rules: Vec<Value>,
     upstreams: Vec<Upstream>,
+    /// Cross-namespace `(namespace, service_name)` targets authorized by this
+    /// route (ReferenceGrant-checked for producer routes; GEP-1294 consumer
+    /// routes require no ReferenceGrant).
+    cross_namespace_targets: BTreeSet<(String, String)>,
     blocked: Option<GammaParentOutcome>,
 }
 
@@ -818,12 +822,10 @@ fn gamma_route_backends(
             invalid_weight = invalid_weight.saturating_add(weight);
             continue;
         }
-        if backend_namespace != object.metadata.namespace && resources.blocked.is_none() {
-            resources.blocked = Some(GammaParentOutcome::Pending {
-                message: "a backendRef names a Service in another namespace; cross-namespace \
-                          GAMMA backends are unsupported in phase 1, so this route is not carried"
-                    .to_string(),
-            });
+        if backend_namespace != object.metadata.namespace {
+            resources
+                .cross_namespace_targets
+                .insert((backend_namespace.clone(), backend_name.to_string()));
         }
         valid_weight = valid_weight.saturating_add(weight);
         backends.push(RouteBackend {
@@ -1010,6 +1012,7 @@ fn finalize_group(
     };
     let mut rules: Vec<Value> = Vec::new();
     let mut upstreams: Vec<Upstream> = Vec::new();
+    let mut cross_namespace_targets: BTreeSet<(String, String)> = BTreeSet::new();
     let mut programmed: Vec<(GammaStagedRoute, Vec<GammaParent>)> = Vec::new();
     let mut covered: Option<BTreeSet<u16>> = Some(BTreeSet::new());
     for mut route in eligible {
@@ -1063,6 +1066,7 @@ fn finalize_group(
         };
         rules.extend(resources.rules);
         upstreams.extend(resources.upstreams);
+        cross_namespace_targets.extend(resources.cross_namespace_targets);
         programmed.push((route, serving_parents));
     }
     if programmed.is_empty() {
@@ -1081,25 +1085,16 @@ fn finalize_group(
     };
 
     // HTTP-family ports no attached route covers keep plain Service routing:
-    // they pass through to the Service on that port.
+    // they pass through to the Service on that port. For a port-scoped
+    // consumer route, the parent Service lives in another namespace, so add it
+    // to `authorized_cross_namespace_targets` so the pass-through legs ride
+    // `#7499`'s cross-namespace transport on Sidecar/NodeWaypoint.
     let uncovered: Vec<u16> = match covered.as_ref() {
         Some(covered) => http_ports.difference(covered).copied().collect(),
         None => Vec::new(),
     };
     if !uncovered.is_empty() && !producer {
-        // The pass-through destination is the parent Service, in another
-        // namespace, which mesh data planes do not carry yet.
-        record_serving_parents(
-            acc,
-            &programmed,
-            GammaParentOutcome::Pending {
-                message: "a port-scoped consumer route passes the Service's other ports through \
-                          to the Service in another namespace; cross-namespace GAMMA backends are \
-                          unsupported in phase 1, so this route is not carried"
-                    .to_string(),
-            },
-        );
-        return;
+        cross_namespace_targets.insert((service_namespace.to_string(), service_name.to_string()));
     }
 
     // Never take over a `/` slot another source serves for one of the hosts.
@@ -1204,7 +1199,10 @@ fn finalize_group(
                 Vec::new()
             },
             proxy_ids: vec![proxy_id],
-            authorized_cross_namespace_targets: Vec::new(),
+            authorized_cross_namespace_targets: cross_namespace_targets
+                .into_iter()
+                .map(|(namespace, name)| MeshWaypointServiceRef { namespace, name })
+                .collect(),
         });
     record_serving_parents(
         acc,

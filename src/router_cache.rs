@@ -410,6 +410,13 @@ pub(crate) struct HostRouteTable {
     /// attributed to an arbitrary service by its Host header.
     mesh_http_egress_by_workload:
         HashMap<(std::net::IpAddr, u16), MeshHttpEgressByWorkloadDecision>,
+    /// Original-destination Service ClusterIP (IPv4 and IPv6) HTTP-family mesh
+    /// egress lookup (issue #7538 F4): `(canonical_cluster_ip, service_port)` →
+    /// carried GAMMA route (if attached) or materialized outbound Service route.
+    /// Consulted on outbound mesh capture when `Host` is an IPv6/IPv4 literal
+    /// or non-Service hostname so GAMMA routes attached to a Service frontend
+    /// apply regardless of `Host` spelling. Duplicate claims fail closed.
+    mesh_http_egress_by_vip: HashMap<(std::net::IpAddr, u16), MeshHttpEgressByVipDecision>,
     /// Local Sidecar raw-TCP inbound lookup: captured original-destination app
     /// port → loopback relay entry. Consulted by the inbound accept loop before
     /// Hyper parses the connection, so Redis/MySQL/etc. bytes never enter the
@@ -731,6 +738,18 @@ pub(crate) enum MeshHttpEgressByWorkloadDecision {
         service_port: u16,
     },
     CloseNotRoutable,
+}
+
+/// Original-destination Service ClusterIP HTTP-family egress decision
+/// (issue #7538 F4).
+#[derive(Clone)]
+pub(crate) enum MeshHttpEgressByVipDecision {
+    Route {
+        proxy: Arc<Proxy>,
+        service_port: u16,
+        is_gamma: bool,
+    },
+    Ambiguous,
 }
 
 /// Per-service group of mesh outbound per-port sibling routes
@@ -1088,6 +1107,19 @@ impl HostRouteTable {
             return None;
         }
         self.mesh_http_egress_by_workload
+            .get(&(orig_dst.ip().to_canonical(), orig_dst.port()))
+    }
+
+    /// Original-destination Service ClusterIP (IPv4 and IPv6) HTTP-family
+    /// egress lookup for captured outbound mesh requests (issue #7538 F4).
+    pub(crate) fn mesh_http_egress_by_vip_decision(
+        &self,
+        orig_dst: std::net::SocketAddr,
+    ) -> Option<&MeshHttpEgressByVipDecision> {
+        if self.mesh_http_egress_by_vip.is_empty() {
+            return None;
+        }
+        self.mesh_http_egress_by_vip
             .get(&(orig_dst.ip().to_canonical(), orig_dst.port()))
     }
 
@@ -3012,6 +3044,132 @@ impl RouterCache {
             }
         }
 
+        // ── Original-destination Service ClusterIP HTTP-family egress ─────
+        // Maps `(canonical_cluster_ip, service_port)` (both IPv4 and IPv6) to
+        // a Service's carried GAMMA route (if attached) or its materialized
+        // outbound HTTP Service proxy so outbound capture routes IPv6 cluster
+        // IP dials and non-Service `Host` headers to the dialed Service's
+        // frontend route (issue #7538 F4). Collisions between distinct proxies
+        // become `Ambiguous` (fail closed).
+        let mut mesh_http_egress_by_vip: HashMap<
+            (std::net::IpAddr, u16),
+            MeshHttpEgressByVipDecision,
+        > = HashMap::new();
+        if let Some(mesh) = config.mesh.as_deref() {
+            let gamma_proxies: Vec<Arc<Proxy>> = config
+                .proxies
+                .iter()
+                .filter(|p| {
+                    !p.dispatch_kind.is_stream()
+                        && crate::modes::mesh::config::is_gamma_http_route_proxy_id(&p.id)
+                })
+                .map(|p| Arc::new(p.clone()))
+                .collect();
+            let mut outbound_http_proxies: HashMap<(&str, &str), Arc<Proxy>> = HashMap::new();
+            for proxy in config.proxies.iter().filter(|p| {
+                !p.dispatch_kind.is_stream()
+                    && crate::modes::mesh::is_mesh_outbound_route_id(&p.id)
+                    && !crate::modes::mesh::is_mesh_outbound_http_bywl_route_id(&p.id)
+            }) {
+                outbound_http_proxies.insert(
+                    (proxy.namespace.as_str(), proxy.id.as_str()),
+                    Arc::new(proxy.clone()),
+                );
+            }
+            for service in &mesh.services {
+                if service.cluster_ips.is_empty() {
+                    continue;
+                }
+                let http_ports = crate::modes::mesh::service_http_family_ports(service);
+                if http_ports.is_empty() {
+                    continue;
+                }
+                let svc_host_base =
+                    format!("{}.{}.svc", service.name, service.namespace).to_ascii_lowercase();
+                let svc_host_prefix = format!("{svc_host_base}.");
+                let gamma_match = gamma_proxies.iter().find(|proxy| {
+                    proxy.hosts.iter().any(|host| {
+                        let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+                        normalized == svc_host_base || normalized.starts_with(&svc_host_prefix)
+                    })
+                });
+                let canonical_vips: Vec<std::net::IpAddr> = service
+                    .cluster_ips
+                    .iter()
+                    .filter_map(|raw| {
+                        raw.trim()
+                            .parse::<std::net::IpAddr>()
+                            .ok()
+                            .map(std::net::IpAddr::to_canonical)
+                    })
+                    .collect();
+                if canonical_vips.is_empty() {
+                    continue;
+                }
+                for sp in http_ports {
+                    let decision = if let Some(gamma_proxy) = gamma_match {
+                        Some(MeshHttpEgressByVipDecision::Route {
+                            proxy: Arc::clone(gamma_proxy),
+                            service_port: sp.port,
+                            is_gamma: true,
+                        })
+                    } else {
+                        let outbound_id = crate::modes::mesh::mesh_outbound_proxy_id(
+                            &service.namespace,
+                            &service.name,
+                            sp.port,
+                        );
+                        outbound_http_proxies
+                            .get(&(service.namespace.as_str(), outbound_id.as_str()))
+                            .map(|proxy| MeshHttpEgressByVipDecision::Route {
+                                proxy: Arc::clone(proxy),
+                                service_port: sp.port,
+                                is_gamma: false,
+                            })
+                    };
+                    let Some(decision) = decision else {
+                        continue;
+                    };
+                    for &vip in &canonical_vips {
+                        let key = (vip, sp.port);
+                        match mesh_http_egress_by_vip.entry(key) {
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                entry.insert(decision.clone());
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                                let collision = match (entry.get(), &decision) {
+                                    (
+                                        MeshHttpEgressByVipDecision::Route {
+                                            proxy: existing_proxy,
+                                            service_port: existing_port,
+                                            ..
+                                        },
+                                        MeshHttpEgressByVipDecision::Route {
+                                            proxy: new_proxy,
+                                            service_port: new_port,
+                                            ..
+                                        },
+                                    ) => {
+                                        existing_proxy.namespace != new_proxy.namespace
+                                            || existing_proxy.id != new_proxy.id
+                                            || existing_port != new_port
+                                    }
+                                    (
+                                        MeshHttpEgressByVipDecision::Ambiguous,
+                                        MeshHttpEgressByVipDecision::Ambiguous,
+                                    ) => false,
+                                    _ => true,
+                                };
+                                if collision {
+                                    entry.insert(MeshHttpEgressByVipDecision::Ambiguous);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // ── Local raw-TCP Sidecar inbound lookup ──────────────────────────
         // Forward-derived during mesh preparation from the same local
         // workload/service view that HTTP inbound materialization consumes.
@@ -3447,6 +3605,7 @@ impl RouterCache {
             mesh_tcp_egress,
             mesh_tcp_egress_by_workload,
             mesh_http_egress_by_workload,
+            mesh_http_egress_by_vip,
             mesh_tcp_inbound,
             mesh_udp_egress,
             service_waypoint_l7: Arc::new(
@@ -7609,5 +7768,99 @@ mod tests {
                 .is_none(),
             "cache hit must fail closed against the current refused-port snapshot"
         );
+    }
+
+    #[test]
+    fn mesh_http_egress_by_vip_prefers_gamma_route_for_ipv4_ipv6_and_fails_closed_on_collision() {
+        use crate::modes::mesh::config::{
+            AppProtocol, MeshConfig, MeshService, ServicePort, ServiceTargetPort,
+        };
+
+        let make_service = |name: &str, ips: &[&str], port: u16| MeshService {
+            name: name.to_string(),
+            namespace: "default".to_string(),
+            cluster_ips: ips.iter().map(|ip| (*ip).to_string()).collect(),
+            ports: vec![ServicePort {
+                name: Some("http".to_string()),
+                port,
+                protocol: AppProtocol::Http,
+                target_port: Some(ServiceTargetPort::Number(port)),
+            }],
+            workloads: Vec::new(),
+            protocol_overrides: HashMap::new(),
+            uid: None,
+            allow_path_parameters: false,
+        };
+
+        let plain_id = crate::modes::mesh::mesh_outbound_proxy_id("default", "reviews", 8080);
+        let mut plain_proxy = minimal_default_mesh_proxy_for_routing(&plain_id, "/");
+        plain_proxy.hosts = vec!["reviews.default.svc.cluster.local".to_string()];
+        plain_proxy.listen_port = Some(8080);
+
+        let gamma_id = "istio-vs-gamma_service-default-reviews-8080".to_string();
+        let mut gamma_proxy = minimal_default_mesh_proxy_for_routing(&gamma_id, "/");
+        gamma_proxy.hosts = vec!["reviews.default.svc.cluster.local".to_string()];
+        gamma_proxy.listen_port = Some(8080);
+
+        let config = GatewayConfig {
+            proxies: vec![plain_proxy, gamma_proxy],
+            mesh: Some(Box::new(MeshConfig {
+                services: vec![make_service(
+                    "reviews",
+                    &["10.96.0.20", "fd00:10:96::20"],
+                    8080,
+                )],
+                ..MeshConfig::default()
+            })),
+            ..GatewayConfig::default()
+        };
+        let cache = RouterCache::new(&config, 100);
+        let table = cache.route_table_for_tests();
+
+        // IPv4, IPv6, and IPv4-mapped IPv6 ClusterIPs all resolve to the carried
+        // GAMMA route rather than falling through to the plain outbound Service proxy.
+        for dst in [
+            "10.96.0.20:8080",
+            "[fd00:10:96::20]:8080",
+            "[::ffff:10.96.0.20]:8080",
+        ] {
+            match table.mesh_http_egress_by_vip_decision(dst.parse().unwrap()) {
+                Some(MeshHttpEgressByVipDecision::Route(route)) => {
+                    assert_eq!(
+                        route.proxy.id, gamma_id,
+                        "dst {dst} must select GAMMA proxy"
+                    );
+                }
+                other => panic!("expected GAMMA VIP route for {dst}, got {other:?}"),
+            }
+        }
+        assert!(
+            table
+                .mesh_http_egress_by_vip_decision("10.96.0.20:9090".parse().unwrap())
+                .is_none(),
+            "unbound port must not match"
+        );
+
+        // Two Services sharing the same ClusterIP:port fail closed as Ambiguous.
+        let mut ratings_proxy = minimal_default_mesh_proxy_for_routing(
+            &crate::modes::mesh::mesh_outbound_proxy_id("default", "ratings", 8080),
+            "/",
+        );
+        ratings_proxy.hosts = vec!["ratings.default.svc.cluster.local".to_string()];
+        ratings_proxy.listen_port = Some(8080);
+        let mut collision_config = config;
+        collision_config.proxies.push(ratings_proxy);
+        collision_config
+            .mesh
+            .as_mut()
+            .expect("mesh")
+            .services
+            .push(make_service("ratings", &["10.96.0.20"], 8080));
+        let collision_cache = RouterCache::new(&collision_config, 100);
+        let collision_table = collision_cache.route_table_for_tests();
+        assert!(matches!(
+            collision_table.mesh_http_egress_by_vip_decision("10.96.0.20:8080".parse().unwrap()),
+            Some(MeshHttpEgressByVipDecision::Ambiguous)
+        ));
     }
 }
