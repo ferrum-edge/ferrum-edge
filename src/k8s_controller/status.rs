@@ -3790,20 +3790,41 @@ fn gamma_service_parent_status(
         ),
         Ok(translation) => match translation.gamma_route_parents.get(&key) {
             Some(GammaParentOutcome::Programmed { producer }) => {
-                let (role, scope_note) = if *producer {
-                    ("producer", GAMMA_PRODUCER_ROUTE_PROGRAMMED_SCOPE_NOTE)
+                if *producer
+                    && let Some(vs_ref) = translation.gamma_route_waypoint_conflicts.get(&key)
+                {
+                    (
+                        true,
+                        "Accepted".to_string(),
+                        "Ferrum accepted this producer route for the mesh".to_string(),
+                        true,
+                        "Programmed".to_string(),
+                        format!(
+                            "Ferrum programmed this producer route for Sidecar and NodeWaypoint; \
+                             on bound ServiceWaypoint it is superseded by VirtualService {vs_ref} \
+                             whenever that VirtualService is admitted and bound"
+                        ),
+                        Some(format!(
+                            "superseded on bound ServiceWaypoint by VirtualService {vs_ref} \
+                             (still applied on Sidecar and NodeWaypoint)"
+                        )),
+                    )
                 } else {
-                    ("consumer", GAMMA_CONSUMER_ROUTE_PROGRAMMED_SCOPE_NOTE)
-                };
-                (
-                    true,
-                    "Accepted".to_string(),
-                    format!("Ferrum accepted this {role} route for the mesh"),
-                    true,
-                    "Programmed".to_string(),
-                    format!("Ferrum programmed this {role} route: {scope_note}"),
-                    None,
-                )
+                    let (role, scope_note) = if *producer {
+                        ("producer", GAMMA_PRODUCER_ROUTE_PROGRAMMED_SCOPE_NOTE)
+                    } else {
+                        ("consumer", GAMMA_CONSUMER_ROUTE_PROGRAMMED_SCOPE_NOTE)
+                    };
+                    (
+                        true,
+                        "Accepted".to_string(),
+                        format!("Ferrum accepted this {role} route for the mesh"),
+                        true,
+                        "Programmed".to_string(),
+                        format!("Ferrum programmed this {role} route: {scope_note}"),
+                        None,
+                    )
+                }
             }
             Some(GammaParentOutcome::NoRules) => (
                 true,

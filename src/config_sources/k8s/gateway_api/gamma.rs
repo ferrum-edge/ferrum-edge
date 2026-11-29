@@ -922,6 +922,70 @@ fn virtual_service_service_claims(
     claims
 }
 
+/// `(Service namespace, Service name)` → `"{vs_namespace}/{vs_name}"` for any
+/// cross-namespace ServiceWaypoint VirtualService exported to that Service's
+/// namespace (issue #7538). Recorded as a waypoint-specific conflict on the
+/// producer GAMMA route's status without discarding the GAMMA route (which
+/// still serves on Sidecar, NodeWaypoint, and any waypoint where the
+/// VirtualService is not admitted or its backend is unavailable).
+fn waypoint_virtual_service_conflicts(acc: &K8sAccumulator) -> HashMap<(String, String), String> {
+    let proxies: HashMap<(&str, &str), &Proxy> = acc
+        .config
+        .proxies
+        .iter()
+        .map(|proxy| ((proxy.namespace.as_str(), proxy.id.as_str()), proxy))
+        .collect();
+    let cluster_domain = acc
+        .options
+        .cluster_domain
+        .trim()
+        .trim_matches('.')
+        .to_ascii_lowercase();
+    let mut conflicts = HashMap::new();
+    for binding in &acc.mesh.virtual_service_http_routes {
+        if binding.name.starts_with(GAMMA_ROUTE_BINDING_NAME_PREFIX) {
+            continue;
+        }
+        for id in &binding.proxy_ids {
+            let Some(proxy) = proxies.get(&(binding.namespace.as_str(), id.as_str())) else {
+                continue;
+            };
+            for host in &proxy.hosts {
+                let host = host.trim().to_ascii_lowercase();
+                if host.contains('*') {
+                    continue;
+                }
+                let Some((service, namespace)) =
+                    crate::config_sources::k8s::istio::service_host_components(
+                        &host,
+                        &binding.namespace,
+                        &cluster_domain,
+                    )
+                else {
+                    continue;
+                };
+                if binding.namespace != namespace
+                    && virtual_service_http_routes_exported_to_namespace(binding, namespace)
+                    && acc.mesh.waypoint_bindings.iter().any(|wb| {
+                        wb.namespace == binding.namespace
+                            && (wb.waypoint_for.eq_ignore_ascii_case("service")
+                                || wb.waypoint_for.eq_ignore_ascii_case("all"))
+                            && wb
+                                .services
+                                .iter()
+                                .any(|svc| svc.namespace == namespace && svc.name == service)
+                    })
+                {
+                    conflicts
+                        .entry((namespace.to_string(), service.to_string()))
+                        .or_insert_with(|| format!("{}/{}", binding.namespace, binding.name));
+                }
+            }
+        }
+    }
+    conflicts
+}
+
 /// Snapshot-wide pass, run after every object translated: apply GAMMA
 /// precedence per `(route namespace, Service)` group, materialize each group's
 /// route, write the mesh bindings and record every parent's outcome.
@@ -931,6 +995,7 @@ pub(super) fn finalize(acc: &mut K8sAccumulator) {
         return;
     }
     let virtual_service_claims = virtual_service_service_claims(acc);
+    let waypoint_conflicts = waypoint_virtual_service_conflicts(acc);
     let mut groups: BTreeMap<(String, String, String), Vec<GammaStagedRoute>> = BTreeMap::new();
     for route in staged {
         groups
@@ -948,7 +1013,22 @@ pub(super) fn finalize(acc: &mut K8sAccumulator) {
                 .then_with(|| left.route.cmp(&right.route))
         });
         let virtual_service = virtual_service_claims.get(&group).cloned();
-        finalize_group(acc, &group.0, &group.1, &group.2, routes, virtual_service);
+        let waypoint_conflict = if group.0 == group.1 {
+            waypoint_conflicts
+                .get(&(group.1.clone(), group.2.clone()))
+                .cloned()
+        } else {
+            None
+        };
+        finalize_group(
+            acc,
+            &group.0,
+            &group.1,
+            &group.2,
+            routes,
+            virtual_service,
+            waypoint_conflict,
+        );
     }
 }
 
@@ -977,6 +1057,7 @@ fn finalize_group(
     service_name: &str,
     routes: Vec<GammaStagedRoute>,
     virtual_service: Option<(String, String)>,
+    waypoint_conflict: Option<String>,
 ) {
     if let Some((vs_namespace, vs_name)) = virtual_service {
         let outcome = GammaParentOutcome::Conflicted {
@@ -1220,6 +1301,19 @@ fn finalize_group(
         &programmed,
         GammaParentOutcome::Programmed { producer },
     );
+    if producer && let Some(vs_ref) = waypoint_conflict {
+        for (route, parents) in &programmed {
+            for parent in parents {
+                acc.gamma_route_waypoint_conflicts.insert(
+                    GammaParentKey {
+                        route: route.route.clone(),
+                        parent_ref: parent.key.clone(),
+                    },
+                    vs_ref.clone(),
+                );
+            }
+        }
+    }
 }
 
 /// Order a group's rules by Gateway API precedence across every attached

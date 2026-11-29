@@ -6913,6 +6913,48 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
             (unrepresentable_splits + oversized_weighted_routes) as u64,
         );
     }
+    if !service_waypoint {
+        // Issue #7538: on Sidecar and NodeWaypoint, VirtualService-over-GAMMA
+        // precedence for cross-namespace producer GAMMA routes is enforced
+        // AFTER backend binding so a client-local VirtualService whose backend
+        // has zero endpoints (already in `dropped`) never suppresses a healthy
+        // producer GAMMA route, while a surviving VirtualService cleanly wins.
+        let mut surviving_vs_services: HashSet<(String, String, String)> = HashSet::new();
+        for proxy in &config.proxies {
+            if !config::is_virtual_service_http_route_proxy_id(&proxy.id)
+                || config::is_gamma_http_route_proxy_id(&proxy.id)
+                || dropped.contains(&(proxy.namespace.clone(), proxy.id.clone()))
+            {
+                continue;
+            }
+            for host in &proxy.hosts {
+                if let CarriedRouteHost::Service(svc_ns, svc_name) =
+                    hosts.classify(&proxy.namespace, host)
+                {
+                    surviving_vs_services.insert((proxy.namespace.clone(), svc_ns, svc_name));
+                }
+            }
+        }
+        if !surviving_vs_services.is_empty() {
+            for proxy in &config.proxies {
+                if !config::is_gamma_http_route_proxy_id(&proxy.id)
+                    || dropped.contains(&(proxy.namespace.clone(), proxy.id.clone()))
+                {
+                    continue;
+                }
+                if proxy.hosts.iter().any(|host| {
+                    matches!(
+                        hosts.classify(&proxy.namespace, host),
+                        CarriedRouteHost::Service(svc_ns, svc_name)
+                            if surviving_vs_services
+                                .contains(&(proxy.namespace.clone(), svc_ns, svc_name))
+                    )
+                }) {
+                    dropped.insert((proxy.namespace.clone(), proxy.id.clone()));
+                }
+            }
+        }
+    }
     if !dropped.is_empty() {
         warn!(
             routes = dropped.len(),

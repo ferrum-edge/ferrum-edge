@@ -1052,6 +1052,63 @@ fn an_unexported_virtual_service_does_not_suppress_gamma() {
 }
 
 #[test]
+fn cross_namespace_waypoint_virtual_service_reports_waypoint_conflict_in_gamma_status() {
+    let mut reviews = service("default", "reviews", &[("http", 8080)]);
+    reviews
+        .metadata
+        .annotations
+        .insert("istio.io/use-waypoint".to_string(), "shared-wp".to_string());
+    reviews.metadata.annotations.insert(
+        "istio.io/use-waypoint-namespace".to_string(),
+        "clients".to_string(),
+    );
+    let vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "clients",
+        "wp-reviews-vs",
+        json!({
+            "hosts": [REVIEWS],
+            "exportTo": ["default"],
+            "http": [{
+                "match": [{"uri": {"prefix": "/vs"}}],
+                "route": [{"destination": {"host": "wp-backend.clients.svc.cluster.local", "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let route = http_route("default", "reviews-route", split_route_spec());
+    let objects = vec![
+        reviews,
+        service("default", "ratings", &[("http", 8080)]),
+        service("clients", "wp-backend", &[("http", 8080)]),
+        vs,
+        route.clone(),
+    ];
+    let translation = translate(&objects);
+    assert_eq!(
+        gamma_proxies(&translation.config).len(),
+        1,
+        "producer GAMMA route stays materialized for Sidecar/NodeWaypoint and DP fallback"
+    );
+    let parents = route_parents_status(&objects, "HTTPRoute", "reviews-route");
+    let parent = mesh_parent(&parents);
+    assert_condition(parent, "Accepted", "True", "Accepted");
+    assert_condition(parent, "Programmed", "True", "Programmed");
+    assert_condition(parent, "Conflicted", "True", "Conflicted");
+    let conflicted_msg = parent["conditions"]
+        .as_array()
+        .expect("conditions")
+        .iter()
+        .find(|c| c["type"] == "Conflicted")
+        .and_then(|c| c["message"].as_str())
+        .unwrap_or("");
+    assert!(
+        conflicted_msg.contains("clients/wp-reviews-vs"),
+        "Conflicted message must name superseding waypoint VirtualService: {conflicted_msg}"
+    );
+}
+
+#[test]
 fn grpc_route_wins_over_http_route_on_the_same_port() {
     let grpc = created_at(
         grpc_route(

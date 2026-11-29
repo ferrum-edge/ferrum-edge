@@ -568,6 +568,14 @@ pub struct K8sTranslation {
     /// canonical parent key. The status writer projects `status.parents[]`
     /// for these parents from this map alone.
     pub gamma_route_parents: HashMap<GammaParentKey, GammaParentOutcome>,
+    /// Waypoint-specific VirtualService conflicts for programmed producer GAMMA
+    /// routes (issue #7538): when a cross-namespace waypoint-namespace
+    /// VirtualService exported to the bound Service's namespace can supersede
+    /// GAMMA on the ServiceWaypoint L7 partition, records `"{vs_ns}/{vs_name}"`
+    /// so `status.parents[]` exposes the ServiceWaypoint conflict while
+    /// preserving `Programmed=True` where the route still serves on Sidecar
+    /// and NodeWaypoint.
+    pub gamma_route_waypoint_conflicts: HashMap<GammaParentKey, String>,
 }
 
 /// One `Service` parentRef of an `HTTPRoute` / `GRPCRoute` (GAMMA, issue
@@ -1131,6 +1139,9 @@ pub(crate) struct K8sAccumulator {
     pub(crate) gamma_staged_routes: Vec<gateway_api::gamma::GammaStagedRoute>,
     /// Outcome of every GAMMA Service parentRef (issue #7538).
     pub(crate) gamma_route_parents: HashMap<GammaParentKey, GammaParentOutcome>,
+    /// Waypoint-specific VirtualService conflicts for programmed producer GAMMA
+    /// routes (issue #7538).
+    pub(crate) gamma_route_waypoint_conflicts: HashMap<GammaParentKey, String>,
     /// Gateway API backendRef EndpointSlice attribution verdicts, built from
     /// the collected Pod/Node/EndpointSlice inventory before routes translate.
     endpoint_slice_guard: backend_ref::EndpointSliceGuard,
@@ -1287,6 +1298,7 @@ impl K8sAccumulator {
             service_cluster_ipv4s: HashMap::new(),
             gamma_staged_routes: Vec::new(),
             gamma_route_parents: HashMap::new(),
+            gamma_route_waypoint_conflicts: HashMap::new(),
             endpoint_slice_guard: backend_ref::EndpointSliceGuard::default(),
             queued_warnings: HashSet::new(),
             mesh_config_registry: mesh_config::MeshConfigProviderRegistry::default(),
@@ -2018,6 +2030,7 @@ impl K8sAccumulator {
             transport_refused_route_attachments: transport_refused,
             endpoint_slices: self.endpoint_slice_guard,
             gamma_route_parents: self.gamma_route_parents,
+            gamma_route_waypoint_conflicts: self.gamma_route_waypoint_conflicts,
         }
     }
 }

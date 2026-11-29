@@ -2594,3 +2594,175 @@ fn service_waypoint_l7_partition_prefers_surviving_vs_and_keeps_gamma_when_vs_un
         gamma_match.proxy.id
     );
 }
+
+/// Phase 2 (#7538):
+/// 1. Adding a GAMMA route on an excluded Sidecar port (9090) must NOT disable
+///    routing on an imported port (8080) of the same Service; only the excluded
+///    port's rules are stripped.
+/// 2. On Sidecar/NodeWaypoint, a client-local VirtualService whose backend has
+///    zero endpoints must NOT suppress a healthy cross-namespace producer GAMMA
+///    route after data-plane backend binding drops the dead VirtualService.
+#[test]
+fn sidecar_excluded_gamma_port_preserves_imported_port_and_dead_local_vs_preserves_gamma() {
+    // Part 1: multi-port Service (8080 + 9090) with Sidecar importing ONLY 8080.
+    let multi_svc = object(
+        "Service",
+        "v1",
+        DEFAULT_NAMESPACE,
+        "reviews",
+        json!({
+            "selector": {"app": "reviews"},
+            "ports": [
+                {"name": "http", "port": 8080, "protocol": "TCP"},
+                {"name": "http-admin", "port": 9090, "protocol": "TCP"}
+            ]
+        }),
+    );
+    let route_8080 = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-8080",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "port": 8080}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/p8080"}}],
+                "backendRefs": [{"name": "reviews", "port": 8080}]
+            }]
+        }),
+    );
+    let route_9090 = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-9090",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "port": 9090}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/p9090"}}],
+                "backendRefs": [{"name": "ratings", "port": 8080}]
+            }]
+        }),
+    );
+    let mut cfg = translated_config(&[
+        multi_svc,
+        k8s_service(DEFAULT_NAMESPACE, "ratings"),
+        route_8080,
+        route_9090,
+    ]);
+    let mesh = cfg.mesh.as_mut().expect("mesh");
+    for svc in &mut mesh.services {
+        if svc.namespace == DEFAULT_NAMESPACE && svc.name == "reviews" {
+            svc.ports
+                .push(ferrum_edge::modes::mesh::config::ServicePort {
+                    name: Some("http-admin".to_string()),
+                    port: 9090,
+                    protocol: ferrum_edge::modes::mesh::config::AppProtocol::Http,
+                    target_port: Some(ferrum_edge::modes::mesh::config::ServiceTargetPort::Number(
+                        9090,
+                    )),
+                });
+        }
+    }
+    // Sidecar in `clients` imports ONLY port 8080 of `default/reviews`.
+    let mut sc_port_8080 = sidecar_importing(
+        "clients",
+        "clients-port-8080-only",
+        &["default/reviews.default.svc.cluster.local", "./*"],
+    );
+    sc_port_8080.egress[0].port = Some(8080);
+    mesh.sidecars.push(sc_port_8080);
+    cfg.normalize_fields();
+    cfg.normalize_mesh_fields();
+
+    let mut sc_rt = runtime_for_topology(MeshTopology::Sidecar);
+    sc_rt.namespace = "clients".to_string();
+    sc_rt.sidecar_enforced = true;
+    let sc_slice = slice_for(&cfg, &sc_rt);
+    assert_eq!(
+        sc_slice.http_routes.proxies.len(),
+        1,
+        "adding a GAMMA attachment on excluded port 9090 must not disable imported port 8080"
+    );
+    let sc_dispatch = sc_slice
+        .http_routes
+        .plugin_configs
+        .iter()
+        .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
+        .expect("Sidecar GAMMA dispatch");
+    assert!(
+        sc_dispatch.to_string().contains("/p8080"),
+        "imported port 8080 rule must survive: {sc_dispatch}"
+    );
+    assert!(
+        !sc_dispatch.to_string().contains("/p9090"),
+        "excluded port 9090 rule must be stripped from Sidecar slice: {sc_dispatch}"
+    );
+    prepare_gateway_config_from_mesh_slice(&sc_slice, &sc_rt)
+        .expect("port-filtered Sidecar GAMMA slice materializes cleanly");
+
+    // Part 2: dead client-local VirtualService (scaled-to-zero backend) must
+    // NOT suppress healthy producer GAMMA route after DP backend binding.
+    let dead_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "clients",
+        "dead-reviews-vs",
+        json!({
+            "hosts": ["reviews.default.svc.cluster.local"],
+            "http": [{
+                "match": [{"uri": {"prefix": "/dead-vs"}}],
+                "route": [{"destination": {"host": "dead-backend.clients.svc.cluster.local", "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let producer = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-live-producer",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "port": 8080}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/live-gamma"}}],
+                "backendRefs": [{"name": "reviews", "port": 8080}]
+            }]
+        }),
+    );
+    let mut cfg2 = translated_config(&[
+        k8s_service(DEFAULT_NAMESPACE, "reviews"),
+        k8s_service("clients", "dead-backend"),
+        dead_vs,
+        producer,
+    ]);
+    let mesh2 = cfg2.mesh.as_mut().expect("mesh");
+    // `dead-backend` exists as a Service with ZERO workloads (scaled to zero).
+    mesh2
+        .services
+        .push(service_for("dead-backend", "clients", &[]));
+    mesh2.sidecars.push(sidecar_importing(
+        "clients",
+        "clients-imports-default",
+        &["./*", "default/*"],
+    ));
+    cfg2.normalize_fields();
+    cfg2.normalize_mesh_fields();
+
+    let slice2 = slice_for(&cfg2, &sc_rt);
+    let prepared2 = prepare_gateway_config_from_mesh_slice(&slice2, &sc_rt)
+        .expect("dead local VS drops while healthy producer GAMMA survives");
+    assert!(
+        prepared2
+            .proxies
+            .iter()
+            .any(|p| p.id.starts_with("istio-vs-gamma_")),
+        "healthy producer GAMMA route must survive when client-local VS fails backend binding"
+    );
+    assert!(
+        !prepared2
+            .proxies
+            .iter()
+            .any(|p| p.id.starts_with("istio-vs-") && !p.id.starts_with("istio-vs-gamma_")),
+        "dead client-local VS must be dropped by backend binding"
+    );
+}
