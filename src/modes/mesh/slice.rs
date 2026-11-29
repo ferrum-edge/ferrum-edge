@@ -5730,11 +5730,18 @@ fn split_expands_into_legs(
     }
     let cluster_domain_norm = cluster_domain.trim().trim_matches('.').to_ascii_lowercase();
     targets.iter().any(|(host, _)| {
-        if let Some((svc_name, svc_ns)) = crate::config_sources::k8s::service_host_components(
-            host,
-            effective_namespace,
-            &cluster_domain_norm,
-        ) {
+        let trimmed = host.trim();
+        let absolute = trimmed.ends_with('.');
+        let normalized = trimmed.to_ascii_lowercase();
+        let absolute_two_label =
+            absolute && normalized.trim_end_matches('.').matches('.').count() == 1;
+        if !absolute_two_label
+            && let Some((svc_name, svc_ns)) = crate::config_sources::k8s::service_host_components(
+                &normalized,
+                effective_namespace,
+                &cluster_domain_norm,
+            )
+        {
             if svc_ns != effective_namespace {
                 return true;
             }
@@ -5745,7 +5752,7 @@ fn split_expands_into_legs(
             })
         } else {
             admitted_destination_rules.iter().any(|rule| {
-                super::destination_rule_host_specificity(&rule.host, &rule.namespace, host)
+                super::destination_rule_host_specificity(&rule.host, &rule.namespace, &normalized)
                     .is_some()
             })
         }
@@ -5773,8 +5780,9 @@ fn expanded_split_leg_is_dialable(
     topology: SplitLegTopology,
 ) -> bool {
     let cluster_domain_norm = cluster_domain.trim().trim_matches('.').to_ascii_lowercase();
+    let normalized = host.trim().to_ascii_lowercase();
     if let Some((svc_name, svc_ns)) = crate::config_sources::k8s::service_host_components(
-        host,
+        &normalized,
         effective_namespace,
         &cluster_domain_norm,
     ) {
@@ -5825,15 +5833,130 @@ fn expanded_split_leg_is_dialable(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MaterializedBranch {
+    /// Direct external backend `(host_lower, port)` or `GAMMA_NO_FORWARD_HOST` placeholder.
+    DirectExternal(String, u16),
+    /// In-mesh Service port `(service_namespace, service_name, port, rewrite_authority_clone)`.
+    ServicePort(String, String, u16, bool),
+    /// A flattened (non-expanded) split upstream or a proxy's own `upstream_id`.
+    Upstream(String),
+    /// Per-split residual upstream created for each external target `index` of
+    /// an expanded weighted split (`weighted_split_external_upstream_id` in
+    /// `src/modes/mesh/mod.rs:8375`: `"{split_id}-external-{index}"`).
+    SplitExternalResidual(String, usize),
+}
+
+enum ClassifiedBranchHost {
+    Service(String, String),
+    UnmodeledService,
+    External,
+}
+
+fn classify_branch_host(host: &str, ctx: &SplitBranchContext<'_>) -> ClassifiedBranchHost {
+    let trimmed = host.trim();
+    let absolute = trimmed.ends_with('.');
+    let normalized = trimmed.to_ascii_lowercase();
+    if absolute && normalized.trim_end_matches('.').matches('.').count() == 1 {
+        return ClassifiedBranchHost::External;
+    }
+    let cluster_domain_norm = ctx
+        .cluster_domain
+        .trim()
+        .trim_matches('.')
+        .to_ascii_lowercase();
+    if let Some((svc_name, svc_ns)) = crate::config_sources::k8s::service_host_components(
+        &normalized,
+        ctx.effective_namespace,
+        &cluster_domain_norm,
+    ) {
+        if ctx
+            .mesh
+            .services
+            .iter()
+            .any(|svc| svc.namespace == svc_ns && svc.name == svc_name)
+        {
+            ClassifiedBranchHost::Service(svc_ns.to_string(), svc_name.to_string())
+        } else {
+            ClassifiedBranchHost::UnmodeledService
+        }
+    } else {
+        ClassifiedBranchHost::External
+    }
+}
+
+fn classify_direct_branch(
+    host: &str,
+    port: u16,
+    has_rewrite_authority: bool,
+    ctx: &SplitBranchContext<'_>,
+) -> MaterializedBranch {
+    match classify_branch_host(host, ctx) {
+        ClassifiedBranchHost::Service(svc_ns, svc_name) => {
+            let distinct_clone = has_rewrite_authority
+                && (svc_ns != ctx.effective_namespace
+                    || ctx.topology == SplitLegTopology::ServiceWaypoint);
+            MaterializedBranch::ServicePort(svc_ns, svc_name, port, distinct_clone)
+        }
+        ClassifiedBranchHost::UnmodeledService | ClassifiedBranchHost::External => {
+            MaterializedBranch::DirectExternal(host.to_ascii_lowercase(), port)
+        }
+    }
+}
+
+fn insert_split_branches(
+    branches: &mut BTreeSet<MaterializedBranch>,
+    split_id: &str,
+    targets: &[(&str, u16)],
+    ctx: &SplitBranchContext<'_>,
+) {
+    if split_expands_into_legs(
+        targets,
+        ctx.admitted_destination_rules,
+        ctx.effective_namespace,
+        ctx.cluster_domain,
+        ctx.topology,
+    ) {
+        let mut external_index: usize = 0;
+        for &(host, port) in targets {
+            match classify_branch_host(host, ctx) {
+                ClassifiedBranchHost::Service(svc_ns, svc_name) => {
+                    if expanded_split_leg_is_dialable(
+                        host,
+                        port,
+                        ctx.mesh,
+                        ctx.effective_namespace,
+                        ctx.cluster_domain,
+                        ctx.topology,
+                    ) {
+                        branches.insert(MaterializedBranch::ServicePort(
+                            svc_ns, svc_name, port, false,
+                        ));
+                    }
+                }
+                ClassifiedBranchHost::UnmodeledService => {}
+                ClassifiedBranchHost::External => {
+                    branches.insert(MaterializedBranch::SplitExternalResidual(
+                        split_id.to_string(),
+                        external_index,
+                    ));
+                    external_index += 1;
+                }
+            }
+        }
+    } else {
+        branches.insert(MaterializedBranch::Upstream(split_id.to_string()));
+    }
+}
+
 /// Return `(referenced_split_upstream_ids, exact_authz_branch_count)` for a
 /// GAMMA route's dispatch rules.
 ///
-/// Mirrors the data plane (`src/modes/mesh/mod.rs:6075-6258, 8471-8595`): each
-/// split upstream independently either expands into its distinct leg
-/// destinations (when cross-namespace or governed by a DestinationRule) or
-/// stays flattened as a single `upstream_id` entry alongside direct `(host,
-/// port)` destinations (including the proxy's own `GAMMA_NO_FORWARD_HOST`
-/// placeholder).
+/// Mirrors the data plane (`src/modes/mesh/mod.rs:6075-6258, 8375, 8471-8595`):
+/// each split upstream independently either expands into its materialized legs
+/// (shared Service port upstreams plus per-split residual external upstreams)
+/// or stays flattened as a single `upstream_id` entry alongside direct
+/// destinations (including the proxy's own `GAMMA_NO_FORWARD_HOST` placeholder).
 fn rules_split_and_branch_counts(
     rules: &[serde_json::Value],
     proxy: Option<&serde_json::Value>,
@@ -5841,12 +5964,13 @@ fn rules_split_and_branch_counts(
     ctx: &SplitBranchContext<'_>,
 ) -> (HashSet<String>, usize) {
     let mut upstream_ids: HashSet<String> = HashSet::new();
-    let mut authz_branches: BTreeSet<(String, u16)> = BTreeSet::new();
+    let mut authz_branches: BTreeSet<MaterializedBranch> = BTreeSet::new();
     let mut default_host = "";
     let mut default_port: u16 = 0;
     if let Some(proxy) = proxy {
         if let Some(uid) = proxy.get("upstream_id").and_then(serde_json::Value::as_str) {
             upstream_ids.insert(uid.to_string());
+            authz_branches.insert(MaterializedBranch::Upstream(uid.to_string()));
         }
         default_host = proxy
             .get("backend_host")
@@ -5861,7 +5985,12 @@ fn rules_split_and_branch_counts(
             && !default_host.trim().is_empty()
             && default_port != 0
         {
-            authz_branches.insert((default_host.to_ascii_lowercase(), default_port));
+            authz_branches.insert(classify_direct_branch(
+                default_host,
+                default_port,
+                false,
+                ctx,
+            ));
         }
     }
     for rule in rules {
@@ -5881,12 +6010,21 @@ fn rules_split_and_branch_counts(
             .and_then(serde_json::Value::as_u64)
             .and_then(|p| u16::try_from(p).ok())
             .unwrap_or(default_port);
+        let has_rewrite_authority = rule
+            .get("rewrite")
+            .and_then(|r| r.get("authority"))
+            .and_then(serde_json::Value::as_str)
+            .is_some();
         if !host.trim().is_empty() && port != 0 {
-            authz_branches.insert((host.to_ascii_lowercase(), port));
+            authz_branches.insert(classify_direct_branch(
+                host,
+                port,
+                has_rewrite_authority,
+                ctx,
+            ));
         }
     }
     let mut seen_splits: HashSet<&str> = HashSet::new();
-    let mut flattened_split_count: usize = 0;
     for pool in upstream_pools {
         for upstream in *pool {
             let Some(uid) = upstream.get("id").and_then(serde_json::Value::as_str) else {
@@ -5909,31 +6047,10 @@ fn rules_split_and_branch_counts(
                     (!host.trim().is_empty() && port != 0).then_some((host, port))
                 })
                 .collect();
-            if split_expands_into_legs(
-                &targets,
-                ctx.admitted_destination_rules,
-                ctx.effective_namespace,
-                ctx.cluster_domain,
-                ctx.topology,
-            ) {
-                for (host, port) in targets {
-                    if expanded_split_leg_is_dialable(
-                        host,
-                        port,
-                        ctx.mesh,
-                        ctx.effective_namespace,
-                        ctx.cluster_domain,
-                        ctx.topology,
-                    ) {
-                        authz_branches.insert((host.to_ascii_lowercase(), port));
-                    }
-                }
-            } else {
-                flattened_split_count += 1;
-            }
+            insert_split_branches(&mut authz_branches, uid, &targets, ctx);
         }
     }
-    (upstream_ids, authz_branches.len() + flattened_split_count)
+    (upstream_ids, authz_branches.len())
 }
 
 fn referenced_upstream_ids_for_proxy(
@@ -6233,19 +6350,30 @@ fn node_waypoint_http_route_set(
         // consumer-vs-producer precedence is decided so it never suppresses a
         // valid producer GAMMA route.
         if is_gamma_proxy {
-            // The NodeWaypoint authorization branch table (`mod.rs`) always
-            // includes the proxy's own `(backend_host, backend_port)` (even
-            // when it is `GAMMA_NO_FORWARD_HOST`) and every non-withheld
-            // non-empty dispatch rule destination, PLUS either each split's
-            // expanded legs (when DR-governed) OR each split's distinct
-            // `upstream_id` (when unsplit). Count the maximum of both modes.
-            let mut direct_branches: BTreeSet<(String, u16)> = BTreeSet::new();
-            if proxy.upstream_id.is_none()
-                && !proxy.backend_host.trim().is_empty()
-                && proxy.backend_port != 0
-            {
-                direct_branches
-                    .insert((proxy.backend_host.to_ascii_lowercase(), proxy.backend_port));
+            // The NodeWaypoint authorization branch table (`mod.rs`) tracks
+            // materialized branch identities: the proxy's own destination
+            // (including `GAMMA_NO_FORWARD_HOST` or `proxy.upstream_id`), each
+            // non-withheld direct rule destination, and each split's
+            // materialized legs (shared Service port upstreams plus per-split
+            // residual external upstreams) or flattened `upstream_id`.
+            let effective_ns = rehome_namespace.unwrap_or(proxy_namespace);
+            let branch_ctx = SplitBranchContext {
+                mesh,
+                admitted_destination_rules,
+                effective_namespace: effective_ns,
+                cluster_domain,
+                topology: split_leg_topology,
+            };
+            let mut authz_branches: BTreeSet<MaterializedBranch> = BTreeSet::new();
+            if let Some(uid) = proxy.upstream_id.as_deref() {
+                authz_branches.insert(MaterializedBranch::Upstream(uid.to_string()));
+            } else if !proxy.backend_host.trim().is_empty() && proxy.backend_port != 0 {
+                authz_branches.insert(classify_direct_branch(
+                    &proxy.backend_host,
+                    proxy.backend_port,
+                    false,
+                    &branch_ctx,
+                ));
             }
             for plugin in &route_plugins {
                 if plugin.plugin_name != "mesh_route_dispatch" {
@@ -6279,15 +6407,22 @@ fn node_waypoint_http_route_set(
                             .and_then(serde_json::Value::as_u64)
                             .and_then(|port| u16::try_from(port).ok())
                             .unwrap_or(proxy.backend_port);
+                        let has_rewrite_authority = rule
+                            .get("rewrite")
+                            .and_then(|r| r.get("authority"))
+                            .and_then(serde_json::Value::as_str)
+                            .is_some();
                         if !host.trim().is_empty() && port != 0 {
-                            direct_branches.insert((host.to_ascii_lowercase(), port));
+                            authz_branches.insert(classify_direct_branch(
+                                host,
+                                port,
+                                has_rewrite_authority,
+                                &branch_ctx,
+                            ));
                         }
                     }
                 }
             }
-            let effective_ns = rehome_namespace.unwrap_or(proxy_namespace);
-            let mut authz_branches = direct_branches;
-            let mut flattened_split_count: usize = 0;
             for &upstream in &route_upstreams {
                 let targets: Vec<(&str, u16)> = upstream
                     .targets
@@ -6295,32 +6430,10 @@ fn node_waypoint_http_route_set(
                     .filter(|t| !t.host.trim().is_empty() && t.port != 0)
                     .map(|t| (t.host.as_str(), t.port))
                     .collect();
-                if split_expands_into_legs(
-                    &targets,
-                    admitted_destination_rules,
-                    effective_ns,
-                    cluster_domain,
-                    split_leg_topology,
-                ) {
-                    for (host, port) in targets {
-                        if expanded_split_leg_is_dialable(
-                            host,
-                            port,
-                            mesh,
-                            effective_ns,
-                            cluster_domain,
-                            split_leg_topology,
-                        ) {
-                            authz_branches.insert((host.to_ascii_lowercase(), port));
-                        }
-                    }
-                } else {
-                    flattened_split_count += 1;
-                }
+                insert_split_branches(&mut authz_branches, &upstream.id, &targets, &branch_ctx);
             }
-            let effective_branch_count = authz_branches.len() + flattened_split_count;
             if route_upstreams.len() > crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
-                || effective_branch_count
+                || authz_branches.len()
                     > crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES
             {
                 debug!(

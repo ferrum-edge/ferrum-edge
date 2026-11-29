@@ -2198,3 +2198,132 @@ fn wildcard_destination_rule_does_not_drop_gamma_dispatch() {
         "non-terminal placeholder rule with `redirect: null` must be dropped under wildcard DR"
     );
 }
+
+/// Phase 2 (#7538): when DestinationRule-expanded weighted splits share the
+/// same external destinations across multiple splits, the data plane creates a
+/// distinct per-split residual upstream (`{split_id}-external-{index}`) for
+/// each external leg of each split. Three expanded splits sharing 22 external
+/// destinations therefore materialize 66 residual upstreams (+ proxy
+/// placeholder = 67 > 64) and MUST be withheld rather than suppressing a valid
+/// producer GAMMA route.
+#[test]
+fn expanded_external_splits_count_per_split_residual_upstreams_against_branch_limit() {
+    let consumer_rules: Vec<Value> = (0..3usize)
+        .map(|idx| {
+            json!({
+                "matches": [{"path": {"type": "PathPrefix", "value": format!("/ext-split-{idx}")}}],
+                "backendRefs": [
+                    {"name": "local-a", "namespace": "clients", "port": 8080, "weight": 50 + idx as u64},
+                    {"name": "local-b", "namespace": "clients", "port": 8080, "weight": 50 - idx as u64}
+                ]
+            })
+        })
+        .collect();
+    let consumer_route = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "clients",
+        "reviews-3-expanded-external-splits",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080}],
+            "rules": consumer_rules
+        }),
+    );
+    let producer_route = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-producer-survives",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "port": 8080}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/prod-ok"}}],
+                "backendRefs": [{"name": "reviews", "port": 8080}]
+            }]
+        }),
+    );
+    let mut cfg = translated_config(&[
+        k8s_service(DEFAULT_NAMESPACE, "reviews"),
+        k8s_service("clients", "local-a"),
+        k8s_service("clients", "local-b"),
+        producer_route,
+        consumer_route,
+    ]);
+    let mut rewritten_splits = 0usize;
+    for upstream in &mut cfg.upstreams {
+        if upstream.namespace == "clients"
+            && upstream.id.starts_with("istio-vs-gamma_")
+            && let Some(template) = upstream.targets.first().cloned()
+        {
+            upstream.targets = (0..22usize)
+                .map(|j| {
+                    let mut target = template.clone();
+                    target.host = format!("ext-{j}.example.com");
+                    target.port = 80;
+                    target.weight = 1;
+                    target
+                })
+                .collect();
+            rewritten_splits += 1;
+        }
+    }
+    assert_eq!(
+        rewritten_splits, 3,
+        "fixture must rewrite all 3 consumer GAMMA weighted splits to 22 shared external hosts"
+    );
+    let mesh = cfg.mesh.as_mut().expect("mesh");
+    for (idx, name) in ["local-a", "local-b"].into_iter().enumerate() {
+        let ip = format!("10.0.62.{}", idx + 1);
+        let wl = workload_with_owned_ip(name, "clients", &ip);
+        mesh.services.push(service_for(name, "clients", &[&wl]));
+        mesh.workloads.push(wl);
+    }
+    mesh.destination_rules
+        .push(ferrum_edge::modes::mesh::config::MeshDestinationRule {
+            name: "ext-0-dr".to_string(),
+            namespace: "clients".to_string(),
+            host: "ext-0.example.com".to_string(),
+            export_to: vec!["*".to_string()],
+            traffic_policy: None,
+            port_level_settings: std::collections::HashMap::new(),
+            subsets: Vec::new(),
+        });
+    mesh.sidecars.push(sidecar_importing(
+        "clients",
+        "clients-imports-default",
+        &["./*", "default/*"],
+    ));
+    cfg.normalize_fields();
+    cfg.normalize_mesh_fields();
+
+    let mut clients_nw_runtime = runtime_for_topology(MeshTopology::NodeWaypoint);
+    clients_nw_runtime.namespace = "clients".to_string();
+    let slice = slice_for(&cfg, &clients_nw_runtime);
+    assert_eq!(
+        slice.http_routes.proxies.len(),
+        1,
+        "overflowing consumer with 3*22=66 expanded external residual upstreams must leave producer intact"
+    );
+    let dispatch = slice
+        .http_routes
+        .plugin_configs
+        .iter()
+        .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
+        .expect("surviving producer dispatch");
+    assert!(
+        dispatch.to_string().contains("/prod-ok"),
+        "standalone producer /prod-ok must survive: {dispatch}"
+    );
+    assert!(
+        !dispatch.to_string().contains("/ext-split-0"),
+        "consumer route with 66 per-split residual external branches must be withheld: {dispatch}"
+    );
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &clients_nw_runtime)
+        .expect("surviving producer route materializes cleanly");
+    assert!(
+        prepared
+            .proxies
+            .iter()
+            .any(|p| p.id.starts_with("istio-vs-gamma_"))
+    );
+}
