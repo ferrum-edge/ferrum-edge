@@ -2413,8 +2413,6 @@ fn gamma_route_with_63_reachable_and_1_scaled_to_zero_direct_backend_is_admitted
 /// ports so VIP-routed GAMMA traffic is not rejected before dispatch.
 #[tokio::test]
 async fn build_known_destinations_includes_service_ipv4_and_ipv6_cluster_ips() {
-    use ferrum_edge::plugins::Plugin;
-
     let mut cfg = producer_config();
     let mesh = cfg.mesh.as_mut().expect("mesh");
     for svc in &mut mesh.services {
@@ -2462,4 +2460,137 @@ async fn build_known_destinations_includes_service_ipv4_and_ipv6_cluster_ips() {
             "REGISTRY_ONLY must admit Service ClusterIP literal {host}"
         );
     }
+}
+
+/// Phase 2 (#7538): on a cross-namespace ServiceWaypoint, VirtualService-over-GAMMA
+/// precedence is enforced per partition AFTER backend binding on the data plane:
+/// - when the waypoint-namespace VirtualService survives backend binding, ONLY
+///   the VirtualService serves in the bound Service's L7 partition (never both);
+/// - when that VirtualService's backend scales to zero and the data plane drops
+///   the VirtualService, the valid producer GAMMA route continues to serve.
+#[test]
+fn service_waypoint_l7_partition_prefers_surviving_vs_and_keeps_gamma_when_vs_unavailable() {
+    let vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "clients",
+        "wp-reviews-vs",
+        json!({
+            "hosts": ["reviews.default.svc.cluster.local"],
+            "exportTo": ["default"],
+            "http": [{
+                "match": [{"uri": {"prefix": "/vs"}}],
+                "route": [{"destination": {"host": "wp-backend.clients.svc.cluster.local", "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let gamma = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-gamma-producer",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "port": 8080}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/gamma"}}],
+                "backendRefs": [{"name": "reviews", "port": 8080}]
+            }]
+        }),
+    );
+    let mut cfg = translated_config(&[
+        k8s_service(DEFAULT_NAMESPACE, "reviews"),
+        k8s_service("clients", "wp-backend"),
+        vs,
+        gamma,
+    ]);
+    let wp_wl = workload_with_owned_ip("wp-backend", "clients", "10.0.64.10");
+    let mesh = cfg.mesh.as_mut().expect("mesh");
+    mesh.services
+        .push(service_for("wp-backend", "clients", &[&wp_wl]));
+    mesh.workloads.push(wp_wl);
+    mesh.waypoint_bindings
+        .push(ferrum_edge::modes::mesh::config::MeshWaypointBinding {
+            name: "shared-wp".to_string(),
+            namespace: "clients".to_string(),
+            waypoint_for: "service".to_string(),
+            gateway_class_name: None,
+            services: vec![
+                ferrum_edge::modes::mesh::config::MeshWaypointServiceRef {
+                    namespace: DEFAULT_NAMESPACE.to_string(),
+                    name: "reviews".to_string(),
+                },
+                ferrum_edge::modes::mesh::config::MeshWaypointServiceRef {
+                    namespace: "clients".to_string(),
+                    name: "wp-backend".to_string(),
+                },
+            ],
+        });
+    cfg.normalize_fields();
+    cfg.normalize_mesh_fields();
+
+    let mut sw_runtime = runtime_for_topology(MeshTopology::ServiceWaypoint);
+    sw_runtime.namespace = "clients".to_string();
+    sw_runtime.waypoint_name = Some("shared-wp".to_string());
+    let target = ferrum_edge::modes::mesh::service_waypoint_l7::ServiceWaypointL7Target {
+        namespace: DEFAULT_NAMESPACE.to_string(),
+        service: "reviews".to_string(),
+        service_port: 8080,
+    };
+
+    // Case A: healthy `wp-backend` -> VS survives backend binding and suppresses
+    // GAMMA inside the `default/reviews` partition (never serves both).
+    let slice_live = slice_for(&cfg, &sw_runtime);
+    let prepared_live = prepare_gateway_config_from_mesh_slice(&slice_live, &sw_runtime)
+        .expect("ServiceWaypoint config with healthy VS backend materializes");
+    let routes_live = ferrum_edge::modes::mesh::service_waypoint_l7::ServiceWaypointL7Routes::build(
+        &prepared_live,
+    );
+    let partition_live = routes_live
+        .partition(&target)
+        .expect("default/reviews L7 partition");
+    let vs_match = partition_live
+        .resolve("reviews.default.svc.cluster.local", "/vs")
+        .expect("surviving VS matches /vs");
+    assert!(
+        !vs_match.proxy.id.starts_with("istio-vs-gamma_"),
+        "surviving VirtualService must win on /vs, got {}",
+        vs_match.proxy.id
+    );
+    let gamma_path_under_vs = partition_live.resolve("reviews.default.svc.cluster.local", "/gamma");
+    assert!(
+        gamma_path_under_vs
+            .as_ref()
+            .is_none_or(|rm| !rm.proxy.id.starts_with("istio-vs-gamma_")),
+        "partition must never serve GAMMA alongside a surviving VirtualService: {:?}",
+        gamma_path_under_vs.map(|rm| rm.proxy.id.clone())
+    );
+
+    // Case B: `wp-backend` scales to zero -> DP drops the unbindable VS and the
+    // valid producer GAMMA route continues to serve on `/gamma`.
+    let mesh_zero = cfg.mesh.as_mut().expect("mesh");
+    mesh_zero
+        .workloads
+        .retain(|w| !(w.namespace == "clients" && w.service_name == "wp-backend"));
+    for svc in &mut mesh_zero.services {
+        if svc.namespace == "clients" && svc.name == "wp-backend" {
+            svc.workloads.clear();
+        }
+    }
+    let slice_zero = slice_for(&cfg, &sw_runtime);
+    let prepared_zero = prepare_gateway_config_from_mesh_slice(&slice_zero, &sw_runtime)
+        .expect("ServiceWaypoint config with scaled-to-zero VS backend materializes");
+    let routes_zero = ferrum_edge::modes::mesh::service_waypoint_l7::ServiceWaypointL7Routes::build(
+        &prepared_zero,
+    );
+    let partition_zero = routes_zero
+        .partition(&target)
+        .expect("default/reviews L7 partition when VS backend is scaled to zero");
+    let gamma_match = partition_zero
+        .resolve("reviews.default.svc.cluster.local", "/gamma")
+        .expect("GAMMA route must still serve when competing VS backend is unavailable");
+    assert!(
+        gamma_match.proxy.id.starts_with("istio-vs-gamma_"),
+        "surviving GAMMA route must handle /gamma, got {}",
+        gamma_match.proxy.id
+    );
 }

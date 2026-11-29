@@ -6998,34 +6998,12 @@ fn service_waypoint_http_route_set(
             });
         }
     }
-    // Issue #7538: a ServiceWaypoint partition never serves both an Istio
-    // VirtualService and a GAMMA HTTPRoute/GRPCRoute for the same bound
-    // Service (including when the VirtualService lives in a cross-namespace
-    // waypoint's own namespace with `exportTo` admitting the Service's
-    // namespace). VirtualService takes precedence over GAMMA; prune any
-    // conflicting GAMMA proxy and its attachments cleanly.
-    let vs_claimed_services: BTreeSet<(String, String)> = attachments
-        .iter()
-        .filter(|att| !crate::modes::mesh::config::is_gamma_http_route_proxy_id(&att.proxy_id))
-        .map(|att| (att.service_namespace.clone(), att.service_name.clone()))
-        .collect();
-    if !vs_claimed_services.is_empty() {
-        let conflicting_gamma_proxies: HashSet<String> = attachments
-            .iter()
-            .filter(|att| {
-                crate::modes::mesh::config::is_gamma_http_route_proxy_id(&att.proxy_id)
-                    && vs_claimed_services
-                        .contains(&(att.service_namespace.clone(), att.service_name.clone()))
-            })
-            .map(|att| att.proxy_id.clone())
-            .collect();
-        if !conflicting_gamma_proxies.is_empty() {
-            prune_proxies_from_route_set(&mut set, &conflicting_gamma_proxies);
-            attachments.retain(|att| !conflicting_gamma_proxies.contains(&att.proxy_id));
-        }
-    }
     // Never truncated: each attachment is one carried route host naming one
     // bound Service, so the list is bounded by the carried routes themselves.
+    // Note: VirtualService-over-GAMMA precedence for cross-namespace waypoint
+    // VirtualServices is enforced on the data plane in
+    // `ServiceWaypointL7Routes::build` AFTER backend binding so a VirtualService
+    // whose backend scales to zero never suppresses a valid GAMMA route.
     set.service_waypoint_attachments = attachments.into_iter().collect();
     set
 }

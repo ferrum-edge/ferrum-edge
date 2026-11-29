@@ -683,7 +683,7 @@ impl ServiceWaypointL7Routes {
                     )
                 })
                 .collect();
-            let carried_routes: Vec<Arc<Proxy>> = config
+            let mut carried_routes: Vec<Arc<Proxy>> = config
                 .proxies
                 .iter()
                 .filter(|proxy| {
@@ -693,6 +693,19 @@ impl ServiceWaypointL7Routes {
                 })
                 .map(|proxy| Arc::new(proxy.clone()))
                 .collect();
+            // Issue #7538: a bound Service's L7 partition never serves both a
+            // surviving Istio VirtualService and a GAMMA HTTPRoute/GRPCRoute.
+            // Evaluated here AFTER `rebind_virtual_service_http_routes` so only
+            // a VirtualService that survived subscriber scope AND live backend
+            // binding suppresses GAMMA; a scaled-to-zero or refused
+            // VirtualService preserves the valid GAMMA route.
+            if carried_routes
+                .iter()
+                .any(|proxy| !super::config::is_gamma_http_route_proxy_id(&proxy.id))
+            {
+                carried_routes
+                    .retain(|proxy| !super::config::is_gamma_http_route_proxy_id(&proxy.id));
+            }
             let mut admitted_hosts: BTreeSet<String> = binding
                 .hosts
                 .iter()
