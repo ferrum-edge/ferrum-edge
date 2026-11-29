@@ -7463,6 +7463,62 @@ pub(crate) const GAMMA_ROUTE_UPSTREAM_ID_PREFIX: &str = "istio-vs-upstream-gamma
 /// an unavailable backend Service). Excluded from Sidecar egress checks.
 pub(crate) const GAMMA_NO_FORWARD_HOST: &str = "gamma-no-forward.ferrum.invalid.";
 
+/// Placeholder port paired with [`GAMMA_NO_FORWARD_HOST`] on GAMMA proxies,
+/// per-port 404 barriers, and unavailable-backend 503 rewrites so they all
+/// deduplicate to one authorization branch entry.
+pub(crate) const GAMMA_NO_FORWARD_PORT: u16 = 65535;
+
+/// Prefix of the `mesh.virtual_service_http_routes` binding name a GAMMA route
+/// group writes (`gamma_<service namespace>_<service>`). Kubernetes names never
+/// contain `_`, so it never collides with a VirtualService binding.
+pub(crate) const GAMMA_ROUTE_BINDING_NAME_PREFIX: &str = "gamma_";
+
+/// Parse `(service_namespace, service_name)` from a GAMMA route binding name
+/// (`gamma_<service_namespace>_<service_name>`). Returns `None` for non-GAMMA
+/// bindings or malformed names.
+pub(crate) fn gamma_binding_service_key(binding_name: &str) -> Option<(&str, &str)> {
+    let rest = binding_name.strip_prefix(GAMMA_ROUTE_BINDING_NAME_PREFIX)?;
+    let (service_namespace, service_name) = rest.split_once('_')?;
+    (!service_namespace.is_empty() && !service_name.is_empty() && !service_name.contains('_'))
+        .then_some((service_namespace, service_name))
+}
+
+/// Return `Some(service_name)` when `binding` is a GAMMA **producer** route
+/// binding (its namespace equals the target Service's namespace). Consumer
+/// routes (`binding.namespace != service_namespace`) and VirtualService
+/// bindings return `None`.
+pub(crate) fn gamma_producer_binding_service_name(
+    binding: &MeshVirtualServiceHttpRoutes,
+) -> Option<&str> {
+    let (service_namespace, service_name) = gamma_binding_service_key(&binding.name)?;
+    (binding.namespace == service_namespace).then_some(service_name)
+}
+
+/// Whether an `export_to` list is strictly namespace-private — i.e., visible
+/// only inside `declaring_namespace` (empty `export_to`, or every entry is
+/// `"."` or `declaring_namespace`, with no `"*"` or foreign namespace).
+pub(crate) fn export_to_is_namespace_private(
+    export_to: &[String],
+    declaring_namespace: &str,
+) -> bool {
+    let declaring = declaring_namespace.trim();
+    export_to.iter().all(|target| {
+        let trimmed = target.trim();
+        trimmed == "." || trimmed == declaring
+    })
+}
+
+/// Whether a carried VirtualService HTTP route binding is strictly
+/// namespace-private — i.e., visible only inside its declaring namespace
+/// (empty `export_to`, or every entry is `"."` or `binding.namespace`, with no
+/// `"*"` or foreign namespace).
+pub(crate) fn is_namespace_private_virtual_service_binding(
+    binding: &MeshVirtualServiceHttpRoutes,
+) -> bool {
+    !binding.name.starts_with(GAMMA_ROUTE_BINDING_NAME_PREFIX)
+        && export_to_is_namespace_private(&binding.export_to, &binding.namespace)
+}
+
 /// Whether `id` names a Gateway API GAMMA route proxy.
 pub fn is_gamma_http_route_proxy_id(id: &str) -> bool {
     id.starts_with(GAMMA_HTTP_ROUTE_PROXY_ID_PREFIX)

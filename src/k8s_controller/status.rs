@@ -13,13 +13,14 @@ use crate::config_sources::k8s::backend_tls_policy::{
 };
 use crate::config_sources::k8s::udp_amplification_policy::lookup_route_posture;
 use crate::config_sources::k8s::{
-    GAMMA_ROUTE_PROGRAMMED_SCOPE_NOTE, GammaParentKey, GammaParentOutcome,
-    GatewayApiAllowedRoutesNamespaces, GatewayApiBackendTlsPolicyStatus, GatewayApiListenerKey,
-    GatewayApiListenerParentKind, GatewayApiMaterializedRouteParent, GatewayApiRouteAttachment,
-    GatewayApiRouteConflict, GatewayApiRouteConflictKey, GatewayClassAuthority,
-    INCOMPATIBLE_FILTERS_MARKER, K8sObject, K8sResourceKey, K8sTranslateError, K8sTranslation,
-    K8sTranslationOptions, UNSUPPORTED_SHAPE_MARKER, backend_lb_policy_conflict_losers,
-    backend_lb_policy_status, gamma_parent_ref_key, gateway_api_route_conflict_keys_with_acc,
+    GAMMA_CONSUMER_ROUTE_PROGRAMMED_SCOPE_NOTE, GAMMA_PRODUCER_ROUTE_PROGRAMMED_SCOPE_NOTE,
+    GammaParentKey, GammaParentOutcome, GatewayApiAllowedRoutesNamespaces,
+    GatewayApiBackendTlsPolicyStatus, GatewayApiListenerKey, GatewayApiListenerParentKind,
+    GatewayApiMaterializedRouteParent, GatewayApiRouteAttachment, GatewayApiRouteConflict,
+    GatewayApiRouteConflictKey, GatewayClassAuthority, INCOMPATIBLE_FILTERS_MARKER, K8sObject,
+    K8sResourceKey, K8sTranslateError, K8sTranslation, K8sTranslationOptions,
+    UNSUPPORTED_SHAPE_MARKER, backend_lb_policy_conflict_losers, backend_lb_policy_status,
+    gamma_parent_ref_key, gateway_api_route_conflict_keys_with_acc,
     gateway_api_section_name_is_valid, gateway_api_status_conflict_context,
     merge_backend_lb_policy_status, namespace_selector_matches, parent_ref_is_service,
     parse_gateway_listener_allowed_route_namespaces, parse_reference_grant_permissions,
@@ -3789,18 +3790,35 @@ fn gamma_service_parent_status(
         ),
         Ok(translation) => match translation.gamma_route_parents.get(&key) {
             Some(GammaParentOutcome::Programmed { producer }) => {
-                let role = if *producer { "producer" } else { "consumer" };
-                (
-                    true,
-                    "Accepted".to_string(),
-                    format!("Ferrum accepted this {role} route for the mesh"),
-                    true,
-                    "Programmed".to_string(),
-                    format!(
-                        "Ferrum programmed this {role} route: {GAMMA_ROUTE_PROGRAMMED_SCOPE_NOTE}"
-                    ),
-                    None,
-                )
+                if *producer
+                    && let Some((prog_msg, conflict_msg)) =
+                        translation.gamma_route_scoped_conflicts.get(&key)
+                {
+                    (
+                        true,
+                        "Accepted".to_string(),
+                        "Ferrum accepted this producer route for the mesh".to_string(),
+                        true,
+                        "Programmed".to_string(),
+                        prog_msg.clone(),
+                        Some(conflict_msg.clone()),
+                    )
+                } else {
+                    let (role, scope_note) = if *producer {
+                        ("producer", GAMMA_PRODUCER_ROUTE_PROGRAMMED_SCOPE_NOTE)
+                    } else {
+                        ("consumer", GAMMA_CONSUMER_ROUTE_PROGRAMMED_SCOPE_NOTE)
+                    };
+                    (
+                        true,
+                        "Accepted".to_string(),
+                        format!("Ferrum accepted this {role} route for the mesh"),
+                        true,
+                        "Programmed".to_string(),
+                        format!("Ferrum programmed this {role} route: {scope_note}"),
+                        None,
+                    )
+                }
             }
             Some(GammaParentOutcome::NoRules) => (
                 true,

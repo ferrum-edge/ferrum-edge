@@ -30,9 +30,10 @@ pub use gateway_class::{
 // Issue #7538: the Gateway API status writer reports each GAMMA `Service`
 // parentRef from the outcome translation recorded under the same key.
 pub(crate) use gateway_api::gamma::{
-    GAMMA_ROUTE_PROGRAMMED_SCOPE_NOTE, gamma_parent_ref_key, parent_ref_is_service,
-    route_has_service_parent_ref,
+    GAMMA_CONSUMER_ROUTE_PROGRAMMED_SCOPE_NOTE, GAMMA_PRODUCER_ROUTE_PROGRAMMED_SCOPE_NOTE,
+    gamma_parent_ref_key, parent_ref_is_service, route_has_service_parent_ref,
 };
+pub(crate) use istio::service_host_components;
 // Re-exported for the integration suite's at-cap/over-cap L4 candidate and
 // projection assertions (`tests/integration/mesh_l7_routing_tests.rs`), which
 // must observe the same constants the translator enforces rather than
@@ -567,6 +568,14 @@ pub struct K8sTranslation {
     /// canonical parent key. The status writer projects `status.parents[]`
     /// for these parents from this map alone.
     pub gamma_route_parents: HashMap<GammaParentKey, GammaParentOutcome>,
+    /// Scoped VirtualService conflicts for programmed producer GAMMA routes
+    /// (issue #7538): when a cross-namespace waypoint VirtualService or a
+    /// namespace-private (`exportTo: ["."]`) producer-namespace VirtualService
+    /// can supersede GAMMA on a subset of subscribers, records
+    /// `(programmed_message, conflicted_message)` so `status.parents[]`
+    /// exposes `Conflicted=True` while preserving `Programmed=True` where the
+    /// route still serves.
+    pub gamma_route_scoped_conflicts: HashMap<GammaParentKey, (String, String)>,
 }
 
 /// One `Service` parentRef of an `HTTPRoute` / `GRPCRoute` (GAMMA, issue
@@ -1130,6 +1139,9 @@ pub(crate) struct K8sAccumulator {
     pub(crate) gamma_staged_routes: Vec<gateway_api::gamma::GammaStagedRoute>,
     /// Outcome of every GAMMA Service parentRef (issue #7538).
     pub(crate) gamma_route_parents: HashMap<GammaParentKey, GammaParentOutcome>,
+    /// Scoped VirtualService conflicts for programmed producer GAMMA routes
+    /// (issue #7538).
+    pub(crate) gamma_route_scoped_conflicts: HashMap<GammaParentKey, (String, String)>,
     /// Gateway API backendRef EndpointSlice attribution verdicts, built from
     /// the collected Pod/Node/EndpointSlice inventory before routes translate.
     endpoint_slice_guard: backend_ref::EndpointSliceGuard,
@@ -1286,6 +1298,7 @@ impl K8sAccumulator {
             service_cluster_ipv4s: HashMap::new(),
             gamma_staged_routes: Vec::new(),
             gamma_route_parents: HashMap::new(),
+            gamma_route_scoped_conflicts: HashMap::new(),
             endpoint_slice_guard: backend_ref::EndpointSliceGuard::default(),
             queued_warnings: HashSet::new(),
             mesh_config_registry: mesh_config::MeshConfigProviderRegistry::default(),
@@ -2017,6 +2030,7 @@ impl K8sAccumulator {
             transport_refused_route_attachments: transport_refused,
             endpoint_slices: self.endpoint_slice_guard,
             gamma_route_parents: self.gamma_route_parents,
+            gamma_route_scoped_conflicts: self.gamma_route_scoped_conflicts,
         }
     }
 }

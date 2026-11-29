@@ -365,7 +365,7 @@ fn producer_route_status_reports_the_service_parent_under_the_mesh_controller() 
         .as_str()
         .expect("message");
     assert!(
-        message.contains("Sidecar and NodeWaypoint"),
+        message.contains("Sidecar, NodeWaypoint, and bound ServiceWaypoint"),
         "status names where the route applies: {message}"
     );
 }
@@ -552,8 +552,9 @@ fn consumer_route_with_a_local_backend_is_namespace_local() {
 }
 
 /// Consumer routes need no ReferenceGrant for a cross-namespace backendRef
-/// (upstream GAMMA; the MESH-HTTP `MeshConsumerRoute` test relies on it). Cross-namespace
-/// GAMMA backends are unsupported in phase 1, so the route is accepted and `Pending`.
+/// (upstream GAMMA; the MESH-HTTP `MeshConsumerRoute` test relies on it).
+/// Phase 2 programs the route in the consumer namespace with its cross-namespace
+/// destination explicitly authorized on the mesh route binding.
 #[test]
 fn consumer_route_cross_namespace_backend_needs_no_reference_grant() {
     let route = http_route(
@@ -567,20 +568,79 @@ fn consumer_route_cross_namespace_backend_needs_no_reference_grant() {
     let mut objects = base_services();
     objects.push(route.clone());
     let translation = translate(&objects);
-    assert!(gamma_proxies(&translation.config).is_empty());
-    assert!(matches!(
+    let proxy = gamma_proxy(&translation.config);
+    assert_eq!(proxy.namespace, "clients");
+    assert_eq!(proxy.hosts[0], REVIEWS);
+    let binding = gamma_binding(&translation.config, "clients", "gamma_default_reviews")
+        .expect("consumer binding");
+    assert!(
+        binding.export_to.is_empty(),
+        "consumer route remains namespace-local"
+    );
+    assert!(
+        binding
+            .authorized_cross_namespace_targets
+            .iter()
+            .any(|target| target.namespace == "default" && target.name == "reviews"),
+        "cross-namespace consumer backend must be recorded in authorized_cross_namespace_targets: {:?}",
+        binding.authorized_cross_namespace_targets
+    );
+    assert_eq!(
         outcome(&translation, &route, PARENT),
-        Some(GammaParentOutcome::Pending { .. })
-    ));
+        Some(GammaParentOutcome::Programmed { producer: false })
+    );
     let parents = route_parents_status(&objects, "HTTPRoute", "reviews-consumer");
     let parent = mesh_parent(&parents);
     assert_condition(parent, "Accepted", "True", "Accepted");
     assert_condition(parent, "ResolvedRefs", "True", "ResolvedRefs");
-    assert_condition(parent, "Programmed", "False", "Pending");
+    assert_condition(parent, "Programmed", "True", "Programmed");
+    assert!(
+        condition(parent, "Programmed")["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("not admitted onto ServiceWaypoint")),
+        "consumer Programmed message must not claim ServiceWaypoint serving"
+    );
+}
+
+/// Port-scoped consumer routes program cleanly in Phase 2 (no longer blocked as
+/// `Pending` when referencing a cross-namespace Service parent with an explicit
+/// port).
+#[test]
+fn consumer_route_port_scoped_service_parent_is_programmed() {
+    let route = http_route(
+        "clients",
+        "reviews-consumer-port",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "namespace": "default", "port": 8080}],
+            "rules": [{"backendRefs": [{"name": "reviews", "namespace": "default", "port": 8080}]}]
+        }),
+    );
+    let mut objects = base_services();
+    objects.push(route.clone());
+    let translation = translate(&objects);
+    let proxy = gamma_proxy(&translation.config);
+    assert_eq!(proxy.namespace, "clients");
+    let rules = dispatch_rules(&translation.config);
+    assert_eq!(
+        rules[0]["match"]["port"],
+        json!(8080),
+        "port-scoped parentRef guards the dispatch rule on port 8080: {rules:?}"
+    );
+    assert_eq!(
+        outcome(&translation, &route, "core/Service/default/reviews/*/8080"),
+        Some(GammaParentOutcome::Programmed { producer: false })
+    );
+    let parents = route_parents_status(&objects, "HTTPRoute", "reviews-consumer-port");
+    let parent = mesh_parent(&parents);
+    assert_condition(parent, "Accepted", "True", "Accepted");
+    assert_condition(parent, "ResolvedRefs", "True", "ResolvedRefs");
+    assert_condition(parent, "Programmed", "True", "Programmed");
 }
 
 /// A producer route redirects every client's traffic, so a backendRef into a
-/// third namespace needs that namespace's ReferenceGrant.
+/// third namespace needs that namespace's ReferenceGrant. Once granted, Phase 2
+/// programs the route with the third-namespace target recorded in
+/// `authorized_cross_namespace_targets`.
 #[test]
 fn producer_route_backend_in_another_namespace_needs_a_reference_grant() {
     let route = http_route(
@@ -620,18 +680,26 @@ fn producer_route_backend_in_another_namespace_needs_a_reference_grant() {
         }),
     ));
     let translation = translate(&objects);
-    assert!(gamma_proxies(&translation.config).is_empty());
-    assert!(matches!(
-        outcome(&translation, &route, PARENT),
-        Some(GammaParentOutcome::Pending { .. })
-    ));
-    let parents = route_parents_status(&objects, "HTTPRoute", "reviews-producer");
-    assert_condition(
-        mesh_parent(&parents),
-        "ResolvedRefs",
-        "True",
-        "ResolvedRefs",
+    let proxy = gamma_proxy(&translation.config);
+    assert_eq!(proxy.namespace, "default");
+    let binding = gamma_binding(&translation.config, "default", "gamma_default_reviews")
+        .expect("producer binding");
+    assert!(
+        binding
+            .authorized_cross_namespace_targets
+            .iter()
+            .any(|target| target.namespace == "clients" && target.name == "proxy"),
+        "ReferenceGrant-permitted backend must be recorded in authorized_cross_namespace_targets: {:?}",
+        binding.authorized_cross_namespace_targets
     );
+    assert_eq!(
+        outcome(&translation, &route, PARENT),
+        Some(GammaParentOutcome::Programmed { producer: true })
+    );
+    let parents = route_parents_status(&objects, "HTTPRoute", "reviews-producer");
+    let parent = mesh_parent(&parents);
+    assert_condition(parent, "ResolvedRefs", "True", "ResolvedRefs");
+    assert_condition(parent, "Programmed", "True", "Programmed");
 }
 
 /// A consumer route can never route to a Service the control plane does not
@@ -980,6 +1048,411 @@ fn an_unexported_virtual_service_does_not_suppress_gamma() {
     assert_eq!(
         outcome(&translation, &route, PARENT),
         Some(GammaParentOutcome::Programmed { producer: true })
+    );
+}
+
+#[test]
+fn cross_namespace_waypoint_virtual_service_reports_waypoint_conflict_in_gamma_status() {
+    let mut reviews = service("default", "reviews", &[("http", 8080)]);
+    reviews
+        .metadata
+        .annotations
+        .insert("istio.io/use-waypoint".to_string(), "shared-wp".to_string());
+    reviews.metadata.annotations.insert(
+        "istio.io/use-waypoint-namespace".to_string(),
+        "clients".to_string(),
+    );
+    // Bound waypoint-local backend: statically admissible on `clients/shared-wp`.
+    let mut wp_backend = service("clients", "wp-backend", &[("http", 8080)]);
+    wp_backend
+        .metadata
+        .annotations
+        .insert("istio.io/use-waypoint".to_string(), "shared-wp".to_string());
+    let vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "clients",
+        "wp-reviews-vs",
+        json!({
+            "hosts": [REVIEWS],
+            "exportTo": ["default"],
+            "http": [{
+                "match": [{"uri": {"prefix": "/vs"}}],
+                "route": [{"destination": {"host": "wp-backend.clients.svc.cluster.local", "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let route = http_route("default", "reviews-route", split_route_spec());
+    let objects = vec![
+        reviews.clone(),
+        service("default", "ratings", &[("http", 8080)]),
+        wp_backend,
+        vs,
+        route.clone(),
+    ];
+    let translation = translate(&objects);
+    assert_eq!(
+        gamma_proxies(&translation.config).len(),
+        1,
+        "producer GAMMA route stays materialized for Sidecar/NodeWaypoint and DP fallback"
+    );
+    let parents = route_parents_status(&objects, "HTTPRoute", "reviews-route");
+    let parent = mesh_parent(&parents);
+    assert_condition(parent, "Accepted", "True", "Accepted");
+    assert_condition(parent, "Programmed", "True", "Programmed");
+    assert_condition(parent, "Conflicted", "True", "Conflicted");
+    let conflicted_msg = parent["conditions"]
+        .as_array()
+        .expect("conditions")
+        .iter()
+        .find(|c| c["type"] == "Conflicted")
+        .and_then(|c| c["message"].as_str())
+        .unwrap_or("");
+    assert!(
+        conflicted_msg.contains("clients/wp-reviews-vs"),
+        "Conflicted message must name superseding waypoint VirtualService: {conflicted_msg}"
+    );
+
+    // Negative control: a waypoint-namespace VirtualService targeting an
+    // UNBOUND Service in `clients` can never be carried by `clients/shared-wp`
+    // and must NOT emit `Conflicted=True`.
+    let unservable_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "clients",
+        "wp-unbound-vs",
+        json!({
+            "hosts": [REVIEWS],
+            "exportTo": ["default"],
+            "http": [{
+                "match": [{"uri": {"prefix": "/vs"}}],
+                "route": [{"destination": {"host": "unbound.clients.svc.cluster.local", "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let unservable_objects = vec![
+        reviews,
+        service("default", "ratings", &[("http", 8080)]),
+        service("clients", "unbound", &[("http", 8080)]),
+        unservable_vs,
+        route.clone(),
+    ];
+    let unservable_parents =
+        route_parents_status(&unservable_objects, "HTTPRoute", "reviews-route");
+    let unservable_parent = mesh_parent(&unservable_parents);
+    assert_condition(unservable_parent, "Accepted", "True", "Accepted");
+    assert_condition(unservable_parent, "Programmed", "True", "Programmed");
+    assert_condition(unservable_parent, "Conflicted", "False", "NoConflicts");
+
+    // Namespace-private (`exportTo: ["."]`) producer-namespace VirtualService
+    // using the exact Service FQDN on `/` must keep the producer GAMMA route
+    // materialized for importing namespaces and pass
+    // `GatewayConfig::validate_unique_listen_paths`, while surfacing
+    // `Conflicted=True` for the local namespace.
+    let private_fqdn_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "default",
+        "reviews-private-vs",
+        json!({
+            "hosts": [REVIEWS],
+            "exportTo": ["."],
+            "http": [{
+                "route": [{"destination": {"host": RATINGS, "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let mut private_objects = base_services();
+    private_objects.push(private_fqdn_vs);
+    private_objects.push(route);
+    let private_translation = translate(&private_objects);
+    private_translation
+        .config
+        .validate_unique_listen_paths()
+        .expect(
+            "CP config with exportTo: [\".\"] FQDN VS and producer GAMMA must pass unique listen-path validation",
+        );
+    assert!(
+        private_translation.config.proxies.iter().any(|p| {
+            !p.id.starts_with("istio-vs-gamma_")
+                && p.listen_path.as_deref() == Some("/")
+                && p.hosts.iter().any(|h| h.eq_ignore_ascii_case(REVIEWS))
+        }),
+        "private VirtualService proxy must claim {REVIEWS} on /"
+    );
+    assert!(
+        gamma_proxies(&private_translation.config).iter().any(|p| {
+            p.listen_path.as_deref() == Some("/")
+                && p.hosts.iter().any(|h| h.eq_ignore_ascii_case(REVIEWS))
+        }),
+        "exportTo: [\".\"] FQDN VirtualService on `/` must not erase producer GAMMA for importing namespaces"
+    );
+    let private_parents = route_parents_status(&private_objects, "HTTPRoute", "reviews-route");
+    let private_parent = mesh_parent(&private_parents);
+    assert_condition(private_parent, "Accepted", "True", "Accepted");
+    assert_condition(private_parent, "Programmed", "True", "Programmed");
+    assert_condition(private_parent, "Conflicted", "True", "Conflicted");
+
+    // A namespace-private VirtualService whose ONLY host is the Service's IPv4
+    // ClusterIP (no shared Service FQDN) must NOT bypass the `/` conflict check,
+    // because the data plane resolves Service precedence by Service hostname.
+    let reviews_with_vip = object(
+        "Service",
+        "v1",
+        "default",
+        "reviews",
+        json!({
+            "clusterIP": "10.96.0.20",
+            "selector": {"app": "reviews"},
+            "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}]
+        }),
+    );
+    let ratings_svc = object(
+        "Service",
+        "v1",
+        "default",
+        "ratings",
+        json!({
+            "selector": {"app": "ratings"},
+            "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}]
+        }),
+    );
+    let private_vip_only_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "default",
+        "reviews-vip-vs",
+        json!({
+            "hosts": ["10.96.0.20"],
+            "exportTo": ["."],
+            "http": [{
+                "route": [{"destination": {"host": RATINGS, "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let vip_objects = vec![
+        reviews_with_vip,
+        ratings_svc,
+        private_vip_only_vs,
+        object(
+            "HTTPRoute",
+            "gateway.networking.k8s.io/v1",
+            "default",
+            "reviews-route",
+            json!({
+                "parentRefs": [{"group": "", "kind": "Service", "name": "reviews"}],
+                "rules": [{
+                    "matches": [{"path": {"type": "PathPrefix", "value": "/gamma"}}],
+                    "backendRefs": [{"name": "ratings", "port": 8080}]
+                }]
+            }),
+        ),
+    ];
+    let vip_translation = translate(&vip_objects);
+    vip_translation
+        .config
+        .validate_unique_listen_paths()
+        .expect("VIP-only private VS conflict must keep CP listen paths valid");
+    assert!(
+        gamma_proxies(&vip_translation.config).is_empty(),
+        "VIP-only private VirtualService must still occupy `/` and block duplicate GAMMA emission"
+    );
+
+    // Direct validator rejection checks: `validate_unique_listen_paths` must
+    // reject VIP-only overlap, unrelated-host overlap, and multi-namespace
+    // (`exportTo: [".", "clients"]`) overlap between producer GAMMA and a VS.
+    let mut vip_overlap_cfg = private_translation.config.clone();
+    for proxy in &mut vip_overlap_cfg.proxies {
+        if proxy.id.starts_with("istio-vs-gamma_") {
+            proxy.hosts.push("10.96.0.20".to_string());
+        } else if proxy.id.starts_with("istio-vs-") {
+            proxy.hosts = vec!["10.96.0.20".to_string()];
+        }
+    }
+    assert!(
+        vip_overlap_cfg.validate_unique_listen_paths().is_err(),
+        "validator must reject VIP-only overlap between producer GAMMA and private VS"
+    );
+
+    let mut unrelated_host_cfg = private_translation.config.clone();
+    for proxy in &mut unrelated_host_cfg.proxies {
+        if proxy.id.starts_with("istio-vs-") {
+            proxy.hosts = vec!["api.example.com".to_string()];
+        }
+    }
+    assert!(
+        unrelated_host_cfg.validate_unique_listen_paths().is_err(),
+        "validator must reject unrelated non-parent-FQDN host overlap between producer GAMMA and private VS"
+    );
+
+    let mut multi_ns_export_cfg = private_translation.config.clone();
+    for binding in &mut multi_ns_export_cfg
+        .mesh
+        .as_mut()
+        .expect("mesh")
+        .virtual_service_http_routes
+    {
+        if !binding.name.starts_with("gamma_") {
+            binding.export_to = vec![".".to_string(), "clients".to_string()];
+        }
+    }
+    assert!(
+        multi_ns_export_cfg.validate_unique_listen_paths().is_err(),
+        "validator must reject overlap when VirtualService is also exported to another namespace"
+    );
+
+    // Foreign DNS suffix: sharing `reviews.default.svc.example.org` without
+    // `reviews.default.svc.cluster.local` must fail under the default
+    // `cluster.local` domain, and pass only when `example.org` is the mesh
+    // cluster domain.
+    let mut foreign_suffix_cfg = private_translation.config.clone();
+    for proxy in &mut foreign_suffix_cfg.proxies {
+        if proxy.id.starts_with("istio-vs-") {
+            proxy.hosts = vec!["reviews.default.svc.example.org".to_string()];
+        }
+    }
+    assert!(
+        foreign_suffix_cfg.validate_unique_listen_paths().is_err(),
+        "validator must reject foreign DNS suffix reviews.default.svc.example.org in a cluster.local mesh"
+    );
+    assert!(
+        foreign_suffix_cfg
+            .validate_unique_listen_paths_with_cluster_domain("example.org")
+            .is_ok(),
+        "validator must accept exact canonical parent FQDN when configured cluster_domain matches"
+    );
+
+    // Separate private (`exportTo: ["."]`) AND multi-namespace (`exportTo: ["clients"]`)
+    // bindings referencing the same VirtualService proxy must NOT qualify as
+    // namespace-private.
+    let mut split_bindings_cfg = private_translation.config.clone();
+    let extra_exported_binding = split_bindings_cfg
+        .mesh
+        .as_ref()
+        .expect("mesh")
+        .virtual_service_http_routes
+        .iter()
+        .find(|b| !b.name.starts_with("gamma_"))
+        .cloned()
+        .map(|mut b| {
+            b.name = "reviews-extra-export".to_string();
+            b.export_to = vec!["clients".to_string()];
+            b
+        })
+        .expect("private VS binding");
+    split_bindings_cfg
+        .mesh
+        .as_mut()
+        .expect("mesh")
+        .virtual_service_http_routes
+        .push(extra_exported_binding);
+    assert!(
+        split_bindings_cfg.validate_unique_listen_paths().is_err(),
+        "validator must reject overlap when ANY binding referencing the VS proxy exports outside its namespace"
+    );
+
+    // Even a GAMMA-named binding (`gamma_default_reviews`) that lists the
+    // non-GAMMA VirtualService proxy ID and exports outside its namespace must
+    // disqualify the VirtualService proxy from namespace-private coexistence.
+    let mut gamma_named_binding_cfg = private_translation.config.clone();
+    let private_vs_proxy_id = gamma_named_binding_cfg
+        .proxies
+        .iter()
+        .find(|p| p.id.starts_with("istio-vs-") && !p.id.starts_with("istio-vs-gamma_"))
+        .map(|p| p.id.clone())
+        .expect("private VS proxy");
+    let gamma_binding = gamma_named_binding_cfg
+        .mesh
+        .as_mut()
+        .expect("mesh")
+        .virtual_service_http_routes
+        .iter_mut()
+        .find(|b| b.name == "gamma_default_reviews")
+        .expect("producer GAMMA binding");
+    gamma_binding.proxy_ids.push(private_vs_proxy_id);
+    assert!(
+        gamma_named_binding_cfg
+            .validate_unique_listen_paths()
+            .is_err(),
+        "validator must reject overlap when a GAMMA-named binding also exports the VS proxy outside its namespace"
+    );
+
+    // Mixed-case host + clients-only export (`exportTo: ["clients"]`): the
+    // non-private VirtualService still occupies `/` on `reviews` regardless of
+    // host casing, so GAMMA must NOT emit a duplicate root proxy.
+    let mixed_case_clients_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "default",
+        "reviews-mixed-case-clients-vs",
+        json!({
+            "hosts": ["Reviews.default.svc.cluster.local"],
+            "exportTo": ["clients"],
+            "http": [{
+                "route": [{"destination": {"host": RATINGS, "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let mut mixed_case_objects = base_services();
+    mixed_case_objects.push(mixed_case_clients_vs);
+    mixed_case_objects.push(object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "default",
+        "reviews-route",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews"}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/gamma"}}],
+                "backendRefs": [{"name": "ratings", "port": 8080}]
+            }]
+        }),
+    ));
+    let mut mixed_case_translation = translate(&mixed_case_objects);
+    mixed_case_translation.config.normalize_fields();
+    mixed_case_translation
+        .config
+        .validate_unique_listen_paths()
+        .expect("mixed-case clients-only VS conflict must keep CP listen paths valid");
+    assert!(
+        gamma_proxies(&mixed_case_translation.config).is_empty(),
+        "mixed-case Reviews.default.svc.cluster.local VirtualService with exportTo: [\"clients\"] must occupy `/` and block duplicate GAMMA emission"
+    );
+
+    // Translation must also treat `exportTo: [".", "clients"]` as non-private
+    // (suppressing producer GAMMA at translation time).
+    let multi_ns_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "default",
+        "reviews-multi-ns-vs",
+        json!({
+            "hosts": [REVIEWS],
+            "exportTo": [".", "clients"],
+            "http": [{
+                "route": [{"destination": {"host": RATINGS, "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let mut multi_ns_objects = base_services();
+    multi_ns_objects.push(multi_ns_vs);
+    multi_ns_objects.push(object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "default",
+        "reviews-route",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews"}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/gamma"}}],
+                "backendRefs": [{"name": "ratings", "port": 8080}]
+            }]
+        }),
+    ));
+    let multi_ns_translation = translate(&multi_ns_objects);
+    assert!(
+        gamma_proxies(&multi_ns_translation.config).is_empty(),
+        "exportTo: [\".\", \"clients\"] VirtualService must not qualify as namespace-private coexistence"
     );
 }
 

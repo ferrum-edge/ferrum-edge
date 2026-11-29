@@ -4367,6 +4367,17 @@ impl GatewayConfig {
     ///
     /// Stream proxies are skipped (they route on `listen_port`, not path).
     pub fn validate_unique_listen_paths(&self) -> Result<(), Vec<String>> {
+        self.validate_unique_listen_paths_with_cluster_domain("cluster.local")
+    }
+
+    /// Variant of [`Self::validate_unique_listen_paths`] that accepts the mesh
+    /// cluster DNS domain (default `"cluster.local"`) used to canonicalize
+    /// producer GAMMA Service FQDNs when checking namespace-private
+    /// VirtualService coexistence.
+    pub fn validate_unique_listen_paths_with_cluster_domain(
+        &self,
+        cluster_domain: &str,
+    ) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
 
         // Split proxies into namespace+listen_port-scoped buckets: those with an
@@ -4441,7 +4452,55 @@ impl GatewayConfig {
             add_groups(2, crate::modes::mesh::mesh_ingress_listener_groups(mesh));
         }
 
-        for ((_, _, path), group) in &by_path {
+        // CP-side coexistence of a producer GAMMA root proxy and a strictly
+        // namespace-private (`exportTo: ["."]`, empty, or own-namespace-only)
+        // VirtualService root proxy in the same namespace sharing that producer
+        // Service's exact canonical FQDN for `cluster_domain` (issue #7538):
+        // importing namespaces receive only the GAMMA proxy, while the
+        // declaring namespace's data plane resolves precedence after backend
+        // binding so only one proxy survives into runtime config. Every binding
+        // referencing the VirtualService proxy must be namespace-private; VIP-only,
+        // foreign-suffix, unrelated-host, and multi-namespace-export overlaps
+        // are NOT exempted.
+        let cluster_domain = cluster_domain.trim().trim_matches('.').to_ascii_lowercase();
+        let mut producer_gamma_proxy_service: HashMap<(&str, &str), (&str, &str)> = HashMap::new();
+        let mut vs_proxy_all_private: HashMap<(&str, &str), bool> = HashMap::new();
+        if let Some(mesh) = self.mesh.as_deref() {
+            for binding in &mesh.virtual_service_http_routes {
+                if let Some((svc_ns, svc_name)) =
+                    crate::modes::mesh::config::gamma_binding_service_key(&binding.name)
+                    && svc_ns == binding.namespace
+                    && binding.export_to.iter().any(|t| t == "*")
+                {
+                    for id in &binding.proxy_ids {
+                        if crate::modes::mesh::config::is_gamma_http_route_proxy_id(id) {
+                            producer_gamma_proxy_service.insert(
+                                (binding.namespace.as_str(), id.as_str()),
+                                (svc_ns, svc_name),
+                            );
+                        }
+                    }
+                }
+                // Accumulate privacy for EVERY binding listing a non-GAMMA
+                // VirtualService proxy ID independently of binding name so a
+                // GAMMA-named binding exporting a VirtualService proxy outside
+                // its namespace cannot bypass the all-bindings-private check.
+                let is_private = crate::modes::mesh::config::export_to_is_namespace_private(
+                    &binding.export_to,
+                    &binding.namespace,
+                );
+                for id in &binding.proxy_ids {
+                    if !crate::modes::mesh::config::is_gamma_http_route_proxy_id(id) {
+                        vs_proxy_all_private
+                            .entry((binding.namespace.as_str(), id.as_str()))
+                            .and_modify(|all_priv| *all_priv &= is_private)
+                            .or_insert(is_private);
+                    }
+                }
+            }
+        }
+
+        for ((_, listen_port, path), group) in &by_path {
             if group.len() < 2 {
                 continue;
             }
@@ -4456,6 +4515,51 @@ impl GatewayConfig {
                             .and_then(|by_id| by_id.get(proxy_b.id.as_str())),
                     ) && owner_a == owner_b
                     {
+                        continue;
+                    }
+                    let shares_parent_fqdn =
+                        |gamma_proxy: &Proxy, vs_proxy: &Proxy, svc_ns: &str, svc_name: &str| {
+                            let expected_fqdn = if cluster_domain.is_empty() {
+                                format!(
+                                    "{}.{}.svc",
+                                    svc_name.to_ascii_lowercase(),
+                                    svc_ns.to_ascii_lowercase()
+                                )
+                            } else {
+                                format!(
+                                    "{}.{}.svc.{cluster_domain}",
+                                    svc_name.to_ascii_lowercase(),
+                                    svc_ns.to_ascii_lowercase()
+                                )
+                            };
+                            let has_exact_fqdn = |hosts: &[String]| {
+                                hosts.iter().any(|h| {
+                                    h.trim()
+                                        .trim_end_matches('.')
+                                        .eq_ignore_ascii_case(&expected_fqdn)
+                                })
+                            };
+                            has_exact_fqdn(&gamma_proxy.hosts) && has_exact_fqdn(&vs_proxy.hosts)
+                        };
+                    let gamma_and_private_vs = *path == "/"
+                        && listen_port.is_none()
+                        && (producer_gamma_proxy_service
+                            .get(&(proxy_a.namespace.as_str(), proxy_a.id.as_str()))
+                            .is_some_and(|&(svc_ns, svc_name)| {
+                                vs_proxy_all_private
+                                    .get(&(proxy_b.namespace.as_str(), proxy_b.id.as_str()))
+                                    == Some(&true)
+                                    && shares_parent_fqdn(proxy_a, proxy_b, svc_ns, svc_name)
+                            })
+                            || producer_gamma_proxy_service
+                                .get(&(proxy_b.namespace.as_str(), proxy_b.id.as_str()))
+                                .is_some_and(|&(svc_ns, svc_name)| {
+                                    vs_proxy_all_private
+                                        .get(&(proxy_a.namespace.as_str(), proxy_a.id.as_str()))
+                                        == Some(&true)
+                                        && shares_parent_fqdn(proxy_b, proxy_a, svc_ns, svc_name)
+                                }));
+                    if gamma_and_private_vs {
                         continue;
                     }
                     if ambiguous_path_host_overlap(&proxy_a.hosts, &proxy_b.hosts) {

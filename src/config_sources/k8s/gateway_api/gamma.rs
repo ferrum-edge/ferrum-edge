@@ -56,7 +56,7 @@
 //! HTTP-family ports of the Service no attached route covers get pass-through
 //! rules to the Service on that port.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
@@ -72,7 +72,8 @@ use crate::config_sources::k8s::{
     upstream_for_route,
 };
 use crate::modes::mesh::config::{
-    MeshVirtualServiceHttpRoutes, virtual_service_http_routes_exported_to_namespace,
+    MeshVirtualServiceHttpRoutes, MeshWaypointServiceRef,
+    virtual_service_http_routes_exported_to_namespace,
 };
 use crate::time_compat::UtcTimestamp;
 
@@ -97,19 +98,23 @@ use super::{
 /// Readable prefix of a group's one route proxy (inside
 /// [`crate::modes::mesh::config::GAMMA_HTTP_ROUTE_PROXY_ID_PREFIX`]).
 const GAMMA_SERVICE_PROXY_READABLE_PREFIX: &str = "istio-vs-gamma_service";
-/// Prefix of the `mesh.virtual_service_http_routes` binding name a GAMMA route
-/// group writes (`gamma_<service namespace>_<service>`). Kubernetes names never
-/// contain `_`, so it never collides with a VirtualService binding.
-pub(crate) const GAMMA_ROUTE_BINDING_NAME_PREFIX: &str = "gamma_";
-use crate::modes::mesh::config::{GAMMA_NO_FORWARD_HOST, GAMMA_ROUTE_UPSTREAM_ID_PREFIX};
+use crate::modes::mesh::config::{
+    GAMMA_NO_FORWARD_HOST, GAMMA_ROUTE_BINDING_NAME_PREFIX, GAMMA_ROUTE_UPSTREAM_ID_PREFIX,
+    export_to_is_namespace_private, is_namespace_private_virtual_service_binding,
+};
 /// Internal path-precedence metadata on a GAMMA dispatch rule; stripped before
 /// the rule leaves translation.
 const GAMMA_PATH_PRECEDENCE_KEY: &str = "_ferrum_gamma_path_precedence";
 
-/// Where a programmed GAMMA route is applied in this release, for status.
-pub(crate) const GAMMA_ROUTE_PROGRAMMED_SCOPE_NOTE: &str = "applied by Sidecar and NodeWaypoint \
-     mesh data planes to clients in the route's namespace; ServiceWaypoint data planes and \
-     clients in other namespaces are not served yet (issue #7538)";
+/// Where a programmed GAMMA producer route is applied in this release, for status.
+pub(crate) const GAMMA_PRODUCER_ROUTE_PROGRAMMED_SCOPE_NOTE: &str = "applied by Sidecar, \
+     NodeWaypoint, and bound ServiceWaypoint mesh data planes (projected across namespaces where \
+     visible and not overridden by a consumer route)";
+
+/// Where a programmed GAMMA consumer route is applied in this release, for status.
+pub(crate) const GAMMA_CONSUMER_ROUTE_PROGRAMMED_SCOPE_NOTE: &str = "applied by Sidecar and \
+     NodeWaypoint mesh data planes for clients in the route's namespace (not admitted onto \
+     ServiceWaypoint)";
 
 /// Whether `id` is a GAMMA route proxy id.
 pub(crate) fn is_gamma_route_proxy_id(id: &str) -> bool {
@@ -185,6 +190,10 @@ struct GammaRouteResources {
     /// [`GAMMA_PATH_PRECEDENCE_KEY`]).
     rules: Vec<Value>,
     upstreams: Vec<Upstream>,
+    /// Cross-namespace `(namespace, service_name)` targets authorized by this
+    /// route (ReferenceGrant-checked for producer routes; GEP-1294 consumer
+    /// routes require no ReferenceGrant).
+    cross_namespace_targets: BTreeSet<(String, String)>,
     blocked: Option<GammaParentOutcome>,
 }
 
@@ -818,12 +827,10 @@ fn gamma_route_backends(
             invalid_weight = invalid_weight.saturating_add(weight);
             continue;
         }
-        if backend_namespace != object.metadata.namespace && resources.blocked.is_none() {
-            resources.blocked = Some(GammaParentOutcome::Pending {
-                message: "a backendRef names a Service in another namespace; cross-namespace \
-                          GAMMA backends are unsupported in phase 1, so this route is not carried"
-                    .to_string(),
-            });
+        if backend_namespace != object.metadata.namespace {
+            resources
+                .cross_namespace_targets
+                .insert((backend_namespace.clone(), backend_name.to_string()));
         }
         valid_weight = valid_weight.saturating_add(weight);
         backends.push(RouteBackend {
@@ -851,14 +858,130 @@ fn gamma_route_backends(
     })
 }
 
-/// `(namespace, Service namespace, Service name)` → the mesh-bound
-/// VirtualService `(namespace, name)` whose carried `http[]` route names that
-/// Service there. Only a binding the namespace's own clients receive (its
-/// `exportTo` admits its namespace) counts, and only exact Service host forms;
-/// a wildcard host never names one Service.
-fn virtual_service_service_claims(
+/// Whether every destination referenced by `proxy` passes static ServiceWaypoint
+/// admission for `wb` (`service_waypoint_route_destination_admitted` in
+/// `slice.rs`), so an unservable VirtualService targeting an unbound Service in
+/// the waypoint's namespace never triggers a false waypoint conflict status.
+fn proxy_destinations_statically_admissible_on_waypoint(
     acc: &K8sAccumulator,
-) -> HashMap<(String, String, String), (String, String)> {
+    proxy: &Proxy,
+    binding: &MeshVirtualServiceHttpRoutes,
+    wb: &crate::modes::mesh::config::MeshWaypointBinding,
+    cluster_domain: &str,
+) -> bool {
+    let mut hosts: Vec<&str> = Vec::new();
+    let mut upstream_ids: HashSet<&str> = HashSet::new();
+    if let Some(uid) = proxy.upstream_id.as_deref() {
+        upstream_ids.insert(uid);
+    } else if !proxy.backend_host.trim().is_empty() {
+        hosts.push(proxy.backend_host.as_str());
+    }
+    let attached_plugins: HashSet<&str> = proxy
+        .plugins
+        .iter()
+        .map(|assoc| assoc.plugin_config_id.as_str())
+        .collect();
+    for plugin in &acc.config.plugin_configs {
+        if plugin.namespace != proxy.namespace
+            || plugin.plugin_name != "mesh_route_dispatch"
+            || (plugin.proxy_id.as_deref() != Some(proxy.id.as_str())
+                && !attached_plugins.contains(plugin.id.as_str()))
+        {
+            continue;
+        }
+        if let Some(rules) = plugin
+            .config
+            .get("rules")
+            .and_then(serde_json::Value::as_array)
+        {
+            for rule in rules {
+                let Some(dest) = rule.get("destination") else {
+                    continue;
+                };
+                if let Some(uid) = dest.get("upstream_id").and_then(serde_json::Value::as_str) {
+                    upstream_ids.insert(uid);
+                } else if let Some(host) = dest
+                    .get("backend_host")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|h| !h.trim().is_empty())
+                {
+                    hosts.push(host);
+                }
+            }
+        }
+    }
+    for uid in upstream_ids {
+        let Some(upstream) = acc
+            .config
+            .upstreams
+            .iter()
+            .find(|u| u.namespace == proxy.namespace && u.id == uid)
+        else {
+            return false;
+        };
+        for target in &upstream.targets {
+            if !target.host.trim().is_empty() {
+                hosts.push(target.host.as_str());
+            }
+        }
+    }
+    let svc_suffix = (!cluster_domain.is_empty()).then(|| format!(".svc.{cluster_domain}"));
+    hosts.into_iter().all(|raw_host| {
+        let canonical = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if canonical.is_empty() {
+            return false;
+        }
+        if let Some((svc_name, svc_ns)) =
+            crate::config_sources::k8s::istio::service_host_components(
+                &canonical,
+                &proxy.namespace,
+                cluster_domain,
+            )
+            && acc.service_exists(svc_ns, svc_name)
+            && svc_ns == proxy.namespace
+        {
+            return wb
+                .services
+                .iter()
+                .any(|bound| bound.namespace == svc_ns && bound.name == svc_name);
+        }
+        if let Some((svc_ns, svc_name)) =
+            crate::modes::mesh::slice::carried_route_cross_namespace_service(
+                raw_host,
+                &proxy.namespace,
+                cluster_domain,
+            )
+            && acc.service_exists(&svc_ns, &svc_name)
+        {
+            return binding
+                .authorized_cross_namespace_targets
+                .iter()
+                .any(|auth| auth.namespace == svc_ns && auth.name == svc_name);
+        }
+        let names_cluster_service = canonical.ends_with(".svc")
+            || svc_suffix
+                .as_deref()
+                .is_some_and(|suffix| canonical.ends_with(suffix));
+        !names_cluster_service
+    })
+}
+
+struct VirtualServiceClaimTables {
+    /// Unconditional conflicts `(route_ns, svc_ns, svc_name)` -> `(vs_ns, vs_name)`
+    /// that suppress GAMMA at translation time: mesh-wide (`exportTo: ["*"]`)
+    /// VirtualServices for producer GAMMA, and any local-visible VirtualService
+    /// for namespace-local consumer GAMMA.
+    unconditional: HashMap<(String, String, String), (String, String)>,
+    /// Scoped conflicts for producer GAMMA routes `(svc_ns, svc_name)` ->
+    /// `(programmed_message, conflicted_message)`:
+    /// - a namespace-private (`exportTo: ["."]`, non-`"*"`) VirtualService in
+    ///   `svc_ns` (which does NOT reach importing namespaces, so producer GAMMA
+    ///   stays materialized for importers and DP fallback), or
+    /// - a statically-admissible cross-namespace ServiceWaypoint VirtualService.
+    producer_scoped: HashMap<(String, String), (String, String)>,
+}
+
+fn collect_virtual_service_claims(acc: &K8sAccumulator) -> VirtualServiceClaimTables {
     let proxies: HashMap<(&str, &str), &Proxy> = acc
         .config
         .proxies
@@ -871,13 +994,15 @@ fn virtual_service_service_claims(
         .trim()
         .trim_matches('.')
         .to_ascii_lowercase();
-    let mut claims = HashMap::new();
+    let mut unconditional = HashMap::new();
+    let mut producer_scoped = HashMap::new();
     for binding in &acc.mesh.virtual_service_http_routes {
-        if binding.name.starts_with(GAMMA_ROUTE_BINDING_NAME_PREFIX)
-            || !virtual_service_http_routes_exported_to_namespace(binding, &binding.namespace)
-        {
+        if binding.name.starts_with(GAMMA_ROUTE_BINDING_NAME_PREFIX) {
             continue;
         }
+        let exported_to_self =
+            virtual_service_http_routes_exported_to_namespace(binding, &binding.namespace);
+        let is_namespace_private = is_namespace_private_virtual_service_binding(binding);
         for id in &binding.proxy_ids {
             let Some(proxy) = proxies.get(&(binding.namespace.as_str(), id.as_str())) else {
                 continue;
@@ -896,17 +1021,87 @@ fn virtual_service_service_claims(
                 else {
                     continue;
                 };
-                claims
-                    .entry((
-                        binding.namespace.clone(),
-                        namespace.to_string(),
-                        service.to_string(),
-                    ))
-                    .or_insert_with(|| (binding.namespace.clone(), binding.name.clone()));
+                if exported_to_self {
+                    let is_producer_group = binding.namespace == namespace;
+                    if !is_producer_group || !is_namespace_private {
+                        unconditional
+                            .entry((
+                                binding.namespace.clone(),
+                                namespace.to_string(),
+                                service.to_string(),
+                            ))
+                            .or_insert_with(|| (binding.namespace.clone(), binding.name.clone()));
+                    } else {
+                        // Namespace-private (`exportTo: ["."]`) VS in the
+                        // Service's own namespace: keep producer GAMMA alive
+                        // for importing namespaces and DP fallback, while
+                        // reporting the local-namespace conflict on status.
+                        let vs_ref = format!("{}/{}", binding.namespace, binding.name);
+                        producer_scoped
+                            .entry((namespace.to_string(), service.to_string()))
+                            .or_insert_with(|| {
+                                (
+                                    format!(
+                                        "Ferrum programmed this producer route for importing \
+                                         namespaces; inside namespace {:?} it is superseded by \
+                                         namespace-scoped VirtualService {vs_ref} whenever that \
+                                         VirtualService is bound",
+                                        binding.namespace
+                                    ),
+                                    format!(
+                                        "superseded in namespace {:?} by namespace-scoped \
+                                         VirtualService {vs_ref} (still applied for importing \
+                                         namespaces)",
+                                        binding.namespace
+                                    ),
+                                )
+                            });
+                    }
+                }
+                if binding.namespace != namespace
+                    && virtual_service_http_routes_exported_to_namespace(binding, namespace)
+                    && acc.mesh.waypoint_bindings.iter().any(|wb| {
+                        wb.namespace == binding.namespace
+                            && (wb.waypoint_for.eq_ignore_ascii_case("service")
+                                || wb.waypoint_for.eq_ignore_ascii_case("all"))
+                            && wb
+                                .services
+                                .iter()
+                                .any(|svc| svc.namespace == namespace && svc.name == service)
+                            && proxy_destinations_statically_admissible_on_waypoint(
+                                acc,
+                                proxy,
+                                binding,
+                                wb,
+                                &cluster_domain,
+                            )
+                    })
+                {
+                    let vs_ref = format!("{}/{}", binding.namespace, binding.name);
+                    producer_scoped
+                        .entry((namespace.to_string(), service.to_string()))
+                        .or_insert_with(|| {
+                            (
+                                format!(
+                                    "Ferrum programmed this producer route for Sidecar and \
+                                     NodeWaypoint; on bound ServiceWaypoint it is superseded by \
+                                     VirtualService {vs_ref} whenever that VirtualService is \
+                                     admitted and bound"
+                                ),
+                                format!(
+                                    "superseded on bound ServiceWaypoint by VirtualService \
+                                     {vs_ref} (still applied on Sidecar and NodeWaypoint)"
+                                ),
+                            )
+                        });
+                }
             }
         }
     }
-    claims
+    VirtualServiceClaimTables {
+        unconditional,
+        producer_scoped,
+    }
 }
 
 /// Snapshot-wide pass, run after every object translated: apply GAMMA
@@ -917,7 +1112,7 @@ pub(super) fn finalize(acc: &mut K8sAccumulator) {
     if staged.is_empty() {
         return;
     }
-    let virtual_service_claims = virtual_service_service_claims(acc);
+    let claims = collect_virtual_service_claims(acc);
     let mut groups: BTreeMap<(String, String, String), Vec<GammaStagedRoute>> = BTreeMap::new();
     for route in staged {
         groups
@@ -934,8 +1129,24 @@ pub(super) fn finalize(acc: &mut K8sAccumulator) {
             compare_creation_timestamps(&left.creation_timestamp, &right.creation_timestamp)
                 .then_with(|| left.route.cmp(&right.route))
         });
-        let virtual_service = virtual_service_claims.get(&group).cloned();
-        finalize_group(acc, &group.0, &group.1, &group.2, routes, virtual_service);
+        let virtual_service = claims.unconditional.get(&group).cloned();
+        let scoped_conflict = if group.0 == group.1 {
+            claims
+                .producer_scoped
+                .get(&(group.1.clone(), group.2.clone()))
+                .cloned()
+        } else {
+            None
+        };
+        finalize_group(
+            acc,
+            &group.0,
+            &group.1,
+            &group.2,
+            routes,
+            virtual_service,
+            scoped_conflict,
+        );
     }
 }
 
@@ -964,6 +1175,7 @@ fn finalize_group(
     service_name: &str,
     routes: Vec<GammaStagedRoute>,
     virtual_service: Option<(String, String)>,
+    scoped_conflict: Option<(String, String)>,
 ) {
     if let Some((vs_namespace, vs_name)) = virtual_service {
         let outcome = GammaParentOutcome::Conflicted {
@@ -1010,6 +1222,7 @@ fn finalize_group(
     };
     let mut rules: Vec<Value> = Vec::new();
     let mut upstreams: Vec<Upstream> = Vec::new();
+    let mut cross_namespace_targets: BTreeSet<(String, String)> = BTreeSet::new();
     let mut programmed: Vec<(GammaStagedRoute, Vec<GammaParent>)> = Vec::new();
     let mut covered: Option<BTreeSet<u16>> = Some(BTreeSet::new());
     for mut route in eligible {
@@ -1063,6 +1276,7 @@ fn finalize_group(
         };
         rules.extend(resources.rules);
         upstreams.extend(resources.upstreams);
+        cross_namespace_targets.extend(resources.cross_namespace_targets);
         programmed.push((route, serving_parents));
     }
     if programmed.is_empty() {
@@ -1081,34 +1295,61 @@ fn finalize_group(
     };
 
     // HTTP-family ports no attached route covers keep plain Service routing:
-    // they pass through to the Service on that port.
+    // they pass through to the Service on that port. For a port-scoped
+    // consumer route, the parent Service lives in another namespace, so add it
+    // to `authorized_cross_namespace_targets` so the pass-through legs ride
+    // `#7499`'s cross-namespace transport on Sidecar/NodeWaypoint.
     let uncovered: Vec<u16> = match covered.as_ref() {
         Some(covered) => http_ports.difference(covered).copied().collect(),
         None => Vec::new(),
     };
     if !uncovered.is_empty() && !producer {
-        // The pass-through destination is the parent Service, in another
-        // namespace, which mesh data planes do not carry yet.
-        record_serving_parents(
-            acc,
-            &programmed,
-            GammaParentOutcome::Pending {
-                message: "a port-scoped consumer route passes the Service's other ports through \
-                          to the Service in another namespace; cross-namespace GAMMA backends are \
-                          unsupported in phase 1, so this route is not carried"
-                    .to_string(),
-            },
-        );
-        return;
+        cross_namespace_targets.insert((service_namespace.to_string(), service_name.to_string()));
     }
 
-    // Never take over a `/` slot another source serves for one of the hosts.
+    // Never take over a `/` slot another source serves for one of the hosts,
+    // except a namespace-private (`exportTo: ["."]`, non-`"*"`) mesh-bound
+    // VirtualService in the producer Service's namespace that shares the parent
+    // Service FQDN (which stays local while this producer GAMMA proxy serves
+    // importing namespaces and DP fallback, issue #7538). VIP-only overlap is
+    // NOT exempted because the data plane resolves precedence by Service name.
+    let pass_through_host =
+        service_dns_name(service_name, service_namespace, &acc.options.cluster_domain);
+    let canonical_host = |host: &str| host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let canonical_pass_through = canonical_host(&pass_through_host);
+    let canonical_hosts: HashSet<String> = hosts.iter().map(|h| canonical_host(h)).collect();
+    let mut vs_proxy_all_private: HashMap<&str, bool> = HashMap::new();
+    if producer {
+        for b in &acc.mesh.virtual_service_http_routes {
+            if b.namespace == route_namespace {
+                let is_private = export_to_is_namespace_private(&b.export_to, &b.namespace);
+                for id in &b.proxy_ids {
+                    if !is_gamma_route_proxy_id(id) {
+                        vs_proxy_all_private
+                            .entry(id.as_str())
+                            .and_modify(|all_priv| *all_priv &= is_private)
+                            .or_insert(is_private);
+                    }
+                }
+            }
+        }
+    }
     let occupied = acc.config.proxies.iter().any(|existing| {
+        let is_coexisting_private_vs = vs_proxy_all_private.get(existing.id.as_str())
+            == Some(&true)
+            && existing
+                .hosts
+                .iter()
+                .any(|h| canonical_host(h) == canonical_pass_through);
         existing.namespace == route_namespace
             && !is_gamma_route_proxy_id(&existing.id)
+            && !is_coexisting_private_vs
             && existing.listen_path.as_deref() == Some("/")
             && existing.listen_port.is_none()
-            && existing.hosts.iter().any(|host| hosts.contains(host))
+            && existing
+                .hosts
+                .iter()
+                .any(|host| canonical_hosts.contains(&canonical_host(host)))
     });
     if occupied {
         record_serving_parents(
@@ -1126,8 +1367,6 @@ fn finalize_group(
     }
 
     sort_group_rules(&mut rules);
-    let pass_through_host =
-        service_dns_name(service_name, service_namespace, &acc.options.cluster_domain);
     rules.extend(
         uncovered
             .iter()
@@ -1204,13 +1443,29 @@ fn finalize_group(
                 Vec::new()
             },
             proxy_ids: vec![proxy_id],
-            authorized_cross_namespace_targets: Vec::new(),
+            authorized_cross_namespace_targets: cross_namespace_targets
+                .into_iter()
+                .map(|(namespace, name)| MeshWaypointServiceRef { namespace, name })
+                .collect(),
         });
     record_serving_parents(
         acc,
         &programmed,
         GammaParentOutcome::Programmed { producer },
     );
+    if producer && let Some(conflict_messages) = scoped_conflict {
+        for (route, parents) in &programmed {
+            for parent in parents {
+                acc.gamma_route_scoped_conflicts.insert(
+                    GammaParentKey {
+                        route: route.route.clone(),
+                        parent_ref: parent.key.clone(),
+                    },
+                    conflict_messages.clone(),
+                );
+            }
+        }
+    }
 }
 
 /// Order a group's rules by Gateway API precedence across every attached

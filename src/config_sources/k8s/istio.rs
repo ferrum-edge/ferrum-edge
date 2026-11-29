@@ -6407,7 +6407,7 @@ fn resolve_destination_port(
 /// dots that aren't the root anchor, consecutive dots) are also rejected.
 /// Callers MUST treat `None` as "this host is not a Kubernetes service
 /// reference" and surface a clear error instead of attempting a service lookup.
-pub(super) fn service_host_components<'a>(
+pub(crate) fn service_host_components<'a>(
     host: &'a str,
     default_namespace: &'a str,
     cluster_domain: &str,

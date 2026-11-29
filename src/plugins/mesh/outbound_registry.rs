@@ -471,12 +471,18 @@ fn normalise_host_part(host: &str) -> Result<String, &'static str> {
         if host.ends_with(']')
             && let Ok(IpAddr::V6(addr)) = host[1..host.len() - 1].parse::<IpAddr>()
         {
-            return Ok(format!("[{addr}]"));
+            return Ok(match addr.to_ipv4_mapped() {
+                Some(v4) => v4.to_string(),
+                None => format!("[{addr}]"),
+            });
         }
         return Err("expected a bracketed IPv6 literal with an optional port in 1..=65535 or *");
     }
     if let Ok(IpAddr::V6(addr)) = host.parse::<IpAddr>() {
-        return Ok(format!("[{addr}]"));
+        return Ok(match addr.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => format!("[{addr}]"),
+        });
     }
     let host = host.trim_end_matches('.');
     let suffix = host.strip_prefix("*.").unwrap_or(host);
@@ -507,7 +513,14 @@ fn normalise_request_host_into(host: &str, buf: &mut String) {
         && host.ends_with(']')
         && let Ok(IpAddr::V6(addr)) = host[1..host.len() - 1].parse::<IpAddr>()
     {
-        let _ = write!(buf, "[{addr}]");
+        match addr.to_ipv4_mapped() {
+            Some(v4) => {
+                let _ = write!(buf, "{v4}");
+            }
+            None => {
+                let _ = write!(buf, "[{addr}]");
+            }
+        }
         return;
     }
     for byte in host.bytes() {

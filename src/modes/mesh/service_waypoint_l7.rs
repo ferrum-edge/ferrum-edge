@@ -471,6 +471,17 @@ impl std::fmt::Debug for PartitionRouter {
 const PARTITION_ROUTER_CACHE_ENTRIES: usize = 256;
 /// Shard count of one partition router's caches (power of two, >= 2).
 const PARTITION_ROUTER_SHARDS: usize = 2;
+/// Parse an authority host (bare IPv4, bare IPv6, or bracketed `[IPv6]`) into
+/// its canonical [`IpAddr`] (`::ffff:a.b.c.d` folded to `a.b.c.d`).
+fn parse_authority_host_ip(host: &str) -> Option<IpAddr> {
+    let trimmed = host.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    bare.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
+}
+
 /// The route table of one bound Service HTTP port.
 #[derive(Debug, Clone)]
 pub struct ServiceWaypointL7RoutePartition {
@@ -481,7 +492,15 @@ pub struct ServiceWaypointL7RoutePartition {
     /// inner `Host` for Service B inside a tunnel to Service A is a host
     /// mismatch, never a route to B).
     pub admitted_hosts: Vec<String>,
-    /// Carried VirtualService routes the control plane attached to this
+    /// Non-ambiguous canonical IPv4 and IPv6 cluster IP addresses of THIS bound
+    /// Service (issue #7538 F4). Admitted as inner `Host` literals (bare or
+    /// bracketed IPv6) and mapped onto `canonical_service_host` when resolving
+    /// carried routes, while another bound Service's IP remains refused.
+    pub service_addresses: Vec<IpAddr>,
+    /// Canonical Service FQDN used to resolve carried routes when an admitted
+    /// inner request addresses this Service by an IPv4/IPv6 cluster IP literal.
+    canonical_service_host: Option<String>,
+    /// Carried VirtualService/GAMMA routes the control plane attached to this
     /// Service (`ServiceWaypointRouteAttachment`) that survived the data
     /// plane's binding, in configuration order. They shadow the default route
     /// on the paths they match.
@@ -498,8 +517,17 @@ pub struct ServiceWaypointL7RoutePartition {
 impl ServiceWaypointL7RoutePartition {
     /// Whether an inner request host (port already stripped) belongs to this
     /// bound Service.
+    ///
+    /// Numeric IP authorities (IPv4, bare or bracketed IPv6, IPv4-mapped IPv6)
+    /// ALWAYS go through the canonical, port-aware collision-filtered
+    /// `service_addresses` list — never `admitted_hosts` — so a shared IPv4 or
+    /// IPv6 VIP can never bypass collision checks via a carried route's host
+    /// list (issue #7538).
     pub fn admits_host(&self, host: &str) -> bool {
         let trimmed = host.strip_suffix('.').unwrap_or(host);
+        if let Some(ip) = parse_authority_host_ip(trimmed) {
+            return self.service_addresses.contains(&ip);
+        }
         self.admitted_hosts
             .iter()
             .any(|admitted| admitted.eq_ignore_ascii_case(trimmed))
@@ -522,11 +550,29 @@ impl ServiceWaypointL7RoutePartition {
     }
 
     /// Resolve an admitted inner request to a route of THIS partition only:
-    /// the carried VirtualService route matching `host` and `path` (shared
-    /// router semantics), else the bound Service's default L7 route if it has
-    /// reachable backing workloads. Never a route of another bound Service,
-    /// never a route of the shared table.
+    /// the carried VirtualService/GAMMA route matching `host` and `path`
+    /// (shared router semantics), else the bound Service's default L7 route if
+    /// it has reachable backing workloads. Never a route of another bound
+    /// Service, never a route of the shared table.
     pub fn resolve(&self, host: &str, path: &str) -> Option<crate::router_cache::RouteMatch> {
+        let trimmed = host.strip_suffix('.').unwrap_or(host);
+        if let Some(ip) = parse_authority_host_ip(trimmed) {
+            if !self.service_addresses.contains(&ip) {
+                return None;
+            }
+            if let Some(router) = self.carried_router.as_ref()
+                && let Some(canonical_host) = self.canonical_service_host.as_deref()
+                && let Some(matched) = router.0.find_proxy(Some(canonical_host), path)
+            {
+                return Some(matched);
+            }
+            let default_route = self.default_route.as_ref()?;
+            return Some(crate::router_cache::RouteMatch {
+                proxy: Arc::clone(default_route),
+                path_params: Vec::new(),
+                matched_prefix_len: default_route.listen_path.as_deref().map_or(0, str::len),
+            });
+        }
         if let Some(router) = self.carried_router.as_ref()
             && let Some(matched) = router.0.find_proxy(Some(host), path)
         {
@@ -637,7 +683,7 @@ impl ServiceWaypointL7Routes {
                     )
                 })
                 .collect();
-            let carried_routes: Vec<Arc<Proxy>> = config
+            let mut carried_routes: Vec<Arc<Proxy>> = config
                 .proxies
                 .iter()
                 .filter(|proxy| {
@@ -647,10 +693,34 @@ impl ServiceWaypointL7Routes {
                 })
                 .map(|proxy| Arc::new(proxy.clone()))
                 .collect();
-            let mut admitted_hosts: BTreeSet<String> = binding.hosts.iter().cloned().collect();
+            // Issue #7538: a bound Service's L7 partition never serves both a
+            // surviving Istio VirtualService and a GAMMA HTTPRoute/GRPCRoute.
+            // Evaluated here AFTER `rebind_virtual_service_http_routes` so only
+            // a VirtualService that survived subscriber scope AND live backend
+            // binding suppresses GAMMA; a scaled-to-zero or refused
+            // VirtualService preserves the valid GAMMA route.
+            if carried_routes
+                .iter()
+                .any(|proxy| !super::config::is_gamma_http_route_proxy_id(&proxy.id))
+            {
+                carried_routes
+                    .retain(|proxy| !super::config::is_gamma_http_route_proxy_id(&proxy.id));
+            }
+            let mut admitted_hosts: BTreeSet<String> = binding
+                .hosts
+                .iter()
+                .filter(|host| parse_authority_host_ip(host).is_none())
+                .cloned()
+                .collect();
             for route in &carried_routes {
                 for host in &route.hosts {
                     let host = canonical_host(host);
+                    if parse_authority_host_ip(&host).is_some() {
+                        // Numeric IP authorities (IPv4/IPv6/mapped) always go
+                        // through the collision-filtered `service_addresses`
+                        // check, never `admitted_hosts` (issue #7538).
+                        continue;
+                    }
                     let other_bound_service =
                         host_owner
                             .get(host.as_str())
@@ -728,11 +798,34 @@ impl ServiceWaypointL7Routes {
                     ),
                 ))
             });
+            let service_addresses: Vec<IpAddr> = binding
+                .service_addresses
+                .iter()
+                .map(|raw| raw.to_canonical())
+                .filter(|ip| {
+                    matches!(
+                        index.by_address.get(&(*ip, target.service_port)),
+                        Some(IndexedTarget::Target(unique))
+                            if unique.namespace == target.namespace
+                                && unique.service == target.service
+                    )
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let canonical_service_host = binding
+                .hosts
+                .iter()
+                .map(|host| canonical_host(host))
+                .filter(|host| !host.is_empty())
+                .max_by_key(|host| host.len());
             partitions.insert(
                 target.clone(),
                 ServiceWaypointL7RoutePartition {
                     target: target.clone(),
                     admitted_hosts: admitted_hosts.into_iter().collect(),
+                    service_addresses,
+                    canonical_service_host,
                     carried_routes,
                     default_route,
                     carried_router,

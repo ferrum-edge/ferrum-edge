@@ -8824,3 +8824,372 @@ mod managed_jwks_distribution {
         server_handle.abort();
     }
 }
+
+/// End-to-end ConfigSync gRPC convergence for custom-domain producer GAMMA +
+/// namespace-private VirtualService coexistence (issue #7538):
+/// - DP1 connects BEFORE any incremental change.
+/// - Adding the private VirtualService (post-commit projection check) pushes a
+///   projected FULL_SNAPSHOT on DP1's existing stream (zero disconnect/divergence),
+///   converging DP1 to the complete applied config of a fresh subscriber DP2,
+///   while MeshSubscribe still receives the original unstripped delta.
+/// - Removing the private VirtualService (pre-commit projection check) pushes a
+///   projected FULL_SNAPSHOT restoring GAMMA on DP1's existing stream, converging
+///   DP1 to the complete applied config of a fresh subscriber DP3, while
+///   MeshSubscribe still receives the original removal delta.
+#[tokio::test(flavor = "multi_thread")]
+async fn configsync_connected_dp_converges_on_custom_domain_gamma_private_vs_add_and_remove() {
+    use ferrum_edge::config::db_backend::{IncrementalResult, NamespacedResourceId};
+    use ferrum_edge::grpc::cp_server::{CpScope, DpNodeRegistry};
+    use ferrum_edge::grpc::mesh_registry::MeshNodeRegistry;
+    use ferrum_edge::grpc::mesh_server::MeshConfigBroadcast;
+    use ferrum_edge::k8s_controller::CpPublicationGate;
+    use ferrum_edge::modes::mesh::config::{MeshConfig, MeshVirtualServiceHttpRoutes};
+    use std::collections::HashMap;
+
+    let base_loaded_at = UtcTimestamp::from_unix_timestamp(1_700_000_000).unwrap();
+    let add_poll_ts = UtcTimestamp::from_unix_timestamp(1_700_000_010).unwrap();
+    let remove_poll_ts = UtcTimestamp::from_unix_timestamp(1_700_000_020).unwrap();
+
+    let mut gamma_proxy = create_test_proxy("istio-vs-gamma_service-reviews", "/");
+    gamma_proxy.namespace = "ferrum".to_string();
+    gamma_proxy.listen_port = None;
+    gamma_proxy.hosts = vec!["reviews.ferrum.svc.example.org".to_string()];
+
+    let mut private_vs_proxy = create_test_proxy("istio-vs-reviews-private", "/");
+    private_vs_proxy.namespace = "ferrum".to_string();
+    private_vs_proxy.listen_port = None;
+    private_vs_proxy.hosts = vec!["reviews.ferrum.svc.example.org".to_string()];
+
+    let base_config = GatewayConfig {
+        version: "1".to_string(),
+        proxies: vec![gamma_proxy.clone()],
+        mesh: Some(Box::new(MeshConfig {
+            virtual_service_http_routes: vec![
+                MeshVirtualServiceHttpRoutes {
+                    name: "gamma_ferrum_reviews".to_string(),
+                    namespace: "ferrum".to_string(),
+                    export_to: vec!["*".to_string()],
+                    proxy_ids: vec![gamma_proxy.id.clone()],
+                    authorized_cross_namespace_targets: Vec::new(),
+                },
+                MeshVirtualServiceHttpRoutes {
+                    name: "reviews-private-vs".to_string(),
+                    namespace: "ferrum".to_string(),
+                    export_to: vec![".".to_string()],
+                    proxy_ids: vec![private_vs_proxy.id.clone()],
+                    authorized_cross_namespace_targets: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        })),
+        loaded_at: base_loaded_at,
+        ..Default::default()
+    };
+
+    let config_arc = Arc::new(ArcSwap::from_pointee(base_config));
+    let publication_gate = CpPublicationGate::new();
+    let dp_registry = Arc::new(DpNodeRegistry::new());
+    let server = CpGrpcServer::builder(config_arc.clone(), TEST_JWT_SECRET.to_string())
+        .channel_capacity(16)
+        .registry(dp_registry.clone())
+        .publication_gate(publication_gate.clone())
+        .scope(CpScope::All)
+        .build();
+    let broadcasts = server.broadcasts();
+
+    let listener = tokio::net::TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let server_handle = tokio::spawn(async move {
+        Server::builder()
+            .add_service(server.into_service())
+            .serve_with_incoming(incoming)
+            .await
+            .expect("gRPC server failed");
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let cp_url = format!("http://127.0.0.1:{}", addr.port());
+    let spawn_dp = |url: String| {
+        let proxy_state = create_test_proxy_state();
+        let conn_state = Arc::new(ArcSwap::new(Arc::new(
+            DpCpConnectionState::new_disconnected(&url),
+        )));
+        let ps = proxy_state.clone();
+        let cs = conn_state.clone();
+        let handle = tokio::spawn(async move {
+            dp_client::start_dp_client_with_shutdown_and_startup_ready(
+                vec![url],
+                test_secret(),
+                ps,
+                None,
+                None,
+                None,
+                None,
+                "ferrum".to_string(),
+                0,
+                Some(cs),
+                None,
+            )
+            .await;
+        });
+        (proxy_state, conn_state, handle)
+    };
+
+    // Connect DP1 BEFORE publication and verify it starts with GAMMA.
+    let (dp1_state, dp1_conn, dp1_handle) = spawn_dp(cp_url.clone());
+    assert!(
+        wait_for_connected(&dp1_conn, Duration::from_secs(5)).await,
+        "DP1 must connect to CP"
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if dp1_state
+                .config
+                .load()
+                .proxies
+                .iter()
+                .any(|p| p.id == gamma_proxy.id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("DP1 must apply initial GAMMA config");
+    let dp1_initial_connected_since = dp1_conn
+        .load()
+        .connected_since
+        .expect("DP1 connected_since recorded");
+
+    let (mesh_update_tx, mut mesh_rx) = tokio::sync::broadcast::channel::<MeshConfigBroadcast>(16);
+    let mesh_registry = MeshNodeRegistry::new();
+
+    // Step A: add the namespace-private VirtualService (post-commit projection).
+    let add_version = add_poll_ts.to_rfc3339();
+    let add_vs_delta = IncrementalResult {
+        added_or_modified_proxies: vec![private_vs_proxy.clone()],
+        removed_proxy_ids: Vec::new(),
+        added_or_modified_consumers: Vec::new(),
+        removed_consumer_ids: Vec::new(),
+        added_or_modified_plugin_configs: Vec::new(),
+        removed_plugin_config_ids: Vec::new(),
+        added_or_modified_upstreams: Vec::new(),
+        removed_upstream_ids: Vec::new(),
+        sequence_cursor: 1,
+        poll_timestamp: add_poll_ts,
+    };
+    let add_partitions = HashMap::from([("ferrum".to_string(), add_vs_delta.clone())]);
+    let (accepted_add, rejected_add) =
+        ferrum_edge::_test_support::publish_cp_incremental_with_cluster_domain_for_test(
+            &publication_gate,
+            config_arc.as_ref(),
+            &add_partitions,
+            &add_version,
+            1,
+            add_poll_ts,
+            broadcasts.as_ref(),
+            dp_registry.as_ref(),
+            &CpScope::All,
+            &mesh_update_tx,
+            &mesh_registry,
+            "example.org",
+        );
+    assert_eq!(accepted_add, vec!["ferrum".to_string()]);
+    assert!(rejected_add.is_empty());
+
+    // Mesh channel receives the exact original unstripped add delta and version.
+    match mesh_rx
+        .try_recv()
+        .expect("mesh channel must receive add-VS delta")
+    {
+        MeshConfigBroadcast::Delta { result, version } => {
+            assert_eq!(version, add_version);
+            assert_eq!(
+                serde_json::to_value(result.as_ref()).expect("serialize received add delta"),
+                serde_json::to_value(&add_vs_delta).expect("serialize expected add delta"),
+                "mesh channel must receive the exact unstripped add IncrementalResult"
+            );
+        }
+        MeshConfigBroadcast::Full(_) => {
+            panic!("expected MeshConfigBroadcast::Delta for add-VS")
+        }
+    }
+
+    // DP1 converges to private VS (without GAMMA) on its ORIGINAL stream.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let cfg = dp1_state.config.load();
+            if cfg.proxies.iter().any(|p| p.id == private_vs_proxy.id)
+                && !cfg.proxies.iter().any(|p| p.id == gamma_proxy.id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("DP1 must converge to projected VirtualService config");
+    let dp1_snap_a = dp1_conn.load();
+    assert!(dp1_snap_a.connected);
+    assert_eq!(
+        dp1_snap_a.connected_since,
+        Some(dp1_initial_connected_since),
+        "DP1 must stay on its original ConfigSync stream without reconnecting"
+    );
+    assert!(!dp1_snap_a.config_diverged);
+    assert_eq!(dp1_snap_a.config_divergence_recoveries_total, 0);
+
+    // Connect fresh DP2 after Step A and assert complete applied config equality
+    // (including `loaded_at == add_poll_ts`).
+    let (dp2_state, dp2_conn, dp2_handle) = spawn_dp(cp_url.clone());
+    assert!(
+        wait_for_connected(&dp2_conn, Duration::from_secs(5)).await,
+        "DP2 must connect to CP"
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if dp2_state
+                .config
+                .load()
+                .proxies
+                .iter()
+                .any(|p| p.id == private_vs_proxy.id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("DP2 must apply initial snapshot after Step A");
+    let dp1_applied_a = dp1_state.config.load();
+    let dp2_applied_a = dp2_state.config.load();
+    assert_eq!(dp1_applied_a.loaded_at, add_poll_ts);
+    assert_eq!(dp2_applied_a.loaded_at, add_poll_ts);
+    assert_eq!(
+        serde_json::to_value(dp1_applied_a.as_ref()).expect("serialize DP1 Step A config"),
+        serde_json::to_value(dp2_applied_a.as_ref()).expect("serialize DP2 Step A config"),
+        "connected DP1 must converge to the exact complete config of fresh subscriber DP2 after adding private VS"
+    );
+    dp2_handle.abort();
+
+    // Step B: remove the namespace-private VirtualService (pre-commit projection).
+    let remove_version = remove_poll_ts.to_rfc3339();
+    let removed_vs_id = NamespacedResourceId::new(
+        private_vs_proxy.namespace.clone(),
+        private_vs_proxy.id.clone(),
+    );
+    let remove_vs_delta = IncrementalResult {
+        added_or_modified_proxies: Vec::new(),
+        removed_proxy_ids: vec![removed_vs_id],
+        added_or_modified_consumers: Vec::new(),
+        removed_consumer_ids: Vec::new(),
+        added_or_modified_plugin_configs: Vec::new(),
+        removed_plugin_config_ids: Vec::new(),
+        added_or_modified_upstreams: Vec::new(),
+        removed_upstream_ids: Vec::new(),
+        sequence_cursor: 2,
+        poll_timestamp: remove_poll_ts,
+    };
+    let remove_partitions = HashMap::from([("ferrum".to_string(), remove_vs_delta.clone())]);
+    let (accepted_rem, rejected_rem) =
+        ferrum_edge::_test_support::publish_cp_incremental_with_cluster_domain_for_test(
+            &publication_gate,
+            config_arc.as_ref(),
+            &remove_partitions,
+            &remove_version,
+            2,
+            remove_poll_ts,
+            broadcasts.as_ref(),
+            dp_registry.as_ref(),
+            &CpScope::All,
+            &mesh_update_tx,
+            &mesh_registry,
+            "example.org",
+        );
+    assert_eq!(accepted_rem, vec!["ferrum".to_string()]);
+    assert!(rejected_rem.is_empty());
+
+    // Mesh channel receives the exact original unstripped remove delta and version.
+    match mesh_rx
+        .try_recv()
+        .expect("mesh channel must receive remove-VS delta")
+    {
+        MeshConfigBroadcast::Delta { result, version } => {
+            assert_eq!(version, remove_version);
+            assert_eq!(
+                serde_json::to_value(result.as_ref()).expect("serialize received remove delta"),
+                serde_json::to_value(&remove_vs_delta).expect("serialize expected remove delta"),
+                "mesh channel must receive the exact unstripped remove IncrementalResult"
+            );
+        }
+        MeshConfigBroadcast::Full(_) => {
+            panic!("expected MeshConfigBroadcast::Delta for remove-VS")
+        }
+    }
+
+    // DP1 restores GAMMA (and drops private VS) on its ORIGINAL stream.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let cfg = dp1_state.config.load();
+            if cfg.proxies.iter().any(|p| p.id == gamma_proxy.id)
+                && !cfg.proxies.iter().any(|p| p.id == private_vs_proxy.id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("DP1 must restore GAMMA config after private VS removal");
+    let dp1_snap_b = dp1_conn.load();
+    assert!(dp1_snap_b.connected);
+    assert_eq!(
+        dp1_snap_b.connected_since,
+        Some(dp1_initial_connected_since),
+        "DP1 must remain on its original stream across private VS removal"
+    );
+    assert!(!dp1_snap_b.config_diverged);
+    assert_eq!(dp1_snap_b.config_divergence_recoveries_total, 0);
+
+    // Connect fresh DP3 after Step B and assert complete applied config equality
+    // (including `loaded_at == remove_poll_ts`).
+    let (dp3_state, dp3_conn, dp3_handle) = spawn_dp(cp_url);
+    assert!(
+        wait_for_connected(&dp3_conn, Duration::from_secs(5)).await,
+        "DP3 must connect to CP"
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if dp3_state
+                .config
+                .load()
+                .proxies
+                .iter()
+                .any(|p| p.id == gamma_proxy.id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("DP3 must apply initial snapshot after Step B");
+    let dp1_applied_b = dp1_state.config.load();
+    let dp3_applied_b = dp3_state.config.load();
+    assert_eq!(dp1_applied_b.loaded_at, remove_poll_ts);
+    assert_eq!(dp3_applied_b.loaded_at, remove_poll_ts);
+    assert_eq!(
+        serde_json::to_value(dp1_applied_b.as_ref()).expect("serialize DP1 Step B config"),
+        serde_json::to_value(dp3_applied_b.as_ref()).expect("serialize DP3 Step B config"),
+        "connected DP1 must converge to the exact complete config of fresh subscriber DP3 after removing private VS"
+    );
+
+    dp3_handle.abort();
+    dp1_handle.abort();
+    server_handle.abort();
+}

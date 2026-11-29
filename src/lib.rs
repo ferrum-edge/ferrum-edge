@@ -20219,6 +20219,51 @@ pub mod _test_support {
         (config, accepted, rejected)
     }
 
+    /// Returns `(accepted_namespaces, rejected_namespaces)` after publishing an
+    /// incremental partition batch under `publication_gate` with an explicit
+    /// Kubernetes cluster DNS domain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_cp_incremental_with_cluster_domain_for_test(
+        publication_gate: &CpPublicationGate,
+        config_arc: &arc_swap::ArcSwap<crate::config::types::GatewayConfig>,
+        partitions: &std::collections::HashMap<
+            String,
+            crate::config::db_backend::IncrementalResult,
+        >,
+        version: &str,
+        sequence_cursor: u64,
+        poll_timestamp: crate::time_compat::UtcTimestamp,
+        broadcasts: &crate::grpc::cp_server::NamespaceBroadcasts,
+        dp_registry: &crate::grpc::cp_server::DpNodeRegistry,
+        cp_scope: &crate::grpc::cp_server::CpScope,
+        mesh_update_tx: &tokio::sync::broadcast::Sender<
+            crate::grpc::mesh_server::MeshConfigBroadcast,
+        >,
+        mesh_registry: &crate::grpc::mesh_registry::MeshNodeRegistry,
+        cluster_domain: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let outcome = crate::modes::control_plane::publish_cp_incremental_with_cluster_domain(
+            publication_gate,
+            config_arc,
+            partitions,
+            version,
+            sequence_cursor,
+            poll_timestamp,
+            broadcasts,
+            dp_registry,
+            cp_scope,
+            mesh_update_tx,
+            mesh_registry,
+            &std::collections::HashMap::new(),
+            cluster_domain,
+        );
+        let mut accepted: Vec<String> = outcome.accepted.keys().cloned().collect();
+        accepted.sort();
+        let mut rejected: Vec<String> = outcome.rejected.iter().map(|(ns, _)| ns.clone()).collect();
+        rejected.sort();
+        (accepted, rejected)
+    }
+
     // ── modes/node_agent watcher exit (#2369) ────────────────────────────────
     pub type NodeAgentPodWatcherEventForTest = Result<
         kube::runtime::watcher::Event<k8s_openapi::api::core::v1::Pod>,

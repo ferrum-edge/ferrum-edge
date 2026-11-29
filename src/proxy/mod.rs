@@ -38979,6 +38979,63 @@ async fn handle_proxy_request_inner(
         other => other,
     };
 
+    // Original-destination Service ClusterIP (IPv4 and IPv6) lookup for
+    // outbound mesh capture (issue #7538 F4):
+    // - Ambiguous ClusterIP:port collisions fail closed with 502 before Host
+    //   fallback so an ambiguous VIP is never misrouted.
+    // - A known GAMMA-routed Service frontend VIP wins over Host routing
+    //   (GEP-1294: GAMMA attaches to the Service frontend and ignores
+    //   `hostnames`).
+    // - A plain outbound Service VIP serves as fallback when `Host` did not
+    //   match an explicit route (e.g. IPv6 `[fd00::20]:8080` literal).
+    let mut routed_by_vip = false;
+    let route_match = if ctx.service_waypoint_l7.is_none()
+        && !routed_by_direct_workload
+        && ctx.mesh_direction == Some(crate::modes::mesh::MeshTrafficDirection::Outbound)
+        && let Some(orig_dst) = ctx.orig_dst
+    {
+        match epoch.route_table.select_mesh_http_egress_by_vip(
+            orig_dst,
+            route_match.as_ref().map(|rm| rm.proxy.id.as_str()),
+        ) {
+            crate::router_cache::MeshVipSelection::Ambiguous => {
+                debug!(
+                    orig_dst = ?ctx.orig_dst,
+                    client_ip = %ctx.client_ip,
+                    "Original-destination Service ClusterIP is shared across multiple mesh Services; failing closed"
+                );
+                ctx.terminal_record.mark_counted();
+                state.request_count.fetch_add(1, Ordering::Relaxed);
+                let response = build_pre_plugin_reject_response(
+                    StatusCode::BAD_GATEWAY,
+                    br#"{"error":"Original destination Service ClusterIP is ambiguous across multiple mesh Services"}"#,
+                    &EMPTY_HEADERS,
+                    request_uses_grpc_content_type,
+                    grpc_web_response_content_type,
+                );
+                record_status(&state, response.status().as_u16());
+                return Ok(response);
+            }
+            crate::router_cache::MeshVipSelection::Override {
+                proxy,
+                service_port,
+            } => {
+                ctx.mesh_outbound_destination_authz_port = Some(service_port);
+                routed_by_vip = true;
+                Some(crate::router_cache::RouteMatch {
+                    proxy,
+                    path_params: Vec::new(),
+                    matched_prefix_len: 0,
+                })
+            }
+            crate::router_cache::MeshVipSelection::ClearGammaFallback => None,
+            crate::router_cache::MeshVipSelection::KeepHostRoute => route_match,
+        }
+    } else {
+        route_match
+    };
+    let routed_by_direct_workload = routed_by_direct_workload || routed_by_vip;
+
     // Mesh outbound multi-port disambiguation: host routing picked the
     // service (the route tiers hold one representative per outbound service);
     // the captured original-destination port now picks the per-port sibling.

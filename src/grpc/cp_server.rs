@@ -1161,6 +1161,14 @@ impl CpGrpcServer {
                 request,
                 Some(scope),
             );
+        } else if request.sidecar_http_routes || request.node_waypoint_capture_scoping {
+            Self::retain_cross_namespace_gamma_producer_route_resources(
+                config,
+                &mut filtered,
+                request,
+                Some(scope),
+                bearer_namespaces,
+            );
         }
         if let Some(mesh) = filtered.mesh.as_mut() {
             Self::filter_mesh_config_to_request(
@@ -1285,6 +1293,96 @@ impl CpGrpcServer {
         );
     }
 
+    /// Keep translator-owned GAMMA producer HTTP route resources from
+    /// cross-namespace Service namespaces visible to a Sidecar or NodeWaypoint
+    /// subscriber (issue #7538 phase 2).
+    ///
+    /// Only producer bindings (`gamma_<svc_ns>_<svc_name>` living in `svc_ns`)
+    /// exported to `request.namespace`, in namespaces visible to this
+    /// subscription and authorized by both CP scope and bearer `ns` claims, are
+    /// copied back into the in-process filtered config; `MeshSlice` then
+    /// enforces Sidecar egress visibility, GEP-1294 consumer override, and
+    /// cross-namespace destination authorization before anything leaves the CP.
+    fn retain_cross_namespace_gamma_producer_route_resources(
+        config: &GatewayConfig,
+        filtered: &mut GatewayConfig,
+        request: &MeshSliceRequest,
+        scope: Option<&CpScope>,
+        bearer_namespaces: Option<&HashSet<String>>,
+    ) {
+        let Some(mesh) = config.mesh.as_deref() else {
+            return;
+        };
+        let mut visible_namespaces = Self::mesh_visible_namespaces(mesh, request, true);
+        Self::constrain_visible_namespaces_to_scope(&mut visible_namespaces, scope);
+        let route_ids: HashSet<(&str, &str)> = mesh
+            .virtual_service_http_routes
+            .iter()
+            .filter(|binding| {
+                binding.namespace != request.namespace
+                    && visible_namespaces.contains(&binding.namespace)
+                    && Self::cross_namespace_route_target_allowed_by_scope(
+                        &binding.namespace,
+                        scope,
+                    )
+                    && bearer_namespaces.is_none_or(|allowed| allowed.contains(&binding.namespace))
+                    && crate::modes::mesh::config::gamma_producer_binding_service_name(binding)
+                        .is_some()
+                    && crate::modes::mesh::config::virtual_service_http_routes_exported_to_namespace(
+                        binding,
+                        &request.namespace,
+                    )
+            })
+            .flat_map(|binding| {
+                binding
+                    .proxy_ids
+                    .iter()
+                    .map(move |id| (binding.namespace.as_str(), id.as_str()))
+            })
+            .collect();
+        if route_ids.is_empty() {
+            return;
+        }
+        let namespaces: BTreeSet<&str> = route_ids.iter().map(|(ns, _)| *ns).collect();
+        filtered.proxies.extend(
+            config
+                .proxies
+                .iter()
+                .filter(|proxy| {
+                    route_ids.contains(&(proxy.namespace.as_str(), proxy.id.as_str()))
+                        && crate::modes::mesh::config::is_gamma_http_route_proxy_id(&proxy.id)
+                })
+                .cloned(),
+        );
+        filtered.upstreams.extend(
+            config
+                .upstreams
+                .iter()
+                .filter(|upstream| {
+                    namespaces.contains(upstream.namespace.as_str())
+                        && upstream
+                            .id
+                            .starts_with(crate::modes::mesh::config::GAMMA_ROUTE_UPSTREAM_ID_PREFIX)
+                })
+                .cloned(),
+        );
+        filtered.plugin_configs.extend(
+            config
+                .plugin_configs
+                .iter()
+                .filter(|plugin| {
+                    namespaces.contains(plugin.namespace.as_str())
+                        && plugin.id.starts_with(
+                            crate::modes::mesh::slice::VIRTUAL_SERVICE_HTTP_ROUTE_PROXY_PLUGIN_PREFIX,
+                        )
+                        && plugin.proxy_id.as_deref().is_some_and(|proxy_id| {
+                            route_ids.contains(&(plugin.namespace.as_str(), proxy_id))
+                        })
+                })
+                .cloned(),
+        );
+    }
+
     fn filter_mesh_config_to_namespace(mesh: &mut MeshConfig, namespace: &str) {
         let request = MeshSliceRequest {
             namespace: namespace.to_string(),
@@ -1327,8 +1425,17 @@ impl CpGrpcServer {
                 BTreeSet::new()
             };
         mesh.virtual_service_http_routes.retain_mut(|routes| {
+            let is_cross_namespace_gamma_producer = !request.service_waypoint_http_routes
+                && routes.namespace != namespace
+                && crate::modes::mesh::config::gamma_producer_binding_service_name(routes)
+                    .is_some();
+            let scope_allows_binding = if is_cross_namespace_gamma_producer {
+                Self::cross_namespace_route_target_allowed_by_scope(&routes.namespace, scope)
+            } else {
+                Self::namespace_allowed_by_scope(&routes.namespace, scope)
+            };
             let retained = visible_namespaces.contains(&routes.namespace)
-                && Self::namespace_allowed_by_scope(&routes.namespace, scope)
+                && scope_allows_binding
                 && (bearer_namespaces.is_none_or(|allowed| allowed.contains(&routes.namespace))
                     || (request.service_waypoint_http_routes
                         && service_waypoint_bound_namespaces.contains(&routes.namespace)))
@@ -1371,16 +1478,27 @@ impl CpGrpcServer {
         // the exact authorized target Service and its own-namespace workloads
         // cross this coarse filter so unrelated Services in the target
         // namespace never enter the filtered config.
-        let cross_namespace_destination_namespaces: BTreeSet<String> =
-            if request.node_waypoint_capture_scoping || request.service_waypoint_l7_termination {
-                mesh.virtual_service_http_routes
-                    .iter()
-                    .flat_map(|routes| routes.authorized_cross_namespace_targets.iter())
-                    .map(|target| target.namespace.clone())
-                    .collect()
-            } else {
-                BTreeSet::new()
-            };
+        let cross_namespace_destination_namespaces: BTreeSet<String> = if request
+            .node_waypoint_capture_scoping
+            || request.service_waypoint_l7_termination
+        {
+            mesh.virtual_service_http_routes
+                .iter()
+                .flat_map(|routes| {
+                    let producer_ns = (routes.namespace != namespace
+                        && crate::modes::mesh::config::gamma_producer_binding_service_name(routes)
+                            .is_some())
+                    .then(|| routes.namespace.clone());
+                    routes
+                        .authorized_cross_namespace_targets
+                        .iter()
+                        .map(|target| target.namespace.clone())
+                        .chain(producer_ns)
+                })
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         let service_waypoint_cross_namespace_targets: BTreeSet<(String, String)> =
             if request.service_waypoint_l7_termination {
                 mesh.virtual_service_http_routes
@@ -1600,21 +1718,51 @@ impl CpGrpcServer {
                 .map(|service| (service.namespace.clone(), service.name.clone()))
                 .collect();
         }
+        let gamma_parent_metadata_services: BTreeSet<(String, String)> =
+            if request.sidecar_http_routes || request.node_waypoint_capture_scoping {
+                mesh.virtual_service_http_routes
+                    .iter()
+                    .filter(|routes| routes.namespace == namespace)
+                    .filter_map(|routes| {
+                        crate::modes::mesh::config::gamma_binding_service_key(&routes.name)
+                    })
+                    .filter(|(svc_ns, _)| {
+                        *svc_ns != namespace
+                            && !visible_namespaces.contains(*svc_ns)
+                            && Self::cross_namespace_route_target_allowed_by_scope(svc_ns, scope)
+                            && bearer_namespaces.is_none_or(|allowed| allowed.contains(*svc_ns))
+                    })
+                    .map(|(svc_ns, svc_name)| (svc_ns.to_string(), svc_name.to_string()))
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
         let workload_ids: HashSet<_> = mesh
             .workloads
             .iter()
             .map(|workload| workload.spiffe_id.clone())
             .collect();
         mesh.services.retain_mut(|service| {
-            (visible_namespaces.contains(&service.namespace)
+            let visible_or_sw_target = visible_namespaces.contains(&service.namespace)
                 || service_waypoint_cross_namespace_targets
-                    .contains(&(service.namespace.clone(), service.name.clone())))
-                && {
-                    service
-                        .workloads
-                        .retain(|workload| workload_ids.contains(&workload.spiffe_id));
-                    true
-                }
+                    .contains(&(service.namespace.clone(), service.name.clone()));
+            if visible_or_sw_target {
+                service
+                    .workloads
+                    .retain(|workload| workload_ids.contains(&workload.spiffe_id));
+                true
+            } else if gamma_parent_metadata_services
+                .contains(&(service.namespace.clone(), service.name.clone()))
+            {
+                // Issue #7538: retain a consumer GAMMA route's foreign parent
+                // Service as metadata-only (endpoint-free) when Sidecar
+                // enforcement is off so `MeshSlice` and `RouterCache` still
+                // index its ClusterIP without leaking foreign pod endpoints.
+                service.workloads.clear();
+                true
+            } else {
+                false
+            }
         });
         mesh.mesh_policies.retain(|policy| {
             Self::policy_scope_can_apply_to_namespace(
@@ -2630,7 +2778,157 @@ impl CpGrpcServer {
     /// Takes the snapshot by value: every publication path already owns a
     /// filtered copy, so clearing the trust slots in place avoids a second
     /// deep clone of the whole configuration (issue #7208).
+    /// For ordinary (non-mesh) ConfigSync snapshots, remove any producer GAMMA
+    /// root proxy that coexists on `/` with a VirtualService root proxy in the
+    /// same namespace (plus its exclusively owned plugins, upstreams, and mesh
+    /// binding reference). Ordinary ConfigSync DPs do not run mesh slice
+    /// precedence or know custom cluster domains, so shipping both root proxies
+    /// would cause the DP to reject the namespace snapshot; MeshSubscribe and
+    /// xDS read the unstripped CP snapshot directly and preserve both routes.
+    /// Return whether ordinary ConfigSync projection would strip any coexisting
+    /// producer GAMMA proxy from `namespace` in `config`.
+    pub(crate) fn config_sync_projection_changes_namespace(
+        config: &GatewayConfig,
+        namespace: &str,
+    ) -> bool {
+        if config.mesh.is_none()
+            || !config.proxies.iter().any(|p| {
+                p.namespace == namespace
+                    && crate::modes::mesh::config::is_gamma_http_route_proxy_id(&p.id)
+            })
+        {
+            return false;
+        }
+        let mut filtered = Self::filter_config_to_namespace(config, namespace);
+        Self::strip_coexisting_producer_gamma_for_config_sync(&mut filtered)
+    }
+
+    fn strip_coexisting_producer_gamma_for_config_sync(snapshot: &mut GatewayConfig) -> bool {
+        let Some(mesh) = snapshot.mesh.as_deref() else {
+            return false;
+        };
+        let mut producer_gamma_ids: HashSet<(String, String)> = HashSet::new();
+        for binding in &mesh.virtual_service_http_routes {
+            if let Some((svc_ns, _)) =
+                crate::modes::mesh::config::gamma_binding_service_key(&binding.name)
+                && svc_ns == binding.namespace
+                && binding.export_to.iter().any(|t| t == "*")
+            {
+                for id in &binding.proxy_ids {
+                    if crate::modes::mesh::config::is_gamma_http_route_proxy_id(id) {
+                        producer_gamma_ids.insert((binding.namespace.clone(), id.clone()));
+                    }
+                }
+            }
+        }
+        if producer_gamma_ids.is_empty() {
+            return false;
+        }
+        let canonical_host = |host: &str| host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let mut vs_root_hosts_by_ns: HashMap<&str, HashSet<String>> = HashMap::new();
+        for proxy in &snapshot.proxies {
+            if crate::modes::mesh::config::is_virtual_service_http_route_proxy_id(&proxy.id)
+                && !crate::modes::mesh::config::is_gamma_http_route_proxy_id(&proxy.id)
+                && proxy.listen_path.as_deref() == Some("/")
+                && proxy.listen_port.is_none()
+            {
+                let entry = vs_root_hosts_by_ns
+                    .entry(proxy.namespace.as_str())
+                    .or_default();
+                for host in &proxy.hosts {
+                    entry.insert(canonical_host(host));
+                }
+            }
+        }
+        if vs_root_hosts_by_ns.is_empty() {
+            return false;
+        }
+        let mut removed_gamma: HashSet<(String, String)> = HashSet::new();
+        for proxy in &snapshot.proxies {
+            if proxy.listen_path.as_deref() == Some("/")
+                && proxy.listen_port.is_none()
+                && producer_gamma_ids.contains(&(proxy.namespace.clone(), proxy.id.clone()))
+                && vs_root_hosts_by_ns
+                    .get(proxy.namespace.as_str())
+                    .is_some_and(|vs_hosts| {
+                        proxy
+                            .hosts
+                            .iter()
+                            .any(|h| vs_hosts.contains(&canonical_host(h)))
+                    })
+            {
+                removed_gamma.insert((proxy.namespace.clone(), proxy.id.clone()));
+            }
+        }
+        if removed_gamma.is_empty() {
+            return false;
+        }
+        let mut candidate_upstreams: HashSet<(String, String)> = HashSet::new();
+        for proxy in &snapshot.proxies {
+            if removed_gamma.contains(&(proxy.namespace.clone(), proxy.id.clone()))
+                && let Some(uid) = proxy.upstream_id.as_ref()
+            {
+                candidate_upstreams.insert((proxy.namespace.clone(), uid.clone()));
+            }
+        }
+        for plugin in &snapshot.plugin_configs {
+            if plugin.plugin_name == "mesh_route_dispatch"
+                && let Some(pid) = plugin.proxy_id.as_deref()
+                && removed_gamma.contains(&(plugin.namespace.clone(), pid.to_string()))
+            {
+                for uid in
+                    crate::modes::mesh::slice::mesh_route_dispatch_rule_upstream_ids(&plugin.config)
+                {
+                    candidate_upstreams.insert((plugin.namespace.clone(), uid.to_string()));
+                }
+            }
+        }
+        snapshot
+            .proxies
+            .retain(|p| !removed_gamma.contains(&(p.namespace.clone(), p.id.clone())));
+        snapshot.plugin_configs.retain(|plugin| {
+            plugin.proxy_id.as_deref().is_none_or(|pid| {
+                !removed_gamma.contains(&(plugin.namespace.clone(), pid.to_string()))
+            })
+        });
+        if !candidate_upstreams.is_empty() {
+            let mut still_referenced: HashSet<(String, String)> = snapshot
+                .proxies
+                .iter()
+                .filter_map(|p| {
+                    p.upstream_id
+                        .as_ref()
+                        .map(|uid| (p.namespace.clone(), uid.clone()))
+                })
+                .collect();
+            for plugin in &snapshot.plugin_configs {
+                if plugin.plugin_name == "mesh_route_dispatch" {
+                    for uid in crate::modes::mesh::slice::mesh_route_dispatch_rule_upstream_ids(
+                        &plugin.config,
+                    ) {
+                        still_referenced.insert((plugin.namespace.clone(), uid.to_string()));
+                    }
+                }
+            }
+            snapshot.upstreams.retain(|u| {
+                let key = (u.namespace.clone(), u.id.clone());
+                !candidate_upstreams.contains(&key) || still_referenced.contains(&key)
+            });
+        }
+        if let Some(mesh) = snapshot.mesh.as_deref_mut() {
+            for binding in &mut mesh.virtual_service_http_routes {
+                binding
+                    .proxy_ids
+                    .retain(|id| !removed_gamma.contains(&(binding.namespace.clone(), id.clone())));
+            }
+            mesh.virtual_service_http_routes
+                .retain(|binding| !binding.proxy_ids.is_empty());
+        }
+        true
+    }
+
     fn config_json_for_dp(mut snapshot: GatewayConfig) -> Result<String, String> {
+        Self::strip_coexisting_producer_gamma_for_config_sync(&mut snapshot);
         crate::fips::policy::check_gateway_config(&snapshot)
             .map_err(|error| format!("FIPS policy rejected the configuration: {error}"))?;
         // Trust material travels exclusively through
@@ -5817,5 +6115,326 @@ mod tests {
         assert_eq!(filtered.frontend_tls_cert_path, None);
         assert_eq!(filtered.frontend_tls_key_path, None);
         assert_eq!(filtered.frontend_tls_source_namespace, None);
+    }
+
+    #[test]
+    fn namespace_filter_does_not_leak_gamma_foreign_parent_service_metadata() {
+        use crate::config::types::*;
+        use crate::modes::mesh::config::{
+            AppProtocol, MeshConfig, MeshService, MeshVirtualServiceHttpRoutes, ServicePort,
+        };
+
+        let config = GatewayConfig {
+            version: CURRENT_CONFIG_VERSION.to_string(),
+            loaded_at: UtcTimestamp::now(),
+            mesh: Some(Box::new(MeshConfig {
+                services: vec![
+                    MeshService {
+                        name: "reviews".to_string(),
+                        namespace: "default".to_string(),
+                        cluster_ips: vec!["10.96.0.20".to_string()],
+                        ports: vec![ServicePort {
+                            name: Some("http".to_string()),
+                            port: 8080,
+                            protocol: AppProtocol::Http,
+                            target_port: None,
+                        }],
+                        workloads: Vec::new(),
+                        protocol_overrides: HashMap::new(),
+                        uid: None,
+                        allow_path_parameters: false,
+                    },
+                    MeshService {
+                        name: "local-svc".to_string(),
+                        namespace: "clients".to_string(),
+                        cluster_ips: vec!["10.96.0.30".to_string()],
+                        ports: vec![ServicePort {
+                            name: Some("http".to_string()),
+                            port: 8080,
+                            protocol: AppProtocol::Http,
+                            target_port: None,
+                        }],
+                        workloads: Vec::new(),
+                        protocol_overrides: HashMap::new(),
+                        uid: None,
+                        allow_path_parameters: false,
+                    },
+                ],
+                virtual_service_http_routes: vec![MeshVirtualServiceHttpRoutes {
+                    name: "gamma_default_reviews".to_string(),
+                    namespace: "clients".to_string(),
+                    export_to: vec![".".to_string()],
+                    proxy_ids: vec!["istio-vs-gamma_service-clients-default-reviews".to_string()],
+                    authorized_cross_namespace_targets: Vec::new(),
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::modes::mesh::config::gamma_binding_service_key("gamma_default_reviews"),
+            Some(("default", "reviews")),
+            "fixture must exercise the real GAMMA binding name format"
+        );
+
+        // Ordinary ConfigSync namespace filtering (`sidecar_http_routes == false`,
+        // `node_waypoint_http_routes == false`) must NEVER retain the foreign
+        // GAMMA parent Service or serialize its ClusterIP/ports onto the wire.
+        let filtered = CpGrpcServer::filter_config_to_namespace(&config, "clients");
+        let mesh = filtered.mesh.as_deref().expect("mesh retained");
+        assert!(
+            mesh.services
+                .iter()
+                .all(|svc| svc.namespace == "clients" && svc.name != "reviews"),
+            "ordinary ConfigSync snapshot must not leak foreign GAMMA parent Service: {:?}",
+            mesh.services
+        );
+        let wire_json =
+            CpGrpcServer::config_json_for_dp(filtered).expect("ConfigSync snapshot serializes");
+        assert!(
+            !wire_json.contains("10.96.0.20"),
+            "ordinary ConfigSync JSON must not serialize foreign parent ClusterIP: {wire_json}"
+        );
+    }
+
+    #[test]
+    fn config_sync_projection_strips_coexisting_custom_domain_gamma_while_mesh_preserves_both() {
+        let obj = |kind: &str, api_version: &str, ns: &str, name: &str, spec: serde_json::Value| {
+            serde_json::from_value::<crate::config_sources::k8s::K8sObject>(serde_json::json!({
+                "apiVersion": api_version,
+                "kind": kind,
+                "metadata": { "name": name, "namespace": ns },
+                "spec": spec
+            }))
+            .expect("valid K8sObject")
+        };
+        let reviews_fqdn = "reviews.default.svc.example.org";
+        let ratings_fqdn = "ratings.default.svc.example.org";
+        let objects = vec![
+            obj(
+                "Service",
+                "v1",
+                "default",
+                "reviews",
+                serde_json::json!({
+                    "selector": { "app": "reviews" },
+                    "ports": [{ "name": "http", "port": 8080, "protocol": "TCP" }]
+                }),
+            ),
+            obj(
+                "Service",
+                "v1",
+                "default",
+                "ratings",
+                serde_json::json!({
+                    "selector": { "app": "ratings" },
+                    "ports": [{ "name": "http", "port": 8080, "protocol": "TCP" }]
+                }),
+            ),
+            obj(
+                "VirtualService",
+                "networking.istio.io/v1",
+                "default",
+                "reviews-private-vs",
+                serde_json::json!({
+                    "hosts": [reviews_fqdn],
+                    "exportTo": ["."],
+                    "http": [{
+                        "route": [{ "destination": { "host": ratings_fqdn, "port": { "number": 8080 } } }]
+                    }]
+                }),
+            ),
+            obj(
+                "HTTPRoute",
+                "gateway.networking.k8s.io/v1",
+                "default",
+                "reviews-gamma",
+                serde_json::json!({
+                    "parentRefs": [{ "group": "", "kind": "Service", "name": "reviews" }],
+                    "rules": [{
+                        "matches": [{ "path": { "type": "PathPrefix", "value": "/gamma" } }],
+                        "backendRefs": [
+                            { "name": "reviews", "port": 8080, "weight": 80 },
+                            { "name": "ratings", "port": 8080, "weight": 20 }
+                        ]
+                    }]
+                }),
+            ),
+        ];
+        let options = crate::config_sources::k8s::K8sTranslationOptions::new(
+            "default".to_string(),
+            crate::identity::TrustDomain::new("example.org").expect("valid trust domain"),
+        )
+        .with_cluster_domain("example.org".to_string());
+        let mut translated = crate::config_sources::k8s::translate_k8s_objects(&objects, options)
+            .expect("custom-domain translation succeeds");
+        translated.config.normalize_fields();
+        translated
+            .config
+            .validate_unique_listen_paths_with_cluster_domain("example.org")
+            .expect(
+                "CP snapshot with custom-domain GAMMA + private VS validates under example.org",
+            );
+
+        // Precondition: capture concrete GAMMA and VirtualService IDs (proxies,
+        // bindings, dispatch plugin, weighted upstream) before projection.
+        let gamma_proxy_id = translated
+            .config
+            .proxies
+            .iter()
+            .find(|p| crate::modes::mesh::config::is_gamma_http_route_proxy_id(&p.id))
+            .map(|p| p.id.clone())
+            .expect("CP snapshot must retain producer GAMMA proxy for MeshSubscribe/xDS");
+        let vs_proxy_id = translated
+            .config
+            .proxies
+            .iter()
+            .find(|p| {
+                crate::modes::mesh::config::is_virtual_service_http_route_proxy_id(&p.id)
+                    && !crate::modes::mesh::config::is_gamma_http_route_proxy_id(&p.id)
+            })
+            .map(|p| p.id.clone())
+            .expect("CP snapshot must retain namespace-private VirtualService proxy");
+        let gamma_dispatch_plugin_id = translated
+            .config
+            .plugin_configs
+            .iter()
+            .find(|p| {
+                p.plugin_name == "mesh_route_dispatch"
+                    && p.proxy_id.as_deref() == Some(gamma_proxy_id.as_str())
+            })
+            .map(|p| p.id.clone())
+            .expect("GAMMA proxy must own a mesh_route_dispatch plugin");
+        let gamma_weighted_upstream_id = translated
+            .config
+            .upstreams
+            .iter()
+            .find(|u| {
+                u.id.starts_with(crate::modes::mesh::config::GAMMA_ROUTE_UPSTREAM_ID_PREFIX)
+            })
+            .map(|u| u.id.clone())
+            .expect("GAMMA proxy must own a weighted-split upstream");
+        let cp_mesh = translated.config.mesh.as_deref().expect("CP mesh");
+        let gamma_binding_name = cp_mesh
+            .virtual_service_http_routes
+            .iter()
+            .find(|b| b.proxy_ids.contains(&gamma_proxy_id))
+            .map(|b| b.name.clone())
+            .expect("CP mesh must contain producer GAMMA route binding");
+        let vs_binding_name = cp_mesh
+            .virtual_service_http_routes
+            .iter()
+            .find(|b| b.proxy_ids.contains(&vs_proxy_id))
+            .map(|b| b.name.clone())
+            .expect("CP mesh must contain VirtualService route binding");
+
+        // MeshSubscribe slice AND decoded xDS HttpRoutesCarrier both preserve
+        // BOTH routes on the custom `example.org` domain.
+        let mesh_req = MeshSliceRequest {
+            namespace: "default".to_string(),
+            cluster_domain: "example.org".to_string(),
+            sidecar_http_routes: true,
+            ..MeshSliceRequest::default()
+        };
+        let mesh_filtered = CpGrpcServer::filter_config_to_mesh_request_for_scope(
+            &translated.config,
+            &mesh_req,
+            &CpScope::All,
+        );
+        let slice =
+            crate::modes::mesh::slice::MeshSlice::from_gateway_config(&mesh_filtered, mesh_req);
+        let slice_proxy_ids: Vec<&str> = slice
+            .http_routes
+            .proxies
+            .iter()
+            .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str))
+            .collect();
+        assert!(
+            slice_proxy_ids.contains(&gamma_proxy_id.as_str())
+                && slice_proxy_ids.contains(&vs_proxy_id.as_str()),
+            "custom-domain MeshSubscribe slice must carry both GAMMA and VS routes: {slice_proxy_ids:?}"
+        );
+        let xds_carrier = crate::xds::carrier::build_slice_carriers(&slice)
+            .into_iter()
+            .find(|c| matches!(c, crate::xds::carrier::MeshSliceCarrier::HttpRoutes(_)))
+            .expect("xDS HttpRoutesCarrier must be emitted");
+        let encoded_xds = xds_carrier.encode_value().expect("encode xDS carrier");
+        let decoded_http_routes = match crate::xds::carrier::MeshSliceCarrier::decode(
+            xds_carrier.type_url(),
+            &encoded_xds,
+        )
+        .expect("decode xDS carrier")
+        .expect("recognized HttpRoutesCarrier")
+        {
+            crate::xds::carrier::MeshSliceCarrier::HttpRoutes(routes) => routes,
+            other => panic!("expected HttpRoutesCarrier, got {other:?}"),
+        };
+        let xds_proxy_ids: Vec<&str> = decoded_http_routes
+            .proxies
+            .iter()
+            .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str))
+            .collect();
+        assert!(
+            xds_proxy_ids.contains(&gamma_proxy_id.as_str())
+                && xds_proxy_ids.contains(&vs_proxy_id.as_str()),
+            "decoded xDS HttpRoutesCarrier must carry both GAMMA and VS routes: {xds_proxy_ids:?}"
+        );
+
+        // Ordinary ConfigSync DP projection strips the coexisting producer GAMMA
+        // proxy, its dispatch plugin, its exclusive weighted upstream, and its
+        // mesh route binding, while preserving the VirtualService and its binding.
+        let filtered = CpGrpcServer::filter_config_to_namespace(&translated.config, "default");
+        let wire_json =
+            CpGrpcServer::config_json_for_dp(filtered).expect("ConfigSync snapshot serializes");
+        let dp_config: GatewayConfig =
+            serde_json::from_str(&wire_json).expect("ConfigSync JSON deserializes cleanly");
+        assert!(
+            !dp_config.proxies.iter().any(|p| p.id == gamma_proxy_id),
+            "ConfigSync DP snapshot must strip coexisting producer GAMMA proxy"
+        );
+        assert!(
+            dp_config.proxies.iter().any(|p| p.id == vs_proxy_id),
+            "ConfigSync DP snapshot must retain the namespace-private VirtualService proxy"
+        );
+        assert!(
+            !dp_config.plugin_configs.iter().any(|p| {
+                p.id == gamma_dispatch_plugin_id
+                    || p.proxy_id.as_deref() == Some(gamma_proxy_id.as_str())
+            }),
+            "ConfigSync DP snapshot must drop GAMMA's dispatch plugin"
+        );
+        assert!(
+            !dp_config
+                .upstreams
+                .iter()
+                .any(|u| u.id == gamma_weighted_upstream_id),
+            "ConfigSync DP snapshot must drop GAMMA's exclusively owned weighted upstream"
+        );
+        let dp_mesh = dp_config.mesh.as_deref().expect("DP mesh retained");
+        assert!(
+            !dp_mesh
+                .virtual_service_http_routes
+                .iter()
+                .any(|b| b.name == gamma_binding_name || b.proxy_ids.contains(&gamma_proxy_id)),
+            "ConfigSync DP snapshot must not retain a dangling GAMMA route binding: {:?}",
+            dp_mesh.virtual_service_http_routes
+        );
+        assert!(
+            dp_mesh
+                .virtual_service_http_routes
+                .iter()
+                .any(|b| b.name == vs_binding_name && b.proxy_ids.contains(&vs_proxy_id)),
+            "ConfigSync DP snapshot must preserve the VirtualService route binding: {:?}",
+            dp_mesh.virtual_service_http_routes
+        );
+        dp_config.validate_unique_listen_paths().expect(
+            "ConfigSync DP snapshot must pass default cluster.local unique listen-path validation",
+        );
+        dp_config
+            .validate_plugin_references()
+            .expect("ConfigSync DP snapshot must have no dangling plugin references");
+        dp_config
+            .validate_upstream_references()
+            .expect("ConfigSync DP snapshot must have no dangling upstream references");
     }
 }
