@@ -7699,7 +7699,7 @@ fn merge_proxy_headers_for_prebuilt_h3_grpc(
         let mut folded = String::new();
         let mut saw_value = false;
         for value in prebuilt.get_all(name) {
-            let Ok(value) = value.to_str() else {
+            let Ok(value) = std::str::from_utf8(value.as_bytes()) else {
                 continue;
             };
             if saw_value {
@@ -16210,6 +16210,80 @@ mod tests {
             header_value(&req, "x-forwarded-for"),
             Some(&b"203.0.113.9, 10.0.0.7"[..]),
             "generated chain must carry the resolved real client before the peer"
+        );
+
+        // Trusted peer fell back to its own address (e.g. non-UTF-8 trailing
+        // XFF line dropped during header materialization): replace the
+        // surviving inbound chain with the peer alone on both H3→H1/H2 and
+        // H3→gRPC paths (issue #7547).
+        let mut fallback_headers: HashMap<String, String> = HashMap::new();
+        fallback_headers.insert("x-forwarded-for".to_string(), "203.0.113.7".to_string());
+        let req = build_plain_request_builder(
+            &client,
+            &trusted_state,
+            &proxy,
+            reqwest::Method::GET,
+            &fallback_headers,
+            "https://backend.example/path",
+            "backend.example",
+            "10.0.0.7",
+            "10.0.0.7",
+            true,
+            false,
+            None,
+        )
+        .build()
+        .expect("request should build");
+        assert_eq!(
+            header_value(&req, "x-forwarded-for"),
+            Some(&b"10.0.0.7"[..]),
+            "fallback to peer must replace a disagreeing inbound XFF chain on H3→H1/H2"
+        );
+        let grpc_fallback_headers = build_h3_grpc_backend_headers(
+            &trusted_state,
+            &fallback_headers,
+            "10.0.0.7",
+            "10.0.0.7",
+            true,
+            false,
+        );
+        assert_eq!(
+            grpc_fallback_headers
+                .get("x-forwarded-for")
+                .map(|value| value.as_bytes()),
+            Some(&b"10.0.0.7"[..]),
+            "fallback to peer must replace a disagreeing inbound XFF chain on H3→gRPC"
+        );
+
+        // Final H3→gRPC merge view (`merge_proxy_headers_for_prebuilt_h3_grpc`)
+        // must preserve a reconciled XFF containing valid UTF-8 obs-text so the
+        // authoritative removal pass in `merge_proxy_headers_and_strip_for_grpc`
+        // does not drop XFF on the wire (issue #7547).
+        let mut obs_headers: HashMap<String, String> = HashMap::new();
+        obs_headers.insert(
+            "x-forwarded-for".to_string(),
+            "\u{00e9}, 203.0.113.50".to_string(),
+        );
+        let mut prebuilt_obs = build_h3_grpc_backend_headers(
+            &trusted_state,
+            &obs_headers,
+            "203.0.113.50",
+            "10.0.0.7",
+            true,
+            false,
+        );
+        let merged_view =
+            super::merge_proxy_headers_for_prebuilt_h3_grpc(&prebuilt_obs, &obs_headers);
+        crate::proxy::headers::merge_proxy_headers_and_strip_for_grpc(
+            &mut prebuilt_obs,
+            &merged_view,
+        );
+        assert_eq!(
+            prebuilt_obs
+                .get("x-forwarded-for")
+                .map(http::HeaderValue::as_bytes),
+            Some("\u{00e9}, 203.0.113.50, 10.0.0.7".as_bytes()),
+            "H3→gRPC final merge must preserve reconciled UTF-8 obs-text XFF"
         );
 
         // Direct client (no proxy in front): client == peer, single entry.

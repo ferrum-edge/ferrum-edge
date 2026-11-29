@@ -410,6 +410,199 @@ async fn functional_forwarded_h3_obs_text_xff_still_resolves_the_appended_client
     );
 }
 
+#[ignore]
+#[tokio::test]
+async fn functional_non_utf8_xff_fallback_replaces_forwarded_chain_and_obs_fold_rejected() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn send_raw_http1(addr: &str, raw_request: &[u8]) -> String {
+        let mut stream = TcpStream::connect(addr)
+            .await
+            .expect("connect to gateway proxy port");
+        stream
+            .write_all(raw_request)
+            .await
+            .expect("write raw HTTP/1.1 request");
+        let mut buf = Vec::new();
+        stream
+            .read_to_end(&mut buf)
+            .await
+            .expect("read raw HTTP/1.1 response");
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    let reservation = reserve_port().await.expect("reserve backend port");
+    let backend_port = reservation.port;
+    let backend = ScriptedHttp1Backend::builder(reservation.into_listener())
+        // Two valid requests (non-UTF-8 last line, non-UTF-8 middle line); the
+        // obs-fold request must be rejected with 400 before reaching the backend.
+        .step(HttpStep::ExpectRequest(RequestMatcher::any()))
+        .step(HttpStep::RespondStatus {
+            status: 200,
+            reason: "OK".into(),
+        })
+        .step(HttpStep::RespondHeader {
+            name: "Content-Length".into(),
+            value: "2".into(),
+        })
+        .step(HttpStep::RespondBodyChunk(b"ok".to_vec()))
+        .step(HttpStep::RespondBodyEnd)
+        .step(HttpStep::ExpectRequest(RequestMatcher::any()))
+        .step(HttpStep::RespondStatus {
+            status: 200,
+            reason: "OK".into(),
+        })
+        .step(HttpStep::RespondHeader {
+            name: "Content-Length".into(),
+            value: "2".into(),
+        })
+        .step(HttpStep::RespondBodyChunk(b"ok".to_vec()))
+        .step(HttpStep::RespondBodyEnd)
+        .spawn()
+        .expect("spawn backend");
+
+    let gateway = TestGateway::builder()
+        .mode_file(build_config(backend_port))
+        .log_level("warn")
+        .env("FERRUM_TRUSTED_PROXIES", "127.0.0.1/32,10.0.0.0/8")
+        .env("FERRUM_ADD_VIA_HEADER", "false")
+        .env("FERRUM_ADD_FORWARDED_HEADER", "true")
+        .spawn()
+        .await
+        .expect("start gateway");
+    gateway
+        .wait_for_proxy_port(Duration::from_secs(10))
+        .await
+        .expect("proxy port ready");
+
+    let proxy_url = gateway.proxy_url("");
+    let addr = proxy_url
+        .strip_prefix("http://")
+        .expect("http proxy base url");
+
+    // 1. Non-UTF-8 last XFF line: gateway falls back to 127.0.0.1 and must
+    //    replace the surviving prefix so downstream walks resolve 127.0.0.1.
+    let resp1 = send_raw_http1(
+        addr,
+        b"GET /metadata-last HTTP/1.1\r\nHost: edge.example\r\nX-Forwarded-For: 203.0.113.7\r\nX-Forwarded-For: \xff\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        resp1.starts_with("HTTP/1.1 200 "),
+        "expected 200 for non-UTF-8 last XFF line, got: {resp1}"
+    );
+
+    // 2. Non-UTF-8 middle XFF line followed by trusted hop: same fallback rule.
+    let resp2 = send_raw_http1(
+        addr,
+        b"GET /metadata-mid HTTP/1.1\r\nHost: edge.example\r\nX-Forwarded-For: 203.0.113.7\r\nX-Forwarded-For: \xff\r\nX-Forwarded-For: 10.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        resp2.starts_with("HTTP/1.1 200 "),
+        "expected 200 for non-UTF-8 middle XFF line, got: {resp2}"
+    );
+
+    // 3. Wire obs-fold in XFF: HTTP/1.1 parser refuses obs-fold with 400.
+    let resp3 = send_raw_http1(
+        addr,
+        b"GET /metadata-obs-fold HTTP/1.1\r\nHost: edge.example\r\nX-Forwarded-For: 203.0.113.7\r\n , 10.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        resp3.starts_with("HTTP/1.1 400 "),
+        "expected 400 Bad Request for wire obs-fold, got: {resp3}"
+    );
+
+    let received = backend.received_requests().await;
+    assert!(
+        received.iter().all(|r| r.path != "/metadata-obs-fold"),
+        "obs-fold request must never reach the backend, saw paths: {:?}",
+        received.iter().map(|r| r.path.as_str()).collect::<Vec<_>>()
+    );
+    for expected_path in ["/metadata-last", "/metadata-mid"] {
+        let req = received
+            .iter()
+            .find(|r| r.path == expected_path)
+            .unwrap_or_else(|| panic!("missing backend request for {expected_path}"));
+        assert_eq!(
+            only_header(req, "x-forwarded-for"),
+            "127.0.0.1",
+            "{expected_path}: outbound X-Forwarded-For must match fallback peer"
+        );
+        assert_eq!(
+            only_header(req, "forwarded"),
+            "for=127.0.0.1;proto=http;host=edge.example",
+            "{expected_path}: outbound Forwarded must match fallback peer"
+        );
+    }
+}
+
+#[ignore]
+#[tokio::test]
+async fn functional_rejected_custom_real_ip_header_stripped_even_on_passthrough_path() {
+    let reservation = reserve_port().await.expect("reserve backend port");
+    let backend_port = reservation.port;
+    let backend = ScriptedHttp1Backend::builder(reservation.into_listener())
+        .step(HttpStep::ExpectRequest(RequestMatcher::any()))
+        .step(HttpStep::RespondStatus {
+            status: 200,
+            reason: "OK".into(),
+        })
+        .step(HttpStep::RespondHeader {
+            name: "Content-Length".into(),
+            value: "2".into(),
+        })
+        .step(HttpStep::RespondBodyChunk(b"ok".to_vec()))
+        .step(HttpStep::RespondBodyEnd)
+        .spawn()
+        .expect("spawn backend");
+
+    // Plugin-free file-mode route eligible for request-header passthrough:
+    // trusted peer sends a single UTF-8 comma-list CF-Connecting-IP (rejected
+    // by the single-hop contract) alongside a valid X-Forwarded-For.
+    let gateway = TestGateway::builder()
+        .mode_file(build_config(backend_port))
+        .log_level("warn")
+        .env("FERRUM_TRUSTED_PROXIES", "127.0.0.1/32")
+        .env("FERRUM_REAL_IP_HEADER", "CF-Connecting-IP")
+        .env("FERRUM_ADD_VIA_HEADER", "false")
+        .env("FERRUM_ADD_FORWARDED_HEADER", "true")
+        .spawn()
+        .await
+        .expect("start gateway");
+    gateway
+        .wait_for_proxy_port(Duration::from_secs(10))
+        .await
+        .expect("proxy port ready");
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(gateway.proxy_url("/metadata-passthrough-real-ip"))
+        .header("host", "edge.example")
+        .header("cf-connecting-ip", "203.0.113.7, 198.51.100.1")
+        .header("cf_connecting_ip", "198.51.100.9")
+        .header("x-forwarded-for", "203.0.113.7")
+        .send()
+        .await
+        .expect("send request");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    let received = backend.received_requests().await;
+    let req = received
+        .iter()
+        .find(|r| r.path == "/metadata-passthrough-real-ip")
+        .expect("backend received request");
+    no_header(req, "cf-connecting-ip");
+    no_header(req, "cf_connecting_ip");
+    assert_eq!(only_header(req, "x-forwarded-for"), "127.0.0.1");
+    assert_eq!(
+        only_header(req, "forwarded"),
+        "for=127.0.0.1;proto=http;host=edge.example"
+    );
+}
+
 fn write_frontend_certs(scratch: &std::path::Path) -> (String, String) {
     let ca = TestCa::new("forwarded-h3-gateway").expect("gateway CA");
     let (cert, key) = ca.valid().expect("gateway leaf");

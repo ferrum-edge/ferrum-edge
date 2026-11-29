@@ -1297,6 +1297,7 @@ fn split_request_trailer_frame_rejects_proxy_owned_forwarding_identity() {
         ("x-forwarded-proto", b"x-forwarded-proto: https\r\n"),
         ("x-forwarded-host", b"x-forwarded-host: evil.example\r\n"),
         ("forwarded", b"forwarded: for=203.0.113.9\r\n"),
+        ("x-real-ip", b"x-real-ip: 203.0.113.9\r\n"),
         (
             "X-Forwarded-For mixed case",
             b"X-Forwarded-For: 203.0.113.9\r\n",
@@ -1311,6 +1312,7 @@ fn split_request_trailer_frame_rejects_proxy_owned_forwarding_identity() {
         ),
         ("Forwarded mixed case", b"Forwarded: for=203.0.113.9\r\n"),
         ("FORWARDED upper case", b"FORWARDED: for=203.0.113.9\r\n"),
+        ("X-Real-IP mixed case", b"X-Real-IP: 203.0.113.9\r\n"),
     ];
     for (case, block) in cases {
         let mut body = message.clone();
@@ -5357,6 +5359,51 @@ async fn owned_claim_destination_request_trailers_are_stripped_before_native_dis
             ferrum_edge::_test_support::staged_grpc_web_request_trailers(&ctx),
             Some(vec![("x-app-id".to_string(), "keep".to_string())]),
             "{content_type}: a claim destination must not reach native trailers"
+        );
+    }
+}
+
+/// Issue #7547: a configured custom `FERRUM_REAL_IP_HEADER` (and its backend-
+/// equivalent `_` spelling) is stripped from translated gRPC-Web request
+/// trailer frames while ordinary application trailers survive.
+#[tokio::test]
+async fn configured_real_ip_header_request_trailers_are_stripped_before_native_dispatch() {
+    let message = request_frame(0x00, b"hello");
+    let block =
+        "CF-Connecting-IP: 203.0.113.9\r\ncf_connecting_ip: 203.0.113.10\r\nx-app-id: keep\r\n";
+    let mut binary = message.clone();
+    binary.extend_from_slice(&request_frame(0x80, block.as_bytes()));
+    for (content_type, wire) in [
+        ("application/grpc-web+proto", binary.clone()),
+        (
+            "application/grpc-web-text+proto",
+            grpc_web_text_body(&binary),
+        ),
+    ] {
+        let plugin = create_plugin_default();
+        let mut ctx = create_grpc_web_context(content_type);
+        ctx.set_configured_real_ip_header("cf-connecting-ip");
+        assert!(matches!(
+            plugin.on_request_received(&mut ctx).await,
+            PluginResult::Continue
+        ));
+        let mut headers = ctx.headers.clone();
+        assert!(matches!(
+            plugin.before_proxy(&mut ctx, &mut headers).await,
+            PluginResult::Continue
+        ));
+        let transformed = plugin
+            .transform_request_body_with_context(&mut ctx, &wire, None, &headers)
+            .await
+            .expect("trailer frame is removed");
+        assert_eq!(
+            transformed, message,
+            "{content_type}: preserve message bytes"
+        );
+        assert_eq!(
+            ferrum_edge::_test_support::staged_grpc_web_request_trailers(&ctx),
+            Some(vec![("x-app-id".to_string(), "keep".to_string())]),
+            "{content_type}: configured real-IP header and alias must be stripped while benign metadata survives"
         );
     }
 }

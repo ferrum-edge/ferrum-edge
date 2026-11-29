@@ -3305,6 +3305,9 @@ impl Plugin for RequestMirror {
             ctx.forwarding_peer_trusted,
             &[HEADER_TRIGGER_KEY, HEADER_FANOUT],
         );
+        if ctx.configured_real_ip_header().is_some() || ctx.rejected_real_ip_header().is_some() {
+            mirror_headers.retain(|(name, _)| !ctx.should_strip_configured_real_ip_header(name));
+        }
         // Header names configured as credential locations on this route
         // (`key_auth` `header:x-proof`, custom JWT headers, ...) are
         // credentials too, even when the authenticating plugin keeps them.

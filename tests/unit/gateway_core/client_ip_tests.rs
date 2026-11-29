@@ -1152,9 +1152,9 @@ fn context_xff_field_lines_survive_obs_text_raw_and_materialized() {
 /// Ingress parity by source contract, the way
 /// `allowed_methods_logging_tests.rs` holds the two frontends together: both
 /// the H1/H2 frontend and the native H3 frontend must hand
-/// `resolve_forwarded_client_ip` the byte-preserving field-line iterator, and
-/// neither may read the chain through the text accessor that drops a whole
-/// field-line the client made unrepresentable.
+/// `resolve_forwarded_client_ip_detailed` the byte-preserving field-line
+/// iterator, and neither may read the chain through the text accessor that
+/// drops a whole field-line the client made unrepresentable.
 #[test]
 fn both_ingress_paths_collect_x_forwarded_for_as_field_line_bytes() {
     const XFF_FIELD_LINES: &str = "ctx.header_field_lines(\"x-forwarded-for\")";
@@ -1165,8 +1165,8 @@ fn both_ingress_paths_collect_x_forwarded_for_as_field_line_bytes() {
         ("native H3", include_str!("../../../src/http3/server.rs")),
     ] {
         let call = source
-            .find("resolve_forwarded_client_ip(")
-            .expect("ingress must resolve through resolve_forwarded_client_ip");
+            .find("resolve_forwarded_client_ip_detailed(")
+            .expect("ingress must resolve through resolve_forwarded_client_ip_detailed");
         // Char-bounded so a multi-byte comment cannot split the slice.
         let arguments: String = source[call..].chars().take(800).collect();
         assert!(

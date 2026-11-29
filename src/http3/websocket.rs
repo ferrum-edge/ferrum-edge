@@ -2631,4 +2631,55 @@ mod tests {
         assert_eq!(value_for(&out, "x-geo-country"), Some("SE"));
         assert_eq!(value_for(&out, "x-trace-id"), Some("keepme"));
     }
+
+    #[test]
+    fn h3_websocket_dispatch_sequence_respects_add_forwarded_header_flag() {
+        let trusted = crate::proxy::client_ip::TrustedProxies::parse_strict("10.0.0.7", "test")
+            .expect("valid trusted proxy list");
+        let base = make_headers(&[
+            ("host", "ws.example"),
+            ("x-forwarded-for", "203.0.113.50"),
+            ("forwarded", "for=198.51.100.88;proto=https"),
+            ("x-trace-id", "keepme"),
+        ]);
+
+        // Mirror `src/http3/server.rs` H3 WebSocket dispatch: normalize
+        // effective scheme/forwarding headers, then collect forwardable headers.
+        let mut headers_off = base.clone();
+        crate::proxy::apply_effective_backend_scheme_headers(
+            &mut headers_off,
+            "203.0.113.50",
+            "10.0.0.7",
+            &trusted,
+            true,
+            false,
+        );
+        let out_off = collect_forwardable_h3_headers(&headers_off, false);
+        assert_eq!(
+            value_for(&out_off, "forwarded"),
+            Some("for=198.51.100.88;proto=https"),
+            "H3 WebSocket preserves valid UTF-8 Forwarded when FERRUM_ADD_FORWARDED_HEADER=false"
+        );
+        assert_eq!(
+            value_for(&out_off, "x-forwarded-for"),
+            Some("203.0.113.50, 10.0.0.7")
+        );
+        assert_eq!(value_for(&out_off, "x-trace-id"), Some("keepme"));
+
+        let mut headers_on = base;
+        crate::proxy::apply_effective_backend_scheme_headers(
+            &mut headers_on,
+            "203.0.113.50",
+            "10.0.0.7",
+            &trusted,
+            true,
+            true,
+        );
+        let out_on = collect_forwardable_h3_headers(&headers_on, false);
+        assert_eq!(
+            value_for(&out_on, "forwarded"),
+            Some("for=203.0.113.50;proto=https;host=ws.example"),
+            "H3 WebSocket replaces client Forwarded when FERRUM_ADD_FORWARDED_HEADER=true"
+        );
+    }
 }

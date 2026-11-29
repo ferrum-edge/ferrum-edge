@@ -383,10 +383,93 @@ pub fn is_proxy_owned_forwarding_header(name: &str, add_forwarded_header: bool) 
 /// inbound value from an untrusted socket would let a client assert an
 /// arbitrary address to any backend that treats `X-Real-IP` as authoritative.
 /// Trusted peers keep the header so an overwrite-only proxy assertion still
-/// reaches the origin.
+/// reaches the origin, except when the header was rejected as the configured
+/// `FERRUM_REAL_IP_HEADER` or carried a non-UTF-8 field line (see
+/// [`is_non_utf8_fail_closed_forwarding_header`]).
+///
+/// # Forwarded-client consistency contract (issue #7547)
+///
+/// Ferrum's client-IP resolver reads only `FERRUM_REAL_IP_HEADER` (when
+/// configured) and `X-Forwarded-For`; it does not parse RFC 7239 `Forwarded`,
+/// and it does not parse `X-Real-IP` unless `FERRUM_REAL_IP_HEADER=X-Real-IP`.
+/// Across every outbound protocol path (HTTP/1.1, HTTP/2, HTTP/3, HBONE, gRPC,
+/// and WebSocket upgrade):
+///
+/// - **`X-Forwarded-For` (`crate::proxy::build_xff_value`):** whenever the
+///   gateway resolved the direct peer (`client_ip == peer_ip` — untrusted peer,
+///   non-UTF-8 field line dropped during materialization, ASCII malformed
+///   boundary, all-trusted chain, or rejected `FERRUM_REAL_IP_HEADER`), the
+///   inbound chain is **replaced** with `peer_ip` alone so outbound XFF never
+///   preserves malformed or discarded untrusted entries (and contains only
+///   trusted hops whenever the ingress peer is trusted). When the direct peer
+///   is trusted and `client_ip != peer_ip`, the gateway checks what a
+///   right-to-left trusted-proxy walk of the materialized chain resolves to: if
+///   it matches `client_ip`, `peer_ip` is appended; otherwise `client_ip,
+///   peer_ip` is seeded (or replaces the inbound chain if `client_ip` itself is
+///   inside `FERRUM_TRUSTED_PROXIES` or the inbound value is blank/not
+///   wire-forwardable). A downstream proxy that trusts Ferrum's egress address
+///   and shares `FERRUM_TRUSTED_PROXIES` therefore resolves `client_ip`
+///   verbatim whenever `client_ip` is outside `FERRUM_TRUSTED_PROXIES`, and
+///   sees only trusted hops (failing closed to its own immediate peer, by
+///   definition of right-to-left XFF walking) when `client_ip` itself is
+///   trusted. A downstream trusting only Ferrum's egress address resolves
+///   `peer_ip` verbatim; enable `FERRUM_ADD_FORWARDED_HEADER=true` when a
+///   downstream sharing `FERRUM_TRUSTED_PROXIES` needs the exact trusted-hop
+///   `client_ip` verbatim in `for=`.
+/// - **`FERRUM_REAL_IP_HEADER`:** whenever `FERRUM_REAL_IP_HEADER` is
+///   configured, non-exact backend-equivalent spellings (such as underscore
+///   aliases) are always stripped at ingress and sealed across primary and
+///   secondary (`request_mirror`, `load_testing`) egress. Whenever the peer is
+///   untrusted or the configured header is rejected (empty trust list,
+///   duplicate field lines, non-UTF-8 bytes, comma list, or unparseable value),
+///   the exact header name and its aliases are stripped at ingress (covering
+///   passthrough, materialized, and secondary boundaries) and sealed through
+///   final backend egress. Any configured `FERRUM_REAL_IP_HEADER` is stripped
+///   from native H1/H2/H3/gRPC request trailers; in translated gRPC-Web request
+///   trailer blocks, otherwise permitted configured names are stripped while
+///   `X-Real-IP` is rejected during trailer-frame parsing
+///   (`ERR_TRAILER_NAME_FORBIDDEN`).
+/// - **`X-Real-IP` and `Forwarded`:** `X-Real-IP` is stripped from untrusted
+///   peers on primary and secondary requests, stripped from native request
+///   trailers, and rejected (`ERR_TRAILER_NAME_FORBIDDEN`, matching
+///   `X-Forwarded-*` and `Forwarded`) in translated gRPC-Web request trailer
+///   blocks. From trusted peers, valid UTF-8 `X-Real-IP` passes through when
+///   not rejected as `FERRUM_REAL_IP_HEADER`. When
+///   `FERRUM_ADD_FORWARDED_HEADER` is enabled, all inbound `Forwarded` lines
+///   are discarded and replaced with the gateway-owned `for=<client_ip>`
+///   element on every path; when disabled, valid UTF-8 `Forwarded` passes
+///   through on H1/H2/native-H3 and H3 WebSocket, and is stripped on H3-to-H1/H2
+///   and H3-to-gRPC bridges. On both `X-Real-IP` and `Forwarded`, if any raw
+///   field line is not valid UTF-8, header materialization omits every field
+///   line for that header rather than silently dropping only the non-UTF-8 line
+///   and forwarding surviving UTF-8 siblings.
 #[inline]
 pub fn is_untrusted_real_ip_header(name: &str, peer_trusted: bool) -> bool {
     !peer_trusted && name.eq_ignore_ascii_case("x-real-ip")
+}
+
+/// True for forwarded-client headers whose entire field set must be omitted
+/// during materialization if any raw field line is not valid UTF-8.
+///
+/// Silently dropping only a non-UTF-8 sibling line of `X-Real-IP` or
+/// `Forwarded` would turn a multi-line or malformed header into a clean single
+/// UTF-8 line that contradicts the gateway's own resolution. `X-Forwarded-For`
+/// is reconciled by `crate::proxy::build_xff_value` against the resolved
+/// client IP instead, so valid prefix/suffix handling stays exact.
+#[inline]
+pub fn is_non_utf8_fail_closed_forwarding_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("x-real-ip") || name.eq_ignore_ascii_case("forwarded")
+}
+
+/// True when `value` is non-blank and every byte is accepted by
+/// `http::HeaderValue::from_str` (HTAB, SP..=`~`, or obs-text `0x80..=0xFF`,
+/// with no CTLs or DEL `0x7F`).
+#[inline]
+pub fn is_wire_forwardable_header_value(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7f))
 }
 
 /// Whether client `Host` / authority should survive secondary-request filtering.
@@ -901,6 +984,7 @@ pub(crate) fn is_forbidden_backend_request_trailer_name(name: &str) -> bool {
                 | "host"
                 | "user-agent"
                 | "x-grpc-web"
+                | "x-real-ip"
                 | "authorization"
                 | "cookie"
                 | "x-api-key"
@@ -2838,6 +2922,7 @@ mod tests {
             "x-forwarded-proto",
             "x-forwarded-host",
             "forwarded",
+            "x-real-ip",
             "via",
             "early-data",
             "authorization",
