@@ -358,8 +358,9 @@ fn xff_raw_header_table_matches_downstream_walk_across_all_protocols() {
 
 #[test]
 fn rejected_configured_real_ip_header_is_stripped_and_xff_matches_peer_fallback() {
+    type RejectedRealIpCase<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a [u8])]);
     let trusted_proxies = trusted();
-    let cases: &[(&str, &str, &str, &[(&str, &[u8])])] = &[
+    let cases: &[RejectedRealIpCase<'_>] = &[
         (
             "X-Real-IP with non-UTF-8 second line alongside valid XFF",
             TRUSTED_PEER,
