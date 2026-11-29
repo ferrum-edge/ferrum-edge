@@ -8838,12 +8838,16 @@ mod managed_jwks_distribution {
 ///   MeshSubscribe still receives the original removal delta.
 #[tokio::test(flavor = "multi_thread")]
 async fn configsync_connected_dp_converges_on_custom_domain_gamma_private_vs_add_and_remove() {
-    use ferrum_edge::config::db_backend::IncrementalResult;
+    use ferrum_edge::config::db_backend::{IncrementalResult, NamespacedResourceId};
     use ferrum_edge::grpc::cp_server::{CpPublicationGate, CpScope, DpNodeRegistry};
     use ferrum_edge::grpc::mesh_registry::MeshNodeRegistry;
     use ferrum_edge::grpc::mesh_server::MeshConfigBroadcast;
     use ferrum_edge::modes::mesh::config::{MeshConfig, MeshVirtualServiceHttpRoutes};
     use std::collections::HashMap;
+
+    let base_loaded_at = UtcTimestamp::from_unix_timestamp(1_700_000_000).unwrap();
+    let add_poll_ts = UtcTimestamp::from_unix_timestamp(1_700_000_010).unwrap();
+    let remove_poll_ts = UtcTimestamp::from_unix_timestamp(1_700_000_020).unwrap();
 
     let mut gamma_proxy = create_test_proxy("istio-vs-gamma_service-reviews", "/");
     gamma_proxy.namespace = "ferrum".to_string();
@@ -8877,7 +8881,7 @@ async fn configsync_connected_dp_converges_on_custom_domain_gamma_private_vs_add
             ],
             ..Default::default()
         })),
-        loaded_at: UtcTimestamp::now(),
+        loaded_at: base_loaded_at,
         ..Default::default()
     };
 
@@ -8933,12 +8937,6 @@ async fn configsync_connected_dp_converges_on_custom_domain_gamma_private_vs_add
         (proxy_state, conn_state, handle)
     };
 
-    let normalize_applied = |cfg: &GatewayConfig| {
-        let mut cloned = cfg.clone();
-        cloned.loaded_at = UtcTimestamp::UNIX_EPOCH;
-        serde_json::to_value(&cloned).expect("serialize applied GatewayConfig")
-    };
-
     // Connect DP1 BEFORE publication and verify it starts with GAMMA.
     let (dp1_state, dp1_conn, dp1_handle) = spawn_dp(cp_url.clone());
     assert!(
@@ -8970,6 +8968,7 @@ async fn configsync_connected_dp_converges_on_custom_domain_gamma_private_vs_add
     let mesh_registry = MeshNodeRegistry::new();
 
     // Step A: add the namespace-private VirtualService (post-commit projection).
+    let add_version = add_poll_ts.to_rfc3339();
     let add_vs_delta = IncrementalResult {
         added_or_modified_proxies: vec![private_vs_proxy.clone()],
         removed_proxy_ids: Vec::new(),
@@ -8980,17 +8979,17 @@ async fn configsync_connected_dp_converges_on_custom_domain_gamma_private_vs_add
         added_or_modified_upstreams: Vec::new(),
         removed_upstream_ids: Vec::new(),
         sequence_cursor: 1,
-        poll_timestamp: UtcTimestamp::now(),
+        poll_timestamp: add_poll_ts,
     };
-    let add_partitions = HashMap::from([("ferrum".to_string(), add_vs_delta)]);
+    let add_partitions = HashMap::from([("ferrum".to_string(), add_vs_delta.clone())]);
     let (accepted_add, rejected_add) =
         ferrum_edge::_test_support::publish_cp_incremental_with_cluster_domain_for_test(
             &publication_gate,
             config_arc.as_ref(),
             &add_partitions,
-            "v-add-private-vs",
+            &add_version,
             1,
-            UtcTimestamp::now(),
+            add_poll_ts,
             broadcasts.as_ref(),
             dp_registry.as_ref(),
             &CpScope::All,
@@ -9001,19 +9000,17 @@ async fn configsync_connected_dp_converges_on_custom_domain_gamma_private_vs_add
     assert_eq!(accepted_add, vec!["ferrum".to_string()]);
     assert!(rejected_add.is_empty());
 
-    // Mesh channel receives the original unstripped add delta.
+    // Mesh channel receives the exact original unstripped add delta and version.
     match mesh_rx
         .try_recv()
         .expect("mesh channel must receive add-VS delta")
     {
-        MeshConfigBroadcast::Delta { result, .. } => {
+        MeshConfigBroadcast::Delta { result, version } => {
+            assert_eq!(version, add_version);
             assert_eq!(
-                result
-                    .added_or_modified_proxies
-                    .iter()
-                    .map(|p| p.id.as_str())
-                    .collect::<Vec<_>>(),
-                vec![private_vs_proxy.id.as_str()]
+                serde_json::to_value(result.as_ref()).expect("serialize received add delta"),
+                serde_json::to_value(&add_vs_delta).expect("serialize expected add delta"),
+                "mesh channel must receive the exact unstripped add IncrementalResult"
             );
         }
         MeshConfigBroadcast::Full(_) => {
@@ -9045,7 +9042,8 @@ async fn configsync_connected_dp_converges_on_custom_domain_gamma_private_vs_add
     assert!(!dp1_snap_a.config_diverged);
     assert_eq!(dp1_snap_a.config_divergence_recoveries_total, 0);
 
-    // Connect fresh DP2 after Step A and assert complete applied config equality.
+    // Connect fresh DP2 after Step A and assert complete applied config equality
+    // (including `loaded_at == add_poll_ts`).
     let (dp2_state, dp2_conn, dp2_handle) = spawn_dp(cp_url.clone());
     assert!(
         wait_for_connected(&dp2_conn, Duration::from_secs(5)).await,
@@ -9067,17 +9065,26 @@ async fn configsync_connected_dp_converges_on_custom_domain_gamma_private_vs_add
     })
     .await
     .expect("DP2 must apply initial snapshot after Step A");
+    let dp1_applied_a = dp1_state.config.load();
+    let dp2_applied_a = dp2_state.config.load();
+    assert_eq!(dp1_applied_a.loaded_at, add_poll_ts);
+    assert_eq!(dp2_applied_a.loaded_at, add_poll_ts);
     assert_eq!(
-        normalize_applied(dp1_state.config.load().as_ref()),
-        normalize_applied(dp2_state.config.load().as_ref()),
+        serde_json::to_value(dp1_applied_a.as_ref()).expect("serialize DP1 Step A config"),
+        serde_json::to_value(dp2_applied_a.as_ref()).expect("serialize DP2 Step A config"),
         "connected DP1 must converge to the exact complete config of fresh subscriber DP2 after adding private VS"
     );
     dp2_handle.abort();
 
     // Step B: remove the namespace-private VirtualService (pre-commit projection).
+    let remove_version = remove_poll_ts.to_rfc3339();
+    let removed_vs_id = NamespacedResourceId::new(
+        private_vs_proxy.namespace.clone(),
+        private_vs_proxy.id.clone(),
+    );
     let remove_vs_delta = IncrementalResult {
         added_or_modified_proxies: Vec::new(),
-        removed_proxy_ids: vec![private_vs_proxy.id.clone()],
+        removed_proxy_ids: vec![removed_vs_id],
         added_or_modified_consumers: Vec::new(),
         removed_consumer_ids: Vec::new(),
         added_or_modified_plugin_configs: Vec::new(),
@@ -9085,17 +9092,17 @@ async fn configsync_connected_dp_converges_on_custom_domain_gamma_private_vs_add
         added_or_modified_upstreams: Vec::new(),
         removed_upstream_ids: Vec::new(),
         sequence_cursor: 2,
-        poll_timestamp: UtcTimestamp::now(),
+        poll_timestamp: remove_poll_ts,
     };
-    let remove_partitions = HashMap::from([("ferrum".to_string(), remove_vs_delta)]);
+    let remove_partitions = HashMap::from([("ferrum".to_string(), remove_vs_delta.clone())]);
     let (accepted_rem, rejected_rem) =
         ferrum_edge::_test_support::publish_cp_incremental_with_cluster_domain_for_test(
             &publication_gate,
             config_arc.as_ref(),
             &remove_partitions,
-            "v-remove-private-vs",
+            &remove_version,
             2,
-            UtcTimestamp::now(),
+            remove_poll_ts,
             broadcasts.as_ref(),
             dp_registry.as_ref(),
             &CpScope::All,
@@ -9106,13 +9113,18 @@ async fn configsync_connected_dp_converges_on_custom_domain_gamma_private_vs_add
     assert_eq!(accepted_rem, vec!["ferrum".to_string()]);
     assert!(rejected_rem.is_empty());
 
-    // Mesh channel receives the original unstripped remove delta.
+    // Mesh channel receives the exact original unstripped remove delta and version.
     match mesh_rx
         .try_recv()
         .expect("mesh channel must receive remove-VS delta")
     {
-        MeshConfigBroadcast::Delta { result, .. } => {
-            assert_eq!(result.removed_proxy_ids, vec![private_vs_proxy.id.clone()]);
+        MeshConfigBroadcast::Delta { result, version } => {
+            assert_eq!(version, remove_version);
+            assert_eq!(
+                serde_json::to_value(result.as_ref()).expect("serialize received remove delta"),
+                serde_json::to_value(&remove_vs_delta).expect("serialize expected remove delta"),
+                "mesh channel must receive the exact unstripped remove IncrementalResult"
+            );
         }
         MeshConfigBroadcast::Full(_) => {
             panic!("expected MeshConfigBroadcast::Delta for remove-VS")
@@ -9143,7 +9155,8 @@ async fn configsync_connected_dp_converges_on_custom_domain_gamma_private_vs_add
     assert!(!dp1_snap_b.config_diverged);
     assert_eq!(dp1_snap_b.config_divergence_recoveries_total, 0);
 
-    // Connect fresh DP3 after Step B and assert complete applied config equality.
+    // Connect fresh DP3 after Step B and assert complete applied config equality
+    // (including `loaded_at == remove_poll_ts`).
     let (dp3_state, dp3_conn, dp3_handle) = spawn_dp(cp_url);
     assert!(
         wait_for_connected(&dp3_conn, Duration::from_secs(5)).await,
@@ -9165,9 +9178,13 @@ async fn configsync_connected_dp_converges_on_custom_domain_gamma_private_vs_add
     })
     .await
     .expect("DP3 must apply initial snapshot after Step B");
+    let dp1_applied_b = dp1_state.config.load();
+    let dp3_applied_b = dp3_state.config.load();
+    assert_eq!(dp1_applied_b.loaded_at, remove_poll_ts);
+    assert_eq!(dp3_applied_b.loaded_at, remove_poll_ts);
     assert_eq!(
-        normalize_applied(dp1_state.config.load().as_ref()),
-        normalize_applied(dp3_state.config.load().as_ref()),
+        serde_json::to_value(dp1_applied_b.as_ref()).expect("serialize DP1 Step B config"),
+        serde_json::to_value(dp3_applied_b.as_ref()).expect("serialize DP3 Step B config"),
         "connected DP1 must converge to the exact complete config of fresh subscriber DP3 after removing private VS"
     );
 
