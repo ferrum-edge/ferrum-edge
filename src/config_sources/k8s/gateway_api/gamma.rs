@@ -864,9 +864,7 @@ fn gamma_route_backends(
 fn proxy_destinations_admitted_on_waypoint(
     acc: &K8sAccumulator,
     proxy: &Proxy,
-    binding: &MeshVirtualServiceHttpRoutes,
     wb: &crate::modes::mesh::config::MeshWaypointBinding,
-    target_service_namespace: &str,
     cluster_domain: &str,
 ) -> bool {
     let mut hosts: Vec<&str> = Vec::new();
@@ -944,23 +942,18 @@ fn proxy_destinations_admitted_on_waypoint(
             )
             && acc.service_exists(svc_ns, svc_name)
         {
-            if svc_ns == proxy.namespace {
-                return wb
+            // Only bearer-independent destinations (Services in the waypoint's
+            // own namespace bound to `wb`) unconditionally suppress a producer
+            // GAMMA route at translation time. Any cross-namespace Service
+            // destination can be stripped by a waypoint subscriber's bearer
+            // `ns` claim (`cp_server.rs:1464`), so those defer to per-slice
+            // VirtualService-over-GAMMA pruning in
+            // `service_waypoint_http_route_set`.
+            return svc_ns == proxy.namespace
+                && wb
                     .services
                     .iter()
                     .any(|bound| bound.namespace == svc_ns && bound.name == svc_name);
-            }
-            // Only treat cross-namespace destinations in the bound Service's
-            // own namespace as unconditionally admitted at translation time:
-            // any waypoint serving that bound Service must already include
-            // `target_service_namespace` in its scope. Third-namespace
-            // destinations depend on per-subscriber bearer/CP scope and are
-            // reconciled per slice in `service_waypoint_http_route_set`.
-            return svc_ns == target_service_namespace
-                && binding
-                    .authorized_cross_namespace_targets
-                    .iter()
-                    .any(|auth| auth.namespace == svc_ns && auth.name == svc_name);
         }
         let names_cluster_service = canonical.ends_with(".svc")
             || svc_suffix
@@ -1043,9 +1036,7 @@ fn virtual_service_service_claims(
                             && proxy_destinations_admitted_on_waypoint(
                                 acc,
                                 proxy,
-                                binding,
                                 wb,
-                                namespace,
                                 &cluster_domain,
                             )
                     })

@@ -5996,7 +5996,6 @@ fn insert_split_branches(
     ) {
         let mut external_index: usize = 0;
         let mut added_leg = false;
-        let mut has_unmodeled = false;
         for &(host, port) in targets {
             match classify_branch_host(host, ctx) {
                 ClassifiedBranchHost::Service(svc_ns, svc_name) => {
@@ -6014,9 +6013,7 @@ fn insert_split_branches(
                         added_leg = true;
                     }
                 }
-                ClassifiedBranchHost::UnmodeledService => {
-                    has_unmodeled = true;
-                }
+                ClassifiedBranchHost::UnmodeledService => {}
                 ClassifiedBranchHost::External => {
                     branches.insert(MaterializedBranch::SplitExternalResidual(
                         split_id.to_string(),
@@ -6028,14 +6025,15 @@ fn insert_split_branches(
             }
         }
         if !added_leg {
-            // A fully unavailable GAMMA split is rewritten on the data plane
-            // (`mod.rs:6796-6799`) to the `GAMMA_NO_FORWARD_HOST:65535` 503
-            // destination, which deduplicates with the GAMMA proxy placeholder.
+            // A split with zero dialable legs never enters `leg_dispatched` /
+            // `weighted_splits` on the data plane (`mod.rs:6236-6241, 6796-6799`):
+            // scaled-to-zero splits rewrite to `GAMMA_NO_FORWARD_HOST:65535` 503
+            // and unmodeled targets land in `failed_splits`.
             branches.insert(MaterializedBranch::DirectExternal(
                 crate::modes::mesh::config::GAMMA_NO_FORWARD_HOST.to_string(),
                 crate::modes::mesh::config::GAMMA_NO_FORWARD_PORT,
             ));
-            return has_unmodeled;
+            return false;
         }
         true
     } else {

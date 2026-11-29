@@ -1062,6 +1062,85 @@ fn cross_namespace_waypoint_virtual_service_conflicts_with_producer_gamma_route(
         "istio.io/use-waypoint-namespace".to_string(),
         "clients".to_string(),
     );
+    let mut wp_backend = service("clients", "wp-backend", &[("http", 8080)]);
+    wp_backend
+        .metadata
+        .annotations
+        .insert("istio.io/use-waypoint".to_string(), "shared-wp".to_string());
+    // Positive case: bearer-independent bound waypoint-local destination
+    // unconditionally conflicts with the producer GAMMA route at translation.
+    let vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "clients",
+        "wp-reviews-vs",
+        json!({
+            "hosts": [REVIEWS],
+            "exportTo": ["default"],
+            "http": [{
+                "match": [{"uri": {"prefix": "/vs"}}],
+                "route": [{"destination": {"host": "wp-backend.clients.svc.cluster.local", "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let route = http_route("default", "reviews-route", split_route_spec());
+    let objects = vec![
+        reviews.clone(),
+        service("default", "ratings", &[("http", 8080)]),
+        wp_backend,
+        vs,
+        route.clone(),
+    ];
+    let translation = translate(&objects);
+    assert!(
+        gamma_proxies(&translation.config).is_empty(),
+        "bearer-independent cross-namespace ServiceWaypoint VirtualService must suppress producer GAMMA route"
+    );
+    let lost = outcome(&translation, &route, PARENT);
+    let Some(GammaParentOutcome::Conflicted { message }) = lost else {
+        panic!("producer GAMMA route must report Conflicted against waypoint VS: {lost:?}");
+    };
+    assert!(message.contains("wp-reviews-vs"), "{message}");
+
+    // Negative control 1: a VirtualService in the waypoint namespace targeting
+    // an UNBOUND waypoint-local Service cannot serve on that waypoint and must
+    // NOT suppress the producer GAMMA route.
+    let unservable_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "clients",
+        "wp-unbound-vs",
+        json!({
+            "hosts": [REVIEWS],
+            "exportTo": ["default"],
+            "http": [{
+                "match": [{"uri": {"prefix": "/unbound"}}],
+                "route": [{"destination": {"host": "unbound.clients.svc.cluster.local", "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let unservable_objects = vec![
+        reviews.clone(),
+        service("default", "ratings", &[("http", 8080)]),
+        service("clients", "unbound", &[("http", 8080)]),
+        unservable_vs,
+        route.clone(),
+    ];
+    let unservable_translation = translate(&unservable_objects);
+    assert_eq!(
+        gamma_proxies(&unservable_translation.config).len(),
+        1,
+        "unservable waypoint VirtualService must not suppress producer GAMMA route"
+    );
+    assert_eq!(
+        outcome(&unservable_translation, &route, PARENT),
+        Some(GammaParentOutcome::Programmed { producer: true })
+    );
+
+    // Negative control 2: a cross-namespace destination in the waypoint
+    // VirtualService depends on the subscriber's bearer `ns` claim
+    // (`cp_server.rs:1464`), so translation keeps the producer GAMMA route and
+    // defers VS-over-GAMMA pruning to `service_waypoint_http_route_set`.
     let grant = object(
         "ReferenceGrant",
         "gateway.networking.k8s.io/v1beta1",
@@ -1080,71 +1159,35 @@ fn cross_namespace_waypoint_virtual_service_conflicts_with_producer_gamma_route(
             }]
         }),
     );
-    let vs = object(
+    let bearer_dependent_vs = object(
         "VirtualService",
         "networking.istio.io/v1",
         "clients",
-        "wp-reviews-vs",
+        "wp-xns-vs",
         json!({
             "hosts": [REVIEWS],
             "exportTo": ["default"],
             "http": [{
-                "match": [{"uri": {"prefix": "/vs"}}],
+                "match": [{"uri": {"prefix": "/xns"}}],
                 "route": [{"destination": {"host": REVIEWS, "port": {"number": 8080}}}]
             }]
         }),
     );
-    let route = http_route("default", "reviews-route", split_route_spec());
-    let objects = vec![
-        reviews.clone(),
-        service("default", "ratings", &[("http", 8080)]),
-        grant,
-        vs,
-        route.clone(),
-    ];
-    let translation = translate(&objects);
-    assert!(
-        gamma_proxies(&translation.config).is_empty(),
-        "servable cross-namespace ServiceWaypoint VirtualService must suppress producer GAMMA route"
-    );
-    let lost = outcome(&translation, &route, PARENT);
-    let Some(GammaParentOutcome::Conflicted { message }) = lost else {
-        panic!("producer GAMMA route must report Conflicted against waypoint VS: {lost:?}");
-    };
-    assert!(message.contains("wp-reviews-vs"), "{message}");
-
-    // Negative control: a VirtualService in the waypoint namespace targeting
-    // an UNBOUND waypoint-local Service cannot serve on that waypoint and must
-    // NOT suppress the producer GAMMA route.
-    let unservable_vs = object(
-        "VirtualService",
-        "networking.istio.io/v1",
-        "clients",
-        "wp-unbound-vs",
-        json!({
-            "hosts": [REVIEWS],
-            "exportTo": ["default"],
-            "http": [{
-                "match": [{"uri": {"prefix": "/unbound"}}],
-                "route": [{"destination": {"host": "unbound.clients.svc.cluster.local", "port": {"number": 8080}}}]
-            }]
-        }),
-    );
-    let unservable_objects = vec![
+    let bearer_objects = vec![
         reviews,
         service("default", "ratings", &[("http", 8080)]),
-        service("clients", "unbound", &[("http", 8080)]),
-        unservable_vs,
+        grant,
+        bearer_dependent_vs,
         route.clone(),
     ];
-    let unservable_translation = translate(&unservable_objects);
+    let bearer_translation = translate(&bearer_objects);
     assert_eq!(
-        gamma_proxies(&unservable_translation.config).len(),
+        gamma_proxies(&bearer_translation.config).len(),
         1,
-        "unservable waypoint VirtualService must not suppress producer GAMMA route"
+        "bearer-dependent cross-namespace waypoint VirtualService defers conflict pruning to slice projection"
     );
     assert_eq!(
-        outcome(&unservable_translation, &route, PARENT),
+        outcome(&bearer_translation, &route, PARENT),
         Some(GammaParentOutcome::Programmed { producer: true })
     );
 }

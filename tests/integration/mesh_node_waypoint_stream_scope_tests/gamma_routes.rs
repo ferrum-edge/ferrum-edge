@@ -2409,10 +2409,12 @@ fn gamma_route_with_63_reachable_and_1_scaled_to_zero_direct_backend_is_admitted
 }
 
 /// Phase 2 (#7538): `REGISTRY_ONLY` outbound registry must admit valid Service
-/// IPv4 and IPv6 ClusterIP literals on admitted Service ports so VIP-routed
-/// GAMMA traffic is not rejected before dispatch.
-#[test]
-fn build_known_destinations_includes_service_ipv4_and_ipv6_cluster_ips() {
+/// IPv4, IPv6, and IPv4-mapped IPv6 ClusterIP literals on admitted Service
+/// ports so VIP-routed GAMMA traffic is not rejected before dispatch.
+#[tokio::test]
+async fn build_known_destinations_includes_service_ipv4_and_ipv6_cluster_ips() {
+    use ferrum_edge::plugins::Plugin;
+
     let mut cfg = producer_config();
     let mesh = cfg.mesh.as_mut().expect("mesh");
     for svc in &mut mesh.services {
@@ -2438,4 +2440,26 @@ fn build_known_destinations_includes_service_ipv4_and_ipv6_cluster_ips() {
         !known.iter().any(|entry| entry.eq_ignore_ascii_case("none")),
         "headless 'None' sentinel must not enter known_destinations: {known:?}"
     );
+    let registry = ferrum_edge::plugins::create_plugin(
+        "mesh_outbound_registry",
+        &json!({ "registry": known }),
+    )
+    .expect("construct mesh_outbound_registry")
+    .expect("enabled mesh_outbound_registry");
+    for host in [
+        "10.96.0.20:8080",
+        "[fd00::20]:8080",
+        "[::ffff:10.96.0.20]:8080",
+    ] {
+        let mut ctx =
+            ferrum_edge::plugins::RequestContext::new("127.0.0.1".into(), "GET".into(), "/".into());
+        ctx.headers.insert("host".into(), host.into());
+        assert!(
+            matches!(
+                registry.on_request_received(&mut ctx).await,
+                ferrum_edge::plugins::PluginResult::Continue
+            ),
+            "REGISTRY_ONLY must admit Service ClusterIP literal {host}"
+        );
+    }
 }
