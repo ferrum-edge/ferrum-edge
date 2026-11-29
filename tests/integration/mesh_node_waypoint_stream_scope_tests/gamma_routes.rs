@@ -315,6 +315,7 @@ fn a_cross_namespace_consumer_route_rides_only_its_own_namespace_and_never_servi
 
     let mut clients_runtime = runtime_for_topology(MeshTopology::Sidecar);
     clients_runtime.namespace = "clients".to_string();
+    clients_runtime.sidecar_enforced = true;
     let clients_slice = slice_for(&config, &clients_runtime);
     let proxy_ids = carried_ids(&clients_slice.http_routes.proxies);
     assert_eq!(
@@ -375,6 +376,7 @@ fn producer_gamma_route_projects_cross_namespace_obeys_sidecar_and_yields_to_con
     //    re-homed into `clients` and materializes it cleanly.
     let mut clients_runtime = runtime_for_topology(MeshTopology::Sidecar);
     clients_runtime.namespace = "clients".to_string();
+    clients_runtime.sidecar_enforced = true;
     let clients_slice = slice_for(&config, &clients_runtime);
     let producer_ids = carried_ids(&clients_slice.http_routes.proxies);
     assert_eq!(
@@ -615,13 +617,17 @@ fn producer_gamma_route_projects_cross_namespace_obeys_sidecar_and_yields_to_con
     );
 
     // 6. Multi-tenant NodeWaypoint isolation: when `clients` has a consumer
-    //    GAMMA route AND `default` has a producer GAMMA route for `default/reviews`,
-    //    a NodeWaypoint subscribed under `clients` guards the consumer rules
-    //    with `source_namespace: "clients"`, appends a 404 override barrier for
-    //    `clients`, AND retains the producer's `/api` rule for all other source
-    //    namespaces on the same node!
+    //    GAMMA route (no filters) AND `default` has a producer GAMMA route
+    //    (with a `RequestHeaderModifier` filter) for `default/reviews`, a
+    //    NodeWaypoint subscribed under `clients` guards the consumer rules with
+    //    `source_namespace: "clients"`, appends a 404 override barrier for
+    //    `clients`, retains the producer's `/api` rule for all other source
+    //    namespaces, AND merges the producer's `request_transformer` via a
+    //    valid `PluginAssociation` + consumer-bound plugin ID so the merged
+    //    slice decodes and materializes cleanly.
     let mut clients_nw_runtime = runtime_for_topology(MeshTopology::NodeWaypoint);
     clients_nw_runtime.namespace = "clients".to_string();
+    clients_nw_runtime.sidecar_enforced = true;
     let nw_slice = slice_for(&combined, &clients_nw_runtime);
     assert_eq!(nw_slice.http_routes.proxies.len(), 1);
     let nw_dispatch = nw_slice
@@ -659,12 +665,122 @@ fn producer_gamma_route_projects_cross_namespace_obeys_sidecar_and_yields_to_con
         "producer /api rule must remain reachable for other source namespaces on NodeWaypoint: {nw_rules:?}"
     );
     let nw_prepared = prepare_gateway_config_from_mesh_slice(&nw_slice, &clients_nw_runtime)
-        .expect("NodeWaypoint merged consumer+producer GAMMA slice materializes");
+        .expect("NodeWaypoint merged consumer+producer GAMMA slice with producer transformer materializes");
+    nw_prepared
+        .validate_upstream_references()
+        .expect("merged NodeWaypoint GAMMA upstreams resolve cleanly");
     assert!(
         nw_prepared
             .proxies
             .iter()
             .any(|p| p.id.starts_with("istio-vs-gamma_"))
+    );
+    assert!(
+        nw_prepared
+            .plugin_configs
+            .iter()
+            .any(|p| p.plugin_name == "request_transformer"
+                && p.id.starts_with("istio-vs-req-xform-istio-vs-gamma_")),
+        "producer request_transformer must be re-bound onto consumer proxy with valid PluginAssociation"
+    );
+
+    // 7. Dual-port Service (8080 + 9090): GAMMA route attached ONLY to 8080
+    //    must still ride on a strict Sidecar importing ONLY port 8080, while
+    //    the translator-generated pass-through rule for uncovered port 9090 is
+    //    withheld.
+    let dual_port_svc = object(
+        "Service",
+        "v1",
+        DEFAULT_NAMESPACE,
+        "reviews",
+        json!({
+            "selector": {"app": "reviews"},
+            "clusterIP": "10.96.0.20",
+            "ports": [
+                {"name": "http", "port": 8080, "protocol": "TCP"},
+                {"name": "http-alt", "port": 9090, "protocol": "TCP"}
+            ]
+        }),
+    );
+    let mut dual_port_cfg = translated_config(&[
+        dual_port_svc,
+        k8s_service(DEFAULT_NAMESPACE, "ratings"),
+        gamma_route(DEFAULT_NAMESPACE, DEFAULT_NAMESPACE, DEFAULT_NAMESPACE),
+    ]);
+    let dual_mesh = dual_port_cfg.mesh.as_mut().expect("mesh");
+    if let Some(reviews_svc) = dual_mesh.services.iter_mut().find(|s| s.name == "reviews") {
+        reviews_svc
+            .ports
+            .push(ferrum_edge::modes::mesh::config::ServicePort {
+                name: Some("http-alt".to_string()),
+                port: 9090,
+                protocol: ferrum_edge::modes::mesh::config::AppProtocol::Http,
+                target_port: Some(ferrum_edge::modes::mesh::config::ServiceTargetPort::Number(
+                    9090,
+                )),
+            });
+    }
+    dual_mesh
+        .sidecars
+        .push(ferrum_edge::modes::mesh::config::MeshSidecar {
+            name: "clients-only-8080".to_string(),
+            namespace: "clients".to_string(),
+            workload_selector: None,
+            egress: vec![ferrum_edge::modes::mesh::config::MeshSidecarEgress {
+                hosts: vec![
+                    "default/reviews.default.svc.cluster.local".to_string(),
+                    "default/ratings.default.svc.cluster.local".to_string(),
+                ],
+                port: Some(8080),
+            }],
+            ingress: Vec::new(),
+            ingress_declared: false,
+            outbound_traffic_policy: None,
+            egress_inherits_defaults: false,
+        });
+    let dual_slice = slice_for(&dual_port_cfg, &strict_clients_runtime);
+    assert_eq!(
+        carried_ids(&dual_slice.http_routes.proxies).len(),
+        1,
+        "attached port 8080 route must still ride when uncovered port 9090 is excluded by Sidecar"
+    );
+    let dual_dispatch = dual_slice
+        .http_routes
+        .plugin_configs
+        .iter()
+        .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
+        .expect("dual-port dispatch");
+    let dual_rules = dual_dispatch["config"]["rules"]
+        .as_array()
+        .expect("dual rules");
+    assert!(
+        dual_rules
+            .iter()
+            .all(|rule| rule["match"]["port"] != json!(9090)),
+        "excluded port 9090 pass-through rule must be withheld: {dual_rules:?}"
+    );
+
+    // 8. Consumer GAMMA route targeting ONLY local backends while `sidecar_enforced`
+    //    is false: slice retains a metadata-only (endpoint-free) parent
+    //    `MeshService` for `default/reviews` so outbound VIP routing still
+    //    indexes its ClusterIP without leaking foreign pod endpoints.
+    let local_only_consumer = translated_config(&[
+        k8s_service(DEFAULT_NAMESPACE, "reviews"),
+        k8s_service("clients", "reviews"),
+        k8s_service("clients", "ratings"),
+        gamma_route("clients", DEFAULT_NAMESPACE, "clients"),
+    ]);
+    let mut unenforced_clients = runtime_for_topology(MeshTopology::Sidecar);
+    unenforced_clients.namespace = "clients".to_string();
+    let local_only_slice = slice_for(&local_only_consumer, &unenforced_clients);
+    let parent_meta = local_only_slice
+        .services
+        .iter()
+        .find(|s| s.namespace == DEFAULT_NAMESPACE && s.name == "reviews")
+        .expect("metadata-only parent Service retained for VIP indexing");
+    assert!(
+        parent_meta.workloads.is_empty(),
+        "metadata-only parent Service must not leak foreign workloads"
     );
 }
 
@@ -721,11 +837,47 @@ fn producer_gamma_route_with_reference_grant_projects_and_materializes_cross_nam
     config.normalize_fields();
     config.normalize_mesh_fields();
 
-    let sidecar_runtime = runtime_for_topology(MeshTopology::Sidecar);
+    let mut sidecar_runtime = runtime_for_topology(MeshTopology::Sidecar);
+    sidecar_runtime.sidecar_enforced = true;
     let sidecar_req = sidecar_runtime.mesh_slice_request();
-    let sidecar_filtered = ferrum_edge::_test_support::cp_filter_config_to_mesh_request_for_test(
+    let both_ns: std::collections::HashSet<String> =
+        [DEFAULT_NAMESPACE.to_string(), "clients".to_string()].into();
+    let default_only: std::collections::HashSet<String> = [DEFAULT_NAMESPACE.to_string()].into();
+
+    // Narrow CP scope or bearer ceiling excluding `clients` MUST withhold the
+    // third-namespace ReferenceGrant GAMMA route.
+    let denied_cp = ferrum_edge::_test_support::filter_config_to_mesh_request_for_test(
         &config,
         &sidecar_req,
+        &ferrum_edge::grpc::cp_server::CpScope::Set(default_only.clone()),
+        Some(&both_ns),
+    );
+    assert!(
+        MeshSlice::from_gateway_config(&denied_cp, sidecar_req.clone())
+            .http_routes
+            .proxies
+            .is_empty(),
+        "CP scope excluding backend namespace must withhold cross-ns GAMMA route"
+    );
+    let denied_bearer = ferrum_edge::_test_support::filter_config_to_mesh_request_for_test(
+        &config,
+        &sidecar_req,
+        &ferrum_edge::grpc::cp_server::CpScope::Set(both_ns.clone()),
+        Some(&default_only),
+    );
+    assert!(
+        MeshSlice::from_gateway_config(&denied_bearer, sidecar_req.clone())
+            .http_routes
+            .proxies
+            .is_empty(),
+        "bearer ceiling excluding backend namespace must withhold cross-ns GAMMA route"
+    );
+
+    let sidecar_filtered = ferrum_edge::_test_support::filter_config_to_mesh_request_for_test(
+        &config,
+        &sidecar_req,
+        &ferrum_edge::grpc::cp_server::CpScope::Set(both_ns),
+        None,
     );
     let sidecar_slice = MeshSlice::from_gateway_config(&sidecar_filtered, sidecar_req);
     assert_eq!(carried_ids(&sidecar_slice.http_routes.proxies).len(), 1);

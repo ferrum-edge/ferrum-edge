@@ -2274,18 +2274,53 @@ impl MeshSlice {
             .iter()
             .map(|(target_namespace, _)| *target_namespace)
             .collect();
+        // Every carried GAMMA route's parent `(service_namespace, service_name)`
+        // (issue #7538): when a consumer GAMMA route targets only local backends
+        // while its foreign parent Service is outside `cross_namespace_targets`,
+        // retain a metadata-only (endpoint-free) parent `MeshService` entry so
+        // outbound VIP routing (`mesh_http_egress_by_vip`) still indexes the
+        // GAMMA frontend ClusterIP without leaking foreign pod endpoints.
+        let carried_gamma_proxy_ids: HashSet<&str> = http_routes
+            .proxies
+            .iter()
+            .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str))
+            .filter(|id| crate::modes::mesh::config::is_gamma_http_route_proxy_id(id))
+            .collect();
+        let gamma_parent_services: BTreeSet<(&str, &str)> = mesh
+            .virtual_service_http_routes
+            .iter()
+            .filter(|binding| {
+                binding
+                    .proxy_ids
+                    .iter()
+                    .any(|id| carried_gamma_proxy_ids.contains(id.as_str()))
+            })
+            .filter_map(|binding| {
+                crate::modes::mesh::config::gamma_binding_service_key(&binding.name)
+            })
+            .collect();
         let services: Vec<MeshService> = mesh
             .services
             .iter()
             .filter_map(|service| {
+                let is_gamma_parent = gamma_parent_services
+                    .contains(&(service.namespace.as_str(), service.name.as_str()));
                 let Some(sidecar) = applicable_sidecar else {
-                    return (resource_namespace_visible(
+                    if resource_namespace_visible(
                         &service_waypoint_namespaces,
                         &service.namespace,
                         &namespace,
                     ) || cross_namespace_targets
-                        .contains(&(service.namespace.as_str(), service.name.as_str())))
-                    .then(|| service.clone());
+                        .contains(&(service.namespace.as_str(), service.name.as_str()))
+                    {
+                        return Some(service.clone());
+                    }
+                    if is_gamma_parent {
+                        let mut metadata_only = service.clone();
+                        metadata_only.workloads.clear();
+                        return Some(metadata_only);
+                    }
+                    return None;
                 };
                 sidecar.narrow_service(service, &cluster_domain)
             })
@@ -4494,12 +4529,36 @@ pub(crate) fn mesh_route_dispatch_rule_upstream_ids(config: &serde_json::Value) 
 /// bindings this subscriber sees at all, and `route_admitted` which of a
 /// binding's route proxies it serves (ServiceWaypoint host and owner
 /// admission, issue #7500; every other topology admits them all).
-/// Whether a GAMMA binding's parent Service AND every frontend port covered by
-/// its dispatch rules are admitted by `sidecar` (issue #7538).
+/// Identify a translator-generated uncovered-port pass-through rule emitted by
+/// `gamma.rs::pass_through_rule` (`{ "match": {"port": P}, "destination": {
+/// "backend_host": parent_fqdn, "backend_port": P, ... } }` with no other
+/// match predicates, filters, faults, or redirects).
+fn gamma_parent_passthrough_rule_port(rule: &serde_json::Value, parent_fqdn: &str) -> Option<u16> {
+    let obj = rule.as_object()?;
+    if obj.len() != 2 || !obj.contains_key("match") || !obj.contains_key("destination") {
+        return None;
+    }
+    let m = obj.get("match")?.as_object()?;
+    if m.len() != 1 {
+        return None;
+    }
+    let port = u16::try_from(m.get("port")?.as_u64()?).ok()?;
+    let dest = obj.get("destination")?.as_object()?;
+    if dest.get("upstream_id").is_some() {
+        return None;
+    }
+    let host = dest.get("backend_host")?.as_str()?;
+    let dest_port = u16::try_from(dest.get("backend_port")?.as_u64()?).ok()?;
+    (dest_port == port && host.eq_ignore_ascii_case(parent_fqdn)).then_some(port)
+}
+
+/// Whether a GAMMA binding's parent Service AND every attached frontend port
+/// covered by its dispatch rules are admitted by `sidecar` (issue #7538).
 ///
-/// Applied uniformly to producer and consumer GAMMA bindings so an excluded
-/// frontend port can never remain reachable via Host routing when a backend
-/// port happens to be imported.
+/// Translator-generated uncovered-port pass-through rules are ignored here and
+/// withheld per-port during projection so a route attached to port 8080 on a
+/// Service exposing both 8080 and 9090 still rides on a Sidecar importing 8080
+/// alone.
 fn gamma_binding_parent_visible_to_sidecar(
     config: &GatewayConfig,
     mesh: &MeshConfig,
@@ -4534,10 +4593,11 @@ fn gamma_binding_parent_visible_to_sidecar(
     if parent_http_ports.is_empty() {
         return false;
     }
+    let parent_fqdn = format!("{svc_name}.{svc_ns}.svc.{cluster_domain}");
 
-    let mut covered_ports: BTreeSet<u16> = BTreeSet::new();
+    let mut attached_ports: BTreeSet<u16> = BTreeSet::new();
     let mut has_unscoped_port_rule = false;
-    let mut saw_dispatch_rules = false;
+    let mut saw_attached_rules = false;
     for proxy_id in &binding.proxy_ids {
         for plugin in &config.plugin_configs {
             if plugin.namespace != binding.namespace
@@ -4551,8 +4611,11 @@ fn gamma_binding_parent_visible_to_sidecar(
                 .get("rules")
                 .and_then(serde_json::Value::as_array)
             {
-                saw_dispatch_rules = true;
                 for rule in rules {
+                    if gamma_parent_passthrough_rule_port(rule, &parent_fqdn).is_some() {
+                        continue;
+                    }
+                    saw_attached_rules = true;
                     let rule_port = rule
                         .get("match")
                         .and_then(|m| m.get("port"))
@@ -4560,7 +4623,7 @@ fn gamma_binding_parent_visible_to_sidecar(
                         .and_then(|p| u16::try_from(p).ok());
                     match rule_port {
                         Some(port) => {
-                            covered_ports.insert(port);
+                            attached_ports.insert(port);
                         }
                         None => {
                             has_unscoped_port_rule = true;
@@ -4571,10 +4634,10 @@ fn gamma_binding_parent_visible_to_sidecar(
         }
     }
 
-    if !saw_dispatch_rules || has_unscoped_port_rule || covered_ports.is_empty() {
+    if !saw_attached_rules || has_unscoped_port_rule || attached_ports.is_empty() {
         parent_http_ports.is_subset(&allowed_ports)
     } else {
-        covered_ports.is_subset(&allowed_ports)
+        attached_ports.is_subset(&allowed_ports)
     }
 }
 
@@ -4818,8 +4881,27 @@ fn apply_node_waypoint_consumer_isolation_and_merge_producers(
                                         == Some(plugin_name)
                             });
                         if !consumer_already_has {
+                            let new_plugin_id = match plugin_name {
+                                "request_transformer" => {
+                                    format!("istio-vs-req-xform-{consumer_proxy_id}")
+                                }
+                                "response_transformer" => {
+                                    format!("istio-vs-resp-xform-{consumer_proxy_id}")
+                                }
+                                _ => {
+                                    let orig_id = plugin
+                                        .get("id")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or(plugin_name);
+                                    format!("{orig_id}-{consumer_proxy_id}")
+                                }
+                            };
                             let mut cloned = plugin.clone();
                             if let Some(obj) = cloned.as_object_mut() {
+                                obj.insert(
+                                    "id".to_string(),
+                                    serde_json::Value::String(new_plugin_id),
+                                );
                                 obj.insert(
                                     "proxy_id".to_string(),
                                     serde_json::Value::String(consumer_proxy_id.clone()),
@@ -4845,9 +4927,15 @@ fn apply_node_waypoint_consumer_isolation_and_merge_producers(
                         && let Some(plugins_arr) = consumer_proxy
                             .get_mut("plugins")
                             .and_then(serde_json::Value::as_array_mut)
-                        && !plugins_arr.iter().any(|v| v.as_str() == Some(aux_id))
+                        && !plugins_arr.iter().any(|v| {
+                            v.get("plugin_config_id")
+                                .and_then(serde_json::Value::as_str)
+                                == Some(aux_id)
+                        })
                     {
-                        plugins_arr.push(serde_json::Value::String(aux_id.to_string()));
+                        plugins_arr.push(serde_json::json!({
+                            "plugin_config_id": aux_id
+                        }));
                     }
                     local_set.plugin_configs.push(aux);
                 }
@@ -5153,6 +5241,15 @@ fn node_waypoint_http_route_set(
         let mut upstream_ids: BTreeSet<&str> = BTreeSet::new();
         upstream_ids.extend(proxy.upstream_id.as_deref());
         let is_gamma_proxy = crate::modes::mesh::config::is_gamma_http_route_proxy_id(&proxy.id);
+        let gamma_parent_fqdn: Option<String> = if is_gamma_proxy {
+            bindings
+                .iter()
+                .find_map(|b| crate::modes::mesh::config::gamma_binding_service_key(&b.name))
+                .map(|(svc_ns, svc_name)| format!("{svc_name}.{svc_ns}.svc.{cluster_domain}"))
+        } else {
+            None
+        };
+        let mut withheld_gamma_passthrough_ports: BTreeSet<u16> = BTreeSet::new();
         let mut destinations: Vec<(&str, u16)> = Vec::new();
         if !proxy.backend_host.is_empty()
             && proxy.backend_port != 0
@@ -5175,6 +5272,16 @@ fn node_waypoint_http_route_set(
                 .into_iter()
                 .flatten()
             {
+                if let Some(parent_fqdn) = gamma_parent_fqdn.as_deref()
+                    && let Some(pt_port) = gamma_parent_passthrough_rule_port(rule, parent_fqdn)
+                    && !destination_admitted(proxy_namespace, parent_fqdn, pt_port)
+                {
+                    // Withhold uncovered-port pass-through rules for ports
+                    // excluded by Sidecar egress while keeping the attached
+                    // GAMMA rules on visible frontend ports (issue #7538).
+                    withheld_gamma_passthrough_ports.insert(pt_port);
+                    continue;
+                }
                 let Some(destination) = rule.get("destination") else {
                     continue;
                 };
@@ -5218,6 +5325,29 @@ fn node_waypoint_http_route_set(
                  mesh slice"
             );
             continue;
+        }
+        // Mirror data-plane weighted-split/branch admission limits for GAMMA
+        // routes (issue #7538): if a consumer GAMMA route would be refused by
+        // the data plane (exceeding `MAX_WEIGHTED_SPLITS` or
+        // `MAX_NODE_WAYPOINT_ROUTE_BRANCHES`), withhold it here before
+        // consumer-vs-producer precedence is decided so it never suppresses a
+        // valid producer GAMMA route.
+        if is_gamma_proxy && !route_upstreams.is_empty() {
+            let distinct_branches: BTreeSet<(String, u16)> = destinations
+                .iter()
+                .map(|(h, p)| (h.to_ascii_lowercase(), *p))
+                .collect();
+            if route_upstreams.len() > crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
+                || distinct_branches.len()
+                    > crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES
+            {
+                debug!(
+                    proxy_id = %sanitize_startup_cause(format!("{:?}", proxy.id.to_string()), &[]),
+                    "GAMMA HTTP route exceeds data-plane weighted-split or branch limits; \
+                     withholding before precedence resolution"
+                );
+                continue;
+            }
         }
         if let Some(cluster_domain) = portless_rewrite_cluster_domain
             && route_plugins.iter().any(|plugin| {
@@ -5324,6 +5454,19 @@ fn node_waypoint_http_route_set(
             }
             match serde_json::to_value(plugin) {
                 Ok(mut value) => {
+                    if plugin.plugin_name == "mesh_route_dispatch"
+                        && !withheld_gamma_passthrough_ports.is_empty()
+                        && let Some(parent_fqdn) = gamma_parent_fqdn.as_deref()
+                        && let Some(rules) = value
+                            .get_mut("config")
+                            .and_then(|cfg| cfg.get_mut("rules"))
+                            .and_then(serde_json::Value::as_array_mut)
+                    {
+                        rules.retain(|rule| {
+                            gamma_parent_passthrough_rule_port(rule, parent_fqdn)
+                                .is_none_or(|p| !withheld_gamma_passthrough_ports.contains(&p))
+                        });
+                    }
                     rehome_value_namespace(&mut value);
                     plugin_values.push((plugin, value));
                 }

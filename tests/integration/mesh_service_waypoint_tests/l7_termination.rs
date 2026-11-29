@@ -4053,9 +4053,8 @@ async fn gamma_service_waypoint_refuses_shared_cluster_ip_literal_inner_host() {
     let prep =
         prepare_gateway_config_from_mesh_slice(&slice, &runtime).expect("slice materializes");
     let state = build_state(prep);
-    let partition = state
-        .router_cache
-        .service_waypoint_l7_routes()
+    let l7_routes = state.router_cache.service_waypoint_l7_routes();
+    let partition = l7_routes
         .partition(
             &ferrum_edge::modes::mesh::service_waypoint_l7::ServiceWaypointL7Target {
                 namespace: NAMESPACE.to_string(),
