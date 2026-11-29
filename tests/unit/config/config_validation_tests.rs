@@ -577,7 +577,7 @@ fn duplicate_resource_ids_are_refused_before_publication_and_apply() {
     // refuses two resources sharing one `(namespace, id)`.
     let shared = include_str!("../../../src/config/validation_pipeline.rs");
     let rejecting_start = shared
-        .find("pub(crate) fn collect_rejecting_runtime_config_errors(")
+        .find("pub(crate) fn collect_rejecting_runtime_config_errors_with_cluster_domain(")
         .expect("shared rejecting contract function");
     let rejecting_end = shared[rejecting_start..]
         .find("\n}\n")

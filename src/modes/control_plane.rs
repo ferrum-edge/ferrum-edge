@@ -1460,6 +1460,33 @@ pub(crate) fn compose_incremental_partitions(
     compose_incremental_partitions_with_cluster_domain(base, partitions, &cluster_domain)
 }
 
+fn try_compose_combined_incremental_partitions_with_cluster_domain(
+    base: &GatewayConfig,
+    partitions: &HashMap<String, IncrementalResult>,
+    namespaces: &[String],
+    cluster_domain: &str,
+) -> Option<PartitionComposeOutcome> {
+    let mut candidate = base.clone();
+    for ns in namespaces {
+        if let Some(delta) = partitions.get(ns) {
+            apply_incremental_to_config(&mut candidate, delta.clone());
+        }
+    }
+    candidate.normalize_fields();
+    candidate.resolve_upstream_tls();
+    collect_rejecting_cp_incremental_errors_with_cluster_domain(
+        &candidate,
+        namespaces,
+        cluster_domain,
+    )
+    .is_empty()
+    .then(|| PartitionComposeOutcome {
+        config: candidate,
+        accepted: partitions.clone(),
+        rejected: Vec::new(),
+    })
+}
+
 pub(crate) fn compose_incremental_partitions_with_cluster_domain(
     base: &GatewayConfig,
     partitions: &HashMap<String, IncrementalResult>,
@@ -1471,28 +1498,13 @@ pub(crate) fn compose_incremental_partitions_with_cluster_domain(
 
     // Scoped so the combined candidate is released before the isolation pass
     // starts cloning again.
-    {
-        let mut candidate = base.clone();
-        for ns in &namespaces {
-            if let Some(delta) = partitions.get(ns) {
-                apply_incremental_to_config(&mut candidate, delta.clone());
-            }
-        }
-        candidate.normalize_fields();
-        candidate.resolve_upstream_tls();
-        if collect_rejecting_cp_incremental_errors_with_cluster_domain(
-            &candidate,
-            &namespaces,
-            cluster_domain,
-        )
-        .is_empty()
-        {
-            return PartitionComposeOutcome {
-                config: candidate,
-                accepted: partitions.clone(),
-                rejected: Vec::new(),
-            };
-        }
+    if let Some(outcome) = try_compose_combined_incremental_partitions_with_cluster_domain(
+        base,
+        partitions,
+        &namespaces,
+        cluster_domain,
+    ) {
+        return outcome;
     }
 
     // Isolation pass: a namespace's rejecting validators only ever read that
@@ -2174,6 +2186,7 @@ fn reject_invalid_cp_full_snapshot(config: &GatewayConfig) -> Result<(), anyhow:
 /// Run the rejecting runtime validators with the same namespace boundaries as
 /// CP full loads. The CP keeps a merged snapshot in memory, but configuration
 /// uniqueness is defined per namespace.
+#[cfg(test)]
 fn collect_rejecting_cp_incremental_errors(
     config: &GatewayConfig,
     namespaces: &[String],
@@ -5279,40 +5292,47 @@ mod tests {
             ..Default::default()
         };
 
-        // Combined incremental validation path:
-        let combined_cfg = GatewayConfig {
-            proxies: vec![gamma_proxy.clone(), private_vs_proxy.clone()],
-            mesh: Some(Box::new(mesh.clone())),
-            ..Default::default()
-        };
-        assert!(
-            collect_rejecting_cp_incremental_errors_with_cluster_domain(
-                &combined_cfg,
-                &["default".to_string()],
-                "example.org",
-            )
-            .is_empty(),
-            "combined CP incremental validation must accept producer GAMMA + private VS on configured cluster domain"
-        );
-        assert!(
-            !collect_rejecting_cp_incremental_errors_with_cluster_domain(
-                &combined_cfg,
-                &["default".to_string()],
-                "cluster.local",
-            )
-            .is_empty(),
-            "combined CP incremental validation must reject foreign DNS suffix under cluster.local"
-        );
-
-        // Per-namespace isolation pass: force combined pass to fail via an
-        // invalid sibling namespace (`bad-ns`) so `default` runs through the
-        // per-namespace validator.
         let base = GatewayConfig {
             mesh: Some(Box::new(mesh)),
             ..Default::default()
         };
         let mut default_delta = empty_incremental();
         default_delta.added_or_modified_proxies = vec![gamma_proxy, private_vs_proxy];
+
+        // Combined composer path with two valid partitions: exercises multi-namespace
+        // combined validation directly so dropping `cluster_domain` fails the test.
+        let mut good_sibling_delta = empty_incremental();
+        good_sibling_delta.added_or_modified_proxies =
+            vec![make_stream_proxy("tcp-ok", "tenant-b", 15432)];
+        let valid_partitions = HashMap::from([
+            ("default".to_string(), default_delta.clone()),
+            ("tenant-b".to_string(), good_sibling_delta),
+        ]);
+        let valid_namespaces = vec!["default".to_string(), "tenant-b".to_string()];
+        let combined_ok = try_compose_combined_incremental_partitions_with_cluster_domain(
+            &base,
+            &valid_partitions,
+            &valid_namespaces,
+            "example.org",
+        );
+        assert!(
+            combined_ok.is_some(),
+            "combined CP incremental composer must accept two valid partitions with custom-domain GAMMA + private VS coexistence"
+        );
+        let combined_wrong_domain = try_compose_combined_incremental_partitions_with_cluster_domain(
+            &base,
+            &valid_partitions,
+            &valid_namespaces,
+            "cluster.local",
+        );
+        assert!(
+            combined_wrong_domain.is_none(),
+            "combined CP incremental composer must reject foreign DNS suffix under cluster.local"
+        );
+
+        // Per-namespace isolation pass: force combined pass to fail via an
+        // invalid sibling namespace (`bad-ns`) so `default` runs through the
+        // per-namespace validator.
         let mut bad_delta = empty_incremental();
         bad_delta.added_or_modified_proxies = vec![
             make_stream_proxy("tcp-a", "bad-ns", 15432),
