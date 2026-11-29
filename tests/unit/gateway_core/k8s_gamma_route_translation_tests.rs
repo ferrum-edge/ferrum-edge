@@ -1052,6 +1052,50 @@ fn an_unexported_virtual_service_does_not_suppress_gamma() {
 }
 
 #[test]
+fn cross_namespace_waypoint_virtual_service_conflicts_with_producer_gamma_route() {
+    let mut reviews = service("default", "reviews", &[("http", 8080)]);
+    reviews
+        .metadata
+        .annotations
+        .insert("istio.io/use-waypoint".to_string(), "shared-wp".to_string());
+    reviews.metadata.annotations.insert(
+        "istio.io/use-waypoint-namespace".to_string(),
+        "clients".to_string(),
+    );
+    let vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "clients",
+        "wp-reviews-vs",
+        json!({
+            "hosts": [REVIEWS],
+            "exportTo": ["default"],
+            "http": [{
+                "match": [{"uri": {"prefix": "/vs"}}],
+                "route": [{"destination": {"host": REVIEWS, "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let route = http_route("default", "reviews-route", split_route_spec());
+    let objects = vec![
+        reviews,
+        service("default", "ratings", &[("http", 8080)]),
+        vs,
+        route.clone(),
+    ];
+    let translation = translate(&objects);
+    assert!(
+        gamma_proxies(&translation.config).is_empty(),
+        "cross-namespace ServiceWaypoint VirtualService must suppress producer GAMMA route"
+    );
+    let lost = outcome(&translation, &route, PARENT);
+    let Some(GammaParentOutcome::Conflicted { message }) = lost else {
+        panic!("producer GAMMA route must report Conflicted against waypoint VS: {lost:?}");
+    };
+    assert!(message.contains("wp-reviews-vs"), "{message}");
+}
+
+#[test]
 fn grpc_route_wins_over_http_route_on_the_same_port() {
     let grpc = created_at(
         grpc_route(

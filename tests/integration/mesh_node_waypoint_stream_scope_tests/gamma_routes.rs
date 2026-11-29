@@ -2328,3 +2328,107 @@ fn expanded_external_splits_count_per_split_residual_upstreams_against_branch_li
             .any(|p| p.id.starts_with("istio-vs-gamma_"))
     );
 }
+
+/// Phase 2 (#7538): 63 reachable direct backends + 1 scaled-to-zero direct
+/// backend + proxy placeholder materialize to exactly 64 branches on the data
+/// plane (because the scaled-to-zero rule rewrites to the shared
+/// `GAMMA_NO_FORWARD_HOST:65535` 503 destination). Slice projection must admit
+/// the route rather than overcounting to 65.
+#[test]
+fn gamma_route_with_63_reachable_and_1_scaled_to_zero_direct_backend_is_admitted() {
+    let mut k8s_objs = vec![k8s_service(DEFAULT_NAMESPACE, "reviews")];
+    let mut rules = Vec::new();
+    for idx in 0..64usize {
+        let svc_name = format!("direct-b-{idx}");
+        k8s_objs.push(k8s_service(DEFAULT_NAMESPACE, &svc_name));
+        rules.push(json!({
+            "matches": [{"path": {"type": "PathPrefix", "value": format!("/d-{idx}")}}],
+            "backendRefs": [{"name": svc_name, "namespace": DEFAULT_NAMESPACE, "port": 8080}]
+        }));
+    }
+    k8s_objs.push(object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-63-live-1-scaled-zero",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "port": 8080}],
+            "rules": rules
+        }),
+    ));
+    let mut cfg = translated_config(&k8s_objs);
+    let mesh = cfg.mesh.as_mut().expect("mesh");
+    // Scale the 64th backend (`direct-b-63`) to zero endpoints.
+    mesh.workloads.retain(|w| w.service_name != "direct-b-63");
+    for svc in &mut mesh.services {
+        if svc.name == "direct-b-63" {
+            svc.workloads.clear();
+        }
+    }
+    let runtime = runtime_for_topology(MeshTopology::NodeWaypoint);
+    let slice = slice_for(&cfg, &runtime);
+    assert_eq!(
+        slice.http_routes.proxies.len(),
+        1,
+        "63 reachable + 1 scaled-to-zero direct backend + placeholder = 64 materialized branches must be admitted"
+    );
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+        .expect("63 reachable + 1 scaled-to-zero direct backend route materializes cleanly");
+    assert!(
+        prepared
+            .proxies
+            .iter()
+            .any(|p| p.id.starts_with("istio-vs-gamma_"))
+    );
+    let authz_plugin = prepared
+        .plugin_configs
+        .iter()
+        .find(|p| p.plugin_name == "mesh_authz")
+        .expect("NodeWaypoint mesh_authz plugin");
+    let route_tables = authz_plugin.config["node_waypoint_route_branches"]
+        .as_array()
+        .expect("node_waypoint_route_branches table");
+    assert!(
+        route_tables.iter().any(|entry| {
+            entry["proxy_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("istio-vs-gamma_"))
+                && entry["destinations"]
+                    .as_array()
+                    .is_some_and(|d| d.len() == 64)
+        }),
+        "63 reachable + 1 scaled-to-zero direct backend route must populate a 64-entry authz table: {route_tables:?}"
+    );
+}
+
+/// Phase 2 (#7538): `REGISTRY_ONLY` outbound registry must admit valid Service
+/// IPv4 and IPv6 ClusterIP literals on admitted Service ports so VIP-routed
+/// GAMMA traffic is not rejected before dispatch.
+#[test]
+fn build_known_destinations_includes_service_ipv4_and_ipv6_cluster_ips() {
+    let mut cfg = producer_config();
+    let mesh = cfg.mesh.as_mut().expect("mesh");
+    for svc in &mut mesh.services {
+        if svc.namespace == DEFAULT_NAMESPACE && svc.name == "reviews" {
+            svc.cluster_ips = vec![
+                "10.96.0.20".to_string(),
+                "fd00::20".to_string(),
+                "None".to_string(),
+            ];
+        }
+    }
+    let slice = slice_for(&cfg, &runtime_for_topology(MeshTopology::Sidecar));
+    let known = slice.build_known_destinations("cluster.local");
+    assert!(
+        known.iter().any(|entry| entry == "10.96.0.20:8080"),
+        "IPv4 ClusterIP:port must be admitted by REGISTRY_ONLY: {known:?}"
+    );
+    assert!(
+        known.iter().any(|entry| entry == "[fd00::20]:8080"),
+        "IPv6 ClusterIP:port must be bracketed and admitted by REGISTRY_ONLY: {known:?}"
+    );
+    assert!(
+        !known.iter().any(|entry| entry.eq_ignore_ascii_case("none")),
+        "headless 'None' sentinel must not enter known_destinations: {known:?}"
+    );
+}

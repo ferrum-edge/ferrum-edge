@@ -879,11 +879,11 @@ fn virtual_service_service_claims(
         .to_ascii_lowercase();
     let mut claims = HashMap::new();
     for binding in &acc.mesh.virtual_service_http_routes {
-        if binding.name.starts_with(GAMMA_ROUTE_BINDING_NAME_PREFIX)
-            || !virtual_service_http_routes_exported_to_namespace(binding, &binding.namespace)
-        {
+        if binding.name.starts_with(GAMMA_ROUTE_BINDING_NAME_PREFIX) {
             continue;
         }
+        let exported_to_self =
+            virtual_service_http_routes_exported_to_namespace(binding, &binding.namespace);
         for id in &binding.proxy_ids {
             let Some(proxy) = proxies.get(&(binding.namespace.as_str(), id.as_str())) else {
                 continue;
@@ -902,13 +902,40 @@ fn virtual_service_service_claims(
                 else {
                     continue;
                 };
-                claims
-                    .entry((
-                        binding.namespace.clone(),
-                        namespace.to_string(),
-                        service.to_string(),
-                    ))
-                    .or_insert_with(|| (binding.namespace.clone(), binding.name.clone()));
+                if exported_to_self {
+                    claims
+                        .entry((
+                            binding.namespace.clone(),
+                            namespace.to_string(),
+                            service.to_string(),
+                        ))
+                        .or_insert_with(|| (binding.namespace.clone(), binding.name.clone()));
+                }
+                // Cross-namespace ServiceWaypoint (#7538): a VirtualService in
+                // the waypoint's own namespace exported to the bound Service's
+                // namespace serves on that waypoint's L7 partition, so it
+                // conflicts with a producer GAMMA route in the Service's
+                // namespace (VirtualService wins; GAMMA reports `Conflicted`).
+                if binding.namespace != namespace
+                    && virtual_service_http_routes_exported_to_namespace(binding, namespace)
+                    && acc.mesh.waypoint_bindings.iter().any(|wb| {
+                        wb.namespace == binding.namespace
+                            && (wb.waypoint_for.eq_ignore_ascii_case("service")
+                                || wb.waypoint_for.eq_ignore_ascii_case("all"))
+                            && wb
+                                .services
+                                .iter()
+                                .any(|svc| svc.namespace == namespace && svc.name == service)
+                    })
+                {
+                    claims
+                        .entry((
+                            namespace.to_string(),
+                            namespace.to_string(),
+                            service.to_string(),
+                        ))
+                        .or_insert_with(|| (binding.namespace.clone(), binding.name.clone()));
+                }
             }
         }
     }

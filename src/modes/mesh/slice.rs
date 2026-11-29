@@ -1444,6 +1444,26 @@ impl MeshSlice {
                     service.ports.iter().map(|p| p.port),
                 );
             }
+            for (ip_index, cluster_ip) in service.cluster_ips.iter().enumerate() {
+                let trimmed = cluster_ip
+                    .trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']');
+                if trimmed.parse::<IpAddr>().is_err() {
+                    continue;
+                }
+                let Some(ip_host) = normalize_known_destination_host(cluster_ip) else {
+                    continue;
+                };
+                insert_known_destination(
+                    &mut entries,
+                    &mut warned,
+                    source,
+                    Some(("cluster_ips", ip_index)),
+                    &ip_host,
+                    service.ports.iter().map(|p| p.port),
+                );
+            }
         }
         for (resource_index, entry) in self.service_entries.iter().enumerate() {
             let source = KnownDestinationSource {
@@ -4844,7 +4864,7 @@ struct ConsumerGammaClaim {
 
 struct AdmittedLocalServiceClaims {
     vs_claims: HashSet<(String, String)>,
-    consumer_gamma_claims: HashMap<(String, String), ConsumerGammaClaim>,
+    consumer_gamma_claims: BTreeMap<(String, String), ConsumerGammaClaim>,
 }
 
 fn rule_match_port(rule: &serde_json::Value) -> Option<u16> {
@@ -4900,7 +4920,7 @@ fn admitted_local_service_claims(
     cluster_domain: &str,
 ) -> AdmittedLocalServiceClaims {
     let mut vs_claims = HashSet::new();
-    let mut consumer_gamma_claims = HashMap::new();
+    let mut consumer_gamma_claims = BTreeMap::new();
     let cluster_domain = cluster_domain.trim().trim_matches('.').to_ascii_lowercase();
     let admitted_proxies: HashMap<&str, &serde_json::Value> = local_set
         .proxies
@@ -4997,7 +5017,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
     consumer_namespace: &str,
     cluster_domain: &str,
     node_waypoint_capture_scoping: bool,
-    consumer_gamma_claims: &HashMap<(String, String), ConsumerGammaClaim>,
+    consumer_gamma_claims: &BTreeMap<(String, String), ConsumerGammaClaim>,
     cross_namespace_target_visible: &dyn Fn(&str, &str, u16) -> bool,
 ) {
     // Map producer GAMMA proxies in `producer_set` by `(service_namespace, service_name)`.
@@ -5893,6 +5913,24 @@ fn classify_direct_branch(
 ) -> MaterializedBranch {
     match classify_branch_host(host, ctx) {
         ClassifiedBranchHost::Service(svc_ns, svc_name) => {
+            if !expanded_split_leg_is_dialable(
+                host,
+                port,
+                ctx.mesh,
+                ctx.effective_namespace,
+                ctx.cluster_domain,
+                ctx.topology,
+            ) {
+                // An unavailable GAMMA Service rule is rewritten on the data
+                // plane (`mod.rs:6697, 6796-6799`) to the shared
+                // `GAMMA_NO_FORWARD_HOST:65535` 503 destination, deduplicating
+                // with the proxy placeholder rather than consuming an extra
+                // branch slot.
+                return MaterializedBranch::DirectExternal(
+                    crate::modes::mesh::config::GAMMA_NO_FORWARD_HOST.to_string(),
+                    crate::modes::mesh::config::GAMMA_NO_FORWARD_PORT,
+                );
+            }
             let distinct_clone = match ctx.topology {
                 SplitLegTopology::NodeWaypoint => false,
                 SplitLegTopology::Sidecar => {
@@ -5975,7 +6013,44 @@ fn insert_split_branches(
             ));
         }
     } else {
-        branches.insert(MaterializedBranch::Upstream(split_id.to_string()));
+        let mut has_dialable = false;
+        let mut has_unmodeled = false;
+        for &(host, port) in targets {
+            match classify_branch_host(host, ctx) {
+                ClassifiedBranchHost::Service(_, _) => {
+                    if expanded_split_leg_is_dialable(
+                        host,
+                        port,
+                        ctx.mesh,
+                        ctx.effective_namespace,
+                        ctx.cluster_domain,
+                        ctx.topology,
+                    ) {
+                        has_dialable = true;
+                        break;
+                    }
+                }
+                ClassifiedBranchHost::UnmodeledService => {
+                    has_unmodeled = true;
+                }
+                ClassifiedBranchHost::External => {
+                    has_dialable = true;
+                    break;
+                }
+            }
+        }
+        if !has_dialable && !has_unmodeled {
+            // Every target in this unexpanded GAMMA split is a scaled-to-zero
+            // Service; the data plane (`mod.rs:6237, 6536-6542, 6796-6799`)
+            // rewrites its rule to `GAMMA_NO_FORWARD_HOST:65535` (503) rather
+            // than keeping the split upstream as a distinct branch.
+            branches.insert(MaterializedBranch::DirectExternal(
+                crate::modes::mesh::config::GAMMA_NO_FORWARD_HOST.to_string(),
+                crate::modes::mesh::config::GAMMA_NO_FORWARD_PORT,
+            ));
+        } else {
+            branches.insert(MaterializedBranch::Upstream(split_id.to_string()));
+        }
     }
 }
 
@@ -6886,6 +6961,32 @@ fn service_waypoint_http_route_set(
                     !ns_short_hosts.is_some_and(|short| short.contains(&normalized))
                 }
             });
+        }
+    }
+    // Issue #7538: a ServiceWaypoint partition never serves both an Istio
+    // VirtualService and a GAMMA HTTPRoute/GRPCRoute for the same bound
+    // Service (including when the VirtualService lives in a cross-namespace
+    // waypoint's own namespace with `exportTo` admitting the Service's
+    // namespace). VirtualService takes precedence over GAMMA; prune any
+    // conflicting GAMMA proxy and its attachments cleanly.
+    let vs_claimed_services: BTreeSet<(String, String)> = attachments
+        .iter()
+        .filter(|att| !crate::modes::mesh::config::is_gamma_http_route_proxy_id(&att.proxy_id))
+        .map(|att| (att.service_namespace.clone(), att.service_name.clone()))
+        .collect();
+    if !vs_claimed_services.is_empty() {
+        let conflicting_gamma_proxies: HashSet<String> = attachments
+            .iter()
+            .filter(|att| {
+                crate::modes::mesh::config::is_gamma_http_route_proxy_id(&att.proxy_id)
+                    && vs_claimed_services
+                        .contains(&(att.service_namespace.clone(), att.service_name.clone()))
+            })
+            .map(|att| att.proxy_id.clone())
+            .collect();
+        if !conflicting_gamma_proxies.is_empty() {
+            prune_proxies_from_route_set(&mut set, &conflicting_gamma_proxies);
+            attachments.retain(|att| !conflicting_gamma_proxies.contains(&att.proxy_id));
         }
     }
     // Never truncated: each attachment is one carried route host naming one
