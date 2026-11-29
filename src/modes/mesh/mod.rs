@@ -6940,26 +6940,46 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
             let is_source_ns_scoped_nw = if sidecar {
                 false
             } else {
+                let mut saw_dispatch = false;
                 let mut saw_rule = false;
                 let mut all_source_scoped = true;
                 for plugin in &config.plugin_configs {
                     if plugin.namespace == proxy.namespace
                         && plugin.plugin_name == "mesh_route_dispatch"
                         && plugin.proxy_id.as_deref() == Some(proxy.id.as_str())
-                        && let Some(rules) = plugin
+                    {
+                        saw_dispatch = true;
+                        let rejects_unmatched = plugin
+                            .config
+                            .get("reject_unmatched")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        if !rejects_unmatched {
+                            // `reject_unmatched: false` means unmatched callers
+                            // from any namespace fall through to the proxy's own
+                            // default backend, so the VS is not purely
+                            // source-namespace-scoped.
+                            all_source_scoped = false;
+                        }
+                        if let Some(rules) = plugin
                             .config
                             .get("rules")
                             .and_then(serde_json::Value::as_array)
-                    {
-                        for rule in rules {
-                            saw_rule = true;
-                            if rule.pointer("/match/source_namespace").is_none() {
-                                all_source_scoped = false;
+                        {
+                            for rule in rules {
+                                saw_rule = true;
+                                if rule
+                                    .pointer("/match/source_namespace")
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_none_or(|ns| ns.trim().is_empty())
+                                {
+                                    all_source_scoped = false;
+                                }
                             }
                         }
                     }
                 }
-                saw_rule && all_source_scoped
+                saw_dispatch && saw_rule && all_source_scoped
             };
             let proxy_is_root = proxy.listen_path.as_deref().is_none_or(|path| path == "/");
             for host in &proxy.hosts {
@@ -6967,24 +6987,27 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                     hosts.classify(&proxy.namespace, host)
                 {
                     let key = (proxy.namespace.clone(), svc_ns, svc_name);
-                    if is_source_ns_scoped_nw {
-                        if proxy_is_root {
-                            let candidate = (proxy.namespace.clone(), proxy.id.clone());
-                            match scoped_nw_vs_services.get(&key) {
-                                None => {
-                                    scoped_nw_vs_services.insert(key, candidate);
-                                }
-                                Some(existing) if *existing == candidate => {}
-                                Some(_) => {
-                                    // Multiple distinct root scoped VirtualServices
-                                    // target the same Service: suppress GAMMA rather
-                                    // than merging only one and leaving overlapping `/`
-                                    // proxies behind.
-                                    unscoped_vs_services.insert(key);
-                                }
+                    if is_source_ns_scoped_nw && proxy_is_root {
+                        let candidate = (proxy.namespace.clone(), proxy.id.clone());
+                        match scoped_nw_vs_services.get(&key) {
+                            None => {
+                                scoped_nw_vs_services.insert(key, candidate);
+                            }
+                            Some(existing) if *existing == candidate => {}
+                            Some(_) => {
+                                // Multiple distinct root scoped VirtualServices
+                                // target the same Service: suppress GAMMA rather
+                                // than merging only one and leaving overlapping `/`
+                                // proxies behind.
+                                unscoped_vs_services.insert(key);
                             }
                         }
                     } else {
+                        // Any unscoped VirtualService (including `reject_unmatched: false`)
+                        // OR any surviving non-root VirtualService (e.g. `/admin`) for this
+                        // Service suppresses GAMMA so a GAMMA root proxy's VIP egress
+                        // decision (`mesh_http_egress_by_vip`) never shadows more-specific
+                        // VirtualService paths on captured ClusterIP traffic.
                         unscoped_vs_services.insert(key);
                     }
                 }
@@ -7060,11 +7083,12 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                 let vs_same_single_service = gamma_services.len() == 1
                     && !config.proxies[vs_idx].hosts.is_empty()
                     && config.proxies[vs_idx].hosts.iter().all(|h| {
-                        matches!(
-                            hosts.classify(&vs_ns, h),
-                            CarriedRouteHost::Service(ns, name)
-                                if gamma_services.contains(&(ns, name))
-                        )
+                        match hosts.classify(&vs_ns, h) {
+                            CarriedRouteHost::Service(ns, name) => {
+                                gamma_services.contains(&(ns, name))
+                            }
+                            _ => false,
+                        }
                     });
                 let proxy_settings_compatible = config.proxies[vs_idx].retry
                     == config.proxies[gamma_idx].retry

@@ -2802,3 +2802,214 @@ fn sidecar_excluded_gamma_port_preserves_imported_port_and_dead_local_vs_preserv
     prepare_gateway_config_from_mesh_slice(&slice3, &sc_rt)
         .expect("per-port invisible-backend filtered slice materializes cleanly");
 }
+
+/// Phase 2 (#7538):
+/// 1. When a surviving source-namespace-scoped non-root VirtualService (e.g. `/admin`)
+///    exists alongside a producer GAMMA route on `/` for the same Service on a
+///    NodeWaypoint, GAMMA is dropped so `mesh_http_egress_by_vip` does not shadow
+///    `/admin` on captured ClusterIP traffic.
+/// 2. When a root VirtualService mixes a `sourceNamespace`-scoped rule with an
+///    unscoped fallback (`reject_unmatched: false`), GAMMA is suppressed rather
+///    than dropping the unscoped fallback.
+/// 3. When a purely `sourceNamespace`-scoped root VirtualService (`reject_unmatched: true`,
+///    no non-root sibling) coexists with producer GAMMA on a NodeWaypoint, its rules
+///    merge onto the GAMMA proxy (preserving `istio-vs-gamma_` VIP indexing).
+#[test]
+fn node_waypoint_vip_does_not_shadow_specific_vs_and_respects_unscoped_fallback() {
+    let reviews_with_vip = object(
+        "Service",
+        "v1",
+        DEFAULT_NAMESPACE,
+        "reviews",
+        json!({
+            "clusterIP": "10.96.0.20",
+            "selector": {"app": "reviews"},
+            "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}]
+        }),
+    );
+    let gamma_route = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-gamma",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews"}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/gamma"}}],
+                "backendRefs": [{"name": "ratings", "port": 8080}]
+            }]
+        }),
+    );
+
+    // Case 1: source-namespace-scoped `/admin` VirtualService must not be
+    // shadowed on captured ClusterIP `10.96.0.20:8080` by a GAMMA root route.
+    let admin_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-admin-vs",
+        json!({
+            "hosts": [HOST],
+            "exportTo": ["."],
+            "http": [{
+                "match": [{"sourceNamespace": "clients", "uri": {"prefix": "/admin"}}],
+                "route": [{"destination": {"host": "ratings.default.svc.cluster.local", "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let mut cfg_admin = translated_config(&[
+        reviews_with_vip.clone(),
+        k8s_service(DEFAULT_NAMESPACE, "ratings"),
+        admin_vs,
+        gamma_route.clone(),
+    ]);
+    for svc in &mut cfg_admin.mesh.as_mut().expect("mesh").services {
+        if svc.namespace == DEFAULT_NAMESPACE && svc.name == "reviews" {
+            svc.cluster_ips = vec!["10.96.0.20".to_string()];
+        }
+    }
+    cfg_admin.normalize_fields();
+    cfg_admin.normalize_mesh_fields();
+
+    let nw_rt = runtime_for_topology(MeshTopology::NodeWaypoint);
+    let slice_admin = slice_for(&cfg_admin, &nw_rt);
+    let prepared_admin = prepare_gateway_config_from_mesh_slice(&slice_admin, &nw_rt)
+        .expect("NodeWaypoint config with /admin VS materializes cleanly");
+    prepared_admin
+        .validate_unique_listen_paths()
+        .expect("prepared NodeWaypoint config must have unique listen paths");
+    let admin_routed = routed_proxy_id(
+        &prepared_admin,
+        "/admin",
+        Some(MeshTrafficDirection::Outbound),
+    )
+    .expect("/admin must route to the surviving VirtualService proxy");
+    assert!(
+        admin_routed.starts_with("istio-vs-") && !admin_routed.starts_with("istio-vs-gamma_"),
+        "expected /admin to match VirtualService proxy, got {admin_routed}"
+    );
+    let router_admin = RouterCache::new(&prepared_admin, 1024);
+    if let Some(vip_proxy_id) =
+        router_admin.mesh_http_egress_by_vip_proxy_id_for_test("10.96.0.20:8080".parse().unwrap())
+    {
+        assert!(
+            !vip_proxy_id.starts_with("istio-vs-gamma_"),
+            "GAMMA root must not stay indexed on VIP 10.96.0.20:8080 when /admin VS survives, got {vip_proxy_id}"
+        );
+    }
+
+    // Case 2: root VirtualService with a sourceNamespace-scoped rule PLUS an
+    // unscoped fallback (`reject_unmatched: false`) must suppress GAMMA so
+    // non-listed source namespaces keep hitting the VS fallback.
+    let fallback_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-fallback-vs",
+        json!({
+            "hosts": [HOST],
+            "exportTo": ["."],
+            "http": [
+                {
+                    "match": [{"sourceNamespace": "clients", "uri": {"prefix": "/special"}}],
+                    "route": [{"destination": {"host": "ratings.default.svc.cluster.local", "port": {"number": 8080}}}]
+                },
+                {
+                    "route": [{"destination": {"host": HOST, "port": {"number": 8080}}}]
+                }
+            ]
+        }),
+    );
+    let mut cfg_fallback = translated_config(&[
+        reviews_with_vip.clone(),
+        k8s_service(DEFAULT_NAMESPACE, "ratings"),
+        fallback_vs,
+        gamma_route.clone(),
+    ]);
+    for svc in &mut cfg_fallback.mesh.as_mut().expect("mesh").services {
+        if svc.namespace == DEFAULT_NAMESPACE && svc.name == "reviews" {
+            svc.cluster_ips = vec!["10.96.0.20".to_string()];
+        }
+    }
+    cfg_fallback.normalize_fields();
+    cfg_fallback.normalize_mesh_fields();
+    let slice_fallback = slice_for(&cfg_fallback, &nw_rt);
+    let prepared_fallback = prepare_gateway_config_from_mesh_slice(&slice_fallback, &nw_rt)
+        .expect("NodeWaypoint config with fallback VS materializes cleanly");
+    prepared_fallback
+        .validate_unique_listen_paths()
+        .expect("prepared fallback config must have unique listen paths");
+    assert!(
+        !prepared_fallback
+            .proxies
+            .iter()
+            .any(|p| p.id.starts_with("istio-vs-gamma_")),
+        "VS with unscoped default fallback must suppress GAMMA rather than merging"
+    );
+
+    // Case 3: purely sourceNamespace-scoped root VirtualService (`reject_unmatched: true`)
+    // merges onto the GAMMA proxy while preserving `istio-vs-gamma_` VIP indexing.
+    let scoped_root_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-scoped-root-vs",
+        json!({
+            "hosts": [HOST],
+            "exportTo": ["."],
+            "http": [{
+                "match": [{"sourceNamespace": "clients", "uri": {"prefix": "/"}}],
+                "route": [{"destination": {"host": "ratings.default.svc.cluster.local", "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let mut cfg_scoped = translated_config(&[
+        reviews_with_vip,
+        k8s_service(DEFAULT_NAMESPACE, "ratings"),
+        scoped_root_vs,
+        gamma_route,
+    ]);
+    for svc in &mut cfg_scoped.mesh.as_mut().expect("mesh").services {
+        if svc.namespace == DEFAULT_NAMESPACE && svc.name == "reviews" {
+            svc.cluster_ips = vec!["10.96.0.20".to_string()];
+        }
+    }
+    cfg_scoped.normalize_fields();
+    cfg_scoped.normalize_mesh_fields();
+    let slice_scoped = slice_for(&cfg_scoped, &nw_rt);
+    let prepared_scoped = prepare_gateway_config_from_mesh_slice(&slice_scoped, &nw_rt)
+        .expect("NodeWaypoint config with purely source-scoped root VS materializes cleanly");
+    prepared_scoped
+        .validate_unique_listen_paths()
+        .expect("prepared merged config must have unique listen paths");
+    let router_scoped = RouterCache::new(&prepared_scoped, 1024);
+    let merged_vip_id = router_scoped
+        .mesh_http_egress_by_vip_proxy_id_for_test("10.96.0.20:8080".parse().unwrap())
+        .expect("merged scoped-VS + GAMMA root proxy must retain VIP indexing");
+    assert!(
+        merged_vip_id.starts_with("istio-vs-gamma_"),
+        "merged proxy must retain istio-vs-gamma_ ID, got {merged_vip_id}"
+    );
+    let merged_dispatch = prepared_scoped
+        .plugin_configs
+        .iter()
+        .find(|p| {
+            p.plugin_name == "mesh_route_dispatch"
+                && p.proxy_id.as_deref() == Some(merged_vip_id.as_str())
+        })
+        .expect("merged GAMMA proxy dispatch plugin");
+    let merged_rules = merged_dispatch.config["rules"]
+        .as_array()
+        .expect("merged dispatch rules");
+    assert_eq!(
+        merged_rules[0]["match"]["source_namespace"],
+        json!("clients"),
+        "VS source_namespace rule must precede GAMMA producer rules"
+    );
+    assert!(
+        merged_rules
+            .iter()
+            .any(|r| r["match"]["source_namespace"].is_null() && r.to_string().contains("/gamma")),
+        "GAMMA producer rule must remain reachable for other namespaces: {merged_rules:?}"
+    );
+}

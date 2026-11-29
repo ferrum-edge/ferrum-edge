@@ -4441,28 +4441,40 @@ impl GatewayConfig {
             add_groups(2, crate::modes::mesh::mesh_ingress_listener_groups(mesh));
         }
 
-        // CP-side coexistence of a producer GAMMA proxy and a namespace-private
-        // (`exportTo: ["."]`, non-`"*"`) VirtualService proxy in the same
-        // namespace (issue #7538): importing namespaces receive only the GAMMA
-        // proxy, while the declaring namespace's data plane resolves precedence
-        // after backend binding so only one proxy survives into runtime config.
+        // CP-side coexistence of a producer GAMMA root proxy and a
+        // namespace-private (`exportTo: ["."]`, non-`"*"`) VirtualService root
+        // proxy in the same namespace sharing the parent Service FQDN (issue
+        // #7538): importing namespaces receive only the GAMMA proxy, while the
+        // declaring namespace's data plane resolves precedence after backend
+        // binding so only one proxy survives into runtime config. VIP-only
+        // overlap (no shared non-IP Service FQDN) is NOT exempted because the
+        // data plane resolves Service precedence by Service hostname.
+        let mut producer_gamma_proxy_ids: HashSet<(&str, &str)> = HashSet::new();
         let mut private_vs_proxy_ids: HashSet<(&str, &str)> = HashSet::new();
         if let Some(mesh) = self.mesh.as_deref() {
             for binding in &mesh.virtual_service_http_routes {
-                if !crate::modes::mesh::config::is_gamma_http_route_proxy_id(&binding.name)
-                    && !binding
-                        .name
-                        .starts_with(crate::modes::mesh::config::GAMMA_ROUTE_BINDING_NAME_PREFIX)
-                    && !binding.export_to.iter().any(|t| t == "*")
+                if let Some((svc_ns, _)) =
+                    crate::modes::mesh::config::gamma_binding_service_key(&binding.name)
                 {
+                    if svc_ns == binding.namespace && binding.export_to.iter().any(|t| t == "*") {
+                        for id in &binding.proxy_ids {
+                            if crate::modes::mesh::config::is_gamma_http_route_proxy_id(id) {
+                                producer_gamma_proxy_ids
+                                    .insert((binding.namespace.as_str(), id.as_str()));
+                            }
+                        }
+                    }
+                } else if !binding.export_to.iter().any(|t| t == "*") {
                     for id in &binding.proxy_ids {
-                        private_vs_proxy_ids.insert((binding.namespace.as_str(), id.as_str()));
+                        if !crate::modes::mesh::config::is_gamma_http_route_proxy_id(id) {
+                            private_vs_proxy_ids.insert((binding.namespace.as_str(), id.as_str()));
+                        }
                     }
                 }
             }
         }
 
-        for ((_, _, path), group) in &by_path {
+        for ((_, listen_port, path), group) in &by_path {
             if group.len() < 2 {
                 continue;
             }
@@ -4479,14 +4491,24 @@ impl GatewayConfig {
                     {
                         continue;
                     }
-                    let gamma_and_private_vs =
-                        (crate::modes::mesh::config::is_gamma_http_route_proxy_id(&proxy_a.id)
+                    let shares_parent_fqdn = |gamma_proxy: &Proxy, vs_proxy: &Proxy| {
+                        gamma_proxy.hosts.iter().any(|gh| {
+                            gh.parse::<std::net::IpAddr>().is_err()
+                                && vs_proxy.hosts.iter().any(|vh| vh.eq_ignore_ascii_case(gh))
+                        })
+                    };
+                    let gamma_and_private_vs = *path == "/"
+                        && listen_port.is_none()
+                        && ((producer_gamma_proxy_ids
+                            .contains(&(proxy_a.namespace.as_str(), proxy_a.id.as_str()))
                             && private_vs_proxy_ids
-                                .contains(&(proxy_b.namespace.as_str(), proxy_b.id.as_str())))
-                            || (crate::modes::mesh::config::is_gamma_http_route_proxy_id(
-                                &proxy_b.id,
-                            ) && private_vs_proxy_ids
-                                .contains(&(proxy_a.namespace.as_str(), proxy_a.id.as_str())));
+                                .contains(&(proxy_b.namespace.as_str(), proxy_b.id.as_str()))
+                            && shares_parent_fqdn(proxy_a, proxy_b))
+                            || (producer_gamma_proxy_ids
+                                .contains(&(proxy_b.namespace.as_str(), proxy_b.id.as_str()))
+                                && private_vs_proxy_ids
+                                    .contains(&(proxy_a.namespace.as_str(), proxy_a.id.as_str()))
+                                && shares_parent_fqdn(proxy_b, proxy_a)));
                     if gamma_and_private_vs {
                         continue;
                     }

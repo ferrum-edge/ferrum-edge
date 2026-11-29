@@ -1146,8 +1146,9 @@ fn cross_namespace_waypoint_virtual_service_reports_waypoint_conflict_in_gamma_s
 
     // Namespace-private (`exportTo: ["."]`) producer-namespace VirtualService
     // using the exact Service FQDN on `/` must keep the producer GAMMA route
-    // materialized for importing namespaces and pass `GatewayConfig::validate`,
-    // while surfacing `Conflicted=True` for the local namespace.
+    // materialized for importing namespaces and pass
+    // `GatewayConfig::validate_unique_listen_paths`, while surfacing
+    // `Conflicted=True` for the local namespace.
     let private_fqdn_vs = object(
         "VirtualService",
         "networking.istio.io/v1",
@@ -1167,11 +1168,23 @@ fn cross_namespace_waypoint_virtual_service_reports_waypoint_conflict_in_gamma_s
     let private_translation = translate(&private_objects);
     private_translation
         .config
-        .validate()
-        .expect("CP config with exportTo: [\".\"] FQDN VS and producer GAMMA must validate");
-    assert_eq!(
-        gamma_proxies(&private_translation.config).len(),
-        1,
+        .validate_unique_listen_paths()
+        .expect(
+            "CP config with exportTo: [\".\"] FQDN VS and producer GAMMA must pass unique listen-path validation",
+        );
+    assert!(
+        private_translation.config.proxies.iter().any(|p| {
+            !p.id.starts_with("istio-vs-gamma_")
+                && p.listen_path.as_deref() == Some("/")
+                && p.hosts.iter().any(|h| h.eq_ignore_ascii_case(REVIEWS))
+        }),
+        "private VirtualService proxy must claim {REVIEWS} on /"
+    );
+    assert!(
+        gamma_proxies(&private_translation.config).iter().any(|p| {
+            p.listen_path.as_deref() == Some("/")
+                && p.hosts.iter().any(|h| h.eq_ignore_ascii_case(REVIEWS))
+        }),
         "exportTo: [\".\"] FQDN VirtualService on `/` must not erase producer GAMMA for importing namespaces"
     );
     let private_parents = route_parents_status(&private_objects, "HTTPRoute", "reviews-route");
@@ -1179,6 +1192,71 @@ fn cross_namespace_waypoint_virtual_service_reports_waypoint_conflict_in_gamma_s
     assert_condition(private_parent, "Accepted", "True", "Accepted");
     assert_condition(private_parent, "Programmed", "True", "Programmed");
     assert_condition(private_parent, "Conflicted", "True", "Conflicted");
+
+    // A namespace-private VirtualService whose ONLY host is the Service's IPv4
+    // ClusterIP (no shared Service FQDN) must NOT bypass the `/` conflict check,
+    // because the data plane resolves Service precedence by Service hostname.
+    let reviews_with_vip = object(
+        "Service",
+        "v1",
+        "default",
+        "reviews",
+        json!({
+            "clusterIP": "10.96.0.20",
+            "selector": {"app": "reviews"},
+            "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}]
+        }),
+    );
+    let ratings_svc = object(
+        "Service",
+        "v1",
+        "default",
+        "ratings",
+        json!({
+            "selector": {"app": "ratings"},
+            "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}]
+        }),
+    );
+    let private_vip_only_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "default",
+        "reviews-vip-vs",
+        json!({
+            "hosts": ["10.96.0.20"],
+            "exportTo": ["."],
+            "http": [{
+                "route": [{"destination": {"host": RATINGS, "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let vip_objects = vec![
+        reviews_with_vip,
+        ratings_svc,
+        private_vip_only_vs,
+        object(
+            "HTTPRoute",
+            "gateway.networking.k8s.io/v1",
+            "default",
+            "reviews-route",
+            json!({
+                "parentRefs": [{"group": "", "kind": "Service", "name": "reviews"}],
+                "rules": [{
+                    "matches": [{"path": {"type": "PathPrefix", "value": "/gamma"}}],
+                    "backendRefs": [{"name": "ratings", "port": 8080}]
+                }]
+            }),
+        ),
+    ];
+    let vip_translation = translate(&vip_objects);
+    vip_translation
+        .config
+        .validate_unique_listen_paths()
+        .expect("VIP-only private VS conflict must keep CP listen paths valid");
+    assert!(
+        gamma_proxies(&vip_translation.config).is_empty(),
+        "VIP-only private VirtualService must still occupy `/` and block duplicate GAMMA emission"
+    );
 }
 
 #[test]

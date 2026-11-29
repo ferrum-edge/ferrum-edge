@@ -937,13 +937,21 @@ fn proxy_destinations_statically_admissible_on_waypoint(
                 cluster_domain,
             )
             && acc.service_exists(svc_ns, svc_name)
+            && svc_ns == proxy.namespace
         {
-            if svc_ns == proxy.namespace {
-                return wb
-                    .services
-                    .iter()
-                    .any(|bound| bound.namespace == svc_ns && bound.name == svc_name);
-            }
+            return wb
+                .services
+                .iter()
+                .any(|bound| bound.namespace == svc_ns && bound.name == svc_name);
+        }
+        if let Some((svc_ns, svc_name)) =
+            crate::modes::mesh::slice::carried_route_cross_namespace_service(
+                raw_host,
+                &proxy.namespace,
+                cluster_domain,
+            )
+            && acc.service_exists(&svc_ns, &svc_name)
+        {
             return binding
                 .authorized_cross_namespace_targets
                 .iter()
@@ -1300,9 +1308,12 @@ fn finalize_group(
 
     // Never take over a `/` slot another source serves for one of the hosts,
     // except a namespace-private (`exportTo: ["."]`, non-`"*"`) mesh-bound
-    // VirtualService in the producer Service's namespace (which stays local
-    // while this producer GAMMA proxy serves importing namespaces and DP
-    // fallback, issue #7538).
+    // VirtualService in the producer Service's namespace that shares the parent
+    // Service FQDN (which stays local while this producer GAMMA proxy serves
+    // importing namespaces and DP fallback, issue #7538). VIP-only overlap is
+    // NOT exempted because the data plane resolves precedence by Service name.
+    let pass_through_host =
+        service_dns_name(service_name, service_namespace, &acc.options.cluster_domain);
     let private_vs_proxy_ids: HashSet<&str> = if producer {
         acc.mesh
             .virtual_service_http_routes
@@ -1318,9 +1329,14 @@ fn finalize_group(
         HashSet::new()
     };
     let occupied = acc.config.proxies.iter().any(|existing| {
+        let is_coexisting_private_vs = private_vs_proxy_ids.contains(existing.id.as_str())
+            && existing
+                .hosts
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(&pass_through_host));
         existing.namespace == route_namespace
             && !is_gamma_route_proxy_id(&existing.id)
-            && !private_vs_proxy_ids.contains(existing.id.as_str())
+            && !is_coexisting_private_vs
             && existing.listen_path.as_deref() == Some("/")
             && existing.listen_port.is_none()
             && existing.hosts.iter().any(|host| hosts.contains(host))
@@ -1341,8 +1357,6 @@ fn finalize_group(
     }
 
     sort_group_rules(&mut rules);
-    let pass_through_host =
-        service_dns_name(service_name, service_namespace, &acc.options.cluster_domain);
     rules.extend(
         uncovered
             .iter()
