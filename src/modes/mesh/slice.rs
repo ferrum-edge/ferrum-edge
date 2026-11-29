@@ -2154,6 +2154,86 @@ impl MeshSlice {
                 .sidecar_http_routes
                 .then_some(cluster_domain.as_str());
 
+            // Pre-compute the slice's admitted DestinationRules via the exact
+            // same `admit_destination_rules` gate used for `slice.destination_rules`
+            // so GAMMA weighted-split leg-expansion counts agree with the data
+            // plane on third-namespace wildcard rules, ServiceEntry ownership,
+            // and Sidecar scope (issue #7538).
+            let admitted_destination_rules_for_splits: Vec<MeshDestinationRule> = if mesh
+                .destination_rules
+                .is_empty()
+            {
+                Vec::new()
+            } else {
+                let mut pre_hosts: BTreeSet<String> = BTreeSet::new();
+                for upstream in &config.upstreams {
+                    if upstream
+                        .id
+                        .starts_with(crate::modes::mesh::config::GAMMA_ROUTE_UPSTREAM_ID_PREFIX)
+                    {
+                        for target in &upstream.targets {
+                            let host = canonical_destination_rule_host(&target.host);
+                            if !host.is_empty() {
+                                pre_hosts.insert(host);
+                            }
+                        }
+                    }
+                }
+                let pre_carried_hosts: Vec<String> = pre_hosts.into_iter().collect();
+                let pre_xns_namespaces: BTreeSet<&str> = mesh
+                    .virtual_service_http_routes
+                    .iter()
+                    .filter(|b| {
+                        virtual_service_http_routes_exported_to_namespace(b, effective_namespace)
+                    })
+                    .flat_map(|b| {
+                        b.authorized_cross_namespace_targets
+                            .iter()
+                            .map(|t| t.namespace.as_str())
+                    })
+                    .collect();
+                let pre_dr_scope = DestinationRuleScope {
+                    client_namespace: effective_namespace,
+                    root_namespace: mesh.istio_root_namespace.as_str(),
+                    cluster_domain: &cluster_domain,
+                    mesh_service_identities: &mesh_service_identities,
+                    service_entry_hosts: &service_entry_hosts,
+                    carried_destination_hosts: &pre_carried_hosts,
+                };
+                admit_destination_rules(
+                    mesh.destination_rules.iter(),
+                    &pre_dr_scope,
+                    |dr, resource_namespace, host_candidates| {
+                        let Some(sidecar) = applicable_sidecar else {
+                            let visible_external_owner = host_candidates.iter().any(|candidate| {
+                                matches!(
+                                    destination_host_owner(
+                                        candidate,
+                                        &cluster_domain,
+                                        &mesh_service_identities,
+                                        &service_entry_hosts,
+                                    ),
+                                    Some(DestinationHostOwner::ExternalHost {
+                                        namespace: owner
+                                    }) if owner == dr.namespace
+                                        && owner == resource_namespace
+                                )
+                            });
+                            return resource_namespace_visible(
+                                &service_waypoint_namespaces,
+                                &dr.namespace,
+                                &namespace,
+                            ) || pre_xns_namespaces.contains(dr.namespace.as_str())
+                                || dr.namespace.trim() == mesh.istio_root_namespace.trim()
+                                || visible_external_owner;
+                        };
+                        let host_refs: Vec<&str> =
+                            host_candidates.iter().map(String::as_str).collect();
+                        sidecar.includes_service(resource_namespace, &host_refs, None)
+                    },
+                )
+            };
+
             // Pass 1: project local-namespace bindings first (checking parent
             // Service + frontend port visibility under `applicable_sidecar` for
             // every GAMMA binding so excluded frontend ports can never remain
@@ -2192,6 +2272,8 @@ impl MeshSlice {
                 &cross_namespace_target_visible,
                 false,
                 Some(namespace.as_str()),
+                &admitted_destination_rules_for_splits,
+                false,
             );
 
             // Derive precedence ONLY from bindings whose proxies ACTUALLY
@@ -2256,6 +2338,8 @@ impl MeshSlice {
                 &cross_namespace_target_visible,
                 false,
                 Some(namespace.as_str()),
+                &admitted_destination_rules_for_splits,
+                false,
             );
 
             if !admitted_claims.consumer_gamma_claims.is_empty() {
@@ -2263,6 +2347,7 @@ impl MeshSlice {
                     &mut local_set,
                     &mut producer_set,
                     mesh,
+                    &admitted_destination_rules_for_splits,
                     &namespace,
                     &cluster_domain,
                     request.node_waypoint_capture_scoping,
@@ -4807,6 +4892,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
     local_set: &mut MeshHttpRouteSet,
     producer_set: &mut MeshHttpRouteSet,
     mesh: &MeshConfig,
+    admitted_destination_rules: &[MeshDestinationRule],
     consumer_namespace: &str,
     cluster_domain: &str,
     node_waypoint_capture_scoping: bool,
@@ -4931,6 +5017,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
                 consumer_proxy_clone.as_ref(),
                 &[&local_set.upstreams, &producer_set.upstreams],
                 mesh,
+                admitted_destination_rules,
                 consumer_namespace,
                 cluster_domain,
             );
@@ -5022,6 +5109,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
                 consumer_proxy_clone.as_ref(),
                 &[&local_set.upstreams, &producer_set.upstreams],
                 mesh,
+                admitted_destination_rules,
                 consumer_namespace,
                 cluster_domain,
             );
@@ -5082,6 +5170,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
                     consumer_proxy_clone.as_ref(),
                     &[&local_set.upstreams],
                     mesh,
+                    admitted_destination_rules,
                     consumer_namespace,
                     cluster_domain,
                 );
@@ -5140,6 +5229,7 @@ fn reconcile_consumer_and_producer_gamma_routes(
                 consumer_proxy_clone.as_ref(),
                 &[&local_set.upstreams],
                 mesh,
+                admitted_destination_rules,
                 consumer_namespace,
                 cluster_domain,
             );
@@ -5484,13 +5574,13 @@ fn prune_proxies_from_route_set(route_set: &mut MeshHttpRouteSet, removed_ids: &
 /// (matching `src/modes/mesh/mod.rs:6075-6258`) instead of remaining a single
 /// flattened `upstream_id` entry in the NodeWaypoint authorization table.
 ///
-/// Mirrors `admit_destination_rules` lookup-tier filtering so an exported
-/// DestinationRule from an unrelated third namespace never tricks slice
-/// admission into expecting leg expansion when the runtime slice omits that
-/// rule.
+/// Inspects the exact `admitted_destination_rules` produced by
+/// `admit_destination_rules`, matching `service_has_destination_rule` and
+/// `destination_rules_naming_host` on the data plane (including third-namespace
+/// wildcard rules admitted via ServiceEntry ownership).
 fn split_expands_into_legs(
     targets: &[(&str, u16)],
-    mesh: &MeshConfig,
+    admitted_destination_rules: &[MeshDestinationRule],
     effective_namespace: &str,
     cluster_domain: &str,
     service_waypoint: bool,
@@ -5499,7 +5589,6 @@ fn split_expands_into_legs(
         return true;
     }
     let cluster_domain_norm = cluster_domain.trim().trim_matches('.').to_ascii_lowercase();
-    let root_namespace = mesh.istio_root_namespace.as_str();
     targets.iter().any(|(host, _)| {
         if let Some((svc_name, svc_ns)) = crate::config_sources::k8s::service_host_components(
             host,
@@ -5510,43 +5599,24 @@ fn split_expands_into_legs(
                 return true;
             }
             let fqdn = format!("{svc_name}.{svc_ns}.svc.{cluster_domain_norm}");
-            mesh.destination_rules.iter().any(|rule| {
-                destination_rule_exported_to_namespace(rule, effective_namespace)
-                    && destination_rule_lookup_tier(
-                        rule,
-                        effective_namespace,
-                        Some(svc_ns),
-                        root_namespace,
-                    )
-                    .is_in_lookup_path()
-                    && super::destination_rule_host_specificity(&rule.host, &rule.namespace, &fqdn)
-                        .is_some()
+            admitted_destination_rules.iter().any(|rule| {
+                super::destination_rule_host_specificity(&rule.host, &rule.namespace, &fqdn)
+                    .is_some()
             })
         } else {
-            mesh.destination_rules.iter().any(|rule| {
-                if !destination_rule_exported_to_namespace(rule, effective_namespace)
-                    || super::destination_rule_host_specificity(&rule.host, &rule.namespace, host)
-                        .is_none()
-                {
-                    return false;
-                }
-                let in_lookup =
-                    destination_rule_lookup_tier(rule, effective_namespace, None, root_namespace)
-                        .is_in_lookup_path();
-                in_lookup
-                    || mesh.service_entries.iter().any(|se| {
-                        se.namespace == rule.namespace
-                            && se.hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
-                    })
+            admitted_destination_rules.iter().any(|rule| {
+                super::destination_rule_host_specificity(&rule.host, &rule.namespace, host)
+                    .is_some()
             })
         }
     })
 }
 
 /// Whether an expanded weighted-split leg is dialable on the data plane
-/// (matching `src/modes/mesh/mod.rs:6149`, where a cluster Service with zero
-/// workloads is removed from the leg list instead of entering the NodeWaypoint
-/// authorization branch table).
+/// (matching `src/modes/mesh/mod.rs:6149, 13802-13882`, where a cluster Service
+/// with zero resolved targets — including unresolved named `targetPort` or
+/// workloads without IP addresses — is removed from the leg list instead of
+/// entering the NodeWaypoint authorization branch table).
 fn expanded_split_leg_is_dialable(
     host: &str,
     port: u16,
@@ -5563,8 +5633,18 @@ fn expanded_split_leg_is_dialable(
         mesh.services.iter().any(|svc| {
             svc.namespace == svc_ns
                 && svc.name == svc_name
-                && !svc.workloads.is_empty()
-                && svc.ports.iter().any(|p| p.port == port)
+                && svc.ports.iter().any(|sp| {
+                    sp.port == port
+                        && super::matched_local_service_workloads(
+                            svc,
+                            &mesh.workloads,
+                            mesh.multi_cluster.as_ref(),
+                        )
+                        .into_iter()
+                        .any(|wl| {
+                            !wl.addresses.is_empty() && sp.backend_port_for(&wl.ports).is_some()
+                        })
+                })
         })
     } else {
         true
@@ -5585,6 +5665,7 @@ fn rules_split_and_branch_counts(
     proxy: Option<&serde_json::Value>,
     upstream_pools: &[&[serde_json::Value]],
     mesh: &MeshConfig,
+    admitted_destination_rules: &[MeshDestinationRule],
     effective_namespace: &str,
     cluster_domain: &str,
 ) -> (HashSet<String>, usize) {
@@ -5657,7 +5738,13 @@ fn rules_split_and_branch_counts(
                     (!host.trim().is_empty() && port != 0).then_some((host, port))
                 })
                 .collect();
-            if split_expands_into_legs(&targets, mesh, effective_namespace, cluster_domain, false) {
+            if split_expands_into_legs(
+                &targets,
+                admitted_destination_rules,
+                effective_namespace,
+                cluster_domain,
+                false,
+            ) {
                 for (host, port) in targets {
                     if expanded_split_leg_is_dialable(
                         host,
@@ -5794,6 +5881,8 @@ fn node_waypoint_http_route_set(
     cross_namespace_target_visible: &dyn Fn(&str, &str, u16) -> bool,
     emit_proxy_namespace: bool,
     rehome_namespace: Option<&str>,
+    admitted_destination_rules: &[MeshDestinationRule],
+    service_waypoint: bool,
 ) -> MeshHttpRouteSet {
     use crate::config::types::{PluginConfig, Upstream};
     use crate::modes::mesh::config::{
@@ -6036,10 +6125,10 @@ fn node_waypoint_http_route_set(
                     .collect();
                 if split_expands_into_legs(
                     &targets,
-                    mesh,
+                    admitted_destination_rules,
                     effective_ns,
                     cluster_domain,
-                    emit_proxy_namespace,
+                    service_waypoint,
                 ) {
                     for (host, port) in targets {
                         if expanded_split_leg_is_dialable(
@@ -6373,6 +6462,8 @@ fn service_waypoint_http_route_set(
         },
         allow_l7_cross_namespace_grants,
         None,
+        &[],
+        true,
     );
     // Which bound Service each carried route is admitted for: the data plane
     // builds each Service's route partition from exactly these, since only
@@ -14972,6 +15063,7 @@ mod tests {
             &mut local_a,
             &mut producer_a,
             &mesh,
+            &[],
             "clients",
             "cluster.local",
             true,
@@ -15025,6 +15117,7 @@ mod tests {
             &mut local_b,
             &mut producer_b,
             &mesh,
+            &[],
             "clients",
             "cluster.local",
             true,
