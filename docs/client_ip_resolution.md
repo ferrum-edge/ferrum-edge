@@ -33,7 +33,7 @@ X-Real-IP: 203.0.113.50      <- attacker-supplied, preserved by the proxy
 X-Real-IP: 198.51.100.23     <- appended by your proxy
 ```
 
-Ferrum refuses to guess which line is authoritative: any count other than exactly one is rejected in either field order, identical duplicates included, and the request is accounted to the direct socket address. This is a fail-closed guard, not a substitute for correct upstream configuration — configure the hop in front of Ferrum to **overwrite** (nginx `proxy_set_header X-Real-IP $remote_addr;`, or the CDN's own authoritative header, which CDNs overwrite by contract). If you cannot guarantee overwrite behavior, leave `FERRUM_REAL_IP_HEADER` unset and rely on the `X-Forwarded-For` walk, which is append-aware by design.
+Ferrum refuses to guess which line is authoritative: when the header is present, any count other than exactly one is rejected in either field order, identical duplicates included, and the request is accounted to the direct socket address (when zero exact field-lines are present on a trusted peer, resolution proceeds to the `X-Forwarded-For` walk). This is a fail-closed guard, not a substitute for correct upstream configuration — configure the hop in front of Ferrum to **overwrite** (nginx `proxy_set_header X-Real-IP $remote_addr;`, or the CDN's own authoritative header, which CDNs overwrite by contract). If you cannot guarantee overwrite behavior, leave `FERRUM_REAL_IP_HEADER` unset and rely on the `X-Forwarded-For` walk, which is append-aware by design.
 
 The same verdict holds on HTTP/1.1, HTTP/2, and HTTP/3, and whether or not request headers have been materialized for plugins.
 

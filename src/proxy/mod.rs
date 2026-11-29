@@ -19656,16 +19656,13 @@ pub(crate) fn refresh_initial_backend_gateway_assertion_headers(
     );
     let has_principal =
         ctx.backend_consumer_username().is_some() || ctx.backend_authenticated_identity().is_some();
-    let rejected_real_ip = ctx.rejected_real_ip_header();
     let source_has_reserved_assertion = owned_proxy_headers
         .as_ref()
         .unwrap_or(&ctx.headers)
         .keys()
         .any(|name| {
             headers_mod::is_gateway_assertion_header(name)
-                || rejected_real_ip.is_some_and(|rejected| {
-                    headers_mod::field_names_equivalent_for_backends(name, rejected)
-                })
+                || ctx.should_strip_configured_real_ip_header(name)
         });
     if !has_principal && ctx.backend_geo_country().is_none() && !source_has_reserved_assertion {
         return;
@@ -79256,6 +79253,49 @@ mod tests {
             Some("yes")
         );
         assert_eq!(headers.get("x-keep").map(String::as_str), Some("ok"));
+    }
+
+    #[test]
+    fn initial_assertion_refresh_scrubs_reintroduced_real_ip_alias_on_trusted_peer() {
+        // Trusted peer where `FERRUM_REAL_IP_HEADER` was accepted (so
+        // `rejected_real_ip_header()` is None), and a `before_proxy` transform
+        // reintroduces the underscore alias `cf_connecting_ip`. The fast-path
+        // scan in `refresh_initial_backend_gateway_assertion_headers` must NOT
+        // return early and must scrub the alias while preserving the exact
+        // accepted header (issue #7547).
+        let mut ctx =
+            RequestContext::new("10.0.0.7".to_string(), "GET".to_string(), "/".to_string());
+        ctx.forwarding_peer_trusted = true;
+        ctx.set_configured_real_ip_header("cf-connecting-ip");
+        ctx.headers
+            .insert("cf-connecting-ip".to_string(), "203.0.113.7".to_string());
+        ctx.headers
+            .insert("cf_connecting_ip".to_string(), "198.51.100.9".to_string());
+        ctx.headers.insert("x-keep".to_string(), "ok".to_string());
+
+        let mut owned: Option<HashMap<String, String>> = None;
+        refresh_initial_backend_gateway_assertion_headers(&mut ctx, &mut owned);
+        assert!(!ctx.headers.contains_key("cf_connecting_ip"));
+        assert_eq!(
+            ctx.headers.get("cf-connecting-ip").map(String::as_str),
+            Some("203.0.113.7")
+        );
+        assert_eq!(ctx.headers.get("x-keep").map(String::as_str), Some("ok"));
+
+        // Same check when a plugin materialized an owned outbound map.
+        let mut owned_map = Some(HashMap::from([
+            ("cf-connecting-ip".to_string(), "203.0.113.7".to_string()),
+            ("cf_connecting_ip".to_string(), "198.51.100.9".to_string()),
+            ("x-keep".to_string(), "ok".to_string()),
+        ]));
+        refresh_initial_backend_gateway_assertion_headers(&mut ctx, &mut owned_map);
+        let final_headers = owned_map.expect("owned map preserved");
+        assert!(!final_headers.contains_key("cf_connecting_ip"));
+        assert_eq!(
+            final_headers.get("cf-connecting-ip").map(String::as_str),
+            Some("203.0.113.7")
+        );
+        assert_eq!(final_headers.get("x-keep").map(String::as_str), Some("ok"));
     }
 
     /// Complementary ordering guard for the inbound HBONE relay synthesis that
