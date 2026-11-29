@@ -3791,7 +3791,8 @@ fn gamma_service_parent_status(
         Ok(translation) => match translation.gamma_route_parents.get(&key) {
             Some(GammaParentOutcome::Programmed { producer }) => {
                 if *producer
-                    && let Some(vs_ref) = translation.gamma_route_waypoint_conflicts.get(&key)
+                    && let Some((prog_msg, conflict_msg)) =
+                        translation.gamma_route_scoped_conflicts.get(&key)
                 {
                     (
                         true,
@@ -3799,15 +3800,8 @@ fn gamma_service_parent_status(
                         "Ferrum accepted this producer route for the mesh".to_string(),
                         true,
                         "Programmed".to_string(),
-                        format!(
-                            "Ferrum programmed this producer route for Sidecar and NodeWaypoint; \
-                             on bound ServiceWaypoint it is superseded by VirtualService {vs_ref} \
-                             whenever that VirtualService is admitted and bound"
-                        ),
-                        Some(format!(
-                            "superseded on bound ServiceWaypoint by VirtualService {vs_ref} \
-                             (still applied on Sidecar and NodeWaypoint)"
-                        )),
+                        prog_msg.clone(),
+                        Some(conflict_msg.clone()),
                     )
                 } else {
                     let (role, scope_note) = if *producer {

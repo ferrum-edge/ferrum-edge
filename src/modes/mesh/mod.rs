@@ -6915,11 +6915,21 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
     }
     if !service_waypoint {
         // Issue #7538: on Sidecar and NodeWaypoint, VirtualService-over-GAMMA
-        // precedence for cross-namespace producer GAMMA routes is enforced
-        // AFTER backend binding so a client-local VirtualService whose backend
-        // has zero endpoints (already in `dropped`) never suppresses a healthy
-        // producer GAMMA route, while a surviving VirtualService cleanly wins.
-        let mut surviving_vs_services: HashSet<(String, String, String)> = HashSet::new();
+        // precedence is enforced AFTER backend binding so a VirtualService
+        // whose backend has zero endpoints (already in `dropped`) never
+        // suppresses a healthy GAMMA route.
+        //
+        // On Sidecar, every surviving VirtualService applies to this workload's
+        // namespace (`source_namespace_refused` already filtered mismatches).
+        // On NodeWaypoint, an unscoped surviving VirtualService suppresses the
+        // GAMMA proxy for the Service, while a `source_namespace`-scoped
+        // VirtualService on `/` merges GAMMA's producer rules after its
+        // source-scoped rules (with per-source fallback to the VS default) so
+        // other namespaces served by that NodeWaypoint still reach GAMMA.
+        let mut unscoped_vs_services: HashSet<(String, String, String)> = HashSet::new();
+        // (route_ns, svc_ns, svc_name) -> surviving source-namespace-scoped VS proxy `(ns, id)`.
+        let mut scoped_nw_vs_services: HashMap<(String, String, String), (String, String)> =
+            HashMap::new();
         for proxy in &config.proxies {
             if !config::is_virtual_service_http_route_proxy_id(&proxy.id)
                 || config::is_gamma_http_route_proxy_id(&proxy.id)
@@ -6927,30 +6937,267 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
             {
                 continue;
             }
+            let is_source_ns_scoped_nw = if sidecar {
+                false
+            } else {
+                let mut saw_rule = false;
+                let mut all_source_scoped = true;
+                for plugin in &config.plugin_configs {
+                    if plugin.namespace == proxy.namespace
+                        && plugin.plugin_name == "mesh_route_dispatch"
+                        && plugin.proxy_id.as_deref() == Some(proxy.id.as_str())
+                        && let Some(rules) = plugin
+                            .config
+                            .get("rules")
+                            .and_then(serde_json::Value::as_array)
+                    {
+                        for rule in rules {
+                            saw_rule = true;
+                            if rule.pointer("/match/source_namespace").is_none() {
+                                all_source_scoped = false;
+                            }
+                        }
+                    }
+                }
+                saw_rule && all_source_scoped
+            };
             for host in &proxy.hosts {
                 if let CarriedRouteHost::Service(svc_ns, svc_name) =
                     hosts.classify(&proxy.namespace, host)
                 {
-                    surviving_vs_services.insert((proxy.namespace.clone(), svc_ns, svc_name));
+                    let key = (proxy.namespace.clone(), svc_ns, svc_name);
+                    if is_source_ns_scoped_nw {
+                        scoped_nw_vs_services
+                            .entry(key)
+                            .or_insert_with(|| (proxy.namespace.clone(), proxy.id.clone()));
+                    } else {
+                        unscoped_vs_services.insert(key);
+                    }
                 }
             }
         }
-        if !surviving_vs_services.is_empty() {
+        if !unscoped_vs_services.is_empty() || !scoped_nw_vs_services.is_empty() {
+            // Collect `(gamma_ns, gamma_id, target_vs_ns, target_vs_id)` merges
+            // separately so we can mutate `config.plugin_configs` after scanning.
+            let mut nw_merges: Vec<(String, String, String, String)> = Vec::new();
             for proxy in &config.proxies {
                 if !config::is_gamma_http_route_proxy_id(&proxy.id)
                     || dropped.contains(&(proxy.namespace.clone(), proxy.id.clone()))
                 {
                     continue;
                 }
-                if proxy.hosts.iter().any(|host| {
-                    matches!(
-                        hosts.classify(&proxy.namespace, host),
-                        CarriedRouteHost::Service(svc_ns, svc_name)
-                            if surviving_vs_services
-                                .contains(&(proxy.namespace.clone(), svc_ns, svc_name))
-                    )
-                }) {
+                let mut suppressed_unscoped = false;
+                let mut scoped_vs_target: Option<(String, String)> = None;
+                for host in &proxy.hosts {
+                    if let CarriedRouteHost::Service(svc_ns, svc_name) =
+                        hosts.classify(&proxy.namespace, host)
+                    {
+                        let key = (proxy.namespace.clone(), svc_ns, svc_name);
+                        if unscoped_vs_services.contains(&key) {
+                            suppressed_unscoped = true;
+                            break;
+                        }
+                        if scoped_vs_target.is_none()
+                            && let Some(vs_key) = scoped_nw_vs_services.get(&key)
+                        {
+                            scoped_vs_target = Some(vs_key.clone());
+                        }
+                    }
+                }
+                if suppressed_unscoped {
                     dropped.insert((proxy.namespace.clone(), proxy.id.clone()));
+                } else if let Some((vs_ns, vs_id)) = scoped_vs_target {
+                    nw_merges.push((proxy.namespace.clone(), proxy.id.clone(), vs_ns, vs_id));
+                }
+            }
+            for (gamma_ns, gamma_id, vs_ns, vs_id) in nw_merges {
+                let vs_is_root = config
+                    .proxies
+                    .iter()
+                    .find(|p| p.namespace == vs_ns && p.id == vs_id)
+                    .is_some_and(|p| p.listen_path.as_deref().is_none_or(|path| path == "/"));
+                if !vs_is_root {
+                    // Specific-path VirtualService leaves `/` open for GAMMA.
+                    continue;
+                }
+                let Some(gamma_dispatch_idx) = config.plugin_configs.iter().position(|p| {
+                    p.namespace == gamma_ns
+                        && p.plugin_name == "mesh_route_dispatch"
+                        && p.proxy_id.as_deref() == Some(gamma_id.as_str())
+                }) else {
+                    continue;
+                };
+                let Some(vs_dispatch_idx) = config.plugin_configs.iter().position(|p| {
+                    p.namespace == vs_ns
+                        && p.plugin_name == "mesh_route_dispatch"
+                        && p.proxy_id.as_deref() == Some(vs_id.as_str())
+                }) else {
+                    continue;
+                };
+                let gamma_rules = config.plugin_configs[gamma_dispatch_idx]
+                    .config
+                    .get("rules")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let gamma_splits = config.plugin_configs[gamma_dispatch_idx]
+                    .config
+                    .get("weighted_splits")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let existing_vs_splits = config.plugin_configs[vs_dispatch_idx]
+                    .config
+                    .get("weighted_splits")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut combined_splits = existing_vs_splits;
+                for split in gamma_splits {
+                    if !combined_splits.contains(&split) {
+                        combined_splits.push(split);
+                    }
+                }
+                if combined_splits.len() > crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
+                {
+                    continue;
+                }
+                let vs_default_dest = config
+                    .proxies
+                    .iter()
+                    .find(|p| p.namespace == vs_ns && p.id == vs_id)
+                    .and_then(|p| {
+                        if let Some(uid) = p.upstream_id.as_deref() {
+                            Some(serde_json::json!({ "upstream_id": uid }))
+                        } else if !p.backend_host.trim().is_empty() && p.backend_port != 0 {
+                            Some(serde_json::json!({
+                                "backend_host": p.backend_host,
+                                "backend_port": p.backend_port,
+                            }))
+                        } else {
+                            None
+                        }
+                    });
+                // Guard `MAX_NODE_WAYPOINT_ROUTE_BRANCHES` before merging so
+                // `thread_node_waypoint_route_branches_to_authz` never omits
+                // the merged proxy from per-branch authorization.
+                let mut combined_branches: HashSet<String> = HashSet::new();
+                if let Some(ref default_dest) = vs_default_dest {
+                    combined_branches.insert(default_dest.to_string());
+                }
+                for split in &combined_splits {
+                    if let Some(legs) = split.get("legs").and_then(serde_json::Value::as_array) {
+                        for leg in legs {
+                            if let Some(uid) =
+                                leg.get("upstream_id").and_then(serde_json::Value::as_str)
+                            {
+                                combined_branches
+                                    .insert(serde_json::json!({ "upstream_id": uid }).to_string());
+                            }
+                        }
+                    }
+                }
+                let expanded_split_ids: HashSet<&str> = combined_splits
+                    .iter()
+                    .filter_map(|s| s.get("upstream_id").and_then(serde_json::Value::as_str))
+                    .collect();
+                let vs_existing_rules = config.plugin_configs[vs_dispatch_idx]
+                    .config
+                    .get("rules")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for rule in vs_existing_rules.iter().chain(gamma_rules.iter()) {
+                    let Some(dest) = rule.get("destination") else {
+                        continue;
+                    };
+                    if let Some(uid) = dest.get("upstream_id").and_then(serde_json::Value::as_str) {
+                        if !expanded_split_ids.contains(uid) {
+                            combined_branches
+                                .insert(serde_json::json!({ "upstream_id": uid }).to_string());
+                        }
+                    } else if let (Some(h), Some(p)) = (
+                        dest.get("backend_host").and_then(serde_json::Value::as_str),
+                        dest.get("backend_port").and_then(serde_json::Value::as_u64),
+                    ) {
+                        combined_branches.insert(
+                            serde_json::json!({ "backend_host": h, "backend_port": p }).to_string(),
+                        );
+                    }
+                }
+                if config.plugin_configs[vs_dispatch_idx]
+                    .config
+                    .get("reject_unmatched")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    combined_branches.insert(
+                        serde_json::json!({
+                            "backend_host": config::GAMMA_NO_FORWARD_HOST,
+                            "backend_port": config::GAMMA_NO_FORWARD_PORT,
+                        })
+                        .to_string(),
+                    );
+                }
+                if combined_branches.len()
+                    > crate::plugins::mesh::authz::MAX_NODE_WAYPOINT_ROUTE_BRANCHES
+                {
+                    continue;
+                }
+                if let Some(vs_cfg) = config.plugin_configs[vs_dispatch_idx]
+                    .config
+                    .as_object_mut()
+                {
+                    let vs_reject_unmatched = vs_cfg
+                        .get("reject_unmatched")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let mut vs_rules = vs_cfg
+                        .get("rules")
+                        .and_then(serde_json::Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let scoped_namespaces: BTreeSet<String> = vs_rules
+                        .iter()
+                        .filter_map(|r| {
+                            r.pointer("/match/source_namespace")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .collect();
+                    // Preserve unmatched-request handling for the VS's own
+                    // matched source namespaces before falling through to
+                    // GAMMA's producer rules for every other namespace.
+                    for src_ns in scoped_namespaces {
+                        if vs_reject_unmatched {
+                            vs_rules.push(serde_json::json!({
+                                "match": { "source_namespace": src_ns },
+                                "fault": { "abort": { "status_code": 404, "percentage": 100.0 } },
+                                "destination": {
+                                    "backend_host": config::GAMMA_NO_FORWARD_HOST,
+                                    "backend_port": config::GAMMA_NO_FORWARD_PORT,
+                                },
+                            }));
+                        } else if let Some(ref default_dest) = vs_default_dest {
+                            vs_rules.push(serde_json::json!({
+                                "match": { "source_namespace": src_ns },
+                                "destination": default_dest,
+                            }));
+                        }
+                    }
+                    vs_rules.extend(gamma_rules);
+                    vs_cfg.insert("rules".to_string(), serde_json::Value::Array(vs_rules));
+                    vs_cfg.insert(
+                        "reject_unmatched".to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                    if !combined_splits.is_empty() {
+                        vs_cfg.insert(
+                            "weighted_splits".to_string(),
+                            serde_json::Value::Array(combined_splits),
+                        );
+                    }
+                    dropped.insert((gamma_ns, gamma_id));
                 }
             }
         }

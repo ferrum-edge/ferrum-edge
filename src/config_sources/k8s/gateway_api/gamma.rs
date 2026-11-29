@@ -56,7 +56,7 @@
 //! HTTP-family ports of the Service no attached route covers get pass-through
 //! rules to the Service on that port.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
@@ -857,78 +857,127 @@ fn gamma_route_backends(
     })
 }
 
-/// `(namespace, Service namespace, Service name)` → the mesh-bound
-/// VirtualService `(namespace, name)` whose carried `http[]` route names that
-/// Service there. Only a binding the namespace's own clients receive (its
-/// `exportTo` admits its namespace) counts, and only exact Service host forms;
-/// a wildcard host never names one Service.
-///
-/// Cross-namespace ServiceWaypoint VirtualServices (in the waypoint's own
-/// namespace) are NOT suppressed at translation time because their runtime
-/// admission depends on subscriber bearer `ns` scope and live backend
-/// endpoints; `ServiceWaypointL7Routes::build` enforces VirtualService-over-GAMMA
-/// precedence per partition only AFTER the VirtualService survives backend
-/// binding (`service_waypoint_l7.rs`).
-fn virtual_service_service_claims(
+/// Whether every destination referenced by `proxy` passes static ServiceWaypoint
+/// admission for `wb` (`service_waypoint_route_destination_admitted` in
+/// `slice.rs`), so an unservable VirtualService targeting an unbound Service in
+/// the waypoint's namespace never triggers a false waypoint conflict status.
+fn proxy_destinations_statically_admissible_on_waypoint(
     acc: &K8sAccumulator,
-) -> HashMap<(String, String, String), (String, String)> {
-    let proxies: HashMap<(&str, &str), &Proxy> = acc
-        .config
-        .proxies
+    proxy: &Proxy,
+    binding: &MeshVirtualServiceHttpRoutes,
+    wb: &crate::modes::mesh::config::MeshWaypointBinding,
+    cluster_domain: &str,
+) -> bool {
+    let mut hosts: Vec<&str> = Vec::new();
+    let mut upstream_ids: HashSet<&str> = HashSet::new();
+    if let Some(uid) = proxy.upstream_id.as_deref() {
+        upstream_ids.insert(uid);
+    } else if !proxy.backend_host.trim().is_empty() {
+        hosts.push(proxy.backend_host.as_str());
+    }
+    let attached_plugins: HashSet<&str> = proxy
+        .plugins
         .iter()
-        .map(|proxy| ((proxy.namespace.as_str(), proxy.id.as_str()), proxy))
+        .map(|assoc| assoc.plugin_config_id.as_str())
         .collect();
-    let cluster_domain = acc
-        .options
-        .cluster_domain
-        .trim()
-        .trim_matches('.')
-        .to_ascii_lowercase();
-    let mut claims = HashMap::new();
-    for binding in &acc.mesh.virtual_service_http_routes {
-        if binding.name.starts_with(GAMMA_ROUTE_BINDING_NAME_PREFIX)
-            || !virtual_service_http_routes_exported_to_namespace(binding, &binding.namespace)
+    for plugin in &acc.config.plugin_configs {
+        if plugin.namespace != proxy.namespace
+            || plugin.plugin_name != "mesh_route_dispatch"
+            || (plugin.proxy_id.as_deref() != Some(proxy.id.as_str())
+                && !attached_plugins.contains(plugin.id.as_str()))
         {
             continue;
         }
-        for id in &binding.proxy_ids {
-            let Some(proxy) = proxies.get(&(binding.namespace.as_str(), id.as_str())) else {
-                continue;
-            };
-            for host in &proxy.hosts {
-                let host = host.trim().to_ascii_lowercase();
-                if host.contains('*') {
-                    continue;
-                }
-                let Some((service, namespace)) =
-                    crate::config_sources::k8s::istio::service_host_components(
-                        &host,
-                        &binding.namespace,
-                        &cluster_domain,
-                    )
-                else {
+        if let Some(rules) = plugin
+            .config
+            .get("rules")
+            .and_then(serde_json::Value::as_array)
+        {
+            for rule in rules {
+                let Some(dest) = rule.get("destination") else {
                     continue;
                 };
-                claims
-                    .entry((
-                        binding.namespace.clone(),
-                        namespace.to_string(),
-                        service.to_string(),
-                    ))
-                    .or_insert_with(|| (binding.namespace.clone(), binding.name.clone()));
+                if let Some(uid) = dest.get("upstream_id").and_then(serde_json::Value::as_str) {
+                    upstream_ids.insert(uid);
+                } else if let Some(host) = dest
+                    .get("backend_host")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|h| !h.trim().is_empty())
+                {
+                    hosts.push(host);
+                }
             }
         }
     }
-    claims
+    for uid in upstream_ids {
+        let Some(upstream) = acc
+            .config
+            .upstreams
+            .iter()
+            .find(|u| u.namespace == proxy.namespace && u.id == uid)
+        else {
+            return false;
+        };
+        for target in &upstream.targets {
+            if !target.host.trim().is_empty() {
+                hosts.push(target.host.as_str());
+            }
+        }
+    }
+    let svc_suffix = (!cluster_domain.is_empty()).then(|| format!(".svc.{cluster_domain}"));
+    hosts.into_iter().all(|raw_host| {
+        let trimmed = raw_host.trim();
+        let absolute = trimmed.ends_with('.');
+        let canonical = trimmed.trim_end_matches('.').to_ascii_lowercase();
+        if canonical.is_empty() {
+            return false;
+        }
+        if absolute && canonical.matches('.').count() == 1 {
+            return true;
+        }
+        if let Some((svc_name, svc_ns)) =
+            crate::config_sources::k8s::istio::service_host_components(
+                &canonical,
+                &proxy.namespace,
+                cluster_domain,
+            )
+            && acc.service_exists(svc_ns, svc_name)
+        {
+            if svc_ns == proxy.namespace {
+                return wb
+                    .services
+                    .iter()
+                    .any(|bound| bound.namespace == svc_ns && bound.name == svc_name);
+            }
+            return binding
+                .authorized_cross_namespace_targets
+                .iter()
+                .any(|auth| auth.namespace == svc_ns && auth.name == svc_name);
+        }
+        let names_cluster_service = canonical.ends_with(".svc")
+            || svc_suffix
+                .as_deref()
+                .is_some_and(|suffix| canonical.ends_with(suffix));
+        !names_cluster_service
+    })
 }
 
-/// `(Service namespace, Service name)` → `"{vs_namespace}/{vs_name}"` for any
-/// cross-namespace ServiceWaypoint VirtualService exported to that Service's
-/// namespace (issue #7538). Recorded as a waypoint-specific conflict on the
-/// producer GAMMA route's status without discarding the GAMMA route (which
-/// still serves on Sidecar, NodeWaypoint, and any waypoint where the
-/// VirtualService is not admitted or its backend is unavailable).
-fn waypoint_virtual_service_conflicts(acc: &K8sAccumulator) -> HashMap<(String, String), String> {
+struct VirtualServiceClaimTables {
+    /// Unconditional conflicts `(route_ns, svc_ns, svc_name)` -> `(vs_ns, vs_name)`
+    /// that suppress GAMMA at translation time: mesh-wide (`exportTo: ["*"]`)
+    /// VirtualServices for producer GAMMA, and any local-visible VirtualService
+    /// for namespace-local consumer GAMMA.
+    unconditional: HashMap<(String, String, String), (String, String)>,
+    /// Scoped conflicts for producer GAMMA routes `(svc_ns, svc_name)` ->
+    /// `(programmed_message, conflicted_message)`:
+    /// - a namespace-private (`exportTo: ["."]`, non-`"*"`) VirtualService in
+    ///   `svc_ns` (which does NOT reach importing namespaces, so producer GAMMA
+    ///   stays materialized for importers and DP fallback), or
+    /// - a statically-admissible cross-namespace ServiceWaypoint VirtualService.
+    producer_scoped: HashMap<(String, String), (String, String)>,
+}
+
+fn collect_virtual_service_claims(acc: &K8sAccumulator) -> VirtualServiceClaimTables {
     let proxies: HashMap<(&str, &str), &Proxy> = acc
         .config
         .proxies
@@ -941,11 +990,15 @@ fn waypoint_virtual_service_conflicts(acc: &K8sAccumulator) -> HashMap<(String, 
         .trim()
         .trim_matches('.')
         .to_ascii_lowercase();
-    let mut conflicts = HashMap::new();
+    let mut unconditional = HashMap::new();
+    let mut producer_scoped = HashMap::new();
     for binding in &acc.mesh.virtual_service_http_routes {
         if binding.name.starts_with(GAMMA_ROUTE_BINDING_NAME_PREFIX) {
             continue;
         }
+        let exported_to_self =
+            virtual_service_http_routes_exported_to_namespace(binding, &binding.namespace);
+        let exported_mesh_wide = binding.export_to.iter().any(|target| target == "*");
         for id in &binding.proxy_ids {
             let Some(proxy) = proxies.get(&(binding.namespace.as_str(), id.as_str())) else {
                 continue;
@@ -964,6 +1017,43 @@ fn waypoint_virtual_service_conflicts(acc: &K8sAccumulator) -> HashMap<(String, 
                 else {
                     continue;
                 };
+                if exported_to_self {
+                    let is_producer_group = binding.namespace == namespace;
+                    if !is_producer_group || exported_mesh_wide {
+                        unconditional
+                            .entry((
+                                binding.namespace.clone(),
+                                namespace.to_string(),
+                                service.to_string(),
+                            ))
+                            .or_insert_with(|| (binding.namespace.clone(), binding.name.clone()));
+                    } else {
+                        // Namespace-private (`exportTo: ["."]`) VS in the
+                        // Service's own namespace: keep producer GAMMA alive
+                        // for importing namespaces and DP fallback, while
+                        // reporting the local-namespace conflict on status.
+                        let vs_ref = format!("{}/{}", binding.namespace, binding.name);
+                        producer_scoped
+                            .entry((namespace.to_string(), service.to_string()))
+                            .or_insert_with(|| {
+                                (
+                                    format!(
+                                        "Ferrum programmed this producer route for importing \
+                                         namespaces; inside namespace {:?} it is superseded by \
+                                         namespace-scoped VirtualService {vs_ref} whenever that \
+                                         VirtualService is bound",
+                                        binding.namespace
+                                    ),
+                                    format!(
+                                        "superseded in namespace {:?} by namespace-scoped \
+                                         VirtualService {vs_ref} (still applied for importing \
+                                         namespaces)",
+                                        binding.namespace
+                                    ),
+                                )
+                            });
+                    }
+                }
                 if binding.namespace != namespace
                     && virtual_service_http_routes_exported_to_namespace(binding, namespace)
                     && acc.mesh.waypoint_bindings.iter().any(|wb| {
@@ -974,16 +1064,40 @@ fn waypoint_virtual_service_conflicts(acc: &K8sAccumulator) -> HashMap<(String, 
                                 .services
                                 .iter()
                                 .any(|svc| svc.namespace == namespace && svc.name == service)
+                            && proxy_destinations_statically_admissible_on_waypoint(
+                                acc,
+                                proxy,
+                                binding,
+                                wb,
+                                &cluster_domain,
+                            )
                     })
                 {
-                    conflicts
+                    let vs_ref = format!("{}/{}", binding.namespace, binding.name);
+                    producer_scoped
                         .entry((namespace.to_string(), service.to_string()))
-                        .or_insert_with(|| format!("{}/{}", binding.namespace, binding.name));
+                        .or_insert_with(|| {
+                            (
+                                format!(
+                                    "Ferrum programmed this producer route for Sidecar and \
+                                     NodeWaypoint; on bound ServiceWaypoint it is superseded by \
+                                     VirtualService {vs_ref} whenever that VirtualService is \
+                                     admitted and bound"
+                                ),
+                                format!(
+                                    "superseded on bound ServiceWaypoint by VirtualService \
+                                     {vs_ref} (still applied on Sidecar and NodeWaypoint)"
+                                ),
+                            )
+                        });
                 }
             }
         }
     }
-    conflicts
+    VirtualServiceClaimTables {
+        unconditional,
+        producer_scoped,
+    }
 }
 
 /// Snapshot-wide pass, run after every object translated: apply GAMMA
@@ -994,8 +1108,7 @@ pub(super) fn finalize(acc: &mut K8sAccumulator) {
     if staged.is_empty() {
         return;
     }
-    let virtual_service_claims = virtual_service_service_claims(acc);
-    let waypoint_conflicts = waypoint_virtual_service_conflicts(acc);
+    let claims = collect_virtual_service_claims(acc);
     let mut groups: BTreeMap<(String, String, String), Vec<GammaStagedRoute>> = BTreeMap::new();
     for route in staged {
         groups
@@ -1012,9 +1125,10 @@ pub(super) fn finalize(acc: &mut K8sAccumulator) {
             compare_creation_timestamps(&left.creation_timestamp, &right.creation_timestamp)
                 .then_with(|| left.route.cmp(&right.route))
         });
-        let virtual_service = virtual_service_claims.get(&group).cloned();
-        let waypoint_conflict = if group.0 == group.1 {
-            waypoint_conflicts
+        let virtual_service = claims.unconditional.get(&group).cloned();
+        let scoped_conflict = if group.0 == group.1 {
+            claims
+                .producer_scoped
                 .get(&(group.1.clone(), group.2.clone()))
                 .cloned()
         } else {
@@ -1027,7 +1141,7 @@ pub(super) fn finalize(acc: &mut K8sAccumulator) {
             &group.2,
             routes,
             virtual_service,
-            waypoint_conflict,
+            scoped_conflict,
         );
     }
 }
@@ -1057,7 +1171,7 @@ fn finalize_group(
     service_name: &str,
     routes: Vec<GammaStagedRoute>,
     virtual_service: Option<(String, String)>,
-    waypoint_conflict: Option<String>,
+    scoped_conflict: Option<(String, String)>,
 ) {
     if let Some((vs_namespace, vs_name)) = virtual_service {
         let outcome = GammaParentOutcome::Conflicted {
@@ -1301,15 +1415,15 @@ fn finalize_group(
         &programmed,
         GammaParentOutcome::Programmed { producer },
     );
-    if producer && let Some(vs_ref) = waypoint_conflict {
+    if producer && let Some(conflict_messages) = scoped_conflict {
         for (route, parents) in &programmed {
             for parent in parents {
-                acc.gamma_route_waypoint_conflicts.insert(
+                acc.gamma_route_scoped_conflicts.insert(
                     GammaParentKey {
                         route: route.route.clone(),
                         parent_ref: parent.key.clone(),
                     },
-                    vs_ref.clone(),
+                    conflict_messages.clone(),
                 );
             }
         }

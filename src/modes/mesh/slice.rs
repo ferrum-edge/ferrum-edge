@@ -6365,7 +6365,102 @@ fn node_waypoint_http_route_set(
         } else {
             None
         };
+        let effective_ns_for_ports = rehome_namespace.unwrap_or(proxy_namespace);
         let mut withheld_gamma_ports: BTreeSet<u16> = BTreeSet::new();
+        // Pass A (GAMMA only, issue #7538): identify any port-scoped rules
+        // whose parent Service port OR backend destination is outside this
+        // subscriber's Sidecar egress scope / cross-namespace visibility, and
+        // withhold that port as a unit so adding a route on an excluded port or
+        // targeting an invisible backend never disables healthy routes on other
+        // ports of the same Service.
+        if is_gamma_proxy {
+            let gamma_dest_admitted = |host: &str, port: u16| -> bool {
+                if host.is_empty()
+                    || port == 0
+                    || host.eq_ignore_ascii_case(crate::modes::mesh::config::GAMMA_NO_FORWARD_HOST)
+                {
+                    return true;
+                }
+                if !destination_admitted(proxy_namespace, host, port) {
+                    return false;
+                }
+                if let Some((target_ns, target_name)) =
+                    carried_route_cross_namespace_service(host, proxy_namespace, cluster_domain)
+                    && !bindings.iter().all(|binding| {
+                        virtual_service_http_routes_authorize_target(
+                            binding,
+                            &target_ns,
+                            &target_name,
+                        )
+                    })
+                {
+                    return false;
+                }
+                if let Some((target_ns, target_name)) = carried_route_cross_namespace_service(
+                    host,
+                    effective_ns_for_ports,
+                    cluster_domain,
+                ) && !cross_namespace_target_visible(&target_ns, &target_name, port)
+                {
+                    return false;
+                }
+                true
+            };
+            for &plugin in &route_plugins {
+                if plugin.plugin_name != "mesh_route_dispatch" {
+                    continue;
+                }
+                for rule in plugin
+                    .config
+                    .get("rules")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(rule_port) = rule_match_port(rule) else {
+                        continue;
+                    };
+                    if withheld_gamma_ports.contains(&rule_port) {
+                        continue;
+                    }
+                    if let Some(parent_fqdn) = gamma_parent_fqdn.as_deref()
+                        && !destination_admitted(proxy_namespace, parent_fqdn, rule_port)
+                    {
+                        withheld_gamma_ports.insert(rule_port);
+                        continue;
+                    }
+                    let Some(destination) = rule.get("destination") else {
+                        continue;
+                    };
+                    if let Some(uid) = destination
+                        .get("upstream_id")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        let targets_ok = upstreams.get(&(proxy_namespace, uid)).is_some_and(|u| {
+                            u.targets
+                                .iter()
+                                .all(|t| gamma_dest_admitted(t.host.as_str(), t.port))
+                        });
+                        if !targets_ok {
+                            withheld_gamma_ports.insert(rule_port);
+                        }
+                    } else {
+                        let host = destination
+                            .get("backend_host")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(proxy.backend_host.as_str());
+                        let port = destination
+                            .get("backend_port")
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|port| u16::try_from(port).ok())
+                            .unwrap_or(proxy.backend_port);
+                        if !gamma_dest_admitted(host, port) {
+                            withheld_gamma_ports.insert(rule_port);
+                        }
+                    }
+                }
+            }
+        }
         let mut surviving_gamma_rules: usize = 0;
         let mut destinations: Vec<(&str, u16)> = Vec::new();
         if !proxy.backend_host.is_empty()
@@ -6400,15 +6495,9 @@ fn node_waypoint_http_route_set(
                 .into_iter()
                 .flatten()
             {
-                if let Some(parent_fqdn) = gamma_parent_fqdn.as_deref()
-                    && let Some(rule_port) = rule_match_port(rule)
-                    && !destination_admitted(proxy_namespace, parent_fqdn, rule_port)
+                if is_gamma_proxy
+                    && rule_match_port(rule).is_some_and(|p| withheld_gamma_ports.contains(&p))
                 {
-                    // Withhold rules (both attached and pass-through) scoped to
-                    // parent Service ports excluded by Sidecar egress so adding
-                    // a route on an excluded port never disables imported ports
-                    // or exposes excluded backends (issue #7538).
-                    withheld_gamma_ports.insert(rule_port);
                     continue;
                 }
                 if is_gamma_proxy {

@@ -2765,4 +2765,40 @@ fn sidecar_excluded_gamma_port_preserves_imported_port_and_dead_local_vs_preserv
             .any(|p| p.id.starts_with("istio-vs-") && !p.id.starts_with("istio-vs-gamma_")),
         "dead client-local VS must be dropped by backend binding"
     );
+
+    // Part 3: Sidecar imports BOTH frontend ports 8080 and 9090 of
+    // `default/reviews`, while port 9090 routes to `ratings` (NOT imported by
+    // the Sidecar). Only port 9090 is withheld; port 8080 stays active.
+    let mut cfg3 = cfg.clone();
+    let mesh3 = cfg3.mesh.as_mut().expect("mesh");
+    mesh3.sidecars.clear();
+    mesh3.sidecars.push(sidecar_importing(
+        "clients",
+        "clients-reviews-only",
+        &["default/reviews.default.svc.cluster.local", "./*"],
+    ));
+    cfg3.normalize_fields();
+    cfg3.normalize_mesh_fields();
+    let slice3 = slice_for(&cfg3, &sc_rt);
+    assert_eq!(
+        slice3.http_routes.proxies.len(),
+        1,
+        "invisible backend on port 9090 must not drop healthy port 8080 rule"
+    );
+    let dispatch3 = slice3
+        .http_routes
+        .plugin_configs
+        .iter()
+        .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
+        .expect("Sidecar GAMMA dispatch with port 9090 stripped");
+    assert!(
+        dispatch3.to_string().contains("/p8080"),
+        "healthy port 8080 rule must survive: {dispatch3}"
+    );
+    assert!(
+        !dispatch3.to_string().contains("/p9090"),
+        "port 9090 rule targeting excluded ratings backend must be stripped: {dispatch3}"
+    );
+    prepare_gateway_config_from_mesh_slice(&slice3, &sc_rt)
+        .expect("per-port invisible-backend filtered slice materializes cleanly");
 }

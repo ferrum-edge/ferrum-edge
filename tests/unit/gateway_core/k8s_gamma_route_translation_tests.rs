@@ -1062,6 +1062,12 @@ fn cross_namespace_waypoint_virtual_service_reports_waypoint_conflict_in_gamma_s
         "istio.io/use-waypoint-namespace".to_string(),
         "clients".to_string(),
     );
+    // Bound waypoint-local backend: statically admissible on `clients/shared-wp`.
+    let mut wp_backend = service("clients", "wp-backend", &[("http", 8080)]);
+    wp_backend
+        .metadata
+        .annotations
+        .insert("istio.io/use-waypoint".to_string(), "shared-wp".to_string());
     let vs = object(
         "VirtualService",
         "networking.istio.io/v1",
@@ -1078,9 +1084,9 @@ fn cross_namespace_waypoint_virtual_service_reports_waypoint_conflict_in_gamma_s
     );
     let route = http_route("default", "reviews-route", split_route_spec());
     let objects = vec![
-        reviews,
+        reviews.clone(),
         service("default", "ratings", &[("http", 8080)]),
-        service("clients", "wp-backend", &[("http", 8080)]),
+        wp_backend,
         vs,
         route.clone(),
     ];
@@ -1106,6 +1112,55 @@ fn cross_namespace_waypoint_virtual_service_reports_waypoint_conflict_in_gamma_s
         conflicted_msg.contains("clients/wp-reviews-vs"),
         "Conflicted message must name superseding waypoint VirtualService: {conflicted_msg}"
     );
+
+    // Negative control: a waypoint-namespace VirtualService targeting an
+    // UNBOUND Service in `clients` can never be carried by `clients/shared-wp`
+    // and must NOT emit `Conflicted=True`.
+    let unservable_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "clients",
+        "wp-unbound-vs",
+        json!({
+            "hosts": [REVIEWS],
+            "exportTo": ["default"],
+            "http": [{
+                "match": [{"uri": {"prefix": "/vs"}}],
+                "route": [{"destination": {"host": "unbound.clients.svc.cluster.local", "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let unservable_objects = vec![
+        reviews,
+        service("default", "ratings", &[("http", 8080)]),
+        service("clients", "unbound", &[("http", 8080)]),
+        unservable_vs,
+        route.clone(),
+    ];
+    let unservable_parents =
+        route_parents_status(&unservable_objects, "HTTPRoute", "reviews-route");
+    let unservable_parent = mesh_parent(&unservable_parents);
+    assert_condition(unservable_parent, "Accepted", "True", "Accepted");
+    assert_condition(unservable_parent, "Programmed", "True", "Programmed");
+    assert_condition(unservable_parent, "Conflicted", "False", "NoConflicts");
+
+    // Namespace-private (`exportTo: ["."]`) producer-namespace VirtualService
+    // must keep the producer GAMMA route materialized for importing namespaces
+    // while surfacing `Conflicted=True` for the local namespace.
+    let mut private_objects = base_services();
+    private_objects.push(reviews_virtual_service(Some(json!(["."]))));
+    private_objects.push(route);
+    let private_translation = translate(&private_objects);
+    assert_eq!(
+        gamma_proxies(&private_translation.config).len(),
+        1,
+        "exportTo: [\".\"] VirtualService must not erase producer GAMMA for importing namespaces"
+    );
+    let private_parents = route_parents_status(&private_objects, "HTTPRoute", "reviews-route");
+    let private_parent = mesh_parent(&private_parents);
+    assert_condition(private_parent, "Accepted", "True", "Accepted");
+    assert_condition(private_parent, "Programmed", "True", "Programmed");
+    assert_condition(private_parent, "Conflicted", "True", "Conflicted");
 }
 
 #[test]
