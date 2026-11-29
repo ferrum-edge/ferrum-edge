@@ -2929,39 +2929,39 @@ fn node_waypoint_vip_does_not_shadow_specific_vs_and_respects_unscoped_fallback(
     cfg_admin_vip.normalize_fields();
     cfg_admin_vip.normalize_mesh_fields();
     let slice_admin_vip = slice_for(&cfg_admin_vip, &nw_rt);
+    // Verify GAMMA actually reached the slice before binding so suppression is
+    // genuinely exercised.
+    assert!(
+        slice_admin_vip.http_routes.proxies.iter().any(|p| {
+            p.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("istio-vs-gamma_"))
+        }),
+        "GAMMA proxy must be carried on the slice prior to DP binding"
+    );
     let prepared_admin_vip = prepare_gateway_config_from_mesh_slice(&slice_admin_vip, &nw_rt)
         .expect("NodeWaypoint config with IP-literal /admin VS materializes cleanly");
     prepared_admin_vip
         .validate_unique_listen_paths()
         .expect("prepared IP-literal /admin config must have unique listen paths");
     let router_admin_vip = RouterCache::new(&prepared_admin_vip, 1024);
-    let admin_vip_routed = match router_admin_vip.resolve_mesh_scoped_route_for_test(
-        Some("10.96.0.20"),
-        "/admin",
-        None,
-        false,
-        MeshRouteScope {
-            direction: Some(MeshTrafficDirection::Outbound),
-            authority_port: Some(8080),
-            ..MeshRouteScope::default()
-        },
-    ) {
-        MeshScopedResolution::Routed(route) => route.route_match().proxy.id.clone(),
-        other => panic!("expected /admin on IP authority 10.96.0.20 to route, got {other:?}"),
-    };
+    let orig_dst: std::net::SocketAddr = "10.96.0.20:8080".parse().unwrap();
+    let vip_proxy_id = router_admin_vip
+        .mesh_http_egress_by_vip_proxy_id_for_test(orig_dst)
+        .expect("ClusterIP 10.96.0.20:8080 must remain indexed for plain Service egress");
     assert!(
-        admin_vip_routed.starts_with("istio-vs-")
-            && !admin_vip_routed.starts_with("istio-vs-gamma_"),
-        "expected /admin on IP authority 10.96.0.20 to hit VirtualService, got {admin_vip_routed}"
+        !vip_proxy_id.starts_with("istio-vs-gamma_"),
+        "GAMMA root must not stay indexed on VIP 10.96.0.20:8080 when IP-literal /admin VS survives, got {vip_proxy_id}"
     );
-    if let Some(vip_proxy_id) = router_admin_vip
-        .mesh_http_egress_by_vip_proxy_id_for_test("10.96.0.20:8080".parse().unwrap())
-    {
-        assert!(
-            !vip_proxy_id.starts_with("istio-vs-gamma_"),
-            "GAMMA root must not stay indexed on VIP 10.96.0.20:8080 when IP-literal /admin VS survives, got {vip_proxy_id}"
-        );
-    }
+    // Exercise combined production outbound selection (host/path + captured VIP
+    // precedence) with orig_dst=10.96.0.20:8080, Host=10.96.0.20, path=/admin.
+    let combined_winner = router_admin_vip
+        .resolve_mesh_outbound_with_orig_dst_for_test(Some("10.96.0.20"), "/admin", orig_dst)
+        .expect("captured VIP outbound request to 10.96.0.20/admin must route");
+    assert!(
+        combined_winner.starts_with("istio-vs-") && !combined_winner.starts_with("istio-vs-gamma_"),
+        "expected /admin VirtualService to win under captured VIP precedence for 10.96.0.20:8080, got {combined_winner}"
+    );
 
     // Case 2: single root (`/`) VirtualService proxy collapsing a
     // `sourceNamespace`-scoped `/` branch with an unscoped fallback

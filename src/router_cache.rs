@@ -756,6 +756,18 @@ pub(crate) enum MeshHttpEgressByVipDecision {
     Ambiguous,
 }
 
+/// Outcome of combining a host/path route match with the captured
+/// original-destination Service ClusterIP VIP index (`mesh_http_egress_by_vip`).
+pub(crate) enum MeshVipSelection {
+    Ambiguous,
+    Override {
+        proxy: Arc<Proxy>,
+        service_port: u16,
+    },
+    ClearGammaFallback,
+    KeepHostRoute,
+}
+
 /// Per-service group of mesh outbound per-port sibling routes
 /// (`__mesh-outbound-{ns}-{name}-{port}`), derived from the prepared config's
 /// `mesh` block by `crate::modes::mesh::mesh_outbound_service_groups`.
@@ -1125,6 +1137,38 @@ impl HostRouteTable {
         }
         self.mesh_http_egress_by_vip
             .get(&(orig_dst.ip().to_canonical(), orig_dst.port()))
+    }
+
+    /// Combine a host/path route match with the captured original-destination
+    /// Service ClusterIP VIP index (`mesh_http_egress_by_vip`, issue #7538).
+    pub(crate) fn select_mesh_http_egress_by_vip(
+        &self,
+        orig_dst: std::net::SocketAddr,
+        host_route_proxy_id: Option<&str>,
+    ) -> MeshVipSelection {
+        match self.mesh_http_egress_by_vip_decision(orig_dst) {
+            Some(MeshHttpEgressByVipDecision::Ambiguous) => MeshVipSelection::Ambiguous,
+            Some(MeshHttpEgressByVipDecision::Route {
+                proxy,
+                service_port,
+                is_gamma,
+            }) if *is_gamma
+                || host_route_proxy_id
+                    .is_none_or(crate::modes::mesh::config::is_gamma_http_route_proxy_id) =>
+            {
+                MeshVipSelection::Override {
+                    proxy: Arc::clone(proxy),
+                    service_port: *service_port,
+                }
+            }
+            Some(MeshHttpEgressByVipDecision::PlainServiceNoEndpoints)
+                if host_route_proxy_id
+                    .is_some_and(crate::modes::mesh::config::is_gamma_http_route_proxy_id) =>
+            {
+                MeshVipSelection::ClearGammaFallback
+            }
+            _ => MeshVipSelection::KeepHostRoute,
+        }
     }
 
     /// Local Sidecar raw-TCP inbound lookup for a captured connection's
@@ -2406,6 +2450,41 @@ impl RouterCache {
         match snapshot.table.mesh_http_egress_by_vip_decision(orig_dst) {
             Some(MeshHttpEgressByVipDecision::Route { proxy, .. }) => Some(proxy.id.clone()),
             _ => None,
+        }
+    }
+
+    /// External-test helper exercising the exact production outbound
+    /// host/path + captured original-destination Service ClusterIP VIP
+    /// precedence (`select_mesh_http_egress_by_vip`, issue #7538).
+    #[doc(hidden)]
+    pub fn resolve_mesh_outbound_with_orig_dst_for_test(
+        &self,
+        host: Option<&str>,
+        path: &str,
+        orig_dst: std::net::SocketAddr,
+    ) -> Option<String> {
+        let host_proxy_id = match self.resolve_mesh_scoped_route_for_test(
+            host,
+            path,
+            None,
+            false,
+            MeshRouteScope {
+                direction: Some(crate::modes::mesh::MeshTrafficDirection::Outbound),
+                authority_port: Some(orig_dst.port()),
+                ..MeshRouteScope::default()
+            },
+        ) {
+            MeshScopedResolution::Routed(route) => Some(route.route_match().proxy.id.clone()),
+            MeshScopedResolution::NotFound | MeshScopedResolution::Refused => None,
+        };
+        let snapshot = self.route_snapshot.load();
+        match snapshot
+            .table
+            .select_mesh_http_egress_by_vip(orig_dst, host_proxy_id.as_deref())
+        {
+            MeshVipSelection::Ambiguous | MeshVipSelection::ClearGammaFallback => None,
+            MeshVipSelection::Override { proxy, .. } => Some(proxy.id.clone()),
+            MeshVipSelection::KeepHostRoute => host_proxy_id,
         }
     }
 

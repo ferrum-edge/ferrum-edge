@@ -38841,8 +38841,11 @@ async fn handle_proxy_request_inner(
         && ctx.mesh_direction == Some(crate::modes::mesh::MeshTrafficDirection::Outbound)
         && let Some(orig_dst) = ctx.orig_dst
     {
-        match epoch.route_table.mesh_http_egress_by_vip_decision(orig_dst) {
-            Some(crate::router_cache::MeshHttpEgressByVipDecision::Ambiguous) => {
+        match epoch.route_table.select_mesh_http_egress_by_vip(
+            orig_dst,
+            route_match.as_ref().map(|rm| rm.proxy.id.as_str()),
+        ) {
+            crate::router_cache::MeshVipSelection::Ambiguous => {
                 debug!(
                     orig_dst = ?ctx.orig_dst,
                     client_ip = %ctx.client_ip,
@@ -38860,31 +38863,20 @@ async fn handle_proxy_request_inner(
                 record_status(&state, response.status().as_u16());
                 return Ok(response);
             }
-            Some(crate::router_cache::MeshHttpEgressByVipDecision::Route {
+            crate::router_cache::MeshVipSelection::Override {
                 proxy,
                 service_port,
-                is_gamma,
-            }) if *is_gamma
-                || route_match.as_ref().is_none_or(|rm| {
-                    crate::modes::mesh::config::is_gamma_http_route_proxy_id(&rm.proxy.id)
-                }) =>
-            {
-                ctx.mesh_outbound_destination_authz_port = Some(*service_port);
+            } => {
+                ctx.mesh_outbound_destination_authz_port = Some(service_port);
                 routed_by_vip = true;
                 Some(crate::router_cache::RouteMatch {
-                    proxy: Arc::clone(proxy),
+                    proxy,
                     path_params: Vec::new(),
                     matched_prefix_len: 0,
                 })
             }
-            Some(crate::router_cache::MeshHttpEgressByVipDecision::PlainServiceNoEndpoints)
-                if route_match.as_ref().is_some_and(|rm| {
-                    crate::modes::mesh::config::is_gamma_http_route_proxy_id(&rm.proxy.id)
-                }) =>
-            {
-                None
-            }
-            _ => route_match,
+            crate::router_cache::MeshVipSelection::ClearGammaFallback => None,
+            crate::router_cache::MeshVipSelection::KeepHostRoute => route_match,
         }
     } else {
         route_match

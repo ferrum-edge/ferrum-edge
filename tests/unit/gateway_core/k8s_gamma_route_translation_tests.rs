@@ -1301,6 +1301,56 @@ fn cross_namespace_waypoint_virtual_service_reports_waypoint_conflict_in_gamma_s
         "validator must reject overlap when VirtualService is also exported to another namespace"
     );
 
+    // Foreign DNS suffix: sharing `reviews.default.svc.example.org` without
+    // `reviews.default.svc.cluster.local` must fail under the default
+    // `cluster.local` domain, and pass only when `example.org` is the mesh
+    // cluster domain.
+    let mut foreign_suffix_cfg = private_translation.config.clone();
+    for proxy in &mut foreign_suffix_cfg.proxies {
+        if proxy.id.starts_with("istio-vs-") {
+            proxy.hosts = vec!["reviews.default.svc.example.org".to_string()];
+        }
+    }
+    assert!(
+        foreign_suffix_cfg.validate_unique_listen_paths().is_err(),
+        "validator must reject foreign DNS suffix reviews.default.svc.example.org in a cluster.local mesh"
+    );
+    assert!(
+        foreign_suffix_cfg
+            .validate_unique_listen_paths_with_cluster_domain("example.org")
+            .is_ok(),
+        "validator must accept exact canonical parent FQDN when configured cluster_domain matches"
+    );
+
+    // Separate private (`exportTo: ["."]`) AND multi-namespace (`exportTo: ["clients"]`)
+    // bindings referencing the same VirtualService proxy must NOT qualify as
+    // namespace-private.
+    let mut split_bindings_cfg = private_translation.config.clone();
+    let extra_exported_binding = split_bindings_cfg
+        .mesh
+        .as_ref()
+        .expect("mesh")
+        .virtual_service_http_routes
+        .iter()
+        .find(|b| !b.name.starts_with("gamma_"))
+        .cloned()
+        .map(|mut b| {
+            b.name = "reviews-extra-export".to_string();
+            b.export_to = vec!["clients".to_string()];
+            b
+        })
+        .expect("private VS binding");
+    split_bindings_cfg
+        .mesh
+        .as_mut()
+        .expect("mesh")
+        .virtual_service_http_routes
+        .push(extra_exported_binding);
+    assert!(
+        split_bindings_cfg.validate_unique_listen_paths().is_err(),
+        "validator must reject overlap when ANY binding referencing the VS proxy exports outside its namespace"
+    );
+
     // Translation must also treat `exportTo: [".", "clients"]` as non-private
     // (suppressing producer GAMMA at translation time).
     let multi_ns_vs = object(

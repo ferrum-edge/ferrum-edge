@@ -1315,20 +1315,25 @@ fn finalize_group(
     // NOT exempted because the data plane resolves precedence by Service name.
     let pass_through_host =
         service_dns_name(service_name, service_namespace, &acc.options.cluster_domain);
-    let private_vs_proxy_ids: HashSet<&str> = if producer {
-        acc.mesh
-            .virtual_service_http_routes
-            .iter()
-            .filter(|b| {
-                b.namespace == route_namespace && is_namespace_private_virtual_service_binding(b)
-            })
-            .flat_map(|b| b.proxy_ids.iter().map(String::as_str))
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let mut vs_proxy_all_private: HashMap<&str, bool> = HashMap::new();
+    if producer {
+        for b in &acc.mesh.virtual_service_http_routes {
+            if b.namespace == route_namespace
+                && !b.name.starts_with(GAMMA_ROUTE_BINDING_NAME_PREFIX)
+            {
+                let is_private = is_namespace_private_virtual_service_binding(b);
+                for id in &b.proxy_ids {
+                    vs_proxy_all_private
+                        .entry(id.as_str())
+                        .and_modify(|all_priv| *all_priv &= is_private)
+                        .or_insert(is_private);
+                }
+            }
+        }
+    }
     let occupied = acc.config.proxies.iter().any(|existing| {
-        let is_coexisting_private_vs = private_vs_proxy_ids.contains(existing.id.as_str())
+        let is_coexisting_private_vs = vs_proxy_all_private.get(existing.id.as_str())
+            == Some(&true)
             && existing
                 .hosts
                 .iter()
