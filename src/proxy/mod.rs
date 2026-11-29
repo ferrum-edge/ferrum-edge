@@ -5793,31 +5793,44 @@ pub(crate) fn forwarding_peer_is_trusted(
 /// Build the outbound X-Forwarded-For header value.
 ///
 /// Append the immediate socket peer (`peer_ip`) to the inbound chain only
-/// when that peer is in `FERRUM_TRUSTED_PROXIES`. When there is no inbound
-/// chain but trusted-proxy resolution produced a real client IP that differs
-/// from the peer (e.g. `FERRUM_REAL_IP_HEADER` from a trusted LB that does
-/// not send XFF), seed the generated chain with the resolved client so the
-/// real client is not lost.
+/// when that peer is in `FERRUM_TRUSTED_PROXIES` **and** a right-to-left
+/// trusted-proxy walk of the materialized inbound chain yields the exact same
+/// client IP the gateway resolved (`client_ip`).
 ///
-/// Trust gate: if the immediate peer is NOT in `FERRUM_TRUSTED_PROXIES`
-/// (including the default empty list), the inbound XFF is attacker-controlled
-/// and is dropped — the same rule `client_ip::resolve_client_ip` applies when
-/// resolving `ctx.client_ip`. Forwarding it (`spoofed, peer`) would hand
-/// backends an attacker-seeded chain the gateway itself refused to trust.
+/// Consistency contract (issue #7547):
 ///
-/// Truth table (identical across H1/H2/H3 frontends, gRPC, and WebSocket):
+/// - **Untrusted peer:** if `peer_ip` is NOT in `FERRUM_TRUSTED_PROXIES`
+///   (including the default empty list), the inbound XFF is attacker-controlled
+///   and is dropped — the same rule `client_ip::resolve_client_ip_field_lines`
+///   applies when resolving `ctx.client_ip`.
+/// - **Trusted peer, agreeing chain:** when the materialized inbound chain is
+///   wire-forwardable and walking it under `trusted_proxies` produces
+///   `client_ip`, preserve the chain and append `peer_ip`.
+/// - **Trusted peer, fallback to peer (`client_ip == peer_ip`) with disagreeing
+///   chain:** e.g. a non-UTF-8 `X-Forwarded-For` field line was dropped during
+///   header materialization, or a configured `FERRUM_REAL_IP_HEADER` was
+///   rejected while an inbound XFF chain was present. Appending `peer_ip` to
+///   the remaining text would make downstream proxies resolve a different
+///   client than the gateway did, so the inbound chain is **replaced** with
+///   `peer_ip` alone.
+/// - **Trusted peer, distinct resolved client (`client_ip != peer_ip`) with
+///   disagreeing or absent chain:** e.g. `FERRUM_REAL_IP_HEADER` resolved the
+///   client while an inbound XFF chain carried a different rightmost untrusted
+///   address, or a non-UTF-8 line carried the real client after a comma. Seed
+///   `client_ip, peer_ip` (replacing the inbound chain if `client_ip` itself
+///   belongs to `trusted_proxies` or the inbound chain is not wire-forwardable)
+///   so a downstream trusted-proxy walk yields `client_ip`.
 ///
-/// | Deployment shape                   | inbound XFF | client vs peer | outbound XFF          |
-/// |------------------------------------|-------------|----------------|-----------------------|
-/// | no proxy in front                  | none        | equal          | `peer`                |
-/// | trusted LB sending XFF             | `…, client` | differ         | `…, client, peer`     |
-/// | trusted LB sending real-IP header  | none        | differ         | `client, peer`        |
-/// | real-IP header + passthrough XFF   | `…` (no client) | differ     | `…, client, peer`     |
-/// | untrusted peer (spoofed XFF)       | dropped     | equal          | `peer`                |
+/// Truth table (identical across H1/H2/H3 frontends, HBONE, gRPC, and WebSocket):
 ///
-/// When inbound XFF exists the resolved client is already in the chain, so
-/// only the peer is appended — never the resolved client (which would
-/// duplicate it; see issue #1571).
+/// | Deployment shape                               | inbound XFF        | client vs peer | outbound XFF             |
+/// |------------------------------------------------|--------------------|----------------|--------------------------|
+/// | no proxy in front                              | none               | equal          | `peer`                   |
+/// | trusted LB sending agreeing XFF                | `…, client`        | differ         | `…, client, peer`        |
+/// | trusted LB sending non-UTF-8 fallback XFF      | disagrees w/ peer  | equal          | `peer`                   |
+/// | trusted LB sending real-IP header (no XFF)     | none               | differ         | `client, peer`           |
+/// | real-IP header + disagreeing passthrough XFF   | `…` (other client) | differ         | `…, client, peer`        |
+/// | untrusted peer (spoofed XFF)                   | dropped            | equal          | `peer`                   |
 ///
 /// Uses pre-allocated buffers instead of `format!()` to avoid format
 /// machinery overhead.
@@ -5830,6 +5843,13 @@ pub(crate) fn build_xff_value(
     build_xff_value_cow(existing_xff, client_ip, peer_ip, trusted_proxies).into_owned()
 }
 
+fn canonical_ip_cow(raw: &str) -> Cow<'_, str> {
+    match raw.parse::<IpAddr>() {
+        Ok(ip) => Cow::Owned(crate::util::client_identity::canonical_ip_string(ip)),
+        Err(_) => Cow::Borrowed(raw),
+    }
+}
+
 pub(crate) fn build_xff_value_cow<'a>(
     existing_xff: Option<&str>,
     client_ip: &str,
@@ -5840,50 +5860,72 @@ pub(crate) fn build_xff_value_cow<'a>(
     // the configured trust set. An empty `FERRUM_TRUSTED_PROXIES` matches
     // no address, so the default edge deployment never forwards a
     // client-supplied chain.
-    let existing_xff =
-        existing_xff.filter(|_| forwarding_peer_is_trusted(peer_ip, trusted_proxies));
-    match existing_xff {
-        Some(xff) => {
-            // Real-IP-header deployments: a trusted proxy can resolve the
-            // client via `FERRUM_REAL_IP_HEADER` while ALSO forwarding an XFF
-            // chain that does not contain that client (e.g. a client-supplied
-            // chain it passed through verbatim). Resolution ignored the chain
-            // in favor of the real-IP header, so the authenticated client
-            // must be seeded before the peer or backends consuming XFF lose
-            // it entirely. When resolution walked the chain itself the client
-            // is already present and only the peer is appended.
-            let seed_client = client_ip != peer_ip && !xff_chain_contains(xff, client_ip);
-            let mut val =
-                String::with_capacity(xff.len() + 2 + client_ip.len() + 2 + peer_ip.len());
-            val.push_str(xff);
-            val.push_str(", ");
-            if seed_client {
-                val.push_str(client_ip);
+    let peer_addr = peer_ip
+        .parse::<IpAddr>()
+        .ok()
+        .filter(|ip| trusted_proxies.contains(ip));
+    let existing_xff = existing_xff
+        .filter(|xff| peer_addr.is_some() && headers_mod::is_wire_forwardable_header_value(xff));
+    let canonical_client = canonical_ip_cow(client_ip);
+    let canonical_peer = canonical_ip_cow(peer_ip);
+    match (existing_xff, peer_addr) {
+        (Some(xff), Some(peer_addr)) => {
+            let candidate_resolved = client_ip::resolve_client_ip_parsed(
+                peer_ip,
+                &peer_addr,
+                Some(xff),
+                trusted_proxies,
+            );
+            if candidate_resolved.as_str() == canonical_client.as_ref() {
+                let mut val = String::with_capacity(xff.len() + 2 + peer_ip.len());
+                val.push_str(xff);
                 val.push_str(", ");
+                val.push_str(peer_ip);
+                Cow::Owned(val)
+            } else if canonical_client.as_ref() == canonical_peer.as_ref() {
+                // Gateway fell back to the direct peer (e.g. non-UTF-8 XFF
+                // line dropped during header materialization, or a rejected
+                // FERRUM_REAL_IP_HEADER) while the surviving materialized
+                // chain would resolve to a different client. Replace with the
+                // direct peer so downstream walks match the gateway decision.
+                Cow::Borrowed(peer_ip)
+            } else {
+                let client_is_trusted = client_ip
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| trusted_proxies.contains(&ip));
+                if client_is_trusted {
+                    // Appending a trusted client_ip after an untrusted prefix
+                    // would let a downstream walk skip client_ip and pick the
+                    // untrusted prefix. Replace the inbound chain instead.
+                    let mut val = String::with_capacity(client_ip.len() + 2 + peer_ip.len());
+                    val.push_str(client_ip);
+                    val.push_str(", ");
+                    val.push_str(peer_ip);
+                    Cow::Owned(val)
+                } else {
+                    // Seed the resolved untrusted client immediately before the
+                    // trusted peer so a downstream right-to-left walk stops at
+                    // client_ip.
+                    let mut val =
+                        String::with_capacity(xff.len() + 2 + client_ip.len() + 2 + peer_ip.len());
+                    val.push_str(xff);
+                    val.push_str(", ");
+                    val.push_str(client_ip);
+                    val.push_str(", ");
+                    val.push_str(peer_ip);
+                    Cow::Owned(val)
+                }
             }
-            val.push_str(peer_ip);
-            Cow::Owned(val)
         }
-        None if client_ip != peer_ip => {
+        _ if canonical_client.as_ref() != canonical_peer.as_ref() => {
             let mut val = String::with_capacity(client_ip.len() + 2 + peer_ip.len());
             val.push_str(client_ip);
             val.push_str(", ");
             val.push_str(peer_ip);
             Cow::Owned(val)
         }
-        None => Cow::Borrowed(peer_ip),
+        _ => Cow::Borrowed(peer_ip),
     }
-}
-
-/// True when `chain` (a comma-separated XFF value) already lists `client_ip`.
-/// Compares both textually and by parsed `IpAddr` so canonicalization
-/// differences (case, IPv6 zero-compression) don't produce duplicates.
-fn xff_chain_contains(chain: &str, client_ip: &str) -> bool {
-    let client_addr: Option<IpAddr> = client_ip.parse().ok();
-    chain.split(',').any(|entry| {
-        let entry = entry.trim();
-        entry == client_ip || (client_addr.is_some() && entry.parse::<IpAddr>().ok() == client_addr)
-    })
 }
 
 /// RAII guard that decrements the per-IP concurrent request counter on drop.
@@ -38338,6 +38380,7 @@ async fn handle_proxy_request_inner(
         ctx.forwarding_peer_trusted =
             forwarding_peer_is_trusted(&socket_ip, &state.trusted_proxies);
         let socket_addr: Option<std::net::IpAddr> = socket_ip.parse().ok();
+        let mut strip_rejected_real_ip_header = false;
         if let Some(ref addr) = socket_addr {
             if let Some(forwarded_scheme) =
                 apply_trusted_forwarded_request_scheme(&mut ctx, addr, &state.trusted_proxies)
@@ -38345,9 +38388,9 @@ async fn handle_proxy_request_inner(
                 request_scheme = forwarded_scheme;
             }
             // Bound the immutable borrows of `ctx` (held by the field-line
-            // iterators) to this statement so the assignment below can take a
+            // iterators) to this statement so the assignments below can take a
             // mutable borrow.
-            let resolved = client_ip::resolve_forwarded_client_ip(
+            let resolution = client_ip::resolve_forwarded_client_ip_detailed(
                 &socket_ip,
                 addr,
                 state
@@ -38361,11 +38404,25 @@ async fn handle_proxy_request_inner(
                 ctx.header_field_lines("x-forwarded-for"),
                 &state.trusted_proxies,
             );
-            if let Some(resolved) = resolved {
+            if let Some(resolved) = resolution.client_ip {
                 ctx.client_ip = resolved;
             }
+            strip_rejected_real_ip_header =
+                resolution.real_ip_header_outcome == client_ip::RealIpHeaderOutcome::Rejected;
+        } else {
+            // Unparseable socket_ip: keep socket_ip and strip any configured
+            // real-IP header because no trust verdict can accept it.
+            strip_rejected_real_ip_header = true;
         }
-        // else: unparseable socket_ip, keep socket_ip (already set in ctx)
+        if strip_rejected_real_ip_header
+            && let Some(real_ip_name) = state.env_config.real_ip_header.as_deref()
+        {
+            ctx.remove_raw_header(real_ip_name);
+        }
+    } else if let Some(real_ip_name) = state.env_config.real_ip_header.as_deref() {
+        // No trusted proxies configured: any inbound copy of the configured
+        // authoritative real-IP header is untrusted and rejected (issue #7547).
+        ctx.remove_raw_header(real_ip_name);
     }
 
     // Per-IP concurrent request limiting. The guard auto-decrements on drop,
@@ -78901,6 +78958,25 @@ mod tests {
             ),
             "198.51.100.7, 10.0.0.7"
         );
+        // Trusted LB sending multi-hop XFF: when every hop after the client is
+        // trusted, the chain already resolves to the client — append only the
+        // immediate peer.
+        let multi_hop_trusted =
+            client_ip::TrustedProxies::parse_strict("10.0.0.7, 172.16.0.3", "test")
+                .expect("valid multi-hop trusted proxy list");
+        assert_eq!(
+            build_xff_value(
+                Some("198.51.100.7, 172.16.0.3"),
+                "198.51.100.7",
+                "10.0.0.7",
+                &multi_hop_trusted
+            ),
+            "198.51.100.7, 172.16.0.3, 10.0.0.7"
+        );
+        // When an intermediate hop after `client_ip` is NOT trusted (e.g.,
+        // `client_ip` came from FERRUM_REAL_IP_HEADER), the inbound chain
+        // alone would resolve to `172.16.0.3`, so `client_ip` MUST be seeded
+        // right before the trusted peer so downstream walks resolve it too.
         assert_eq!(
             build_xff_value(
                 Some("198.51.100.7, 172.16.0.3"),
@@ -78908,7 +78984,15 @@ mod tests {
                 "10.0.0.7",
                 &lb_trusted
             ),
-            "198.51.100.7, 172.16.0.3, 10.0.0.7"
+            "198.51.100.7, 172.16.0.3, 198.51.100.7, 10.0.0.7"
+        );
+        // Fallback to direct peer (e.g. non-UTF-8 trailing XFF line dropped
+        // during header materialization, or rejected FERRUM_REAL_IP_HEADER):
+        // the surviving chain disagrees with `peer_ip`, so replace it with
+        // `peer_ip` alone instead of forwarding a misleading client chain.
+        assert_eq!(
+            build_xff_value(Some("203.0.113.7"), "10.0.0.7", "10.0.0.7", &lb_trusted),
+            "10.0.0.7"
         );
 
         // Trusted LB sending only a real-IP header: no inbound chain but the

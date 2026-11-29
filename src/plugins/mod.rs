@@ -7706,6 +7706,25 @@ impl RequestContext {
         self.raw_headers = Some(Arc::new(headers));
     }
 
+    /// Remove every field line of `name` from the raw ingress header map (and
+    /// from the materialized map if already populated).
+    ///
+    /// Used at ingress to strip a rejected or untrusted configured
+    /// `FERRUM_REAL_IP_HEADER` before header materialization, passthrough, or
+    /// any backend builder can observe or forward it (issue #7547). No-op
+    /// without cloning when the header is absent.
+    pub fn remove_raw_header(&mut self, name: &str) {
+        if let Some(raw) = self.raw_headers.as_mut()
+            && raw.contains_key(name)
+        {
+            Arc::make_mut(raw).remove(name);
+        }
+        if self.headers_materialized {
+            self.headers
+                .retain(|key, _| !key.eq_ignore_ascii_case(name));
+        }
+    }
+
     /// Enter the request-header passthrough lane (issue #6671) instead of
     /// materializing `headers`. Call only for a routed request whose resolved
     /// plugin chain is empty; `authority` is the request URI authority used for
@@ -8014,12 +8033,14 @@ impl RequestContext {
             return;
         };
         self.headers.reserve(raw.keys_len());
+        let mut drop_x_real_ip = false;
+        let mut drop_forwarded = false;
         for (name, value) in raw.iter() {
+            // http::HeaderName stores names in lowercase already (HTTP/2+3
+            // spec), and hyper normalizes HTTP/1.1 header names to
+            // lowercase at parse time. No `to_lowercase()` needed.
+            let key = name.as_str();
             if let Ok(v) = std::str::from_utf8(value.as_bytes()) {
-                // http::HeaderName stores names in lowercase already (HTTP/2+3
-                // spec), and hyper normalizes HTTP/1.1 header names to
-                // lowercase at parse time. No `to_lowercase()` needed.
-                let key = name.as_str();
                 // Reserved gateway-asserted headers are never trusted from
                 // clients. The whole `x-consumer-*` namespace is dropped here
                 // at ingress, BEFORE any plugin runs, so only the gateway's
@@ -8037,7 +8058,22 @@ impl RequestContext {
                         existing.push_str(v);
                     })
                     .or_insert_with(|| v.to_owned());
+            } else if crate::proxy::headers::is_non_utf8_fail_closed_forwarding_header(key) {
+                // Issue #7547: never silently drop only a non-UTF-8 sibling
+                // line of X-Real-IP or Forwarded and leave surviving UTF-8
+                // lines standing alone. Drop the entire header fail-closed.
+                if key == "x-real-ip" {
+                    drop_x_real_ip = true;
+                } else if key == "forwarded" {
+                    drop_forwarded = true;
+                }
             }
+        }
+        if drop_x_real_ip {
+            self.headers.remove("x-real-ip");
+        }
+        if drop_forwarded {
+            self.headers.remove("forwarded");
         }
         crate::proxy::headers::canonicalize_request_header_map(&mut self.headers);
         // A passthrough request carries its Host backfill and re-asserted hop

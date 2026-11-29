@@ -3868,9 +3868,9 @@ async fn handle_h3_request(
             request_scheme = forwarded_scheme;
         }
         // Bound the immutable borrows of `ctx` (held by the field-line
-        // iterators) to this statement so the assignment below can take a
+        // iterators) to this statement so the assignments below can take a
         // mutable borrow.
-        let resolved = crate::proxy::client_ip::resolve_forwarded_client_ip(
+        let resolution = crate::proxy::client_ip::resolve_forwarded_client_ip_detailed(
             socket_ip,
             &socket_addr,
             state
@@ -3883,9 +3883,20 @@ async fn handle_h3_request(
                 .flatten(),
             ctx.header_field_lines("x-forwarded-for"),
             &state.trusted_proxies,
-        )
-        .unwrap_or_else(|| socket_ip.to_string());
-        ctx.client_ip = resolved;
+        );
+        ctx.client_ip = resolution
+            .client_ip
+            .unwrap_or_else(|| socket_ip.to_string());
+        if resolution.real_ip_header_outcome
+            == crate::proxy::client_ip::RealIpHeaderOutcome::Rejected
+            && let Some(real_ip_name) = state.env_config.real_ip_header.as_deref()
+        {
+            ctx.remove_raw_header(real_ip_name);
+        }
+    } else if let Some(real_ip_name) = state.env_config.real_ip_header.as_deref() {
+        // No trusted proxies configured: strip any inbound copy of the
+        // configured authoritative real-IP header (issue #7547).
+        ctx.remove_raw_header(real_ip_name);
     }
 
     // Per-IP concurrent request limiting (same as HTTP/1.1 and HTTP/2 paths).
@@ -22993,6 +23004,28 @@ mod build_h3_backend_headers_tests {
             header_value(&out, "x-forwarded-for").map(|v| v.as_bytes()),
             Some(&b"203.0.113.9, 10.0.0.7"[..]),
             "generated chain must carry the resolved real client before the peer"
+        );
+
+        // Trusted peer fell back to its own address (e.g. non-UTF-8 trailing
+        // XFF line dropped during header materialization): replace the
+        // surviving inbound chain with the peer alone so downstream walks
+        // agree with the gateway's decision (issue #7547).
+        let mut fallback_headers = HashMap::new();
+        fallback_headers.insert("x-forwarded-for".to_string(), "203.0.113.7".to_string());
+        let out = build_h3_backend_headers(
+            &proxy,
+            None,
+            &fallback_headers,
+            "10.0.0.7", // gateway fell back to peer
+            "10.0.0.7", // immediate QUIC peer (trusted LB)
+            &trusted_state,
+            true,
+            false,
+        );
+        assert_eq!(
+            header_value(&out, "x-forwarded-for").map(|v| v.as_bytes()),
+            Some(&b"10.0.0.7"[..]),
+            "fallback to peer must replace a disagreeing inbound XFF chain on native H3"
         );
 
         // Direct client (no proxy in front): client == peer, single entry.

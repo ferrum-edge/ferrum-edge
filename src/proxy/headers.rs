@@ -383,10 +383,64 @@ pub fn is_proxy_owned_forwarding_header(name: &str, add_forwarded_header: bool) 
 /// inbound value from an untrusted socket would let a client assert an
 /// arbitrary address to any backend that treats `X-Real-IP` as authoritative.
 /// Trusted peers keep the header so an overwrite-only proxy assertion still
-/// reaches the origin.
+/// reaches the origin, except when the header was rejected as the configured
+/// `FERRUM_REAL_IP_HEADER` or carried a non-UTF-8 field line (see
+/// [`is_non_utf8_fail_closed_forwarding_header`]).
+///
+/// # Forwarded-client consistency contract (issue #7547)
+///
+/// Every outbound protocol path (HTTP/1.1, HTTP/2, HTTP/3, gRPC, WebSocket
+/// upgrade, and HBONE) must forward client-address metadata that agrees with
+/// the gateway's own ingress decision (`RequestContext::client_ip`):
+///
+/// - **`X-Forwarded-For` (`crate::proxy::build_xff_value`):** when the direct
+///   peer is trusted and an inbound chain is materialized, the gateway checks
+///   what a right-to-left trusted-proxy walk of that chain resolves to. If the
+///   materialized chain disagrees with `client_ip` (for example, a non-UTF-8
+///   field line was dropped during header materialization so the gateway fell
+///   back to the direct peer, or a configured `FERRUM_REAL_IP_HEADER` was
+///   rejected or resolved a different address), the gateway never appends the
+///   peer to the misleading chain: on fallback to the peer it replaces the
+///   chain with the direct peer alone, and on a distinct resolved client it
+///   seeds (or replaces with) `client_ip, peer_ip` so a downstream
+///   trusted-proxy walk yields the exact same client the gateway resolved.
+/// - **`FERRUM_REAL_IP_HEADER`:** whenever the configured authoritative header
+///   is rejected (untrusted peer, empty trust list, duplicate field lines,
+///   non-UTF-8 bytes, comma list, or unparseable value), it is removed before
+///   header materialization and forwarding.
+/// - **`X-Real-IP` and `Forwarded`:** if any raw field line of `X-Real-IP` or
+///   `Forwarded` is not valid UTF-8, header materialization omits every field
+///   line for that header instead of silently dropping only the non-UTF-8 line
+///   and forwarding surviving UTF-8 siblings. When `FERRUM_ADD_FORWARDED_HEADER`
+///   is enabled, all inbound `Forwarded` lines are discarded and replaced with
+///   the gateway-owned `for=<client_ip>` element.
 #[inline]
 pub fn is_untrusted_real_ip_header(name: &str, peer_trusted: bool) -> bool {
     !peer_trusted && name.eq_ignore_ascii_case("x-real-ip")
+}
+
+/// True for forwarded-client headers whose entire field set must be omitted
+/// during materialization if any raw field line is not valid UTF-8.
+///
+/// Silently dropping only a non-UTF-8 sibling line of `X-Real-IP` or
+/// `Forwarded` would turn a multi-line or malformed header into a clean single
+/// UTF-8 line that contradicts the gateway's own resolution. `X-Forwarded-For`
+/// is reconciled by `crate::proxy::build_xff_value` against the resolved
+/// client IP instead, so valid prefix/suffix handling stays exact.
+#[inline]
+pub fn is_non_utf8_fail_closed_forwarding_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("x-real-ip") || name.eq_ignore_ascii_case("forwarded")
+}
+
+/// True when `value` is non-blank and every byte is accepted by
+/// `http::HeaderValue::from_str` (HTAB, SP..=`~`, or obs-text `0x80..=0xFF`,
+/// with no CTLs or DEL `0x7F`).
+#[inline]
+pub fn is_wire_forwardable_header_value(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7f))
 }
 
 /// Whether client `Host` / authority should survive secondary-request filtering.

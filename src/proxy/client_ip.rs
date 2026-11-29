@@ -471,6 +471,77 @@ fn parse_single_real_ip_value(value: &str) -> Option<IpAddr> {
         .or_else(|| value.parse::<std::net::SocketAddr>().ok().map(|a| a.ip()))
 }
 
+/// Detailed outcome of [`resolve_forwarded_client_ip_detailed`].
+///
+/// Carries both the resolved client IP override (if any) and the
+/// [`RealIpHeaderOutcome`] for the configured `FERRUM_REAL_IP_HEADER` so
+/// ingress can strip a rejected authoritative header before forwarding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedClientIpResolution {
+    /// Resolved forwarded client IP when it differs from `socket_ip`, or `None`
+    /// when the direct socket IP stands.
+    pub client_ip: Option<String>,
+    /// Outcome of evaluating the configured `FERRUM_REAL_IP_HEADER` field lines.
+    pub real_ip_header_outcome: RealIpHeaderOutcome,
+}
+
+/// Resolve client IP from the request's forwarded metadata, also returning the
+/// [`RealIpHeaderOutcome`] for the configured real-IP header.
+pub fn resolve_forwarded_client_ip_detailed<'a, 'b>(
+    socket_ip: &str,
+    socket_addr: &IpAddr,
+    real_ip_field_lines: impl IntoIterator<Item = &'a [u8]>,
+    xff_field_lines: impl IntoIterator<Item = &'b [u8]>,
+    trusted_proxies: &TrustedProxies,
+) -> ForwardedClientIpResolution {
+    let mut real_ip_field_lines = real_ip_field_lines.into_iter().peekable();
+    if trusted_proxies.is_empty() {
+        let real_ip_header_outcome = if real_ip_field_lines.peek().is_some() {
+            RealIpHeaderOutcome::Rejected
+        } else {
+            RealIpHeaderOutcome::Absent
+        };
+        return ForwardedClientIpResolution {
+            client_ip: None,
+            real_ip_header_outcome,
+        };
+    }
+
+    let real_ip_header_outcome = resolve_real_ip_header_field_lines(
+        socket_ip,
+        socket_addr,
+        real_ip_field_lines,
+        trusted_proxies,
+    );
+    match &real_ip_header_outcome {
+        RealIpHeaderOutcome::Accepted(ip) => {
+            return ForwardedClientIpResolution {
+                client_ip: Some(ip.clone()),
+                real_ip_header_outcome,
+            };
+        }
+        RealIpHeaderOutcome::Rejected => {
+            return ForwardedClientIpResolution {
+                client_ip: None,
+                real_ip_header_outcome,
+            };
+        }
+        RealIpHeaderOutcome::Absent => {}
+    }
+
+    let resolved =
+        resolve_client_ip_field_lines(socket_ip, socket_addr, xff_field_lines, trusted_proxies);
+    let client_ip = if resolved == socket_ip {
+        None
+    } else {
+        Some(resolved)
+    };
+    ForwardedClientIpResolution {
+        client_ip,
+        real_ip_header_outcome,
+    }
+}
+
 /// Resolve client IP from the request's forwarded metadata.
 ///
 /// `real_ip_field_lines` yields every field-line of the configured real-IP
@@ -492,26 +563,12 @@ pub fn resolve_forwarded_client_ip<'a, 'b>(
     xff_field_lines: impl IntoIterator<Item = &'b [u8]>,
     trusted_proxies: &TrustedProxies,
 ) -> Option<String> {
-    if trusted_proxies.is_empty() {
-        return None;
-    }
-
-    match resolve_real_ip_header_field_lines(
+    resolve_forwarded_client_ip_detailed(
         socket_ip,
         socket_addr,
         real_ip_field_lines,
+        xff_field_lines,
         trusted_proxies,
-    ) {
-        RealIpHeaderOutcome::Accepted(ip) => return Some(ip),
-        RealIpHeaderOutcome::Rejected => return None,
-        RealIpHeaderOutcome::Absent => {}
-    }
-
-    let resolved =
-        resolve_client_ip_field_lines(socket_ip, socket_addr, xff_field_lines, trusted_proxies);
-    if resolved == socket_ip {
-        None
-    } else {
-        Some(resolved)
-    }
+    )
+    .client_ip
 }

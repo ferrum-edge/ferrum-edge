@@ -224,6 +224,11 @@ The client IP resolution follows these security principles:
 
 7. **Secondary requests honor the same verdict**: the peer-trust decision is latched once per request at ingress and reused by every outbound boundary, primary and secondary alike. A client-supplied `X-Real-IP` from an untrusted peer is stripped from the primary backend request *and* from the requests `request_mirror` and `load_testing` build, so a shadow target or a synthetic replay can never be told a source address the real backend refused. A trusted peer's assertion still reaches both. The reserved gateway-assertion family (`x-consumer-username`, `x-consumer-custom-id`, `x-geo-country`, `x-path-param-*`) is never accepted from client input at all, on any boundary.
 
+8. **Outbound forwarded headers always agree with the gateway's resolved client**: across HTTP/1.1, HTTP/2, HTTP/3, gRPC, WebSocket upgrade, and HBONE dispatch, the gateway never forwards a half-dropped or contradictory client chain:
+   - Before appending the trusted peer to an inbound `X-Forwarded-For` chain, Ferrum checks that a right-to-left trusted-proxy walk of the materialized chain yields the exact client IP Ferrum resolved. If the gateway fell back to the direct peer (for example, because a trailing or middle `X-Forwarded-For` field-line was not valid UTF-8 and was omitted during materialization, or because `FERRUM_REAL_IP_HEADER` was rejected while an inbound `X-Forwarded-For` chain was present), Ferrum **replaces** the inbound chain with the direct peer alone rather than appending to the surviving prefix. If the gateway resolved a different client IP than the inbound chain yields (for example, via `FERRUM_REAL_IP_HEADER` or a raw non-UTF-8 line carrying the client after a comma), Ferrum seeds `client, peer` (or replaces the chain with `client, peer` if `client` itself is inside `FERRUM_TRUSTED_PROXIES` or the inbound value is not wire-forwardable) so any downstream trusted-proxy walk (such as Ferrum Alloy) resolves the same client.
+   - Whenever a configured `FERRUM_REAL_IP_HEADER` is rejected (untrusted peer, empty trust list, duplicate lines, non-UTF-8 bytes, comma list, or unparseable value), Ferrum strips that header before forwarding.
+   - If any raw field-line of `X-Real-IP` or `Forwarded` is not valid UTF-8, Ferrum omits the entire header during materialization instead of dropping only the non-UTF-8 line and forwarding surviving UTF-8 siblings. When `FERRUM_ADD_FORWARDED_HEADER` is enabled, inbound `Forwarded` lines are discarded and replaced with a single gateway-owned `for=<client_ip>` element.
+
 ### Attack Scenarios Handled
 
 | Scenario | Behavior |
@@ -238,7 +243,9 @@ The client IP resolution follows these security principles:
 | All XFF entries are trusted proxy IPs | Falls back to socket IP |
 | XFF contains unparseable garbage entries | Walk stops at the first unparseable entry left of the trusted suffix; socket IP used |
 | XFF field-line carries `obs-text` alongside the address the proxy appended | Field-line preserved byte for byte; the appended address is resolved |
-| Repeated XFF field-lines, one of them not representable as text | All lines walked as one chain in wire order; only the rightmost hop decides |
+| Repeated XFF field-lines, one of them not representable as text | All lines walked as one chain in wire order; only the rightmost hop decides. If a non-UTF-8 line causes fallback to the socket address, outbound `X-Forwarded-For` is replaced with the socket peer alone so downstream proxies resolve the same client |
+| Trusted proxy sends a rejected `FERRUM_REAL_IP_HEADER` (duplicate, non-UTF-8, malformed) alongside `X-Forwarded-For` | Configured real-IP header is stripped, gateway falls back to socket IP, and outbound `X-Forwarded-For` is replaced with the socket peer alone |
+| Trusted proxy sends `X-Real-IP` or `Forwarded` with a non-UTF-8 sibling line | Entire header is omitted fail-closed rather than forwarding only the UTF-8 sibling line |
 | Trusted proxy overwrites XFP with one `http` or `https` value | Value becomes the original request scheme |
 | Trusted proxies append aligned XFF `client, proxy` and XFP `http, https` | Original scheme resolves to `http` at the client boundary |
 | Appended XFP is malformed or does not align with XFF | Forwarded scheme ignored; accepted frontend transport scheme retained |
@@ -366,7 +373,8 @@ The gateway always sets the `X-Forwarded-For` header when proxying to backends. 
 | Deployment shape | Inbound XFF | Outbound XFF |
 |---|---|---|
 | No proxy in front | — | `client-peer` |
-| Trusted LB forwarding XFF | `…, client` | `…, client, lb-peer` |
+| Trusted LB forwarding agreeing XFF | `…, client` | `…, client, lb-peer` |
+| Trusted LB fallback (e.g. non-UTF-8 XFF line or rejected `FERRUM_REAL_IP_HEADER`) | inconsistent with peer | `lb-peer` |
 | Trusted LB sending only a real-IP header | — | `resolved-client, lb-peer` |
 | Untrusted peer (headers ignored) | any | `peer` |
 
