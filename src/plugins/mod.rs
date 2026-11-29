@@ -7068,9 +7068,18 @@ impl RequestContext {
     }
 
     /// Record the configured `FERRUM_REAL_IP_HEADER` name (already lowercase)
-    /// so late request-trailer boundaries strip it on every protocol path.
+    /// so late request-trailer boundaries strip it on every protocol path, and
+    /// immediately scrub any non-exact backend-equivalent aliases (such as
+    /// underscore spellings) from raw/materialized headers so an alias-only
+    /// request cannot slip past ingress or passthrough (issue #7547).
     pub fn set_configured_real_ip_header(&mut self, name: &str) {
+        self.remove_raw_header_backend_equivalent_aliases(name);
         self.configured_real_ip_header = Some(name.to_ascii_lowercase());
+    }
+
+    /// Lowercase configured `FERRUM_REAL_IP_HEADER` name, if any.
+    pub fn configured_real_ip_header(&self) -> Option<&str> {
+        self.configured_real_ip_header.as_deref()
     }
 
     /// Record that ingress rejected the configured `FERRUM_REAL_IP_HEADER`
@@ -7086,6 +7095,25 @@ impl RequestContext {
     /// it for this request.
     pub fn rejected_real_ip_header(&self) -> Option<&str> {
         self.rejected_real_ip_header.as_deref()
+    }
+
+    /// True when `name` must be stripped on outbound primary/secondary header
+    /// boundaries because it is either a rejected `FERRUM_REAL_IP_HEADER` (exact
+    /// or backend-equivalent alias) or a non-exact backend-equivalent alias
+    /// (e.g. underscore spelling) of the configured `FERRUM_REAL_IP_HEADER`.
+    pub fn should_strip_configured_real_ip_header(&self, name: &str) -> bool {
+        if let Some(rejected) = self.rejected_real_ip_header.as_deref()
+            && crate::proxy::headers::field_names_equivalent_for_backends(name, rejected)
+        {
+            return true;
+        }
+        if let Some(configured) = self.configured_real_ip_header.as_deref()
+            && crate::proxy::headers::field_names_equivalent_for_backends(name, configured)
+            && !name.eq_ignore_ascii_case(configured)
+        {
+            return true;
+        }
+        false
     }
 
     /// Shared handle to the route's request-trailer strip list, for the late
@@ -7797,6 +7825,36 @@ impl RequestContext {
         if self.headers_materialized {
             self.headers.retain(|key, _| {
                 !crate::proxy::headers::field_names_equivalent_for_backends(key, name)
+            });
+        }
+    }
+
+    /// Remove only non-exact backend-equivalent aliases of `name` (for example
+    /// `cf_connecting_ip` when `name` is `cf-connecting-ip`), leaving the exact
+    /// HTTP field name intact so ingress can still inspect it. No-op without
+    /// cloning when no alias is present.
+    pub fn remove_raw_header_backend_equivalent_aliases(&mut self, name: &str) {
+        if let Some(raw) = self.raw_headers.as_mut() {
+            let alias_keys: Vec<http::HeaderName> = raw
+                .keys()
+                .filter(|key| {
+                    let key_str = key.as_str();
+                    crate::proxy::headers::field_names_equivalent_for_backends(key_str, name)
+                        && !key_str.eq_ignore_ascii_case(name)
+                })
+                .cloned()
+                .collect();
+            if !alias_keys.is_empty() {
+                let raw_mut = Arc::make_mut(raw);
+                for key in alias_keys {
+                    raw_mut.remove(key);
+                }
+            }
+        }
+        if self.headers_materialized {
+            self.headers.retain(|key, _| {
+                !crate::proxy::headers::field_names_equivalent_for_backends(key, name)
+                    || key.eq_ignore_ascii_case(name)
             });
         }
     }

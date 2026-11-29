@@ -73,7 +73,9 @@ fn simulate_ingress(
         } else {
             true
         };
-        if strip_rejected_real_ip_header && let Some(name) = real_ip_header {
+        if (strip_rejected_real_ip_header || !ctx.forwarding_peer_trusted)
+            && let Some(name) = real_ip_header
+        {
             ctx.mark_rejected_real_ip_header(name);
         }
     } else if let Some(name) = real_ip_header {
@@ -647,25 +649,87 @@ fn wire_forwardable_header_value_rejects_blank_and_control_bytes() {
 
 #[test]
 fn rejected_real_ip_header_scrubs_backend_equivalent_aliases_from_raw_headers() {
-    let raw_headers = header_map_from_lines(&[
-        ("cf-connecting-ip", b"203.0.113.7, 198.51.100.1"),
+    let trusted_proxies = trusted();
+
+    // 1. Alias-only request from an UNTRUSTED peer (exact header absent):
+    //    ingress marks the configured real-IP header rejected and scrubs the
+    //    underscore alias from raw/passthrough, materialized, and assertion
+    //    refresh boundaries.
+    let untrusted_raw =
+        header_map_from_lines(&[("cf_connecting_ip", b"198.51.100.9"), ("x-keep", b"ok")]);
+    let untrusted_ctx = simulate_ingress(
+        UNTRUSTED_PEER,
+        untrusted_raw,
+        &trusted_proxies,
+        Some("cf-connecting-ip"),
+    );
+    assert_eq!(untrusted_ctx.client_ip, UNTRUSTED_PEER);
+    assert_eq!(
+        untrusted_ctx.rejected_real_ip_header(),
+        Some("cf-connecting-ip")
+    );
+    assert!(untrusted_ctx.raw_header_get("cf_connecting_ip").is_none());
+    assert!(!untrusted_ctx.headers.contains_key("cf_connecting_ip"));
+    assert_eq!(
+        untrusted_ctx.headers.get("x-keep").map(String::as_str),
+        Some("ok")
+    );
+    assert!(untrusted_ctx.should_strip_configured_real_ip_header("cf-connecting-ip"));
+    assert!(untrusted_ctx.should_strip_configured_real_ip_header("cf_connecting_ip"));
+
+    // 2. Alias-only request from a TRUSTED peer (exact header absent -> resolver
+    //    returns Absent, NOT Rejected): ingress still scrubs `cf_connecting_ip`
+    //    from raw/passthrough & materialized headers and seals aliases against
+    //    reintroduction while allowing the exact name if present on a trusted peer.
+    let trusted_alias_only =
+        header_map_from_lines(&[("cf_connecting_ip", b"198.51.100.9"), ("x-keep", b"ok")]);
+    let trusted_ctx = simulate_ingress(
+        TRUSTED_PEER,
+        trusted_alias_only,
+        &trusted_proxies,
+        Some("cf-connecting-ip"),
+    );
+    assert_eq!(trusted_ctx.client_ip, TRUSTED_PEER);
+    assert!(trusted_ctx.rejected_real_ip_header().is_none());
+    assert!(trusted_ctx.raw_header_get("cf_connecting_ip").is_none());
+    assert!(!trusted_ctx.headers.contains_key("cf_connecting_ip"));
+    assert!(trusted_ctx.should_strip_configured_real_ip_header("cf_connecting_ip"));
+    assert!(!trusted_ctx.should_strip_configured_real_ip_header("cf-connecting-ip"));
+    let mut outbound = HashMap::from([
+        ("cf_connecting_ip".to_string(), "198.51.100.9".to_string()),
+        ("x-keep".to_string(), "ok".to_string()),
+    ]);
+    refresh_backend_gateway_assertion_headers(&trusted_ctx, &mut outbound);
+    assert!(!outbound.contains_key("cf_connecting_ip"));
+    assert_eq!(outbound.get("x-keep").map(String::as_str), Some("ok"));
+
+    // 3. Trusted peer sending BOTH a valid exact header and a competing alias:
+    //    exact header is accepted, alias is stripped before materialization.
+    let trusted_both = header_map_from_lines(&[
+        ("cf-connecting-ip", b"203.0.113.7"),
         ("cf_connecting_ip", b"198.51.100.9"),
         ("x-keep", b"ok"),
     ]);
-    let mut ctx = RequestContext::new(TRUSTED_PEER.to_string(), "GET".to_string(), "/".to_string());
-    ctx.set_raw_headers(raw_headers);
-    ctx.mark_rejected_real_ip_header("cf-connecting-ip");
-
-    // Raw map (read by request-header passthrough) must have dropped BOTH
-    // exact and CGI-underscore spellings before materialization ever runs.
-    assert!(ctx.raw_header_get("cf-connecting-ip").is_none());
-    assert!(ctx.raw_header_get("cf_connecting_ip").is_none());
-    assert_eq!(ctx.raw_header_get("x-keep"), Some("ok"));
-
-    ctx.materialize_headers();
-    assert!(!ctx.headers.contains_key("cf-connecting-ip"));
-    assert!(!ctx.headers.contains_key("cf_connecting_ip"));
-    assert_eq!(ctx.headers.get("x-keep").map(String::as_str), Some("ok"));
+    let accepted_ctx = simulate_ingress(
+        TRUSTED_PEER,
+        trusted_both,
+        &trusted_proxies,
+        Some("cf-connecting-ip"),
+    );
+    assert_eq!(accepted_ctx.client_ip, "203.0.113.7");
+    assert_eq!(
+        accepted_ctx.raw_header_get("cf-connecting-ip"),
+        Some("203.0.113.7")
+    );
+    assert!(accepted_ctx.raw_header_get("cf_connecting_ip").is_none());
+    assert_eq!(
+        accepted_ctx
+            .headers
+            .get("cf-connecting-ip")
+            .map(String::as_str),
+        Some("203.0.113.7")
+    );
+    assert!(!accepted_ctx.headers.contains_key("cf_connecting_ip"));
 }
 
 #[test]

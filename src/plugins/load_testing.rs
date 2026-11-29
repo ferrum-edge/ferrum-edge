@@ -1269,10 +1269,8 @@ impl Plugin for LoadTesting {
         // reads.
         let mut synthetic_headers =
             filter_outbound_headers(&ctx.headers, ctx.forwarding_peer_trusted);
-        if let Some(rejected_real_ip) = ctx.rejected_real_ip_header() {
-            synthetic_headers.retain(|(name, _)| {
-                !crate::proxy::headers::field_names_equivalent_for_backends(name, rejected_real_ip)
-            });
+        if ctx.configured_real_ip_header().is_some() || ctx.rejected_real_ip_header().is_some() {
+            synthetic_headers.retain(|(name, _)| !ctx.should_strip_configured_real_ip_header(name));
         }
         // Synthetic and fan-out requests carry the triggering request's gateway
         // hop count through the shared plugin-call helper instead of the copied

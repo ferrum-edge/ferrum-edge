@@ -2631,4 +2631,19 @@ mod tests {
         assert_eq!(value_for(&out, "x-geo-country"), Some("SE"));
         assert_eq!(value_for(&out, "x-trace-id"), Some("keepme"));
     }
+
+    #[test]
+    fn h3_websocket_collector_preserves_valid_forwarded_when_generation_is_disabled() {
+        let headers = make_headers(&[
+            ("forwarded", "for=198.51.100.88;proto=https"),
+            ("x-trace-id", "keepme"),
+        ]);
+        let out = collect_forwardable_h3_headers(&headers, false);
+        assert_eq!(
+            value_for(&out, "forwarded"),
+            Some("for=198.51.100.88;proto=https"),
+            "H3 WebSocket preserves valid UTF-8 Forwarded when generation is disabled"
+        );
+        assert_eq!(value_for(&out, "x-trace-id"), Some("keepme"));
+    }
 }

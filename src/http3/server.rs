@@ -3890,8 +3890,9 @@ async fn handle_h3_request(
         ctx.client_ip = resolution
             .client_ip
             .unwrap_or_else(|| socket_ip.to_string());
-        if resolution.real_ip_header_outcome
+        if (resolution.real_ip_header_outcome
             == crate::proxy::client_ip::RealIpHeaderOutcome::Rejected
+            || !ctx.forwarding_peer_trusted)
             && let Some(real_ip_name) = state.env_config.real_ip_header.as_deref()
         {
             ctx.mark_rejected_real_ip_header(real_ip_name);

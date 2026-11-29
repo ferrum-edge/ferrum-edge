@@ -5820,9 +5820,10 @@ pub(crate) fn forwarding_peer_is_trusted(
 ///   address, or a non-UTF-8 line carried the real client after a comma. Seed
 ///   `client_ip, peer_ip` (replacing the inbound chain if `client_ip` itself
 ///   belongs to `trusted_proxies` or the inbound chain is not wire-forwardable)
-///   so a downstream trusted-proxy walk sharing `FERRUM_TRUSTED_PROXIES` yields
-///   `client_ip` whenever `client_ip` is outside `FERRUM_TRUSTED_PROXIES`, and
-///   sees only trusted hops (failing closed to its own peer) otherwise. Enable
+///   so a downstream proxy that trusts Ferrum's egress address and shares
+///   `FERRUM_TRUSTED_PROXIES` yields `client_ip` whenever `client_ip` is
+///   outside `FERRUM_TRUSTED_PROXIES`, and sees only trusted hops (failing
+///   closed to its own peer) otherwise. Enable
 ///   `FERRUM_ADD_FORWARDED_HEADER=true` when a downstream needs a trusted-hop
 ///   `client_ip` verbatim across shared trust lists.
 ///
@@ -7086,6 +7087,7 @@ struct SealedBackendForwardingHeaders {
     forwarded: Option<String>,
     add_forwarded_header: bool,
     peer_trusted: bool,
+    configured_real_ip: Option<String>,
     rejected_real_ip: Option<String>,
 }
 
@@ -7094,6 +7096,7 @@ impl SealedBackendForwardingHeaders {
         headers: &HashMap<String, String>,
         peer_trusted: bool,
         add_forwarded_header: bool,
+        configured_real_ip: Option<&str>,
         rejected_real_ip: Option<&str>,
     ) -> Self {
         Self {
@@ -7105,6 +7108,7 @@ impl SealedBackendForwardingHeaders {
                 .flatten(),
             add_forwarded_header,
             peer_trusted,
+            configured_real_ip: configured_real_ip.map(str::to_owned),
             rejected_real_ip: rejected_real_ip.map(str::to_owned),
         }
     }
@@ -7118,6 +7122,10 @@ impl SealedBackendForwardingHeaders {
                 && (self.peer_trusted || !name.eq_ignore_ascii_case("x-real-ip"))
                 && self.rejected_real_ip.as_deref().is_none_or(|rejected| {
                     !headers_mod::field_names_equivalent_for_backends(name, rejected)
+                })
+                && self.configured_real_ip.as_deref().is_none_or(|configured| {
+                    !headers_mod::field_names_equivalent_for_backends(name, configured)
+                        || name.eq_ignore_ascii_case(configured)
                 })
         });
         if let Some(xff) = &self.xff {
@@ -19490,10 +19498,8 @@ pub fn refresh_backend_gateway_assertion_headers(
     headers: &mut HashMap<String, String>,
 ) {
     headers_mod::canonicalize_request_header_map(headers);
-    if let Some(rejected_real_ip) = ctx.rejected_real_ip_header() {
-        headers.retain(|name, _| {
-            !headers_mod::field_names_equivalent_for_backends(name, rejected_real_ip)
-        });
+    if ctx.configured_real_ip_header().is_some() || ctx.rejected_real_ip_header().is_some() {
+        headers.retain(|name, _| !ctx.should_strip_configured_real_ip_header(name));
     }
     hop_limit::reassert_outbound_proxy_hops_in_map(
         hop_limit::effective_outbound_proxy_hops(ctx),
@@ -38507,7 +38513,7 @@ async fn handle_proxy_request_inner(
             // real-IP header because no trust verdict can accept it.
             true
         };
-        if strip_rejected_real_ip_header
+        if (strip_rejected_real_ip_header || !ctx.forwarding_peer_trusted)
             && let Some(real_ip_name) = state.env_config.real_ip_header.as_deref()
         {
             ctx.mark_rejected_real_ip_header(real_ip_name);
@@ -42934,6 +42940,7 @@ async fn handle_proxy_request_inner(
     //     gRPC-Web, including request-body representations finalized by policy.
     if grpc_uses_native_dispatch {
         let sealed_grpc_forwarding = {
+            let configured_real_ip = ctx.configured_real_ip_header().map(str::to_owned);
             let rejected_real_ip = ctx.rejected_real_ip_header().map(str::to_owned);
             let peer_trusted = ctx.forwarding_peer_trusted;
             let grpc_proxy_headers = owned_proxy_headers.as_mut().unwrap_or(&mut ctx.headers);
@@ -42949,6 +42956,7 @@ async fn handle_proxy_request_inner(
                 grpc_proxy_headers,
                 peer_trusted,
                 state.add_forwarded_header,
+                configured_real_ip.as_deref(),
                 rejected_real_ip.as_deref(),
             )
         };
@@ -79193,6 +79201,7 @@ mod tests {
             &headers,
             false,
             true,
+            Some("cf-connecting-ip"),
             Some("cf-connecting-ip"),
         );
         assert_eq!(
