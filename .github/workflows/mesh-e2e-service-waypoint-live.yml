@@ -7,20 +7,12 @@ name: Mesh E2E ServiceWaypoint Live Datapath
 # native Sidecar backends, a cross-namespace destination and an HBONE client
 # (tests/k8s/mesh_e2e_service_waypoint/).
 #
-# `Mesh E2E ServiceWaypoint Live` is an OPTIONAL always-reporting aggregate: it
-# is not branch-protection-required and not in
-# .github/required-publication-checks.json. The `changes` job follows the same
-# trusted-base relevance shape the required live suites use, with the
-# suite/slug/display substitutions, `persist-credentials: false`, and a
-# temporary bootstrap handshake until the classifier suite reaches `main`.
-#
-# Adoption window: until ServiceWaypoint L7 termination ships (#7500/#7501)
-# the control plane reports VirtualService mesh_http_routes =
-# sidecar_and_node_waypoint. The live job sets FERRUM_SWP_E2E_ALLOW_L7_ABSENT=1
-# so run.sh records every L7 row as an explicit `skip` ("ServiceWaypoint L7 not
-# present") while still requiring the bound-Service projection row, and the
-# gate reports that state as a warning in its summary. The gate-on follow-up
-# removes the flag, after which an absent L7 build fails the suite.
+# `Mesh E2E ServiceWaypoint Live` is an always-reporting aggregate gate. The
+# `changes` job follows the same trusted-base relevance shape the required live
+# suites use, with the suite/slug/display substitutions and
+# `persist-credentials: false` (until promoted into the policy-frozen required
+# live suite set). ServiceWaypoint L7 termination and GAMMA Service-parent
+# routing are required on every relevant run; an absent L7 build fails closed.
 
 on:
   workflow_dispatch:
@@ -77,9 +69,9 @@ jobs:
       #
       # This block is the shape .github/scripts/verify_cross_build_policy.py
       # freezes for the required live suites (live_suite_relevance_errors),
-      # apart from the suite/slug/display substitutions, the checkout's
-      # `persist-credentials: false`, and the temporary bootstrap handshake.
-      # This optional workflow is not in LIVE_SUITE_RELEVANCE_CONTRACTS yet.
+      # apart from the suite/slug/display substitutions and the checkout's
+      # `persist-credentials: false` (until promoted into
+      # LIVE_SUITE_RELEVANCE_CONTRACTS).
       - name: Check for mesh-e2e-service-waypoint changes
         id: filter
         env:
@@ -210,32 +202,6 @@ jobs:
           # and no implicit path entry, so nothing the pull request committed
           # can be imported by the trusted filter.
           python3 -I "$trusted_filter" --self-test
-          # Bootstrap handshake for issue #7503. ONE-WAY and temporary: this
-          # workflow and the `mesh-e2e-service-waypoint` suite in the trusted
-          # classifier land in the same pull request, so while that pull
-          # request is open the TRUSTED copy extracted above predates the suite
-          # name and argparse rejects it. Probe the trusted copy with the suite
-          # name and force the suite to RUN only on argparse's exact
-          # invalid-choice refusal for that name. (The extracted file's own
-          # name contains the suite name, so the usage text cannot be used.)
-          # The verdict never comes from the pull request's checkout, and every
-          # other failure below still fails the job closed. Delete this block
-          # once the suite is on the trusted base (the gate-on follow-up).
-          probe_status=0
-          python3 -I "$trusted_filter" --suite mesh-e2e-service-waypoint \
-            --changed-files "$changed_files" > /dev/null 2> "$RUNNER_TEMP/swp-suite-probe.err" \
-            || probe_status=$?
-          if [ "$probe_status" -eq 2 ] \
-            && grep -Fq -- "invalid choice: 'mesh-e2e-service-waypoint'" "$RUNNER_TEMP/swp-suite-probe.err"; then
-            echo "relevant=true" >> "$GITHUB_OUTPUT"
-            {
-              echo "## Mesh e2e ServiceWaypoint trigger"
-              echo ""
-              echo "Trusted base ${trusted_sha} predates the mesh-e2e-service-waypoint"
-              echo "classifier suite, so relevance cannot be decided there. Running the suite."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
           plan="$(python3 -I "$trusted_filter" "${filter_args[@]}")"
           relevant="$(printf '%s\n' "$plan" | sed -n 's/^relevant=//p')"
           case "$relevant" in
@@ -300,8 +266,6 @@ jobs:
           FERRUM_SKIP_IMAGE_BUILD: "1"
           FERRUM_IMAGE_REPOSITORY: ${{ env.FERRUM_IMAGE_REPOSITORY }}
           FERRUM_IMAGE_TAG: ${{ env.FERRUM_IMAGE_TAG }}
-          # Adoption window only (#7500/#7501); removed by the gate-on change.
-          FERRUM_SWP_E2E_ALLOW_L7_ABSENT: "1"
         run: |
           set -euo pipefail
           tests/k8s/mesh_e2e_service_waypoint/run.sh
@@ -388,18 +352,8 @@ jobs:
             present)
               echo "Live datapath validation passed: every required service_waypoint.* assertion passed." >> "$GITHUB_STEP_SUMMARY"
               ;;
-            absent)
-              echo "::warning::ServiceWaypoint L7 not present in this build: the bound-Service projection passed and every L7 assertion was recorded as SKIPPED (not passed)."
-              {
-                echo "**ServiceWaypoint L7 not present.** The control plane still reports"
-                echo "mesh_http_routes = sidecar_and_node_waypoint, so every L7 assertion was"
-                echo "recorded as \`skip\` (never \`pass\`). Only the bound-Service projection was"
-                echo "verified. The gate-on follow-up to #7500/#7501 turns an absent L7 build into"
-                echo "a failure."
-              } >> "$GITHUB_STEP_SUMMARY"
-              ;;
             *)
-              echo "Live job succeeded but reported no ServiceWaypoint L7 state: $L7_STATE." >> "$GITHUB_STEP_SUMMARY"
+              echo "Live job succeeded without ServiceWaypoint L7 active (l7_state=$L7_STATE); failing closed." >> "$GITHUB_STEP_SUMMARY"
               exit 1
               ;;
           esac

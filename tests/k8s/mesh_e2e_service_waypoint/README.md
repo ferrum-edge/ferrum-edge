@@ -59,7 +59,7 @@ Each run writes `target/mesh-e2e-service-waypoint/live-assertions.json`
 
 | Assertion | Proof |
 |---|---|
-| `service_waypoint.binding.bound_services_projected` | `GET /service-waypoint/services` on both waypoint replicas names `swp` and exactly the four bound `(namespace, name)` pairs; any other Service in any namespace fails (required in every run, including the adoption window below) |
+| `service_waypoint.binding.bound_services_projected` | `GET /service-waypoint/services` on both waypoint replicas names `swp` and exactly the four bound `(namespace, name)` pairs; any other Service in any namespace fails |
 | `service_waypoint.status.mesh_http_routes_reported` | the split VirtualService reports `FerrumAccepted=True` with `status.ferrum.translation.mesh_http_routes: sidecar_node_and_service_waypoint` |
 | `service_waypoint.virtual_service.weighted_split_90_10` | **1000** inner requests, each over its own HBONE tunnel to the `swsvc` host, all complete (curl exit 0) with 200 from a leg, with the `swsvc-v1` count in **[850, 950]** (the design's 85-95%). With `X ~ Binomial(1000, 0.9)` (sd 9.49) that is +-5.3 sd: `P(X<850)=2.8e-7`, `P(X>950)=2.8e-9`; 100/0, 50/50 and a 96/4 drift fail. The sample stops as soon as it can no longer pass |
 | `service_waypoint.virtual_service.header_match_and_per_branch_authz` | all **100** `x-canary: true` requests reach `swsvc-v2`; `x-canary: true` + `x-deny: true` is refused **403** by swsvc-v2's own AuthorizationPolicy (`targetRefs` Service `swsvc-v2`, DENY on `request.headers[x-deny]`) and the waypoint's `GET /mesh/policy-denies/recent` records the deny for that policy; `x-stable: true` + `x-deny: true` is still served by `swsvc-v1` (no policy) |
@@ -80,22 +80,12 @@ the row rather than counting as zero.
 Every run deploys a fresh fixture: namespaces a previous run left on a reused
 cluster are deleted before the per-run credentials are minted.
 
-## Adoption window (until #7500 / #7501 ship)
+## Strict L7 requirement
 
-Before ServiceWaypoint L7 termination exists, the control plane reports
-`mesh_http_routes: sidecar_and_node_waypoint` on every mesh-bound
-VirtualService. The suite reads that as **ServiceWaypoint L7 not present**:
-
-- with `FERRUM_SWP_E2E_ALLOW_L7_ABSENT=1` (set by the workflow during the
-  adoption window only) every L7 row above is recorded as `skip` with that
-  reason, never `pass`; the binding row must still pass, and the workflow gate
-  reports the state as a warning;
-- without the flag, the L7 rows are recorded as `fail`.
-
-The follow-up that turns the gate on (after #7501 is on `main`) removes the
-flag from the workflow, enrols the rows in `tests/conformance/ga_contract.yaml`
-with artifact validation, and records the coverage in
-`docs/mesh_supported_matrix.md`.
+ServiceWaypoint L7 termination and GAMMA Service-parent routing are required
+(`#7500`, `#7501`, `#7538`). If the control plane reports
+`mesh_http_routes: sidecar_and_node_waypoint` (L7 absent), every L7 assertion is
+recorded as `fail` and the suite and workflow gate fail closed.
 
 ## Running
 

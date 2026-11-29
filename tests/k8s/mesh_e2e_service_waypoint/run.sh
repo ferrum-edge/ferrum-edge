@@ -59,13 +59,10 @@ set -euo pipefail
 #                       route_refusals_total{reason=host_mismatch} over the
 #                       spoof probe
 #
-# Until ServiceWaypoint L7 termination ships (issues #7500 / #7501), the
-# control plane keeps reporting mesh_http_routes = sidecar_and_node_waypoint.
-# The suite treats that as "ServiceWaypoint L7 not present": with
-# FERRUM_SWP_E2E_ALLOW_L7_ABSENT=1 it records every L7 row as `skip` with that
-# reason (never `pass`) and still requires the binding row; without the flag
-# it records them as `fail`. The flag exists only for the adoption window and
-# is removed together with the workflow setting once #7501 is on main.
+# ServiceWaypoint L7 termination and GAMMA Service-parent routing are required
+# (#7500, #7501, #7538): if the control plane reports
+# mesh_http_routes = sidecar_and_node_waypoint, every L7 row is recorded as
+# `fail` and the suite fails closed.
 #
 # Run locally (requires docker, kind, kubectl, curl, python3, openssl):
 #   FERRUM_MESH_E2E_LIVE_ACK_DISPOSABLE=true tests/k8s/mesh_e2e_service_waypoint/run.sh
@@ -95,7 +92,6 @@ WAYPOINT="swp"
 LIVE_ASSERTIONS_FILE="${FERRUM_LIVE_ASSERTIONS_FILE:-$RESULTS_DIR/live-assertions.json}"
 LIVE_PLATFORM_PROFILE="${FERRUM_LIVE_PLATFORM_PROFILE:-kind-spire-service-waypoint}"
 LIVE_SUITE_NAME="mesh-e2e-service-waypoint"
-ALLOW_L7_ABSENT="${FERRUM_SWP_E2E_ALLOW_L7_ABSENT:-0}"
 
 # Status scope the control plane reports once ServiceWaypoint applies mesh
 # http[] routes (design spec section 5.2), and the scope it reports before.
@@ -1544,13 +1540,8 @@ run_l7_probes() {
   case "$L7_STATE" in
     present) ;;
     absent)
-      if [[ "$ALLOW_L7_ABSENT" == "1" ]]; then
-        log "SKIPPED: $L7_ABSENT_REASON (FERRUM_SWP_E2E_ALLOW_L7_ABSENT=1)"
-        record_l7_rows skip "$L7_ABSENT_REASON"
-      else
-        log "FAILED: $L7_ABSENT_REASON"
-        record_l7_rows fail "$L7_ABSENT_REASON"
-      fi
+      log "FAILED: $L7_ABSENT_REASON"
+      record_l7_rows fail "$L7_ABSENT_REASON"
       return 0
       ;;
     *)
@@ -1625,33 +1616,9 @@ collect_diagnostics() {
   done
 }
 
-# Fail-closed gate. With L7 present every required row must pass. In the
-# adoption window (L7 absent and explicitly allowed) the binding row must pass
-# and every L7 row must be an explicit `skip` carrying the absence reason.
+# Fail-closed gate: every required binding and L7 row must pass.
 require_live_assertions() {
   log "enforcing required live assertions (L7 state: $L7_STATE)"
-  if [[ "$L7_STATE" == "absent" && "$ALLOW_L7_ABSENT" == "1" ]]; then
-    python3 - "$LIVE_ASSERTIONS_FILE" "${L7_ASSERTIONS[@]}" <<'PY'
-import json
-import sys
-
-doc = json.load(open(sys.argv[1]))
-seen = {}
-for record in doc.get("assertions", []):
-    seen[record["id"]] = record.get("status")
-errors = []
-if seen.get("service_waypoint.binding.bound_services_projected") != "pass":
-    errors.append("service_waypoint.binding.bound_services_projected did not pass")
-for assertion_id in sys.argv[2:]:
-    if seen.get(assertion_id) != "skip":
-        errors.append(f"{assertion_id} is {seen.get(assertion_id)!r}, expected an explicit skip")
-if errors:
-    print("\n".join(errors), file=sys.stderr)
-    sys.exit(1)
-PY
-    log "ServiceWaypoint L7 NOT PRESENT in this build: binding verified, every L7 row recorded as skip"
-    return 0
-  fi
   if ! ferrum_live_assertions_require_all_passed \
     "$LIVE_ASSERTIONS_FILE" "${REQUIRED_LIVE_ASSERTIONS[@]}"; then
     echo "required service_waypoint.* live assertions did not all pass" >&2
@@ -1688,7 +1655,7 @@ main() {
 
   probe_binding || true
   run_l7_probes
-  # Read by the workflow gate to report the adoption-window state.
+  # Read by the workflow gate, which requires 'present' and fails closed otherwise.
   printf '%s\n' "$L7_STATE" > "$RESULTS_DIR/l7-state.txt"
 
   require_live_assertions
