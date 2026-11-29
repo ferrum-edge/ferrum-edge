@@ -270,12 +270,31 @@ pub(crate) fn quarantine_unconstructible_plugin_configs(config: &mut GatewayConf
     messages
 }
 
+/// Effective Kubernetes cluster DNS domain (`FERRUM_K8S_CLUSTER_DOMAIN`,
+/// defaulting to `"cluster.local"`), matching `EnvConfig::k8s_cluster_domain`.
+pub(crate) fn effective_k8s_cluster_domain() -> String {
+    crate::config::conf_file::resolve_ferrum_var("FERRUM_K8S_CLUSTER_DOMAIN")
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "cluster.local".to_string())
+}
+
 /// Collect the rejecting runtime-config validation contract shared by
 /// file and database full loads and CP incremental updates.
 ///
 /// Warning-only validation (for example certificate paths and exact consumer
 /// identity collisions) remains mode-specific and is intentionally excluded.
 pub(crate) fn collect_rejecting_runtime_config_errors(config: &GatewayConfig) -> Vec<String> {
+    let cluster_domain = effective_k8s_cluster_domain();
+    collect_rejecting_runtime_config_errors_with_cluster_domain(config, &cluster_domain)
+}
+
+/// Variant of [`collect_rejecting_runtime_config_errors`] accepting an explicit
+/// Kubernetes cluster DNS domain for listen-path GAMMA/VirtualService
+/// coexistence validation.
+pub(crate) fn collect_rejecting_runtime_config_errors_with_cluster_domain(
+    config: &GatewayConfig,
+    cluster_domain: &str,
+) -> Vec<String> {
     let mut errors = Vec::new();
 
     // The typed compression admission policy is process configuration: a
@@ -313,7 +332,7 @@ pub(crate) fn collect_rejecting_runtime_config_errors(config: &GatewayConfig) ->
     if let Err(found) = config.validate_listen_path_encodings() {
         errors.extend(found);
     }
-    if let Err(found) = config.validate_unique_listen_paths() {
+    if let Err(found) = config.validate_unique_listen_paths_with_cluster_domain(cluster_domain) {
         errors.extend(found);
     }
     if let Err(found) = config.validate_stream_proxies() {
@@ -651,7 +670,10 @@ impl<'a> ValidationPipeline<'a> {
                     }
                 }
                 ValidationStep::UniqueListenPaths { action } => {
-                    if let Err(errors) = config.validate_unique_listen_paths() {
+                    let cluster_domain = effective_k8s_cluster_domain();
+                    if let Err(errors) =
+                        config.validate_unique_listen_paths_with_cluster_domain(&cluster_domain)
+                    {
                         handle_validation_errors(action, errors, &mut collected_errors)?;
                     }
                 }

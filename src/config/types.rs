@@ -4469,29 +4469,32 @@ impl GatewayConfig {
             for binding in &mesh.virtual_service_http_routes {
                 if let Some((svc_ns, svc_name)) =
                     crate::modes::mesh::config::gamma_binding_service_key(&binding.name)
+                    && svc_ns == binding.namespace
+                    && binding.export_to.iter().any(|t| t == "*")
                 {
-                    if svc_ns == binding.namespace && binding.export_to.iter().any(|t| t == "*") {
-                        for id in &binding.proxy_ids {
-                            if crate::modes::mesh::config::is_gamma_http_route_proxy_id(id) {
-                                producer_gamma_proxy_service.insert(
-                                    (binding.namespace.as_str(), id.as_str()),
-                                    (svc_ns, svc_name),
-                                );
-                            }
+                    for id in &binding.proxy_ids {
+                        if crate::modes::mesh::config::is_gamma_http_route_proxy_id(id) {
+                            producer_gamma_proxy_service.insert(
+                                (binding.namespace.as_str(), id.as_str()),
+                                (svc_ns, svc_name),
+                            );
                         }
                     }
-                } else {
-                    let is_private =
-                        crate::modes::mesh::config::is_namespace_private_virtual_service_binding(
-                            binding,
-                        );
-                    for id in &binding.proxy_ids {
-                        if !crate::modes::mesh::config::is_gamma_http_route_proxy_id(id) {
-                            vs_proxy_all_private
-                                .entry((binding.namespace.as_str(), id.as_str()))
-                                .and_modify(|all_priv| *all_priv &= is_private)
-                                .or_insert(is_private);
-                        }
+                }
+                // Accumulate privacy for EVERY binding listing a non-GAMMA
+                // VirtualService proxy ID independently of binding name so a
+                // GAMMA-named binding exporting a VirtualService proxy outside
+                // its namespace cannot bypass the all-bindings-private check.
+                let is_private = crate::modes::mesh::config::export_to_is_namespace_private(
+                    &binding.export_to,
+                    &binding.namespace,
+                );
+                for id in &binding.proxy_ids {
+                    if !crate::modes::mesh::config::is_gamma_http_route_proxy_id(id) {
+                        vs_proxy_all_private
+                            .entry((binding.namespace.as_str(), id.as_str()))
+                            .and_modify(|all_priv| *all_priv &= is_private)
+                            .or_insert(is_private);
                     }
                 }
             }

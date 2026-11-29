@@ -38,6 +38,7 @@ use crate::config::incremental_apply::apply_incremental_to_config_snapshot as ap
 use crate::config::types::GatewayConfig;
 use crate::config::validation_pipeline::{
     ConfigValidationRejection, collect_rejecting_runtime_config_errors,
+    collect_rejecting_runtime_config_errors_with_cluster_domain, effective_k8s_cluster_domain,
 };
 use crate::dns::{DnsCache, DnsConfig};
 use crate::grpc::cp_server::{CpGrpcServer, CpScope};
@@ -1455,6 +1456,15 @@ pub(crate) fn compose_incremental_partitions(
     base: &GatewayConfig,
     partitions: &HashMap<String, IncrementalResult>,
 ) -> PartitionComposeOutcome {
+    let cluster_domain = effective_k8s_cluster_domain();
+    compose_incremental_partitions_with_cluster_domain(base, partitions, &cluster_domain)
+}
+
+pub(crate) fn compose_incremental_partitions_with_cluster_domain(
+    base: &GatewayConfig,
+    partitions: &HashMap<String, IncrementalResult>,
+    cluster_domain: &str,
+) -> PartitionComposeOutcome {
     // Deterministic order for stable tests / logs.
     let mut namespaces: Vec<String> = partitions.keys().cloned().collect();
     namespaces.sort();
@@ -1470,7 +1480,13 @@ pub(crate) fn compose_incremental_partitions(
         }
         candidate.normalize_fields();
         candidate.resolve_upstream_tls();
-        if collect_rejecting_cp_incremental_errors(&candidate, &namespaces).is_empty() {
+        if collect_rejecting_cp_incremental_errors_with_cluster_domain(
+            &candidate,
+            &namespaces,
+            cluster_domain,
+        )
+        .is_empty()
+        {
             return PartitionComposeOutcome {
                 config: candidate,
                 accepted: partitions.clone(),
@@ -1494,7 +1510,10 @@ pub(crate) fn compose_incremental_partitions(
         candidate.normalize_fields();
         candidate.resolve_upstream_tls();
         let namespace_view = CpGrpcServer::filter_config_to_namespace(&candidate, ns);
-        let errors = collect_rejecting_runtime_config_errors(&namespace_view);
+        let errors = collect_rejecting_runtime_config_errors_with_cluster_domain(
+            &namespace_view,
+            cluster_domain,
+        );
         if errors.is_empty() {
             working = candidate;
             accepted.insert(ns.clone(), delta.clone());
@@ -2159,20 +2178,32 @@ fn collect_rejecting_cp_incremental_errors(
     config: &GatewayConfig,
     namespaces: &[String],
 ) -> Vec<String> {
+    let cluster_domain = effective_k8s_cluster_domain();
+    collect_rejecting_cp_incremental_errors_with_cluster_domain(config, namespaces, &cluster_domain)
+}
+
+fn collect_rejecting_cp_incremental_errors_with_cluster_domain(
+    config: &GatewayConfig,
+    namespaces: &[String],
+    cluster_domain: &str,
+) -> Vec<String> {
     let mut validation_namespaces = namespaces.to_vec();
     validation_namespaces.extend(namespaces_referenced_by_config(config));
     let validation_namespaces = normalize_namespace_list(&validation_namespaces);
     if validation_namespaces.len() <= 1 {
-        return collect_rejecting_runtime_config_errors(config);
+        return collect_rejecting_runtime_config_errors_with_cluster_domain(config, cluster_domain);
     }
 
     let mut errors = Vec::new();
     for namespace in validation_namespaces {
         let namespace_config = CpGrpcServer::filter_config_to_namespace(config, &namespace);
         errors.extend(
-            collect_rejecting_runtime_config_errors(&namespace_config)
-                .into_iter()
-                .map(|error| format!("namespace {namespace:?}: {error}")),
+            collect_rejecting_runtime_config_errors_with_cluster_domain(
+                &namespace_config,
+                cluster_domain,
+            )
+            .into_iter()
+            .map(|error| format!("namespace {namespace:?}: {error}")),
         );
     }
     errors
@@ -5211,6 +5242,104 @@ mod tests {
                 .iter()
                 .any(|error| error.contains("Duplicate listen_port \"15432\"")),
             "same-namespace conflict must still be rejected: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn cp_incremental_validation_honors_custom_cluster_domain_for_gamma_private_vs_coexistence() {
+        let mut gamma_proxy = make_proxy("istio-vs-gamma_service-reviews");
+        gamma_proxy.namespace = "default".to_string();
+        gamma_proxy.listen_path = Some("/".to_string());
+        gamma_proxy.listen_port = None;
+        gamma_proxy.hosts = vec!["reviews.default.svc.example.org".to_string()];
+
+        let mut private_vs_proxy = make_proxy("istio-vs-reviews-private");
+        private_vs_proxy.namespace = "default".to_string();
+        private_vs_proxy.listen_path = Some("/".to_string());
+        private_vs_proxy.listen_port = None;
+        private_vs_proxy.hosts = vec!["reviews.default.svc.example.org".to_string()];
+
+        let mesh = crate::modes::mesh::config::MeshConfig {
+            virtual_service_http_routes: vec![
+                crate::modes::mesh::config::MeshVirtualServiceHttpRoutes {
+                    name: "gamma_default_reviews".to_string(),
+                    namespace: "default".to_string(),
+                    export_to: vec!["*".to_string()],
+                    proxy_ids: vec![gamma_proxy.id.clone()],
+                    authorized_cross_namespace_targets: Vec::new(),
+                },
+                crate::modes::mesh::config::MeshVirtualServiceHttpRoutes {
+                    name: "reviews-private-vs".to_string(),
+                    namespace: "default".to_string(),
+                    export_to: vec![".".to_string()],
+                    proxy_ids: vec![private_vs_proxy.id.clone()],
+                    authorized_cross_namespace_targets: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Combined incremental validation path:
+        let combined_cfg = GatewayConfig {
+            proxies: vec![gamma_proxy.clone(), private_vs_proxy.clone()],
+            mesh: Some(Box::new(mesh.clone())),
+            ..Default::default()
+        };
+        assert!(
+            collect_rejecting_cp_incremental_errors_with_cluster_domain(
+                &combined_cfg,
+                &["default".to_string()],
+                "example.org",
+            )
+            .is_empty(),
+            "combined CP incremental validation must accept producer GAMMA + private VS on configured cluster domain"
+        );
+        assert!(
+            !collect_rejecting_cp_incremental_errors_with_cluster_domain(
+                &combined_cfg,
+                &["default".to_string()],
+                "cluster.local",
+            )
+            .is_empty(),
+            "combined CP incremental validation must reject foreign DNS suffix under cluster.local"
+        );
+
+        // Per-namespace isolation pass: force combined pass to fail via an
+        // invalid sibling namespace (`bad-ns`) so `default` runs through the
+        // per-namespace validator.
+        let base = GatewayConfig {
+            mesh: Some(Box::new(mesh)),
+            ..Default::default()
+        };
+        let mut default_delta = empty_incremental();
+        default_delta.added_or_modified_proxies = vec![gamma_proxy, private_vs_proxy];
+        let mut bad_delta = empty_incremental();
+        bad_delta.added_or_modified_proxies = vec![
+            make_stream_proxy("tcp-a", "bad-ns", 15432),
+            make_stream_proxy("tcp-b", "bad-ns", 15432),
+        ];
+        let partitions = HashMap::from([
+            ("default".to_string(), default_delta),
+            ("bad-ns".to_string(), bad_delta),
+        ]);
+
+        let ok_outcome =
+            compose_incremental_partitions_with_cluster_domain(&base, &partitions, "example.org");
+        assert!(
+            ok_outcome.accepted.contains_key("default"),
+            "per-namespace isolation pass must accept valid custom-domain GAMMA + private VS pair: {:?}",
+            ok_outcome.rejected
+        );
+        assert!(
+            ok_outcome.rejected.iter().any(|(ns, _)| ns == "bad-ns"),
+            "invalid sibling namespace must remain rejected"
+        );
+
+        let wrong_domain_outcome =
+            compose_incremental_partitions_with_cluster_domain(&base, &partitions, "cluster.local");
+        assert!(
+            !wrong_domain_outcome.accepted.contains_key("default"),
+            "per-namespace isolation pass must reject foreign DNS suffix under cluster.local"
         );
     }
 

@@ -1351,6 +1351,74 @@ fn cross_namespace_waypoint_virtual_service_reports_waypoint_conflict_in_gamma_s
         "validator must reject overlap when ANY binding referencing the VS proxy exports outside its namespace"
     );
 
+    // Even a GAMMA-named binding (`gamma_default_reviews`) that lists the
+    // non-GAMMA VirtualService proxy ID and exports outside its namespace must
+    // disqualify the VirtualService proxy from namespace-private coexistence.
+    let mut gamma_named_binding_cfg = private_translation.config.clone();
+    let private_vs_proxy_id = gamma_named_binding_cfg
+        .proxies
+        .iter()
+        .find(|p| p.id.starts_with("istio-vs-") && !p.id.starts_with("istio-vs-gamma_"))
+        .map(|p| p.id.clone())
+        .expect("private VS proxy");
+    let gamma_binding = gamma_named_binding_cfg
+        .mesh
+        .as_mut()
+        .expect("mesh")
+        .virtual_service_http_routes
+        .iter_mut()
+        .find(|b| b.name == "gamma_default_reviews")
+        .expect("producer GAMMA binding");
+    gamma_binding.proxy_ids.push(private_vs_proxy_id);
+    assert!(
+        gamma_named_binding_cfg
+            .validate_unique_listen_paths()
+            .is_err(),
+        "validator must reject overlap when a GAMMA-named binding also exports the VS proxy outside its namespace"
+    );
+
+    // Mixed-case host + clients-only export (`exportTo: ["clients"]`): the
+    // non-private VirtualService still occupies `/` on `reviews` regardless of
+    // host casing, so GAMMA must NOT emit a duplicate root proxy.
+    let mixed_case_clients_vs = object(
+        "VirtualService",
+        "networking.istio.io/v1",
+        "default",
+        "reviews-mixed-case-clients-vs",
+        json!({
+            "hosts": ["Reviews.default.svc.cluster.local"],
+            "exportTo": ["clients"],
+            "http": [{
+                "route": [{"destination": {"host": RATINGS, "port": {"number": 8080}}}]
+            }]
+        }),
+    );
+    let mut mixed_case_objects = base_services();
+    mixed_case_objects.push(mixed_case_clients_vs);
+    mixed_case_objects.push(object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "default",
+        "reviews-route",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews"}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/gamma"}}],
+                "backendRefs": [{"name": "ratings", "port": 8080}]
+            }]
+        }),
+    ));
+    let mut mixed_case_translation = translate(&mixed_case_objects);
+    mixed_case_translation.config.normalize_fields();
+    mixed_case_translation
+        .config
+        .validate_unique_listen_paths()
+        .expect("mixed-case clients-only VS conflict must keep CP listen paths valid");
+    assert!(
+        gamma_proxies(&mixed_case_translation.config).is_empty(),
+        "mixed-case Reviews.default.svc.cluster.local VirtualService with exportTo: [\"clients\"] must occupy `/` and block duplicate GAMMA emission"
+    );
+
     // Translation must also treat `exportTo: [".", "clients"]` as non-private
     // (suppressing producer GAMMA at translation time).
     let multi_ns_vs = object(

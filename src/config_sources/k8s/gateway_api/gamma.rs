@@ -100,7 +100,7 @@ use super::{
 const GAMMA_SERVICE_PROXY_READABLE_PREFIX: &str = "istio-vs-gamma_service";
 use crate::modes::mesh::config::{
     GAMMA_NO_FORWARD_HOST, GAMMA_ROUTE_BINDING_NAME_PREFIX, GAMMA_ROUTE_UPSTREAM_ID_PREFIX,
-    is_namespace_private_virtual_service_binding,
+    export_to_is_namespace_private, is_namespace_private_virtual_service_binding,
 };
 /// Internal path-precedence metadata on a GAMMA dispatch rule; stripped before
 /// the rule leaves translation.
@@ -1315,18 +1315,21 @@ fn finalize_group(
     // NOT exempted because the data plane resolves precedence by Service name.
     let pass_through_host =
         service_dns_name(service_name, service_namespace, &acc.options.cluster_domain);
+    let canonical_host = |host: &str| host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let canonical_pass_through = canonical_host(&pass_through_host);
+    let canonical_hosts: HashSet<String> = hosts.iter().map(|h| canonical_host(h)).collect();
     let mut vs_proxy_all_private: HashMap<&str, bool> = HashMap::new();
     if producer {
         for b in &acc.mesh.virtual_service_http_routes {
-            if b.namespace == route_namespace
-                && !b.name.starts_with(GAMMA_ROUTE_BINDING_NAME_PREFIX)
-            {
-                let is_private = is_namespace_private_virtual_service_binding(b);
+            if b.namespace == route_namespace {
+                let is_private = export_to_is_namespace_private(&b.export_to, &b.namespace);
                 for id in &b.proxy_ids {
-                    vs_proxy_all_private
-                        .entry(id.as_str())
-                        .and_modify(|all_priv| *all_priv &= is_private)
-                        .or_insert(is_private);
+                    if !is_gamma_route_proxy_id(id) {
+                        vs_proxy_all_private
+                            .entry(id.as_str())
+                            .and_modify(|all_priv| *all_priv &= is_private)
+                            .or_insert(is_private);
+                    }
                 }
             }
         }
@@ -1337,13 +1340,16 @@ fn finalize_group(
             && existing
                 .hosts
                 .iter()
-                .any(|h| h.eq_ignore_ascii_case(&pass_through_host));
+                .any(|h| canonical_host(h) == canonical_pass_through);
         existing.namespace == route_namespace
             && !is_gamma_route_proxy_id(&existing.id)
             && !is_coexisting_private_vs
             && existing.listen_path.as_deref() == Some("/")
             && existing.listen_port.is_none()
-            && existing.hosts.iter().any(|host| hosts.contains(host))
+            && existing
+                .hosts
+                .iter()
+                .any(|host| canonical_hosts.contains(&canonical_host(host)))
     });
     if occupied {
         record_serving_parents(
