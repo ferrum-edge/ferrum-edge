@@ -84,6 +84,15 @@
       "job": "gate",
       "evidence": "push_main",
       "rationale": "Runs on every main push. Both release gates require exact-commit success under trusted workflow identity."
+    },
+    {
+      "context": "Mesh E2E ServiceWaypoint Live",
+      "workflow_file": "mesh-e2e-service-waypoint-live.yml",
+      "workflow_path": ".github/workflows/mesh-e2e-service-waypoint-live.yml",
+      "workflow_name": "Mesh E2E ServiceWaypoint Live Datapath",
+      "job": "gate",
+      "evidence": "push_main",
+      "rationale": "Runs on every main push. Both release gates require exact-commit success under trusted workflow identity."
     }
   ]
 }

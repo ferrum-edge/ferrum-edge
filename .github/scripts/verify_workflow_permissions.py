@@ -93,6 +93,7 @@ POLICY_FROZEN_CHECKOUT_JOBS = frozenset(
         ("cni-lifecycle-live.yml", "changes"),
         ("gateway-api-conformance.yml", "changes"),
         ("istio-status-cas-live.yml", "changes"),
+        ("mesh-e2e-service-waypoint-live.yml", "changes"),
         ("mesh-e2e-sidecar-live.yml", "changes"),
         ("multicluster-federation-live.yml", "changes"),
         ("multicluster-poller-partition-live.yml", "changes"),

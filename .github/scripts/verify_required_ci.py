@@ -99,8 +99,14 @@ from verify_ci_runtime_cache import (
     CANONICAL_MERGE_GROUP_BODY,
     CANONICAL_PULL_REQUEST_BODY,
     CANONICAL_PUSH_MAIN_BODY,
+    _extract_step_keys_and_scalars,
+    _has_explicit_yaml_key,
+    _section_has_mapping_key,
+    _try_yaml_safe_load,
+    _yaml_tree_has_key,
     check_fips_aggregate_guards,
     extract_job,
+    extract_job_steps,
     job_if,
     job_steps,
     main as ci_runtime_cache_main,
@@ -230,6 +236,23 @@ DEDICATED_REQUIRED_CHECKS = {
             '${{ needs.changes.outputs.relevant }}" = "false"',
             '${{ needs.changes.outputs.relevant }}" != "true"',
             '${{ needs.mesh-e2e-sidecar-live.result }}" != "success"',
+        },
+    },
+    ".github/workflows/mesh-e2e-service-waypoint-live.yml": {
+        "job": "gate",
+        "name": "Mesh E2E ServiceWaypoint Live",
+        "needs": {"changes", "mesh-e2e-service-waypoint-live"},
+        "contract": {
+            "CHANGES_RESULT: ${{ needs.changes.result }}",
+            "RELEVANT: ${{ needs.changes.outputs.relevant }}",
+            "LIVE_RESULT: ${{ needs.mesh-e2e-service-waypoint-live.result }}",
+            "L7_STATE: ${{ needs.mesh-e2e-service-waypoint-live.outputs.l7_state }}",
+            'if [ "$CHANGES_RESULT" != "success" ]; then',
+            'if [ "$RELEVANT" = "false" ]; then',
+            'if [ "$RELEVANT" != "true" ]; then',
+            'if [ "$LIVE_RESULT" != "success" ]; then',
+            'case "$L7_STATE" in',
+            "present)",
         },
     },
     ".github/workflows/multicluster-federation-live.yml": {
@@ -445,6 +468,9 @@ DEDICATED_WORKFLOW_NAMES = {
     ".github/workflows/mesh-e2e-sidecar-live.yml": (
         "Mesh E2E Sidecar Live Datapath"
     ),
+    ".github/workflows/mesh-e2e-service-waypoint-live.yml": (
+        "Mesh E2E ServiceWaypoint Live Datapath"
+    ),
     ".github/workflows/multicluster-federation-live.yml": (
         "Multicluster Federation Live Datapath"
     ),
@@ -461,6 +487,9 @@ REQUIRED_MERGE_GROUP_WORKFLOWS = {
     ".github/workflows/coverage.yml": "Merge Coverage",
     ".github/workflows/gateway-api-conformance.yml": "Gateway API Conformance",
     ".github/workflows/mesh-e2e-sidecar-live.yml": "Mesh E2E Sidecar Live",
+    ".github/workflows/mesh-e2e-service-waypoint-live.yml": (
+        "Mesh E2E ServiceWaypoint Live"
+    ),
     ".github/workflows/cross-build-policy.yml": "Trusted Cross Build Policy",
     ".github/workflows/multicluster-federation-live.yml": (
         "Multicluster Federation Live"
@@ -563,6 +592,259 @@ _TRUSTED_ACTION_VERIFIER_RE = re.compile(
 )
 _PROPOSED_CHART_CHECKER_RUN_RE = re.compile(r'(?m)^\s*python3 -I "\$proposed"\s*$')
 _CHART_CHECKER_RUN_RE = re.compile(r'(?m)^\s*python3 -I "\$checker"\s*$')
+
+EXPECTED_SERVICE_WAYPOINT_GATE_STEP = (
+    "      - name: Summarize mesh e2e ServiceWaypoint live result\n"
+    "        env:\n"
+    "          CHANGES_RESULT: ${{ needs.changes.result }}\n"
+    "          RELEVANT: ${{ needs.changes.outputs.relevant }}\n"
+    "          LIVE_RESULT: ${{ needs.mesh-e2e-service-waypoint-live.result }}\n"
+    "          L7_STATE: ${{ needs.mesh-e2e-service-waypoint-live.outputs.l7_state }}\n"
+    "        run: |\n"
+    "          {\n"
+    '            echo "## Mesh E2E ServiceWaypoint Live"\n'
+    '            echo ""\n'
+    '          } >> "$GITHUB_STEP_SUMMARY"\n'
+    "\n"
+    '          if [ "$CHANGES_RESULT" != "success" ]; then\n'
+    '            echo "Failed before change detection completed." >> "$GITHUB_STEP_SUMMARY"\n'
+    "            exit 1\n"
+    "          fi\n"
+    "\n"
+    '          if [ "$RELEVANT" = "false" ]; then\n'
+    '            echo "Skipped live datapath validation: no ServiceWaypoint suite surfaces changed." >> "$GITHUB_STEP_SUMMARY"\n'
+    "            exit 0\n"
+    "          fi\n"
+    "\n"
+    '          if [ "$RELEVANT" != "true" ]; then\n'
+    '            echo "Change detection returned an invalid relevance result: $RELEVANT." >> "$GITHUB_STEP_SUMMARY"\n'
+    "            exit 1\n"
+    "          fi\n"
+    "\n"
+    '          if [ "$LIVE_RESULT" != "success" ]; then\n'
+    '            echo "Live datapath validation failed or did not complete: $LIVE_RESULT." >> "$GITHUB_STEP_SUMMARY"\n'
+    "            exit 1\n"
+    "          fi\n"
+    "\n"
+    '          case "$L7_STATE" in\n'
+    "            present)\n"
+    '              echo "Live datapath validation passed: every required service_waypoint.* assertion passed." >> "$GITHUB_STEP_SUMMARY"\n'
+    "              ;;\n"
+    "            *)\n"
+    '              echo "Live job succeeded without ServiceWaypoint L7 active (l7_state=$L7_STATE); failing closed." >> "$GITHUB_STEP_SUMMARY"\n'
+    "              exit 1\n"
+    "              ;;\n"
+    "          esac\n"
+)
+
+
+EXPECTED_SERVICE_WAYPOINT_ON_BLOCK = (
+    "on:\n"
+    "  workflow_dispatch:\n"
+    "  pull_request:\n"
+    "  merge_group:\n"
+    "    types:\n"
+    "      - checks_requested\n"
+    "  push:\n"
+    "    branches:\n"
+    "      - main\n"
+)
+EXPECTED_SERVICE_WAYPOINT_ON_PARSED = {
+    "workflow_dispatch": None,
+    "pull_request": None,
+    "merge_group": {"types": ["checks_requested"]},
+    "push": {"branches": ["main"]},
+}
+EXPECTED_SERVICE_WAYPOINT_CONCURRENCY_GROUP = (
+    "${{ github.event_name == 'pull_request' && "
+    "format('mesh-e2e-service-waypoint-live-pr-{0}', github.event.pull_request.number) || "
+    "(github.event_name == 'merge_group' && "
+    "format('mesh-e2e-service-waypoint-live-merge-group-{0}', github.event.merge_group.head_sha) || "
+    "(github.event_name == 'push' && "
+    "format('mesh-e2e-service-waypoint-live-push-{0}', github.sha) || "
+    "'mesh-e2e-service-waypoint-live-shared')) }}"
+)
+EXPECTED_SERVICE_WAYPOINT_CONCURRENCY_CANCEL = (
+    "${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}"
+)
+EXPECTED_SERVICE_WAYPOINT_CONCURRENCY_BLOCK = (
+    "concurrency:\n"
+    f"  group: {EXPECTED_SERVICE_WAYPOINT_CONCURRENCY_GROUP}\n"
+    f"  cancel-in-progress: {EXPECTED_SERVICE_WAYPOINT_CONCURRENCY_CANCEL}\n"
+)
+
+EXPECTED_SERVICE_WAYPOINT_SUITE_STEP = (
+    "      - name: Run live ServiceWaypoint mesh e2e suite\n"
+    "        id: suite\n"
+    "        env:\n"
+    '          FERRUM_MESH_E2E_LIVE_ACK_DISPOSABLE: "true"\n'
+    '          FERRUM_SKIP_IMAGE_BUILD: "1"\n'
+    "          FERRUM_IMAGE_REPOSITORY: ${{ env.FERRUM_IMAGE_REPOSITORY }}\n"
+    "          FERRUM_IMAGE_TAG: ${{ env.FERRUM_IMAGE_TAG }}\n"
+    "        run: |\n"
+    "          set -euo pipefail\n"
+    "          tests/k8s/mesh_e2e_service_waypoint/run.sh\n"
+    "          state=unknown\n"
+    "          if [ -f target/mesh-e2e-service-waypoint/l7-state.txt ]; then\n"
+    "            read -r state < target/mesh-e2e-service-waypoint/l7-state.txt || state=unknown\n"
+    "          fi\n"
+    '          case "$state" in\n'
+    "            present|absent) ;;\n"
+    "            *) state=unknown ;;\n"
+    "          esac\n"
+    '          echo "l7_state=$state" >> "$GITHUB_OUTPUT"\n'
+    "\n"
+)
+
+
+def check_service_waypoint_aggregate_gate(
+    workflow_yml: str, failures: list[str]
+) -> None:
+    """Structurally verify mesh-e2e-service-waypoint-live.yml's producer and gate."""
+
+    parsed, yaml_avail, yaml_err = _try_yaml_safe_load(workflow_yml)
+    yaml_has_defaults = False
+    yaml_has_coe = False
+    if yaml_avail:
+        if yaml_err is not None:
+            failures.append(
+                f"mesh-e2e-service-waypoint-live.yml must be valid YAML: {yaml_err}"
+            )
+        elif isinstance(parsed, dict):
+            yaml_has_defaults = _yaml_tree_has_key(parsed, frozenset({"defaults"}))
+            yaml_has_coe = _yaml_tree_has_key(parsed, frozenset({"continue-on-error"}))
+
+    if _has_explicit_yaml_key(workflow_yml):
+        failures.append(
+            "mesh-e2e-service-waypoint-live.yml must not use explicit `?` YAML mapping keys"
+        )
+    if yaml_has_defaults or _section_has_mapping_key(
+        workflow_yml, frozenset({"defaults"})
+    ):
+        failures.append(
+            "mesh-e2e-service-waypoint-live.yml must not define workflow-level or job-level `defaults:`"
+        )
+    if (
+        yaml_has_coe
+        or _section_has_mapping_key(workflow_yml, frozenset({"continue-on-error"}))
+        or "continue-on-error" in workflow_yml
+    ):
+        failures.append(
+            "mesh-e2e-service-waypoint-live.yml must not use continue-on-error in any job or step"
+        )
+    for forbidden_env in (
+        "FERRUM_MESH_E2E_DEPLOY_ONLY",
+        "FERRUM_SWP_E2E_ALLOW_L7_ABSENT",
+    ):
+        if forbidden_env in workflow_yml:
+            failures.append(
+                f"mesh-e2e-service-waypoint-live.yml must not set {forbidden_env}"
+            )
+    if not re.search(
+        rf"(?m)^{re.escape(EXPECTED_SERVICE_WAYPOINT_ON_BLOCK)}(?:\n|\Z)",
+        workflow_yml,
+    ):
+        failures.append(
+            "mesh-e2e-service-waypoint-live.yml must keep exact top-level `on:` "
+            "triggers (unconditional pull_request, merge_group checks_requested, "
+            "push main, and workflow_dispatch without path filters)"
+        )
+    if yaml_avail and isinstance(parsed, dict):
+        # YAML 1.1 safe_load parses bare `on:` as boolean True.
+        on_val = parsed.get("on") if "on" in parsed else parsed.get(True)
+        if on_val != EXPECTED_SERVICE_WAYPOINT_ON_PARSED:
+            failures.append(
+                "mesh-e2e-service-waypoint-live.yml parsed `on:` trigger mapping "
+                "must match the exact unconditional trigger contract"
+            )
+    if not re.search(
+        rf"(?m)^{re.escape(EXPECTED_SERVICE_WAYPOINT_CONCURRENCY_BLOCK)}",
+        workflow_yml,
+    ):
+        failures.append(
+            "mesh-e2e-service-waypoint-live.yml must keep exact top-level "
+            "concurrency block keyed by github.sha on push events so newer main "
+            "pushes never cancel pending main release evidence"
+        )
+    if yaml_avail and isinstance(parsed, dict):
+        conc = parsed.get("concurrency")
+        if (
+            not isinstance(conc, dict)
+            or conc.get("group") != EXPECTED_SERVICE_WAYPOINT_CONCURRENCY_GROUP
+            or conc.get("cancel-in-progress")
+            != EXPECTED_SERVICE_WAYPOINT_CONCURRENCY_CANCEL
+        ):
+            failures.append(
+                "mesh-e2e-service-waypoint-live.yml parsed concurrency.group and "
+                "cancel-in-progress must match the exact SHA-keyed push contract"
+            )
+
+    live_job = extract_job(workflow_yml, "mesh-e2e-service-waypoint-live")
+    if not live_job:
+        failures.append(
+            "mesh-e2e-service-waypoint-live.yml jobs.mesh-e2e-service-waypoint-live is missing"
+        )
+    else:
+        expected_output_block = (
+            "    outputs:\n"
+            "      l7_state: ${{ steps.suite.outputs.l7_state }}\n"
+        )
+        if expected_output_block not in live_job:
+            failures.append(
+                "mesh-e2e-service-waypoint-live.yml jobs.mesh-e2e-service-waypoint-live "
+                "must bind outputs.l7_state directly to steps.suite.outputs.l7_state"
+            )
+        suite_steps = [
+            s
+            for s in extract_job_steps(live_job)
+            if _extract_step_keys_and_scalars(s)[1].get("id") == "suite"
+        ]
+        if len(suite_steps) != 1:
+            failures.append(
+                "mesh-e2e-service-waypoint-live.yml jobs.mesh-e2e-service-waypoint-live "
+                "must have exactly one `id: suite` step"
+            )
+        else:
+            suite_step = suite_steps[0]
+            s_keys, _s_scalars, s_err = _extract_step_keys_and_scalars(suite_step)
+            if (
+                s_err is not None
+                or s_keys != {"name", "id", "env", "run"}
+                or suite_step != EXPECTED_SERVICE_WAYPOINT_SUITE_STEP
+            ):
+                failures.append(
+                    "mesh-e2e-service-waypoint-live.yml jobs.mesh-e2e-service-waypoint-live "
+                    "`id: suite` step must run tests/k8s/mesh_e2e_service_waypoint/run.sh "
+                    "unconditionally with fail-closed l7_state reporting"
+                )
+
+    gate_job = extract_job(workflow_yml, "gate")
+    if not gate_job:
+        failures.append("mesh-e2e-service-waypoint-live.yml jobs.gate is missing")
+        return
+
+    steps = extract_job_steps(gate_job)
+    if len(steps) != 1:
+        failures.append(
+            "mesh-e2e-service-waypoint-live.yml jobs.gate must have exactly one active guard step"
+        )
+        return
+
+    step = steps[0]
+    keys, _scalars, err = _extract_step_keys_and_scalars(step)
+    if err is not None or keys != {"name", "env", "run"}:
+        failures.append(
+            "mesh-e2e-service-waypoint-live.yml jobs.gate step must contain only "
+            "{name, env, run} (no if:, shell:, continue-on-error:, or uses:)"
+        )
+        return
+
+    if step != EXPECTED_SERVICE_WAYPOINT_GATE_STEP:
+        failures.append(
+            "mesh-e2e-service-waypoint-live.yml jobs.gate guard step must preserve "
+            "all fail-closed exit-1 paths (including non-present L7_STATE)"
+        )
+
 
 def extract_test_needs(ci_yml: str) -> set[str]:
     match = _TEST_JOB_RE.search(ci_yml)
@@ -3099,6 +3381,111 @@ def main() -> int:
                 planner_errors.append(
                     f"{workflow_path} jobs.{job} is missing fail-closed contract `{contract}`"
                 )
+        if workflow_path == ".github/workflows/mesh-e2e-service-waypoint-live.yml":
+            check_service_waypoint_aggregate_gate(workflow_yml, planner_errors)
+            for label, mutated in (
+                (
+                    "quoted workflow defaults",
+                    '"defaults":\n  run:\n    shell: bash -c true {0}\n' + workflow_yml,
+                ),
+                (
+                    "disabled gate step",
+                    workflow_yml.replace(
+                        "      - name: Summarize mesh e2e ServiceWaypoint live result\n",
+                        "      - name: Summarize mesh e2e ServiceWaypoint live result\n"
+                        "        if: false\n",
+                        1,
+                    ),
+                ),
+                (
+                    "escaped continue-on-error on gate step",
+                    workflow_yml.replace(
+                        "      - name: Summarize mesh e2e ServiceWaypoint live result\n",
+                        "      - name: Summarize mesh e2e ServiceWaypoint live result\n"
+                        '        "\\u0063ontinue-on-error": true\n',
+                        1,
+                    ),
+                ),
+                (
+                    "missing exit 1 on failed live job",
+                    workflow_yml.replace(
+                        '            echo "Live datapath validation failed or did not complete: $LIVE_RESULT." >> "$GITHUB_STEP_SUMMARY"\n'
+                        "            exit 1\n",
+                        '            echo "Live datapath validation failed or did not complete: $LIVE_RESULT." >> "$GITHUB_STEP_SUMMARY"\n',
+                        1,
+                    ),
+                ),
+                (
+                    "missing exit 1 on absent or unknown L7 state",
+                    workflow_yml.replace(
+                        '              echo "Live job succeeded without ServiceWaypoint L7 active (l7_state=$L7_STATE); failing closed." >> "$GITHUB_STEP_SUMMARY"\n'
+                        "              exit 1\n",
+                        '              echo "Live job succeeded without ServiceWaypoint L7 active (l7_state=$L7_STATE); failing closed." >> "$GITHUB_STEP_SUMMARY"\n',
+                        1,
+                    ),
+                ),
+                (
+                    "hardcoded literal l7_state output in live job",
+                    workflow_yml.replace(
+                        "      l7_state: ${{ steps.suite.outputs.l7_state }}\n",
+                        "      l7_state: present\n",
+                        1,
+                    ),
+                ),
+                (
+                    "disabled suite producer step",
+                    workflow_yml.replace(
+                        "      - name: Run live ServiceWaypoint mesh e2e suite\n",
+                        "      - name: Run live ServiceWaypoint mesh e2e suite\n"
+                        "        if: false\n",
+                        1,
+                    ),
+                ),
+                (
+                    "no-op suite producer command",
+                    workflow_yml.replace(
+                        "          tests/k8s/mesh_e2e_service_waypoint/run.sh\n",
+                        "          true\n",
+                        1,
+                    ),
+                ),
+                (
+                    "ref-keyed push concurrency that can cancel pending main runs",
+                    workflow_yml.replace(
+                        "format('mesh-e2e-service-waypoint-live-push-{0}', github.sha)",
+                        "format('mesh-e2e-service-waypoint-live-{0}', github.ref)",
+                        1,
+                    ),
+                ),
+                (
+                    "comment-decoy push concurrency hiding github.ref in active group",
+                    workflow_yml.replace(
+                        f"  group: {EXPECTED_SERVICE_WAYPOINT_CONCURRENCY_GROUP}\n",
+                        "  # format('mesh-e2e-service-waypoint-live-push-{0}', github.sha)\n"
+                        "  group: "
+                        + EXPECTED_SERVICE_WAYPOINT_CONCURRENCY_GROUP.replace(
+                            "format('mesh-e2e-service-waypoint-live-push-{0}', github.sha)",
+                            "format('mesh-e2e-service-waypoint-live-{0}', github.ref)",
+                        )
+                        + "\n",
+                        1,
+                    ),
+                ),
+                (
+                    "quoted paths-ignore filter on main push trigger",
+                    workflow_yml.replace(
+                        "  push:\n    branches:\n      - main\n",
+                        '  push:\n    branches:\n      - main\n    "paths-ignore":\n      - "docs/**"\n',
+                        1,
+                    ),
+                ),
+            ):
+                probe_errors: list[str] = []
+                check_service_waypoint_aggregate_gate(mutated, probe_errors)
+                if mutated == workflow_yml or not probe_errors:
+                    planner_errors.append(
+                        f"ServiceWaypoint aggregate gate self-test must reject {label}"
+                    )
         if workflow_path == ".github/workflows/fips-build.yml":
             check_fips_aggregate_guards(workflow_yml, planner_errors)
             # Self-test the shared structural FIPS guard verifier against

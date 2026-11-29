@@ -64,7 +64,7 @@ adding, removing, or materially changing a workflow.
 | `ambient-host-udp-live.yml` | Ambient Host UDP Live Kernel | Every PR, `merge_group`, push to `main`, manual | Privileged live-kernel gate for Ambient host-network UDP capture (`ProxyHostUdpBackend`), plus a production-image contract job that proves the chart-selected `-ebpf-tools` runtime can execute the shell/iptables tool set while `-ebpf` stays distroless; relevance is decided by a trusted-base classifier and `Ambient Host UDP Live` reports on every run. Issue #4302 added the unconditional `push: main` trigger so publication can bind exact-main-SHA evidence. |
 | `node-waypoint-ebpf-live.yml` | NodeWaypoint eBPF Live Datapath | Every PR, `merge_group`, push to `main`, manual | Live eBPF datapath validation in kind plus the production-image smoke. Relevance is decided by a trusted-base classifier and `NodeWaypoint eBPF Live` reports on every run; it is **not** a required live-suite check. |
 | `istio-status-cas-live.yml` | Istio Status CAS Live | Every PR, `merge_group`, push to `main`, manual | Kind/apiserver competing-writer proof that Ferrum's Istio status CAS preserves foreign and Ferrum-owned conditions. Relevance is decided by a trusted-base classifier and `Istio Status CAS Live` reports on every run; **not** a required live-suite check. |
-| `mesh-e2e-service-waypoint-live.yml` | Mesh E2E ServiceWaypoint Live | Every PR, `merge_group`, push to `main`, manual | Kind suite for ServiceWaypoint L7 VirtualService and GAMMA Service-parent routing over HBONE (issues #7503, #7538, `tests/k8s/mesh_e2e_service_waypoint/`). Relevance is decided by the trusted-base classifier and the gate reports on every run, failing closed if ServiceWaypoint L7 termination is absent or any `service_waypoint.*` assertion fails (**not** yet a required live-suite check or publication-required until promoted in the follow-up policy change). |
+| `mesh-e2e-service-waypoint-live.yml` | Mesh E2E ServiceWaypoint Live Datapath | Every PR, `merge_group`, push to `main`, manual | Release-blocking kind suite for ServiceWaypoint L7 VirtualService and GAMMA Service-parent routing over HBONE (issues #7503, #7538, `tests/k8s/mesh_e2e_service_waypoint/`). Relevance is decided by the frozen trusted-base classifier and `Mesh E2E ServiceWaypoint Live` is publish-blocking in `.github/required-publication-checks.json` (PR enforcement takes effect once rulesets `20208307` and `24977662` are updated, and merge-group enforcement applies when a merge queue is enabled), failing closed if ServiceWaypoint L7 termination is absent or any `service_waypoint.*` assertion fails. |
 | `cni-lifecycle-live.yml` | CNI Install Lifecycle Live | Every PR, `merge_group`, push to `main`, manual | Live CNI install/uninstall lifecycle recovery proof in kind. Relevance is decided by a trusted-base classifier and `CNI Lifecycle Live` reports on every run; **not** a required live-suite check. |
 | `multicluster-federation-live.yml` | Multicluster Federation Live Datapath | PRs, `merge_group`, push to `main`, manual | Release-blocking multicluster federation datapath validation; `Multicluster Federation Live` is directly required on PRs and merge-queue groups. |
 | `multicluster-poller-partition-live.yml` | Multicluster Poller Partition Live | PRs, `merge_group`, push to `main`, manual | Release-blocking two-CP/two-DP trust/discovery partition and bounded last-good-retention validation; `Multicluster Poller Partition Live` is directly required. |
@@ -131,9 +131,9 @@ optimized profiles so their measurements remain meaningful.
 
 ### Required checks and merge queue
 
-Branch protection / repository rulesets for `main` must require these nine
+Branch protection / repository rulesets for `main` must require these ten
 GitHub Actions check names (exact spelling; source app is **GitHub Actions**,
-app id `15368`). The same nine are the publish-blocking set: see
+app id `15368`). The same ten are the publish-blocking set: see
 [Publish-blocking required checks](#publish-blocking-required-checks).
 
 | Required check name | Owning workflow | Owning job |
@@ -142,6 +142,7 @@ app id `15368`). The same nine are the publish-blocking set: see
 | `Merge Coverage` | `.github/workflows/coverage.yml` | `coverage-merge` |
 | `Gateway API Conformance` | `.github/workflows/gateway-api-conformance.yml` | `gate` |
 | `Mesh E2E Sidecar Live` | `.github/workflows/mesh-e2e-sidecar-live.yml` | `gate` |
+| `Mesh E2E ServiceWaypoint Live` | `.github/workflows/mesh-e2e-service-waypoint-live.yml` | `gate` |
 | `Trusted Cross Build Policy` | `.github/workflows/cross-build-policy.yml` | `verify` |
 | `Multicluster Federation Live` | `.github/workflows/multicluster-federation-live.yml` | `gate` |
 | `Multicluster Poller Partition Live` | `.github/workflows/multicluster-poller-partition-live.yml` | `gate` |
@@ -191,8 +192,8 @@ under `pull_request_target` and rejects any change to
 `.github/scripts/verify_cross_build_policy.py`. Consequences for operators:
 
 - Do **not** follow the common "trigger required checks on `merge_group` only"
-  advice for these nine owners. Every owner must keep reporting on the pull
-  request as well, and all nine must stay *required* so a failing PR-side check
+  advice for these ten owners. Every owner must keep reporting on the pull
+  request as well, and all ten must stay *required* so a failing PR-side check
   blocks queue entry. `verify_required_ci.py` enforces both the `merge_group`
   trigger and an unfiltered `pull_request` / `pull_request_target` trigger for
   each owner.
@@ -205,11 +206,19 @@ under `pull_request_target` and rejects any change to
 **Live main-branch settings (read-only API snapshot, 2026-10-15 07:24 UTC).**
 Read from `GET /repos/ferrum-edge/ferrum-edge/rules/branches/main`, the
 individual repository and organization rulesets, and
-`GET /repos/ferrum-edge/ferrum-edge/branches/main/protection`: org ruleset
-`24977662` requires the nine workflow files run from `main`; org ruleset
-`24979476` requires a pull request with 0 approvals; repo ruleset `20208307`
-and classic branch protection require the nine checks above (app id `15368`,
-non-strict). No approving review, stale-review dismissal, review-thread
+`GET /repos/ferrum-edge/ferrum-edge/branches/main/protection`: on that date, org
+ruleset `24977662` required the historical nine workflow files run from `main`
+(`ci.yml`, `coverage.yml`, `gateway-api-conformance.yml`,
+`mesh-e2e-sidecar-live.yml`, `cross-build-policy.yml`,
+`multicluster-federation-live.yml`, `multicluster-poller-partition-live.yml`,
+`ambient-host-udp-live.yml`, and `fips-build.yml`); org ruleset `24979476`
+required a pull request with 0 approvals; and repo ruleset `20208307` and
+classic branch protection required those same historical nine checks (all
+contexts in the table above except `Mesh E2E ServiceWaypoint Live`, app id
+`15368`, non-strict). Adding `.github/workflows/mesh-e2e-service-waypoint-live.yml`
+to org ruleset `24977662` and `Mesh E2E ServiceWaypoint Live` to repo ruleset
+`20208307` activates PR enforcement for the tenth check (and merge-group
+enforcement whenever a merge queue is enabled). No approving review, stale-review dismissal, review-thread
 resolution, or `merge_queue` rule was enforced, and none of the rulesets is a
 no-bypass ruleset: `OrganizationAdmin` bypasses all three (`bypass_mode:
 pull_request` on the org rulesets, `always` on the repo ruleset, which also
@@ -222,14 +231,15 @@ behavior, approval requirements, or merge-queue enforcement.
 `.github/scripts/verify_required_ci.py` statically enforces merge_group
 triggers, unfiltered `pull_request` / `pull_request_target` triggers,
 check-name parity, event-aware SHA/base markers, and concurrency markers for
-all nine owners.
+all ten owners.
 
 ### Publish-blocking required checks
 
 `.github/required-publication-checks.json` is the canonical inventory of all
-nine required product checks: Tests, Merge Coverage, Gateway API Conformance,
-Mesh E2E Sidecar Live, Trusted Cross Build Policy, Multicluster Federation Live,
-Multicluster Poller Partition Live, Ambient Host UDP Live, and FIPS Build & Test.
+ten required product checks: Tests, Merge Coverage, Gateway API Conformance,
+Mesh E2E Sidecar Live, Mesh E2E ServiceWaypoint Live, Trusted Cross Build Policy,
+Multicluster Federation Live, Multicluster Poller Partition Live, Ambient Host
+UDP Live, and FIPS Build & Test.
 
 Both `release-dispatch.yml` and `release.yml` run
 `verify_publication_gate.py --enforce release` for the exact selected commit.
@@ -732,7 +742,7 @@ skipped, or missing policy results and missing/invalid completion output. The
 `verified=true` output is written only after the complete verifier succeeds;
 it is never cached. Light mode does not exempt either planning or policy.
 Main's Linux image packaging still needs `Tests`, so policy failure blocks it.
-The directly required `Trusted Cross Build Policy` workflow and all nine
+The directly required `Trusted Cross Build Policy` workflow and all ten
 required product checks keep their existing identities and release contracts.
 
 Both `CI Plan` and `CI Policy` independently pin trusted source before any
@@ -896,7 +906,11 @@ request that adds it:
 
 ### Optional PR lanes and post-merge validation
 
-Only the nine required checks gate a merge. Every other workflow that runs on
+Only the required checks in the ten-check publication inventory are intended to
+gate merges (all ten once rulesets `20208307` and `24977662` add
+`Mesh E2E ServiceWaypoint Live`; until those rulesets are updated, PR merges
+enforce the historical nine, and merge-group enforcement applies when a merge
+queue is enabled). Every other workflow that runs on
 a pull request is advisory, so its PR trigger is limited to the files that
 workflow exists to test. Broader coverage for those workflows moves to a
 daily run on the `main` tip: one run instead of one per merge (about 20 merges
@@ -1253,10 +1267,11 @@ commit and may produce a CI image artifact; they do not publish production
 binaries, GitHub Releases, or registry tags. Production publication belongs to
 `release-dispatch.yml` and the version-tag `release.yml` workflow.
 
-Branch protection must require nine independent PR **and** merge-queue checks:
+Branch protection must require ten independent PR **and** merge-queue checks:
 the unchanged `Tests` aggregate from `ci.yml`, `Merge Coverage` from
 `coverage.yml`, `Gateway API Conformance` from `gateway-api-conformance.yml`,
 `Mesh E2E Sidecar Live` from `mesh-e2e-sidecar-live.yml`,
+`Mesh E2E ServiceWaypoint Live` from `mesh-e2e-service-waypoint-live.yml`,
 `Multicluster Federation Live` from `multicluster-federation-live.yml`,
 `Multicluster Poller Partition Live` from
 `multicluster-poller-partition-live.yml`,
@@ -2180,8 +2195,9 @@ No release version or build-profile change is part of this rotation.
 ##### Trusted-base relevance for required live gates
 
 `gateway-api-conformance.yml`, `mesh-e2e-sidecar-live.yml`,
-`multicluster-federation-live.yml`, `multicluster-poller-partition-live.yml`, and
-`ambient-host-udp-live.yml` publish required status checks that may legitimately
+`mesh-e2e-service-waypoint-live.yml`, `multicluster-federation-live.yml`,
+`multicluster-poller-partition-live.yml`, and `ambient-host-udp-live.yml`
+publish required status checks that may legitimately
 skip their expensive live job when a pull request touches nothing relevant. That skip is a security boundary: if
 the relevance verdict were computed by the pull request's own copy of
 `.github/scripts/live_suite_path_filter.py`, a pull request could widen
@@ -3129,7 +3145,7 @@ git tag v0.3.0
 
 - Modify `Cargo.toml` with new version, and `openapi.yaml` `info.version` to match
 - Move the relevant `CHANGELOG.md` entries from `Unreleased` to the new version heading
-- All nine publish-blocking required checks green for the exact `main` commit
+- All ten publish-blocking required checks green for the exact `main` commit
   that will be tagged
 - GitHub repo with Actions enabled
 - Write permission to repository
@@ -3152,7 +3168,7 @@ git tag v0.3.0
    gh workflow run release-dispatch.yml --ref main -f version=v1.2.3
    ```
 
-3. The action pins the selected main SHA, validates all nine product checks, and
+3. The action pins the selected main SHA, validates all ten product checks, and
    creates that version tag. Later main commits do not change its target.
 4. Follow the separate **Release** workflow for production build and publishing
    completion. The dispatcher finishing means tag creation succeeded, not that
@@ -3848,7 +3864,7 @@ line-based reader still runs alongside as spelling policy (block-style literal
 One set of checkouts still uses the action default. The trusted Cross policy
 freezes the bytes of these jobs, so a pull request cannot add the key: the
 `create-release`, `docker`, and `docker-ebpf` jobs in `release.yml` (the ARM64
-publication dependency contract), the `changes` relevance jobs of the six
+publication dependency contract), the `changes` relevance jobs of the seven
 kind-based live suites, and the `ambient-host-udp-live` execution job. The
 verifier lists them in `POLICY_FROZEN_CHECKOUT_JOBS`. They change only through
 a reviewed policy migration.
