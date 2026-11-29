@@ -16272,7 +16272,8 @@ mod tests {
             true,
             false,
         );
-        let merged_view = merge_proxy_headers_for_prebuilt_h3_grpc(&prebuilt_obs, &obs_headers);
+        let merged_view =
+            super::merge_proxy_headers_for_prebuilt_h3_grpc(&prebuilt_obs, &obs_headers);
         crate::proxy::headers::merge_proxy_headers_and_strip_for_grpc(
             &mut prebuilt_obs,
             &merged_view,

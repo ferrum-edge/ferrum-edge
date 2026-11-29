@@ -3305,6 +3305,11 @@ impl Plugin for RequestMirror {
             ctx.forwarding_peer_trusted,
             &[HEADER_TRIGGER_KEY, HEADER_FANOUT],
         );
+        if let Some(rejected_real_ip) = ctx.rejected_real_ip_header() {
+            mirror_headers.retain(|(name, _)| {
+                !crate::proxy::headers::field_names_equivalent_for_backends(name, rejected_real_ip)
+            });
+        }
         // Header names configured as credential locations on this route
         // (`key_auth` `header:x-proof`, custom JWT headers, ...) are
         // credentials too, even when the authenticating plugin keeps them.

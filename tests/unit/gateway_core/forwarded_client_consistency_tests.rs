@@ -1,14 +1,16 @@
 //! Table-driven consistency tests for forwarded client headers (issue #7547).
 //!
-//! Asserts that across raw header edge cases (non-UTF-8 last line, non-UTF-8
-//! middle line, non-UTF-8 first line, non-UTF-8 sharing a line with a valid IP,
-//! valid UTF-8 obs-text, repeated lines, empty elements, OWS / folded
-//! whitespace, ASCII malformed entries, and configured `FERRUM_REAL_IP_HEADER`
-//! acceptance/rejection), the client IP resolved by the gateway ALWAYS equals
-//! the client IP a trusted-proxy walk of the forwarded `X-Forwarded-For` header
-//! yields — on HTTP/1.1, HTTP/2, HTTP/3, gRPC, and WebSocket paths — and that
-//! rejected real-IP headers or non-UTF-8 `X-Real-IP` / `Forwarded` headers are
-//! never half-forwarded.
+//! Exercises ingress client-IP resolution and header materialization together
+//! with the shared outbound composers (`build_xff_value`,
+//! `apply_effective_backend_scheme_headers`,
+//! `merge_proxy_headers_and_strip_for_grpc`, and
+//! `collect_forwardable_websocket_headers`) across raw header edge cases
+//! (non-UTF-8 last/middle/first lines, non-UTF-8 sharing a line with a valid
+//! IP, valid UTF-8 obs-text, repeated lines, empty elements, OWS / folded
+//! whitespace, ASCII malformed entries, IPv4-mapped IPv6 hops, and configured
+//! `FERRUM_REAL_IP_HEADER` acceptance/rejection). Live end-to-end HTTP/1.1
+//! gateway dispatch coverage lives in
+//! `tests/functional/functional_forwarded_via_headers_test.rs`.
 
 use ferrum_edge::_test_support::{
     apply_effective_backend_scheme_headers_for_test, build_xff_value_for_test,
@@ -160,11 +162,11 @@ fn xff_raw_header_table_matches_downstream_walk_across_all_protocols() {
             expected_forwarded: "127.0.0.1",
         },
         Case {
-            label: "valid UTF-8 obs-text at end stays wire-valid and agrees on fallback",
+            label: "valid UTF-8 obs-text at end replaces chain on fallback",
             peer: TRUSTED_PEER,
             xff_lines: &[b"203.0.113.7, \xc3\xa9"],
             expected_client: "127.0.0.1",
-            expected_forwarded: "203.0.113.7, \u{00e9}, 127.0.0.1",
+            expected_forwarded: "127.0.0.1",
         },
         Case {
             label: "valid UTF-8 obs-text before client stays wire-valid and agrees",
@@ -209,18 +211,18 @@ fn xff_raw_header_table_matches_downstream_walk_across_all_protocols() {
             expected_forwarded: " \t 198.51.100.1 , \t 203.0.113.7 \t , 10.0.0.1 \t , 127.0.0.1",
         },
         Case {
-            label: "ASCII malformed trailing entry preserves chain and agrees on peer",
+            label: "ASCII malformed trailing entry replaces chain on peer fallback",
             peer: TRUSTED_PEER,
             xff_lines: &[b"203.0.113.7, garbage"],
             expected_client: "127.0.0.1",
-            expected_forwarded: "203.0.113.7, garbage, 127.0.0.1",
+            expected_forwarded: "127.0.0.1",
         },
         Case {
-            label: "ASCII malformed middle entry before trusted hop agrees on peer",
+            label: "ASCII malformed middle entry before trusted hop replaces chain on peer fallback",
             peer: TRUSTED_PEER,
             xff_lines: &[b"203.0.113.7, garbage, 10.0.0.1"],
             expected_client: "127.0.0.1",
-            expected_forwarded: "203.0.113.7, garbage, 10.0.0.1, 127.0.0.1",
+            expected_forwarded: "127.0.0.1",
         },
         Case {
             label: "IPv4-mapped IPv6 client hop canonicalizes and agrees downstream",
@@ -641,4 +643,107 @@ fn wire_forwardable_header_value_rejects_blank_and_control_bytes() {
     assert!(!is_wire_forwardable_header_value("   \t  "));
     assert!(!is_wire_forwardable_header_value("203.0.113.7\r\n"));
     assert!(!is_wire_forwardable_header_value("203.0.113.7\x7f"));
+}
+
+#[test]
+fn rejected_real_ip_header_scrubs_backend_equivalent_aliases_from_raw_headers() {
+    let raw_headers = header_map_from_lines(&[
+        ("cf-connecting-ip", b"203.0.113.7, 198.51.100.1"),
+        ("cf_connecting_ip", b"198.51.100.9"),
+        ("x-keep", b"ok"),
+    ]);
+    let mut ctx = RequestContext::new(TRUSTED_PEER.to_string(), "GET".to_string(), "/".to_string());
+    ctx.set_raw_headers(raw_headers);
+    ctx.mark_rejected_real_ip_header("cf-connecting-ip");
+
+    // Raw map (read by request-header passthrough) must have dropped BOTH
+    // exact and CGI-underscore spellings before materialization ever runs.
+    assert!(ctx.raw_header_get("cf-connecting-ip").is_none());
+    assert!(ctx.raw_header_get("cf_connecting_ip").is_none());
+    assert_eq!(ctx.raw_header_get("x-keep"), Some("ok"));
+
+    ctx.materialize_headers();
+    assert!(!ctx.headers.contains_key("cf-connecting-ip"));
+    assert!(!ctx.headers.contains_key("cf_connecting_ip"));
+    assert_eq!(ctx.headers.get("x-keep").map(String::as_str), Some("ok"));
+}
+
+#[test]
+fn alternate_forwarded_and_x_real_ip_policy_matches_documented_contract() {
+    let trusted_proxies = trusted();
+
+    // Conflicting client-supplied Forwarded and X-Real-IP from an untrusted peer:
+    // - X-Real-IP is stripped whether Forwarded generation is off or on.
+    // - Forwarded is replaced with gateway-owned `for=<client_ip>` when
+    //   `FERRUM_ADD_FORWARDED_HEADER=true`, and passes through when disabled on
+    //   H1/H2/native-H3.
+    let base_untrusted = HashMap::from([
+        ("host".to_string(), "api.example".to_string()),
+        ("x-real-ip".to_string(), "198.51.100.77".to_string()),
+        ("forwarded".to_string(), "for=198.51.100.88".to_string()),
+    ]);
+
+    let mut off_untrusted = base_untrusted.clone();
+    apply_effective_backend_scheme_headers_for_test(
+        &mut off_untrusted,
+        UNTRUSTED_PEER,
+        UNTRUSTED_PEER,
+        &trusted_proxies,
+        true,
+        false,
+    );
+    assert!(!off_untrusted.contains_key("x-real-ip"));
+    assert_eq!(
+        off_untrusted.get("forwarded").map(String::as_str),
+        Some("for=198.51.100.88")
+    );
+    assert_eq!(
+        off_untrusted.get("x-forwarded-for").map(String::as_str),
+        Some(UNTRUSTED_PEER)
+    );
+
+    let mut on_untrusted = base_untrusted;
+    apply_effective_backend_scheme_headers_for_test(
+        &mut on_untrusted,
+        UNTRUSTED_PEER,
+        UNTRUSTED_PEER,
+        &trusted_proxies,
+        true,
+        true,
+    );
+    assert!(!on_untrusted.contains_key("x-real-ip"));
+    assert_eq!(
+        on_untrusted.get("forwarded").map(String::as_str),
+        Some("for=127.0.0.2;proto=https;host=api.example")
+    );
+
+    // Trusted peer sending valid UTF-8 X-Real-IP alongside a different XFF client:
+    // - X-Real-IP passes through when not rejected as FERRUM_REAL_IP_HEADER.
+    // - Forwarded is replaced with the resolved client IP when enabled.
+    let mut on_trusted = HashMap::from([
+        ("host".to_string(), "api.example".to_string()),
+        ("x-forwarded-for".to_string(), "203.0.113.50".to_string()),
+        ("x-real-ip".to_string(), "198.51.100.77".to_string()),
+        ("forwarded".to_string(), "for=198.51.100.88".to_string()),
+    ]);
+    apply_effective_backend_scheme_headers_for_test(
+        &mut on_trusted,
+        "203.0.113.50",
+        TRUSTED_PEER,
+        &trusted_proxies,
+        true,
+        true,
+    );
+    assert_eq!(
+        on_trusted.get("x-real-ip").map(String::as_str),
+        Some("198.51.100.77")
+    );
+    assert_eq!(
+        on_trusted.get("forwarded").map(String::as_str),
+        Some("for=203.0.113.50;proto=https;host=api.example")
+    );
+    assert_eq!(
+        on_trusted.get("x-forwarded-for").map(String::as_str),
+        Some("203.0.113.50, 127.0.0.1")
+    );
 }

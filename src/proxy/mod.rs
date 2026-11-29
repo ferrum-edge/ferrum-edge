@@ -5808,18 +5808,23 @@ pub(crate) fn forwarding_peer_is_trusted(
 ///   `client_ip`, preserve the chain and append `peer_ip`.
 /// - **Trusted peer, fallback to peer (`client_ip == peer_ip`) with disagreeing
 ///   chain:** e.g. a non-UTF-8 `X-Forwarded-For` field line was dropped during
-///   header materialization, or a configured `FERRUM_REAL_IP_HEADER` was
-///   rejected while an inbound XFF chain was present. Appending `peer_ip` to
-///   the remaining text would make downstream proxies resolve a different
-///   client than the gateway did, so the inbound chain is **replaced** with
-///   `peer_ip` alone.
+///   header materialization, an ASCII malformed boundary caused fallback to
+///   `peer_ip`, or a configured `FERRUM_REAL_IP_HEADER` was rejected while an
+///   inbound XFF chain was present. Appending `peer_ip` to the remaining text
+///   would preserve malformed or discarded untrusted entries, so whenever
+///   `client_ip == peer_ip` the inbound chain is **replaced** with `peer_ip`
+///   alone.
 /// - **Trusted peer, distinct resolved client (`client_ip != peer_ip`) with
 ///   disagreeing or absent chain:** e.g. `FERRUM_REAL_IP_HEADER` resolved the
 ///   client while an inbound XFF chain carried a different rightmost untrusted
 ///   address, or a non-UTF-8 line carried the real client after a comma. Seed
 ///   `client_ip, peer_ip` (replacing the inbound chain if `client_ip` itself
 ///   belongs to `trusted_proxies` or the inbound chain is not wire-forwardable)
-///   so a downstream trusted-proxy walk yields `client_ip`.
+///   so a downstream trusted-proxy walk sharing `FERRUM_TRUSTED_PROXIES` yields
+///   `client_ip` whenever `client_ip` is outside `FERRUM_TRUSTED_PROXIES`, and
+///   sees only trusted hops (failing closed to its own peer) otherwise. Enable
+///   `FERRUM_ADD_FORWARDED_HEADER=true` when a downstream needs a trusted-hop
+///   `client_ip` verbatim across shared trust lists.
 ///
 /// Truth table (identical across H1/H2/H3 frontends, HBONE, gRPC, and WebSocket):
 ///
@@ -5827,7 +5832,7 @@ pub(crate) fn forwarding_peer_is_trusted(
 /// |------------------------------------------------|--------------------|----------------|--------------------------|
 /// | no proxy in front                              | none               | equal          | `peer`                   |
 /// | trusted LB sending agreeing XFF                | `…, client`        | differ         | `…, client, peer`        |
-/// | trusted LB sending non-UTF-8 fallback XFF      | disagrees w/ peer  | equal          | `peer`                   |
+/// | trusted LB fallback to peer (non-UTF-8/malformed) | any             | equal          | `peer`                   |
 /// | trusted LB sending real-IP header (no XFF)     | none               | differ         | `client, peer`           |
 /// | real-IP header + disagreeing passthrough XFF   | `…` (other client) | differ         | `…, client, peer`        |
 /// | untrusted peer (spoofed XFF)                   | dropped            | equal          | `peer`                   |
@@ -5849,8 +5854,8 @@ fn canonical_ip_eq(left: &str, right: &str) -> bool {
     }
     match (left.parse::<IpAddr>(), right.parse::<IpAddr>()) {
         (Ok(left), Ok(right)) => {
-            crate::util::client_identity::canonical_ip_string(left)
-                == crate::util::client_identity::canonical_ip_string(right)
+            crate::util::client_identity::canonical_ip(left)
+                == crate::util::client_identity::canonical_ip(right)
         }
         _ => false,
     }
@@ -5881,6 +5886,15 @@ pub(crate) fn build_xff_value_cow<'a>(
     });
     match (existing_xff, peer_addr) {
         (Some(xff), Some(peer_addr)) => {
+            if canonical_ip_eq(client_ip, peer_ip) {
+                // Gateway fell back to the direct peer (e.g. non-UTF-8 XFF
+                // line dropped during header materialization, malformed
+                // boundary in the chain, all-trusted chain, or a rejected
+                // FERRUM_REAL_IP_HEADER). Replace the inbound chain with the
+                // direct peer alone so outbound XFF contains only trusted hops
+                // and never preserves malformed or discarded untrusted entries.
+                return Cow::Borrowed(peer_ip);
+            }
             let candidate_resolved = client_ip::resolve_client_ip_parsed(
                 peer_ip,
                 &peer_addr,
@@ -5893,14 +5907,6 @@ pub(crate) fn build_xff_value_cow<'a>(
                 val.push_str(", ");
                 val.push_str(peer_ip);
                 Cow::Owned(val)
-            } else if canonical_ip_eq(client_ip, peer_ip) {
-                // Gateway fell back to the direct peer (e.g. non-UTF-8 XFF
-                // line dropped during header materialization, or a rejected
-                // FERRUM_REAL_IP_HEADER) while the surviving materialized
-                // chain would resolve to a different client. Replace with the
-                // direct peer so downstream walks never surface the discarded
-                // client.
-                Cow::Borrowed(peer_ip)
             } else {
                 let client_is_trusted = client_ip
                     .parse::<IpAddr>()
@@ -7063,6 +7069,69 @@ pub(crate) fn apply_effective_backend_scheme_headers(
     }
     if let Some(forwarded) = forwarded {
         headers.insert("forwarded".to_string(), forwarded);
+    }
+}
+
+/// Snapshot of the gateway-owned forwarding headers computed once at native
+/// gRPC dispatch so a late finalized-request-egress header overlay cannot
+/// overwrite `X-Forwarded-*` / `Forwarded` or reintroduce an untrusted
+/// `X-Real-IP` / rejected `FERRUM_REAL_IP_HEADER`, without calling
+/// `build_xff_value` a second time and appending the peer hop twice (issue
+/// #7547).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SealedBackendForwardingHeaders {
+    xff: Option<String>,
+    xfp: Option<String>,
+    xfh: Option<String>,
+    forwarded: Option<String>,
+    add_forwarded_header: bool,
+    peer_trusted: bool,
+    rejected_real_ip: Option<String>,
+}
+
+impl SealedBackendForwardingHeaders {
+    fn capture(
+        headers: &HashMap<String, String>,
+        peer_trusted: bool,
+        add_forwarded_header: bool,
+        rejected_real_ip: Option<&str>,
+    ) -> Self {
+        Self {
+            xff: headers.get("x-forwarded-for").cloned(),
+            xfp: headers.get("x-forwarded-proto").cloned(),
+            xfh: headers.get("x-forwarded-host").cloned(),
+            forwarded: add_forwarded_header
+                .then(|| headers.get("forwarded").cloned())
+                .flatten(),
+            add_forwarded_header,
+            peer_trusted,
+            rejected_real_ip: rejected_real_ip.map(str::to_owned),
+        }
+    }
+
+    fn reapply(&self, headers: &mut HashMap<String, String>) {
+        headers.retain(|name, _| {
+            !name.eq_ignore_ascii_case("x-forwarded-for")
+                && !name.eq_ignore_ascii_case("x-forwarded-proto")
+                && !name.eq_ignore_ascii_case("x-forwarded-host")
+                && (!self.add_forwarded_header || !name.eq_ignore_ascii_case("forwarded"))
+                && (self.peer_trusted || !name.eq_ignore_ascii_case("x-real-ip"))
+                && self.rejected_real_ip.as_deref().is_none_or(|rejected| {
+                    !headers_mod::field_names_equivalent_for_backends(name, rejected)
+                })
+        });
+        if let Some(xff) = &self.xff {
+            headers.insert("x-forwarded-for".to_string(), xff.clone());
+        }
+        if let Some(xfp) = &self.xfp {
+            headers.insert("x-forwarded-proto".to_string(), xfp.clone());
+        }
+        if let Some(xfh) = &self.xfh {
+            headers.insert("x-forwarded-host".to_string(), xfh.clone());
+        }
+        if let Some(forwarded) = &self.forwarded {
+            headers.insert("forwarded".to_string(), forwarded.clone());
+        }
     }
 }
 
@@ -42864,7 +42933,9 @@ async fn handle_proxy_request_inner(
     //     `MeshMtls` still falls through for native gRPC and translated
     //     gRPC-Web, including request-body representations finalized by policy.
     if grpc_uses_native_dispatch {
-        {
+        let sealed_grpc_forwarding = {
+            let rejected_real_ip = ctx.rejected_real_ip_header().map(str::to_owned);
+            let peer_trusted = ctx.forwarding_peer_trusted;
             let grpc_proxy_headers = owned_proxy_headers.as_mut().unwrap_or(&mut ctx.headers);
             apply_effective_backend_scheme_headers(
                 grpc_proxy_headers,
@@ -42874,7 +42945,13 @@ async fn handle_proxy_request_inner(
                 ctx.request_is_secure,
                 state.add_forwarded_header,
             );
-        }
+            SealedBackendForwardingHeaders::capture(
+                grpc_proxy_headers,
+                peer_trusted,
+                state.add_forwarded_header,
+                rejected_real_ip.as_deref(),
+            )
+        };
         // `owned_proxy_headers` is read back through `as_ref()` at each use rather
         // than held in a long-lived borrow: the finalized-request-egress phase below
         // needs `&mut ctx` and may publish backend header overlay entries.
@@ -43513,30 +43590,13 @@ async fn handle_proxy_request_inner(
                     egress.backend_header_overlay,
                     &state.mesh_egress_strip_baggage_keys,
                 );
-                // Re-seal gateway-owned forwarding identity (and strip any
-                // rejected configured real-IP header) after a late egress
-                // overlay so buffered native gRPC cannot have X-Forwarded-* or
-                // Forwarded overwritten by a pre-proxy overlay (issue #7547).
-                {
-                    let grpc_proxy_headers =
-                        owned_proxy_headers.as_mut().unwrap_or(&mut ctx.headers);
-                    if let Some(rejected_real_ip) = ctx.rejected_real_ip_header() {
-                        grpc_proxy_headers.retain(|name, _| {
-                            !headers_mod::field_names_equivalent_for_backends(
-                                name,
-                                rejected_real_ip,
-                            )
-                        });
-                    }
-                    apply_effective_backend_scheme_headers(
-                        grpc_proxy_headers,
-                        &ctx.client_ip,
-                        &socket_ip,
-                        &state.trusted_proxies,
-                        ctx.request_is_secure,
-                        state.add_forwarded_header,
-                    );
-                }
+                // Re-seal the pre-overlay gateway-owned forwarding headers (and
+                // strip any untrusted X-Real-IP or rejected configured real-IP
+                // header) after a late egress overlay without re-running
+                // `build_xff_value` and appending the peer hop twice (issue
+                // #7547).
+                sealed_grpc_forwarding
+                    .reapply(owned_proxy_headers.as_mut().unwrap_or(&mut ctx.headers));
                 plugin_execution_ns += egress_start.elapsed().as_nanos() as u64;
                 rejected_by_egress = !matches!(egress.result, PluginResult::Continue);
                 final_body_result = egress.result;
@@ -79098,6 +79158,95 @@ mod tests {
             "2001:DB8::1, 10.0.0.7",
             "IPv6 case differences must not duplicate the client in the chain"
         );
+        // Malformed-boundary fallback to direct peer: outbound XFF is replaced
+        // with the peer alone so neither garbage nor earlier untrusted entries
+        // leak downstream (issue #7547).
+        assert_eq!(
+            build_xff_value(
+                Some("203.0.113.7, garbage"),
+                "10.0.0.7",
+                "10.0.0.7",
+                &lb_trusted
+            ),
+            "10.0.0.7"
+        );
+    }
+
+    #[test]
+    fn sealed_backend_forwarding_headers_reapply_is_idempotent_and_blocks_tampering() {
+        let lb_trusted = client_ip::TrustedProxies::parse_strict("10.0.0.7", "test")
+            .expect("valid trusted proxy list");
+        let mut headers = HashMap::from([
+            ("host".to_string(), "api.example".to_string()),
+            ("x-forwarded-for".to_string(), "203.0.113.50".to_string()),
+            ("x-keep".to_string(), "ok".to_string()),
+        ]);
+        apply_effective_backend_scheme_headers(
+            &mut headers,
+            "203.0.113.50",
+            "10.0.0.7",
+            &lb_trusted,
+            true,
+            true,
+        );
+        let sealed = SealedBackendForwardingHeaders::capture(
+            &headers,
+            false,
+            true,
+            Some("cf-connecting-ip"),
+        );
+        assert_eq!(
+            headers.get("x-forwarded-for").map(String::as_str),
+            Some("203.0.113.50, 10.0.0.7")
+        );
+
+        // Empty overlay: re-applying must NOT append the trusted peer a second
+        // time or mutate any gateway-owned forwarding header.
+        sealed.reapply(&mut headers);
+        assert_eq!(
+            headers.get("x-forwarded-for").map(String::as_str),
+            Some("203.0.113.50, 10.0.0.7")
+        );
+        assert_eq!(
+            headers.get("x-forwarded-proto").map(String::as_str),
+            Some("https")
+        );
+        assert_eq!(
+            headers.get("forwarded").map(String::as_str),
+            Some("for=203.0.113.50;proto=https;host=api.example")
+        );
+
+        // Hostile non-empty overlay trying to overwrite forwarding identity,
+        // inject untrusted X-Real-IP, or reintroduce a rejected real-IP alias.
+        headers.insert("X-Forwarded-For".to_string(), "1.2.3.4".to_string());
+        headers.insert("X-Forwarded-Proto".to_string(), "http".to_string());
+        headers.insert("Forwarded".to_string(), "for=1.2.3.4".to_string());
+        headers.insert("X-Real-IP".to_string(), "1.2.3.4".to_string());
+        headers.insert("cf_connecting_ip".to_string(), "1.2.3.4".to_string());
+        headers.insert("x-overlay-allowed".to_string(), "yes".to_string());
+        sealed.reapply(&mut headers);
+
+        assert_eq!(
+            headers.get("x-forwarded-for").map(String::as_str),
+            Some("203.0.113.50, 10.0.0.7")
+        );
+        assert!(!headers.contains_key("X-Forwarded-For"));
+        assert_eq!(
+            headers.get("x-forwarded-proto").map(String::as_str),
+            Some("https")
+        );
+        assert_eq!(
+            headers.get("forwarded").map(String::as_str),
+            Some("for=203.0.113.50;proto=https;host=api.example")
+        );
+        assert!(!headers.contains_key("X-Real-IP"));
+        assert!(!headers.contains_key("x-real-ip"));
+        assert!(!headers.contains_key("cf_connecting_ip"));
+        assert_eq!(
+            headers.get("x-overlay-allowed").map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(headers.get("x-keep").map(String::as_str), Some("ok"));
     }
 
     /// Complementary ordering guard for the inbound HBONE relay synthesis that

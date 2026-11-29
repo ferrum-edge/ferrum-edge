@@ -53,10 +53,11 @@ fn hostile_request_trailers() -> Vec<(&'static str, &'static str)> {
         ("authorization", "Bearer forged"),
         ("x-api-key", "forged"),
         ("cookie", "session=forged"),
-        // Forwarding identity the gateway regenerates.
+        // Forwarding identity the gateway regenerates or forbids in trailers.
         ("x-forwarded-for", "10.0.0.1"),
         ("x-forwarded-proto", "https"),
         ("forwarded", "for=10.0.0.1"),
+        ("x-real-ip", "203.0.113.55"),
         ("via", "1.1 attacker"),
         // RFC 9110 section 7.6.1 request-direction hop-by-hop framing controls.
         ("connection", "close"),

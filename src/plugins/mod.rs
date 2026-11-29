@@ -7067,15 +7067,6 @@ impl RequestContext {
         self.set_request_assertion_state(name, None);
     }
 
-    /// Shared handle to the route's request-trailer strip list, for the late
-    /// request-trailer boundaries that outlive this context (streaming
-    /// request-body adapters and HTTP/3 upload pumps): every configured
-    /// credential header location plus every header a plugin on the route
-    /// owns as a gateway assertion (`claim_headers` / `output_claim_headers`
-    /// destinations, whatever any trigger decides). One reference-count
-    /// increment, and `None` when the route configures neither, so an
-    /// unauthenticated route carries nothing into its body adapter. A context
-    /// that never received the strip list falls back to the credential list.
     /// Record the configured `FERRUM_REAL_IP_HEADER` name (already lowercase)
     /// so late request-trailer boundaries strip it on every protocol path.
     pub fn set_configured_real_ip_header(&mut self, name: &str) {
@@ -7083,8 +7074,9 @@ impl RequestContext {
     }
 
     /// Record that ingress rejected the configured `FERRUM_REAL_IP_HEADER`
-    /// (`name`), stripping it from raw/materialized headers and sealing its
-    /// absence through final backend egress (issue #7547).
+    /// (`name`), stripping it (and any backend-equivalent spelling) from
+    /// raw/materialized headers and sealing its absence through final backend
+    /// egress and secondary requests (issue #7547).
     pub fn mark_rejected_real_ip_header(&mut self, name: &str) {
         self.remove_raw_header(name);
         self.rejected_real_ip_header = Some(name.to_ascii_lowercase());
@@ -7096,6 +7088,17 @@ impl RequestContext {
         self.rejected_real_ip_header.as_deref()
     }
 
+    /// Shared handle to the route's request-trailer strip list, for the late
+    /// request-trailer boundaries that outlive this context (streaming
+    /// request-body adapters and HTTP/3 upload pumps): every configured
+    /// credential header location, every header a plugin on the route owns as
+    /// a gateway assertion (`claim_headers` / `output_claim_headers`
+    /// destinations, whatever any trigger decides), plus any configured
+    /// `FERRUM_REAL_IP_HEADER` name (issue #7547). One reference-count
+    /// increment when no real-IP header is configured, and `None` when the
+    /// route configures none of these, so an unauthenticated default route
+    /// carries nothing into its body adapter. A context that never received
+    /// the strip list falls back to the credential list.
     pub(crate) fn request_trailer_credential_header_names(&self) -> Option<Arc<Vec<String>>> {
         let base = self
             .request_trailer_strip_headers
@@ -7767,22 +7770,34 @@ impl RequestContext {
         self.raw_headers = Some(Arc::new(headers));
     }
 
-    /// Remove every field line of `name` from the raw ingress header map (and
-    /// from the materialized map if already populated).
+    /// Remove every field line matching `name` (including backend-equivalent
+    /// spellings such as underscore aliases) from the raw ingress header map
+    /// (and from the materialized map if already populated).
     ///
     /// Used at ingress to strip a rejected or untrusted configured
     /// `FERRUM_REAL_IP_HEADER` before header materialization, passthrough, or
     /// any backend builder can observe or forward it (issue #7547). No-op
-    /// without cloning when the header is absent.
+    /// without cloning when no matching header is present.
     pub fn remove_raw_header(&mut self, name: &str) {
-        if let Some(raw) = self.raw_headers.as_mut()
-            && raw.contains_key(name)
-        {
-            Arc::make_mut(raw).remove(name);
+        if let Some(raw) = self.raw_headers.as_mut() {
+            let matching_keys: Vec<http::HeaderName> = raw
+                .keys()
+                .filter(|key| {
+                    crate::proxy::headers::field_names_equivalent_for_backends(key.as_str(), name)
+                })
+                .cloned()
+                .collect();
+            if !matching_keys.is_empty() {
+                let raw_mut = Arc::make_mut(raw);
+                for key in matching_keys {
+                    raw_mut.remove(key);
+                }
+            }
         }
         if self.headers_materialized {
-            self.headers
-                .retain(|key, _| !key.eq_ignore_ascii_case(name));
+            self.headers.retain(|key, _| {
+                !crate::proxy::headers::field_names_equivalent_for_backends(key, name)
+            });
         }
     }
 
