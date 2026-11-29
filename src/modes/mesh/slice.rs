@@ -2407,17 +2407,68 @@ impl MeshSlice {
 
             let mut projected = project_http_routes(&current_drs);
             if !mesh.destination_rules.is_empty() {
-                for _ in 0..2 {
+                let mut seen_dr_sets: Vec<Vec<MeshDestinationRule>> = vec![current_drs.clone()];
+                let mut converged = false;
+                for _ in 0..4 {
                     let carried_hosts =
                         carried_route_destination_hosts(&projected, &virtual_service_l4_upstreams);
                     let xns_targets = cross_namespace_target_services(&projected);
                     let xns_ns: BTreeSet<&str> = xns_targets.iter().map(|(ns, _)| *ns).collect();
                     let next_drs = admit_slice_destination_rules(&carried_hosts, &xns_ns);
                     if next_drs == current_drs {
+                        converged = true;
                         break;
                     }
+                    if seen_dr_sets.contains(&next_drs) {
+                        // Oscillation (e.g. a GAMMA route's own external host
+                        // admits a DR that expands that route past the 64-branch
+                        // limit): withhold every oscillating route under the
+                        // union of seen DR sets, then verify every surviving
+                        // proxy also survives the resulting final DR set so no
+                        // carried route can be dropped by the data plane.
+                        seen_dr_sets.push(next_drs);
+                        break;
+                    }
+                    seen_dr_sets.push(next_drs.clone());
                     current_drs = next_drs;
                     projected = project_http_routes(&current_drs);
+                }
+                if !converged {
+                    let mut union_drs: Vec<MeshDestinationRule> = Vec::new();
+                    for dr_set in &seen_dr_sets {
+                        for dr in dr_set {
+                            if !union_drs.contains(dr) {
+                                union_drs.push(dr.clone());
+                            }
+                        }
+                    }
+                    let mut withheld = project_http_routes(&union_drs);
+                    let final_hosts =
+                        carried_route_destination_hosts(&withheld, &virtual_service_l4_upstreams);
+                    let final_xns_targets = cross_namespace_target_services(&withheld);
+                    let final_xns_ns: BTreeSet<&str> =
+                        final_xns_targets.iter().map(|(ns, _)| *ns).collect();
+                    let final_drs = admit_slice_destination_rules(&final_hosts, &final_xns_ns);
+                    if final_drs != union_drs {
+                        let under_final = project_http_routes(&final_drs);
+                        let valid_under_final: HashSet<String> = under_final
+                            .proxies
+                            .iter()
+                            .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str))
+                            .map(str::to_string)
+                            .collect();
+                        let invalid: HashSet<String> = withheld
+                            .proxies
+                            .iter()
+                            .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str))
+                            .filter(|id| !valid_under_final.contains(*id))
+                            .map(str::to_string)
+                            .collect();
+                        if !invalid.is_empty() {
+                            prune_proxies_from_route_set(&mut withheld, &invalid);
+                        }
+                    }
+                    projected = withheld;
                 }
             }
             projected
@@ -5036,19 +5087,22 @@ fn reconcile_consumer_and_producer_gamma_routes(
                 merged_rules.push(gamma_consumer_abort_barrier(None, Some(port), barrier_port));
             }
             merged_rules.extend(producer_kept_rules);
-            let (combined_splits, combined_branch_count) = rules_split_and_branch_counts(
-                &merged_rules,
-                consumer_proxy_clone.as_ref(),
-                &[&local_set.upstreams, &producer_set.upstreams],
+            let split_ctx = SplitBranchContext {
                 mesh,
                 admitted_destination_rules,
-                consumer_namespace,
+                effective_namespace: consumer_namespace,
                 cluster_domain,
-                if node_waypoint_capture_scoping {
+                topology: if node_waypoint_capture_scoping {
                     SplitLegTopology::NodeWaypoint
                 } else {
                     SplitLegTopology::Sidecar
                 },
+            };
+            let (combined_splits, combined_branch_count) = rules_split_and_branch_counts(
+                &merged_rules,
+                consumer_proxy_clone.as_ref(),
+                &[&local_set.upstreams, &producer_set.upstreams],
+                &split_ctx,
             );
             let extra_targets = collect_extra_producer_targets(
                 local_set,
@@ -5133,19 +5187,22 @@ fn reconcile_consumer_and_producer_gamma_routes(
             let producer_rules = producer_dispatch_rules(producer_set, producer_proxy_id);
             let mut merged_rules = guarded_consumer_rules.clone();
             merged_rules.extend(producer_rules);
-            let (combined_splits, combined_branch_count) = rules_split_and_branch_counts(
-                &merged_rules,
-                consumer_proxy_clone.as_ref(),
-                &[&local_set.upstreams, &producer_set.upstreams],
+            let split_ctx = SplitBranchContext {
                 mesh,
                 admitted_destination_rules,
-                consumer_namespace,
+                effective_namespace: consumer_namespace,
                 cluster_domain,
-                if node_waypoint_capture_scoping {
+                topology: if node_waypoint_capture_scoping {
                     SplitLegTopology::NodeWaypoint
                 } else {
                     SplitLegTopology::Sidecar
                 },
+            };
+            let (combined_splits, combined_branch_count) = rules_split_and_branch_counts(
+                &merged_rules,
+                consumer_proxy_clone.as_ref(),
+                &[&local_set.upstreams, &producer_set.upstreams],
+                &split_ctx,
             );
             let extra_targets = collect_extra_producer_targets(
                 local_set,
@@ -5199,15 +5256,18 @@ fn reconcile_consumer_and_producer_gamma_routes(
                 // rule set still fits data-plane split/branch limits.
                 let mut fallback_rules = guarded_consumer_rules;
                 fallback_rules.extend(consumer_passthrough);
+                let fallback_ctx = SplitBranchContext {
+                    mesh,
+                    admitted_destination_rules,
+                    effective_namespace: consumer_namespace,
+                    cluster_domain,
+                    topology: SplitLegTopology::NodeWaypoint,
+                };
                 let (fallback_splits, fallback_branch_count) = rules_split_and_branch_counts(
                     &fallback_rules,
                     consumer_proxy_clone.as_ref(),
                     &[&local_set.upstreams],
-                    mesh,
-                    admitted_destination_rules,
-                    consumer_namespace,
-                    cluster_domain,
-                    SplitLegTopology::NodeWaypoint,
+                    &fallback_ctx,
                 );
                 if fallback_splits.len() <= crate::plugins::mesh_route_dispatch::MAX_WEIGHTED_SPLITS
                     && fallback_branch_count
@@ -5259,15 +5319,18 @@ fn reconcile_consumer_and_producer_gamma_routes(
                     }));
                 }
             }
+            let passthrough_ctx = SplitBranchContext {
+                mesh,
+                admitted_destination_rules,
+                effective_namespace: consumer_namespace,
+                cluster_domain,
+                topology: SplitLegTopology::NodeWaypoint,
+            };
             let (combined_splits, combined_branch_count) = rules_split_and_branch_counts(
                 &merged_rules,
                 consumer_proxy_clone.as_ref(),
                 &[&local_set.upstreams],
-                mesh,
-                admitted_destination_rules,
-                consumer_namespace,
-                cluster_domain,
-                SplitLegTopology::NodeWaypoint,
+                &passthrough_ctx,
             );
             let target_auth = MeshHttpRouteCrossNamespaceTarget {
                 proxy_namespace: String::new(),
@@ -5613,6 +5676,14 @@ enum SplitLegTopology {
     ServiceWaypoint,
 }
 
+struct SplitBranchContext<'a> {
+    mesh: &'a MeshConfig,
+    admitted_destination_rules: &'a [MeshDestinationRule],
+    effective_namespace: &'a str,
+    cluster_domain: &'a str,
+    topology: SplitLegTopology,
+}
+
 /// Whether a weighted split upstream expands leg-by-leg on the data plane
 /// (matching `src/modes/mesh/mod.rs:6075-6258`) instead of remaining a single
 /// flattened `upstream_id` entry in the NodeWaypoint authorization table.
@@ -5684,35 +5755,44 @@ fn expanded_split_leg_is_dialable(
         mesh.services.iter().any(|svc| {
             svc.namespace == svc_ns
                 && svc.name == svc_name
-                && svc.ports.iter().any(|sp| {
-                    if sp.port != port {
-                        return false;
-                    }
-                    let has_local = super::matched_local_service_workloads(
-                        svc,
-                        &mesh.workloads,
-                        mesh.multi_cluster.as_ref(),
-                    )
+                && crate::modes::mesh::service_http_family_ports(svc)
                     .into_iter()
-                    .any(|wl| !wl.addresses.is_empty() && sp.backend_port_for(&wl.ports).is_some());
-                    if has_local {
-                        return true;
-                    }
-                    if topology == SplitLegTopology::Sidecar && mesh.multi_cluster.is_some() {
-                        let mut remote_targets = Vec::new();
-                        super::append_cross_cluster_mesh_targets(
-                            &mut remote_targets,
-                            cluster_domain,
+                    .any(|sp| {
+                        if sp.port != port {
+                            return false;
+                        }
+                        let has_local = super::matched_local_service_workloads(
                             svc,
-                            sp,
-                            sp.protocol,
                             &mesh.workloads,
                             mesh.multi_cluster.as_ref(),
-                        );
-                        return !remote_targets.is_empty();
-                    }
-                    false
-                })
+                        )
+                        .into_iter()
+                        .any(|wl| {
+                            !wl.addresses.is_empty() && sp.backend_port_for(&wl.ports).is_some()
+                        });
+                        if has_local {
+                            return true;
+                        }
+                        if topology == SplitLegTopology::Sidecar && mesh.multi_cluster.is_some() {
+                            let mut remote_targets = Vec::new();
+                            let effective_protocol = svc
+                                .protocol_overrides
+                                .get(&sp.port)
+                                .copied()
+                                .unwrap_or(sp.protocol);
+                            super::append_cross_cluster_mesh_targets(
+                                &mut remote_targets,
+                                cluster_domain,
+                                svc,
+                                sp,
+                                effective_protocol,
+                                &mesh.workloads,
+                                mesh.multi_cluster.as_ref(),
+                            );
+                            return !remote_targets.is_empty();
+                        }
+                        false
+                    })
         })
     } else {
         true
@@ -5732,11 +5812,7 @@ fn rules_split_and_branch_counts(
     rules: &[serde_json::Value],
     proxy: Option<&serde_json::Value>,
     upstream_pools: &[&[serde_json::Value]],
-    mesh: &MeshConfig,
-    admitted_destination_rules: &[MeshDestinationRule],
-    effective_namespace: &str,
-    cluster_domain: &str,
-    topology: SplitLegTopology,
+    ctx: &SplitBranchContext<'_>,
 ) -> (HashSet<String>, usize) {
     let mut upstream_ids: HashSet<String> = HashSet::new();
     let mut authz_branches: BTreeSet<(String, u16)> = BTreeSet::new();
@@ -5809,19 +5885,19 @@ fn rules_split_and_branch_counts(
                 .collect();
             if split_expands_into_legs(
                 &targets,
-                admitted_destination_rules,
-                effective_namespace,
-                cluster_domain,
-                topology,
+                ctx.admitted_destination_rules,
+                ctx.effective_namespace,
+                ctx.cluster_domain,
+                ctx.topology,
             ) {
                 for (host, port) in targets {
                     if expanded_split_leg_is_dialable(
                         host,
                         port,
-                        mesh,
-                        effective_namespace,
-                        cluster_domain,
-                        topology,
+                        ctx.mesh,
+                        ctx.effective_namespace,
+                        ctx.cluster_domain,
+                        ctx.topology,
                     ) {
                         authz_branches.insert((host.to_ascii_lowercase(), port));
                     }
