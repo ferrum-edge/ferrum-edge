@@ -6795,7 +6795,10 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                 "backend_host".to_string(),
                 serde_json::Value::String(config::GAMMA_NO_FORWARD_HOST.to_string()),
             );
-            destination.insert("backend_port".to_string(), serde_json::json!(80));
+            destination.insert(
+                "backend_port".to_string(),
+                serde_json::json!(config::GAMMA_NO_FORWARD_PORT),
+            );
         }
         if !rule
             .get("redirect")

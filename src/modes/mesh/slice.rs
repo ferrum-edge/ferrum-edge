@@ -5893,9 +5893,27 @@ fn classify_direct_branch(
 ) -> MaterializedBranch {
     match classify_branch_host(host, ctx) {
         ClassifiedBranchHost::Service(svc_ns, svc_name) => {
-            let distinct_clone = has_rewrite_authority
-                && (svc_ns != ctx.effective_namespace
-                    || ctx.topology == SplitLegTopology::ServiceWaypoint);
+            let distinct_clone = match ctx.topology {
+                SplitLegTopology::NodeWaypoint => false,
+                SplitLegTopology::Sidecar => {
+                    has_rewrite_authority && svc_ns != ctx.effective_namespace
+                }
+                SplitLegTopology::ServiceWaypoint => {
+                    has_rewrite_authority
+                        && (svc_ns != ctx.effective_namespace
+                            || ctx.mesh.services.iter().any(|svc| {
+                                svc.namespace == svc_ns
+                                    && svc.name == svc_name
+                                    && super::matched_local_service_workloads(
+                                        svc,
+                                        &ctx.mesh.workloads,
+                                        ctx.mesh.multi_cluster.as_ref(),
+                                    )
+                                    .into_iter()
+                                    .any(|wl| wl.node_waypoint.is_none())
+                            }))
+                }
+            };
             MaterializedBranch::ServicePort(svc_ns, svc_name, port, distinct_clone)
         }
         ClassifiedBranchHost::UnmodeledService | ClassifiedBranchHost::External => {
@@ -5918,6 +5936,7 @@ fn insert_split_branches(
         ctx.topology,
     ) {
         let mut external_index: usize = 0;
+        let mut added_leg = false;
         for &(host, port) in targets {
             match classify_branch_host(host, ctx) {
                 ClassifiedBranchHost::Service(svc_ns, svc_name) => {
@@ -5932,6 +5951,7 @@ fn insert_split_branches(
                         branches.insert(MaterializedBranch::ServicePort(
                             svc_ns, svc_name, port, false,
                         ));
+                        added_leg = true;
                     }
                 }
                 ClassifiedBranchHost::UnmodeledService => {}
@@ -5941,8 +5961,18 @@ fn insert_split_branches(
                         external_index,
                     ));
                     external_index += 1;
+                    added_leg = true;
                 }
             }
+        }
+        if !added_leg {
+            // A fully unavailable GAMMA split is rewritten on the data plane
+            // (`mod.rs:6796-6799`) to the `GAMMA_NO_FORWARD_HOST:65535` 503
+            // destination, which deduplicates with the GAMMA proxy placeholder.
+            branches.insert(MaterializedBranch::DirectExternal(
+                crate::modes::mesh::config::GAMMA_NO_FORWARD_HOST.to_string(),
+                crate::modes::mesh::config::GAMMA_NO_FORWARD_PORT,
+            ));
         }
     } else {
         branches.insert(MaterializedBranch::Upstream(split_id.to_string()));

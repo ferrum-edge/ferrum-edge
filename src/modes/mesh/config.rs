@@ -7463,6 +7463,11 @@ pub(crate) const GAMMA_ROUTE_UPSTREAM_ID_PREFIX: &str = "istio-vs-upstream-gamma
 /// an unavailable backend Service). Excluded from Sidecar egress checks.
 pub(crate) const GAMMA_NO_FORWARD_HOST: &str = "gamma-no-forward.ferrum.invalid.";
 
+/// Placeholder port paired with [`GAMMA_NO_FORWARD_HOST`] on GAMMA proxies,
+/// per-port 404 barriers, and unavailable-backend 503 rewrites so they all
+/// deduplicate to one authorization branch entry.
+pub(crate) const GAMMA_NO_FORWARD_PORT: u16 = 65535;
+
 /// Prefix of the `mesh.virtual_service_http_routes` binding name a GAMMA route
 /// group writes (`gamma_<service namespace>_<service>`). Kubernetes names never
 /// contain `_`, so it never collides with a VirtualService binding.

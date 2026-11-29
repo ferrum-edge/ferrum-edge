@@ -2252,7 +2252,7 @@ fn expanded_external_splits_count_per_split_residual_upstreams_against_branch_li
     let mut rewritten_splits = 0usize;
     for upstream in &mut cfg.upstreams {
         if upstream.namespace == "clients"
-            && upstream.id.starts_with("istio-vs-gamma_")
+            && upstream.id.starts_with("istio-vs-upstream-gamma_")
             && let Some(template) = upstream.targets.first().cloned()
         {
             upstream.targets = (0..22usize)
@@ -2298,6 +2298,7 @@ fn expanded_external_splits_count_per_split_residual_upstreams_against_branch_li
 
     let mut clients_nw_runtime = runtime_for_topology(MeshTopology::NodeWaypoint);
     clients_nw_runtime.namespace = "clients".to_string();
+    clients_nw_runtime.sidecar_enforced = true;
     let slice = slice_for(&cfg, &clients_nw_runtime);
     assert_eq!(
         slice.http_routes.proxies.len(),
