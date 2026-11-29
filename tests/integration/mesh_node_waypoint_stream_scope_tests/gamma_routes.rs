@@ -993,6 +993,257 @@ fn node_waypoint_gamma_merge_preserves_producer_when_combined_splits_exceed_limi
     );
 }
 
+/// Phase 2 (#7538): the data plane enforces `MAX_NODE_WAYPOINT_ROUTE_BRANCHES`
+/// (64) for direct-backend routes as well as weighted splits. When a consumer
+/// with 33 distinct direct backends and a producer with 33 distinct direct
+/// backends would combine to 66 > 64 on a `NodeWaypoint`, withhold the
+/// consumer override and keep the standalone producer intact.
+#[test]
+fn node_waypoint_gamma_merge_preserves_producer_when_direct_backends_exceed_branch_limit() {
+    let mut k8s_objs = vec![k8s_service(DEFAULT_NAMESPACE, "reviews")];
+    let mut consumer_rules = Vec::new();
+    let mut producer_rules = Vec::new();
+    for idx in 0..33usize {
+        let c_name = format!("c-svc-{idx}");
+        let p_name = format!("p-svc-{idx}");
+        k8s_objs.push(k8s_service(DEFAULT_NAMESPACE, &c_name));
+        k8s_objs.push(k8s_service(DEFAULT_NAMESPACE, &p_name));
+        consumer_rules.push(json!({
+            "matches": [{"path": {"type": "PathPrefix", "value": format!("/cd-{idx}")}}],
+            "backendRefs": [{"name": c_name, "namespace": DEFAULT_NAMESPACE, "port": 8080}]
+        }));
+        producer_rules.push(json!({
+            "matches": [{"path": {"type": "PathPrefix", "value": format!("/pd-{idx}")}}],
+            "backendRefs": [{"name": p_name, "namespace": DEFAULT_NAMESPACE, "port": 8080}]
+        }));
+    }
+    k8s_objs.push(object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-producer-33",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "port": 8080}],
+            "rules": producer_rules
+        }),
+    ));
+    k8s_objs.push(object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "clients",
+        "reviews-consumer-33",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080}],
+            "rules": consumer_rules
+        }),
+    ));
+
+    let mut combined = translated_config(&k8s_objs);
+    let mesh = combined.mesh.as_mut().expect("mesh");
+    for idx in 0..33usize {
+        for (prefix, octet) in [("c-svc", 30u8), ("p-svc", 40u8)] {
+            let name = format!("{prefix}-{idx}");
+            let ip = format!("10.0.{octet}.{}", idx + 1);
+            let wl = workload_for(
+                &name,
+                DEFAULT_NAMESPACE,
+                [("app", name.as_str())],
+                [ip.as_str()],
+            );
+            mesh.services
+                .push(service_for(&name, DEFAULT_NAMESPACE, &[&wl]));
+            mesh.workloads.push(wl);
+        }
+    }
+    mesh.sidecars.push(sidecar_importing(
+        "clients",
+        "clients-imports-default",
+        &["./*", "default/*"],
+    ));
+    combined.normalize_fields();
+    combined.normalize_mesh_fields();
+
+    let mut clients_nw_runtime = runtime_for_topology(MeshTopology::NodeWaypoint);
+    clients_nw_runtime.namespace = "clients".to_string();
+    clients_nw_runtime.sidecar_enforced = true;
+    let nw_slice = slice_for(&combined, &clients_nw_runtime);
+    assert_eq!(
+        nw_slice.http_routes.proxies.len(),
+        1,
+        "standalone producer GAMMA route must survive when combined direct backends exceed 64"
+    );
+    let nw_dispatch = nw_slice
+        .http_routes
+        .plugin_configs
+        .iter()
+        .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
+        .expect("surviving producer dispatch plugin");
+    assert!(
+        nw_dispatch.to_string().contains("/pd-0"),
+        "standalone producer direct-backend rules must survive unconsumed"
+    );
+    assert!(
+        !nw_dispatch.to_string().contains("/cd-0"),
+        "consumer direct-backend rules must not merge past MAX_NODE_WAYPOINT_ROUTE_BRANCHES"
+    );
+    let prepared = prepare_gateway_config_from_mesh_slice(&nw_slice, &clients_nw_runtime)
+        .expect("standalone 33-branch producer GAMMA route materializes cleanly on NodeWaypoint");
+    assert!(
+        prepared
+            .proxies
+            .iter()
+            .any(|p| p.id.starts_with("istio-vs-gamma_"))
+    );
+}
+
+/// Phase 2 (#7538, GEP-1294 port semantics): on a dual-port Service (8080 + 9090),
+/// a consumer GAMMA route attached ONLY to port 8080 must NOT suppress a producer
+/// GAMMA route attached to port 9090 — on either Sidecar or NodeWaypoint.
+#[test]
+fn port_scoped_consumer_override_preserves_producer_on_other_ports_for_sidecar_and_node_waypoint() {
+    let dual_port_reviews = object(
+        "Service",
+        "v1",
+        DEFAULT_NAMESPACE,
+        "reviews",
+        json!({
+            "selector": {"app": "reviews"},
+            "clusterIP": "10.96.0.20",
+            "ports": [
+                {"name": "http", "port": 8080, "protocol": "TCP"},
+                {"name": "http-alt", "port": 9090, "protocol": "TCP"}
+            ]
+        }),
+    );
+    let producer_9090 = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        DEFAULT_NAMESPACE,
+        "reviews-prod-9090",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "port": 9090}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/prod-9090"}}],
+                "backendRefs": [{"name": "ratings", "namespace": DEFAULT_NAMESPACE, "port": 8080}]
+            }]
+        }),
+    );
+    let consumer_8080 = object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "clients",
+        "reviews-cons-8080",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080}],
+            "rules": [{
+                "matches": [{"path": {"type": "PathPrefix", "value": "/cons-8080"}}],
+                "backendRefs": [{"name": "reviews", "namespace": DEFAULT_NAMESPACE, "port": 8080}]
+            }]
+        }),
+    );
+    let mut cfg = translated_config(&[
+        dual_port_reviews,
+        k8s_service(DEFAULT_NAMESPACE, "ratings"),
+        producer_9090,
+        consumer_8080,
+    ]);
+    let mesh = cfg.mesh.as_mut().expect("mesh");
+    if let Some(reviews_svc) = mesh
+        .services
+        .iter_mut()
+        .find(|s| s.namespace == DEFAULT_NAMESPACE && s.name == "reviews")
+    {
+        reviews_svc
+            .ports
+            .push(ferrum_edge::modes::mesh::config::ServicePort {
+                name: Some("http-alt".to_string()),
+                port: 9090,
+                protocol: ferrum_edge::modes::mesh::config::AppProtocol::Http,
+                target_port: Some(ferrum_edge::modes::mesh::config::ServiceTargetPort::Number(
+                    9090,
+                )),
+            });
+    }
+    mesh.sidecars.push(sidecar_importing(
+        "clients",
+        "clients-imports-default",
+        &["./*", "default/*"],
+    ));
+    cfg.normalize_fields();
+    cfg.normalize_mesh_fields();
+
+    // 1. Sidecar: port 8080 uses consumer rule + port-8080 404 barrier; port
+    //    9090 keeps producer `/prod-9090` rule with NO shadowing 9090 pass-through.
+    let mut sidecar_rt = runtime_for_topology(MeshTopology::Sidecar);
+    sidecar_rt.namespace = "clients".to_string();
+    sidecar_rt.sidecar_enforced = true;
+    let sc_slice = slice_for(&cfg, &sidecar_rt);
+    assert_eq!(sc_slice.http_routes.proxies.len(), 1);
+    let sc_dispatch = sc_slice
+        .http_routes
+        .plugin_configs
+        .iter()
+        .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
+        .expect("Sidecar merged dispatch");
+    let sc_rules = sc_dispatch["config"]["rules"].as_array().expect("rules");
+    assert_eq!(sc_rules[0]["match"]["port"], json!(8080));
+    assert!(sc_rules[0].to_string().contains("/cons-8080"));
+    assert_eq!(sc_rules[1]["match"]["port"], json!(8080));
+    assert_eq!(sc_rules[1]["fault"]["abort"]["status_code"], json!(404));
+    assert!(
+        sc_rules[2..]
+            .iter()
+            .any(|r| { r["match"]["port"] == json!(9090) && r.to_string().contains("/prod-9090") }),
+        "Sidecar must preserve producer /prod-9090 rule on disjoint port 9090: {sc_rules:?}"
+    );
+    prepare_gateway_config_from_mesh_slice(&sc_slice, &sidecar_rt)
+        .expect("Sidecar disjoint-port GAMMA merge materializes cleanly");
+
+    // 2. NodeWaypoint: consumer 8080 rule AND 404 barrier are scoped to BOTH
+    //    `source_namespace: "clients"` AND `port: 8080`; port 9090 reaches
+    //    producer `/prod-9090` for every namespace (including `clients`) with
+    //    no consumer pass-through shadowing it.
+    let mut nw_rt = runtime_for_topology(MeshTopology::NodeWaypoint);
+    nw_rt.namespace = "clients".to_string();
+    nw_rt.sidecar_enforced = true;
+    let nw_slice = slice_for(&cfg, &nw_rt);
+    assert_eq!(nw_slice.http_routes.proxies.len(), 1);
+    let nw_dispatch = nw_slice
+        .http_routes
+        .plugin_configs
+        .iter()
+        .find(|p| p.get("plugin_name").and_then(Value::as_str) == Some("mesh_route_dispatch"))
+        .expect("NodeWaypoint merged dispatch");
+    let nw_rules = nw_dispatch["config"]["rules"].as_array().expect("rules");
+    assert_eq!(nw_rules[0]["match"]["source_namespace"], json!("clients"));
+    assert_eq!(nw_rules[0]["match"]["port"], json!(8080));
+    assert!(nw_rules[0].to_string().contains("/cons-8080"));
+    assert_eq!(nw_rules[1]["match"]["source_namespace"], json!("clients"));
+    assert_eq!(nw_rules[1]["match"]["port"], json!(8080));
+    assert_eq!(nw_rules[1]["fault"]["abort"]["status_code"], json!(404));
+    assert!(
+        nw_rules[2..].iter().any(|r| {
+            r["match"]["source_namespace"].is_null()
+                && r["match"]["port"] == json!(9090)
+                && r.to_string().contains("/prod-9090")
+        }),
+        "NodeWaypoint must preserve producer /prod-9090 for all namespaces: {nw_rules:?}"
+    );
+    // Ensure no consumer 9090 pass-through appears BEFORE `/prod-9090`.
+    let prod_idx = nw_rules
+        .iter()
+        .position(|r| r.to_string().contains("/prod-9090"))
+        .expect("producer 9090 rule index");
+    assert!(
+        nw_rules[..prod_idx]
+            .iter()
+            .all(|r| r["match"]["port"] != json!(9090)),
+        "no consumer pass-through rule for 9090 may precede producer /prod-9090: {nw_rules:?}"
+    );
+    prepare_gateway_config_from_mesh_slice(&nw_slice, &nw_rt)
+        .expect("NodeWaypoint disjoint-port GAMMA merge materializes cleanly");
+}
+
 /// Phase 2 (#7538): a producer GAMMA route with a `ReferenceGrant` into a third
 /// namespace projects and materializes on both Sidecar and bound ServiceWaypoint
 /// slices, and passes through `cp_filter_config_to_mesh_request_for_test`.

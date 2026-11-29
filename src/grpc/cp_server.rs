@@ -1719,7 +1719,7 @@ impl CpGrpcServer {
                 .collect();
         }
         let gamma_parent_metadata_services: BTreeSet<(String, String)> =
-            if !request.service_waypoint_http_routes {
+            if request.sidecar_http_routes || request.node_waypoint_http_routes {
                 mesh.virtual_service_http_routes
                     .iter()
                     .filter(|routes| routes.namespace == namespace)
@@ -5965,5 +5965,80 @@ mod tests {
         assert_eq!(filtered.frontend_tls_cert_path, None);
         assert_eq!(filtered.frontend_tls_key_path, None);
         assert_eq!(filtered.frontend_tls_source_namespace, None);
+    }
+
+    #[test]
+    fn namespace_filter_does_not_leak_gamma_foreign_parent_service_metadata() {
+        use crate::config::types::*;
+        use crate::modes::mesh::config::{
+            AppProtocol, MeshConfig, MeshService, MeshVirtualServiceHttpRoutes, ServicePort,
+        };
+
+        let config = GatewayConfig {
+            version: CURRENT_CONFIG_VERSION.to_string(),
+            loaded_at: UtcTimestamp::now(),
+            mesh: Some(Box::new(MeshConfig {
+                services: vec![
+                    MeshService {
+                        name: "reviews".to_string(),
+                        namespace: "default".to_string(),
+                        cluster_ips: vec!["10.96.0.20".to_string()],
+                        ports: vec![ServicePort {
+                            name: Some("http".to_string()),
+                            port: 8080,
+                            protocol: AppProtocol::Http,
+                            target_port: None,
+                        }],
+                        workloads: Vec::new(),
+                        protocol_overrides: HashMap::new(),
+                        uid: None,
+                        allow_path_parameters: false,
+                    },
+                    MeshService {
+                        name: "local-svc".to_string(),
+                        namespace: "clients".to_string(),
+                        cluster_ips: vec!["10.96.0.30".to_string()],
+                        ports: vec![ServicePort {
+                            name: Some("http".to_string()),
+                            port: 8080,
+                            protocol: AppProtocol::Http,
+                            target_port: None,
+                        }],
+                        workloads: Vec::new(),
+                        protocol_overrides: HashMap::new(),
+                        uid: None,
+                        allow_path_parameters: false,
+                    },
+                ],
+                virtual_service_http_routes: vec![MeshVirtualServiceHttpRoutes {
+                    name: "gamma-service-default-reviews".to_string(),
+                    namespace: "clients".to_string(),
+                    export_to: vec![".".to_string()],
+                    proxy_ids: vec!["istio-vs-gamma_service-clients-default-reviews".to_string()],
+                    authorized_cross_namespace_targets: Vec::new(),
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        // Ordinary ConfigSync namespace filtering (`sidecar_http_routes == false`,
+        // `node_waypoint_http_routes == false`) must NEVER retain the foreign
+        // GAMMA parent Service or serialize its ClusterIP/ports onto the wire.
+        let filtered = CpGrpcServer::filter_config_to_namespace(&config, "clients");
+        let mesh = filtered.mesh.as_deref().expect("mesh retained");
+        assert!(
+            mesh.services
+                .iter()
+                .all(|svc| svc.namespace == "clients" && svc.name != "reviews"),
+            "ordinary ConfigSync snapshot must not leak foreign GAMMA parent Service: {:?}",
+            mesh.services
+        );
+        let wire_json =
+            CpGrpcServer::config_json_for_dp(filtered).expect("ConfigSync snapshot serializes");
+        assert!(
+            !wire_json.contains("10.96.0.20"),
+            "ordinary ConfigSync JSON must not serialize foreign parent ClusterIP: {wire_json}"
+        );
     }
 }
