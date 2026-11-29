@@ -80,22 +80,12 @@ the row rather than counting as zero.
 Every run deploys a fresh fixture: namespaces a previous run left on a reused
 cluster are deleted before the per-run credentials are minted.
 
-## Adoption window (until #7500 / #7501 ship)
+## Strict L7 requirement
 
-Before ServiceWaypoint L7 termination exists, the control plane reports
-`mesh_http_routes: sidecar_and_node_waypoint` on every mesh-bound
-VirtualService. The suite reads that as **ServiceWaypoint L7 not present**:
-
-- with `FERRUM_SWP_E2E_ALLOW_L7_ABSENT=1` (set by the workflow during the
-  adoption window only) every L7 row above is recorded as `skip` with that
-  reason, never `pass`; the binding row must still pass, and the workflow gate
-  reports the state as a warning;
-- without the flag, the L7 rows are recorded as `fail`.
-
-The follow-up that turns the gate on (after #7501 is on `main`) removes the
-flag from the workflow, enrols the rows in `tests/conformance/ga_contract.yaml`
-with artifact validation, and records the coverage in
-`docs/mesh_supported_matrix.md`.
+ServiceWaypoint L7 termination and GAMMA Service-parent routing are required
+(`#7500`, `#7501`, `#7538`). If the control plane reports
+`mesh_http_routes: sidecar_and_node_waypoint` (L7 absent), every L7 assertion is
+recorded as `fail` and the suite and workflow gate fail closed.
 
 ## Running
 
