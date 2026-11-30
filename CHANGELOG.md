@@ -300,16 +300,16 @@ gateways, control planes, mesh data planes, charts or contract consumers.
   aggregate jobs are frozen by the trusted Cross build policy.
 
 ### Fixed
-- **Outbound forwarded-client headers match the resolved client IP** (#7547).
+- **Outbound `X-Forwarded-For` follows the resolved client IP** (#7547).
   When a trusted proxy sends a non-UTF-8 or malformed `X-Forwarded-For`,
   `X-Real-IP` or `Forwarded` value, or a rejected `FERRUM_REAL_IP_HEADER`,
   the headers Ferrum forwarded could disagree with the client IP it resolved.
-  - Whenever Ferrum resolves the direct peer, outbound `X-Forwarded-For` is
-    exactly that peer. When a trusted peer forwards a different client IP and
-    a right-to-left walk of the chain does not reproduce it, Ferrum sends
-    `client_ip, peer_ip`.
-  - A non-UTF-8 field line now drops the whole `X-Real-IP` or `Forwarded`
-    header rather than only that line.
+  - When the resolved client IP is the direct peer, outbound
+    `X-Forwarded-For` contains only that peer. When a trusted peer forwards a
+    different client IP and a right-to-left walk of the chain does not
+    reproduce it, Ferrum ensures the chain ends with `client_ip, peer_ip`.
+  - If any field line is not UTF-8, Ferrum drops all inbound lines for that
+    `X-Real-IP` or `Forwarded` header, rather than only the invalid line.
   - Backend-equivalent aliases of a configured `FERRUM_REAL_IP_HEADER` are
     always stripped. Ferrum also strips the exact name from backend, mirror
     and load-testing requests when the peer is untrusted or the assertion
