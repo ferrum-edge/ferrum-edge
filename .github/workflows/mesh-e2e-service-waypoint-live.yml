@@ -7,12 +7,12 @@ name: Mesh E2E ServiceWaypoint Live Datapath
 # native Sidecar backends, a cross-namespace destination and an HBONE client
 # (tests/k8s/mesh_e2e_service_waypoint/).
 #
-# `Mesh E2E ServiceWaypoint Live` is an always-reporting aggregate gate. The
-# `changes` job follows the same trusted-base relevance shape the required live
-# suites use, with the suite/slug/display substitutions and
-# `persist-credentials: false` (until promoted into the policy-frozen required
-# live suite set). ServiceWaypoint L7 termination and GAMMA Service-parent
-# routing are required on every relevant run; an absent L7 build fails closed.
+# `Mesh E2E ServiceWaypoint Live` is a required, release-blocking aggregate
+# gate in `.github/required-publication-checks.json`. The `changes` job is
+# frozen byte-for-byte by `.github/scripts/verify_cross_build_policy.py`
+# (`LIVE_SUITE_RELEVANCE_CONTRACTS`). ServiceWaypoint L7 termination and GAMMA
+# Service-parent routing are required on every relevant run; an absent L7 build
+# fails closed.
 
 on:
   workflow_dispatch:
@@ -28,7 +28,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('mesh-e2e-service-waypoint-live-pr-{0}', github.event.pull_request.number) || (github.event_name == 'merge_group' && format('mesh-e2e-service-waypoint-live-merge-group-{0}', github.event.merge_group.head_sha) || (github.event_name == 'push' && format('mesh-e2e-service-waypoint-live-{0}', github.ref) || 'mesh-e2e-service-waypoint-live-shared')) }}
+  group: ${{ github.event_name == 'pull_request' && format('mesh-e2e-service-waypoint-live-pr-{0}', github.event.pull_request.number) || (github.event_name == 'merge_group' && format('mesh-e2e-service-waypoint-live-merge-group-{0}', github.event.merge_group.head_sha) || (github.event_name == 'push' && format('mesh-e2e-service-waypoint-live-push-{0}', github.sha) || 'mesh-e2e-service-waypoint-live-shared')) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
@@ -49,10 +49,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          # This optional workflow is not in the policy-frozen checkout list
-          # (verify_workflow_permissions.py), so it drops the persisted
-          # credential: the trusted-base fetch below needs none (public repo).
-          persist-credentials: false
 
       # Relevance decides whether a REQUIRED live gate runs at all, so it must
       # never be computed by code the pull request supplies: a PR that widens
@@ -67,11 +63,9 @@ jobs:
       # validation and execution, and every failure exits non-zero so the gate
       # fails closed instead of quietly declaring itself irrelevant.
       #
-      # This block is the shape .github/scripts/verify_cross_build_policy.py
-      # freezes for the required live suites (live_suite_relevance_errors),
-      # apart from the suite/slug/display substitutions and the checkout's
-      # `persist-credentials: false` (until promoted into
-      # LIVE_SUITE_RELEVANCE_CONTRACTS).
+      # This block is frozen by .github/scripts/verify_cross_build_policy.py
+      # (see live_suite_relevance_errors); it is byte-identical across every
+      # live-suite workflow apart from the suite, slug, and display name.
       - name: Check for mesh-e2e-service-waypoint changes
         id: filter
         env:

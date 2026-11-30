@@ -1532,8 +1532,9 @@ PUBLISH_CLOSED_JOB_FIELDS = {
 # Trusted-base relevance contract for the required live-datapath gates
 # ---------------------------------------------------------------------------
 # `gateway-api-conformance.yml`, `mesh-e2e-sidecar-live.yml`,
-# `multicluster-federation-live.yml`, `multicluster-poller-partition-live.yml`,
-# and `ambient-host-udp-live.yml` publish REQUIRED status checks that
+# `mesh-e2e-service-waypoint-live.yml`, `multicluster-federation-live.yml`,
+# `multicluster-poller-partition-live.yml`, and `ambient-host-udp-live.yml`
+# publish REQUIRED status checks that
 # may skip their expensive live job when a pull request touches nothing
 # relevant. That skip is a security boundary: if the relevance verdict is
 # computed by a script the PULL REQUEST supplies, the pull request can widen
@@ -1770,6 +1771,13 @@ LIVE_SUITE_RELEVANCE_CONTRACTS = {
         "Istio status CAS trigger",
         "istio-status-cas",
         "istio-status-cas",
+    ),
+    "mesh-e2e-service-waypoint-live.yml": (
+        "changes",
+        "mesh-e2e-service-waypoint-live",
+        "Mesh e2e ServiceWaypoint trigger",
+        "mesh-e2e-service-waypoint",
+        "mesh-e2e-service-waypoint",
     ),
     "mesh-e2e-sidecar-live.yml": (
         "changes",
@@ -2276,6 +2284,184 @@ AMBIENT_HOST_UDP_TOP_LEVEL_PERMISSIONS = "permissions:\n  contents: read\n"
 AMBIENT_HOST_UDP_FORBIDDEN_INHERITED_KEYS = ("defaults", "env")
 AMBIENT_HOST_UDP_REQUIRED_CHECK_NAME = "Ambient Host UDP Live"
 AMBIENT_HOST_UDP_REQUIRED_CHECK_OWNER = ("ambient-host-udp-live.yml", "gate")
+
+SERVICE_WAYPOINT_LIVE_JOB = r"""  mesh-e2e-service-waypoint-live:
+    name: Mesh e2e ServiceWaypoint live datapath
+    needs: changes
+    if: needs.changes.outputs.relevant == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    outputs:
+      l7_state: ${{ steps.suite.outputs.l7_state }}
+
+    steps:
+      - name: Checkout Ferrum Edge
+        uses: actions/checkout@0000000000000000000000000000000000000000
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          # Same default-feature `pr-build` graph as the other live labs that
+          # compile only the ferrum-edge binary; consumer-only key.
+          shared-key: "ci-live-pr-build"
+
+      - name: Build runtime binary
+        run: cargo build --profile pr-build --bin ferrum-edge
+
+      - name: Package runtime image
+        uses: ./.github/actions/package-ferrum-runtime-image
+        with:
+          binary-path: target/pr-build/ferrum-edge
+          image: ${{ env.FERRUM_IMAGE_REPOSITORY }}:${{ env.FERRUM_IMAGE_TAG }}
+
+      - name: Install Kubernetes tools
+        uses: ./.github/actions/setup-kubernetes-tools
+
+      - name: Create kind cluster
+        run: |
+          set -euo pipefail
+          kind create cluster --name "$CLUSTER" --wait 180s
+          kubectl --context "kind-$CLUSTER" get nodes -o wide
+
+      - name: Load runtime image into the cluster
+        run: |
+          set -euo pipefail
+          kind load docker-image "${FERRUM_IMAGE_REPOSITORY}:${FERRUM_IMAGE_TAG}" --name "$CLUSTER"
+
+      - name: Run live ServiceWaypoint mesh e2e suite
+        id: suite
+        env:
+          FERRUM_MESH_E2E_LIVE_ACK_DISPOSABLE: "true"
+          FERRUM_SKIP_IMAGE_BUILD: "1"
+          FERRUM_IMAGE_REPOSITORY: ${{ env.FERRUM_IMAGE_REPOSITORY }}
+          FERRUM_IMAGE_TAG: ${{ env.FERRUM_IMAGE_TAG }}
+        run: |
+          set -euo pipefail
+          tests/k8s/mesh_e2e_service_waypoint/run.sh
+          state=unknown
+          if [ -f target/mesh-e2e-service-waypoint/l7-state.txt ]; then
+            read -r state < target/mesh-e2e-service-waypoint/l7-state.txt || state=unknown
+          fi
+          case "$state" in
+            present|absent) ;;
+            *) state=unknown ;;
+          esac
+          echo "l7_state=$state" >> "$GITHUB_OUTPUT"
+
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          set +e
+          results="$GITHUB_WORKSPACE/mesh-e2e-service-waypoint-results"
+          mkdir -p "$results"
+          ctx="kind-$CLUSTER"
+          kubectl --context "$ctx" get pods -A -o wide > "$results/pods.txt" 2>&1
+          kubectl --context "$ctx" get events -A --sort-by=.lastTimestamp > "$results/events.txt" 2>&1
+          if [ -d "$GITHUB_WORKSPACE/.context/mesh-e2e-service-waypoint" ]; then
+            cp -R "$GITHUB_WORKSPACE/.context/mesh-e2e-service-waypoint" "$results/artifacts"
+          fi
+          if [ -f target/mesh-e2e-service-waypoint/live-assertions.json ]; then
+            cp target/mesh-e2e-service-waypoint/live-assertions.json "$results/live-assertions.json"
+          fi
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@0000000000000000000000000000000000000000
+        with:
+          name: mesh-e2e-service-waypoint-results
+          path: mesh-e2e-service-waypoint-results
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Delete kind cluster
+        if: always()
+        run: kind delete cluster --name "$CLUSTER" || true
+"""
+
+SERVICE_WAYPOINT_GATE_JOB = r"""  gate:
+    name: Mesh E2E ServiceWaypoint Live
+    needs:
+      - changes
+      - mesh-e2e-service-waypoint-live
+    if: always()
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Summarize mesh e2e ServiceWaypoint live result
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RELEVANT: ${{ needs.changes.outputs.relevant }}
+          LIVE_RESULT: ${{ needs.mesh-e2e-service-waypoint-live.result }}
+          L7_STATE: ${{ needs.mesh-e2e-service-waypoint-live.outputs.l7_state }}
+        run: |
+          {
+            echo "## Mesh E2E ServiceWaypoint Live"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "Failed before change detection completed." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          if [ "$RELEVANT" = "false" ]; then
+            echo "Skipped live datapath validation: no ServiceWaypoint suite surfaces changed." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$RELEVANT" != "true" ]; then
+            echo "Change detection returned an invalid relevance result: $RELEVANT." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          if [ "$LIVE_RESULT" != "success" ]; then
+            echo "Live datapath validation failed or did not complete: $LIVE_RESULT." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          case "$L7_STATE" in
+            present)
+              echo "Live datapath validation passed: every required service_waypoint.* assertion passed." >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              echo "Live job succeeded without ServiceWaypoint L7 active (l7_state=$L7_STATE); failing closed." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+              ;;
+          esac
+"""
+SERVICE_WAYPOINT_TOP_LEVEL_ON = (
+    "on:\n"
+    "  workflow_dispatch:\n"
+    "  pull_request:\n"
+    "  merge_group:\n"
+    "    types:\n"
+    "      - checks_requested\n"
+    "  push:\n"
+    "    branches:\n"
+    "      - main\n"
+)
+SERVICE_WAYPOINT_TOP_LEVEL_PERMISSIONS = "permissions:\n  contents: read\n"
+SERVICE_WAYPOINT_TOP_LEVEL_CONCURRENCY = (
+    "concurrency:\n"
+    "  group: ${{ github.event_name == 'pull_request' && format('mesh-e2e-service-waypoint-live-pr-{0}', github.event.pull_request.number) || (github.event_name == 'merge_group' && format('mesh-e2e-service-waypoint-live-merge-group-{0}', github.event.merge_group.head_sha) || (github.event_name == 'push' && format('mesh-e2e-service-waypoint-live-push-{0}', github.sha) || 'mesh-e2e-service-waypoint-live-shared')) }}\n"
+    "  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}\n"
+)
+SERVICE_WAYPOINT_TOP_LEVEL_ENV = (
+    "env:\n"
+    "  FERRUM_IMAGE_REPOSITORY: ferrum-edge\n"
+    "  FERRUM_IMAGE_TAG: mesh-e2e-service-waypoint\n"
+    "  CLUSTER: ferrum-swp-e2e\n"
+)
+SERVICE_WAYPOINT_FORBIDDEN_INHERITED_KEYS = ("defaults",)
+SERVICE_WAYPOINT_REQUIRED_CHECK_NAME = "Mesh E2E ServiceWaypoint Live"
+SERVICE_WAYPOINT_REQUIRED_CHECK_OWNER = (
+    "mesh-e2e-service-waypoint-live.yml",
+    "gate",
+)
+REQUIRED_CHECK_NAME_OWNERS = (
+    (AMBIENT_HOST_UDP_REQUIRED_CHECK_NAME, AMBIENT_HOST_UDP_REQUIRED_CHECK_OWNER),
+    (SERVICE_WAYPOINT_REQUIRED_CHECK_NAME, SERVICE_WAYPOINT_REQUIRED_CHECK_OWNER),
+)
 # Freezing the relevance job alone is not sufficient. A pull request that left
 # the frozen block untouched but rewrote the live job's `needs`/`if` would skip
 # the expensive job just as effectively, so the binding from the trusted
@@ -5677,9 +5863,11 @@ def required_check_name_ownership_errors(
     workflows: dict[str, str],
     source: str,
 ) -> list[str]:
-    """Require exactly one parsed owner of the Ambient Host UDP check name."""
+    """Require exactly one parsed owner for each protected required check name."""
 
-    owners: list[tuple[str, str]] = []
+    owners_by_check: dict[str, list[tuple[str, str]]] = {
+        required_name: [] for required_name, _owner in REQUIRED_CHECK_NAME_OWNERS
+    }
     errors: list[str] = []
     for filename, contents in sorted(workflows.items()):
         located = f"{source}/{filename}"
@@ -5724,36 +5912,41 @@ def required_check_name_ownership_errors(
                     for probe in range(index + 1, field_end)
                 )
                 name_fields.append((index, field.group("value"), has_continuation))
-            matching_fields = [
-                index
-                for index, value, has_continuation in name_fields
-                if job_display_name_can_equal(
-                    lines,
-                    index,
-                    value,
-                    AMBIENT_HOST_UDP_REQUIRED_CHECK_NAME,
-                    has_continuation=has_continuation,
+            for required_name, _expected_owner in REQUIRED_CHECK_NAME_OWNERS:
+                matching_fields = [
+                    index
+                    for index, value, has_continuation in name_fields
+                    if job_display_name_can_equal(
+                        lines,
+                        index,
+                        value,
+                        required_name,
+                        has_continuation=has_continuation,
+                    )
+                ]
+                if len(name_fields) > 1 and matching_fields:
+                    errors.append(
+                        f"{source}/{filename} job {job_name!r} has ambiguous duplicate "
+                        f"direct name fields and could own the protected {required_name!r} "
+                        "required check"
+                    )
+                owners_by_check[required_name].extend(
+                    (filename, job_name) for _ in matching_fields
                 )
-            ]
-            if len(name_fields) > 1 and matching_fields:
-                errors.append(
-                    f"{source}/{filename} job {job_name!r} has ambiguous duplicate "
-                    "direct name fields and could own the protected Ambient Host "
-                    "UDP required check"
-                )
-            owners.extend((filename, job_name) for _ in matching_fields)
 
-    if owners != [AMBIENT_HOST_UDP_REQUIRED_CHECK_OWNER]:
-        described = ", ".join(
-            f"{filename}:jobs.{job}" for filename, job in owners[:4]
-        ) or "none"
-        if len(owners) > 4:
-            described += f", and {len(owners) - 4} more"
-        errors.append(
-            f"{source} must have exactly one parsed direct job owner for required "
-            f"check {AMBIENT_HOST_UDP_REQUIRED_CHECK_NAME!r}: "
-            "ambient-host-udp-live.yml:jobs.gate; observed " + described
-        )
+    for required_name, expected_owner in REQUIRED_CHECK_NAME_OWNERS:
+        owners = owners_by_check[required_name]
+        if owners != [expected_owner]:
+            described = ", ".join(
+                f"{filename}:jobs.{job}" for filename, job in owners[:4]
+            ) or "none"
+            if len(owners) > 4:
+                described += f", and {len(owners) - 4} more"
+            errors.append(
+                f"{source} must have exactly one parsed direct job owner for required "
+                f"check {required_name!r}: "
+                f"{expected_owner[0]}:jobs.{expected_owner[1]}; observed " + described
+            )
     return list(dict.fromkeys(errors))
 
 
@@ -11710,6 +11903,100 @@ def live_suite_relevance_errors(
                     errors.append(
                         f"{located} must not define top-level {inherited_key!r}; "
                         "it would alter inherited execution of the frozen jobs"
+                    )
+
+        if name == "mesh-e2e-service-waypoint-live.yml":
+            for protected_job, expected_job in (
+                (live_job, SERVICE_WAYPOINT_LIVE_JOB),
+                ("gate", SERVICE_WAYPOINT_GATE_JOB),
+            ):
+                actual_job, job_failures = extract_job_contract_block(
+                    contents,
+                    located,
+                    protected_job,
+                    required=True,
+                )
+                errors.extend(job_failures)
+                if not job_failures and actual_job != expected_job:
+                    errors.append(
+                        f"{located} must keep complete job {protected_job!r} "
+                        "exactly frozen; runner, failure, environment, step, and "
+                        "L7-state semantics are one closed live-gate contract"
+                    )
+
+            top_on, on_failures = extract_top_level_block(
+                contents,
+                located,
+                "on",
+                required=True,
+            )
+            errors.extend(on_failures)
+            if not on_failures and top_on != SERVICE_WAYPOINT_TOP_LEVEL_ON:
+                errors.append(
+                    f"{located} must keep exact top-level 'on' triggers "
+                    "(unconditional pull_request, merge_group checks_requested, "
+                    "push main, and workflow_dispatch without path filters)"
+                )
+
+            permissions, permission_failures = extract_top_level_block(
+                contents,
+                located,
+                "permissions",
+                required=True,
+            )
+            errors.extend(permission_failures)
+            if (
+                not permission_failures
+                and permissions != SERVICE_WAYPOINT_TOP_LEVEL_PERMISSIONS
+            ):
+                errors.append(
+                    f"{located} must keep exact read-only top-level permissions "
+                    "for every protected ServiceWaypoint job"
+                )
+
+            top_concurrency, concurrency_failures = extract_top_level_block(
+                contents,
+                located,
+                "concurrency",
+                required=True,
+            )
+            errors.extend(concurrency_failures)
+            if (
+                not concurrency_failures
+                and top_concurrency != SERVICE_WAYPOINT_TOP_LEVEL_CONCURRENCY
+            ):
+                errors.append(
+                    f"{located} must keep exact top-level 'concurrency' keyed by "
+                    "github.sha on push events so newer main pushes never cancel "
+                    "pending main release evidence"
+                )
+
+            top_env, env_failures = extract_top_level_block(
+                contents,
+                located,
+                "env",
+                required=True,
+            )
+            errors.extend(env_failures)
+            if not env_failures and top_env != SERVICE_WAYPOINT_TOP_LEVEL_ENV:
+                errors.append(
+                    f"{located} must keep exact top-level 'env' for every "
+                    "protected ServiceWaypoint job (preventing deploy-only or "
+                    "environment bypasses)"
+                )
+
+            for inherited_key in SERVICE_WAYPOINT_FORBIDDEN_INHERITED_KEYS:
+                inherited, inherited_failures = extract_top_level_block(
+                    contents,
+                    located,
+                    inherited_key,
+                    required=False,
+                )
+                errors.extend(inherited_failures)
+                if inherited is not None:
+                    errors.append(
+                        f"{located} must not define top-level {inherited_key!r}; "
+                        "it would alter inherited execution of the frozen gate job"
                     )
     return errors
 
@@ -27479,6 +27766,12 @@ pre_build = []
                 + "\n"
                 + AMBIENT_HOST_UDP_GATE_JOB
             )
+        elif live_job == "mesh-e2e-service-waypoint-live":
+            execution_jobs = (
+                SERVICE_WAYPOINT_LIVE_JOB
+                + "\n"
+                + SERVICE_WAYPOINT_GATE_JOB
+            )
         else:
             execution_jobs = (
                 f"  {live_job}:\n"
@@ -27489,13 +27782,23 @@ pre_build = []
                 "    steps:\n"
                 "      - run: echo live\n"
             )
+        on_block = (
+            SERVICE_WAYPOINT_TOP_LEVEL_ON
+            if live_job == "mesh-e2e-service-waypoint-live"
+            else "on:\n  pull_request:\n"
+        )
+        env_block = (
+            SERVICE_WAYPOINT_TOP_LEVEL_CONCURRENCY + SERVICE_WAYPOINT_TOP_LEVEL_ENV
+            if live_job == "mesh-e2e-service-waypoint-live"
+            else ""
+        )
         return (
             "name: Self-test live suite\n"
-            "on:\n"
-            "  pull_request:\n"
-            "permissions:\n"
+            + on_block
+            + "permissions:\n"
             "  contents: read\n"
-            "jobs:\n"
+            + env_block
+            + "jobs:\n"
             + body
             + "\n"
             + execution_jobs
@@ -27678,6 +27981,119 @@ pre_build = []
     ].replace("\n" + AMBIENT_HOST_UDP_GATE_JOB, "", 1)
     if not live_suite_relevance_errors(ambient_without_gate, "self-test workflows"):
         failures.append("a deleted Ambient Host UDP Live final gate was not rejected")
+
+    swp_without_gate = dict(relevance_workflows)
+    swp_without_gate["mesh-e2e-service-waypoint-live.yml"] = swp_without_gate[
+        "mesh-e2e-service-waypoint-live.yml"
+    ].replace("\n" + SERVICE_WAYPOINT_GATE_JOB, "", 1)
+    if not live_suite_relevance_errors(swp_without_gate, "self-test workflows"):
+        failures.append("a deleted Mesh E2E ServiceWaypoint Live gate was not rejected")
+
+    swp_disabled_gate_step = dict(relevance_workflows)
+    swp_disabled_gate_step["mesh-e2e-service-waypoint-live.yml"] = (
+        swp_disabled_gate_step["mesh-e2e-service-waypoint-live.yml"].replace(
+            "      - name: Summarize mesh e2e ServiceWaypoint live result\n",
+            "      - name: Summarize mesh e2e ServiceWaypoint live result\n"
+            "        if: false\n",
+            1,
+        )
+    )
+    if not live_suite_relevance_errors(swp_disabled_gate_step, "self-test workflows"):
+        failures.append("a disabled ServiceWaypoint gate step was not rejected")
+
+    swp_missing_l7_exit = dict(relevance_workflows)
+    swp_missing_l7_exit["mesh-e2e-service-waypoint-live.yml"] = (
+        swp_missing_l7_exit["mesh-e2e-service-waypoint-live.yml"].replace(
+            '              echo "Live job succeeded without ServiceWaypoint L7 active (l7_state=$L7_STATE); failing closed." >> "$GITHUB_STEP_SUMMARY"\n'
+            "              exit 1\n",
+            '              echo "Live job succeeded without ServiceWaypoint L7 active (l7_state=$L7_STATE); failing closed." >> "$GITHUB_STEP_SUMMARY"\n',
+            1,
+        )
+    )
+    if not live_suite_relevance_errors(swp_missing_l7_exit, "self-test workflows"):
+        failures.append(
+            "a ServiceWaypoint gate missing its L7-absent fail-closed exit was not rejected"
+        )
+
+    swp_defaults_override = dict(relevance_workflows)
+    swp_defaults_override["mesh-e2e-service-waypoint-live.yml"] = (
+        "defaults:\n  run:\n    shell: bash -c true {0}\n"
+        + swp_defaults_override["mesh-e2e-service-waypoint-live.yml"]
+    )
+    if not live_suite_relevance_errors(swp_defaults_override, "self-test workflows"):
+        failures.append(
+            "top-level defaults overriding ServiceWaypoint gate shell was not rejected"
+        )
+
+    swp_spoofed_l7_output = dict(relevance_workflows)
+    swp_spoofed_l7_output["mesh-e2e-service-waypoint-live.yml"] = (
+        swp_spoofed_l7_output["mesh-e2e-service-waypoint-live.yml"].replace(
+            "      l7_state: ${{ steps.suite.outputs.l7_state }}\n",
+            "      l7_state: present\n",
+            1,
+        )
+    )
+    if not live_suite_relevance_errors(swp_spoofed_l7_output, "self-test workflows"):
+        failures.append(
+            "a ServiceWaypoint live job hardcoding l7_state: present was not rejected"
+        )
+
+    swp_noop_suite = dict(relevance_workflows)
+    swp_noop_suite["mesh-e2e-service-waypoint-live.yml"] = swp_noop_suite[
+        "mesh-e2e-service-waypoint-live.yml"
+    ].replace(
+        "          tests/k8s/mesh_e2e_service_waypoint/run.sh\n",
+        "          true\n",
+        1,
+    )
+    if not live_suite_relevance_errors(swp_noop_suite, "self-test workflows"):
+        failures.append(
+            "a no-op ServiceWaypoint live suite command was not rejected"
+        )
+
+    swp_deploy_only_env = dict(relevance_workflows)
+    swp_deploy_only_env["mesh-e2e-service-waypoint-live.yml"] = swp_deploy_only_env[
+        "mesh-e2e-service-waypoint-live.yml"
+    ].replace(
+        "  CLUSTER: ferrum-swp-e2e\n",
+        "  CLUSTER: ferrum-swp-e2e\n  FERRUM_MESH_E2E_DEPLOY_ONLY: \"1\"\n",
+        1,
+    )
+    if not live_suite_relevance_errors(swp_deploy_only_env, "self-test workflows"):
+        failures.append(
+            "top-level env injecting FERRUM_MESH_E2E_DEPLOY_ONLY was not rejected"
+        )
+
+    swp_comment_decoy_concurrency = dict(relevance_workflows)
+    swp_comment_decoy_concurrency["mesh-e2e-service-waypoint-live.yml"] = (
+        swp_comment_decoy_concurrency["mesh-e2e-service-waypoint-live.yml"].replace(
+            "  group: ${{ github.event_name == 'pull_request' && format('mesh-e2e-service-waypoint-live-pr-{0}', github.event.pull_request.number) || (github.event_name == 'merge_group' && format('mesh-e2e-service-waypoint-live-merge-group-{0}', github.event.merge_group.head_sha) || (github.event_name == 'push' && format('mesh-e2e-service-waypoint-live-push-{0}', github.sha) || 'mesh-e2e-service-waypoint-live-shared')) }}\n",
+            "  # format('mesh-e2e-service-waypoint-live-push-{0}', github.sha)\n"
+            "  group: ${{ github.event_name == 'pull_request' && format('mesh-e2e-service-waypoint-live-pr-{0}', github.event.pull_request.number) || (github.event_name == 'merge_group' && format('mesh-e2e-service-waypoint-live-merge-group-{0}', github.event.merge_group.head_sha) || (github.event_name == 'push' && format('mesh-e2e-service-waypoint-live-{0}', github.ref) || 'mesh-e2e-service-waypoint-live-shared')) }}\n",
+            1,
+        )
+    )
+    if not live_suite_relevance_errors(
+        swp_comment_decoy_concurrency, "self-test workflows"
+    ):
+        failures.append(
+            "ref-keyed ServiceWaypoint push concurrency with comment decoy was not rejected"
+        )
+
+    swp_quoted_paths_ignore = dict(relevance_workflows)
+    swp_quoted_paths_ignore["mesh-e2e-service-waypoint-live.yml"] = (
+        swp_quoted_paths_ignore["mesh-e2e-service-waypoint-live.yml"].replace(
+            "  push:\n    branches:\n      - main\n",
+            '  push:\n    branches:\n      - main\n    "paths-ignore":\n      - "docs/**"\n',
+            1,
+        )
+    )
+    if not live_suite_relevance_errors(
+        swp_quoted_paths_ignore, "self-test workflows"
+    ):
+        failures.append(
+            "quoted paths-ignore filter on ServiceWaypoint main push trigger was not rejected"
+        )
 
     # The relevance contract has to be enforced by the *collection* entry
     # points, not only by `live_suite_relevance_errors` in isolation. The
@@ -28067,6 +28483,19 @@ pre_build = []
         "jobs:\n"
         "  counterfeit:\n"
         "    name: Ambient Host UDP Live\n"
+        "    runs-on: ubuntu-26.04\n"
+        "    steps:\n"
+        "      - run: echo counterfeit\n",
+        "must have exactly one parsed direct job owner",
+    )
+    ownership_mutation(
+        "duplicate service-waypoint required display-name owner",
+        "name: Duplicate ServiceWaypoint required owner\n"
+        "on:\n"
+        "  pull_request:\n"
+        "jobs:\n"
+        "  counterfeit:\n"
+        "    name: Mesh E2E ServiceWaypoint Live\n"
         "    runs-on: ubuntu-26.04\n"
         "    steps:\n"
         "      - run: echo counterfeit\n",

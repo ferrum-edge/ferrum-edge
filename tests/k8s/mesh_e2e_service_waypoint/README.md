@@ -98,5 +98,7 @@ Requires `docker`, `kind`, `kubectl`, `curl`, `python3`, `openssl`,
 `FERRUM_SKIP_IMAGE_BUILD=1` when the runtime image is already loaded. CI runs
 it from `.github/workflows/mesh-e2e-service-waypoint-live.yml`
 (trusted-base relevance via `.github/scripts/live_suite_path_filter.py`, suite
-`mesh-e2e-service-waypoint`); the check `Mesh E2E ServiceWaypoint Live` is
-optional and is not in `.github/required-publication-checks.json`.
+`mesh-e2e-service-waypoint`); `Mesh E2E ServiceWaypoint Live` is publish-blocking
+in `.github/required-publication-checks.json` (PR enforcement takes effect once
+rulesets `20208307` and `24977662` are updated, and merge-group enforcement
+applies when a merge queue is enabled).
