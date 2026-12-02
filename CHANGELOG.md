@@ -281,15 +281,52 @@ gateways, control planes, mesh data planes, charts or contract consumers.
   schema, and defines the GA, Beta and Experimental maturity levels.
   `SECURITY.md` lists the supported 1.x releases.
 - Docs: the new `docs/known_limitations.md` lists unsupported shapes with
-  workarounds (#7521). The mesh product deferral index tracks GAMMA phase 2
-  data-plane support (#7538). ServiceWaypoint automatically terminates HTTP/1.1
+  workarounds (#7521). ServiceWaypoint automatically terminates HTTP/1.1
   and HTTP/2 inside HBONE `:15008` tunnels for bound Service HTTP-family ports
   (#7501), applies VirtualService `http[]` routes (with
   `mesh_http_routes=sidecar_node_and_service_waypoint` status reporting and
   ReferenceGrant-authorized cross-namespace destinations), and keeps stream-
   family ports and unbound destinations on the L4 HBONE relay.
+- **Mesh / Gateway API: GAMMA phase 2 data-plane routing** (#7538). Gateway
+  API `HTTPRoute` and `GRPCRoute` rules with `Service` `parentRefs` (GEP-1294)
+  are supported on Sidecar, NodeWaypoint, and bound ServiceWaypoint data planes.
+  - On Sidecar and NodeWaypoint, native MeshSubscribe from a multi-namespace
+    control plane projects producer routes to importing namespaces, subject to
+    `Sidecar` egress visibility; xDS ADS remains namespace-local. A servable
+    namespace-local consumer route takes precedence for its namespace and
+    attached Service ports (producer rules still serve uncovered ports), and an
+    exported VirtualService `http[]` route for the same Service takes
+    precedence when it survives backend binding.
+  - Bound ServiceWaypoints serve producer routes over HBONE `:15008`, including
+    for IPv4 and IPv6 ClusterIP destinations. Consumer routes are never admitted
+    onto a ServiceWaypoint. See the [mesh support matrix](docs/mesh_supported_matrix.md)
+    for topology-specific scope and maturity.
+- **CI: `Mesh E2E ServiceWaypoint Live` is release-blocking** (#7503). The kind
+  suite requires ServiceWaypoint L7 termination on every relevant run (an
+  absent L7 build fails instead of skipping) and covers bound-Service
+  projection, a 90/10 weighted split, header dispatch, host pinning,
+  per-branch authorization, ReferenceGrant admission and withdrawal for a
+  cross-namespace VirtualService destination, and GAMMA `HTTPRoute`
+  Service-parent dispatch. It is the tenth check in
+  `.github/required-publication-checks.json`, and its relevance, live and
+  aggregate jobs are frozen by the trusted Cross build policy.
 
 ### Fixed
+- **Outbound `X-Forwarded-For` follows the resolved client IP** (#7547).
+  When a trusted proxy sends a non-UTF-8 or malformed `X-Forwarded-For`,
+  `X-Real-IP` or `Forwarded` value, or a rejected `FERRUM_REAL_IP_HEADER`,
+  the headers Ferrum forwarded could disagree with the client IP it resolved.
+  - When the resolved client IP is the direct peer, outbound
+    `X-Forwarded-For` contains only that peer. When a trusted peer forwards a
+    different client IP and a right-to-left walk of the chain does not
+    reproduce it, Ferrum ensures the chain ends with `client_ip, peer_ip`.
+  - If any field line is not UTF-8, Ferrum drops all inbound lines for that
+    `X-Real-IP` or `Forwarded` header, rather than only the invalid line.
+  - Backend-equivalent aliases of a configured `FERRUM_REAL_IP_HEADER` are
+    always stripped. Ferrum also strips the exact name from backend, mirror
+    and load-testing requests when the peer is untrusted or the assertion
+    is rejected; valid assertions from trusted peers are not unconditionally
+    stripped. Configured names are not forwarded in request trailers.
 - **Database outage detection and failover recovery** (#7484).
   - A control plane whose every namespace failed to load reported a
     successful full reload and marked the database available, so it skipped
