@@ -1,4 +1,4 @@
-//! Generated from the Public Suffix List bundled with `psl` 2.1.261
+//! Generated from the Public Suffix List bundled with `psl` 2.1.265
 //! (`data/rules.txt`). Do not edit by hand: regenerate with
 //! `python3 scripts/generate_cors_psl_ancestors.py`.
 //!
@@ -79,6 +79,7 @@ pub(crate) const PSL_SUFFIX_ANCESTORS: &[&str] = &[
     "ap-southeast-7.on.aws",
     "aruba.jenv-aruba.cloud",
     "aseinet.ne.jp",
+    "aspirethemes.com",
     "atlassian-dev.net",
     "aws-cloud9.af-south-1.amazonaws.com",
     "aws-cloud9.ap-east-1.amazonaws.com",
