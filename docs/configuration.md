@@ -1317,7 +1317,7 @@ The policy is per process. `GET /backend-egress-policy` reports the loaded polic
 
 ### `kafka_logging` and restrictive egress policies
 
-`kafka_logging` produces through librdkafka (`rdkafka 0.39`, `rdkafka-sys 4.10.0+2.12.1`), which owns its own resolution and connection path. It resolves bootstrap hostnames itself, and after the first Metadata response it **creates and dials brokers advertised by the cluster** — addresses Ferrum never sees. Enforcing them needs librdkafka's `connect_cb` / `resolve_cb`; the pinned Rust client exposes neither (`ThreadedProducer` builds its `NativeClientConfig` internally and `BaseProducer::from_client` is private), so there is no supported injection point and Ferrum screens none of those dials.
+`kafka_logging` produces through librdkafka (`rdkafka 0.40`, `rdkafka-sys 4.11.1+2.16.0`), which owns its own resolution and connection path. It resolves bootstrap hostnames itself, and after the first Metadata response it **creates and dials brokers advertised by the cluster** — addresses Ferrum never sees. Enforcing them needs librdkafka's `connect_cb` / `resolve_cb`; the pinned Rust client exposes neither (`ThreadedProducer` builds its `NativeClientConfig` internally and `BaseProducer::from_client` is private), so there is no supported injection point and Ferrum screens none of those dials.
 
 Rather than leave an unenforced egress path silently, **`kafka_logging` fails closed** whenever the backend egress policy is able to deny any address — which includes the **default posture** — unless the node operator attests the Kafka cluster:
 

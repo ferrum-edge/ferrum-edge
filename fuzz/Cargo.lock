@@ -908,21 +908,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "curl-sys"
-version = "0.4.90+curl-8.21.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97799a0d220bfb3361e0fe4936966ff8c4b24d65c3f06dfc70d7b680b44e7897"
-dependencies = [
- "cc",
- "libc",
- "libz-sys",
- "openssl-sys",
- "pkg-config",
- "vcpkg",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "darling"
 version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1469,7 +1454,6 @@ dependencies = [
  "h2",
  "libfuzzer-sys",
  "proptest",
- "rdkafka",
 ]
 
 [[package]]
@@ -3930,7 +3914,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88df612f0d688c1fe3a7926af3a5efbf53b9dc9f95843bb9acdeda0e9a868616"
 dependencies = [
  "cmake",
- "curl-sys",
  "libc",
  "libz-sys",
  "num_enum",

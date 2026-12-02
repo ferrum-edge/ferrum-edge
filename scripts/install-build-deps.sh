@@ -8,13 +8,10 @@
 #   Set FERRUM_SKIP_CARGO_WRAPPER_CONFIG=1 to leave that file alone.
 # - mold (Linux) / lld (macOS) for faster link times
 # - cmake (configures librdkafka)
-# - curl development headers (librdkafka still requires curl/curl.h even
-#   when cmake is passed -DWITH_CURL=0)
 #
 # Run this once per workstation. CI installs the same tools via the
 # `setup-sccache` and `setup-fast-linker` composite actions in .github/actions/
-# (cmake is already on GitHub-hosted Ubuntu and in the Docker/Cross builders;
-# libcurl4-openssl-dev is installed by setup-rust-ci and the Linux build jobs).
+# (cmake is already on GitHub-hosted Ubuntu and in the Docker/Cross builders).
 #
 # If a tool is already installed, the relevant package manager call is a
 # no-op. Re-running is safe.
@@ -28,29 +25,25 @@ case "${os}" in
       echo "Homebrew not found. Install from https://brew.sh and re-run." >&2
       exit 1
     fi
-    echo "Installing sccache + lld + cmake + curl via Homebrew..."
+    echo "Installing sccache + lld + cmake via Homebrew..."
     # sccache: compiler cache, enabled as the user-level rustc-wrapper below
     # lld: fast linker (`ld64.lld`) required by .cargo/config.toml on macOS
     # cmake: rdkafka-sys cmake-build configures librdkafka from source
-    # curl: Homebrew formula ships curl/curl.h (headers are not on the
-    #   default Apple curl PATH that cmake searches)
-    brew install sccache lld cmake curl
+    brew install sccache lld cmake
     ;;
   Linux)
     if command -v apt-get &> /dev/null; then
-      echo "Installing mold + clang + cmake + libcurl headers via apt..."
+      echo "Installing mold + clang + cmake via apt..."
       sudo apt-get update
       # mold/clang: fast linker expected by .cargo/config.toml
       # cmake: rdkafka-sys cmake-build configures librdkafka from source
-      # libcurl4-openssl-dev: curl/curl.h; required even with -DWITH_CURL=0
-      sudo apt-get install -y mold clang cmake libcurl4-openssl-dev
+      sudo apt-get install -y mold clang cmake
     elif command -v dnf &> /dev/null; then
-      echo "Installing mold + clang + cmake + libcurl headers via dnf..."
-      # Same roles as the apt packages above; Fedora/RHEL names differ only
-      # for the curl headers package (`libcurl-devel`).
-      sudo dnf install -y mold clang cmake libcurl-devel
+      echo "Installing mold + clang + cmake via dnf..."
+      # Same roles as the apt packages above.
+      sudo dnf install -y mold clang cmake
     else
-      echo "This script targets apt- or dnf-based Linux. Install sccache, mold, clang, cmake, and curl development headers (libcurl-devel) manually for your distro." >&2
+      echo "This script targets apt- or dnf-based Linux. Install sccache, mold, clang, and cmake manually for your distro." >&2
       exit 1
     fi
     if ! command -v sccache &> /dev/null; then

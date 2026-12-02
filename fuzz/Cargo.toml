@@ -10,11 +10,6 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "=0.4.9"
 ferrum-edge = { path = "..", features = ["fuzzing"] }
-# The root crate disables librdkafka's OAuthBearer OIDC support, but
-# librdkafka 2.16.0 still includes <curl/curl.h> under an #ifdef for the
-# disabled macro. Activate the real vendored curl headers only in this isolated
-# fuzz dependency graph so the frozen hosted lanes remain hermetic.
-rdkafka = { version = "0.40", features = ["curl-static"] }
 # cargo-fuzz builds with `--cfg fuzzing`, which compiles h2's `fuzz_bridge`
 # module. Since the root and this workspace patch h2 to the vendored path
 # crate, Cargo no longer caps its lints, and h2's `#![deny(missing_docs)]`

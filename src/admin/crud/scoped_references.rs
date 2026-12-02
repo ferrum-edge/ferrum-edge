@@ -111,8 +111,8 @@ const KAFKA_TENANT_SAFE_PRODUCER_KEYS: &[&str] = &[
 /// librdkafka properties that load native code, run a host command, or make
 /// the gateway read one of its own files (issue #6539).
 ///
-/// Audited against `CONFIGURATION.md` of the pinned librdkafka 2.12.1
-/// (`rdkafka-sys 4.10.0+2.12.1`). None of these properties has an alias there.
+/// Audited against `CONFIGURATION.md` of the pinned librdkafka 2.16.0
+/// (`rdkafka-sys 4.11.1+2.16.0`). None of these properties has an alias there.
 /// Properties that already have a top-level field (`ssl.ca.location`,
 /// `ssl.certificate.location`, `ssl.key.location`, `ssl.keystore.location`,
 /// `ssl.ca.certificate.stores`) are refused outright by `kafka_logging`, and
