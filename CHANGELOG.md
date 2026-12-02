@@ -284,8 +284,10 @@ gateways, control planes, mesh data planes, charts or contract consumers.
   - On Sidecar and NodeWaypoint, native MeshSubscribe from a multi-namespace
     control plane projects producer routes to importing namespaces, subject to
     `Sidecar` egress visibility; xDS ADS remains namespace-local. A servable
-    namespace-local consumer route or an exported VirtualService `http[]`
-    route for the same Service takes precedence.
+    namespace-local consumer route takes precedence for its namespace and
+    attached Service ports (producer rules still serve uncovered ports), and an
+    exported VirtualService `http[]` route for the same Service takes
+    precedence when it survives backend binding.
   - Bound ServiceWaypoints serve producer routes over HBONE `:15008`, including
     for IPv4 and IPv6 ClusterIP destinations. Consumer routes are never admitted
     onto a ServiceWaypoint. See the [mesh support matrix](docs/mesh_supported_matrix.md)
@@ -294,8 +296,9 @@ gateways, control planes, mesh data planes, charts or contract consumers.
   suite requires ServiceWaypoint L7 termination on every relevant run (an
   absent L7 build fails instead of skipping) and covers bound-Service
   projection, a 90/10 weighted split, header dispatch, host pinning,
-  per-branch authorization, ReferenceGrant cross-namespace legs and GAMMA
-  `HTTPRoute` Service-parent dispatch. It is the tenth check in
+  per-branch authorization, ReferenceGrant admission and withdrawal for a
+  cross-namespace VirtualService destination, and GAMMA `HTTPRoute`
+  Service-parent dispatch. It is the tenth check in
   `.github/required-publication-checks.json`, and its relevance, live and
   aggregate jobs are frozen by the trusted Cross build policy.
 
