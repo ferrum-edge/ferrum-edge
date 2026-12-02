@@ -1605,7 +1605,7 @@ fn kafka_bracketed_ipv6_denied_literal_is_rejected() {
 #[test]
 fn kafka_logging_fails_closed_under_any_restrictive_egress_policy() {
     // librdkafka resolves bootstrap hostnames itself and dials brokers learned
-    // from cluster metadata; rdkafka 0.39 exposes no connect/resolve callback,
+    // from cluster metadata; rdkafka 0.40 exposes no connect/resolve callback,
     // so those addresses cannot be screened. Rather than leave an unenforced
     // egress path, the plugin is refused.
     for policy in [

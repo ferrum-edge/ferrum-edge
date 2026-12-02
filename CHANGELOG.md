@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Dependencies: `rdkafka` 0.40.0 (`librdkafka` 2.16.0)** (#7559). Updates the
+  `kafka_logging` client and removes the fuzz-only `curl-static` workaround
+  (fixed upstream in `librdkafka` 2.15.0). Note that `librdkafka` 2.15.1+
+  verifies bracketed or scoped IPv6 broker addresses against certificate IP
+  subject alternative names (SANs); operators using IPv6 Kafka broker literals
+  with TLS verification enabled should ensure broker certificates include a
+  matching IP SAN before upgrading.
+
 ## [1.0.0] - 2026-11-27
 
 1.0.0 is the first stable release of Ferrum Edge. It follows published 0.9.21

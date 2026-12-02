@@ -195,7 +195,7 @@ impl KafkaBootstrapEntry {
 
 /// Parse a `broker_list` / `bootstrap.servers` value with the same grammar as
 /// the pinned librdkafka (`rd_kafka_brokers_add0` +
-/// `rd_kafka_broker_name_parse`, librdkafka 2.12.1 via `rdkafka-sys 4.10.0`).
+/// `rd_kafka_broker_name_parse`, librdkafka 2.16.0 via `rdkafka-sys 4.11.1`).
 ///
 /// Ferrum's previous `host:port`-only reading was strictly narrower than what
 /// librdkafka accepts, so a protocol-prefixed literal such as
@@ -378,7 +378,7 @@ fn configured_security_protocol(config: &Value) -> Option<String> {
 ///    response, creates and dials brokers advertised by the cluster. Neither
 ///    address ever reaches Ferrum's resolver. Enforcing them requires
 ///    librdkafka's `connect_cb` / `resolve_cb`, and the pinned client
-///    (`rdkafka 0.39`, `rdkafka-sys 4.10.0+2.12.1`) exposes neither:
+///    (`rdkafka 0.40`, `rdkafka-sys 4.11.1+2.16.0`) exposes neither:
 ///    `ThreadedProducer` builds its `NativeClientConfig` internally and
 ///    `BaseProducer::from_client` is private, so there is no supported
 ///    injection point. Under a fully-open policy nothing is being bypassed, so
@@ -461,7 +461,7 @@ pub fn screen_kafka_broker_list_egress_with_allowance(
         return Err(format!(
             "kafka_logging: cannot be admitted while a restrictive backend egress policy is in \
              force: the pinned librdkafka client resolves bootstrap hostnames itself and dials \
-             brokers advertised by cluster metadata, and rdkafka 0.39 exposes no connect/resolve \
+             brokers advertised by cluster metadata, and the pinned rdkafka crate exposes no connect/resolve \
              callback, so those addresses cannot be screened. Ferrum fails closed rather than \
              leaving an unenforced egress path. List every broker of a trusted cluster in \
              {} on every node that admits or runs this plugin, use a different log sink \
@@ -584,7 +584,7 @@ const FORBIDDEN_PRODUCER_SECURITY_KEYS: &[(&str, &str)] = &[
 ];
 
 /// librdkafka property aliases (`_RK_C_ALIAS` entries in the pinned
-/// librdkafka 2.12.1 `rdkafka_conf.c`) reachable from a producer, as
+/// librdkafka 2.16.0 `rdkafka_conf.c`) reachable from a producer, as
 /// `(alias, canonical property)`. Security and bootstrap aliases are refused
 /// outright above and are not repeated here.
 ///

@@ -65,11 +65,9 @@ On Kubernetes, map each mode to its chart or external contract in
   [one-time bootstrap](CONTRIBUTING.md#one-time-local-bootstrap) before building. The
   bootstrap also installs **sccache** and enables it as your user-level rustc wrapper
   (recommended, not required).
-- **cmake and curl development headers** — required by `rdkafka-sys` to compile
-  librdkafka from source (`kafka_logging` vendored TLS). The bootstrap script
-  installs `cmake` plus `libcurl4-openssl-dev` (Debian/Ubuntu), `libcurl-devel`
-  (Fedora/RHEL), or Homebrew `curl` (macOS). A missing `curl/curl.h` still fails
-  the native build even with `-DWITH_CURL=0`.
+- **cmake** — required by `rdkafka-sys` to compile librdkafka from source
+  (`kafka_logging` vendored TLS). The bootstrap script installs `cmake` on
+  macOS and Debian/Ubuntu/Fedora/RHEL Linux.
 - **Database** (optional): PostgreSQL, MySQL, SQLite, or MongoDB (for database and CP modes)
 
 A full-debuginfo `dev` build can OOM rustc on a 15 GiB host with no swap

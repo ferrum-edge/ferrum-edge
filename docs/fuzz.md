@@ -139,14 +139,13 @@ Scheduling a new target therefore moves both whole-file freezes, a
 trusted-policy change that no ordinary pull request can carry.
 
 The fuzz crate links the main Ferrum Edge crate, whose Kafka dependency builds
-`librdkafka` from source with OAuthBearer OIDC disabled. librdkafka 2.12.1
-nevertheless includes `curl/curl.h` because one preprocessor guard tests whether
-the disabled macro is defined instead of whether it is enabled. The isolated
-fuzz dependency graph therefore activates `rdkafka`'s `curl-static` feature and
-uses its real vendored curl headers. Production builds retain their existing
-feature set, while the byte-frozen hosted workflows avoid relying on ambient
-curl development headers or a nested Cargo configuration. They still install
-the pinned workflow's required `protobuf-compiler` build dependency.
+`librdkafka` from source with OAuthBearer OIDC disabled (`-DWITH_CURL=0`).
+Starting with `rdkafka 0.40` (`librdkafka 2.16.0`), the `WITH_OAUTHBEARER_OIDC`
+preprocessor guard checks the macro's value rather than only whether it is
+defined, so the fuzz workspace uses the exact same `rdkafka` feature set as
+production without needing `curl-static`, ambient curl development headers, or a
+nested Cargo configuration. The byte-frozen hosted workflows still install the
+pinned `protobuf-compiler` build dependency.
 
 ## Local workflow (optional)
 

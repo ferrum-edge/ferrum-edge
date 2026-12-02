@@ -43,11 +43,9 @@ This project and everyone participating in it is governed by our [Code of Conduc
 - **Rust** toolchain — latest stable. `rust-toolchain.toml` pins `channel = "stable"`, and CI
   runs clippy with `-D warnings` on the current stable, so keep your local toolchain up to date.
 - **protoc** (Protocol Buffers compiler) - required for gRPC code generation
-- **cmake** and **curl development headers** — required to compile librdkafka from
-  source (`rdkafka` `cmake-build` + vendored TLS for `kafka_logging`). A missing
-  `curl/curl.h` still fails the native build even when cmake is passed `-DWITH_CURL=0`.
-  The bootstrap script below installs these (`cmake` plus `libcurl4-openssl-dev` on
-  Debian/Ubuntu, `libcurl-devel` on Fedora/RHEL, and Homebrew `curl` on macOS).
+- **cmake** — required to compile librdkafka from source (`rdkafka` `cmake-build` +
+  vendored TLS for `kafka_logging`). The bootstrap script below installs it on
+  macOS and Debian/Ubuntu/Fedora/RHEL Linux.
 - **Database** (optional): PostgreSQL, MySQL, SQLite, or MongoDB for testing database mode
 
 A full-debuginfo `dev` build can OOM rustc on a 15 GiB host with no swap
@@ -78,9 +76,9 @@ From the cloned repository, run the bootstrap once per workstation:
 
 The [script](scripts/install-build-deps.sh) supports macOS with Homebrew already installed
 and apt- or dnf-based Linux with `sudo` access and Rust/Cargo on PATH. On macOS it
-installs `sccache`, `lld`, `cmake`, and `curl` via Homebrew; on Debian/Ubuntu it
-installs `mold`, `clang`, `cmake`, and `libcurl4-openssl-dev` via apt; on Fedora/RHEL
-it installs `mold`, `clang`, `cmake`, and `libcurl-devel` via dnf. Linux then installs
+installs `sccache`, `lld`, and `cmake` via Homebrew; on Debian/Ubuntu it
+installs `mold`, `clang`, and `cmake` via apt; on Fedora/RHEL
+it installs `mold`, `clang`, and `cmake` via dnf. Linux then installs
 `sccache` via `cargo install --locked` if missing. It then adds
 `rustc-wrapper = "sccache"` to `$CARGO_HOME/config.toml` (default `~/.cargo/config.toml`)
 when that file sets no wrapper and has no existing `[build]` settings; otherwise it prints
