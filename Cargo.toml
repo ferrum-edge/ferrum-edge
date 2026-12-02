@@ -350,7 +350,7 @@ aws-config = { version = "1.12", features = ["behavior-version-latest"], optiona
 # -0099, -0104, -0258). The client is built from `aws_config::load_defaults`,
 # whose `default-https-client` (hyper 1.x + rustls 0.23) is what it uses.
 aws-sdk-secretsmanager = { version = "1.120", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
-google-cloud-secretmanager-v1 = { version = "=1.14.0", optional = true }
+google-cloud-secretmanager-v1 = { version = "=2.0.0", optional = true }
 # Provides anonymous credentials so the GCP Secret Manager client can target a
 # local fake/emulator endpoint (`FERRUM_GCP_SECRET_MANAGER_ENDPOINT`) without
 # attempting Application Default Credentials discovery. Already in the tree
