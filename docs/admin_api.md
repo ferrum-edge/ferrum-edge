@@ -2734,7 +2734,7 @@ DP token minting uses the node ID as `sub`; external issuers must do the same.
   "data_planes": [
     {
       "node_id": "abc-123",
-      "version": "0.9.0",
+      "version": "1.0.0",
       "namespace": "ferrum",
       "status": "online",
       "connected_at": "2025-01-15T10:30:00Z",
@@ -2752,7 +2752,7 @@ DP token minting uses the node ID as `sub`; external issuers must do the same.
     },
     {
       "node_id": "def-456",
-      "version": "0.9.0",
+      "version": "1.0.0",
       "namespace": "staging",
       "status": "online",
       "connected_at": "2025-01-15T10:31:00Z",
@@ -2781,7 +2781,7 @@ DP token minting uses the node ID as `sub`; external issuers must do the same.
   "mesh_nodes": [
     {
       "node_id": "mesh-789",
-      "version": "0.9.0",
+      "version": "1.0.0",
       "namespace": "ferrum",
       "status": "online",
       "connected_at": "2025-01-15T10:32:00Z",

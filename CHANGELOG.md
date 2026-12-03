@@ -409,8 +409,6 @@ gateways, control planes, mesh data planes, charts or contract consumers.
     rotation returns `404` when no gateway SVID is configured.
   - `GET /admin/tls/acme/accounts` and the TLS inventory no longer block async
     workers.
-- Docs: `contracts-edge-0.9.21` is recorded as published (2026-11-22); the
-  docs said it had not been cut (#7521).
 - The release workflow's SQLite volume smoke (`scripts/smoke_sqlite_volume.sh`) now
   resolves the container's configured `Config.User` (including distroless `nonroot`'s
   bare numeric `65532`) against `/etc/passwd` and `/etc/group` inside the image rather

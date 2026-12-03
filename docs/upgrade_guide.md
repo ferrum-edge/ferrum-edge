@@ -494,7 +494,9 @@ release. The first upgrade to this chart fails on Helm's ownership check unless
 Helm takes ownership of it.
 
 **Operator action:** before the first `helm upgrade` to this chart version on a
-cluster that already has `udpresponseamplificationpolicies.gateway.ferrum.io`:
+cluster that already has `udpresponseamplificationpolicies.gateway.ferrum.io`,
+remove any former `crds.adoptExisting` key from values files and `--set` flags
+(the chart schema rejects it; removed in #7299), then run:
 
 ```bash
 helm upgrade <release> ./charts/ferrum-mesh -n <namespace> \

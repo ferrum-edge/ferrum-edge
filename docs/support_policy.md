@@ -142,7 +142,7 @@ release notes, the upgrade guide, and the advisory, and the reason is stated.
 | Newest release of the newest major line | supported | Bug, regression, and security fixes of every severity ship in the next patch or minor release, cut from `main` |
 | Every earlier release of that line (earlier minors and earlier patches) | unsupported | No backports; upgrade to the newest release |
 | Previous major line (for example 1.x after 2.0.0 is published) | support end announced in the release notes of the new major | See below |
-| `0.x` releases | unsupported | Upgrade to `1.x` |
+| `0.x` releases | unsupported once 1.0.0 is published | Upgrade to `1.x` once published |
 
 - **Upgrading to the newest release is how fixes are obtained.** Production
   releases are cut only from `main`; there are no maintenance branches, so no

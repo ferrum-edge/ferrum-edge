@@ -211,7 +211,9 @@ materialized. Any changed stored byte still invalidates the tag. A namespace
 whose canonical representation (excluding spec bytes) would exceed **64 MiB**
 is refused with `507 Insufficient Storage` instead of being fenced; nothing is
 applied. Stale or mismatched namespace tags fail closed with `412`: re-read
-`GET /backup?conditional=true` to obtain a fresh tag.
+`GET /backup?conditional=true` and rebuild the intended restore against the
+current snapshot rather than resending the previous body with a fresh tag (see
+[Conditional writes](admin_api.md#conditional-writes-etag--if-match)).
 
 Send the namespace tag as `If-Match` to `POST /restore?confirm=true`. Comparison,
 clear, every import chunk, ownership restoration, trust changes, config-change

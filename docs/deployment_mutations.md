@@ -67,8 +67,10 @@ raised inside the mutation transaction, which rolls back, reports
 state, so do not retry it. Stored spec documents count only as their digest
 toward the 64 MiB bound, but every stored spec of the namespace is still loaded
 in full to compute it.
-Tokens whose stored spec digest no longer matches fail closed with `412`;
-capture fresh authority before retrying any mutation.
+Tokens whose stored spec digest no longer matches fail closed with `412`.
+Never refresh authority to retry a refused recovery — a `412` ends that
+recovery attempt and requires reconciling against the current authoritative
+state before starting a new operation.
 
 Snapshots require PostgreSQL, MySQL, SQLite or replica-set MongoDB. Standalone
 MongoDB returns `501`. Missing stores or unavailable/undecodable coherent state
