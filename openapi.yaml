@@ -2963,7 +2963,7 @@ paths:
                     connected_data_planes: 2
                     data_planes:
                       - node_id: "abc-123"
-                        version: "0.9.0"
+                        version: "1.0.0"
                         namespace: ferrum
                         status: online
                         connected_at: "2025-01-15T10:30:00Z"
@@ -2978,7 +2978,7 @@ paths:
                           deny_cidr_overrides_present: false
                           public_only_guaranteed: true
                       - node_id: "def-456"
-                        version: "0.9.0"
+                        version: "1.0.0"
                         namespace: staging
                         status: online
                         connected_at: "2025-01-15T10:31:00Z"
@@ -3002,7 +3002,7 @@ paths:
                     connected_mesh_nodes: 1
                     mesh_nodes:
                       - node_id: "mesh-789"
-                        version: "0.9.0"
+                        version: "1.0.0"
                         namespace: ferrum
                         status: online
                         connected_at: "2025-01-15T10:32:00Z"

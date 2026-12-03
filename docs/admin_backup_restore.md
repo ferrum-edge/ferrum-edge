@@ -210,9 +210,10 @@ and the canonical representation is streamed into the digest rather than
 materialized. Any changed stored byte still invalidates the tag. A namespace
 whose canonical representation (excluding spec bytes) would exceed **64 MiB**
 is refused with `507 Insufficient Storage` instead of being fenced; nothing is
-applied. Tags issued before this representation (v0.9.12 and earlier) no longer
-match and fail closed with `412`: re-read `GET /backup?conditional=true` after
-upgrading (see [upgrade_guide.md](upgrade_guide.md#upgrading-to-0913)).
+applied. Stale or mismatched namespace tags fail closed with `412`: re-read
+`GET /backup?conditional=true` and rebuild the intended restore against the
+current snapshot rather than resending the previous body with a fresh tag (see
+[Conditional writes](admin_api.md#conditional-writes-etag--if-match)).
 
 Send the namespace tag as `If-Match` to `POST /restore?confirm=true`. Comparison,
 clear, every import chunk, ownership restoration, trust changes, config-change

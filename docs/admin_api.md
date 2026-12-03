@@ -2734,7 +2734,7 @@ DP token minting uses the node ID as `sub`; external issuers must do the same.
   "data_planes": [
     {
       "node_id": "abc-123",
-      "version": "0.9.0",
+      "version": "1.0.0",
       "namespace": "ferrum",
       "status": "online",
       "connected_at": "2025-01-15T10:30:00Z",
@@ -2752,7 +2752,7 @@ DP token minting uses the node ID as `sub`; external issuers must do the same.
     },
     {
       "node_id": "def-456",
-      "version": "0.9.0",
+      "version": "1.0.0",
       "namespace": "staging",
       "status": "online",
       "connected_at": "2025-01-15T10:31:00Z",
@@ -2781,7 +2781,7 @@ DP token minting uses the node ID as `sub`; external issuers must do the same.
   "mesh_nodes": [
     {
       "node_id": "mesh-789",
-      "version": "0.9.0",
+      "version": "1.0.0",
       "namespace": "ferrum",
       "status": "online",
       "connected_at": "2025-01-15T10:32:00Z",
@@ -3858,11 +3858,6 @@ map of strings, for example:
 {"labels": {"provisioned-by": "ferrum-nexus", "team": "platform"}}
 ```
 
-**Availability.** **v0.9.5 is the first tagged release with resource
-labels**; v0.9.4 and earlier reject the `labels` field with
-``unknown field `labels` ``. See the
-[v0.9.5 upgrade guidance](upgrade_guide.md#upgrading-to-095).
-
 Labels appear on GET/list, backup/restore, file configuration, and CP/DP
 configuration, and survive namespace renames. Empty maps are omitted from
 responses. A resource PUT without
@@ -3887,9 +3882,7 @@ managed-resource ledger, consumer identities, or upstream target `tags`.
 The gateway namespace registry and fleet-global TLS/ACME/trust management
 surfaces are separate from these four gateway configuration resource types.
 
-Upgrade the gateway and file validator before clients that emit labels; for
-the labels upgrade, follow the
-[v0.9.5 upgrade guidance](upgrade_guide.md#upgrading-to-095). In
+In
 control-plane deployments the CP and every DP must run the same build: the
 ConfigSync build-identity gate refuses a mismatched peer before any config is
 streamed. Until a DP is replaced it keeps serving its last applied config only

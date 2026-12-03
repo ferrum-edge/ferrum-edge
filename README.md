@@ -128,7 +128,7 @@ also selects `latest`, so for production always specify a published version or
 image digest.
 
 Versioned releases publish `vX.Y.Z`, `X.Y.Z`, and the moving `X.Y` series alias
-(for example, `0.9`). Pin the full version or digest for reproducible deployments;
+(for example, `1.0`). Pin the full version or digest for reproducible deployments;
 the series alias can change when another release in that series is published.
 
 Images are published to Docker Hub (`docker.io/ferrumedge/ferrum-edge`) and to GitHub
@@ -575,63 +575,17 @@ Consumers (Nexus, Foundry, Anvil, Alloy, GitForgeOps) pin the
 Edge source. For the current Edge release and its Contracts tag, see the Edge
 [Releases page](https://github.com/ferrum-edge/ferrum-edge/releases) and the
 [Contracts releases](https://github.com/ferrum-edge/ferrum-contracts/releases).
-As of 2026-11-22, the newest published Edge release was **v0.9.21**, published
-from release commit `f9915358c8032214f4034a17c28cdf72d14006c3`, and its
-matching Contracts tag is
-[`contracts-edge-0.9.21`](https://github.com/ferrum-edge/ferrum-contracts/releases/tag/contracts-edge-0.9.21)
-on commit `92d8da5be93ea1ece9f47729b1f7aa10ae8a7c3f`, published on 2026-11-22.
-The v0.9.20 pairing is
-[`contracts-edge-0.9.20`](https://github.com/ferrum-edge/ferrum-contracts/releases/tag/contracts-edge-0.9.20)
-on commit `39da322083044c2e92617209e62983c92387f0ad`, published on
-2026-11-03 for Edge release commit
-`e4a606a00352674daaef08636e3e359e6c48ba18`; it was the first SSH-signed
-Contracts tag. Verify Contracts tags as described in the Contracts
+Verify signed Contracts tags as described in the Contracts
 [release signing](https://github.com/ferrum-edge/ferrum-contracts/blob/main/docs/release-signing.md)
-guide. The v0.9.19 pairing is
-[`contracts-edge-0.9.19`](https://github.com/ferrum-edge/ferrum-contracts/tree/d96b0292a0f87647f7552f25e0e5ce1b4ae30f8b)
-at `d96b0292a0f87647f7552f25e0e5ce1b4ae30f8b`. No `contracts-edge-0.9.18` tag
-exists because Edge v0.9.18 was tagged but never published. Earlier contract
-tags remain unchanged.
+guide.
 
-The **v1.0.0 candidate** follows published v0.9.21 and is the first stable
-release: the [support policy](docs/support_policy.md) applies from 1.0.0, the
-core database schema is frozen with forward-only migrations, unknown
-configuration keys are refused, and settings that were accepted but never
-applied are removed. Its protected production release and the matching
-`contracts-edge-1.0.0` publication must succeed before consumers move their
-pins. Upgrading from 0.9.21 rebuilds every database; see the
-[upgrade guide](docs/upgrade_guide.md#upgrading-to-100).
-
-**v0.9.21** follows published v0.9.20 with security-advisory and correctness
-fixes, mesh VirtualService HTTP routes on Sidecar and NodeWaypoint data planes,
-and fail-closed enforcement of refused enforcing Istio security resources.
-Consumers move their pins to `contracts-edge-0.9.21` when they adopt Edge
-v0.9.21. See the
-[publication record](docs/releases/v0.9.21-publication.md) and the
-[upgrade guide](docs/upgrade_guide.md#upgrading-to-0921).
-
-**v0.9.20** follows published v0.9.19 with security and correctness fixes,
-closed plugin and mesh Telemetry configuration, and the strict-client DTLS 1.3
-client-certificate fix. Consumers move their pins to `contracts-edge-0.9.20`
-when they adopt Edge v0.9.20. See the
-[publication record](docs/releases/v0.9.20-publication.md) and the
-[upgrade guide](docs/upgrade_guide.md#upgrading-to-0920).
-
-**v0.9.19** carries the plugin production-launch hardening from tagged but
-unpublished v0.9.18 and adds the [ARM64 OOM
-recovery](docs/releases/v0.9.18-arm64-recovery.md). Consumers move their pins
-to `contracts-edge-0.9.19` when they adopt Edge v0.9.19. See the
-[upgrade guide](docs/upgrade_guide.md#upgrading-to-0919).
-
-**v0.9.17** carries the changes from tagged but unpublished v0.9.16. It adds
-the `loop_detected` gateway-error token, the
-`X-Ferrum-Hops` request header, and rejection phases for hop admission and
-cancelled uploads. Namespace-bounded admin tokens gain a tenant health tier
-and cannot read fleet-wide routes or `/metrics`. Admin cached-fallback misses
-return `503 CachedReadUnavailable`, and plugin trust follows registered types.
-Consumers move their pins to `contracts-edge-0.9.17` when they adopt Edge
-v0.9.17. See the
-[upgrade guide](docs/upgrade_guide.md#upgrading-to-0917).
+**v1.0.0** is the first stable release of Ferrum Edge: the
+[support policy](docs/support_policy.md) applies from 1.0.0 onward, the core
+database schema is frozen with forward-only migrations, unknown configuration
+keys are refused, and settings that were accepted but never applied are
+removed. Consumers pair Edge `v1.0.0` with `contracts-edge-1.0.0`. See the
+[upgrade guide](docs/upgrade_guide.md#upgrading-to-100) for deployment and
+fresh-database details.
 
 Changing any of the Edge source files below changes an Edge-owned contract and
 requires a matching ferrum-contracts PR that refreshes the vocabulary from the

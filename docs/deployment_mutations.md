@@ -1,8 +1,5 @@
 # Dependency-fenced deployment mutations
 
-Available since [v0.9.12](releases/v0.9.12.md); `contracts-edge-0.9.12`
-publishes its contract.
-
 The opt-in `deployment-v1` profile (#6010) supports exact proxy cascade removal
 and API-spec replacement without replaying a whole namespace through restore.
 Ordinary CRUD, API-spec replacement, backup and restore keep their existing
@@ -70,11 +67,10 @@ raised inside the mutation transaction, which rolls back, reports
 state, so do not retry it. Stored spec documents count only as their digest
 toward the 64 MiB bound, but every stored spec of the namespace is still loaded
 in full to compute it.
-Tokens issued before stored bytes were digested (v0.9.12) keep the
-`deployment-v1-` shape but no longer match: they fail closed with `412`.
-Finish or abandon in-flight recoveries before upgrading, then capture new
-authority; never refresh authority to retry a refused recovery. See
-[upgrade_guide.md](upgrade_guide.md#upgrading-to-0913).
+Tokens whose stored spec digest no longer matches fail closed with `412`.
+Never refresh authority to retry a refused recovery — a `412` ends that
+recovery attempt and requires reconciling against the current authoritative
+state before starting a new operation.
 
 Snapshots require PostgreSQL, MySQL, SQLite or replica-set MongoDB. Standalone
 MongoDB returns `501`. Missing stores or unavailable/undecodable coherent state

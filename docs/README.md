@@ -165,22 +165,6 @@ stated date and are not updated as behaviour changes.
 | [benchmark_mesh_runtime_2026_10_17.md](benchmark_mesh_runtime_2026_10_17.md) | First mesh runtime head-to-head results ([results](benchmark_mesh_runtime_2026_10_17_results.json), [concurrency 1](benchmark_mesh_runtime_2026_10_17_conc1.json)) |
 | [benchmark_mesh_optimization_2026_10_18.md](benchmark_mesh_optimization_2026_10_18.md) | Mesh sidecar optimization findings |
 
-## Release records
-
-Immutable publication and recovery records for individual releases.
-
-| Document | What it covers |
-|---|---|
-| [releases/v0.9.11.md](releases/v0.9.11.md) | v0.9.11 verified release |
-| [releases/v0.9.12.md](releases/v0.9.12.md) | v0.9.12 release |
-| [releases/v0.9.16-candidate.md](releases/v0.9.16-candidate.md) | v0.9.16 candidate provenance |
-| [releases/v0.9.16-arm64-recovery.md](releases/v0.9.16-arm64-recovery.md) | ARM64 recovery after the v0.9.16 production failure |
-| [releases/v0.9.18-candidate.md](releases/v0.9.18-candidate.md) | v0.9.18 candidate provenance |
-| [releases/v0.9.18-arm64-recovery.md](releases/v0.9.18-arm64-recovery.md) | ARM64 OOM recovery after the unpublished v0.9.18 tag |
-| [releases/v0.9.19-publication.md](releases/v0.9.19-publication.md) | v0.9.19 publication record |
-| [releases/v0.9.20-publication.md](releases/v0.9.20-publication.md) | v0.9.20 publication record |
-| [releases/v0.9.21-publication.md](releases/v0.9.21-publication.md) | v0.9.21 publication record |
-
 ## Reference data
 
 Machine-readable contracts checked by CI.
