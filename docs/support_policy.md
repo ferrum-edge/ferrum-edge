@@ -58,13 +58,9 @@ from 1.0.0 onward) was:
   populated from a namespace-complete logical export, keeping the old database
   intact as the rollback target.
 
-No `0.x` release has a support or backport commitment: a fix ships in the next
-published release. The upgrade procedure for `0.x` releases, including the
-upgrade from the last `0.x` release to 1.0.0, is
-[upgrade_guide.md](upgrade_guide.md); a database created by a `0.x` release is
-rebuilt from a logical export rather than upgraded in place. Breaking changes
-that have already landed are listed per release in the upgrade guide (for
-example, [Breaking changes in 0.9.0](upgrade_guide.md#breaking-changes-in-090)).
+No `0.x` release has a support or backport commitment. A database created by a
+`0.x` build-out release is rebuilt from a logical export rather than upgraded
+in place; see [upgrade_guide.md](upgrade_guide.md#upgrading-to-100).
 
 During build-out, the surfaces that change least are the ones with parity gates
 in CI: the admin API against [openapi.yaml](../openapi.yaml), the environment
@@ -146,7 +142,7 @@ release notes, the upgrade guide, and the advisory, and the reason is stated.
 | Newest release of the newest major line | supported | Bug, regression, and security fixes of every severity ship in the next patch or minor release, cut from `main` |
 | Every earlier release of that line (earlier minors and earlier patches) | unsupported | No backports; upgrade to the newest release |
 | Previous major line (for example 1.x after 2.0.0 is published) | support end announced in the release notes of the new major | See below |
-| `0.x` releases | unsupported once 1.0.0 is published | Nothing; upgrade to 1.x |
+| `0.x` releases | unsupported | Upgrade to `1.x` |
 
 - **Upgrading to the newest release is how fixes are obtained.** Production
   releases are cut only from `main`; there are no maintenance branches, so no
@@ -165,8 +161,6 @@ release notes, the upgrade guide, and the advisory, and the reason is stated.
 - **Maintenance branches may be added later.** Introducing maintenance branches,
   backports, or a long-term-support line would extend this policy and would be
   announced here; it is not a commitment today.
-- Until 1.0.0 is published, the newest `0.9.x` release is the only maintained
-  release, and fixes ship in the next published release (no backports).
 
 ### Deprecation notice period
 
