@@ -202,6 +202,18 @@ under `pull_request_target` and rejects any change to
   current `main` tip. Every entry ahead of it cleared the same required checks
   against its own base before being queued, which is what keeps the payload
   base usable as a trusted baseline.
+- **GitHub Actions `pull_request_target` policy on public repositories.**
+  GitHub restricts `pull_request_target` on public repositories by default,
+  causing workflows triggered by it to fail at startup (`startup_failure`)
+  unless an Actions policy permits them. This repository configures a narrowly
+  scoped repository Actions policy allowing `pull_request_target` and
+  `merge_group` solely for `.github/workflows/cross-build-policy.yml` (which
+  declares both `pull_request_target` and `merge_group`) and
+  `.github/workflows/dependabot-auto-merge.yml` (which declares only
+  `pull_request_target`). Pull requests from a fork into this repository use
+  this repository's policy; public forks or mirrors running `Trusted Cross
+  Build Policy` on pull requests targeting their own `main` branch must
+  configure an applicable Actions policy allowing the event.
 
 **Live main-branch settings (read-only API snapshot, 2026-10-15 07:24 UTC).**
 Read from `GET /repos/ferrum-edge/ferrum-edge/rules/branches/main`, the
@@ -3436,7 +3448,7 @@ and GHCR must both permit anonymous pulls and pass the version smoke; GHCR was
 warn-only until its package became public on 2026-10-31. The script's
 `--warn-only` mode remains available for manual checks of other registries. The
 same script supports manual verification:
-`bash scripts/smoke_anonymous_pull.sh docker.io/ferrumedge/ferrum-edge:v0.9.3`.
+`TAG='<published-tag>' && bash scripts/smoke_anonymous_pull.sh "docker.io/ferrumedge/ferrum-edge:${TAG}"` (substituting a published release tag for `<published-tag>`).
 
 The GHCR path is `ghcr.io/${{ github.repository }}` in the workflows, so it auto-tracks the GitHub repository owner/name if the repository is moved or forked. The Docker Hub repo `ferrumedge/ferrum-edge` is hardcoded in `release.yml` and `main-latest-image.yml`; forks must edit that `name=` value (and configure their own `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`) before Docker Hub pushes will succeed.
 
