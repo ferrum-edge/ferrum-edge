@@ -142,7 +142,7 @@ release notes, the upgrade guide, and the advisory, and the reason is stated.
 | Newest release of the newest major line | supported | Bug, regression, and security fixes of every severity ship in the next patch or minor release, cut from `main` |
 | Every earlier release of that line (earlier minors and earlier patches) | unsupported | No backports; upgrade to the newest release |
 | Previous major line (for example 1.x after 2.0.0 is published) | support end announced in the release notes of the new major | See below |
-| `0.x` releases | unsupported once 1.0.0 is published | Upgrade to `1.x` once published |
+| `0.x` releases | unsupported once 1.0.0 is published | Until 1.0.0 is published, fixes ship in the next published `0.9.x` release (no backports); once 1.0.0 is published, upgrade to `1.x` |
 
 - **Upgrading to the newest release is how fixes are obtained.** Production
   releases are cut only from `main`; there are no maintenance branches, so no
@@ -161,6 +161,9 @@ release notes, the upgrade guide, and the advisory, and the reason is stated.
 - **Maintenance branches may be added later.** Introducing maintenance branches,
   backports, or a long-term-support line would extend this policy and would be
   announced here; it is not a commitment today.
+- Until 1.0.0 is published, the newest published `0.9.x` release is the only
+  maintained build-out release, and fixes ship in the next published release
+  (no backports).
 
 ### Deprecation notice period
 

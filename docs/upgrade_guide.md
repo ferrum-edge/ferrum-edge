@@ -495,12 +495,16 @@ Helm takes ownership of it.
 
 **Operator action:** before the first `helm upgrade` to this chart version on a
 cluster that already has `udpresponseamplificationpolicies.gateway.ferrum.io`,
-remove any former `crds.adoptExisting` key from values files and `--set` flags
-(the chart schema rejects it; removed in #7299), then run:
+remove any former `crds.adoptExisting` key from values files, `--set` flags,
+and saved release overrides (the chart schema rejects it; removed in #7299).
+Export your saved overrides, delete any `crds.adoptExisting` entry, and pass
+the cleaned file with `--reset-values -f` alongside `--take-ownership`:
 
 ```bash
+helm get values <release> -n <namespace> -o yaml > values.yaml
+# Edit values.yaml to remove any crds.adoptExisting key.
 helm upgrade <release> ./charts/ferrum-mesh -n <namespace> \
-  --take-ownership
+  --reset-values -f values.yaml --take-ownership
 ```
 
 `--take-ownership` was added in Helm 3.17.0, so this adoption step needs a
