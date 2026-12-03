@@ -495,14 +495,24 @@ Helm takes ownership of it.
 
 **Operator action:** before the first `helm upgrade` to this chart version on a
 cluster that already has `udpresponseamplificationpolicies.gateway.ferrum.io`,
-remove any former `crds.adoptExisting` key from values files, `--set` flags,
-and saved release overrides (the chart schema rejects it; removed in #7299).
-Export your saved overrides, delete any `crds.adoptExisting` entry, and pass
+remove any removed chart keys from values files, `--set` flags, and saved
+release overrides so the chart schema accepts them:
+
+- Delete any former `crds.adoptExisting` key (removed in #7299).
+- Delete any former `ambient.inboundPort`, `ambient.outboundPort`, or
+  `ambient.hbonePort` keys (removed in #7297) and move any non-default ports
+  into `ambient.env` as `FERRUM_MESH_INBOUND_LISTEN_ADDR` (default
+  `0.0.0.0:15006`), `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` (default
+  `127.0.0.1:15001`), or `FERRUM_MESH_HBONE_LISTEN_ADDR` (default
+  `0.0.0.0:15008`).
+
+Export your saved overrides, clean those keys out of `values.yaml`, and pass
 the cleaned file with `--reset-values -f` alongside `--take-ownership`:
 
 ```bash
 helm get values <release> -n <namespace> -o yaml > values.yaml
-# Edit values.yaml to remove any crds.adoptExisting key.
+# Edit values.yaml to remove crds.adoptExisting and migrate any
+# ambient.{inboundPort,outboundPort,hbonePort} keys into ambient.env.
 helm upgrade <release> ./charts/ferrum-mesh -n <namespace> \
   --reset-values -f values.yaml --take-ownership
 ```
