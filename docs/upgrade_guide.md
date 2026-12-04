@@ -122,9 +122,9 @@ Upgrade each database once by rebuild-and-restore, following
 and [admin_backup_restore.md](admin_backup_restore.md):
 
 1. **Rehearse.** With the 0.9.21 binary still serving, export an unfiltered
-   `GET /backup` per namespace, check each export with the 1.0.0 binary (see
+   `GET /backup` per namespace, check each export with the 1.0.1 binary (see
    [Unknown configuration keys](#unknown-configuration-keys-are-rejected-7520-7524)
-   and its limitations), restore it into a scratch 1.0.0 database, and fix what
+   and its limitations), restore it into a scratch 1.0.1 database, and fix what
    either step names on 0.9.21. Rehearsal exports are not the cutover data.
 2. **Record the namespace registry.** A backup carries only namespace-scoped
    resources, never the namespace registry row
@@ -137,8 +137,8 @@ and [admin_backup_restore.md](admin_backup_restore.md):
    final export is lost at cutover, and comparing counts does not detect an
    in-place edit such as a disabled route.
 4. **Under the freeze, repeat the export, check and restore.** Initialize an
-   empty database with 1.0.0 (`FERRUM_MODE=migrate
-   FERRUM_MIGRATE_ACTION=up`), start 1.0.0 on staging ports against it,
+   empty database with 1.0.1 (`FERRUM_MODE=migrate
+   FERRUM_MIGRATE_ACTION=up`), start 1.0.1 on staging ports against it,
    recreate each recorded namespace with `POST /namespaces`
    (`{"name": ..., "description": ...}`; use `PUT /namespaces/{name}` for one
    that already exists, such as the default `ferrum` namespace),
@@ -146,10 +146,10 @@ and [admin_backup_restore.md](admin_backup_restore.md):
    counts. Registry timestamps are assigned anew, and a registered namespace
    that holds no resources comes back only through this recreate step:
    restore does not create it.
-5. **Cut over** while the freeze still holds, then lift it on the 1.0.0
+5. **Cut over** while the freeze still holds, then lift it on the 1.0.1
    deployment. Keep the 0.9.21 database unchanged until rollback is no longer
    needed. Roll back by returning the 0.9.21 binary to the 0.9.21 database;
-   writes made on 1.0.0 after cutover are not carried back.
+   writes made on 1.0.1 after cutover are not carried back.
 
 **MongoDB** takes the same path. 1.0.0 applies a versioned, forward-only index
 plan and records the plan version it applied in `_ferrum_migrations`
@@ -257,7 +257,7 @@ A key that 0.9.21 ignored now fails with an error that names it:
 - `POST` / `PUT /api-specs` refuses a spec whose `x-ferrum-proxy` or
   `x-ferrum-upstream` carries one.
 
-**Operator action, before upgrading.** Run the 1.0.0 binary with the
+**Operator action, before upgrading.** Run the 1.0.1 binary with the
 deployment's `ferrum.conf` and environment. `validate` makes no database or
 control-plane connection, but it first resolves external secret sources
 (`_FILE`, `_VAULT`, `_AWS`, `_AZURE`, `_GCP`) exactly as `run` does, so the host
@@ -280,7 +280,7 @@ needs access to any secret provider the deployment uses.
 - API specs: fix the same keys in `x-ferrum-proxy` / `x-ferrum-upstream`
   extensions in your source spec documents and re-submit the owning specs.
 
-**Limitations of these checks.** The staging `POST /restore` on 1.0.0 is the
+**Limitations of these checks.** The staging `POST /restore` on 1.0.1 is the
 check of the full backup payload; the backup loader is a partial preflight:
 - It deserializes and validates the namespace's `proxies`, `consumers`,
   `plugin_configs` and `upstreams`. It strips the envelope fields and the
@@ -397,7 +397,7 @@ on mesh-bound VirtualServices after upgrading.
   bytes).
 
 **Operator action:** none for clients that follow `openapi.yaml`. Generated
-clients should be regenerated from the 1.0.0 `openapi.yaml`, which also marks
+clients should be regenerated from the 1.0.1 `openapi.yaml`, which also marks
 every closed schema `additionalProperties: false`.
 
 ### Custom plugins: timestamps use `UtcTimestamp` instead of chrono (issue #7419)
@@ -446,7 +446,7 @@ Plugins also gain an optional `ON_RESPONSE_STREAM_TERMINATED` lifecycle hook
 bit (#7471); custom plugins keep the conservative dispatch path whether or not
 they declare it.
 
-**Operator action:** rebuild custom plugins against 1.0.0 and replace chrono
+**Operator action:** rebuild custom plugins against 1.0.1 and replace chrono
 types on these fields with the `UtcTimestamp` equivalents. A custom plugin that
 still calls `chrono` itself must add it to `[dependencies]` in its own
 `Cargo.toml`, because Ferrum Edge no longer brings it in
@@ -1529,7 +1529,7 @@ FERRUM_MODE=file \
 
 ### Pre-Upgrade Checklist
 
-- [ ] Read the section for your target release above (for example [Upgrading to 1.0.0](#upgrading-to-100)) and the release notes for breaking changes, deprecated fields, and new required fields
+- [ ] Read the section for your target release above (for example [Upgrading to 1.0.1](#upgrading-to-101)) and the release notes for breaking changes, deprecated fields, and new required fields
 - [ ] For database/CP modes upgrading from a 0.x release: plan a
       [fresh-database rebuild](#build-out-database-upgrade-postgresql-mysql-sqlite-mongodb)
       (`GET /backup` → fresh `V001` baseline → `POST /restore`); keep the old
