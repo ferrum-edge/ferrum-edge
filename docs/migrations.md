@@ -63,7 +63,8 @@ collation; #7504 changed the source text 0.9.x hashed). A 1.0.0 binary started
 against a 0.9.x SQL database
 therefore refuses it with a `V001` checksum-mismatch integrity error, by
 design. Export a namespace-complete logical backup with the 0.9.x binary,
-initialize an empty database with 1.0.0, and restore into it, as described in
+initialize an empty database with the target 1.0 release (for example 1.0.1),
+and restore into it, as described in
 [admin_backup_restore.md](admin_backup_restore.md) and the step-by-step
 [database rebuild procedure](upgrade_guide.md#build-out-database-upgrade-postgresql-mysql-sqlite-mongodb).
 MongoDB databases take the same path, and a 1.0.0 binary refuses a populated

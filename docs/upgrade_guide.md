@@ -33,6 +33,25 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Upgrading to 1.0.1
+
+1.0.1 is the `v1.0.1` release of Ferrum Edge, prepared to publish the first 1.0
+binary and container artifacts (`v1.0.0` was tagged at `300d8d064e` without
+published binaries or container images due to macOS runner timeouts fixed in
+#7563). Configuration surfaces, the frozen `V001` core database schema,
+data-plane behavior, and ConfigSync revision `10` are unchanged from 1.0.0,
+while the binary version string bumps from `1.0.0` to `1.0.1` and the
+ConfigSync build identity bumps from `1.0.0+configsync.r10` to
+`1.0.1+configsync.r10` (so mixed `1.0.0`/`1.0.1` CP/DP peers refuse to sync).
+
+- **Upgrading from 0.9.21:** Follow the full [Upgrading to 1.0.0](#upgrading-to-100)
+  procedure below using the `v1.0.1` binary, Helm `appVersion: 1.0.1` images,
+  and the matching `contracts-edge-1.0.1` release once published.
+- **Upgrading from a source build of `v1.0.0`:** In-place binary/image
+  replacement on the same frozen `V001` database; replace CP and DP together in
+  one maintenance window because CP/DP require an exact ConfigSync build
+  identity match (`1.0.1+configsync.r10`).
+
 ## Upgrading to 1.0.0
 
 1.0.0 is the first stable release from `main` and follows published 0.9.21
@@ -46,11 +65,12 @@ Every PostgreSQL, MySQL, SQLite and MongoDB database created by a 0.9.x
 release is rebuilt from a logical backup
 ([Database rebuild-and-restore](#every-09x-database-is-rebuilt-and-restored-7523)).
 CP/DP must run the same build, and the ConfigSync revision is now `10`
-(`1.0.0+configsync.r10`;
+(`1.0.1+configsync.r10` on `v1.0.1`; `1.0.0+configsync.r10` on source builds of
+`v1.0.0`;
 [ConfigSync revision 10](#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500-7501)).
-The matching `contracts-edge-1.0.0` release must be cut from the verified
-release commit after the Edge release is published; move downstream contract
-pins when each consumer adopts 1.0.0.
+The matching `contracts-edge-1.0.1` release must be cut from the verified
+`v1.0.1` release commit after the Edge release is published; move downstream
+contract pins when each consumer adopts 1.0.1.
 
 ### Upgrade order for 0.9.21 deployments
 
@@ -63,26 +83,26 @@ Do these in order; each step links to the section that explains it.
    `health_checks.passive` block in config files, stored upstreams and API-spec
    `x-ferrum-upstream` extensions
    ([Removed settings](#removed-settings-and-passive-health-fields-7520-7524)).
-2. **Check every document with the 1.0.0 binary** before any production
+2. **Check every document with the 1.0.1 binary** before any production
    change: file-mode configs, mesh documents, and a rehearsal `GET /backup`
-   export per namespace, which you also restore into a scratch 1.0.0 database
+   export per namespace, which you also restore into a scratch 1.0.1 database
    ([Unknown configuration keys](#unknown-configuration-keys-are-rejected-7520-7524)).
    Fix what they name on 0.9.21.
 3. **If you build Ferrum Edge with custom plugins, rebuild them against
-   1.0.0** before staging: public timestamp types are now `UtcTimestamp`, and
+   1.0.1** before staging: public timestamp types are now `UtcTimestamp`, and
    a plugin that still uses `chrono` must depend on it itself
    ([Custom plugins](#custom-plugins-timestamps-use-utctimestamp-instead-of-chrono-issue-7419)).
 4. **Rebuild each database under a configuration-write freeze**: record the
    namespace registry, freeze writes, take the final exports, recreate the
-   namespaces and restore with the 1.0.0 binary on staging ports, and cut over
+   namespaces and restore with the 1.0.1 binary on staging ports, and cut over
    before lifting the freeze, keeping the 0.9.21 database untouched for
    rollback
    ([Database rebuild-and-restore](#every-09x-database-is-rebuilt-and-restored-7523)).
 5. **Upgrade the control plane, then every data plane, in one window**
    ([ConfigSync revision 10](#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500-7501)),
    including native mesh data planes.
-6. **Move contract pins** to `contracts-edge-1.0.0` once it is published and
-   each consumer adopts Edge 1.0.0.
+6. **Move contract pins** to `contracts-edge-1.0.1` once it is published and
+   each consumer adopts Edge `v1.0.1`.
 
 ### Every 0.9.x database is rebuilt and restored (#7523)
 
@@ -102,9 +122,9 @@ Upgrade each database once by rebuild-and-restore, following
 and [admin_backup_restore.md](admin_backup_restore.md):
 
 1. **Rehearse.** With the 0.9.21 binary still serving, export an unfiltered
-   `GET /backup` per namespace, check each export with the 1.0.0 binary (see
+   `GET /backup` per namespace, check each export with the 1.0.1 binary (see
    [Unknown configuration keys](#unknown-configuration-keys-are-rejected-7520-7524)
-   and its limitations), restore it into a scratch 1.0.0 database, and fix what
+   and its limitations), restore it into a scratch 1.0.1 database, and fix what
    either step names on 0.9.21. Rehearsal exports are not the cutover data.
 2. **Record the namespace registry.** A backup carries only namespace-scoped
    resources, never the namespace registry row
@@ -117,8 +137,8 @@ and [admin_backup_restore.md](admin_backup_restore.md):
    final export is lost at cutover, and comparing counts does not detect an
    in-place edit such as a disabled route.
 4. **Under the freeze, repeat the export, check and restore.** Initialize an
-   empty database with 1.0.0 (`FERRUM_MODE=migrate
-   FERRUM_MIGRATE_ACTION=up`), start 1.0.0 on staging ports against it,
+   empty database with 1.0.1 (`FERRUM_MODE=migrate
+   FERRUM_MIGRATE_ACTION=up`), start 1.0.1 on staging ports against it,
    recreate each recorded namespace with `POST /namespaces`
    (`{"name": ..., "description": ...}`; use `PUT /namespaces/{name}` for one
    that already exists, such as the default `ferrum` namespace),
@@ -126,10 +146,10 @@ and [admin_backup_restore.md](admin_backup_restore.md):
    counts. Registry timestamps are assigned anew, and a registered namespace
    that holds no resources comes back only through this recreate step:
    restore does not create it.
-5. **Cut over** while the freeze still holds, then lift it on the 1.0.0
+5. **Cut over** while the freeze still holds, then lift it on the 1.0.1
    deployment. Keep the 0.9.21 database unchanged until rollback is no longer
    needed. Roll back by returning the 0.9.21 binary to the 0.9.21 database;
-   writes made on 1.0.0 after cutover are not carried back.
+   writes made on 1.0.1 after cutover are not carried back.
 
 **MongoDB** takes the same path. 1.0.0 applies a versioned, forward-only index
 plan and records the plan version it applied in `_ferrum_migrations`
@@ -237,7 +257,7 @@ A key that 0.9.21 ignored now fails with an error that names it:
 - `POST` / `PUT /api-specs` refuses a spec whose `x-ferrum-proxy` or
   `x-ferrum-upstream` carries one.
 
-**Operator action, before upgrading.** Run the 1.0.0 binary with the
+**Operator action, before upgrading.** Run the 1.0.1 binary with the
 deployment's `ferrum.conf` and environment. `validate` makes no database or
 control-plane connection, but it first resolves external secret sources
 (`_FILE`, `_VAULT`, `_AWS`, `_AZURE`, `_GCP`) exactly as `run` does, so the host
@@ -260,7 +280,7 @@ needs access to any secret provider the deployment uses.
 - API specs: fix the same keys in `x-ferrum-proxy` / `x-ferrum-upstream`
   extensions in your source spec documents and re-submit the owning specs.
 
-**Limitations of these checks.** The staging `POST /restore` on 1.0.0 is the
+**Limitations of these checks.** The staging `POST /restore` on 1.0.1 is the
 check of the full backup payload; the backup loader is a partial preflight:
 - It deserializes and validates the namespace's `proxies`, `consumers`,
   `plugin_configs` and `upstreams`. It strips the envelope fields and the
@@ -281,7 +301,8 @@ check of the full backup payload; the backup loader is a partial preflight:
 
 ### ConfigSync revision 10 and the CP-first upgrade (#7520, #7524, #7499, #7500, #7501)
 
-The ConfigSync build identity is now `1.0.0+configsync.r10`. Revision 7 (#7520)
+The ConfigSync build identity is now `1.0.1+configsync.r10` (revision `10`,
+same wire revision as `1.0.0+configsync.r10`). Revision 7 (#7520)
 removed the two passive-health fields and closed the passive object; revision
 8 (#7524) closes the other nested proxy, upstream and mesh objects; revision 9
 (#7499) adds cross-namespace VirtualService destination metadata; revision 10
@@ -376,7 +397,7 @@ on mesh-bound VirtualServices after upgrading.
   bytes).
 
 **Operator action:** none for clients that follow `openapi.yaml`. Generated
-clients should be regenerated from the 1.0.0 `openapi.yaml`, which also marks
+clients should be regenerated from the 1.0.1 `openapi.yaml`, which also marks
 every closed schema `additionalProperties: false`.
 
 ### Custom plugins: timestamps use `UtcTimestamp` instead of chrono (issue #7419)
@@ -425,7 +446,7 @@ Plugins also gain an optional `ON_RESPONSE_STREAM_TERMINATED` lifecycle hook
 bit (#7471); custom plugins keep the conservative dispatch path whether or not
 they declare it.
 
-**Operator action:** rebuild custom plugins against 1.0.0 and replace chrono
+**Operator action:** rebuild custom plugins against 1.0.1 and replace chrono
 types on these fields with the `UtcTimestamp` equivalents. A custom plugin that
 still calls `chrono` itself must add it to `[dependencies]` in its own
 `Cargo.toml`, because Ferrum Edge no longer brings it in
@@ -465,9 +486,11 @@ custom-plugin Rust API stays unstable after 1.0.0
   `Invalid audit start timestamp: ` / `Invalid audit end timestamp: ` changed;
   the status codes and envelopes did not. See the CHANGELOG for the full
   list.
-- **Charts.** Both charts' `appVersion` is `1.0.0`, which is the default image
-  tag. Pin a published release tag when you override `image.tag`, and keep the
-  migration Job and gateway pins on the same build.
+- **Charts.** Both charts' `appVersion` is `1.0.1`, which is the default image
+  tag whenever `image.tag` is empty (until `v1.0.1` images are published, pin a
+  published tag from the container registry). Pin a published release tag when
+  you override `image.tag`, and keep the migration Job and gateway pins on the
+  same build.
 
 ## Operational Notes (Helm & Compose)
 
@@ -1506,7 +1529,7 @@ FERRUM_MODE=file \
 
 ### Pre-Upgrade Checklist
 
-- [ ] Read the section for your target release above (for example [Upgrading to 1.0.0](#upgrading-to-100)) and the release notes for breaking changes, deprecated fields, and new required fields
+- [ ] Read the section for your target release above (for example [Upgrading to 1.0.1](#upgrading-to-101)) and the release notes for breaking changes, deprecated fields, and new required fields
 - [ ] For database/CP modes upgrading from a 0.x release: plan a
       [fresh-database rebuild](#build-out-database-upgrade-postgresql-mysql-sqlite-mongodb)
       (`GET /backup` → fresh `V001` baseline → `POST /restore`); keep the old

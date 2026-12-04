@@ -28,7 +28,7 @@ From 1.0.0 onward:
 | Versioning | [SemVer 2.0.0](https://semver.org/) over the declared public surface | [Semantic versioning](#semantic-versioning) |
 | Supported release | Only the **newest release** of the newest major line. Every fix, security fixes of every severity included, ships in the next patch or minor release cut from `main` | [Supported versions](#supported-versions) |
 | Earlier releases | Unsupported: no backports to earlier minors or patches, no long-term-support line. Upgrade to the newest release to get a fix | [Supported versions](#supported-versions) |
-| `0.x` releases | Unsupported once 1.0.0 is published | [Supported versions](#supported-versions) |
+| `0.x` releases | Unsupported once the first `1.0` release (`v1.0.1`) is published | [Supported versions](#supported-versions) |
 | Previous major | Its support end is announced in the release notes of the new major | [Supported versions](#supported-versions) |
 | Deprecation period | At least **one full minor release and 90 days**, whichever is longer; removal only in a major release | [Deprecation](#deprecation-notice-period) |
 | Security fixes | Every severity is fixed in the next release from `main`; no backports | [Security fixes](#security-fixes) |
@@ -142,7 +142,7 @@ release notes, the upgrade guide, and the advisory, and the reason is stated.
 | Newest release of the newest major line | supported | Bug, regression, and security fixes of every severity ship in the next patch or minor release, cut from `main` |
 | Every earlier release of that line (earlier minors and earlier patches) | unsupported | No backports; upgrade to the newest release |
 | Previous major line (for example 1.x after 2.0.0 is published) | support end announced in the release notes of the new major | See below |
-| `0.x` releases | unsupported once 1.0.0 is published | Until 1.0.0 is published, fixes ship in the next published `0.9.x` release (no backports); once 1.0.0 is published, upgrade to `1.x` |
+| `0.x` releases | unsupported once the first `1.0` release (`v1.0.1`) is published | Until `v1.0.1` is published, fixes ship in the next published `0.9.x` release (no backports); once `v1.0.1` is published, upgrade to `1.x` |
 
 - **Upgrading to the newest release is how fixes are obtained.** Production
   releases are cut only from `main`; there are no maintenance branches, so no
@@ -161,9 +161,9 @@ release notes, the upgrade guide, and the advisory, and the reason is stated.
 - **Maintenance branches may be added later.** Introducing maintenance branches,
   backports, or a long-term-support line would extend this policy and would be
   announced here; it is not a commitment today.
-- Until 1.0.0 is published, the newest published `0.9.x` release is the only
-  maintained build-out release, and fixes ship in the next published release
-  (no backports).
+- Until the first `1.0` release (`v1.0.1`) is published, the newest published
+  `0.9.x` release is the only maintained build-out release, and fixes ship in
+  the next published release (no backports).
 
 ### Deprecation notice period
 
