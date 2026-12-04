@@ -120,13 +120,15 @@ jobs:
     needs: validate-release-sha
     runs-on: ${{ matrix.os }}
     # Issue #4674 & v1.0.0 macOS recovery: macOS builds run on `macos-15`
-    # (avoiding the ~3x slowdown observed on `macos-26-arm64` 20261130.0538.1),
-    # compile only `--bin ferrum-edge` (avoiding concurrent fat-LTO with the
-    # discarded Linux-only `ferrum-cni` binary on 7 GB RAM), and drop the
-    # never-persisted `setup-sccache` wrapper (matching `ci.yml` #7285). The
-    # job budget is 320 minutes with 300 on the macOS/Windows compile step so a
-    # slow runner still finishes while leaving 20 minutes to upload timings on
-    # timeout. The Linux x86_64 GNU sysroot build keeps its 165-minute budget.
+    # (after all six macOS jobs in v1.0.0 run 47119800070 timed out at 165m on
+    # `macos-26-arm64` images 20261130.0538.1 and 20261123.0526.1), compile
+    # only `--bin ferrum-edge` on macOS/Windows (avoiding concurrent fat-LTO
+    # with the discarded Linux-only `ferrum-cni` binary on 7 GB RAM), and drop
+    # the never-persisted `setup-sccache` wrapper (matching `ci.yml` #7285).
+    # The job budget is 320 minutes with 300 on the macOS/Windows compile step
+    # (leaving 20 minutes minus setup time for post-step cleanup and any
+    # completed-build timings upload). The Linux x86_64 GNU sysroot build keeps
+    # its 165-minute budget.
     timeout-minutes: 320
     strategy:
       fail-fast: false

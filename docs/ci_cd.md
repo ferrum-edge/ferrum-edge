@@ -2955,9 +2955,9 @@ publishing anything on an unproven result.
 
 ### Release Build Job
 
-**Runs**: `ubuntu-26.04`, `macos-15`, `windows-latest` (four-target native
-matrix) plus `ubuntu-24.04` (the isolated Linux ARM64 job,
-`build-release-arm64-cross`)
+**Runs**: `ubuntu-26.04`, `macos-15`, `windows-latest` (four-target matrix;
+`x86_64-apple-darwin` cross-compiles on the ARM64 `macos-15` runner) plus
+`ubuntu-24.04` (the isolated Linux ARM64 job, `build-release-arm64-cross`)
 
 Depends on `Validate release SHA`, then builds optimized release binaries for all target platforms:
 
@@ -4432,9 +4432,11 @@ Derived budgets, using the worst observed job duration plus headroom for a
 cold cache and a slow runner:
 
 - `build-release-binaries`: originally `timeout-minutes: 180` / `165` (1.32× the
-  136.3-minute worst observed job). After all three `v1.0.0` attempts hit the
-  165-minute timeout on `macos-26-arm64` (`20261130.0538.1`, ~3× slower across
-  all crates than `v0.9.21`), the job moved macOS to `macos-15`, restricted
+  136.3-minute worst observed job). After all six macOS jobs across the three
+  `v1.0.0` attempts (run `47119800070`) hit the 165-minute timeout on
+  `macos-26-arm64` across two image versions (`20261130.0538.1` and
+  `20261123.0526.1`), with dependency compilation taking ~3× longer in
+  wall-clock logs than `v0.9.21`, the job moved macOS to `macos-15`, restricted
   macOS/Windows compiles to `--bin ferrum-edge` (avoiding concurrent fat-LTO
   with the discarded Linux-only `ferrum-cni` binary on 7 GB RAM), dropped the
   never-persisted `setup-sccache` wrapper (matching `ci.yml` #7285), and raised
@@ -4452,16 +4454,17 @@ Both remain below 360. The ARM64 increase accompanies a demonstrated OOM
 capacity fix, rather than an unexplained hang. Subsequent budget changes
 should use successful production timing evidence.
 
-#### Timings capture that preserves logs on timeout
+#### Timings capture and step-level timeouts
 
 A job cancelled by a job-level `timeout-minutes` skips its remaining steps, so
-the capture is arranged to survive it:
+the step budget and upload step are arranged as follows:
 
-1. the native `Build release binary` step (the macOS and Windows cells) passes
+1. the `Build release binary` step (the macOS and Windows cells) passes
    `--timings`; the x86_64 GNU cell builds through the pinned sysroot script,
    which does not pass the flag;
 2. **that step** has its own `timeout-minutes` (300) below the job budget
-   (320), so the job is still alive when the build step is killed;
+   (320), leaving headroom (minus setup time) so the job stays alive to run
+   post-step cleanup and upload steps when the build step is killed;
 3. `target/cargo-timings/` is uploaded with `if: always()` as
    `release-build-timings-<target>`, distinct from the canonical
    `release-binaries-<target>` artifact — a second uploader of the canonical
@@ -4469,10 +4472,12 @@ the capture is arranged to survive it:
    timings artifact must never be able to collide with the bytes the ABI gate
    scanned.
 
-Cargo writes one HTML report plus a JSON sidecar per invocation, single-digit
-megabytes. The upload uses `retention-days: 14` and
-`if-no-files-found: warn`, since a cell that failed before codegen
-legitimately has no report.
+On stable Cargo, `--timings` writes HTML timing reports (`cargo-timing.html`
+and a timestamped copy, single-digit megabytes, with no JSON sidecar) only when
+a build finishes. A compile killed mid-build by step timeout produces no report
+(as observed across all six timed-out `v1.0.0` macOS jobs), so the upload uses
+`retention-days: 14` and `if-no-files-found: warn` to handle missing reports
+cleanly without failing the upload step.
 
 #### Shipping-profile experiment plan (not adopted)
 
