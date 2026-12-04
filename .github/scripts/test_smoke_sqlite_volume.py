@@ -369,7 +369,8 @@ class SmokeSqliteVolumeTests(unittest.TestCase):
             "persist-credentials: false",
             "runs-on: ubuntu-26.04",
             "timeout-minutes:",
-            "bash scripts/smoke_sqlite_volume.sh docker.io/ferrumedge/ferrum-edge:v0.9.21",
+            "docker pull --quiet docker.io/ferrumedge/ferrum-edge:v1.0.1",
+            "bash scripts/smoke_sqlite_volume.sh docker.io/ferrumedge/ferrum-edge:v1.0.1",
         ):
             self.assertIn(required, workflow_source)
 
