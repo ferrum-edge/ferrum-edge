@@ -4434,14 +4434,18 @@ cold cache and a slow runner:
 - `build-release-binaries`: originally `timeout-minutes: 180` / `165` (1.32× the
   136.3-minute worst observed job). After all six macOS jobs across the three
   `v1.0.0` attempts (run `47119800070`) hit the 165-minute timeout on
-  `macos-26-arm64` across two image versions (`20261130.0538.1` and
-  `20261123.0526.1`), with dependency compilation taking ~3× longer in
-  wall-clock logs than `v0.9.21`, the job moved macOS to `macos-15`, restricted
-  macOS/Windows compiles to `--bin ferrum-edge` (avoiding concurrent fat-LTO
-  with the discarded Linux-only `ferrum-cni` binary on 7 GB RAM), dropped the
-  never-persisted `setup-sccache` wrapper (matching `ci.yml` #7285), and raised
-  the job/macOS-Windows compile budget to **`timeout-minutes: 320` / `300`**
-  (leaving the Linux x86_64 GNU sysroot compile step at `165` minutes).
+  `macos-26-arm64` across two image versions (`20261130.0538.1` for all three
+  ARM64-target jobs and attempt 1 x86_64; `20261123.0526.1` for attempts 2–3
+  x86_64) — where the elapsed span between the first and last dependency
+  `Compiling` log lines slowed from 3m40s to 11m06s–12m55s (~3×) on ARM64 and
+  from 8m25s to 12m01s–14m18s (~1.4–1.7×) on x86_64 compared to the successful
+  `v0.9.21` rerun (`44972356983` attempt 2) — the job moved macOS to
+  `macos-15`, restricted macOS/Windows compiles to `--bin ferrum-edge`
+  (avoiding concurrent fat-LTO with the discarded Linux-only `ferrum-cni`
+  binary on 7 GB RAM), dropped the never-persisted `setup-sccache` wrapper
+  (matching `ci.yml` #7285), and raised the job/macOS-Windows compile budget to
+  **`timeout-minutes: 320` / `300`** (leaving the Linux x86_64 GNU sysroot
+  compile step at `165` minutes).
 - `build-release-arm64-cross`: originally **`timeout-minutes: 120`** — 2.6×
   its 45m39s observed compile step. The v0.9.19 recovery uses **240 minutes**,
   twice that allowance and over 5× the observed compile, to include swap
@@ -4463,8 +4467,9 @@ the step budget and upload step are arranged as follows:
    `--timings`; the x86_64 GNU cell builds through the pinned sysroot script,
    which does not pass the flag;
 2. **that step** has its own `timeout-minutes` (300) below the job budget
-   (320), leaving headroom (minus setup time) so the job stays alive to run
-   post-step cleanup and upload steps when the build step is killed;
+   (320), leaving up to 20 minutes minus setup and step-termination time for
+   post-step cleanup and any `if: always()` upload steps to run if the build
+   step times out;
 3. `target/cargo-timings/` is uploaded with `if: always()` as
    `release-build-timings-<target>`, distinct from the canonical
    `release-binaries-<target>` artifact — a second uploader of the canonical
