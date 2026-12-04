@@ -33,6 +33,22 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Upgrading to 1.0.1
+
+1.0.1 is the first published 1.0 release of Ferrum Edge (`v1.0.0` was tagged at
+`300d8d064e` without published binaries or container images due to macOS runner
+timeouts fixed in #7563). Runtime behavior, configuration surfaces, the frozen
+`V001` core database schema, and ConfigSync revision `10`
+(`1.0.1+configsync.r10`) are unchanged from 1.0.0.
+
+- **Upgrading from 0.9.21:** Follow the full [Upgrading to 1.0.0](#upgrading-to-100)
+  procedure below using the published `v1.0.1` binary, Helm `appVersion: 1.0.1`
+  images, and the matching `contracts-edge-1.0.1` release.
+- **Upgrading from a source build of `v1.0.0`:** In-place binary/image
+  replacement on the same frozen `V001` database; replace CP and DP together in
+  one maintenance window because CP/DP require an exact version match
+  (`1.0.1+configsync.r10`).
+
 ## Upgrading to 1.0.0
 
 1.0.0 is the first stable release from `main` and follows published 0.9.21

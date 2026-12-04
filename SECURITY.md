@@ -18,7 +18,7 @@ version's release workflow before choosing an artifact.
 | Newest release of the newest major line (from 1.0.0 onward) | supported | every fix ships in the next patch or minor release cut from `main` |
 | Earlier releases of that line (earlier minors and patches) | unsupported | no backports; upgrade to the newest release |
 | Previous major line (for example 1.x once 2.0.0 is published) | support end announced in the release notes of the new major | see [docs/support_policy.md](docs/support_policy.md#supported-versions) |
-| Published `v0.9.x` and earlier `0.x` artifacts | pre-1.0 build-out releases, where publication completed | until 1.0.0 is published, fixes ship in the next published `0.9.x` release (no backports); once 1.0.0 is published, unsupported — upgrade to `1.x` |
+| Published `v0.9.x` and earlier `0.x` artifacts | pre-1.0 build-out releases, where publication completed | until the first `1.0` release (`v1.0.1`) is published, fixes ship in the next published `0.9.x` release (no backports); once `v1.0.1` is published, unsupported — upgrade to `1.x` |
 | `main` | development branch | fixes land on `main` first; CI validates but does not publish production artifacts; the `latest` / `main-<sha>` development images follow it |
 | `latest` / `main-<sha>` container tags | `latest` moves forward to the newest built `main` commit that passed CI and was signed, and may skip intermediate commits; `main-<sha>` exists only for built commits | development channel only; do not use as a security-update channel |
 | Historical `latest` GitHub prerelease binaries | no longer refreshed | do not use |

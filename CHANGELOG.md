@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-04
+
+1.0.1 is the first published 1.0 release of Ferrum Edge. The immutable `v1.0.0`
+tag (`300d8d064e`) did not publish GitHub Release binaries or container images
+because all three release workflow attempts timed out on `macos-26-arm64`
+runners. This patch release carries zero runtime, configuration, Admin API, or
+database schema changes relative to `v1.0.0`.
+
+### Changed
+
+- **Release CI producer (#7563)**: Keep `[profile.release]` `lto = "fat"`
+  intact, move macOS release builds to `macos-15`, pass `--bin ferrum-edge` on
+  macOS and Windows (skipping concurrent fat-LTO of the discarded Linux-only
+  `ferrum-cni` binary), drop the never-persisted `setup-sccache` wrapper from
+  `build-release-binaries`, and raise the macOS/Windows compile budget to
+  `320` / `300` minutes (keeping the Linux x86_64 GNU sysroot build at `165`
+  minutes).
+
 ## [1.0.0] - 2026-12-02
 
 1.0.0 is the first stable release of Ferrum Edge. It follows published 0.9.21

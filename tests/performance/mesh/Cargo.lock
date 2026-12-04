@@ -1388,7 +1388,7 @@ version = "0.3.0"
 
 [[package]]
 name = "ferrum-edge"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ahash",
  "anyhow",
