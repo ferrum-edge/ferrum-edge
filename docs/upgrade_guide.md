@@ -35,12 +35,13 @@ deploying a build from `main`.
 
 ## Upgrading to 1.0.1
 
-1.0.1 cuts the first published 1.0 binary and container artifacts of Ferrum
-Edge (`v1.0.0` was tagged at `300d8d064e` without published binaries or
-container images due to macOS runner timeouts fixed in #7563). Configuration
-surfaces, the frozen `V001` core database schema, data-plane behavior, and
-ConfigSync revision `10` are unchanged from 1.0.0, while the binary version
-string and ConfigSync build identity bump from `1.0.0+configsync.r10` to
+1.0.1 is the `v1.0.1` release of Ferrum Edge, prepared to publish the first 1.0
+binary and container artifacts (`v1.0.0` was tagged at `300d8d064e` without
+published binaries or container images due to macOS runner timeouts fixed in
+#7563). Configuration surfaces, the frozen `V001` core database schema,
+data-plane behavior, and ConfigSync revision `10` are unchanged from 1.0.0,
+while the binary version string bumps from `1.0.0` to `1.0.1` and the
+ConfigSync build identity bumps from `1.0.0+configsync.r10` to
 `1.0.1+configsync.r10` (so mixed `1.0.0`/`1.0.1` CP/DP peers refuse to sync).
 
 - **Upgrading from 0.9.21:** Follow the full [Upgrading to 1.0.0](#upgrading-to-100)
@@ -82,18 +83,18 @@ Do these in order; each step links to the section that explains it.
    `health_checks.passive` block in config files, stored upstreams and API-spec
    `x-ferrum-upstream` extensions
    ([Removed settings](#removed-settings-and-passive-health-fields-7520-7524)).
-2. **Check every document with the 1.0.0 binary** before any production
+2. **Check every document with the 1.0.1 binary** before any production
    change: file-mode configs, mesh documents, and a rehearsal `GET /backup`
-   export per namespace, which you also restore into a scratch 1.0.0 database
+   export per namespace, which you also restore into a scratch 1.0.1 database
    ([Unknown configuration keys](#unknown-configuration-keys-are-rejected-7520-7524)).
    Fix what they name on 0.9.21.
 3. **If you build Ferrum Edge with custom plugins, rebuild them against
-   1.0.0** before staging: public timestamp types are now `UtcTimestamp`, and
+   1.0.1** before staging: public timestamp types are now `UtcTimestamp`, and
    a plugin that still uses `chrono` must depend on it itself
    ([Custom plugins](#custom-plugins-timestamps-use-utctimestamp-instead-of-chrono-issue-7419)).
 4. **Rebuild each database under a configuration-write freeze**: record the
    namespace registry, freeze writes, take the final exports, recreate the
-   namespaces and restore with the 1.0.0 binary on staging ports, and cut over
+   namespaces and restore with the 1.0.1 binary on staging ports, and cut over
    before lifting the freeze, keeping the 0.9.21 database untouched for
    rollback
    ([Database rebuild-and-restore](#every-09x-database-is-rebuilt-and-restored-7523)).
@@ -486,8 +487,10 @@ custom-plugin Rust API stays unstable after 1.0.0
   the status codes and envelopes did not. See the CHANGELOG for the full
   list.
 - **Charts.** Both charts' `appVersion` is `1.0.1`, which is the default image
-  tag once `v1.0.1` is published. Pin a published release tag when you override
-  `image.tag`, and keep the migration Job and gateway pins on the same build.
+  tag whenever `image.tag` is empty (until `v1.0.1` images are published, pin a
+  published tag from the container registry). Pin a published release tag when
+  you override `image.tag`, and keep the migration Job and gateway pins on the
+  same build.
 
 ## Operational Notes (Helm & Compose)
 

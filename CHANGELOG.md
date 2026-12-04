@@ -9,14 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.0.1] - 2026-12-04
 
-1.0.1 cuts the first published 1.0 binary and container artifacts of Ferrum
-Edge. The immutable `v1.0.0` tag (`300d8d064e`) did not publish GitHub Release
-binaries or container images because all three release workflow attempts timed
-out on `macos-26-arm64` runners. Relative to `v1.0.0`, this patch release
-carries no configuration, Admin API, database schema, or data-plane behavior
-changes; the binary version string and ConfigSync build identity bump from
-`1.0.0` / `1.0.0+configsync.r10` to `1.0.1` / `1.0.1+configsync.r10`, so mixed
-`1.0.0`/`1.0.1` CP/DP peers refuse to sync and must upgrade together.
+1.0.1 is the `v1.0.1` release of Ferrum Edge, prepared to publish the first 1.0
+binary and container artifacts. The immutable `v1.0.0` tag (`300d8d064e`) did
+not publish GitHub Release binaries or container images because all three
+release workflow attempts timed out on `macos-26-arm64` runners. Relative to
+`v1.0.0`, this patch release carries no configuration, Admin API, database
+schema, or data-plane behavior changes; the binary version string bumps from
+`1.0.0` to `1.0.1` and the ConfigSync build identity bumps from
+`1.0.0+configsync.r10` to `1.0.1+configsync.r10`, so mixed `1.0.0`/`1.0.1`
+CP/DP peers refuse to sync and must upgrade together.
 
 ### Changed
 
