@@ -1,9 +1,14 @@
 # Nonpublishing platform release-build study
 
+> **Historical note:** The manual **Release Platform Build Study** workflow was
+> retired in #7279. Production macOS release builds now run on `macos-15` rather
+> than `macos-latest`; this document is retained for historical context on the
+> issue #4674 measurements.
+
 Issue #4674 includes macOS and Windows release builds that previously exceeded
-80–95 minutes. The manual **Release Platform Build Study** measures the current
-shipping profile on the three matching release-runner/target pairs: macOS
-x86_64 and ARM64 on macos-latest, and Windows x86_64 on windows-latest. The
+80–95 minutes. The retired **Release Platform Build Study** measured the
+shipping profile on the three then-current release-runner/target pairs: macOS
+x86_64 and ARM64 on `macos-latest`, and Windows x86_64 on `windows-latest`. The
 macOS x86_64 target may cross-compile on an ARM64 host; recorded host and target
 identities must be used when interpreting it.
 

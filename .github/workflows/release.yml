@@ -119,12 +119,17 @@ jobs:
     name: Build (${{ matrix.asset_name }})
     needs: validate-release-sha
     runs-on: ${{ matrix.os }}
-    # Issue #4674: the worst observed job is 2h16m (macOS aarch64), so 180 is
-    # 1.32x that with headroom for a cold cache. Raise it only when a
-    # SUCCESSFUL run exceeds it; never to absorb a hang. The build steps below
-    # carry their own 165-minute budget so a stalled compile is killed while
-    # the job is still alive to upload its timings.
-    timeout-minutes: 180
+    # Issue #4674 & v1.0.0 macOS recovery: macOS builds run on `macos-15`
+    # (after all six macOS jobs in v1.0.0 run 47119800070 timed out at 165m on
+    # `macos-26-arm64` images 20261130.0538.1 and 20261123.0526.1), compile
+    # only `--bin ferrum-edge` on macOS/Windows (avoiding concurrent fat-LTO
+    # with the discarded Linux-only `ferrum-cni` binary on 7 GB RAM), and drop
+    # the never-persisted `setup-sccache` wrapper (matching `ci.yml` #7285).
+    # The job budget is 320 minutes with 300 on the macOS/Windows compile step
+    # (leaving up to 20 minutes minus setup and step-termination time for
+    # post-step cleanup and any completed-build timings upload). The Linux
+    # x86_64 GNU sysroot build keeps its 165-minute budget.
+    timeout-minutes: 320
     strategy:
       fail-fast: false
       matrix:
@@ -135,12 +140,12 @@ jobs:
             asset_name: ferrum-edge-linux-x86_64
             cni_asset_name: ferrum-cni-linux-x86_64
 
-          - os: macos-latest
+          - os: macos-15
             target: x86_64-apple-darwin
             artifact_name: ferrum-edge
             asset_name: ferrum-edge-macos-x86_64
 
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact_name: ferrum-edge
             asset_name: ferrum-edge-macos-aarch64
@@ -183,8 +188,6 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
-
-      - uses: ./.github/actions/setup-sccache
 
       - uses: ./.github/actions/setup-fast-linker
 
@@ -245,14 +248,15 @@ jobs:
           }
           $nasmBin | Out-File -Append -FilePath $env:GITHUB_PATH -Encoding utf8
 
-      # Every target except x86_64 GNU is compiled natively on its runner.
+      # Every target except x86_64 GNU is built directly on its runner
+      # (`x86_64-apple-darwin` cross-compiles on the ARM64 `macos-15` runner).
       # The x86_64 GNU cell is deliberately excluded: `ubuntu-26.04` is a
       # moving image whose glibc defines the published runtime floor, which is
       # exactly the defect issue #4301 fixes.
       - name: Build release binary
         if: matrix.target != 'x86_64-unknown-linux-gnu'
-        timeout-minutes: 165
-        run: cargo build --locked --features cloud-secrets --release --target ${{ matrix.target }} --timings
+        timeout-minutes: 300
+        run: cargo build --locked --features cloud-secrets --release --target ${{ matrix.target }} --bin ferrum-edge --timings
 
       # Canonical x86_64 GNU producer. The digest-pinned AlmaLinux 8.10
       # sysroot links against glibc 2.28, below the declared GLIBC_2.34 floor,
@@ -274,12 +278,13 @@ jobs:
           python3 -I .github/scripts/smoke_linux_gnu_baseline.py --self-test
           bash .github/scripts/build_linux_gnu_sysroot.sh
 
-      # Issue #4674: cargo's per-crate timing report for the native cells.
-      # Uploaded whatever the build did (`if: always()`) so a step killed by
-      # its budget still leaves evidence, under a name the ABI-gated canonical
-      # `release-binaries-<target>` artifact and the `docker-digest-*` manifest
-      # wildcards can never match. The x86_64 GNU cell compiles inside the
-      # pinned sysroot script and records no report, hence `warn`.
+      # Issue #4674: cargo's per-crate timing report for the macOS and Windows
+      # cells. Uploaded with `if: always()` (so any completed-build report is
+      # preserved even if a later step fails; a compile killed mid-build by step
+      # timeout writes no report, hence `warn`), under a name the ABI-gated
+      # canonical `release-binaries-<target>` artifact and the `docker-digest-*`
+      # manifest wildcards can never match. The x86_64 GNU cell compiles inside
+      # the pinned sysroot script and records no report, also covered by `warn`.
       - name: Create release assets directory
         shell: bash
         run: mkdir -p release-assets
