@@ -9,11 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.0.1] - 2026-12-04
 
-1.0.1 is the first published 1.0 release of Ferrum Edge. The immutable `v1.0.0`
-tag (`300d8d064e`) did not publish GitHub Release binaries or container images
-because all three release workflow attempts timed out on `macos-26-arm64`
-runners. This patch release carries zero runtime, configuration, Admin API, or
-database schema changes relative to `v1.0.0`.
+1.0.1 cuts the first published 1.0 binary and container artifacts of Ferrum
+Edge. The immutable `v1.0.0` tag (`300d8d064e`) did not publish GitHub Release
+binaries or container images because all three release workflow attempts timed
+out on `macos-26-arm64` runners. Relative to `v1.0.0`, this patch release
+carries no configuration, Admin API, database schema, or data-plane behavior
+changes; the binary version string and ConfigSync build identity bump from
+`1.0.0` / `1.0.0+configsync.r10` to `1.0.1` / `1.0.1+configsync.r10`, so mixed
+`1.0.0`/`1.0.1` CP/DP peers refuse to sync and must upgrade together.
 
 ### Changed
 
@@ -21,9 +24,9 @@ database schema changes relative to `v1.0.0`.
   intact, move macOS release builds to `macos-15`, pass `--bin ferrum-edge` on
   macOS and Windows (skipping concurrent fat-LTO of the discarded Linux-only
   `ferrum-cni` binary), drop the never-persisted `setup-sccache` wrapper from
-  `build-release-binaries`, and raise the macOS/Windows compile budget to
-  `320` / `300` minutes (keeping the Linux x86_64 GNU sysroot build at `165`
-  minutes).
+  `build-release-binaries`, and raise the `build-release-binaries` job timeout
+  to `320` minutes with `300` minutes on the macOS/Windows compile step
+  (keeping the Linux x86_64 GNU sysroot compile step at `165` minutes).
 
 ## [1.0.0] - 2026-12-02
 
@@ -40,7 +43,8 @@ directly. From this release onward the
   outside the GA promises, as the policy's maturity levels describe.
 - **Only the newest release is supported.** Every fix, security fixes of every
   severity included, ships in the next patch or minor release cut from `main`;
-  there are no backports. 0.x releases are unsupported once 1.0.0 is published.
+  there are no backports. `0.x` releases are unsupported once the first `1.0`
+  release (`v1.0.1`) is published.
 - **Deprecation before removal.** A removed setting, field or endpoint is
   deprecated for at least one minor release and 90 days and removed only in a
   major release.

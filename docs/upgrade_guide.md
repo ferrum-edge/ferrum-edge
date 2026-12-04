@@ -35,19 +35,21 @@ deploying a build from `main`.
 
 ## Upgrading to 1.0.1
 
-1.0.1 is the first published 1.0 release of Ferrum Edge (`v1.0.0` was tagged at
-`300d8d064e` without published binaries or container images due to macOS runner
-timeouts fixed in #7563). Runtime behavior, configuration surfaces, the frozen
-`V001` core database schema, and ConfigSync revision `10`
-(`1.0.1+configsync.r10`) are unchanged from 1.0.0.
+1.0.1 cuts the first published 1.0 binary and container artifacts of Ferrum
+Edge (`v1.0.0` was tagged at `300d8d064e` without published binaries or
+container images due to macOS runner timeouts fixed in #7563). Configuration
+surfaces, the frozen `V001` core database schema, data-plane behavior, and
+ConfigSync revision `10` are unchanged from 1.0.0, while the binary version
+string and ConfigSync build identity bump from `1.0.0+configsync.r10` to
+`1.0.1+configsync.r10` (so mixed `1.0.0`/`1.0.1` CP/DP peers refuse to sync).
 
 - **Upgrading from 0.9.21:** Follow the full [Upgrading to 1.0.0](#upgrading-to-100)
-  procedure below using the published `v1.0.1` binary, Helm `appVersion: 1.0.1`
-  images, and the matching `contracts-edge-1.0.1` release.
+  procedure below using the `v1.0.1` binary, Helm `appVersion: 1.0.1` images,
+  and the matching `contracts-edge-1.0.1` release once published.
 - **Upgrading from a source build of `v1.0.0`:** In-place binary/image
   replacement on the same frozen `V001` database; replace CP and DP together in
-  one maintenance window because CP/DP require an exact version match
-  (`1.0.1+configsync.r10`).
+  one maintenance window because CP/DP require an exact ConfigSync build
+  identity match (`1.0.1+configsync.r10`).
 
 ## Upgrading to 1.0.0
 
@@ -62,11 +64,12 @@ Every PostgreSQL, MySQL, SQLite and MongoDB database created by a 0.9.x
 release is rebuilt from a logical backup
 ([Database rebuild-and-restore](#every-09x-database-is-rebuilt-and-restored-7523)).
 CP/DP must run the same build, and the ConfigSync revision is now `10`
-(`1.0.0+configsync.r10`;
+(`1.0.1+configsync.r10` on `v1.0.1`; `1.0.0+configsync.r10` on source builds of
+`v1.0.0`;
 [ConfigSync revision 10](#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500-7501)).
-The matching `contracts-edge-1.0.0` release must be cut from the verified
-release commit after the Edge release is published; move downstream contract
-pins when each consumer adopts 1.0.0.
+The matching `contracts-edge-1.0.1` release must be cut from the verified
+`v1.0.1` release commit after the Edge release is published; move downstream
+contract pins when each consumer adopts 1.0.1.
 
 ### Upgrade order for 0.9.21 deployments
 
@@ -97,8 +100,8 @@ Do these in order; each step links to the section that explains it.
 5. **Upgrade the control plane, then every data plane, in one window**
    ([ConfigSync revision 10](#configsync-revision-10-and-the-cp-first-upgrade-7520-7524-7499-7500-7501)),
    including native mesh data planes.
-6. **Move contract pins** to `contracts-edge-1.0.0` once it is published and
-   each consumer adopts Edge 1.0.0.
+6. **Move contract pins** to `contracts-edge-1.0.1` once it is published and
+   each consumer adopts Edge `v1.0.1`.
 
 ### Every 0.9.x database is rebuilt and restored (#7523)
 
@@ -297,7 +300,8 @@ check of the full backup payload; the backup loader is a partial preflight:
 
 ### ConfigSync revision 10 and the CP-first upgrade (#7520, #7524, #7499, #7500, #7501)
 
-The ConfigSync build identity is now `1.0.0+configsync.r10`. Revision 7 (#7520)
+The ConfigSync build identity is now `1.0.1+configsync.r10` (revision `10`,
+same wire revision as `1.0.0+configsync.r10`). Revision 7 (#7520)
 removed the two passive-health fields and closed the passive object; revision
 8 (#7524) closes the other nested proxy, upstream and mesh objects; revision 9
 (#7499) adds cross-namespace VirtualService destination metadata; revision 10
@@ -481,9 +485,9 @@ custom-plugin Rust API stays unstable after 1.0.0
   `Invalid audit start timestamp: ` / `Invalid audit end timestamp: ` changed;
   the status codes and envelopes did not. See the CHANGELOG for the full
   list.
-- **Charts.** Both charts' `appVersion` is `1.0.0`, which is the default image
-  tag. Pin a published release tag when you override `image.tag`, and keep the
-  migration Job and gateway pins on the same build.
+- **Charts.** Both charts' `appVersion` is `1.0.1`, which is the default image
+  tag once `v1.0.1` is published. Pin a published release tag when you override
+  `image.tag`, and keep the migration Job and gateway pins on the same build.
 
 ## Operational Notes (Helm & Compose)
 
