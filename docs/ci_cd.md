@@ -2955,7 +2955,7 @@ publishing anything on an unproven result.
 
 ### Release Build Job
 
-**Runs**: `ubuntu-26.04`, `macos-latest`, `windows-latest` (four-target native
+**Runs**: `ubuntu-26.04`, `macos-15`, `windows-latest` (four-target native
 matrix) plus `ubuntu-24.04` (the isolated Linux ARM64 job,
 `build-release-arm64-cross`)
 
@@ -2971,17 +2971,16 @@ Depends on `Validate release SHA`, then builds optimized release binaries for al
 **Build Process**:
 1. Checkout code at tag commit
 2. Install Rust toolchain with target
-3. macOS and Windows: install protobuf compiler plus platform prerequisites (Windows NASM) and `cargo build --release --features cloud-secrets` on the runner. The x86_64 GNU cell is excluded from that step (`matrix.target != 'x86_64-unknown-linux-gnu'`) and instead runs `.github/scripts/build_linux_gnu_sysroot.sh`, which builds `ferrum-edge` and `ferrum-cni` inside a digest-pinned AlmaLinux 8.10 sysroot (glibc 2.28) with `LIBZ_SYS_STATIC=1`, a checksum-pinned `protoc`, `clang-devel` plus a pinned `LIBCLANG_PATH=/usr/lib64` (bindgen build scripts such as `zstd-sys` abort without a `libclang.so*`, and the builder fails closed if one is not present), empty `RUSTFLAGS` and `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` so the workspace mold rustflags cannot apply, `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc`, and `CARGO_TARGET_DIR=/src/target/linux-gnu-sysroot` so native runner caches cannot contaminate the pinned link. dnf compiler/linker packages are unpinned against the live AlmaLinux 8.10 repo (GPG-signed; pinning NVRs would break on security-update rotations); the ABI scanner is the fail-closed bound on the published `DT_NEEDED` / GLIBC version-need set. Only the two regular, non-symlink binaries are then copied to the canonical `target/x86_64-unknown-linux-gnu/release/` paths. The declared runtime floor is GLIBC_2.34; `libgcc_s.so.1` and `libz.so.1` are the only non-glibc dynamic libraries the gate allows. The scanner also rejects a `DT_RPATH`/`DT_RUNPATH` and an `e_machine` that does not match the advertised `*-x86_64` / `*-aarch64` asset (or `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` path).
+3. macOS and Windows: install protobuf compiler plus platform prerequisites (Windows NASM) and `cargo build --locked --features cloud-secrets --release --target <triple> --bin ferrum-edge --timings` on the runner (building only `ferrum-edge`, not the Linux-only `ferrum-cni` binary). The x86_64 GNU cell is excluded from that step (`matrix.target != 'x86_64-unknown-linux-gnu'`) and instead runs `.github/scripts/build_linux_gnu_sysroot.sh`, which builds `ferrum-edge` and `ferrum-cni` inside a digest-pinned AlmaLinux 8.10 sysroot (glibc 2.28) with `LIBZ_SYS_STATIC=1`, a checksum-pinned `protoc`, `clang-devel` plus a pinned `LIBCLANG_PATH=/usr/lib64` (bindgen build scripts such as `zstd-sys` abort without a `libclang.so*`, and the builder fails closed if one is not present), empty `RUSTFLAGS` and `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` so the workspace mold rustflags cannot apply, `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc`, and `CARGO_TARGET_DIR=/src/target/linux-gnu-sysroot` so native runner caches cannot contaminate the pinned link. dnf compiler/linker packages are unpinned against the live AlmaLinux 8.10 repo (GPG-signed; pinning NVRs would break on security-update rotations); the ABI scanner is the fail-closed bound on the published `DT_NEEDED` / GLIBC version-need set. Only the two regular, non-symlink binaries are then copied to the canonical `target/x86_64-unknown-linux-gnu/release/` paths. The declared runtime floor is GLIBC_2.34; `libgcc_s.so.1` and `libz.so.1` are the only non-glibc dynamic libraries the gate allows. The scanner also rejects a `DT_RPATH`/`DT_RUNPATH` and an `e_machine` that does not match the advertised `*-x86_64` / `*-aarch64` asset (or `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` path).
 4. Generate SHA256 checksum
 5. x86_64 GNU only: re-verify the `.sha256` sidecars, then ABI-scan and smoke `release-assets/ferrum-edge-linux-x86_64` and `release-assets/ferrum-cni-linux-x86_64` — the exact staged bytes, before they are uploaded
 6. Upload artifact
 
 **No restored dependency cache.** `build-release-binaries` never restores a
-GitHub Actions cache: no `Swatinem/rust-cache` and no `actions/cache`.
-`setup-sccache` starts each run with an empty, local-only
-directory that is never saved, so every release binary is compiled cold from
-the tagged source and its pinned dependencies. A cache entry written by any
-other workflow cannot reach a published binary.
+GitHub Actions cache (`Swatinem/rust-cache` or `actions/cache`) and does not
+wrap `rustc` in `sccache`, so every release binary is compiled cold from the
+tagged source and its pinned dependencies. A cache entry written by any other
+workflow cannot reach a published binary.
 
 **One producer, one artifact identity.** The sysroot bytes are copied by the
 job's own `Copy binary` step into `release-assets/`, checksummed there,
@@ -4391,9 +4390,13 @@ the report above measured with the same joins as the baseline.
 
 **Status: budgets and timings capture landed directly on `main` (2026-09-09);
 the shipping-profile experiment remains not adopted.** The `build-release-binaries`
-job now carries `timeout-minutes: 180` with 165 on each build step and uploads
-`target/cargo-timings/` as `release-build-timings-<target>` (14-day retention),
-and `build-release-arm64-cross` originally carried `timeout-minutes: 120`.
+job originally carried `timeout-minutes: 180` with 165 on each build step and
+uploads `target/cargo-timings/` as `release-build-timings-<target>` (14-day
+retention), while `build-release-arm64-cross` originally carried
+`timeout-minutes: 120`. The v1.0.0 macOS recovery moves macOS to `macos-15`,
+passes `--bin ferrum-edge` on macOS/Windows, drops the unpersisted
+`setup-sccache` wrapper, and raises `build-release-binaries` to **320 / 300**
+minutes (keeping the Linux x86_64 GNU sysroot compile step at 165 minutes).
 The v0.9.19 OOM recovery raises only ARM64 to **240 minutes** for
 disk-backed fat LTO and refreezes its job digest in
 `verify_cross_build_policy.py`. Everything below records the original budget
@@ -4428,10 +4431,15 @@ publication path before anyone sees a failure.
 Derived budgets, using the worst observed job duration plus headroom for a
 cold cache and a slow runner:
 
-- `build-release-binaries`: **`timeout-minutes: 180` at the job level with
-  `timeout-minutes: 165` on the build step** — 1.32× the 136.3-minute worst
-  observed job. The retired non-publishing release platform study used the
-  same 180/165 pair for the same three cold shipping-profile compiles.
+- `build-release-binaries`: originally `timeout-minutes: 180` / `165` (1.32× the
+  136.3-minute worst observed job). After all three `v1.0.0` attempts hit the
+  165-minute timeout on `macos-26-arm64` (`20261130.0538.1`, ~3× slower across
+  all crates than `v0.9.21`), the job moved macOS to `macos-15`, restricted
+  macOS/Windows compiles to `--bin ferrum-edge` (avoiding concurrent fat-LTO
+  with the discarded Linux-only `ferrum-cni` binary on 7 GB RAM), dropped the
+  never-persisted `setup-sccache` wrapper (matching `ci.yml` #7285), and raised
+  the job/macOS-Windows compile budget to **`timeout-minutes: 320` / `300`**
+  (leaving the Linux x86_64 GNU sysroot compile step at `165` minutes).
 - `build-release-arm64-cross`: originally **`timeout-minutes: 120`** — 2.6×
   its 45m39s observed compile step. The v0.9.19 recovery uses **240 minutes**,
   twice that allowance and over 5× the observed compile, to include swap
@@ -4452,8 +4460,8 @@ the capture is arranged to survive it:
 1. the native `Build release binary` step (the macOS and Windows cells) passes
    `--timings`; the x86_64 GNU cell builds through the pinned sysroot script,
    which does not pass the flag;
-2. **that step** has its own `timeout-minutes` (165) below the job budget
-   (180), so the job is still alive when the build step is killed;
+2. **that step** has its own `timeout-minutes` (300) below the job budget
+   (320), so the job is still alive when the build step is killed;
 3. `target/cargo-timings/` is uploaded with `if: always()` as
    `release-build-timings-<target>`, distinct from the canonical
    `release-binaries-<target>` artifact — a second uploader of the canonical
