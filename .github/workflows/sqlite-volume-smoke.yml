@@ -36,5 +36,5 @@ jobs:
           set -euo pipefail
           export DOCKER_CONFIG="$RUNNER_TEMP/anon-docker-config"
           mkdir -p "$DOCKER_CONFIG"
-          docker pull --quiet docker.io/ferrumedge/ferrum-edge:v0.9.21
-          bash scripts/smoke_sqlite_volume.sh docker.io/ferrumedge/ferrum-edge:v0.9.21
+          docker pull --quiet docker.io/ferrumedge/ferrum-edge:v1.0.1
+          bash scripts/smoke_sqlite_volume.sh docker.io/ferrumedge/ferrum-edge:v1.0.1
