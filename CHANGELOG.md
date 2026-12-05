@@ -16,14 +16,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are now joined with exactly one `/`, so the backend receives `/base/x`. A
   fully stripped request still forwards `/base/` as written. See
   [docs/routing.md](docs/routing.md#joining-backend_path-and-the-forwarded-path).
-  Upgrade note: `ai_semantic_cache` keys do not include the backend path, so
-  entries stored in Redis before the upgrade for such a proxy were answered
-  by `/base//x` and can still be served for the same request until
-  `ttl_seconds` expires. If your backend answers `/base//x` and `/base/x`
-  differently, rotate `redis_key_prefix` when upgrading. When a
-  route-sensitive plugin has authorized the first target's path, a retry to a
-  target whose `path` differs only by a trailing slash (`/pkg.Service` and
-  `/pkg.Service/`) now assembles the same path and is no longer refused.
+  Upgrade notes for a proxy whose `backend_path` or target `path` ends in
+  `/`, if your backend answers `/base//x` and `/base/x` differently:
+  `ai_semantic_cache` keys do not include the backend path, so Redis entries
+  answered by `/base//x` before the upgrade can be served for the same
+  request until `ttl_seconds` expires, and during a rolling upgrade old and
+  new gateways that share a Redis prefix serve each other's entries. Give the
+  upgraded gateways a new `redis_key_prefix` to keep them apart. Redis-backed
+  `request_deduplication` records likewise still replay an operation
+  completed before the upgrade for a retry with the same idempotency key
+  (`X-Idempotent-Replayed: true`); that is the intended protection, and a new
+  key reaches `/base/x`. When a route-sensitive plugin has authorized the
+  first target's path and a non-empty path is forwarded, a retry to a target
+  whose `path` differs only by a trailing slash (`/pkg.Service` and
+  `/pkg.Service/`) now assembles the same path and is no longer refused; on
+  an exact listen-path match the two bases stay distinct and the retry is
+  still refused.
 
 ## [1.0.1] - 2026-12-04
 
