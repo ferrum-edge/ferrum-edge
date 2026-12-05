@@ -1438,6 +1438,20 @@ pub(crate) fn build_plain_request_builder(
     if let Some(value) = remaining_grpc_timeout {
         req_builder = req_builder.header("grpc-timeout", value);
     }
+    // No `Host` survived the request pipeline (a transform removed it). The
+    // HTTP client would derive one from the URL authority, which a backend
+    // TLS SNI override has replaced with the server name, so send the
+    // selected target's authority explicitly, as proxy core's reqwest
+    // dispatch does. Without an SNI override this is the same value the
+    // client would derive (issue #7566).
+    if !proxy_headers.contains_key("host") {
+        let outbound_host = crate::proxy::outbound_host_header_value(
+            effective_host,
+            effective_port,
+            Some(crate::proxy::backend_url_scheme_for_dispatch(proxy)),
+        );
+        req_builder = req_builder.header("Host", &*outbound_host);
+    }
 
     let xff_val = crate::proxy::build_xff_value(
         original_xff,

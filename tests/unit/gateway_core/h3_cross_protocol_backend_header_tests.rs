@@ -95,6 +95,14 @@ fn bridge_forwards_ordinary_application_and_grpc_headers() {
 
 // `ProxyState::new` spawns its pool cleanup task, so callers run inside a Tokio runtime.
 fn plain_bridge_host(proxy_json: serde_json::Value, client_host: &str) -> String {
+    plain_bridge_host_for(proxy_json, Some(client_host), "http://backend.invalid/echo")
+}
+
+fn plain_bridge_host_for(
+    proxy_json: serde_json::Value,
+    client_host: Option<&str>,
+    backend_url: &str,
+) -> String {
     use ferrum_edge::_test_support::h3_plain_bridge_backend_request_for_test;
     use ferrum_edge::config::env_config::EnvConfig;
     use ferrum_edge::config::types::{GatewayConfig, Proxy};
@@ -111,16 +119,13 @@ fn plain_bridge_host(proxy_json: serde_json::Value, client_host: &str) -> String
     .expect("test proxy state should build");
     let mut proxy: Proxy = serde_json::from_value(proxy_json).expect("proxy fixture");
     proxy.normalize_fields();
-    let headers: std::collections::HashMap<String, String> =
-        [("host".to_string(), client_host.to_string())].into();
-    let request = h3_plain_bridge_backend_request_for_test(
-        &state,
-        &proxy,
-        &headers,
-        "http://backend.invalid/echo",
-        None,
-    )
-    .expect("request should build");
+    let headers: std::collections::HashMap<String, String> = client_host
+        .map(|host| ("host".to_string(), host.to_string()))
+        .into_iter()
+        .collect();
+    let request =
+        h3_plain_bridge_backend_request_for_test(&state, &proxy, &headers, backend_url, None)
+            .expect("request should build");
     let hosts: Vec<&str> = request
         .headers()
         .get_all("host")
@@ -224,5 +229,24 @@ async fn plain_bridge_preserve_host_header_still_forwards_the_client_host() {
             "gateway.example:8443"
         ),
         "gateway.example:8443"
+    );
+}
+
+/// Issue #7566: when a transform removed `Host`, the bridge still sends the
+/// selected target's authority rather than letting the HTTP client derive it
+/// from a URL whose authority a backend TLS SNI override replaced.
+#[tokio::test]
+async fn plain_bridge_without_a_host_sends_the_target_authority_not_the_sni_name() {
+    assert_eq!(
+        plain_bridge_host_for(
+            serde_json::json!({
+                "backend_scheme": "https",
+                "backend_host": "127.0.0.1",
+                "backend_port": 19443
+            }),
+            None,
+            "https://backend-sni.example:19443/echo",
+        ),
+        "127.0.0.1:19443"
     );
 }

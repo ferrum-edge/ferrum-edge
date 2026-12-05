@@ -67,14 +67,19 @@ fn start_counting_http_backend_on(
     })
 }
 
-/// HTTP/1.1 backend that answers every request with the `Host` value it
-/// received, as `host=<value>` in the body.
-fn start_host_echo_http_backend_on(listener: TcpListener) -> tokio::task::JoinHandle<()> {
+/// HTTP/1.1 backend that answers every request with `status` and the `Host`
+/// value it received, as `host=<value>` in the body, and records that value.
+fn start_host_echo_http_backend_on(
+    listener: TcpListener,
+    status: u16,
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 continue;
             };
+            let seen = Arc::clone(&seen);
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 let mut buf = [0u8; 4096];
@@ -85,6 +90,12 @@ fn start_host_echo_http_backend_on(listener: TcpListener) -> tokio::task::JoinHa
                     }
                 }
                 let head = String::from_utf8_lossy(&head);
+                // The gateway may first try an HTTP/2 prior-knowledge preface
+                // on a plaintext backend; that probe carries no request, so
+                // it is refused here and not recorded as a request.
+                if head.starts_with("PRI * HTTP/2.0") {
+                    return;
+                }
                 let hosts: Vec<&str> = head
                     .split("\r\n")
                     .filter_map(|line| {
@@ -93,8 +104,9 @@ fn start_host_echo_http_backend_on(listener: TcpListener) -> tokio::task::JoinHa
                     })
                     .collect();
                 let body = format!("host={}", hosts.join(","));
+                seen.lock().unwrap().push(hosts.join(","));
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -589,7 +601,11 @@ async fn functional_h3_authority_only_still_reaches_backend() {
 async fn functional_h3_plain_bridge_sends_target_authority_as_host() {
     let backend_listener = TcpListener::bind_test("127.0.0.1:0").await.unwrap();
     let backend_port = backend_listener.local_addr().unwrap().port();
-    let backend_task = start_host_echo_http_backend_on(backend_listener);
+    let backend_task = start_host_echo_http_backend_on(
+        backend_listener,
+        200,
+        Arc::new(std::sync::Mutex::new(Vec::new())),
+    );
     sleep(Duration::from_millis(150)).await;
 
     let mut gateway = TestGateway::builder()
@@ -606,38 +622,139 @@ async fn functional_h3_plain_bridge_sends_target_authority_as_host() {
         .env_port("FERRUM_PROXY_HTTPS_PORT")
         .expect("harness-allocated HTTPS port");
 
-    let url = format!("https://localhost:{https_port}/hostcheck");
-    let mut last_err = None;
-    let outcome = {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            match send_raw_h3_get(&url, true, None).await {
-                Ok(outcome) => break outcome,
-                Err(err) if std::time::Instant::now() < deadline => {
-                    last_err = Some(err.to_string());
-                    sleep(Duration::from_millis(100)).await;
-                }
-                Err(err) => {
-                    panic!(
-                        "H3 request did not complete; last startup error={last_err:?}; final error={err}"
-                    );
-                }
-            }
-        }
-    };
-
-    match outcome {
-        RawH3Outcome::StreamError(err) => panic!("H3 request must not be reset: {err}"),
-        RawH3Outcome::Response(raw) => {
-            let body = String::from_utf8_lossy(&h3_data_payload(&raw)).to_string();
-            assert_eq!(
-                body,
-                format!("host=127.0.0.1:{backend_port}"),
-                "the backend must receive the selected target's full authority as Host"
-            );
-        }
-    }
+    let body = h3_get_body(&format!("https://localhost:{https_port}/hostcheck")).await;
+    assert_eq!(
+        body,
+        format!("host=127.0.0.1:{backend_port}"),
+        "the backend must receive the selected target's full authority as Host"
+    );
 
     gateway.shutdown();
     backend_task.abort();
+}
+
+/// Send one HTTP/3 GET, retrying while the listener starts, and return the
+/// response body.
+async fn h3_get_body(url: &str) -> String {
+    let mut last_err = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let outcome = loop {
+        match send_raw_h3_get(url, true, None).await {
+            Ok(outcome) => break outcome,
+            Err(err) if std::time::Instant::now() < deadline => {
+                last_err = Some(err.to_string());
+                sleep(Duration::from_millis(100)).await;
+            }
+            Err(err) => {
+                panic!(
+                    "H3 request did not complete; last startup error={last_err:?}; final error={err}"
+                );
+            }
+        }
+    };
+    match outcome {
+        RawH3Outcome::StreamError(err) => panic!("H3 request must not be reset: {err}"),
+        RawH3Outcome::Response(raw) => String::from_utf8_lossy(&h3_data_payload(&raw)).to_string(),
+    }
+}
+
+/// Issue #7566: on an upstream, `Host` carries the port of the target that
+/// was actually dialed — not the proxy's own `backend_port` — and a retry to
+/// another target sends that target's port.
+#[ignore]
+#[tokio::test]
+async fn functional_h3_plain_bridge_host_follows_the_dialed_upstream_target() {
+    let failing_listener = TcpListener::bind_test("127.0.0.1:0").await.unwrap();
+    let failing_port = failing_listener.local_addr().unwrap().port();
+    let live_listener = TcpListener::bind_test("127.0.0.1:0").await.unwrap();
+    let live_port = live_listener.local_addr().unwrap().port();
+    // The proxy's own backend port: never dialed, and different from both
+    // targets, so a Host built from it would be caught.
+    let template_listener = TcpListener::bind_test("127.0.0.1:0").await.unwrap();
+    let template_port = template_listener.local_addr().unwrap().port();
+    assert!(template_port != failing_port && template_port != live_port);
+
+    let failing_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let live_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let failing_task =
+        start_host_echo_http_backend_on(failing_listener, 503, Arc::clone(&failing_seen));
+    let live_task = start_host_echo_http_backend_on(live_listener, 200, Arc::clone(&live_seen));
+    sleep(Duration::from_millis(150)).await;
+
+    // Weighted so the failing target is almost always picked first; its 503
+    // is retried once, and retry exclusion leaves the live target.
+    let config = format!(
+        r#"
+version: "1"
+proxies:
+  - id: "h3-host-upstream-proxy"
+    listen_path: "/"
+    backend_scheme: http
+    backend_host: "127.0.0.1"
+    backend_port: {template_port}
+    strip_listen_path: false
+    upstream_id: "h3-host-upstream"
+    retry:
+      max_retries: 1
+      retryable_status_codes: [503]
+      retryable_methods: ["GET"]
+      retry_on_connect_failure: true
+      backoff: !fixed
+        delay_ms: 1
+upstreams:
+  - id: "h3-host-upstream"
+    algorithm: weighted_round_robin
+    targets:
+      - host: "127.0.0.1"
+        port: {failing_port}
+        weight: 100
+      - host: "127.0.0.1"
+        port: {live_port}
+        weight: 1
+consumers: []
+plugin_configs: []
+"#
+    );
+
+    let mut gateway = TestGateway::builder()
+        .mode_file(config)
+        .log_level("warn")
+        .env("FERRUM_ENABLE_HTTP3", "true")
+        .env_ephemeral_port("FERRUM_PROXY_HTTPS_PORT")
+        .env("FERRUM_FRONTEND_TLS_CERT_PATH", "tests/certs/server.crt")
+        .env("FERRUM_FRONTEND_TLS_KEY_PATH", "tests/certs/server.key")
+        .spawn()
+        .await
+        .expect("start gateway with h3");
+    let https_port = gateway
+        .env_port("FERRUM_PROXY_HTTPS_PORT")
+        .expect("harness-allocated HTTPS port");
+
+    let url = format!("https://localhost:{https_port}/hostcheck");
+    for _ in 0..4 {
+        let body = h3_get_body(&url).await;
+        assert!(body.starts_with("host="), "unexpected body: {body}");
+    }
+
+    let failing_seen = failing_seen.lock().unwrap().clone();
+    let live_seen = live_seen.lock().unwrap().clone();
+    assert!(
+        !failing_seen.is_empty(),
+        "the failing target was never dialed"
+    );
+    assert!(
+        !live_seen.is_empty(),
+        "no attempt was retried to the live target"
+    );
+    for host in &failing_seen {
+        assert_eq!(host, &format!("127.0.0.1:{failing_port}"));
+    }
+    for host in &live_seen {
+        assert_eq!(host, &format!("127.0.0.1:{live_port}"));
+    }
+
+    gateway.shutdown();
+    failing_task.abort();
+    live_task.abort();
+    drop(template_listener);
 }
