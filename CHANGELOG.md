@@ -22,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose body names the estimate and the ceiling. Ordinary budget `429`s are
   unchanged in status and `Retry-After`; when the reservation causes the
   refusal, the body now names it and `x-ai-ratelimit-remaining` reports the
-  budget actually left. The `400` still counts in
+  budget actually left (`0` when a centralized rollback of the refused
+  reservation cannot be confirmed). The `400` still counts in
   `ferrum_rate_limit_exceeded_total`. See
   [docs/plugins/ai_rate_limiter.md](docs/plugins/ai_rate_limiter.md).
 

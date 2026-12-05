@@ -10468,12 +10468,23 @@ async fn a_refused_ai_reservation_reports_fractional_usage_rounded_up() {
 
     let server = spawn_keyspace_redis_server(KeyspaceServerOptions::default()).await;
     let client = Arc::new(keyspace_client(server.port));
-    let window_seconds = 86_400;
+    // A 600-second window keeps the test deterministic at any wall-clock
+    // time: near the end of a window (where the previous window's share is
+    // too small to seed) the test waits at most six seconds for the next one.
+    let window_seconds = 600;
     let limit = 100;
     let algorithm = AiTokenRateAlgorithm::new(limit, window_seconds);
 
-    for attempt in 0..5 {
+    for attempt in 0..8 {
         let key = format!("consumer:fractional-refusal-{attempt}");
+        let progress = RedisRateLimitClient::window_progress(window_seconds);
+        let share = 1.0 - progress.elapsed_fraction;
+        if share < 0.01 {
+            tokio::time::sleep(Duration::from_secs_f64(
+                share * window_seconds as f64 + 0.05,
+            ))
+            .await;
+        }
         let before = RedisRateLimitClient::window_progress(window_seconds);
         let previous_key =
             client.make_slot_key(&key, &[&before.index.saturating_sub(1).to_string()]);
@@ -10530,8 +10541,8 @@ async fn a_refused_ai_reservation_reports_fractional_usage_rounded_up() {
 
 /// Issue #7568: when the rollback of a refused centralized reservation cannot
 /// be confirmed, the reservation may still be charged. The refusal keeps its
-/// `429` semantics but reports the reservation in its usage, so it advertises
-/// no remaining capacity it cannot vouch for.
+/// `429` semantics and admission-time usage but advertises no remaining
+/// capacity it cannot vouch for.
 #[tokio::test]
 async fn an_unconfirmed_rollback_advertises_no_remaining_capacity() {
     use ferrum_edge::plugins::utils::rate_limit::{
@@ -10566,12 +10577,16 @@ async fn an_unconfirmed_rollback_advertises_no_remaining_capacity() {
         }
         let refused = refused.expect("the refusal is reported even when the rollback fails");
         assert!(!refused.allowed);
-        assert!(
-            refused.usage.is_some_and(|usage| usage > limit),
-            "the possibly retained reservation stays in the usage: {:?}",
-            refused.usage
-        );
+        // The usage is the admission-time usage (the 429 body names the
+        // reservation separately), and no capacity is advertised because the
+        // reservation may still be charged.
+        assert_eq!(refused.usage, Some(80));
         assert_eq!(refused.remaining, Some(0));
+        assert_eq!(
+            server.counter(&current_key),
+            110,
+            "the failed rollback left the reservation charged"
+        );
         let _ = server.shutdown.send(());
         return;
     }

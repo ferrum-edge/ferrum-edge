@@ -1965,32 +1965,39 @@ pub(crate) fn weighted_window_count(previous: i64, current: i64, elapsed_fractio
     previous as f64 * (1.0 - elapsed_fraction.clamp(0.0, 1.0)) + current as f64
 }
 
-/// Whole-token usage reported with a refused AI token reservation, given the
-/// weighted usage that already includes the refused `tokens`. The weighted
-/// value is fractional; it is rounded UP so the `remaining` derived from it
-/// never advertises a token the budget could not admit (issue #7568). The
-/// refused `tokens` are subtracted only when their rollback was confirmed: an
-/// unconfirmed rollback may have left them charged.
-fn refused_reservation_usage(
+/// Whole-token usage and remaining capacity reported with a refused AI token
+/// reservation, given the weighted usage that already includes the refused
+/// `tokens`. The usage is the admission-time usage (without the refused
+/// reservation), so a refusal body that names the reservation never counts it
+/// twice. The weighted value is fractional; it is rounded UP so the
+/// `remaining` derived from it never advertises a token the budget could not
+/// admit (issue #7568). When the rollback of the refused reservation was not
+/// confirmed it may still be charged, so no remaining capacity is advertised.
+fn refused_reservation_report(
     weighted_with_reservation: f64,
     tokens: u64,
+    limit: u64,
     rolled_back: bool,
-) -> u64 {
-    let charged = weighted_with_reservation.max(0.0).ceil() as u64;
-    if rolled_back {
-        charged.saturating_sub(tokens)
+) -> (u64, u64) {
+    let usage = (weighted_with_reservation.max(0.0).ceil() as u64).saturating_sub(tokens);
+    let remaining = if rolled_back {
+        limit.saturating_sub(usage)
     } else {
-        charged
-    }
+        0
+    };
+    (usage, remaining)
 }
 
+/// `(usage, remaining)` a refused AI token reservation reports. Not a
+/// production API.
 #[doc(hidden)]
-pub fn refused_reservation_usage_for_test(
+pub fn refused_reservation_report_for_test(
     weighted_with_reservation: f64,
     tokens: u64,
+    limit: u64,
     rolled_back: bool,
-) -> u64 {
-    refused_reservation_usage(weighted_with_reservation, tokens, rolled_back)
+) -> (u64, u64) {
+    refused_reservation_report(weighted_with_reservation, tokens, limit, rolled_back)
 }
 
 #[cfg(test)]
@@ -3700,14 +3707,15 @@ impl RateLimitAlgorithm for AiTokenRateAlgorithm {
                     // weighted usage is fractional, and truncating it would
                     // advertise a `remaining` the budget cannot actually
                     // admit (issue #7568). A rollback that was not confirmed
-                    // leaves the reservation charged, so it stays in the
-                    // reported usage and no capacity is advertised.
-                    let refused_usage = refused_reservation_usage(weighted, tokens, rolled_back);
+                    // may leave the reservation charged, so no capacity is
+                    // advertised.
+                    let (refused_usage, refused_remaining) =
+                        refused_reservation_report(weighted, tokens, limit, rolled_back);
                     return Ok(RateLimitOutcome::deny()
                         .with_limit(limit)
                         .with_window(self.window_seconds)
                         .with_usage(refused_usage)
-                        .with_remaining(limit.saturating_sub(refused_usage)));
+                        .with_remaining(refused_remaining));
                 }
                 Ok(RateLimitOutcome::allow()
                     .with_limit(limit)

@@ -792,7 +792,21 @@ impl AiRateLimiter {
         limit: u64,
         reserved_tokens: u64,
     ) -> PluginResult {
-        self.reject(usage, limit, reserved_tokens)
+        self.reject(usage, limit, reserved_tokens, None)
+    }
+
+    /// The budget refusal for a store outcome that also reports `remaining`
+    /// (for example `0` when a centralized rollback was not confirmed). Not a
+    /// production API.
+    #[doc(hidden)]
+    pub fn budget_refusal_with_remaining_for_test(
+        &self,
+        usage: u64,
+        limit: u64,
+        reserved_tokens: u64,
+        remaining: u64,
+    ) -> PluginResult {
+        self.reject(usage, limit, reserved_tokens, Some(remaining))
     }
 
     fn rate_key(&self, ctx: &RequestContext) -> String {
@@ -1053,8 +1067,17 @@ impl AiRateLimiter {
     /// is this request's estimate (`0` for a plain budget check), so a refusal
     /// caused by the reservation names it rather than claiming the current
     /// usage alone exceeds the limit, and `remaining` reports the budget that
-    /// is actually left (issue #7568).
-    fn reject(&self, usage: u64, limit: u64, reserved_tokens: u64) -> PluginResult {
+    /// is actually left (issue #7568). `store_remaining` is the store's own
+    /// `remaining`, when it reported one; the header never exceeds it, so a
+    /// store that cannot vouch for the capacity (an unconfirmed centralized
+    /// rollback reports `0`) is not overridden.
+    fn reject(
+        &self,
+        usage: u64,
+        limit: u64,
+        reserved_tokens: u64,
+        store_remaining: Option<u64>,
+    ) -> PluginResult {
         // A refused reservation means `usage + reserved_tokens > limit`. The
         // centralized window weighs the previous window fractionally and
         // reports usage truncated to a whole token, which can understate it by
@@ -1073,9 +1096,11 @@ impl AiRateLimiter {
         );
         if self.expose_headers {
             headers.insert("x-ai-ratelimit-limit".to_string(), limit.to_string());
+            let remaining = limit.saturating_sub(usage);
+            let remaining = store_remaining.map_or(remaining, |store| store.min(remaining));
             headers.insert(
                 "x-ai-ratelimit-remaining".to_string(),
-                limit.saturating_sub(usage).to_string(),
+                remaining.to_string(),
             );
             headers.insert(
                 "x-ai-ratelimit-window".to_string(),
@@ -1157,8 +1182,9 @@ impl AiRateLimiter {
         // warning per attacker-selected new key would turn fail-closed
         // admission into log amplification.
         super::prometheus_metrics::global_registry().record_rate_limit_exceeded();
-        // Idle identity state is reclaimed once it has been inactive for a
-        // window, so the window is also the bound for this refusal.
+        // Idle identity state becomes reclaimable once it has been inactive
+        // for a window, but it is only reclaimed by the next sampled sweep, so
+        // the window is the retry interval here rather than a bound.
         let mut headers = HashMap::new();
         headers.insert(
             "retry-after".to_string(),
@@ -1240,7 +1266,7 @@ impl AiRateLimiter {
                 plugin = "ai_rate_limiter",
                 "AI token rate limit exceeded"
             );
-            return Err(self.reject(usage, limit, reserved_tokens));
+            return Err(self.reject(usage, limit, reserved_tokens, outcome.remaining));
         }
         Ok(outcome)
     }

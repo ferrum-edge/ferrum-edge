@@ -10874,17 +10874,56 @@ async fn a_second_limiters_refusal_keeps_its_headers_through_rejection_replay() 
 
 #[test]
 fn a_fractional_redis_refusal_reports_whole_tokens_rounded_up() {
-    use ferrum_edge::plugins::utils::rate_limit::refused_reservation_usage_for_test as refused;
+    use ferrum_edge::plugins::utils::rate_limit::refused_reservation_report_for_test as refused;
     // Weighted usage 80.4 before a 30-token reservation (110.4 with it): only
     // 19 whole tokens still fit under a ceiling of 100, so usage reads 81.
-    assert_eq!(refused(110.4, 30, true), 81);
+    assert_eq!(refused(110.4, 30, 100, true), (81, 19));
     // Whole values are unchanged.
-    assert_eq!(refused(110.0, 30, true), 80);
+    assert_eq!(refused(110.0, 30, 100, true), (80, 20));
     // A reservation alone over an empty window reports no usage.
-    assert_eq!(refused(150.0, 150, true), 0);
+    assert_eq!(refused(150.0, 150, 100, true), (0, 100));
     // Negative weighted usage (a negative previous counter) floors at zero.
-    assert_eq!(refused(-3.5, 10, true), 0);
-    // An unconfirmed rollback keeps the reservation in the usage, so the
-    // refusal (already over the ceiling) advertises no remaining capacity.
-    assert_eq!(refused(110.4, 30, false), 111);
+    assert_eq!(refused(-3.5, 10, 100, true), (0, 100));
+    // An unconfirmed rollback keeps the admission-time usage (the refusal
+    // body names the reservation separately) but advertises no capacity,
+    // because the reservation may still be charged.
+    assert_eq!(refused(110.4, 30, 100, false), (81, 0));
+}
+
+/// Issue #7568: when the store reports no remaining capacity for a refused
+/// reservation (an unconfirmed centralized rollback), the refusal names the
+/// admission-time usage and the reservation once, and advertises no capacity.
+#[test]
+fn an_unconfirmed_rollback_refusal_names_the_reservation_once() {
+    let plugin = AiRateLimiter::new(
+        &json!({"token_limit": 100, "window_seconds": 60, "expose_headers": true}),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    match plugin.budget_refusal_with_remaining_for_test(80, 100, 30, 0) {
+        PluginResult::Reject {
+            status_code,
+            body,
+            headers,
+        } => {
+            assert_eq!(status_code, 429, "{body}");
+            assert!(
+                body.contains(
+                    "Token usage 80 plus this request's estimated 30 tokens exceeds limit 100"
+                ),
+                "{body}"
+            );
+            assert_eq!(headers.get("x-ai-ratelimit-usage").unwrap(), "80");
+            assert_eq!(headers.get("x-ai-ratelimit-remaining").unwrap(), "0");
+            assert_eq!(headers.get("retry-after").unwrap(), "60");
+        }
+        other => panic!("expected a budget 429, got {other:?}"),
+    }
+    // A store `remaining` never raises the header above the budget left.
+    match plugin.budget_refusal_with_remaining_for_test(80, 100, 30, 50) {
+        PluginResult::Reject { headers, .. } => {
+            assert_eq!(headers.get("x-ai-ratelimit-remaining").unwrap(), "20");
+        }
+        other => panic!("expected a budget 429, got {other:?}"),
+    }
 }
