@@ -1584,29 +1584,89 @@ pub fn subscribe_admission_refusal(error: &anyhow::Error) -> Option<&tonic::Stat
 ///
 /// When the CP answered with a gRPC status, the DP log is often the only place
 /// the DP operator can learn why it was refused (a wrong secret or `kid`, an
-/// unserved namespace, a missing claim). `tonic::Status`'s own `Display` puts
-/// the code's prose description in single quotes, so the diagnostic sanitizer
-/// withheld it as a quoted value and lost the code. Each cause is therefore
-/// rendered separately: a status cause as its code name (`Unauthenticated`,
-/// `FailedPrecondition`, ...), which is a fixed enum label and never
-/// configuration, plus its message; every other cause as before. Messages
-/// still pass the same configured-URL, registered-secret and quoted-span
-/// redaction as every other startup diagnostic, so values the CP quotes (for
-/// example namespace names) stay withheld. Status metadata and details are
-/// never rendered.
+/// unserved namespace, a missing claim). `tonic::Status`'s own `Display`
+/// quotes the code's description, so the diagnostic sanitizer withheld the
+/// code along with everything else. A status is therefore rendered as its code
+/// name (`Unauthenticated`, `FailedPrecondition`, ...), a fixed enum label,
+/// plus [`configsync_refusal_reason`], a closed, value-free reason. The CP's
+/// message text itself is never logged: it can name configured values (for
+/// example a multi-namespace CP lists its served namespaces unquoted), and a
+/// peer or intermediary can put anything in it. Status metadata and details
+/// are never rendered. Any other error keeps its previous rendering.
 pub fn render_configsync_connect_error(error: &anyhow::Error, cp_url: &str) -> String {
-    error
-        .chain()
-        .map(|cause| match cause.downcast_ref::<tonic::Status>() {
-            Some(status) => format!(
-                "code: {:?}, message: {}",
-                status.code(),
-                sanitize_startup_cause(status.message(), &[cp_url])
-            ),
-            None => sanitize_startup_cause(cause, &[cp_url]),
-        })
-        .collect::<Vec<_>>()
-        .join(": ")
+    match error.downcast_ref::<tonic::Status>() {
+        Some(status) => format!(
+            "code: {:?}, reason: {}",
+            status.code(),
+            configsync_refusal_reason(status)
+        ),
+        None => sanitize_startup_cause(error, &[cp_url]),
+    }
+}
+
+/// Fixed CP refusal messages that carry no configured or request value, kept
+/// verbatim in the DP log. They mirror literal `Status` messages in
+/// `cp_server.rs` and `auth.rs`; a message that drifts from this list only
+/// falls back to the value-free class text in [`configsync_refusal_reason`].
+const CONFIGSYNC_VALUE_FREE_REFUSALS: &[&str] = &[
+    "Invalid token: authentication failed",
+    "Invalid token: malformed JWS header",
+    "Missing authorization token",
+    "Stream verification credential is no longer trusted",
+    "Stream authorization expired",
+    "DP did not advertise a namespace",
+    "DP did not advertise its effective FERRUM_REAL_IP_HEADER; upgrade or restart the DP with \
+     the current CP/DP ownership contract",
+    "FERRUM_CP_REQUIRE_NAMESPACE_CLAIM=true on this CP: the JWT must include an `ns` claim \
+     listing the namespaces this DP may subscribe to",
+    "Multi-namespace CP scope requires the JWT to include an `ns` claim listing the namespaces \
+     this DP may subscribe to",
+    "Subscribe node_id must match the authenticated JWT subject",
+    "GetFullConfig node_id must match the authenticated JWT subject",
+];
+
+/// Closed, value-free reason for a CP status refusal, for the DP log.
+///
+/// Known fixed messages are kept verbatim. CP refusals that embed values
+/// (namespace names, the scope's namespace list, header names) are recognised
+/// by their fixed prefix and replaced by a fixed sentence. Anything else is
+/// summarised by its gRPC code with the message withheld.
+pub fn configsync_refusal_reason(status: &tonic::Status) -> &'static str {
+    let message = status.message();
+    if let Some(known) = CONFIGSYNC_VALUE_FREE_REFUSALS
+        .iter()
+        .find(|known| **known == message)
+    {
+        return known;
+    }
+    if message.starts_with("CP scope (") && message.contains(") does not include DP namespace ") {
+        return "the CP's scope (FERRUM_CP_NAMESPACES, or its FERRUM_NAMESPACE) does not include \
+                this DP's FERRUM_NAMESPACE (namespace names withheld; the CP audit log names the \
+                namespace)";
+    }
+    if message.starts_with("JWT `ns` claim does not authorise namespace ") {
+        return "the JWT `ns` claim does not authorise this DP's FERRUM_NAMESPACE";
+    }
+    if message.starts_with("Presented credential is not authorised for namespace ") {
+        return "the presented credential is not authorised for this DP's FERRUM_NAMESPACE";
+    }
+    if message.starts_with("DP effective FERRUM_REAL_IP_HEADER (") {
+        return "this DP's FERRUM_REAL_IP_HEADER does not match the CP cluster ownership \
+                contract; configure the same value on every CP and DP";
+    }
+    match status.code() {
+        tonic::Code::Unauthenticated => {
+            "the CP rejected this DP's credential (check FERRUM_CP_DP_GRPC_JWT_SECRET or the \
+             trust-bundle key and FERRUM_CP_DP_GRPC_JWT_KEY_ID; CP message withheld)"
+        }
+        tonic::Code::PermissionDenied => {
+            "the CP did not authorise this DP's credential for the request (CP message withheld)"
+        }
+        tonic::Code::FailedPrecondition => {
+            "the CP refused this DP's advertised settings (CP message withheld)"
+        }
+        _ => "CP message withheld",
+    }
 }
 
 /// Recognise the CP's ConfigSync build-mismatch refusal inside a Subscribe

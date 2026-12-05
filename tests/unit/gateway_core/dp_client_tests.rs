@@ -517,31 +517,83 @@ fn configsync_client_tls_selects_webpki_roots_only_without_a_pinned_ca() {
 
 // ── ConfigSync connect-error rendering (issue #7575) ────────────────────────
 
-#[test]
-fn configsync_refusal_log_keeps_status_code_and_reason() {
-    let cp_url = "http://cp-1.internal:50051";
-    let unauthenticated = anyhow::Error::new(tonic::Status::unauthenticated(
-        "Invalid token: authentication failed",
-    ));
-    assert_eq!(
-        render_configsync_connect_error(&unauthenticated, cp_url),
-        "code: Unauthenticated, message: Invalid token: authentication failed"
-    );
+fn render_status(status: tonic::Status) -> String {
+    render_configsync_connect_error(&anyhow::Error::new(status), "http://cp-1.internal:50051")
+}
 
-    // The CP quotes namespace names with Debug escaping. They stay withheld,
-    // but the code and the actionable reason survive, ungarbled.
-    let unserved = anyhow::Error::new(tonic::Status::failed_precondition(
-        "CP scope (single namespace \"ferrum\") does not include DP namespace \"other\". \
-         Add it to FERRUM_CP_NAMESPACES (or use `*` for cluster-wide).",
-    ));
-    let rendered = render_configsync_connect_error(&unserved, cp_url);
+#[test]
+fn configsync_refusal_log_keeps_status_code_and_known_reason() {
     assert_eq!(
-        rendered,
-        "code: FailedPrecondition, message: CP scope (single namespace <redacted scalar>) \
-         does not include DP namespace <redacted scalar>. Add it to FERRUM_CP_NAMESPACES \
-         (or use `*` for cluster-wide)."
+        render_status(tonic::Status::unauthenticated(
+            "Invalid token: authentication failed"
+        )),
+        "code: Unauthenticated, reason: Invalid token: authentication failed"
     );
-    assert!(!rendered.contains("other"), "{rendered}");
+    assert_eq!(
+        render_status(tonic::Status::permission_denied(
+            "Multi-namespace CP scope requires the JWT to include an `ns` claim listing the \
+             namespaces this DP may subscribe to"
+        )),
+        "code: PermissionDenied, reason: Multi-namespace CP scope requires the JWT to include \
+         an `ns` claim listing the namespaces this DP may subscribe to"
+    );
+}
+
+#[test]
+fn configsync_scope_refusal_log_withholds_every_namespace_name() {
+    // Single-namespace CPs quote the names; multi-namespace CPs list their
+    // served set unquoted. Neither may reach the DP log.
+    for message in [
+        "CP scope (single namespace \"ferrum-cp-ns\") does not include DP namespace \
+         \"dp-ns-other\". Add it to FERRUM_CP_NAMESPACES (or use `*` for cluster-wide).",
+        "CP scope (2 namespaces: [tenant-alpha, tenant-beta]) does not include DP namespace \
+         \"dp-ns-other\". Add it to FERRUM_CP_NAMESPACES (or use `*` for cluster-wide).",
+    ] {
+        let rendered = render_status(tonic::Status::failed_precondition(message));
+        assert!(
+            rendered.starts_with("code: FailedPrecondition, reason: the CP's scope"),
+            "{rendered}"
+        );
+        for name in ["ferrum-cp-ns", "tenant-alpha", "tenant-beta", "dp-ns-other"] {
+            assert!(!rendered.contains(name), "{name} leaked: {rendered}");
+        }
+    }
+    let claim = render_status(tonic::Status::permission_denied(
+        "JWT `ns` claim does not authorise namespace \"dp-ns-other\"; the bearer can only \
+         subscribe to the namespaces listed in its token",
+    ));
+    assert_eq!(
+        claim,
+        "code: PermissionDenied, reason: the JWT `ns` claim does not authorise this DP's \
+         FERRUM_NAMESPACE"
+    );
+}
+
+#[test]
+fn configsync_unknown_refusal_message_is_withheld() {
+    // Arbitrary peer or intermediary text: only the code survives, plus a
+    // fixed class sentence.
+    for (status, class) in [
+        (
+            tonic::Status::unauthenticated("token rejected by cp-1.internal:50051 for tenant-x"),
+            "the CP rejected this DP's credential",
+        ),
+        (
+            tonic::Status::permission_denied("denied: tenant-x on cp-1.internal:50051"),
+            "the CP did not authorise",
+        ),
+        (
+            tonic::Status::unavailable("upstream cp-1.internal:50051 tenant-x unreachable"),
+            "CP message withheld",
+        ),
+    ] {
+        let rendered = render_status(status);
+        assert!(rendered.contains(class), "{rendered}");
+        assert!(
+            !rendered.contains("cp-1.internal") && !rendered.contains("tenant-x"),
+            "{rendered}"
+        );
+    }
 }
 
 #[test]
@@ -551,22 +603,24 @@ fn configsync_refusal_log_never_renders_status_metadata() {
         "x-leak",
         tonic::metadata::MetadataValue::from_static("UNREGISTERED_METADATA_5591"),
     );
-    let rendered = render_configsync_connect_error(&anyhow::Error::new(status), "http://cp:50051");
-    assert_eq!(
-        rendered,
-        "code: PermissionDenied, message: Presented credential is not authorised"
+    let rendered = render_status(status);
+    assert!(
+        rendered.starts_with("code: PermissionDenied, reason: "),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("UNREGISTERED_METADATA_5591"),
+        "{rendered}"
     );
 }
 
 #[test]
-fn configsync_transport_error_log_redacts_the_cp_url() {
+fn configsync_transport_error_log_keeps_its_previous_rendering() {
+    // Non-status errors render as before: the outer error only, through the
+    // startup sanitizer, so inner transport causes stay out of the log.
     let cp_url = "http://user:UNREGISTERED_PASS@cp.internal:50051";
     let error = anyhow::anyhow!("transport error: failed to connect to {cp_url}")
         .context("ConfigSync connect failed");
     let rendered = render_configsync_connect_error(&error, cp_url);
-    assert!(
-        rendered.starts_with("ConfigSync connect failed: transport error"),
-        "{rendered}"
-    );
-    assert!(!rendered.contains("UNREGISTERED_PASS"), "{rendered}");
+    assert_eq!(rendered, "ConfigSync connect failed");
 }

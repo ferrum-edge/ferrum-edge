@@ -74,19 +74,11 @@ pub fn sanitize_message(message: &str) -> String {
 /// escaping) for document values. Single quotes are also withheld. An unmatched
 /// opening quote consumes the remainder, including nested quotes of the other
 /// kind; escaped delimiters never close a span. This is one linear pass.
-///
-/// One exception keeps prose readable: outside a span, an apostrophe that forms
-/// an English contraction or possessive (`operation's`, `can't`, `you're`) is
-/// text, not an opening quote (issue #7575). That needs a letter before it and
-/// only a contraction suffix (`s`, `t`, `d`, `m`, `ll`, `re`, `ve`) after it,
-/// followed by whitespace, the end, or sentence punctuation. Anything else,
-/// including `name'value'` or `token=abc'def`, still opens a withheld span.
 pub fn sanitize_custom_message(message: &str) -> String {
-    let chars: Vec<char> = message.chars().collect();
     let mut result = String::with_capacity(message.len());
     let mut quote = None;
     let mut escaped = false;
-    for (index, &ch) in chars.iter().enumerate() {
+    for ch in message.chars() {
         if let Some(delimiter) = quote {
             if escaped {
                 escaped = false;
@@ -95,8 +87,6 @@ pub fn sanitize_custom_message(message: &str) -> String {
             } else if ch == delimiter {
                 quote = None;
             }
-        } else if ch == '\'' && is_contraction_apostrophe(&chars, index) {
-            result.push(ch);
         } else if matches!(ch, '"' | '\'') {
             quote = Some(ch);
             result.push_str(REDACTED_SCALAR);
@@ -105,30 +95,6 @@ pub fn sanitize_custom_message(message: &str) -> String {
         }
     }
     result
-}
-
-/// True when the apostrophe at `index` joins a word to a contraction or
-/// possessive suffix (see [`sanitize_custom_message`]).
-fn is_contraction_apostrophe(chars: &[char], index: usize) -> bool {
-    if !index
-        .checked_sub(1)
-        .and_then(|before| chars.get(before))
-        .is_some_and(|ch| ch.is_alphabetic())
-    {
-        return false;
-    }
-    let tail = &chars[index + 1..];
-    ["s", "t", "d", "m", "ll", "re", "ve"].iter().any(|suffix| {
-        let len = suffix.len();
-        tail.len() >= len
-            && tail[..len]
-                .iter()
-                .zip(suffix.chars())
-                .all(|(have, want)| have.to_ascii_lowercase() == want)
-            && tail.get(len).is_none_or(|next| {
-                next.is_whitespace() || matches!(next, '.' | ',' | ';' | ':' | '!' | '?' | ')')
-            })
-    })
 }
 
 /// Replace a path adapter's error from a position-free value deserializer

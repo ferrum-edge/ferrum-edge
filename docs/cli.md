@@ -340,9 +340,7 @@ names, failure reasons, and allowed bounds, but withhold the configuration
 - When rendered, **each original cause** in both `run` and `validate` passes
   through the configured-URL and registered-secret scrubbers, then a
   quoted-span sanitizer: every double- or single-quoted span is withheld
-  (through the end of that cause if unterminated); backticks remain. An
-  apostrophe inside an English contraction or possessive (`operation's`,
-  `can't`) is text, not an opening quote. If
+  (through the end of that cause if unterminated); backticks remain. If
   credential scrubbing changes quote or escape syntax, that cause is withheld
   in full as `<redacted diagnostic>`.
 - Credentials in the exact configured primary/replica/failover database URLs,

@@ -8,16 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- **A refused data plane logs why** (#7575). When a CP refused a DP's
-  ConfigSync connection, the DP logged
-  `code: <redacted scalar>, message: <redacted scalar>`: tonic's status text
-  quotes the code's description, which diagnostic redaction withheld, and the
-  apostrophe in `operation's` opened a withheld span that swallowed the rest.
-  The DP now logs the gRPC code by name (`Unauthenticated`,
-  `PermissionDenied`, `FailedPrecondition`, ...) and the CP's message, still
-  withholding quoted configuration values. Diagnostic redaction no longer
-  treats an apostrophe in an English contraction or possessive as an opening
-  quote. A run with no mode now reports `FERRUM_MODE is not set` instead of
+- **A refused data plane logs why** (#7575). When a CP answered a DP's
+  ConfigSync connect or `Subscribe` with a gRPC status (other than the
+  build-mismatch and capacity refusals, which have their own log lines), the
+  DP logged `code: <redacted scalar>, message: <redacted scalar>` or a garbled
+  fragment: tonic's status text quotes the code's description, which
+  diagnostic redaction withheld. The DP now logs
+  `code: <gRPC code name>, reason: <reason>`, where the reason is the CP's
+  message when it is one of the CP's fixed, value-free refusals (for example
+  `Invalid token: authentication failed`), a fixed sentence for refusals that
+  name values (an unserved namespace, a non-matching `ns` claim), and
+  otherwise a class summary with the CP's message withheld. A run with no mode now reports `FERRUM_MODE is not set` instead of
   `Invalid FERRUM_MODE <redacted scalar>`, matching the README troubleshooting
   table. The CP namespace-tenancy guide now says the startup log prints the
   scope's shape and count, not the namespace names.
