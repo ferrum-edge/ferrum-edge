@@ -11,8 +11,12 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::time::Duration;
 use tokio::net::TcpStream;
 
-const VALID_QUERY: &str = "api%5Fkey=wrong&api_key=alpha%2Fbeta-0123456789&keep=1";
+const VALID_QUERY: &str = "api%5Fkey=alpha%2Fbeta-0123456789&keep=1";
 const INVALID_QUERY: &str = "api%5Fkey=wrong%2Fkey";
+/// The configured name occurs twice (once percent-encoded); one occurrence
+/// holds the valid key. A first-wins backend would read the other one, so the
+/// request is refused as ambiguous on every protocol.
+const REPEATED_QUERY: &str = "api%5Fkey=wrong&api_key=alpha%2Fbeta-0123456789&keep=1";
 
 #[ignore]
 #[tokio::test]
@@ -39,6 +43,22 @@ async fn key_auth_decodes_and_strips_query_credentials_on_h1_h2_h3() {
         StatusCode::UNAUTHORIZED
     );
 
+    for (protocol, (status, body)) in [
+        ("HTTP/1.1", http1_request(&harness, REPEATED_QUERY).await),
+        ("HTTP/2", h2_request(&harness, REPEATED_QUERY).await),
+        ("HTTP/3", h3_request(&harness, REPEATED_QUERY).await),
+    ] {
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{protocol} admitted a repeated API-key query parameter: {body}"
+        );
+        assert!(
+            body.contains("Ambiguous API key query parameter"),
+            "{protocol} refused a repeated API-key query parameter for another reason: {body}"
+        );
+    }
+
     let client = Http3Client::insecure().expect("h3 client");
     let grpc = h3_request_with_retry(
         &client,
@@ -64,7 +84,7 @@ fn assert_success_without_credentials(status: StatusCode, body: &str, protocol: 
     assert_eq!(status, StatusCode::OK, "{protocol} auth failed: {body}");
     assert_eq!(
         body, r#"{"echo":"/resource?keep=1"}"#,
-        "{protocol} forwarded a duplicate API-key query occurrence"
+        "{protocol} forwarded the API-key query credential"
     );
 }
 
