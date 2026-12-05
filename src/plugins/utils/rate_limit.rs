@@ -3666,11 +3666,16 @@ impl RateLimitAlgorithm for AiTokenRateAlgorithm {
                              estimate stays charged until the window TTL expires"
                         );
                     }
+                    // Report the refusal in whole tokens rounded UP: the
+                    // weighted usage is fractional, and truncating it would
+                    // advertise a `remaining` the budget cannot actually
+                    // admit (issue #7568).
+                    let refused_usage = (weighted.max(0.0).ceil() as u64).saturating_sub(tokens);
                     return Ok(RateLimitOutcome::deny()
                         .with_limit(limit)
                         .with_window(self.window_seconds)
-                        .with_usage(usage.saturating_sub(tokens))
-                        .with_remaining(limit.saturating_sub(usage.saturating_sub(tokens))));
+                        .with_usage(refused_usage)
+                        .with_remaining(limit.saturating_sub(refused_usage)));
                 }
                 Ok(RateLimitOutcome::allow()
                     .with_limit(limit)

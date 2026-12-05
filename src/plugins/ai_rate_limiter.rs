@@ -81,6 +81,18 @@ const EVICTION_CHECK_INTERVAL_REQUESTS: u64 = 1024;
 /// drop idle keys without waiting for the next cool-down window. Live
 /// budgets are never force-evicted.
 const EVICTION_COOLDOWN_SECS: u64 = 1;
+/// Shared marker set when any `ai_rate_limiter` instance refuses a request.
+/// The refusal carries that instance's own rate-limit headers, so during the
+/// rejection replay no instance republishes its staged telemetry over them
+/// (issue #7568).
+const LIMITER_REFUSAL_METADATA_KEY: &str = "ai_ratelimit_refused";
+
+fn mark_limiter_refusal(ctx: &mut RequestContext, rejection: PluginResult) -> PluginResult {
+    ctx.metadata
+        .insert(LIMITER_REFUSAL_METADATA_KEY.to_string(), "true".to_string());
+    rejection
+}
+
 const CAPACITY_REJECT_BODY: &str = r#"{"error":"AI token rate limit exceeded","details":"Rate-limit state capacity exceeded (max 100000 keys)"}"#;
 const UNKNOWN_MODEL_REJECT_BODY: &str = r#"{"error":"AI request model unavailable","details":"model_limits requires an uncompressed, parseable request body so the requested model's token budget can be enforced"}"#;
 
@@ -1640,7 +1652,7 @@ impl AiRateLimiter {
             let key = self.budget_key(ctx);
             let limit = self.effective_limit(ctx);
             if let Err(rejection) = self.admit(key, limit, 0).await {
-                return rejection;
+                return mark_limiter_refusal(ctx, rejection);
             }
         }
         ctx.metadata
@@ -1714,7 +1726,7 @@ impl AiRateLimiter {
         let limit = self.effective_limit(ctx);
         let outcome = match self.admit(key, limit, estimate).await {
             Ok(outcome) => outcome,
-            Err(rejection) => return rejection,
+            Err(rejection) => return mark_limiter_refusal(ctx, rejection),
         };
         ctx.metadata
             .insert(self.keys.ai_request.clone(), "true".to_string());
@@ -1798,7 +1810,7 @@ impl AiRateLimiter {
         let limit = self.effective_limit(ctx);
         let outcome = match self.admit(key, limit, estimate).await {
             Ok(outcome) => outcome,
-            Err(rejection) => return rejection,
+            Err(rejection) => return mark_limiter_refusal(ctx, rejection),
         };
         self.record_admission(ctx, &outcome, estimate);
         PluginResult::Continue
@@ -3586,7 +3598,7 @@ impl Plugin for AiRateLimiter {
         let limit = self.effective_limit(ctx);
         let outcome = match self.admit(key, limit, reserved_tokens).await {
             Ok(outcome) => outcome,
-            Err(rejection) => return rejection,
+            Err(rejection) => return mark_limiter_refusal(ctx, rejection),
         };
 
         // Record this request's `on_unmetered_response` classification:
@@ -3812,6 +3824,12 @@ impl Plugin for AiRateLimiter {
         }
 
         if !self.expose_headers {
+            return PluginResult::Continue;
+        }
+        // A limiter refusal already carries the refusing instance's headers;
+        // replaying any instance's staged telemetry would overwrite them with
+        // another budget's values.
+        if in_rejection_context && ctx.metadata.contains_key(LIMITER_REFUSAL_METADATA_KEY) {
             return PluginResult::Continue;
         }
 

@@ -10825,3 +10825,49 @@ async fn a_final_model_refusal_keeps_its_own_headers_through_rejection_replay() 
     );
     assert_eq!(response_headers.get("retry-after").unwrap(), "60");
 }
+
+/// Issue #7568: with two limiters on one route, the rejection replay must not
+/// let the instance that admitted the request overwrite the refusing
+/// instance's headers with its own, broader budget.
+#[tokio::test]
+async fn a_second_limiters_refusal_keeps_its_headers_through_rejection_replay() {
+    let broad = AiRateLimiter::new(
+        &json!({"token_limit": 100_000, "window_seconds": 120, "limit_by": "ip", "expose_headers": true}),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    let tight = AiRateLimiter::new(
+        &json!({"token_limit": 100, "window_seconds": 60, "limit_by": "ip", "expose_headers": true}),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+
+    let mut ctx = ai_request_ctx(4000, "hi");
+    assert_continue(broad.before_proxy(&mut ctx, &mut json_headers()).await);
+    let mut response_headers = match tight.before_proxy(&mut ctx, &mut json_headers()).await {
+        PluginResult::Reject {
+            status_code,
+            headers,
+            body,
+        } => {
+            assert_eq!(status_code, 400, "{body}");
+            headers
+        }
+        other => panic!("expected a 400, got {other:?}"),
+    };
+    ctx.metadata
+        .insert("ferrum:rejection_response".to_string(), "true".to_string());
+    for limiter in [&broad, &tight] {
+        assert_continue(
+            limiter
+                .after_proxy(&mut ctx, 400, &mut response_headers)
+                .await,
+        );
+    }
+    assert_eq!(response_headers.get("x-ai-ratelimit-limit").unwrap(), "100");
+    assert_eq!(response_headers.get("x-ai-ratelimit-window").unwrap(), "60");
+    assert!(!response_headers.contains_key("x-ai-ratelimit-remaining"));
+    assert!(!response_headers.contains_key("x-ai-ratelimit-usage"));
+    // The admitting limiter still released its reservation.
+    assert_eq!(observed_usage(&broad).await, 0);
+}
