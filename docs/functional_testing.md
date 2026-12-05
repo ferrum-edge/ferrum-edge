@@ -315,12 +315,13 @@ curl -X POST http://localhost:9000/proxies \
   }'
 ```
 
-4. Start DP in another terminal (the DP automatically generates short-lived JWTs from the shared secret):
+4. Start DP in another terminal (the DP automatically generates short-lived JWTs from the shared secret; its read-only Admin API uses port 9001 so it does not collide with the CP's 9000):
 ```bash
 FERRUM_MODE=dp \
 FERRUM_DP_CP_GRPC_URLS=http://127.0.0.1:50051 \
 FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret \
 FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret \
+FERRUM_ADMIN_HTTP_PORT=9001 \
 FERRUM_PROXY_HTTP_PORT=8000 \
 FERRUM_LOG_LEVEL=debug \
 cargo run --bin ferrum-edge -- run

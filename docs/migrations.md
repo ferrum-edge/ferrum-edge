@@ -472,10 +472,11 @@ FERRUM_MODE=migrate \
   ferrum-edge run
 ```
 
-A SQLite URL without `?mode=rwc` opens the file read-write but never creates it,
-so on a new path every command fails with
-`(code: 14) unable to open database file`. Keep `?mode=rwc` on `up` (and on any
-`database` or `cp` instance) that should create the file.
+A plain SQLite file URL with no `mode` query parameter (`sqlite://ferrum.db`)
+opens the file read-write but never creates it, so on a new path every command
+fails with `(code: 14) unable to open database file`. Add the `mode=rwc` query
+parameter on `up` (and on any `database` or `cp` instance) that should create
+the file.
 
 ### Check Migration Status
 
