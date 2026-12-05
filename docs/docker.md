@@ -147,10 +147,11 @@ docker run -d \
 > `FERRUM_ADMIN_ALLOWED_CIDRS`. Use a 32+ character `FERRUM_ADMIN_JWT_SECRET`.
 > When you set `FERRUM_ADMIN_ALLOWED_CIDRS`, include loopback in it
 > (`127.0.0.1/32` for a `0.0.0.0` bind, `::1/128` for a `::` bind) or the
-> built-in health check fails; see [Health Check](#health-check). An allowlist
-> that covers a whole address family (`0.0.0.0/0`, `::/0`,
-> `0.0.0.0/1,128.0.0.0/1`) restricts nothing, so `database`/`cp` modes refuse
-> it like no allowlist.
+> built-in health check fails; see [Health Check](#health-check). For the
+> `database`/`cp` plaintext-admin startup check, an allowlist that covers a
+> whole address family (`0.0.0.0/0`, `::/0`, `0.0.0.0/1,128.0.0.0/1`) does not
+> count: a non-loopback plaintext listener with one is refused as if no
+> allowlist were set, unless `FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true`.
 
 ### Port Mappings
 
@@ -229,7 +230,7 @@ docker ps
 curl -f http://localhost:9000/health
 ```
 
-With a wildcard admin bind, `ferrum-edge health` connects to loopback: `127.0.0.1` for `FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0`, `::1` for `::`. `FERRUM_ADMIN_ALLOWED_CIDRS` is enforced on every admin connection, loopback included, so an allowlist that omits that address resets the health check and the container stays `unhealthy` (and anything gated on it, such as `depends_on: condition: service_healthy`, never starts) even though the gateway is serving. Add the loopback address to the list, for example:
+With a wildcard admin bind, `ferrum-edge health` connects to loopback: `127.0.0.1` for `FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0` (or `::ffff:0.0.0.0`), `::1` for `::`. With a specific bind address it connects to, and from, that address. `FERRUM_ADMIN_ALLOWED_CIDRS` is enforced on every admin connection, loopback included, so an allowlist that omits that address resets the health check and the container stays `unhealthy` (and anything gated on it, such as `depends_on: condition: service_healthy`, never starts) even though the gateway is serving. Add the loopback address to the list, for example:
 
 ```bash
 -e FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0 \

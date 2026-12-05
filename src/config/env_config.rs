@@ -4383,6 +4383,17 @@ pub struct EnvConfig {
     pub so_busy_poll_us: u32,
 }
 
+/// A local `ferrum-edge health` probe the admin allowlist would refuse; see
+/// [`EnvConfig::admin_allowlist_refused_health_probe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefusedHealthProbe {
+    /// Address the probe connects from, as the allowlist matches it.
+    pub source: std::net::IpAddr,
+    /// Whether the bind is a wildcard, so `source` is a loopback address the
+    /// CLI chose rather than the configured bind address itself.
+    pub wildcard_bind: bool,
+}
+
 /// Network-exposure classification of the gateway's **plaintext** admin HTTP
 /// listener (`FERRUM_ADMIN_HTTP_PORT`).
 ///
@@ -6718,45 +6729,116 @@ impl EnvConfig {
     /// clause the startup refusal and warnings print after the bind address.
     ///
     /// An unset allowlist and a catch-all one ([`Self::admin_http_exposure`]
-    /// treats a list that admits every address of a family, such as
-    /// `0.0.0.0/0`, `::/0`, or `0.0.0.0/1,128.0.0.0/1`, as no restriction) need
-    /// different remedies, so the message must not claim "no allowlist" to an
-    /// operator who did set one (issue #7576).
+    /// treats a list that admits every address of either family, such as
+    /// `0.0.0.0/0`, `::/0`, or `0.0.0.0/1,128.0.0.0/1`, as no restriction,
+    /// whatever the listener's own family) need different remedies, so the
+    /// message must not claim "no allowlist" to an operator who did set one
+    /// (issue #7576).
     pub fn admin_allowlist_gap_clause(&self) -> &'static str {
         if self.admin_allowed_cidrs.trim().is_empty() {
             "with no FERRUM_ADMIN_ALLOWED_CIDRS allowlist"
         } else {
             "with a FERRUM_ADMIN_ALLOWED_CIDRS allowlist that covers an entire address family \
-             (for example 0.0.0.0/0, ::/0, or 0.0.0.0/1,128.0.0.0/1), so it restricts no caller"
+             (for example 0.0.0.0/0, ::/0, or 0.0.0.0/1,128.0.0.0/1), which does not count as \
+             a restriction"
         }
     }
 
-    /// Loopback address that `ferrum-edge health` cannot reach because
-    /// `FERRUM_ADMIN_ALLOWED_CIDRS` does not admit it.
+    /// The source address a local `ferrum-edge health` run (the official
+    /// image's `HEALTHCHECK` and the documented exec probes) connects from
+    /// with no `--host`, as `FERRUM_ADMIN_ALLOWED_CIDRS` sees it.
     ///
-    /// With a wildcard admin bind (`0.0.0.0` or `::`), `ferrum-edge health` —
-    /// the official image's `HEALTHCHECK` and the documented exec probe —
-    /// connects to `127.0.0.1` or `::1` respectively. The allowlist is enforced
-    /// at TCP accept for every source, loopback included, so an allowlist that
-    /// omits that address resets the probe and the container never turns
-    /// healthy while the gateway serves normally (issue #7576). Returns `None`
-    /// when no allowlist is set, the bind is not a wildcard, the list does not
-    /// parse (startup validation reports that), or it admits the probe.
-    pub fn admin_allowlist_refuses_local_health_probe(&self) -> Option<std::net::IpAddr> {
-        if self.admin_allowed_cidrs.trim().is_empty() {
+    /// The CLI targets `127.0.0.1` for an IPv4 wildcard bind (`0.0.0.0`, or
+    /// its IPv4-mapped spelling `::ffff:0.0.0.0`), `::1` for `::`, and the bind
+    /// address itself otherwise; a local connection to an interface address
+    /// originates from that address. IPv4-mapped addresses are reported as
+    /// IPv4, which is how the allowlist matches them. `None` when the bind does
+    /// not parse (startup validation reports that).
+    pub fn admin_local_health_probe_source(&self) -> Option<std::net::IpAddr> {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let bind = match self.admin_bind_address.trim().parse::<IpAddr>().ok()? {
+            IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => IpAddr::V6(ip),
+            },
+            ip => ip,
+        };
+        Some(match bind {
+            IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+            ip => ip,
+        })
+    }
+
+    /// Whether this mode runs the admin listener a local `ferrum-edge health`
+    /// probe would connect to: plaintext when `FERRUM_ADMIN_HTTP_PORT` is
+    /// nonzero, otherwise HTTPS when it is enabled (the CLI switches to TLS
+    /// when plaintext is disabled). Node-agent admin is opt-in.
+    fn admin_health_probe_listener_active(&self) -> bool {
+        let serves_admin = match self.mode {
+            OperatingMode::Database
+            | OperatingMode::File
+            | OperatingMode::ControlPlane
+            | OperatingMode::DataPlane
+            | OperatingMode::Mesh => true,
+            OperatingMode::NodeAgent => self.node_agent_admin_enabled,
+            _ => false,
+        };
+        serves_admin && (self.admin_http_port != 0 || self.admin_https_listener_enabled())
+    }
+
+    /// A local `ferrum-edge health` probe that `FERRUM_ADMIN_ALLOWED_CIDRS`
+    /// will refuse, so the container `HEALTHCHECK` and exec probes fail while
+    /// the gateway serves normally (issue #7576).
+    ///
+    /// The allowlist is enforced at TCP accept for every source, loopback
+    /// included. Returns `None` when no allowlist is set, the list does not
+    /// parse (startup validation reports that), no admin listener the probe
+    /// would use is active, or the list admits the probe's source address
+    /// ([`Self::admin_local_health_probe_source`]).
+    pub fn admin_allowlist_refused_health_probe(&self) -> Option<RefusedHealthProbe> {
+        if self.admin_allowed_cidrs.trim().is_empty() || !self.admin_health_probe_listener_active()
+        {
             return None;
         }
-        let probe: std::net::IpAddr = match self.admin_bind_address.parse::<std::net::IpAddr>() {
-            Ok(std::net::IpAddr::V4(ip)) if ip.is_unspecified() => {
-                std::net::Ipv4Addr::LOCALHOST.into()
-            }
-            Ok(std::net::IpAddr::V6(ip)) if ip.is_unspecified() => {
-                std::net::Ipv6Addr::LOCALHOST.into()
-            }
-            _ => return None,
-        };
+        let source = self.admin_local_health_probe_source()?;
         let allowlist = crate::util::cidr::CidrSet::parse_strict(&self.admin_allowed_cidrs).ok()?;
-        (!allowlist.contains(&probe)).then_some(probe)
+        if allowlist.contains(&source) {
+            return None;
+        }
+        let wildcard_bind = self
+            .admin_bind_address
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| match ip {
+                std::net::IpAddr::V4(v4) => v4.is_unspecified(),
+                std::net::IpAddr::V6(v6) => {
+                    v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
+                }
+            });
+        Some(RefusedHealthProbe {
+            source,
+            wildcard_bind,
+        })
+    }
+
+    /// Allowlist advice for the local health probe, for the startup refusal.
+    /// A wildcard bind is probed over loopback; a specific bind is probed at,
+    /// and so from, that address, which this message does not echo because
+    /// it is a configuration value.
+    fn admin_allowlist_health_probe_hint(&self) -> &'static str {
+        match self.admin_local_health_probe_source() {
+            Some(ip) if ip.is_loopback() && ip.is_ipv4() => {
+                "include 127.0.0.1/32 so a local `ferrum-edge health` still connects"
+            }
+            Some(ip) if ip.is_loopback() => {
+                "include ::1/128 so a local `ferrum-edge health` still connects"
+            }
+            _ => {
+                "include the admin bind address itself so a local `ferrum-edge health` still \
+                 connects"
+            }
+        }
     }
 
     /// Hard-fail guard for the admin API. Returns `Some(error)` when a
@@ -6794,17 +6876,17 @@ impl EnvConfig {
              reachable beyond this host, {gap}. The \
              admin API (read endpoints still serve sensitive management-plane data, e.g. \
              unredacted backups) and any operator bearer tokens would be served in cleartext to \
-             every host that can route to it (a private/VPC interface IP is still LAN-reachable). \
+             the hosts that can route to it (a private/VPC interface IP is still LAN-reachable). \
              Choose one: \
              (1) bind admin to loopback — FERRUM_ADMIN_BIND_ADDRESS=127.0.0.1; \
              (2) restrict callers — FERRUM_ADMIN_ALLOWED_CIDRS=<cidr-list> that does not \
-             cover a whole address family (include 127.0.0.1/32, or ::1/128 for a :: bind, so \
-             `ferrum-edge health` still connects); \
+             cover a whole address family ({probe_hint}); \
              (3) serve admin over TLS and disable plaintext — set FERRUM_ADMIN_TLS_CERT_PATH \
              and FERRUM_ADMIN_TLS_KEY_PATH, then FERRUM_ADMIN_HTTP_PORT=0; \
              or (4) for local development only — FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true.",
             mode = self.mode,
             gap = self.admin_allowlist_gap_clause(),
+            probe_hint = self.admin_allowlist_health_probe_hint(),
             port = crate::startup::quoted_config_value(
                 "FERRUM_ADMIN_HTTP_PORT",
                 &self.admin_http_port.to_string()

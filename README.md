@@ -165,9 +165,11 @@ docker run -d --name ferrum-edge \
 > `FERRUM_ADMIN_HTTP_PORT=0` to disable plaintext) and/or set
 > `FERRUM_ADMIN_ALLOWED_CIDRS`; or (b) for throwaway local testing only, set
 > `FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true` and publish `127.0.0.1:9000:9000`.
-> An allowlist must name real source ranges: one that covers a whole address
-> family (`0.0.0.0/0`, `::/0`, or a union such as `0.0.0.0/1,128.0.0.0/1`)
-> restricts nothing and is refused like no allowlist. **Include loopback in the
+> For that `database`/`cp` startup check, an allowlist that covers a whole
+> address family (`0.0.0.0/0`, `::/0`, or a union such as
+> `0.0.0.0/1,128.0.0.0/1`) does not count, so a non-loopback plaintext admin
+> listener with one is refused as if no allowlist were set (unless
+> `FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true`). **Include loopback in the
 > allowlist** (`127.0.0.1/32` with a `0.0.0.0` bind, `::1/128` with a `::`
 > bind): the image's built-in `HEALTHCHECK` runs `ferrum-edge health`, which
 > connects from loopback, and the allowlist is enforced on every connection, so

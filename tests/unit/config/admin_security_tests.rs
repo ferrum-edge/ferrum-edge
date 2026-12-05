@@ -467,49 +467,163 @@ fn test_unrestricted_refusal_names_the_actual_allowlist_gap() {
             "{cidrs}: a set allowlist must not be reported as missing: {err}"
         );
         assert!(
-            err.contains("covers an entire address family"),
+            err.contains("covers an entire address family")
+                && err.contains("does not count as a restriction"),
             "{cidrs}: refusal must say the allowlist is too broad: {err}"
         );
     }
 }
 
 #[test]
-fn test_allowlist_without_loopback_is_flagged_for_local_health_probe() {
-    // Issue #7576: with a wildcard bind, `ferrum-edge health` (the image
-    // HEALTHCHECK) connects from loopback, which the allowlist must admit.
-    let cases: [(&str, &str, Option<&str>); 9] = [
+fn test_allowlist_without_probe_source_is_flagged_for_local_health_probe() {
+    // Issue #7576: `ferrum-edge health` (the image HEALTHCHECK) connects from
+    // loopback for a wildcard bind and from the bind address otherwise; the
+    // allowlist must admit that source.
+    // (bind, allowlist, expected (probe source, wildcard bind))
+    type Case = (&'static str, &'static str, Option<(&'static str, bool)>);
+    let cases: [Case; 14] = [
         // Private ranges only: the IPv4 probe is refused.
         (
             "0.0.0.0",
             "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
-            Some("127.0.0.1"),
+            Some(("127.0.0.1", true)),
         ),
         ("0.0.0.0", "10.0.0.0/8,127.0.0.1/32", None),
         ("0.0.0.0", "10.0.0.0/8,127.0.0.0/8", None),
         // IPv6 wildcard: the CLI probes ::1.
-        ("::", "10.0.0.0/8,127.0.0.1/32", Some("::1")),
+        ("::", "10.0.0.0/8,127.0.0.1/32", Some(("::1", true))),
         ("::", "fd00::/8,::1/128", None),
-        // No allowlist, or a non-wildcard bind: nothing to flag here.
-        ("0.0.0.0", "", None),
+        // IPv4-mapped wildcard: the probe arrives from 127.0.0.1.
+        ("::ffff:0.0.0.0", "10.0.0.0/8", Some(("127.0.0.1", true))),
+        ("::ffff:0.0.0.0", "10.0.0.0/8,127.0.0.1/32", None),
+        // A specific bind is probed at, and from, that address.
+        (
+            "10.0.0.5",
+            "10.1.0.0/16,127.0.0.1/32",
+            Some(("10.0.0.5", false)),
+        ),
         ("10.0.0.5", "10.0.0.0/8", None),
-        ("127.0.0.1", "10.0.0.0/8", None),
-        // An invalid list is reported by validation, not here.
+        ("127.0.0.1", "10.0.0.0/8", Some(("127.0.0.1", false))),
+        ("::ffff:10.0.0.5", "10.0.0.0/8", None),
+        // No allowlist: nothing is filtered.
+        ("0.0.0.0", "", None),
+        // An invalid list or bind is reported by validation, not here.
         ("0.0.0.0", "not-a-cidr", None),
+        ("not-an-ip", "10.0.0.0/8", None),
     ];
     for (bind, cidrs, expected) in cases {
         let config = EnvConfig {
+            mode: OperatingMode::Database,
             admin_bind_address: bind.to_string(),
             admin_allowed_cidrs: cidrs.to_string(),
             ..Default::default()
         };
         assert_eq!(
             config
-                .admin_allowlist_refuses_local_health_probe()
-                .map(|ip| ip.to_string()),
-            expected.map(str::to_string),
+                .admin_allowlist_refused_health_probe()
+                .map(|probe| (probe.source.to_string(), probe.wildcard_bind)),
+            expected.map(|(source, wildcard)| (source.to_string(), wildcard)),
             "bind={bind} cidrs={cidrs}"
         );
     }
+}
+
+#[test]
+fn test_health_probe_warning_follows_the_listener_the_probe_uses() {
+    // Issue #7576: warn only when the admin listener `ferrum-edge health`
+    // would connect to is actually served.
+    let base = || EnvConfig {
+        mode: OperatingMode::Database,
+        admin_bind_address: "0.0.0.0".to_string(),
+        admin_allowed_cidrs: "10.0.0.0/8".to_string(),
+        ..Default::default()
+    };
+    let flagged = |config: &EnvConfig| config.admin_allowlist_refused_health_probe().is_some();
+
+    for mode in [
+        OperatingMode::Database,
+        OperatingMode::File,
+        OperatingMode::ControlPlane,
+        OperatingMode::DataPlane,
+        OperatingMode::Mesh,
+    ] {
+        let config = EnvConfig {
+            mode: mode.clone(),
+            ..base()
+        };
+        assert!(flagged(&config), "{mode:?} serves plaintext admin");
+    }
+    // Modes without an admin listener.
+    for mode in [OperatingMode::Injector, OperatingMode::Migrate] {
+        let config = EnvConfig {
+            mode: mode.clone(),
+            ..base()
+        };
+        assert!(!flagged(&config), "{mode:?}");
+    }
+    // Node-agent admin is opt-in.
+    let node_agent = EnvConfig {
+        mode: OperatingMode::NodeAgent,
+        ..base()
+    };
+    assert!(!flagged(&node_agent), "node-agent admin disabled");
+    assert!(
+        flagged(&EnvConfig {
+            node_agent_admin_enabled: true,
+            ..node_agent
+        }),
+        "node-agent admin enabled"
+    );
+
+    // Plaintext disabled and no HTTPS listener: the probe has nothing to
+    // reach, so adding a CIDR would not help.
+    let disabled = EnvConfig {
+        admin_http_port: 0,
+        ..base()
+    };
+    assert!(!flagged(&disabled), "both admin listeners disabled");
+    assert!(
+        !flagged(&EnvConfig {
+            admin_https_port: 0,
+            admin_tls_cert_path: Some("/tls/admin.crt".to_string()),
+            admin_tls_key_path: Some("/tls/admin.key".to_string()),
+            ..disabled.clone()
+        }),
+        "HTTPS port 0 disables the TLS listener"
+    );
+    // TLS-only admin: the CLI probes the HTTPS listener, still filtered.
+    assert!(
+        flagged(&EnvConfig {
+            admin_tls_cert_path: Some("/tls/admin.crt".to_string()),
+            admin_tls_key_path: Some("/tls/admin.key".to_string()),
+            ..disabled
+        }),
+        "TLS-only admin listener"
+    );
+}
+
+#[test]
+fn test_refusal_loopback_advice_matches_the_bind() {
+    // Issue #7576 review: loopback advice applies to wildcard binds only; a
+    // specific bind is probed from its own address.
+    let refusal = |bind: &str| {
+        EnvConfig {
+            mode: OperatingMode::Database,
+            admin_bind_address: bind.to_string(),
+            ..Default::default()
+        }
+        .admin_insecure_plaintext_startup_error()
+        .unwrap()
+    };
+    assert!(refusal("0.0.0.0").contains("include 127.0.0.1/32"));
+    assert!(refusal("::ffff:0.0.0.0").contains("include 127.0.0.1/32"));
+    assert!(refusal("::").contains("include ::1/128"));
+    let specific = refusal("10.0.0.5");
+    assert!(
+        specific.contains("include the admin bind address itself")
+            && !specific.contains("127.0.0.1/32"),
+        "{specific}"
+    );
 }
 
 #[test]
