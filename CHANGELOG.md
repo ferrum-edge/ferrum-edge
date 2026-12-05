@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are now joined with exactly one `/`, so the backend receives `/base/x`. A
   fully stripped request still forwards `/base/` as written. See
   [docs/routing.md](docs/routing.md#joining-backend_path-and-the-forwarded-path).
+  Upgrade note: `ai_semantic_cache` keys do not include the backend path, so
+  entries stored in Redis before the upgrade for such a proxy were answered
+  by `/base//x` and can still be served for the same request until
+  `ttl_seconds` expires. If your backend answers `/base//x` and `/base/x`
+  differently, rotate `redis_key_prefix` when upgrading. When a
+  route-sensitive plugin has authorized the first target's path, a retry to a
+  target whose `path` differs only by a trailing slash (`/pkg.Service` and
+  `/pkg.Service/`) now assembles the same path and is no longer refused.
 
 ## [1.0.1] - 2026-12-04
 

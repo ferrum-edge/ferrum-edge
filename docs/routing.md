@@ -280,9 +280,10 @@ The backend path is the base path (the selected target's `path`, else the proxy'
 | `/base` | _(empty, fully stripped)_ | `/base` |
 
 A trailing `/` on the base path and the leading `/` of the forwarded path collapse to one, so
-the gateway never sends the `//` empty segment it refuses from clients (see
+the join itself never creates the `//` empty segment the gateway refuses from clients (see
 [request_path_canonicalization.md](request_path_canonicalization.md)). Only that one join
-separator is collapsed; any `//` written inside the base path itself is sent as written.
+separator is collapsed; any `//` written in the base path itself, including at its end, is
+sent as written.
 
 ### Path Stripping with Regex Routes
 

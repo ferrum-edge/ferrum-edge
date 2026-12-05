@@ -529,6 +529,29 @@ fn test_backend_path_policy_pins_target_path_across_retries() {
         &relative_prefix,
         &proxy_fallback
     ));
+
+    // Issue #7567: a target path that differs only by a trailing slash joins
+    // a method remainder to the same authorized path, so the retry is kept...
+    let trailing_slash = retry_target("seventh.example.com", Some("/pkg.Service/"));
+    assert!(retry_target_preserves_backend_path(
+        true,
+        &proxy,
+        incoming,
+        strip_len,
+        &initial,
+        &trailing_slash
+    ));
+    // ...but with nothing left to forward the two bases stay distinct paths
+    // (`/pkg.Service` vs `/pkg.Service/`), so the retry is still refused.
+    let exact = "/api/v1";
+    assert!(!retry_target_preserves_backend_path(
+        true,
+        &proxy,
+        exact,
+        exact.len(),
+        &initial,
+        &trailing_slash
+    ));
 }
 
 #[test]
