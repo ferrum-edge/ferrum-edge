@@ -4,7 +4,8 @@ use clap::Parser;
 use ferrum_edge::cli::{
     AmbientUdpPreflightArgs, Cli, Command, HealthArgs, ReloadArgs, RunArgs, ValidateArgs,
     VersionArgs, execute_health, gateway_pids_from_pgrep_output, gateway_pids_from_procfs,
-    resolve_settings_path, resolve_spec_path, select_gateway_pid,
+    procfs_cmdline_is_gateway_candidate, resolve_settings_path, resolve_spec_path,
+    select_gateway_pid,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -318,6 +319,9 @@ fn test_gateway_pids_from_procfs_skips_concurrent_cli_invocations() {
         ("32", "validate"),
         ("33", "reload"),
         ("34", "ambient-udp-preflight"),
+        ("35", "help"),
+        ("36", "--help"),
+        ("37", "--version"),
     ] {
         write_fake_proc_entry(root.path(), pid, "ferrum-edge\n");
         write_fake_cmdline(root.path(), pid, &["/app/ferrum-edge", sub, "--live"]);
@@ -350,6 +354,35 @@ fn test_gateway_pids_from_procfs_skips_exited_processes() {
     let pids = gateway_pids_from_procfs(root.path()).unwrap();
     assert_eq!(pids, vec![1]);
     assert_eq!(select_gateway_pid(pids, 60).unwrap(), 1);
+}
+
+#[test]
+fn test_procfs_cmdline_read_errors_classify_exited_processes() {
+    // ENOENT: reaped before `cmdline` was opened. ESRCH: reaped after it was
+    // opened but before it was read. Both are gone, never candidates.
+    let not_found: std::io::Result<Vec<u8>> =
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    assert!(!procfs_cmdline_is_gateway_candidate(&not_found));
+    #[cfg(unix)]
+    {
+        let esrch: std::io::Result<Vec<u8>> = Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+        assert!(!procfs_cmdline_is_gateway_candidate(&esrch));
+    }
+    // Any other read failure keeps the process.
+    let denied: std::io::Result<Vec<u8>> =
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    assert!(procfs_cmdline_is_gateway_candidate(&denied));
+    // Zombie: empty cmdline.
+    assert!(!procfs_cmdline_is_gateway_candidate(&Ok(Vec::new())));
+    assert!(procfs_cmdline_is_gateway_candidate(&Ok(
+        b"/app/ferrum-edge\0run\0".to_vec()
+    )));
+    assert!(procfs_cmdline_is_gateway_candidate(&Ok(
+        b"/app/ferrum-edge\0".to_vec()
+    )));
+    assert!(!procfs_cmdline_is_gateway_candidate(&Ok(
+        b"/app/ferrum-edge\0help\0".to_vec()
+    )));
 }
 
 #[cfg(unix)]

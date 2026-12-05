@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and falls back to `pgrep -x ferrum-edge` only where `/proc` cannot be listed
   (macOS and other Unix platforms keep using `pgrep`). If neither is available
   the error now suggests `--pid` (the gateway is PID 1 in the official image
-  started with its default entrypoint)
+  started with its default entrypoint and no init wrapper such as
+  `docker run --init`)
   or `docker kill -s HUP <container>`.
 
 ## [1.0.1] - 2026-12-04

@@ -396,7 +396,7 @@ ferrum-edge reload
 # Explicit PID
 ferrum-edge reload --pid 42195
 
-# Inside the official container image (started with its default entrypoint, the gateway is PID 1)
+# Inside the official container image (default entrypoint, no `docker run --init`: the gateway is PID 1)
 docker exec <container> ferrum-edge reload
 # Equivalent without the CLI
 docker kill -s HUP <container>
@@ -404,7 +404,7 @@ docker kill -s HUP <container>
 
 ### PID Auto-Detection
 
-When `--pid` is omitted, the CLI finds processes named exactly `ferrum-edge`. On Linux it reads `/proc/<pid>/comm` directly, so auto-detection works in the distroless official images, which ship no `pgrep`; on other Unix platforms (and on Linux if `/proc` cannot be listed) it runs `pgrep -x ferrum-edge`. It then excludes its own PID, and on Linux any `ferrum-edge` process running a non-serving subcommand (`health`, `version`, `validate`, `reload`, `ambient-udp-preflight`, for example the image's own `HEALTHCHECK`), before selecting a target. A single other `ferrum-edge` process is reloaded automatically. If none remain after excluding self, it reports that no gateway was found. If multiple other instances remain, it reports their PIDs and asks you to specify one with `--pid`. Explicit `--pid` bypasses auto-detection entirely. There is no PID file. If auto-detection cannot run at all (no readable `/proc` and no `pgrep`), or `pgrep` itself fails, the error says so and suggests `--pid`; in the official container image started with its default entrypoint the gateway is PID 1 (with `docker run --init`, Docker's init process is PID 1 instead, so use auto-detection or `docker kill -s HUP`). A zombie `ferrum-edge` process (exited but not yet reaped) is never a candidate.
+When `--pid` is omitted, the CLI finds processes named exactly `ferrum-edge`. On Linux it reads `/proc/<pid>/comm` directly, so auto-detection works in the distroless official images, which ship no `pgrep`; on other Unix platforms (and on Linux if `/proc` cannot be listed) it runs `pgrep -x ferrum-edge`. It then excludes its own PID, and on Linux any `ferrum-edge` process running a non-serving subcommand or help/version flag (`health`, `version`, `validate`, `reload`, `ambient-udp-preflight`, `help`, `--help`, `--version`, for example the image's own `HEALTHCHECK`), before selecting a target. A single other `ferrum-edge` process is reloaded automatically. If none remain after excluding self, it reports that no gateway was found. If multiple other instances remain, it reports their PIDs and asks you to specify one with `--pid`. Explicit `--pid` bypasses auto-detection entirely. There is no PID file. If auto-detection cannot run at all (no readable `/proc` and no `pgrep`), or `pgrep` itself fails, the error says so and suggests `--pid`; in the official container image started with its default entrypoint the gateway is PID 1 (with `docker run --init`, Docker's init process is PID 1 instead, so use auto-detection or `docker kill -s HUP`). A `ferrum-edge` process that has exited, including a zombie not yet reaped, is never a candidate.
 
 `--pid 0` is rejected before signalling: POSIX `kill` would treat `0` as this process group, not a gateway. The CLI also refuses to signal its own PID. Other explicit PIDs are passed to `kill(SIGHUP)` without a prior identity probe (PID reuse would make that check racy).
 
