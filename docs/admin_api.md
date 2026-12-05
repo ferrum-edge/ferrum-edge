@@ -322,11 +322,20 @@ characters; a shorter key is rejected with `400`.
 
 Do not spell the credential type like the plugin. Any other path-safe map key,
 including `key_auth`, is accepted (`201`) and stored as a custom credential
-type: ordinary responses omit it (the create response shows
-`"credentials": {}`), only `GET /backup` returns it, and no built-in auth plugin
-reads it, so the `key_auth` plugin answers `401` for that key. If the create
-response does not list the type you sent, re-send it under the built-in name and
-remove the custom type with `DELETE /consumers/{id}/credentials/{cred_type}`.
+type. Ordinary Consumer responses omit custom types (a create that sends only
+`key_auth` returns `"credentials": {}`); only the admin-role reads
+`GET /backup` and `GET /consumers/{id}/verification` return them. No built-in
+auth plugin reads a custom type, so the `key_auth` plugin answers `401` for that
+key unless the same key is also stored under `keyauth`. If the create response
+does not list a type you sent, fix the typo in two steps:
+
+1. Store the key under `keyauth`. `PUT /consumers/{id}/credentials/keyauth`
+   replaces the whole `keyauth` array, so if the consumer already has active
+   `keyauth` keys, either include every key to keep in the `PUT` array or
+   append with `POST /consumers/{id}/credentials/keyauth` (within
+   `FERRUM_MAX_CREDENTIALS_PER_TYPE`).
+2. After that write succeeds, remove the custom type with
+   `DELETE /consumers/{id}/credentials/key_auth`.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" \
@@ -374,7 +383,7 @@ A later proxy create may set `upstream_id` instead of `backend_host` /
 | --- | --- | --- |
 | Proxy `"auth_mode": "none"` | unknown variant | `"single"` or `"multi"` only (default `"single"`). No auth plugin is attached until you create a plugin config — that is not an `auth_mode` value. |
 | Plugin config `"name": "key_auth"` | unknown field | `"plugin_name"` (e.g. `"key_auth"`, `"stdout_logging"`) plus `"scope"` (`"global"`, `"proxy"`, or `"proxy_group"`). `"name"` is a friendly label on proxies and upstreams, not on plugin configs. |
-| Consumer `"credentials": {"key_auth": ...}` | not rejected: `201`, stored as a hidden custom type that no auth plugin reads (the response shows no credential) | `"keyauth"` (also `"basicauth"`, `"jwt"`, `"hmac_auth"`, `"mtls_auth"`). Each value is a rotation **array** of objects: `"keyauth": [{"key": "..."}]`. The plugin type remains `"key_auth"`. |
+| Consumer `"credentials": {"key_auth": ...}` | not rejected: `201`, stored as a custom type that no built-in auth plugin reads; ordinary responses omit it (see [`POST /consumers`](#post-consumers) to fix it) | `"keyauth"` (also `"basicauth"`, `"jwt"`, `"hmac_auth"`, `"mtls_auth"`). Each value is a rotation **array** of objects: `"keyauth": [{"key": "..."}]`. The plugin type remains `"key_auth"`. |
 | `"backend_scheme": "ws"` / `"grpc"` / `"none"`, or omitted plaintext | unknown variant, or HTTPS dial of HTTP | `"http"`, `"https"`, `"tcp"`, `"tcps"`, `"udp"`, or `"dtls"`. HTTP-family default is `"https"`; plaintext backends must send `"http"`. gRPC and WebSocket are detected per request, not pinned as a scheme. |
 | `"namespace": "prod"` in the JSON body | silently ignored | `X-Ferrum-Namespace: prod` (pattern `^[a-zA-Z0-9][a-zA-Z0-9._-]*$`, max 254). Body `namespace` is read-only. |
 

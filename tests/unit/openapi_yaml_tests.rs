@@ -15256,6 +15256,28 @@ fn plugin_named_credential_type_is_documented_as_accepted_custom_type() {
         ),
         "docs/admin_api.md must explain that `key_auth` is stored as a hidden custom type"
     );
+    // The typo fix must warn that PUT replaces the whole `keyauth` array and
+    // must delete the custom type only after the canonical write.
+    let put_warning =
+        "`PUT /consumers/{id}/credentials/keyauth` replaces the whole `keyauth` array";
+    let delete_after = "After that write succeeds, remove the custom type with \
+                        `DELETE /consumers/{id}/credentials/key_auth`";
+    assert!(
+        admin_docs.contains(put_warning) && admin_docs.contains(delete_after),
+        "docs/admin_api.md must give the safe `key_auth` -> `keyauth` repair order"
+    );
+
+    // The Common rejections row for `key_auth` must state the acceptance
+    // outcome in its outcome cell, not a rejection.
+    let row = include_str!("../../docs/admin_api.md")
+        .lines()
+        .find(|line| line.starts_with("| Consumer `\"credentials\": {\"key_auth\": ...}` |"))
+        .expect("Common rejections table has a Consumer `key_auth` row");
+    let outcome = row.split(" | ").nth(1).expect("row has an outcome cell");
+    assert!(
+        outcome.starts_with("not rejected: `201`, stored as a custom type"),
+        "the `key_auth` row must say the type is accepted (201) as a custom type: {outcome}"
+    );
 }
 
 #[test]
