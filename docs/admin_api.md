@@ -326,8 +326,9 @@ type. Ordinary Consumer responses omit custom types (a create that sends only
 `key_auth` returns `"credentials": {}`); only the admin-role reads
 `GET /backup` and `GET /consumers/{id}/verification` return them. No built-in
 auth plugin reads a custom type, so the `key_auth` plugin answers `401` for that
-key unless the same key is also stored under `keyauth`. If the create response
-does not list a type you sent, fix the typo in two steps:
+key unless the same key is also stored under `keyauth`. (Ordinary responses
+also omit a valid `basicauth` type, so a missing type in the response is not by
+itself a typo.) If you sent `key_auth`, fix it in two steps:
 
 1. Store the key under `keyauth`. `PUT /consumers/{id}/credentials/keyauth`
    replaces the whole `keyauth` array, so if the consumer already has active
