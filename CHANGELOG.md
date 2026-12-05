@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A trailing slash on `backend_path` no longer forwards a doubled slash**
+  (#7567). `backend_path: /base/` (or a target `path` ending in `/`) joined to a
+  forwarded path such as `/x` sent `/base//x` to the backend, the empty-segment
+  shape the gateway refuses from clients. The base path and the forwarded path
+  are now joined with exactly one `/`, so the backend receives `/base/x`. A
+  fully stripped request still forwards `/base/` as written. See
+  [docs/routing.md](docs/routing.md#joining-backend_path-and-the-forwarded-path).
+
 ## [1.0.1] - 2026-12-04
 
 1.0.1 is the `v1.0.1` release of Ferrum Edge, prepared to publish the first 1.0

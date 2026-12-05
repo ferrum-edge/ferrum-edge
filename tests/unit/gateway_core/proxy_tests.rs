@@ -205,6 +205,69 @@ fn test_build_backend_url_with_relative_backend_path() {
     assert_eq!(url, "http://backend.example.com:3000/internal/users");
 }
 
+/// Issue #7567: a `backend_path` written with a trailing `/` joins a
+/// slash-leading forwarded remainder with ONE separator. The gateway refuses a
+/// client-sent `//` as an empty segment, so it must not manufacture one.
+#[test]
+fn test_build_backend_url_trailing_slash_backend_path_does_not_double_slash() {
+    let mut proxy = test_proxy();
+    proxy.backend_path = Some("/base/".into());
+    let strip_len = proxy.listen_path.as_deref().map(str::len).unwrap_or(0);
+    let url = build_backend_url(&proxy, "/api/v1/x", "", strip_len).unwrap();
+    assert_eq!(url, "http://backend.example.com:3000/base/x");
+    let url = build_backend_url(&proxy, "/api/v1/x/y/", "q=1", strip_len).unwrap();
+    assert_eq!(url, "http://backend.example.com:3000/base/x/y/?q=1");
+    // Every builder shares the join, so the policy-visible effective path,
+    // the WebSocket URL, and a target path agree with the dial URL.
+    assert_eq!(
+        build_backend_effective_path(&proxy, "/api/v1/x", strip_len, None).unwrap(),
+        "/base/x"
+    );
+    assert_eq!(
+        ferrum_edge::_test_support::websocket_backend_path_for_test(&proxy, "/api/v1/x", strip_len)
+            .unwrap(),
+        "ws://backend.example.com:3000/base/x"
+    );
+    let url = build_backend_url_with_target(
+        &proxy,
+        "/api/v1/x",
+        "",
+        "target.example.com",
+        9090,
+        strip_len,
+        Some("/v2/"),
+    )
+    .unwrap();
+    assert_eq!(url, "http://target.example.com:9090/v2/x");
+    // A bare `/` base path is the same case.
+    proxy.backend_path = Some("/".into());
+    let url = build_backend_url(&proxy, "/api/v1/x", "", strip_len).unwrap();
+    assert_eq!(url, "http://backend.example.com:3000/x");
+}
+
+/// A fully stripped request keeps the trailing-slash base path as written, and
+/// a base path without a trailing slash is unchanged.
+#[test]
+fn test_build_backend_url_trailing_slash_backend_path_keeps_empty_remainder() {
+    let mut proxy = test_proxy();
+    proxy.backend_path = Some("/base/".into());
+    let strip_len = proxy.listen_path.as_deref().map(str::len).unwrap_or(0);
+    let url = build_backend_url(&proxy, "/api/v1", "", strip_len).unwrap();
+    assert_eq!(url, "http://backend.example.com:3000/base/");
+    assert_eq!(
+        build_backend_effective_path(&proxy, "/api/v1", strip_len, None).unwrap(),
+        "/base/"
+    );
+    let url = build_backend_url(&proxy, "/api/v1/", "", strip_len).unwrap();
+    assert_eq!(url, "http://backend.example.com:3000/base/");
+
+    proxy.backend_path = Some("/base".into());
+    let url = build_backend_url(&proxy, "/api/v1/x", "", strip_len).unwrap();
+    assert_eq!(url, "http://backend.example.com:3000/base/x");
+    let url = build_backend_url(&proxy, "/api/v1", "", strip_len).unwrap();
+    assert_eq!(url, "http://backend.example.com:3000/base");
+}
+
 #[test]
 fn test_build_backend_url_with_query() {
     let proxy = test_proxy();

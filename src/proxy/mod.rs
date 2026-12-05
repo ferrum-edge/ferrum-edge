@@ -19692,11 +19692,19 @@ fn refresh_effective_backend_gateway_assertion_headers(
     }
 }
 
+/// How a base path (`backend_path`, or the selected target's `path`) and the
+/// forwarded remainder join: with exactly one `/` between them. A missing
+/// separator is inserted (`/base` + `x` -> `/base/x`), and when both sides
+/// carry one, the remainder's leading `/` is dropped (`/base/` + `/x` ->
+/// `/base/x`, issue #7567) so the gateway never manufactures the `//` empty
+/// segment it refuses from clients. An empty remainder keeps the base path as
+/// written (`/base/` stays `/base/`).
 #[derive(Clone, Copy)]
 struct BackendPathLayout {
     is_root: bool,
     needs_leading_slash: bool,
     needs_between_slash: bool,
+    drops_remaining_leading_slash: bool,
     len: usize,
 }
 
@@ -19712,6 +19720,8 @@ fn backend_path_layout(backend_path: &str, remaining_path: &str) -> BackendPathL
         && !remaining_path.is_empty()
         && !backend_path.ends_with('/')
         && !remaining_path.starts_with('/');
+    let drops_remaining_leading_slash =
+        !backend_path.is_empty() && backend_path.ends_with('/') && remaining_path.starts_with('/');
     let len = if is_root {
         1
     } else {
@@ -19719,12 +19729,14 @@ fn backend_path_layout(backend_path: &str, remaining_path: &str) -> BackendPathL
             + backend_path.len()
             + (if needs_between_slash { 1 } else { 0 })
             + remaining_path.len()
+            - (if drops_remaining_leading_slash { 1 } else { 0 })
     };
 
     BackendPathLayout {
         is_root,
         needs_leading_slash,
         needs_between_slash,
+        drops_remaining_leading_slash,
         len,
     }
 }
@@ -19742,7 +19754,13 @@ fn push_backend_path(url: &mut String, backend_path: &str, remaining_path: &str)
     if layout.needs_between_slash {
         url.push('/');
     }
-    url.push_str(remaining_path);
+    if layout.drops_remaining_leading_slash {
+        // `remaining_path` starts with the ASCII `/`, so index 1 is a char
+        // boundary.
+        url.push_str(&remaining_path[1..]);
+    } else {
+        url.push_str(remaining_path);
+    }
 }
 
 /// The router offset does not identify a UTF-8 boundary in this path.
