@@ -13184,14 +13184,15 @@ components:
         within arrays. Max entries per type is controlled by
         `FERRUM_MAX_CREDENTIALS_PER_TYPE` (default: 2). Any other path-safe
         key (`additionalProperties`) is stored as a custom credential type:
-        ordinary Consumer responses omit it (only `GET /backup` and the
-        admin-role `GET /consumers/{id}/verification` return it) and no
-        built-in auth plugin reads it. The API-key type is `keyauth`; a
+        ordinary Consumer responses omit it (only admin-role reads such as
+        `GET /backup` and `GET /consumers/{id}/verification` return it) and
+        no built-in auth plugin reads it. The API-key type is `keyauth`; a
         `key_auth` key (the plugin's name) is accepted as such a custom type
-        and never authenticates. To fix that typo, write the key with
-        `PUT` (replaces the whole array) or `POST` (appends) on
-        `/consumers/{id}/credentials/keyauth`, then
-        `DELETE /consumers/{id}/credentials/key_auth`.
+        and never authenticates. To fix that typo, first write every key
+        still needed (each a valid `KeyAuthCredential`) with `PUT` (replaces
+        the whole array) or `POST` (appends) on
+        `/consumers/{id}/credentials/keyauth`, then remove all `key_auth`
+        entries with `DELETE /consumers/{id}/credentials/key_auth`.
       properties:
         keyauth:
           type: array

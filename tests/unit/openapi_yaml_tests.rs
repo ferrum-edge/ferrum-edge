@@ -15256,15 +15256,29 @@ fn plugin_named_credential_type_is_documented_as_accepted_custom_type() {
         ),
         "docs/admin_api.md must explain that `key_auth` is stored as a hidden custom type"
     );
-    // The typo fix must warn that PUT replaces the whole `keyauth` array and
-    // must delete the custom type only after the canonical write.
+    // The typo fix must warn that PUT replaces the whole `keyauth` array and,
+    // inside the `POST /consumers` section, write `keyauth` before deleting
+    // the custom type.
+    let create_section = admin_docs
+        .split("### `POST /consumers`")
+        .nth(1)
+        .and_then(|rest| rest.split("### ").next())
+        .expect("docs/admin_api.md has a `POST /consumers` section");
     let put_warning =
         "`PUT /consumers/{id}/credentials/keyauth` replaces the whole `keyauth` array";
-    let delete_after = "After that write succeeds, remove the custom type with \
-                        `DELETE /consumers/{id}/credentials/key_auth`";
+    let write_step = create_section
+        .find("1. Store every key you still need under `keyauth`.")
+        .expect("repair step 1 writes `keyauth`");
+    let delete_step = create_section
+        .find("2. After those writes succeed, remove the custom type")
+        .expect("repair step 2 deletes the custom type");
     assert!(
-        admin_docs.contains(put_warning) && admin_docs.contains(delete_after),
-        "docs/admin_api.md must give the safe `key_auth` -> `keyauth` repair order"
+        create_section.contains(put_warning) && write_step < delete_step,
+        "docs/admin_api.md must write `keyauth` before deleting `key_auth`"
+    );
+    assert!(
+        create_section[delete_step..].contains("`DELETE /consumers/{id}/credentials/key_auth`"),
+        "repair step 2 must name the custom-type DELETE"
     );
 
     // The Common rejections row for `key_auth` must state the acceptance

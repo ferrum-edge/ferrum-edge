@@ -323,20 +323,23 @@ characters; a shorter key is rejected with `400`.
 Do not spell the credential type like the plugin. Any other path-safe map key,
 including `key_auth`, is accepted (`201`) and stored as a custom credential
 type. Ordinary Consumer responses omit custom types (a create that sends only
-`key_auth` returns `"credentials": {}`); only the admin-role reads
+`key_auth` returns `"credentials": {}`); only admin-role reads such as
 `GET /backup` and `GET /consumers/{id}/verification` return them. No built-in
 auth plugin reads a custom type, so the `key_auth` plugin answers `401` for that
 key unless the same key is also stored under `keyauth`. (Ordinary responses
 also omit a valid `basicauth` type, so a missing type in the response is not by
 itself a typo.) If you sent `key_auth`, fix it in two steps:
 
-1. Store the key under `keyauth`. `PUT /consumers/{id}/credentials/keyauth`
+1. Store every key you still need under `keyauth`. Each must be a
+   `{"key": "..."}` entry with at least 16 non-whitespace characters; for a
+   `key_auth` entry that does not meet that, issue a new valid key and update
+   its clients. The resulting `keyauth` array must stay within
+   `FERRUM_MAX_CREDENTIALS_PER_TYPE`. `PUT /consumers/{id}/credentials/keyauth`
    replaces the whole `keyauth` array, so if the consumer already has active
    `keyauth` keys, either include every key to keep in the `PUT` array or
-   append with `POST /consumers/{id}/credentials/keyauth` (within
-   `FERRUM_MAX_CREDENTIALS_PER_TYPE`).
-2. After that write succeeds, remove the custom type with
-   `DELETE /consumers/{id}/credentials/key_auth`.
+   append with `POST /consumers/{id}/credentials/keyauth`.
+2. After those writes succeed, remove the custom type, with all of its entries,
+   using `DELETE /consumers/{id}/credentials/key_auth`.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" \
