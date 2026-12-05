@@ -956,28 +956,20 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
             }
         }
     }
-    // An allowlist that omits the address a local `ferrum-edge health` probe
-    // connects from (loopback for a wildcard bind) refuses the image
-    // HEALTHCHECK and exec probes at TCP accept, so the container never
-    // reports healthy even though the gateway serves (issue #7576).
-    if let Some(probe) = env_config.admin_allowlist_refused_health_probe() {
-        if probe.wildcard_bind {
-            warn!(
-                "FERRUM_ADMIN_ALLOWED_CIDRS does not admit {source}, the address a local \
-                 `ferrum-edge health` connects from for a wildcard FERRUM_ADMIN_BIND_ADDRESS, so \
-                 the container image HEALTHCHECK and exec health probes will be refused. Add \
-                 {source}/{prefix} to FERRUM_ADMIN_ALLOWED_CIDRS.",
-                source = probe.source,
-                prefix = if probe.source.is_ipv4() { 32 } else { 128 }
-            );
-        } else {
-            warn!(
-                "FERRUM_ADMIN_ALLOWED_CIDRS does not admit the FERRUM_ADMIN_BIND_ADDRESS address, \
-                 which a local `ferrum-edge health` connects to and from, so the container image \
-                 HEALTHCHECK and exec health probes will be refused. Add that address (as a /32 \
-                 or /128) to FERRUM_ADMIN_ALLOWED_CIDRS."
-            );
-        }
+    // With a wildcard bind, an allowlist that omits loopback refuses a local
+    // `ferrum-edge health` probe (the image HEALTHCHECK and exec probes) at TCP
+    // accept, so the container never reports healthy even though the gateway
+    // serves (issue #7576). The probe is a separate process: it sees these
+    // settings only through the same environment or FERRUM_CONF_PATH, not a
+    // settings file passed to `run -s`.
+    if let Some(source) = env_config.admin_allowlist_refused_health_probe() {
+        warn!(
+            "FERRUM_ADMIN_ALLOWED_CIDRS does not admit {source}, the address a local \
+             `ferrum-edge health` connects from for a wildcard FERRUM_ADMIN_BIND_ADDRESS, so \
+             health probes that read the same settings (the container image HEALTHCHECK and exec \
+             probes) will be refused. Add {source}/{prefix} to FERRUM_ADMIN_ALLOWED_CIDRS.",
+            prefix = if source.is_ipv4() { 32 } else { 128 }
+        );
     }
 
     // Detect IPv6 dual-stack support and log a hint if listeners are IPv4-only

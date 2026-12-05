@@ -476,35 +476,33 @@ fn test_unrestricted_refusal_names_the_actual_allowlist_gap() {
 
 #[test]
 fn test_allowlist_without_probe_source_is_flagged_for_local_health_probe() {
-    // Issue #7576: `ferrum-edge health` (the image HEALTHCHECK) connects from
-    // loopback for a wildcard bind and from the bind address otherwise; the
-    // allowlist must admit that source.
-    // (bind, allowlist, expected (probe source, wildcard bind))
-    type Case = (&'static str, &'static str, Option<(&'static str, bool)>);
-    let cases: [Case; 14] = [
+    // Issue #7576: with a wildcard bind, `ferrum-edge health` (the image
+    // HEALTHCHECK) connects from loopback, which the allowlist must admit.
+    // (bind, allowlist, expected refused source in display form)
+    type Case = (&'static str, &'static str, Option<&'static str>);
+    let cases: [Case; 15] = [
         // Private ranges only: the IPv4 probe is refused.
         (
             "0.0.0.0",
             "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
-            Some(("127.0.0.1", true)),
+            Some("127.0.0.1"),
         ),
         ("0.0.0.0", "10.0.0.0/8,127.0.0.1/32", None),
         ("0.0.0.0", "10.0.0.0/8,127.0.0.0/8", None),
+        // An IPv4 peer never matches an IPv6 rule.
+        ("0.0.0.0", "::/80", Some("127.0.0.1")),
         // IPv6 wildcard: the CLI probes ::1.
-        ("::", "10.0.0.0/8,127.0.0.1/32", Some(("::1", true))),
+        ("::", "10.0.0.0/8,127.0.0.1/32", Some("::1")),
         ("::", "fd00::/8,::1/128", None),
-        // IPv4-mapped wildcard: the probe arrives from 127.0.0.1.
-        ("::ffff:0.0.0.0", "10.0.0.0/8", Some(("127.0.0.1", true))),
+        // IPv4-mapped wildcard: the probe arrives as ::ffff:127.0.0.1, which an
+        // IPv4 rule or an IPv6 rule covering the mapped range admits.
+        ("::ffff:0.0.0.0", "10.0.0.0/8", Some("127.0.0.1")),
         ("::ffff:0.0.0.0", "10.0.0.0/8,127.0.0.1/32", None),
-        // A specific bind is probed at, and from, that address.
-        (
-            "10.0.0.5",
-            "10.1.0.0/16,127.0.0.1/32",
-            Some(("10.0.0.5", false)),
-        ),
-        ("10.0.0.5", "10.0.0.0/8", None),
-        ("127.0.0.1", "10.0.0.0/8", Some(("127.0.0.1", false))),
-        ("::ffff:10.0.0.5", "10.0.0.0/8", None),
+        ("::ffff:0.0.0.0", "::/80", None),
+        // A specific bind: the OS picks the source, so nothing is predicted.
+        ("10.0.0.5", "10.1.0.0/16", None),
+        ("127.0.0.2", "10.0.0.0/8", None),
+        ("::ffff:10.0.0.5", "10.1.0.0/16", None),
         // No allowlist: nothing is filtered.
         ("0.0.0.0", "", None),
         // An invalid list or bind is reported by validation, not here.
@@ -521,8 +519,8 @@ fn test_allowlist_without_probe_source_is_flagged_for_local_health_probe() {
         assert_eq!(
             config
                 .admin_allowlist_refused_health_probe()
-                .map(|probe| (probe.source.to_string(), probe.wildcard_bind)),
-            expected.map(|(source, wildcard)| (source.to_string(), wildcard)),
+                .map(|source| source.to_string()),
+            expected.map(str::to_string),
             "bind={bind} cidrs={cidrs}"
         );
     }
@@ -605,7 +603,7 @@ fn test_health_probe_warning_follows_the_listener_the_probe_uses() {
 #[test]
 fn test_refusal_loopback_advice_matches_the_bind() {
     // Issue #7576 review: loopback advice applies to wildcard binds only; a
-    // specific bind is probed from its own address.
+    // specific bind is probed at that address from a source the OS picks.
     let refusal = |bind: &str| {
         EnvConfig {
             mode: OperatingMode::Database,
@@ -620,8 +618,7 @@ fn test_refusal_loopback_advice_matches_the_bind() {
     assert!(refusal("::").contains("include ::1/128"));
     let specific = refusal("10.0.0.5");
     assert!(
-        specific.contains("include the admin bind address itself")
-            && !specific.contains("127.0.0.1/32"),
+        specific.contains("the OS picks the source") && !specific.contains("127.0.0.1/32"),
         "{specific}"
     );
 }

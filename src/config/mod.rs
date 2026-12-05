@@ -75,7 +75,7 @@ pub use env_config::CompressionAdmissionPolicy;
 #[allow(unused_imports)] // DbTlsMode is used by unit tests and public config consumers
 pub use env_config::{
     AdminHttpExposure, BackendAllowIps, BackendEgressPolicy, DbTlsMode, EffectiveSqlBackend,
-    EnvConfig, OperatingMode, RefusedHealthProbe, check_backend_ip_allowed,
+    EnvConfig, OperatingMode, check_backend_ip_allowed,
 };
 #[allow(unused_imports)] // Used by unit tests
 pub use env_config::{is_always_blocked_range, is_private_ip};

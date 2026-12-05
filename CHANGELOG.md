@@ -14,9 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not say the allowlist also filters loopback, where the image `HEALTHCHECK`
   (`ferrum-edge health`) connects from, so following them left the container
   `unhealthy`. The docs now say to include `127.0.0.1/32` (or `::1/128` for a
-  `::` bind), and startup logs a warning when the allowlist does not admit the
-  address a local `ferrum-edge health` connects from (loopback for a wildcard
-  bind, the bind address otherwise) and that admin listener is served. The
+  `::` bind), and, for a wildcard bind, startup logs a warning when the
+  allowlist does not admit the loopback address a local `ferrum-edge health`
+  connects from and that admin listener is served. The
   `database`/`cp` refusal for a catch-all allowlist (`0.0.0.0/0`, `::/0`, or a
   union covering a family) now says the allowlist covers an entire address
   family instead of claiming none was set.
