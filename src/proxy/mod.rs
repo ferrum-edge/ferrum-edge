@@ -15097,8 +15097,9 @@ impl ProxyState {
         // revocation is authoritative even for a gateway that currently serves
         // no resources (issue #3727).
         if old_is_empty && new_is_empty {
+            let staged_config = Arc::new(new_config);
             if let Err(error) = self.publish_request_epoch_with_gateway_trust(
-                &new_config,
+                &staged_config,
                 Some(explicit_trust.unwrap_or(GatewayTrustCommit::Unchanged)),
                 &jwt_shared,
                 |current| {
@@ -15111,6 +15112,16 @@ impl ProxyState {
                     ) {
                         return Err("Configuration changed during empty snapshot staging; retry from the authoritative source".to_string());
                     }
+                    // Still store the accepted empty snapshot, exactly as the
+                    // non-empty Unchanged path does and under the same
+                    // publication lock (issue #7168). It is the base every
+                    // later resource delta clones: keeping the previous
+                    // (startup-default) document here left a DP whose first
+                    // CP snapshot was empty with the wrong `version`,
+                    // `known_namespaces` and `loaded_at`, so a current fallback
+                    // CP's equivalent snapshot never matched the applied
+                    // payload and was fenced as stale (issue #7571).
+                    self.config.store(Arc::clone(&staged_config));
                     Ok(None)
                 },
                 |_| {},

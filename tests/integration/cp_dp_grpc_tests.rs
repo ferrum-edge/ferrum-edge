@@ -496,10 +496,9 @@ async fn start_test_cp_server(
 /// sockets, so the DP sees the CP go away exactly as it would in production.
 struct SeverableTestCpServer {
     addr: SocketAddr,
-    /// Held for parity with `start_test_cp_server` so a future test can push
-    /// deltas from a severable CP. The served `CpGrpcServer` owns its own
-    /// sender, so this clone is not load-bearing for broadcasts.
-    _update_tx: tokio::sync::broadcast::Sender<ferrum_edge::grpc::proto::ConfigUpdate>,
+    /// Broadcast sender for this CP's `ferrum` namespace, so a test can push
+    /// deltas from a CP it later severs.
+    update_tx: tokio::sync::broadcast::Sender<ferrum_edge::grpc::proto::ConfigUpdate>,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -566,7 +565,7 @@ async fn start_severable_test_cp_server(config: GatewayConfig) -> SeverableTestC
 
     SeverableTestCpServer {
         addr,
-        _update_tx: update_tx,
+        update_tx,
         runtime: Some(runtime),
     }
 }
@@ -5954,6 +5953,200 @@ async fn dp_refuses_stale_delta_after_equivalent_older_failover_snapshot_takes_t
     );
 
     client_handle.abort();
+}
+
+/// A DP whose first snapshot was empty, built up by a primary-CP delta, and
+/// now attached to a fallback CP — the issue #7571 failover shape.
+struct EmptyFirstSnapshotFailover {
+    proxy_state: ProxyState,
+    connection_state: Arc<ArcSwap<DpCpConnectionState>>,
+    fallback_url: String,
+    /// `last_config_received_at` once the primary's delta was accepted.
+    accepted_before_failover: Option<UtcTimestamp>,
+    client_handle: tokio::task::JoinHandle<()>,
+    _fallback_handle: tokio::task::JoinHandle<()>,
+}
+
+/// Issue #7571 setup: both CPs serve the same shared database.
+///
+/// The primary's first snapshot is empty (the DP joined before any resource
+/// existed). A route is then created; the fallback CP's poll timer fires first,
+/// so its snapshot carries an EARLIER stamp (`fallback_config.loaded_at`) than
+/// the delta the DP later applies from the primary (`delta_at`). The primary is
+/// then severed, so the DP's next FULL_SNAPSHOT is the fallback's: older than
+/// the applied watermark and cross-source, which is exactly the case the
+/// identical-payload exception decides.
+async fn fail_over_after_empty_first_snapshot(
+    route: Proxy,
+    fallback_config: GatewayConfig,
+    base_at: UtcTimestamp,
+    delta_at: UtcTimestamp,
+) -> EmptyFirstSnapshotFailover {
+    let mut primary_base = create_test_config(0);
+    primary_base.loaded_at = base_at;
+    let mut primary = start_severable_test_cp_server(primary_base).await;
+    let (fallback_addr, _fallback_tx, fallback_handle) =
+        start_test_cp_server(fallback_config).await;
+
+    let proxy_state = create_test_proxy_state();
+    let primary_url = primary.url();
+    let fallback_url = format!("http://127.0.0.1:{}", fallback_addr.port());
+    let connection_state = Arc::new(ArcSwap::new(Arc::new(
+        DpCpConnectionState::new_disconnected(&primary_url),
+    )));
+
+    let ps = proxy_state.clone();
+    let cs = connection_state.clone();
+    let urls = vec![primary_url, fallback_url.clone()];
+    let client_handle = tokio::spawn(async move {
+        dp_client::start_dp_client_with_shutdown_and_startup_ready(
+            urls,
+            test_secret(),
+            ps,
+            None,
+            None,
+            None,
+            None,
+            "ferrum".to_string(),
+            0,
+            Some(cs),
+            None,
+        )
+        .await;
+    });
+
+    assert!(
+        wait_for_new_accepted_config(&connection_state, None).await,
+        "the DP must accept the primary's empty first snapshot"
+    );
+    assert!(
+        proxy_state.config.load().proxies.is_empty(),
+        "the first snapshot must be empty for this scenario"
+    );
+    let after_base = connection_state.load().last_config_received_at;
+
+    // The primary publishes the route it polled after the fallback did.
+    // Re-broadcast until the DP holds it: a frame sent between attempts is
+    // dropped by the broadcast channel.
+    let delta = add_proxy_delta_at(route, delta_at);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut applied = false;
+    while std::time::Instant::now() < deadline {
+        let _ = send_delta(&primary.update_tx, &delta);
+        if wait_for_proxy_id(&proxy_state, "r1", Duration::from_millis(500)).await {
+            applied = true;
+            break;
+        }
+    }
+    assert!(applied, "the DP must apply the primary's route delta");
+    assert!(
+        wait_for_new_accepted_config(&connection_state, after_base).await,
+        "the accepted delta must be recorded before failover"
+    );
+    let accepted_before_failover = connection_state.load().last_config_received_at;
+
+    primary.sever();
+    assert!(
+        wait_for_cp_url(&connection_state, &fallback_url, Duration::from_secs(30)).await,
+        "the DP must actually reach the fallback CP once the primary is severed"
+    );
+
+    EmptyFirstSnapshotFailover {
+        proxy_state,
+        connection_state,
+        fallback_url,
+        accepted_before_failover,
+        client_handle,
+        _fallback_handle: fallback_handle,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dp_with_empty_first_snapshot_fails_over_to_current_fallback_that_polled_first() {
+    // Issue #7571: the fallback CP holds exactly the applied configuration, but
+    // stamped a little earlier because it polled the shared database first.
+    // The DP must take it as its new base and stay connected, not fence it and
+    // fail closed while a current CP is up.
+    let now = UtcTimestamp::now();
+    let base_at = now
+        .checked_sub(::time::SignedDuration::minutes(10))
+        .unwrap();
+    let fallback_at = now.checked_sub(::time::SignedDuration::minutes(2)).unwrap();
+    let delta_at = now.checked_sub(::time::SignedDuration::minutes(1)).unwrap();
+
+    // One row, as both CPs read it from the shared database: the same
+    // resource timestamps in the fallback snapshot and in the primary's delta.
+    let route = create_test_proxy("r1", "/r1");
+    let mut fallback = create_test_config(0);
+    fallback.proxies = vec![route.clone()];
+    fallback.loaded_at = fallback_at;
+
+    let run = fail_over_after_empty_first_snapshot(route, fallback, base_at, delta_at).await;
+
+    assert!(
+        wait_for_new_accepted_config(&run.connection_state, run.accepted_before_failover).await,
+        "a fallback CP whose complete payload matches the applied config must be \
+         accepted even though it polled the last change before the primary did"
+    );
+    assert!(
+        wait_for_connected(&run.connection_state, Duration::from_secs(10)).await,
+        "the DP must stay connected to the current fallback CP"
+    );
+    assert_eq!(run.connection_state.load().cp_url, run.fallback_url);
+    assert!(
+        run.proxy_state
+            .config
+            .load()
+            .proxies
+            .iter()
+            .any(|proxy| proxy.id == "r1"),
+        "the applied route must survive the failover"
+    );
+
+    run.client_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dp_with_empty_first_snapshot_still_refuses_a_stale_fallback() {
+    // Companion to the test above: the fix must not weaken the anti-rollback
+    // fence. A fallback CP that never saw the route the DP applied — older
+    // stamp, different content — must still be refused.
+    let now = UtcTimestamp::now();
+    let base_at = now
+        .checked_sub(::time::SignedDuration::minutes(10))
+        .unwrap();
+    let fallback_at = now.checked_sub(::time::SignedDuration::minutes(2)).unwrap();
+    let delta_at = now.checked_sub(::time::SignedDuration::minutes(1)).unwrap();
+
+    let mut stale_fallback = create_test_config(0);
+    stale_fallback.loaded_at = fallback_at;
+
+    let run = fail_over_after_empty_first_snapshot(
+        create_test_proxy("r1", "/r1"),
+        stale_fallback,
+        base_at,
+        delta_at,
+    )
+    .await;
+
+    // Give the DP several failover cycles against the stale CP.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        run.connection_state.load().last_config_received_at,
+        run.accepted_before_failover,
+        "a stale fallback snapshot must not be accepted"
+    );
+    assert!(
+        run.proxy_state
+            .config
+            .load()
+            .proxies
+            .iter()
+            .any(|proxy| proxy.id == "r1"),
+        "a stale fallback snapshot must never roll the applied route back"
+    );
+
+    run.client_handle.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -421,6 +421,46 @@ async fn update_config_empty_candidate_returns_unchanged() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn update_config_empty_candidate_is_stored_as_the_delta_base() {
+    // Issue #7571: an accepted empty snapshot is still the document every
+    // later resource delta is applied to. Dropping it kept the startup
+    // default `version` / `known_namespaces` / `loaded_at`, so a DP whose first
+    // CP snapshot was empty never matched an equivalent fallback CP snapshot.
+    let state = empty_proxy_state();
+    let committed = "2026-07-01T12:00:00Z".parse::<UtcTimestamp>().unwrap();
+    let candidate = GatewayConfig {
+        version: "1".to_string(),
+        known_namespaces: vec!["ferrum".to_string()],
+        loaded_at: committed,
+        ..GatewayConfig::default()
+    };
+
+    assert_eq!(
+        state.update_config(candidate),
+        ConfigApplyOutcome::Unchanged,
+        "an empty-to-empty apply publishes no new resource generation"
+    );
+    let stored = state.config.load_full();
+    assert_eq!(stored.version, "1");
+    assert_eq!(stored.known_namespaces, vec!["ferrum".to_string()]);
+    assert_eq!(stored.loaded_at, committed);
+
+    let delta_at = "2026-07-01T12:01:00Z".parse::<UtcTimestamp>().unwrap();
+    let outcome = state
+        .apply_incremental(delta_with_proxy(test_proxy("r1", "/r1"), delta_at))
+        .await;
+    assert_eq!(outcome, ConfigApplyOutcome::Applied);
+    let patched = state.config.load_full();
+    assert_eq!(patched.proxies.len(), 1);
+    assert_eq!(
+        patched.version, "1",
+        "the delta must patch the stored snapshot, not the startup default"
+    );
+    assert_eq!(patched.known_namespaces, vec!["ferrum".to_string()]);
+    assert_eq!(patched.loaded_at, delta_at);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn update_config_publishes_trust_only_create_rotation_and_revocation() {
     let state = empty_proxy_state();
     let authority = {

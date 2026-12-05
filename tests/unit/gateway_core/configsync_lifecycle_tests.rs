@@ -9,9 +9,11 @@
 //! namespace-qualified removal filtering surfaces exposed for deterministic
 //! verification without standing up a live CP.
 
+use std::collections::{BTreeMap, HashMap};
+
 use ferrum_edge::FERRUM_VERSION;
 use ferrum_edge::config::db_loader::{IncrementalResult, NamespacedResourceId};
-use ferrum_edge::config::types::GatewayConfig;
+use ferrum_edge::config::types::{Consumer, GatewayConfig};
 use ferrum_edge::grpc::configsync_lifecycle::{
     AppliedSnapshotAuthority, CONFIGSYNC_HTTP2_KEEPALIVE_INTERVAL_SECS,
     CONFIGSYNC_HTTP2_KEEPALIVE_TIMEOUT_SECS, CONFIGSYNC_MAX_FUTURE_SKEW_SECS,
@@ -334,6 +336,78 @@ fn accepted_full_snapshot_disposition_applies_and_adopts_version() {
     assert_eq!(
         full_snapshot_stream_disposition(None, first, "http://cp-a:50051", false),
         FullSnapshotStreamDisposition::Apply { version: first }
+    );
+}
+
+#[test]
+fn content_match_treats_keyed_resource_collections_as_sets() {
+    // Issue #7571: a CP that full-loaded the database lists resources in
+    // `ORDER BY id` order, while one that built the same state from
+    // incremental polls appended them as they appeared. Both serve the same
+    // committed rows, so the identical-payload exception must match them.
+    let at = "2026-07-01T12:00:00Z".parse::<UtcTimestamp>().unwrap();
+    let consumer = |namespace: &str, id: &str, groups: &[&str]| Consumer {
+        labels: BTreeMap::new(),
+        id: id.to_string(),
+        username: id.to_string(),
+        namespace: namespace.to_string(),
+        custom_id: None,
+        credentials: HashMap::new(),
+        acl_groups: groups.iter().map(|group| group.to_string()).collect(),
+        created_at: at,
+        updated_at: at,
+    };
+    let with_consumers = |consumers: Vec<Consumer>| GatewayConfig {
+        version: "1".to_string(),
+        consumers,
+        loaded_at: at,
+        ..GatewayConfig::default()
+    };
+
+    let full_load = with_consumers(vec![
+        consumer("ferrum", "a", &["x", "y"]),
+        consumer("ferrum", "b", &[]),
+    ]);
+    let appended = with_consumers(vec![
+        consumer("ferrum", "b", &[]),
+        consumer("ferrum", "a", &["x", "y"]),
+    ]);
+    assert!(
+        gateway_config_content_matches(&full_load, &appended),
+        "the same keyed resources in a different order are the same payload"
+    );
+
+    let changed = with_consumers(vec![
+        consumer("ferrum", "b", &[]),
+        consumer("ferrum", "a", &["x"]),
+    ]);
+    assert!(
+        !gateway_config_content_matches(&full_load, &changed),
+        "a changed resource must still be a mismatch after reordering"
+    );
+
+    let missing = with_consumers(vec![consumer("ferrum", "a", &["x", "y"])]);
+    assert!(
+        !gateway_config_content_matches(&full_load, &missing),
+        "a missing resource must still be a mismatch"
+    );
+
+    let other_namespace = with_consumers(vec![
+        consumer("ferrum", "a", &["x", "y"]),
+        consumer("tenant", "b", &[]),
+    ]);
+    assert!(
+        !gateway_config_content_matches(&full_load, &other_namespace),
+        "the same id in another namespace is a different resource"
+    );
+
+    let nested_reordered = with_consumers(vec![
+        consumer("ferrum", "a", &["y", "x"]),
+        consumer("ferrum", "b", &[]),
+    ]);
+    assert!(
+        !gateway_config_content_matches(&full_load, &nested_reordered),
+        "arrays inside a resource stay order-significant"
     );
 }
 
