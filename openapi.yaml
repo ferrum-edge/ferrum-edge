@@ -13180,8 +13180,10 @@ components:
         update, and batch requests. Each type maps to an array of credential
         objects for zero-downtime rotation. Credential arrays must be non-empty
         and elements must be JSON objects. Credential values that serve as
-        lookup keys must be unique across all consumers in the namespace and
-        across all entries within arrays. Max entries per type is controlled by
+        lookup keys must be unique across all consumers in the namespace.
+        Keep each value once per array as well: `POST /restore` and file-mode
+        config reject a value repeated within an array, and a repeated entry
+        uses a rotation slot. Max entries per type is controlled by
         `FERRUM_MAX_CREDENTIALS_PER_TYPE` (default: 2). Any other path-safe
         key (`additionalProperties`) is stored as a custom credential type:
         ordinary Consumer responses omit it (only admin-role reads such as
@@ -13474,8 +13476,7 @@ components:
           description: >-
             API key value. Must contain at least 16 non-whitespace characters
             and no more than 4096 characters, be free of disallowed ASCII
-            control bytes, and be unique across all consumers in the namespace
-            (a key used by another consumer there is rejected with `409`). The exact string `[REDACTED]` is
+            control bytes, and be unique across all consumers in the namespace. The exact string `[REDACTED]` is
             reserved as the response redaction placeholder and is rejected as a
             stored key on every write surface; `jwt` and `hmac_auth` secrets
             exclude it implicitly through their 32-character minimum.
