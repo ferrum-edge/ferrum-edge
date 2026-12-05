@@ -15237,6 +15237,15 @@ fn plugin_named_credential_type_is_documented_as_accepted_custom_type() {
             .contains("a `key_auth` key (the plugin's name) is accepted as such a custom type"),
         "ConsumerCredentialsInput must say a `key_auth` key is a custom type: {input_desc}"
     );
+    // The OpenAPI repair must match the guide: PUT keeps every key, POST
+    // appends only the missing ones, and the DELETE comes last.
+    let put_keeps_all = input_desc.find("a `PUT` payload must include every key to keep");
+    let post_appends = input_desc.find("appends only the missing keys");
+    let delete_last = input_desc.find("Then remove all `key_auth` entries");
+    assert!(
+        matches!((put_keeps_all, post_appends, delete_last), (Some(p), Some(a), Some(d)) if p < d && a < d),
+        "ConsumerCredentialsInput must give the PUT/POST rules before the DELETE: {input_desc}"
+    );
 
     let admin_docs = include_str!("../../docs/admin_api.md")
         .split_whitespace()

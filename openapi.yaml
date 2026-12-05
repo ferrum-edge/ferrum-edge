@@ -13188,12 +13188,14 @@ components:
         `GET /backup` and `GET /consumers/{id}/verification` return it) and
         no built-in auth plugin reads it. The API-key type is `keyauth`; a
         `key_auth` key (the plugin's name) is accepted as such a custom type
-        and never authenticates. To fix that typo, first write every key
-        still needed once (each a valid `KeyAuthCredential` that no other
-        consumer uses; skip keys already under `keyauth`) with `PUT` (replaces
-        the whole array) or `POST` (appends) on
-        `/consumers/{id}/credentials/keyauth`, then remove all `key_auth`
-        entries with `DELETE /consumers/{id}/credentials/key_auth`.
+        and never authenticates. To fix that typo, first store every key
+        still needed under `keyauth`, each once.
+        `PUT /consumers/{id}/credentials/keyauth` replaces the whole array, so
+        a `PUT` payload must include every key to keep; `POST` on the same
+        path appends only the missing keys. Each new key must be a valid
+        `KeyAuthCredential` that no other consumer in the namespace uses.
+        Then remove all `key_auth` entries with
+        `DELETE /consumers/{id}/credentials/key_auth`.
       properties:
         keyauth:
           type: array
