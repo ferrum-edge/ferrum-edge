@@ -835,8 +835,9 @@ pub fn execute_version(args: &VersionArgs) {
 
 /// Operator-facing scope of what SIGHUP actually does (issue #4548).
 ///
-/// The target is resolved by `pgrep -x ferrum-edge` when `--pid` is omitted,
-/// which cannot distinguish a file-mode gateway from a database-mode one. The
+/// When `--pid` is omitted the target is resolved by process name (`/proc` on
+/// Linux, otherwise `pgrep -x ferrum-edge`), which cannot distinguish a
+/// file-mode gateway from a database-mode one. The
 /// signal is delivered either way, so the exit status stays `0`; this line says
 /// what the receiving process will do with it. Every mode now registers a
 /// hangup stream, so a SIGHUP to a non-reloading mode is a logged no-op rather
@@ -888,7 +889,7 @@ pub fn execute_reload(args: &ReloadArgs) -> Result<(), String> {
 ///
 /// Identity and liveness of the target are not probed first: `/proc` or
 /// `kill(pid, 0)` would be racy with PID reuse, and explicit `--pid` already
-/// bypasses `pgrep` auto-detection by contract. `kill(SIGHUP)` itself reports
+/// bypasses process-name auto-detection by contract. `kill(SIGHUP)` itself reports
 /// ESRCH / EPERM.
 #[cfg(unix)]
 fn unix_reload_pid_t(pid: u32) -> Result<libc::pid_t, String> {
@@ -1816,38 +1817,127 @@ pub fn select_gateway_pid(pids: Vec<u32>, self_pid: u32) -> Result<u32, String> 
     }
 }
 
-/// Attempt to find a running ferrum-edge process via `pgrep`.
+/// Exact process name a running gateway carries (`/proc/<pid>/comm`, and what
+/// `pgrep -x` matches). It fits the kernel's 15-byte `comm` limit, so the name
+/// is never truncated.
+const GATEWAY_PROCESS_NAME: &str = "ferrum-edge";
+
+/// Hint appended when auto-detection cannot run at all.
 ///
-/// `pgrep -x ferrum-edge` matches by exact process name. Because the `reload`
-/// subcommand is itself named `ferrum-edge`, pgrep returns the reload process's
-/// PID alongside any gateway PIDs. `select_gateway_pid` filters out the caller's
-/// own PID before the zero/one/many selection, so a single-gateway host no
-/// longer reports "Found 2 ferrum-edge processes" and a no-gateway host no
-/// longer SIGHUPs itself.
+/// The official images are distroless: the gateway is PID 1 and there is no
+/// `pgrep` (issue #7577).
+const RELOAD_PID_HINT: &str = "Pass the gateway PID with --pid. In the official container \
+image the gateway is PID 1: `docker exec <container> ferrum-edge reload --pid 1`, or \
+`docker kill -s HUP <container>`.";
+
+/// CLI subcommands that never serve traffic. A process running one of them is
+/// another short-lived CLI invocation (for example the image `HEALTHCHECK`'s
+/// `ferrum-edge health`), never a reload target.
+const NON_GATEWAY_SUBCOMMANDS: &[&str] = &[
+    "validate",
+    "reload",
+    "version",
+    "health",
+    "ambient-udp-preflight",
+];
+
+/// Find the PIDs whose process name is exactly `ferrum-edge` by reading a
+/// procfs tree (`/proc` in production).
+///
+/// This is the native equivalent of `pgrep -x ferrum-edge`: every numeric
+/// entry of `proc_root` is a process, and its `comm` file holds the process
+/// name followed by a newline. Entries that vanish or cannot be read while
+/// scanning (a process exiting, or one another user's `hidepid` mount hides)
+/// are skipped, as `pgrep` skips them. Only a `proc_root` that cannot be
+/// listed is an error, so the caller can fall back to `pgrep`.
+///
+/// A process whose first argument (`/proc/<pid>/cmdline`) is a non-serving
+/// subcommand such as `health` is skipped too: in the official image the
+/// built-in `HEALTHCHECK` runs `ferrum-edge health` every 30 seconds, and a
+/// reload that overlapped it would otherwise report two gateways. A process
+/// whose `cmdline` cannot be read is kept, so an unreadable entry can only
+/// make the selection ambiguous, never pick a different process.
+pub fn gateway_pids_from_procfs(proc_root: &std::path::Path) -> std::io::Result<Vec<u32>> {
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir(proc_root)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+            continue;
+        };
+        if comm.strip_suffix('\n').unwrap_or(&comm) != GATEWAY_PROCESS_NAME {
+            continue;
+        }
+        let runs_cli_subcommand = std::fs::read(entry.path().join("cmdline"))
+            .ok()
+            .and_then(|cmdline| {
+                cmdline.split(|byte| *byte == 0).nth(1).map(|arg| {
+                    NON_GATEWAY_SUBCOMMANDS
+                        .iter()
+                        .any(|sub| sub.as_bytes() == arg)
+                })
+            })
+            .unwrap_or(false);
+        if !runs_cli_subcommand {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    Ok(pids)
+}
+
+/// Find a running ferrum-edge process to reload.
+///
+/// On Linux the process table is read from `/proc` directly, so detection
+/// works in the distroless release image, which ships no `pgrep`
+/// (issue #7577). Elsewhere, or if `/proc` cannot be listed, it runs
+/// `pgrep -x ferrum-edge`.
+///
+/// Both sources match by exact process name. Because the `reload` subcommand
+/// is itself named `ferrum-edge`, they return the reload process's PID
+/// alongside any gateway PIDs. `select_gateway_pid` filters out the caller's
+/// own PID before the zero/one/many selection, so a single-gateway host does
+/// not report "Found 2 ferrum-edge processes" and a no-gateway host does not
+/// SIGHUP itself.
 #[cfg(unix)]
 fn find_gateway_pid() -> Result<u32, String> {
-    let output = std::process::Command::new("pgrep")
-        .args(["-x", "ferrum-edge"])
-        .output()
-        .map_err(|e| format!("Failed to run pgrep: {}", e))?;
+    let self_pid = std::process::id();
+    #[cfg(target_os = "linux")]
+    if let Ok(pids) = gateway_pids_from_procfs(std::path::Path::new("/proc")) {
+        return select_gateway_pid(pids, self_pid);
+    }
+    select_gateway_pid(gateway_pids_from_pgrep()?, self_pid)
+}
 
+/// `pgrep -x ferrum-edge`, for platforms without a readable `/proc`.
+#[cfg(unix)]
+fn gateway_pids_from_pgrep() -> Result<Vec<u32>, String> {
+    let output = std::process::Command::new("pgrep")
+        .args(["-x", GATEWAY_PROCESS_NAME])
+        .output()
+        .map_err(|e| format!("Failed to run pgrep to find the gateway: {e}. {RELOAD_PID_HINT}"))?;
+
+    // pgrep exits 1 when nothing matched; `select_gateway_pid` reports that.
     if !output.status.success() {
-        return Err("No running ferrum-edge process found. Use --pid to specify the PID.".into());
+        return Ok(Vec::new());
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let self_pid = std::process::id();
-    let pids: Vec<u32> = stdout
-        .trim()
+    String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(|line| {
             line.trim()
                 .parse::<u32>()
                 .map_err(|_| "pgrep returned a non-numeric process ID".to_string())
         })
-        .collect::<Result<_, _>>()?;
-
-    select_gateway_pid(pids, self_pid)
+        .collect()
 }
 
 #[cfg(test)]

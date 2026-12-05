@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`ferrum-edge reload` finds the gateway in the official container image**
+  (#7577). PID auto-detection ran `pgrep`, which the distroless image does not
+  ship, so `docker exec <container> ferrum-edge reload` always failed with
+  `Failed to run pgrep`. On Linux the CLI now reads `/proc/<pid>/comm` itself
+  and falls back to `pgrep -x ferrum-edge` only where `/proc` cannot be listed
+  (macOS and other Unix platforms keep using `pgrep`). If neither is available
+  the error now suggests `--pid` (the gateway is PID 1 in the official image)
+  or `docker kill -s HUP <container>`.
+
 ## [1.0.1] - 2026-12-04
 
 1.0.1 is the `v1.0.1` release of Ferrum Edge, prepared to publish the first 1.0

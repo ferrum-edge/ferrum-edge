@@ -3,7 +3,8 @@
 use clap::Parser;
 use ferrum_edge::cli::{
     AmbientUdpPreflightArgs, Cli, Command, HealthArgs, ReloadArgs, RunArgs, ValidateArgs,
-    VersionArgs, execute_health, resolve_settings_path, resolve_spec_path, select_gateway_pid,
+    VersionArgs, execute_health, gateway_pids_from_procfs, resolve_settings_path,
+    resolve_spec_path, select_gateway_pid,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -283,6 +284,98 @@ fn test_parse_ambient_udp_preflight_settings_and_verbose() {
         }
         _ => panic!("Expected AmbientUdpPreflight command"),
     }
+}
+
+// ── gateway_pids_from_procfs tests (issue #7577) ─────────────────────────────
+
+/// Write a fake `<root>/<entry>/comm` holding `comm` exactly.
+fn write_fake_proc_entry(root: &Path, entry: &str, comm: &str) {
+    let dir = root.join(entry);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("comm"), comm).unwrap();
+}
+
+/// Give a fake process its NUL-separated `cmdline`.
+fn write_fake_cmdline(root: &Path, entry: &str, args: &[&str]) {
+    let mut cmdline = Vec::new();
+    for arg in args {
+        cmdline.extend_from_slice(arg.as_bytes());
+        cmdline.push(0);
+    }
+    std::fs::write(root.join(entry).join("cmdline"), cmdline).unwrap();
+}
+
+#[test]
+fn test_gateway_pids_from_procfs_skips_concurrent_cli_invocations() {
+    // The image HEALTHCHECK runs `ferrum-edge health` every 30 s; a reload
+    // overlapping it must still find exactly the gateway.
+    let root = TempDir::new().unwrap();
+    write_fake_proc_entry(root.path(), "1", "ferrum-edge\n");
+    write_fake_cmdline(root.path(), "1", &["/app/ferrum-edge", "run"]);
+    for (pid, sub) in [
+        ("30", "health"),
+        ("31", "version"),
+        ("32", "validate"),
+        ("33", "reload"),
+        ("34", "ambient-udp-preflight"),
+    ] {
+        write_fake_proc_entry(root.path(), pid, "ferrum-edge\n");
+        write_fake_cmdline(root.path(), pid, &["/app/ferrum-edge", sub, "--live"]);
+    }
+    // A gateway started with flags only, and one whose cmdline is unreadable
+    // (kept: ambiguity is safer than a wrong pick).
+    write_fake_proc_entry(root.path(), "40", "ferrum-edge\n");
+    write_fake_cmdline(root.path(), "40", &["ferrum-edge", "run", "-s", "health"]);
+    write_fake_proc_entry(root.path(), "41", "ferrum-edge\n");
+
+    let pids = gateway_pids_from_procfs(root.path()).unwrap();
+    assert_eq!(pids, vec![1, 40, 41]);
+}
+
+#[test]
+fn test_gateway_pids_from_procfs_matches_exact_process_name() {
+    let root = TempDir::new().unwrap();
+    // The kernel writes `comm` with a trailing newline.
+    write_fake_proc_entry(root.path(), "1", "ferrum-edge\n");
+    write_fake_proc_entry(root.path(), "42", "ferrum-edge\n");
+    // Neighbours that `pgrep -x ferrum-edge` would not match either.
+    write_fake_proc_entry(root.path(), "7", "ferrum-edge-x\n");
+    write_fake_proc_entry(root.path(), "8", "ferrum\n");
+    write_fake_proc_entry(root.path(), "9", "sh\n");
+    // Non-PID entries (`self`, `sys`, ...) are not processes.
+    write_fake_proc_entry(root.path(), "self", "ferrum-edge\n");
+    // A process that exited between readdir and the `comm` read.
+    std::fs::create_dir_all(root.path().join("99")).unwrap();
+    std::fs::write(root.path().join("uptime"), "1.0 1.0\n").unwrap();
+
+    let pids = gateway_pids_from_procfs(root.path()).unwrap();
+    assert_eq!(pids, vec![1, 42]);
+}
+
+#[test]
+fn test_gateway_pids_from_procfs_feeds_single_gateway_selection() {
+    // The distroless image shape: the gateway is PID 1 and the reload CLI is a
+    // second `ferrum-edge` process. Selection must pick PID 1.
+    let root = TempDir::new().unwrap();
+    write_fake_proc_entry(root.path(), "1", "ferrum-edge\n");
+    write_fake_proc_entry(root.path(), "17", "ferrum-edge\n");
+    let pids = gateway_pids_from_procfs(root.path()).unwrap();
+    assert_eq!(select_gateway_pid(pids, 17).unwrap(), 1);
+}
+
+#[test]
+fn test_gateway_pids_from_procfs_unlistable_root_is_an_error() {
+    let root = TempDir::new().unwrap();
+    assert!(gateway_pids_from_procfs(&root.path().join("missing")).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_gateway_pids_from_real_procfs_lists_only_named_processes() {
+    // The test binary is not named `ferrum-edge`, so the real /proc scan must
+    // succeed and must not report this process.
+    let pids = gateway_pids_from_procfs(Path::new("/proc")).unwrap();
+    assert!(!pids.contains(&std::process::id()));
 }
 
 // ── select_gateway_pid tests ─────────────────────────────────────────────────
