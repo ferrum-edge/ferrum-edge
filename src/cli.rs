@@ -1839,13 +1839,16 @@ const NON_GATEWAY_SUBCOMMANDS: &[&str] = &[
     "version",
     "health",
     "ambient-udp-preflight",
-    // Clap's built-in help subcommand and the help/version flags.
+    // Clap's built-in help subcommand and the top-level version flags.
     "help",
-    "--help",
-    "-h",
     "--version",
     "-V",
 ];
+
+/// Help flags. Clap prints help and exits wherever one appears as an
+/// argument (`ferrum-edge --help`, `ferrum-edge run -h`), so such a process
+/// never serves.
+const HELP_FLAGS: &[&str] = &["--help", "-h"];
 
 /// Find the PIDs whose process name is exactly `ferrum-edge` by reading a
 /// procfs tree (`/proc` in production).
@@ -1854,8 +1857,9 @@ const NON_GATEWAY_SUBCOMMANDS: &[&str] = &[
 /// entry of `proc_root` is a process, and its `comm` file holds the process
 /// name followed by a newline. Entries that vanish or cannot be read while
 /// scanning (a process exiting, or one another user's `hidepid` mount hides)
-/// are skipped, as `pgrep` skips them. Only a `proc_root` that cannot be
-/// listed is an error, so the caller can fall back to `pgrep`.
+/// are skipped, as `pgrep` skips them. A `proc_root` that cannot be listed,
+/// or whose listing fails part-way, is an error, so the caller can fall back
+/// to `pgrep`.
 ///
 /// A process whose first argument (`/proc/<pid>/cmdline`) is a non-serving
 /// subcommand such as `health` is skipped too: in the official image the
@@ -1869,9 +1873,10 @@ const NON_GATEWAY_SUBCOMMANDS: &[&str] = &[
 pub fn gateway_pids_from_procfs(proc_root: &std::path::Path) -> std::io::Result<Vec<u32>> {
     let mut pids = Vec::new();
     for entry in std::fs::read_dir(proc_root)? {
-        let Ok(entry) = entry else {
-            continue;
-        };
+        // A failure while enumerating the directory makes the scan incomplete:
+        // report it so the caller falls back to `pgrep` instead of deciding
+        // from a partial list.
+        let entry = entry?;
         let Some(pid) = entry
             .file_name()
             .to_str()
@@ -1899,16 +1904,24 @@ pub fn gateway_pids_from_procfs(proc_root: &std::path::Path) -> std::io::Result<
 /// An exited process is not: a zombie's `cmdline` is empty, a fresh open of a
 /// reaped process's file fails with `ENOENT`, and a read of a file opened
 /// before the process was reaped fails with `ESRCH`. Nor is a process whose
-/// first argument is a non-serving subcommand or a help/version flag. Any
-/// other read error keeps the process.
+/// first argument is a non-serving subcommand or a version flag, or that
+/// passes `--help`/`-h` anywhere before `--`. Any other read error keeps the
+/// process.
 pub fn procfs_cmdline_is_gateway_candidate(cmdline: &std::io::Result<Vec<u8>>) -> bool {
     match cmdline {
         Ok(cmdline) if cmdline.is_empty() => false,
-        Ok(cmdline) => cmdline.split(|byte| *byte == 0).nth(1).is_none_or(|arg| {
-            !NON_GATEWAY_SUBCOMMANDS
-                .iter()
-                .any(|sub| sub.as_bytes() == arg)
-        }),
+        Ok(cmdline) => {
+            let args = cmdline.split(|byte| *byte == 0).skip(1);
+            let first_is_cli_only = args.clone().next().is_some_and(|arg| {
+                NON_GATEWAY_SUBCOMMANDS
+                    .iter()
+                    .any(|sub| sub.as_bytes() == arg)
+            });
+            let asks_for_help = args
+                .take_while(|arg| *arg != b"--".as_slice())
+                .any(|arg| HELP_FLAGS.iter().any(|flag| flag.as_bytes() == arg));
+            !first_is_cli_only && !asks_for_help
+        }
         Err(error) => !process_has_exited(error),
     }
 }

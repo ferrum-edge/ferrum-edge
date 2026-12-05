@@ -3,9 +3,8 @@
 use clap::Parser;
 use ferrum_edge::cli::{
     AmbientUdpPreflightArgs, Cli, Command, HealthArgs, ReloadArgs, RunArgs, ValidateArgs,
-    VersionArgs, execute_health, gateway_pids_from_pgrep_output, gateway_pids_from_procfs,
-    procfs_cmdline_is_gateway_candidate, resolve_settings_path, resolve_spec_path,
-    select_gateway_pid,
+    VersionArgs, execute_health, gateway_pids_from_procfs, procfs_cmdline_is_gateway_candidate,
+    resolve_settings_path, resolve_spec_path, select_gateway_pid,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -326,16 +325,31 @@ fn test_gateway_pids_from_procfs_skips_concurrent_cli_invocations() {
         write_fake_proc_entry(root.path(), pid, "ferrum-edge\n");
         write_fake_cmdline(root.path(), pid, &["/app/ferrum-edge", sub, "--live"]);
     }
-    // A gateway whose later arguments merely mention a subcommand name.
+    // `run --help` / `run -h` print help and exit.
+    write_fake_proc_entry(root.path(), "38", "ferrum-edge\n");
+    write_fake_cmdline(root.path(), "38", &["/app/ferrum-edge", "run", "--help"]);
+    write_fake_proc_entry(root.path(), "39", "ferrum-edge\n");
+    write_fake_cmdline(
+        root.path(),
+        "39",
+        &["/app/ferrum-edge", "run", "-s", "x.conf", "-h"],
+    );
+    // A gateway whose later arguments merely mention a subcommand or help.
     write_fake_proc_entry(root.path(), "40", "ferrum-edge\n");
     write_fake_cmdline(root.path(), "40", &["ferrum-edge", "run", "-s", "health"]);
+    write_fake_proc_entry(root.path(), "42", "ferrum-edge\n");
+    write_fake_cmdline(
+        root.path(),
+        "42",
+        &["ferrum-edge", "run", "-s", "/etc/help/--help.conf"],
+    );
     // A cmdline that exists but cannot be read (a directory here, standing in
     // for a permission error): kept, since ambiguity is safer than a wrong pick.
     write_fake_proc_entry(root.path(), "41", "ferrum-edge\n");
     std::fs::create_dir(root.path().join("41").join("cmdline")).unwrap();
 
     let pids = gateway_pids_from_procfs(root.path()).unwrap();
-    assert_eq!(pids, vec![1, 40, 41]);
+    assert_eq!(pids, vec![1, 40, 41, 42]);
 }
 
 #[test]
@@ -388,6 +402,7 @@ fn test_procfs_cmdline_read_errors_classify_exited_processes() {
 #[cfg(unix)]
 #[test]
 fn test_gateway_pids_from_pgrep_output_separates_no_match_from_failure() {
+    use ferrum_edge::cli::gateway_pids_from_pgrep_output;
     use std::os::unix::process::ExitStatusExt;
     // Raw wait statuses: exit code N is `N << 8`, a signal is its number.
     let exited = |code: i32| std::process::ExitStatus::from_raw(code << 8);
@@ -420,10 +435,12 @@ fn test_gateway_pids_from_procfs_matches_exact_process_name() {
     write_fake_cmdline(root.path(), "1", &["/app/ferrum-edge", "run"]);
     write_fake_proc_entry(root.path(), "42", "ferrum-edge\n");
     write_fake_cmdline(root.path(), "42", &["ferrum-edge"]);
-    // Neighbours that `pgrep -x ferrum-edge` would not match either.
-    write_fake_proc_entry(root.path(), "7", "ferrum-edge-x\n");
-    write_fake_proc_entry(root.path(), "8", "ferrum\n");
-    write_fake_proc_entry(root.path(), "9", "sh\n");
+    // Neighbours that `pgrep -x ferrum-edge` would not match either, each with
+    // a live gateway-like command line so only the name check excludes them.
+    for (pid, name) in [("7", "ferrum-edge-x\n"), ("8", "ferrum\n"), ("9", "sh\n")] {
+        write_fake_proc_entry(root.path(), pid, name);
+        write_fake_cmdline(root.path(), pid, &["/app/ferrum-edge", "run"]);
+    }
     // Non-PID entries (`self`, `sys`, ...) are not processes.
     write_fake_proc_entry(root.path(), "self", "ferrum-edge\n");
     // A process that exited between readdir and the `comm` read.
