@@ -180,7 +180,7 @@ ferrum-edge run --spec tests/config.yaml -v
 FERRUM_MODE=file \
 FERRUM_FILE_CONFIG_PATH=tests/config.yaml \
 FERRUM_LOG_LEVEL=info \
-cargo run --release -- run
+cargo run --release --bin ferrum-edge -- run
 ```
 
 With smart defaults, if `./ferrum.conf` and `./resources.yaml` exist in the current directory:
@@ -200,7 +200,7 @@ FERRUM_DB_URL="sqlite://ferrum.db?mode=rwc" \
 FERRUM_ADMIN_JWT_SECRET="change-me-dev-admin-secret-min-32-chars" \
 FERRUM_ADMIN_BIND_ADDRESS=127.0.0.1 \
 FERRUM_LOG_LEVEL=info \
-cargo run --release -- run
+cargo run --release --bin ferrum-edge -- run
 ```
 
 ### Database Mode (PostgreSQL)
@@ -211,7 +211,7 @@ FERRUM_DB_TYPE=postgres \
 FERRUM_DB_URL="postgres://user:pass@localhost/ferrum" \
 FERRUM_ADMIN_JWT_SECRET="change-me-dev-admin-secret-min-32-chars" \
 FERRUM_ADMIN_BIND_ADDRESS=127.0.0.1 \
-cargo run --release -- run
+cargo run --release --bin ferrum-edge -- run
 ```
 
 ### Database Mode (MongoDB)
@@ -223,7 +223,7 @@ FERRUM_DB_URL="mongodb://user:pass@localhost:27017/ferrum?authSource=admin" \
 FERRUM_MONGO_DATABASE=ferrum \
 FERRUM_ADMIN_JWT_SECRET="change-me-dev-admin-secret-min-32-chars" \
 FERRUM_ADMIN_BIND_ADDRESS=127.0.0.1 \
-cargo run --release -- run
+cargo run --release --bin ferrum-edge -- run
 ```
 
 ### Control Plane + Data Plane (local development)
@@ -243,7 +243,7 @@ FERRUM_DB_URL="sqlite://ferrum.db?mode=rwc" \
 FERRUM_ADMIN_JWT_SECRET="change-me-dev-admin-secret-min-32-chars" \
 FERRUM_CP_GRPC_LISTEN_ADDR="127.0.0.1:50051" \
 FERRUM_CP_DP_GRPC_JWT_SECRET="change-me-dev-cp-dp-secret-min-32-chars" \
-cargo run --release -- run
+cargo run --release --bin ferrum-edge -- run
 
 # Data Plane (single CP, loopback — local development only; its read-only
 # Admin API is on http://127.0.0.1:9001 so it does not collide with the CP's
@@ -253,7 +253,7 @@ FERRUM_DP_CP_GRPC_URLS="http://localhost:50051" \
 FERRUM_ADMIN_JWT_SECRET="change-me-dev-admin-secret-min-32-chars" \
 FERRUM_ADMIN_HTTP_PORT=9001 \
 FERRUM_CP_DP_GRPC_JWT_SECRET="change-me-dev-cp-dp-secret-min-32-chars" \
-cargo run --release -- run
+cargo run --release --bin ferrum-edge -- run
 
 # Data Plane (multi-CP failover over TLS — production shape)
 FERRUM_MODE=dp \
@@ -261,7 +261,7 @@ FERRUM_DP_CP_GRPC_URLS="https://cp1:50051,https://cp2:50051,https://cp3:50051" \
 FERRUM_DP_GRPC_TLS_CA_CERT_PATH="/certs/ca.pem" \
 FERRUM_ADMIN_JWT_SECRET="change-me-dev-admin-secret-min-32-chars" \
 FERRUM_CP_DP_GRPC_JWT_SECRET="change-me-dev-cp-dp-secret-min-32-chars" \
-cargo run --release -- run
+cargo run --release --bin ferrum-edge -- run
 ```
 
 For production CP/DP with TLS/mTLS, see [docs/cp_dp_mode.md](docs/cp_dp_mode.md#transport-security-tlsmtls). To intentionally run plaintext config sync on a networked address (trusted network, with compensating controls), set `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT=true` on both the CP and the DP. For multi-region high availability, see [docs/multi_region_ha.md](docs/multi_region_ha.md).

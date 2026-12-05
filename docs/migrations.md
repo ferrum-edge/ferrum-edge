@@ -487,13 +487,16 @@ FERRUM_MODE=migrate \
   ferrum-edge run
 ```
 
-For SQLite, `status` (and the dry run below) needs an existing database file:
-without `?mode=rwc` a missing file fails with
-`(code: 14) unable to open database file`, and these read-only commands should
-not create one. To inspect a database that does not exist yet, create an empty
-file first (`touch ferrum.db`).
+For SQLite, the URL, not the command, decides whether a missing file is
+created. With the plain URL shown here, `status` (and the dry run below) opens
+an existing file and fails on a missing one with
+`(code: 14) unable to open database file`. With `?mode=rwc` they create an empty
+file instead. Either way they leave the schema and migration history untouched,
+so a new or empty file reports every migration as pending. To inspect a
+database that does not exist yet, create an empty file first (`touch ferrum.db`)
+or add `?mode=rwc`.
 
-`status` is strictly read-only. If the core or plugin tracking table does not
+`status` never writes the schema or migration history. If the core or plugin tracking table does not
 exist, Ferrum reports every known migration as pending without creating either
 tracking table. If any applied sequence is unknown, incomplete, duplicate,
 orphaned, or checksum-drifted, `status` returns an integrity error and exits
