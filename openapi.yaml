@@ -13180,8 +13180,8 @@ components:
         update, and batch requests. Each type maps to an array of credential
         objects for zero-downtime rotation. Credential arrays must be non-empty
         and elements must be JSON objects. Credential values that serve as
-        lookup keys must be unique across all consumers and across all entries
-        within arrays. Max entries per type is controlled by
+        lookup keys must be unique across all consumers in the namespace and
+        across all entries within arrays. Max entries per type is controlled by
         `FERRUM_MAX_CREDENTIALS_PER_TYPE` (default: 2). Any other path-safe
         key (`additionalProperties`) is stored as a custom credential type:
         ordinary Consumer responses omit it (only admin-role reads such as
@@ -13202,7 +13202,7 @@ components:
           items:
             $ref: "#/components/schemas/KeyAuthCredential"
           minItems: 1
-          description: Multiple API key entries for zero-downtime rotation. Each `key` must be globally unique.
+          description: Multiple API key entries for zero-downtime rotation. Each `key` must be unique across all consumers in the namespace.
         basicauth:
           type: array
           items:
@@ -13300,8 +13300,9 @@ components:
         `mtls_auth.identity` is a non-secret lookup key and remains visible.
         Unknown/custom credential types and legacy extra fields are omitted so
         ordinary responses expose only the explicitly modeled safe projection.
-        `GET /backup` is the only surface that returns canonical unredacted
-        values.
+        Only admin-role reads such as `GET /backup` and
+        `GET /consumers/{id}/verification` return the stored, unredacted
+        values, custom types included.
       properties:
         keyauth:
           type: array
@@ -13473,7 +13474,8 @@ components:
           description: >-
             API key value. Must contain at least 16 non-whitespace characters
             and no more than 4096 characters, be free of disallowed ASCII
-            control bytes, and be globally unique across all consumers. The exact string `[REDACTED]` is
+            control bytes, and be unique across all consumers in the namespace
+            (a key used by another consumer there is rejected with `409`). The exact string `[REDACTED]` is
             reserved as the response redaction placeholder and is rejected as a
             stored key on every write surface; `jwt` and `hmac_auth` secrets
             exclude it implicitly through their 32-character minimum.
