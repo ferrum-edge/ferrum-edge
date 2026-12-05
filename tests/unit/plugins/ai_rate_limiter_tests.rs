@@ -10871,3 +10871,17 @@ async fn a_second_limiters_refusal_keeps_its_headers_through_rejection_replay() 
     // The admitting limiter still released its reservation.
     assert_eq!(observed_usage(&broad).await, 0);
 }
+
+#[test]
+fn a_fractional_redis_refusal_reports_whole_tokens_rounded_up() {
+    use ferrum_edge::plugins::utils::rate_limit::refused_reservation_usage_for_test as refused;
+    // Weighted usage 80.4 before a 30-token reservation (110.4 with it): only
+    // 19 whole tokens still fit under a ceiling of 100, so usage reads 81.
+    assert_eq!(refused(110.4, 30), 81);
+    // Whole values are unchanged.
+    assert_eq!(refused(110.0, 30), 80);
+    // A reservation alone over an empty window reports no usage.
+    assert_eq!(refused(150.0, 150), 0);
+    // Negative weighted usage (a negative previous counter) floors at zero.
+    assert_eq!(refused(-3.5, 10), 0);
+}

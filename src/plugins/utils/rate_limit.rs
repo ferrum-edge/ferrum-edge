@@ -1965,6 +1965,19 @@ pub(crate) fn weighted_window_count(previous: i64, current: i64, elapsed_fractio
     previous as f64 * (1.0 - elapsed_fraction.clamp(0.0, 1.0)) + current as f64
 }
 
+/// Whole-token usage reported with a refused AI token reservation, given the
+/// weighted usage that already includes the refused `tokens`. The weighted
+/// value is fractional; it is rounded UP so the `remaining` derived from it
+/// never advertises a token the budget could not admit (issue #7568).
+fn refused_reservation_usage(weighted_with_reservation: f64, tokens: u64) -> u64 {
+    (weighted_with_reservation.max(0.0).ceil() as u64).saturating_sub(tokens)
+}
+
+#[doc(hidden)]
+pub fn refused_reservation_usage_for_test(weighted_with_reservation: f64, tokens: u64) -> u64 {
+    refused_reservation_usage(weighted_with_reservation, tokens)
+}
+
 #[cfg(test)]
 impl FixedWindow {
     pub fn new(limit: u64, window_seconds: u64) -> Self {
@@ -3670,7 +3683,7 @@ impl RateLimitAlgorithm for AiTokenRateAlgorithm {
                     // weighted usage is fractional, and truncating it would
                     // advertise a `remaining` the budget cannot actually
                     // admit (issue #7568).
-                    let refused_usage = (weighted.max(0.0).ceil() as u64).saturating_sub(tokens);
+                    let refused_usage = refused_reservation_usage(weighted, tokens);
                     return Ok(RateLimitOutcome::deny()
                         .with_limit(limit)
                         .with_window(self.window_seconds)
