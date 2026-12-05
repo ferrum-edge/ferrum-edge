@@ -123,16 +123,16 @@ Each target represents a single backend server within an upstream.
 
 ### Weight
 
-The `weight` field controls how much traffic a target receives relative to others in weighted algorithms. A target with `weight: 5` receives 5x the traffic of a target with `weight: 1`. Only `weighted_round_robin` uses weights; the other algorithms ignore them.
+The `weight` field controls how much traffic a target receives relative to others in weighted algorithms. Over the long run, while both stay eligible, a target with `weight: 5` receives about 5x the picks of a target with `weight: 1`; short runs vary (see [Weighted Round Robin](#weighted-round-robin)). Only `weighted_round_robin` uses weights; the other algorithms ignore them.
 
 ```yaml
 targets:
   - host: "10.0.1.1"
     port: 8080
-    weight: 5    # receives 5/6 of traffic
+    weight: 5    # long-run reference share: 5/6 of picks
   - host: "10.0.1.2"
     port: 8080
-    weight: 1    # receives 1/6 of traffic
+    weight: 1    # long-run reference share: 1/6 of picks
 ```
 
 ### Path
@@ -160,7 +160,7 @@ When `path` is not set on a target, the proxy's `backend_path` is used as the pa
 
 Upstreams can define named `subsets` for Istio DestinationRule-style routing. A proxy selects a subset with `upstream_subset`; the referenced name must exist on the proxy's `upstream_id`, and the gateway rejects invalid references during config/admin validation.
 
-Subset matching is exact label matching: a target belongs to a subset when its `tags` contain every key/value pair from the subset's `labels`. Subsets can optionally override the parent upstream's load-balancing algorithm with `traffic_policy.load_balancer_algorithm`, and subset-scoped consistent hashing can set `traffic_policy.hash_on` using the same `ip`, `header:<name>`, or `cookie:<name>` syntax as upstream-level `hash_on`. Consistent-hash rings are kept per subset, and subset picks never use the parent upstream's weighted round-robin state. Sibling subsets can still share WRR state through a port override: on a port whose `port_overrides` entry explicitly sets weighted round robin, every subset's port pick uses the port's WRR state, so two subsets whose eligible targets match advance the same counters (see the sharing rules under [Weighted Round Robin](#weighted-round-robin)).
+Subset matching is exact label matching: a target belongs to a subset when its `tags` contain every key/value pair from the subset's `labels`. Subsets can optionally override the parent upstream's load-balancing algorithm with `traffic_policy.load_balancer_algorithm`, and subset-scoped consistent hashing can set `traffic_policy.hash_on` using the same `ip`, `header:<name>`, or `cookie:<name>` syntax as upstream-level `hash_on`. Subset picks never use the parent upstream's weighted round-robin state or consistent-hash ring. A subset-only pick, or a port-plus-subset pick that inherits the subset's consistent hashing, uses the subset's ring; when a `port_overrides` entry explicitly sets consistent hashing, a port-plus-subset pick uses the port's ring instead, filtered to the subset's eligible members. Sibling subsets can still share WRR state through a port override: on a port whose `port_overrides` entry explicitly sets weighted round robin, every subset's port pick uses the port's WRR state, so two subsets whose eligible targets match advance the same counters (see the sharing rules under [Weighted Round Robin](#weighted-round-robin)).
 
 If the selected subset has no healthy targets, selection fails **within** the subset: the load balancer stays in the configured subset and returns no target, and the parent upstream is not consulted or substituted. Unknown subset names never silently fall through to the full upstream. A passive ejection does not necessarily eliminate a member — an effective ejection cap can keep a passively-marked member eligible inside the subset.
 
@@ -195,7 +195,7 @@ upstreams:
 
 **Algorithm:** `round_robin` (default)
 
-Rotates requests across all healthy targets in sequential order, ignoring weight, so each target gets an equal share of the rotation's picks (see the concurrency model below for what else can advance the same counters).
+Rotates requests in sequential order across the targets eligible for the pick, ignoring weight. The eligible list is the healthy targets after any narrowing that runs first: locality preference can leave only the closest healthy targets, and a locality-distribute pick rotates inside its chosen bucket. While that list stays the same, each of its targets gets an equal share of the rotation's picks (see the concurrency model below for what else can advance the same counters).
 
 **Concurrency model:** Parent, port-override, and locality-distribute selection counters reuse the same 16 cache-line-padded per-thread shards as WRR (`wrr_counter_shard`). Each worker thread advances the shard assigned to it, so small healthy sets do not bounce a single shared cache line on every pick; shards are assigned to threads in turn, so with more than 16 threads several threads share a shard. Shards are initialized with distinct golden-ratio phase offsets (same stride family as non-zero WRR schedules) which reduces how often a synchronized first wave lands on one RR target, random seed, or distribute bucket; with few targets, several shards can still start on the same target. Workers do not share one global interleaving; each shard's tickets are themselves a full round-robin (or random / warm-up RR) walk, so long-run ratios stay even when every ticket on a shard is used by the same round-robin rotation over the same ordered candidate list. Which tickets any one thread gets depends on how it interleaves with other threads on the same shard. Any other pick that takes a ticket from the same counter with a different algorithm or a different ordered candidate list can skew the parent's share even over the long run: for example a retry that excludes the target already tried, or a subset pick that uses `random` or warms up `least_latency`.
 
