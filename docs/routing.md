@@ -277,7 +277,10 @@ The backend path is the base path (the selected target's `path`, else the proxy'
 | `/base/` | `/x` | `/base/x` |
 | `base` | `x` | `/base/x` |
 | `/base/` | _(empty, fully stripped)_ | `/base/` |
+| `base/` | _(empty, fully stripped)_ | `/base/` |
 | `/base` | _(empty, fully stripped)_ | `/base` |
+
+With no base path, a fully stripped request is sent to `/`.
 
 A trailing `/` on the base path and the leading `/` of the forwarded path collapse to one, so
 the join itself never creates the `//` empty segment the gateway refuses from clients (see
@@ -291,9 +294,9 @@ When `strip_listen_path: true`, the **matched portion** of the path is stripped 
 
 | Request Path | Regex Pattern | Match? | Remaining (to backend) |
 |---|---|---|---|
-| `/users/42/orders` | `/users/[^/]+/orders` | Yes | `/` |
+| `/users/42/orders` | `/users/[^/]+/orders` | Yes | _(empty)_ |
 | `/users/42/orders/pending` | `/users/[^/]+/orders` | **No** (blocked by `$`) | — |
-| `/users/42/orders/pending` | `/users/[^/]+/orders(/.*)?` | Yes | `/` |
+| `/users/42/orders/pending` | `/users/[^/]+/orders(/.*)?` | Yes | _(empty)_ |
 
 To match a prefix-shaped route and strip the full dynamic match, use an optional trailing group:
 
@@ -301,8 +304,8 @@ To match a prefix-shaped route and strip the full dynamic match, use an optional
 listen_path: "~/users/[^/]+/orders(/.*)?"
 strip_listen_path: true
 backend_path: "/internal"
-# /users/42/orders → backend receives /internal/
-# /users/42/orders/pending → backend receives /internal/
+# /users/42/orders → backend receives /internal
+# /users/42/orders/pending → backend receives /internal
 ```
 
 Because regex routes strip the whole matched range, the example above does not preserve `/pending` for the backend. If the backend needs the dynamic suffix, set `strip_listen_path: false` and let the backend consume the full request path, or model the suffix as separate routes.
@@ -313,7 +316,7 @@ For exact-path proxying (the default with full-path anchoring):
 listen_path: "~/users/[^/]+/orders"
 strip_listen_path: true
 backend_path: "/internal"
-# /users/42/orders → backend receives /internal/
+# /users/42/orders → backend receives /internal
 # /users/42/orders/pending → no match (404)
 ```
 

@@ -19697,8 +19697,9 @@ fn refresh_effective_backend_gateway_assertion_headers(
 /// separator is inserted (`/base` + `x` -> `/base/x`), and when both sides
 /// carry one, the remainder's leading `/` is dropped (`/base/` + `/x` ->
 /// `/base/x`, issue #7567) so the gateway never manufactures the `//` empty
-/// segment it refuses from clients. An empty remainder keeps the base path as
-/// written (`/base/` stays `/base/`).
+/// segment it refuses from clients. An empty remainder keeps the base path's
+/// configured trailing slash (`/base/` stays `/base/`; a relative `base/`
+/// gains only its leading slash and forwards `/base/`).
 #[derive(Clone, Copy)]
 struct BackendPathLayout {
     is_root: bool,

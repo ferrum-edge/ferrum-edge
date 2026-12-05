@@ -21,12 +21,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ai_semantic_cache` keys do not include the backend path, so Redis entries
   answered by `/base//x` before the upgrade can be served for the same
   request until `ttl_seconds` expires, and during a rolling upgrade old and
-  new gateways that share a Redis prefix serve each other's entries. Give the
-  upgraded gateways a new `redis_key_prefix` to keep them apart. Redis-backed
+  new gateways that share a Redis prefix serve each other's entries. Set a
+  new `ai_semantic_cache` `redis_key_prefix` on the upgraded gateways only, as
+  part of the upgrade, so no old gateway ever writes under it (an entry's TTL
+  restarts each time it is stored, so an old gateway still writing under the
+  shared prefix keeps old-path entries alive). Redis-backed
   `request_deduplication` records likewise still replay an operation
   completed before the upgrade for a retry with the same idempotency key
   (`X-Idempotent-Replayed: true`); that is the intended protection, and a new
-  key reaches `/base/x`. When a route-sensitive plugin has authorized the
+  key reaches `/base/x`. Do not rotate the `request_deduplication` prefix for
+  this upgrade: a retry of an operation that already completed would then
+  run again. When a route-sensitive plugin has authorized the
   first target's path and a non-empty path is forwarded, a retry to a target
   whose `path` differs only by a trailing slash (`/pkg.Service` and
   `/pkg.Service/`) now assembles the same path and is no longer refused; on
