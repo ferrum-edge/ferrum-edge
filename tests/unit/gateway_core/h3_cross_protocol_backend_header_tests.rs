@@ -103,6 +103,17 @@ fn plain_bridge_host_for(
     client_host: Option<&str>,
     backend_url: &str,
 ) -> String {
+    let headers: Vec<(&str, &str)> = client_host.map(|host| ("host", host)).into_iter().collect();
+    plain_bridge_host_with_headers(proxy_json, &headers, backend_url)
+}
+
+/// Build the plain-bridge request for `headers` (names as a request plugin
+/// left them) and return its single `Host`, asserting there is exactly one.
+fn plain_bridge_host_with_headers(
+    proxy_json: serde_json::Value,
+    headers: &[(&str, &str)],
+    backend_url: &str,
+) -> String {
     use ferrum_edge::_test_support::h3_plain_bridge_backend_request_for_test;
     use ferrum_edge::config::env_config::EnvConfig;
     use ferrum_edge::config::types::{GatewayConfig, Proxy};
@@ -119,9 +130,9 @@ fn plain_bridge_host_for(
     .expect("test proxy state should build");
     let mut proxy: Proxy = serde_json::from_value(proxy_json).expect("proxy fixture");
     proxy.normalize_fields();
-    let headers: std::collections::HashMap<String, String> = client_host
-        .map(|host| ("host".to_string(), host.to_string()))
-        .into_iter()
+    let headers: std::collections::HashMap<String, String> = headers
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
         .collect();
     let request =
         h3_plain_bridge_backend_request_for_test(&state, &proxy, &headers, backend_url, None)
@@ -248,5 +259,53 @@ async fn plain_bridge_without_a_host_sends_the_target_authority_not_the_sni_name
             "https://backend-sni.example:19443/echo",
         ),
         "127.0.0.1:19443"
+    );
+}
+
+/// A request plugin can leave a single operator-cased `Host` in the map. The
+/// bridge treats `Host` as a case-insensitive singleton: exactly one field is
+/// sent under either preservation setting, and with several spellings the
+/// lowercase key's value is the one preserved.
+#[tokio::test]
+async fn plain_bridge_sends_one_host_for_an_operator_cased_spelling() {
+    let rewrite = serde_json::json!({
+        "backend_scheme": "http",
+        "backend_host": "127.0.0.1",
+        "backend_port": 19101
+    });
+    let preserve = serde_json::json!({
+        "backend_scheme": "http",
+        "backend_host": "127.0.0.1",
+        "backend_port": 19101,
+        "preserve_host_header": true
+    });
+    let url = "http://127.0.0.1:19101/echo";
+    assert_eq!(
+        plain_bridge_host_with_headers(rewrite.clone(), &[("Host", "plugin.example")], url),
+        "127.0.0.1:19101"
+    );
+    assert_eq!(
+        plain_bridge_host_with_headers(preserve.clone(), &[("Host", "plugin.example")], url),
+        "plugin.example"
+    );
+    assert_eq!(
+        plain_bridge_host_with_headers(
+            rewrite,
+            &[("Host", "plugin.example"), ("host", "client.example")],
+            url
+        ),
+        "127.0.0.1:19101"
+    );
+    assert_eq!(
+        plain_bridge_host_with_headers(
+            preserve,
+            &[
+                ("HOST", "upper.example"),
+                ("host", "client.example"),
+                ("Host", "mixed.example")
+            ],
+            url
+        ),
+        "client.example"
     );
 }

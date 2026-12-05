@@ -72,7 +72,7 @@ fn start_counting_http_backend_on(
 fn start_host_echo_http_backend_on(
     listener: TcpListener,
     status: u16,
-    seen: Arc<std::sync::Mutex<Vec<String>>>,
+    seen: Arc<std::sync::Mutex<Vec<(String, String)>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -103,8 +103,14 @@ fn start_host_echo_http_backend_on(
                         name.eq_ignore_ascii_case("host").then(|| value.trim())
                     })
                     .collect();
+                let target = head
+                    .split("\r\n")
+                    .next()
+                    .and_then(|line| line.split(' ').nth(1))
+                    .unwrap_or_default()
+                    .to_string();
                 let body = format!("host={}", hosts.join(","));
-                seen.lock().unwrap().push(hosts.join(","));
+                seen.lock().unwrap().push((target, hosts.join(",")));
                 let response = format!(
                     "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -730,28 +736,49 @@ plugin_configs: []
         .env_port("FERRUM_PROXY_HTTPS_PORT")
         .expect("harness-allocated HTTPS port");
 
-    let url = format!("https://localhost:{https_port}/hostcheck");
-    for _ in 0..4 {
-        let body = h3_get_body(&url).await;
-        assert!(body.starts_with("host="), "unexpected body: {body}");
+    // Each request carries its own id, so every backend observation is tied
+    // to the client request that caused it: the failing target answers 503,
+    // the retry reaches the live target, and the client sees the live
+    // target's answer.
+    let mut retried = 0;
+    for id in 0..4 {
+        let body = h3_get_body(&format!("https://localhost:{https_port}/hostcheck?id={id}")).await;
+        let target = format!("/hostcheck?id={id}");
+        let failing_hosts: Vec<String> = failing_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(seen_target, _)| *seen_target == target)
+            .map(|(_, host)| host.clone())
+            .collect();
+        let live_hosts: Vec<String> = live_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(seen_target, _)| *seen_target == target)
+            .map(|(_, host)| host.clone())
+            .collect();
+        assert_eq!(
+            live_hosts,
+            vec![format!("127.0.0.1:{live_port}")],
+            "request {id} must reach the live target once with its own authority"
+        );
+        assert_eq!(
+            body,
+            format!("host=127.0.0.1:{live_port}"),
+            "request {id} must return the live target's answer"
+        );
+        for host in &failing_hosts {
+            assert_eq!(host, &format!("127.0.0.1:{failing_port}"), "request {id}");
+        }
+        if !failing_hosts.is_empty() {
+            retried += 1;
+        }
     }
-
-    let failing_seen = failing_seen.lock().unwrap().clone();
-    let live_seen = live_seen.lock().unwrap().clone();
     assert!(
-        !failing_seen.is_empty(),
-        "the failing target was never dialed"
+        retried > 0,
+        "no request was retried from the failing target to the live one"
     );
-    assert!(
-        !live_seen.is_empty(),
-        "no attempt was retried to the live target"
-    );
-    for host in &failing_seen {
-        assert_eq!(host, &format!("127.0.0.1:{failing_port}"));
-    }
-    for host in &live_seen {
-        assert_eq!(host, &format!("127.0.0.1:{live_port}"));
-    }
 
     gateway.shutdown();
     failing_task.abort();

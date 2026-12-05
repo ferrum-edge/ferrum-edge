@@ -1390,7 +1390,20 @@ pub(crate) fn build_plain_request_builder(
     // start that is transferred onto the response as `TotalTimeoutBody` and
     // would kill a slow-but-progressing SSE stream.
 
-    let original_host_header = proxy_headers.get("host").map(|s| s.as_str());
+    // `Host` is a singleton matched case-insensitively: a request plugin can
+    // leave one operator-cased spelling (`Host`) in the map, which the shared
+    // canonicalizer deliberately keeps as written. The exact lowercase key
+    // wins if several spellings are present, matching the canonicalizer.
+    let original_host_header = proxy_headers
+        .get("host")
+        .or_else(|| {
+            proxy_headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+                .min_by(|(a, _), (b, _)| a.cmp(b))
+                .map(|(_, value)| value)
+        })
+        .map(|s| s.as_str());
     let original_xff = proxy_headers.get("x-forwarded-for").map(|s| s.as_str());
     let peer_trusted =
         crate::proxy::forwarding_peer_is_trusted(xff_append_ip, &state.trusted_proxies);
@@ -1401,11 +1414,18 @@ pub(crate) fn build_plain_request_builder(
     // headers untouched.
     let remaining_grpc_timeout =
         grpc_deadline_at.map(grpc_proxy::remaining_grpc_timeout_header_value);
+    let mut host_sent = false;
     for (k, v) in proxy_headers {
         match k.as_str() {
-            "host" => {
+            // At most one `Host`, whatever spelling(s) the map holds.
+            name if name.eq_ignore_ascii_case("host") => {
+                if host_sent {
+                    continue;
+                }
+                host_sent = true;
                 if proxy.preserve_host_header {
-                    req_builder = req_builder.header("Host", v.as_str());
+                    let preserved = original_host_header.unwrap_or(v.as_str());
+                    req_builder = req_builder.header("Host", preserved);
                 } else {
                     // The selected target's FULL authority, default port
                     // omitted, exactly as proxy core's reqwest dispatch and
@@ -1444,7 +1464,7 @@ pub(crate) fn build_plain_request_builder(
     // selected target's authority explicitly, as proxy core's reqwest
     // dispatch does. Without an SNI override this is the same value the
     // client would derive (issue #7566).
-    if !proxy_headers.contains_key("host") {
+    if !host_sent {
         let outbound_host = crate::proxy::outbound_host_header_value(
             effective_host,
             effective_port,
