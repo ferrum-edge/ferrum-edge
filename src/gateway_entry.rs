@@ -962,7 +962,12 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
     // serves (issue #7576). The probe is a separate process: it sees these
     // settings only through the same environment or FERRUM_CONF_PATH, not a
     // settings file passed to `run -s`.
-    if let Some(source) = env_config.admin_allowlist_refused_health_probe() {
+    let effective_admin_bind = if env_config.mode == OperatingMode::NodeAgent {
+        modes::node_agent::node_agent_effective_admin_bind(&env_config.admin_bind_address)
+    } else {
+        env_config.admin_bind_address.clone()
+    };
+    if let Some(source) = env_config.admin_allowlist_refused_health_probe_at(&effective_admin_bind) {
         warn!(
             "FERRUM_ADMIN_ALLOWED_CIDRS does not admit {source}, the address a local \
              `ferrum-edge health` connects from for a wildcard FERRUM_ADMIN_BIND_ADDRESS, so \

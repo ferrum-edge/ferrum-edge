@@ -1676,6 +1676,20 @@ impl AdminBindSignals {
     }
 }
 
+/// The address node-agent admin will bind, as [`decide_admin_bind_address`]
+/// picks it, without logging: an allowlist with no explicit
+/// `FERRUM_ADMIN_BIND_ADDRESS` binds `0.0.0.0`; otherwise the configured
+/// address (the no-signal loopback pin matters only without an allowlist).
+/// Used for the startup health-probe allowlist warning (issue #7576).
+pub fn node_agent_effective_admin_bind(configured_bind: &str) -> String {
+    let signals = AdminBindSignals::from_env();
+    if !signals.bind_address_explicit && signals.allowed_cidrs_set {
+        "0.0.0.0".to_string()
+    } else {
+        configured_bind.to_string()
+    }
+}
+
 /// Pure helper: pick the admin listener bind address for node-agent mode.
 ///
 /// The admin bind defaults to loopback (`127.0.0.1`), keeping the admin surface

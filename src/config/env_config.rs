@@ -6745,8 +6745,12 @@ impl EnvConfig {
     /// address and the OS picks the source, so this returns `None`, as it does
     /// for a bind that does not parse (startup validation reports that).
     pub fn admin_local_health_probe_source(&self) -> Option<std::net::IpAddr> {
+        Self::local_health_probe_source_for_bind(&self.admin_bind_address)
+    }
+
+    fn local_health_probe_source_for_bind(bind: &str) -> Option<std::net::IpAddr> {
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-        match self.admin_bind_address.trim().parse::<IpAddr>().ok()? {
+        match bind.trim().parse::<IpAddr>().ok()? {
             IpAddr::V4(ip) if ip.is_unspecified() => Some(Ipv4Addr::LOCALHOST.into()),
             IpAddr::V6(ip) if ip.is_unspecified() => Some(Ipv6Addr::LOCALHOST.into()),
             IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified()) => {
@@ -6784,11 +6788,24 @@ impl EnvConfig {
     /// would use is active, the probe source is not known
     /// ([`Self::admin_local_health_probe_source`]), or the list admits it.
     pub fn admin_allowlist_refused_health_probe(&self) -> Option<std::net::IpAddr> {
+        self.admin_allowlist_refused_health_probe_at(&self.admin_bind_address)
+    }
+
+    /// [`Self::admin_allowlist_refused_health_probe`] for the admin listener's
+    /// effective bind address, when the mode binds somewhere other than
+    /// `FERRUM_ADMIN_BIND_ADDRESS` (node-agent admin with only an allowlist
+    /// set binds `0.0.0.0` while `FERRUM_ADMIN_BIND_ADDRESS` keeps its
+    /// `127.0.0.1` default, which is where the CLI connects, so the probe
+    /// arrives from loopback as for any IPv4 wildcard bind).
+    pub fn admin_allowlist_refused_health_probe_at(
+        &self,
+        effective_bind: &str,
+    ) -> Option<std::net::IpAddr> {
         if self.admin_allowed_cidrs.trim().is_empty() || !self.admin_health_probe_listener_active()
         {
             return None;
         }
-        let source = self.admin_local_health_probe_source()?;
+        let source = Self::local_health_probe_source_for_bind(effective_bind)?;
         let allowlist = crate::util::cidr::CidrSet::parse_strict(&self.admin_allowed_cidrs).ok()?;
         (!allowlist.contains(&source)).then(|| source.to_canonical())
     }

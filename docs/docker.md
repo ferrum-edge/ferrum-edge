@@ -230,14 +230,14 @@ docker ps
 curl -f http://localhost:9000/health
 ```
 
-With a wildcard admin bind, `ferrum-edge health` connects to loopback: `127.0.0.1` for `FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0` (or `::ffff:0.0.0.0`), `::1` for `::`. With a specific bind address it connects to that address and the OS picks the source, normally that same address. `FERRUM_ADMIN_ALLOWED_CIDRS` is enforced on every admin connection, loopback included, so an allowlist that omits that address resets the health check and the container stays `unhealthy` (and anything gated on it, such as `depends_on: condition: service_healthy`, never starts) even though the gateway is serving. Add the loopback address to the list, for example:
+With a wildcard admin bind, `ferrum-edge health` connects to loopback: `127.0.0.1` for `FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0` (or `::ffff:0.0.0.0`), `::1` for `::`. With a specific bind address it connects to that address and the OS picks the source, normally that same address. `FERRUM_ADMIN_ALLOWED_CIDRS` is enforced on every admin connection, loopback included, so an allowlist that omits that address resets the health check and the container stays `unhealthy` (and anything gated on it, such as `depends_on: condition: service_healthy`, never starts) even though the gateway is serving. Add the probe's source to the list: for a wildcard bind, the loopback address, for example:
 
 ```bash
 -e FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0 \
 -e FERRUM_ADMIN_ALLOWED_CIDRS=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32
 ```
 
-For a wildcard bind the gateway logs a startup warning when the allowlist does not admit the loopback address the health command uses. The built-in health check is a separate `ferrum-edge health` process: it reads the container environment and `FERRUM_CONF_PATH` (or the default `ferrum.conf` locations), not a settings file passed to `run -s`. If you configure the admin bind, ports or allowlist in a settings file, point `FERRUM_CONF_PATH` at it instead of using `-s`, so the probe and the gateway agree.
+For a wildcard bind the gateway logs a startup warning when the allowlist does not admit the loopback address the health command uses. The built-in health check is a separate `ferrum-edge health` process: it reads the container environment and `FERRUM_CONF_PATH` (or the default `ferrum.conf` locations), not a settings file passed to `run -s`. If you configure the admin bind or allowlist in a settings file, point `FERRUM_CONF_PATH` at it instead of using `-s`, so the probe and the gateway agree. The release image sets `FERRUM_ADMIN_HTTP_PORT` and `FERRUM_ADMIN_HTTPS_PORT` in its environment, which take precedence over file values for both, so change admin ports with container environment variables.
 
 When the plaintext admin listener is disabled (`FERRUM_ADMIN_HTTP_PORT=0`), the health command automatically detects this and connects via TLS instead. For self-signed certificates, add `--tls-no-verify`:
 
