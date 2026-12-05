@@ -1827,8 +1827,8 @@ const GATEWAY_PROCESS_NAME: &str = "ferrum-edge";
 /// The official images are distroless: the gateway is PID 1 and there is no
 /// `pgrep` (issue #7577).
 const RELOAD_PID_HINT: &str = "Pass the gateway PID with --pid. In the official container \
-image the gateway is PID 1: `docker exec <container> ferrum-edge reload --pid 1`, or \
-`docker kill -s HUP <container>`.";
+image started with its default entrypoint (no `docker run --init`) the gateway is PID 1: \
+`docker exec <container> ferrum-edge reload --pid 1`, or `docker kill -s HUP <container>`.";
 
 /// CLI subcommands that never serve traffic. A process running one of them is
 /// another short-lived CLI invocation (for example the image `HEALTHCHECK`'s
@@ -1854,9 +1854,12 @@ const NON_GATEWAY_SUBCOMMANDS: &[&str] = &[
 /// A process whose first argument (`/proc/<pid>/cmdline`) is a non-serving
 /// subcommand such as `health` is skipped too: in the official image the
 /// built-in `HEALTHCHECK` runs `ferrum-edge health` every 30 seconds, and a
-/// reload that overlapped it would otherwise report two gateways. A process
-/// whose `cmdline` cannot be read is kept, so an unreadable entry can only
-/// make the selection ambiguous, never pick a different process.
+/// reload that overlapped it would otherwise report two gateways. So is a
+/// process that has already exited: a zombie keeps its `comm` but has an empty
+/// `cmdline`, and a process that disappears between the two reads has no
+/// `cmdline` at all. A `cmdline` that exists but cannot be read for another
+/// reason (for example permissions) keeps the process, so such an entry can
+/// only make the selection ambiguous, never pick a different process.
 pub fn gateway_pids_from_procfs(proc_root: &std::path::Path) -> std::io::Result<Vec<u32>> {
     let mut pids = Vec::new();
     for entry in std::fs::read_dir(proc_root)? {
@@ -1876,17 +1879,18 @@ pub fn gateway_pids_from_procfs(proc_root: &std::path::Path) -> std::io::Result<
         if comm.strip_suffix('\n').unwrap_or(&comm) != GATEWAY_PROCESS_NAME {
             continue;
         }
-        let runs_cli_subcommand = std::fs::read(entry.path().join("cmdline"))
-            .ok()
-            .and_then(|cmdline| {
-                cmdline.split(|byte| *byte == 0).nth(1).map(|arg| {
-                    NON_GATEWAY_SUBCOMMANDS
-                        .iter()
-                        .any(|sub| sub.as_bytes() == arg)
-                })
-            })
-            .unwrap_or(false);
-        if !runs_cli_subcommand {
+        let is_candidate = match std::fs::read(entry.path().join("cmdline")) {
+            // Exited: a zombie (empty) or gone since the `comm` read.
+            Ok(cmdline) if cmdline.is_empty() => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Ok(cmdline) => cmdline.split(|byte| *byte == 0).nth(1).is_none_or(|arg| {
+                !NON_GATEWAY_SUBCOMMANDS
+                    .iter()
+                    .any(|sub| sub.as_bytes() == arg)
+            }),
+            Err(_) => true,
+        };
+        if is_candidate {
             pids.push(pid);
         }
     }
@@ -1925,19 +1929,33 @@ fn gateway_pids_from_pgrep() -> Result<Vec<u32>, String> {
         .output()
         .map_err(|e| format!("Failed to run pgrep to find the gateway: {e}. {RELOAD_PID_HINT}"))?;
 
-    // pgrep exits 1 when nothing matched; `select_gateway_pid` reports that.
-    if !output.status.success() {
-        return Ok(Vec::new());
-    }
+    gateway_pids_from_pgrep_output(output.status, &output.stdout)
+}
 
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(|line| {
-            line.trim()
-                .parse::<u32>()
-                .map_err(|_| "pgrep returned a non-numeric process ID".to_string())
-        })
-        .collect()
+/// Interpret one `pgrep -x ferrum-edge` run.
+///
+/// Exit 0 lists PIDs and exit 1 means nothing matched (`select_gateway_pid`
+/// reports that). Any other outcome (a syntax or internal error, or
+/// termination by a signal) means detection itself failed, which must not
+/// read as "no gateway is running".
+pub fn gateway_pids_from_pgrep_output(
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+) -> Result<Vec<u32>, String> {
+    match status.code() {
+        Some(0) => String::from_utf8_lossy(stdout)
+            .lines()
+            .map(|line| {
+                line.trim()
+                    .parse::<u32>()
+                    .map_err(|_| "pgrep returned a non-numeric process ID".to_string())
+            })
+            .collect(),
+        Some(1) => Ok(Vec::new()),
+        _ => Err(format!(
+            "pgrep could not search for the gateway ({status}). {RELOAD_PID_HINT}"
+        )),
+    }
 }
 
 #[cfg(test)]
