@@ -983,6 +983,97 @@ async fn test_key_auth_refuses_a_repeated_query_credential() {
     }
 }
 
+/// Another mechanism wins a multi-auth chain while the query credential is
+/// repeated, including a spelling that Ferrum's decoded map does not hold
+/// under the configured name (a configured name carrying a percent escape is
+/// matched on its raw spelling). Discovery runs for every auth instance before
+/// the chain short-circuits, so every occurrence is marked for policy
+/// redaction and stripped from the forwarded query.
+#[tokio::test]
+async fn test_key_auth_hides_a_repeated_credential_when_another_mechanism_wins() {
+    let header_plugin =
+        std::sync::Arc::new(KeyAuth::new(&json!({})).expect("valid header key auth config"));
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for (name, raw_query) in [
+        (
+            "api_key",
+            "api_key=one-key-0123456789&keep=1&api%5Fkey=two-key-0123456789",
+        ),
+        (
+            "tok%41",
+            "tok%41=one-key-0123456789&keep=1&tok%41=two-key-0123456789",
+        ),
+    ] {
+        let query_plugin = std::sync::Arc::new(
+            KeyAuth::new(&json!({"key_location": format!("query:{name}")}))
+                .expect("valid query key auth config"),
+        );
+        for (mode, plugins) in [
+            // Multi-auth, the header mechanism first and second.
+            (
+                ferrum_edge::config::types::AuthMode::Multi,
+                vec![header_plugin.clone(), query_plugin.clone()],
+            ),
+            (
+                ferrum_edge::config::types::AuthMode::Multi,
+                vec![query_plugin.clone(), header_plugin.clone()],
+            ),
+            // Single mode: an earlier success means the query plugin never
+            // authenticates.
+            (
+                ferrum_edge::config::types::AuthMode::Single,
+                vec![header_plugin.clone(), query_plugin.clone()],
+            ),
+        ] {
+            let auth_plugins: Vec<std::sync::Arc<dyn ferrum_edge::plugins::Plugin>> = plugins
+                .into_iter()
+                .map(|plugin| plugin as std::sync::Arc<dyn ferrum_edge::plugins::Plugin>)
+                .collect();
+            let mut ctx = context_with_raw_query(raw_query);
+            if name == "tok%41" {
+                assert!(
+                    !ctx.query_params.contains_key(name),
+                    "the decoded map does not hold the raw-spelled name"
+                );
+            }
+            ctx.headers
+                .insert("x-api-key".to_string(), "test-api-key".to_string());
+            assert!(
+                ferrum_edge::proxy::run_authentication_phase(
+                    mode,
+                    &auth_plugins,
+                    &mut ctx,
+                    &consumer_index,
+                )
+                .await
+                .is_none(),
+                "{raw_query}"
+            );
+            assert_eq!(
+                ctx.identified_consumer
+                    .as_ref()
+                    .map(|c| c.username.as_str()),
+                Some(create_test_consumer().username.as_str()),
+                "admitted as the header key's consumer, never a repeated key"
+            );
+            assert_eq!(
+                ctx.metadata
+                    .get(&format!("auth.query_credential_param.{name}"))
+                    .map(String::as_str),
+                Some("true"),
+                "{raw_query}"
+            );
+            let mut backend_headers = ctx.headers.clone();
+            for plugin in &auth_plugins {
+                assert_continue(plugin.before_proxy(&mut ctx, &mut backend_headers).await);
+            }
+            let forwarded =
+                ferrum_edge::_test_support::effective_backend_query_string_for_test(&ctx);
+            assert_eq!(forwarded, "keep=1", "{raw_query}");
+        }
+    }
+}
+
 /// A single occurrence among other parameters, or a different name that
 /// merely shares a prefix, still authenticates.
 #[tokio::test]

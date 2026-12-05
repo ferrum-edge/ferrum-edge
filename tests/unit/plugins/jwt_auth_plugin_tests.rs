@@ -1921,6 +1921,76 @@ async fn semicolon_inside_a_query_value_is_not_a_token_alias() {
     assert!(ctx.identified_consumer.is_some());
 }
 
+/// A repeated query token beside another winning mechanism, including a
+/// configured name that Ferrum's decoded map does not hold under its raw
+/// spelling: in either multi-auth order the request is admitted as the other
+/// mechanism's consumer, and every occurrence is marked and stripped.
+#[tokio::test]
+async fn repeated_query_token_is_hidden_when_another_mechanism_wins() {
+    let key_plugin = std::sync::Arc::new(
+        ferrum_edge::plugins::key_auth::KeyAuth::new(&json!({})).expect("valid key auth config"),
+    );
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for (name, raw_query) in [
+        (
+            "tenant_jwt",
+            "tenant_jwt=one.jwt.value&keep=1&tenant%5Fjwt=two.jwt.value",
+        ),
+        ("tok%41", "tok%41=one.jwt.value&keep=1&tok%41=two.jwt.value"),
+    ] {
+        let jwt_plugin = std::sync::Arc::new(
+            JwtAuth::new(&json!({
+                "token_lookup": format!("query:{name}"),
+                "hide_credentials": true
+            }))
+            .unwrap(),
+        );
+        for auth_plugins in [
+            vec![
+                key_plugin.clone() as std::sync::Arc<dyn Plugin>,
+                jwt_plugin.clone() as std::sync::Arc<dyn Plugin>,
+            ],
+            vec![
+                jwt_plugin.clone() as std::sync::Arc<dyn Plugin>,
+                key_plugin.clone() as std::sync::Arc<dyn Plugin>,
+            ],
+        ] {
+            let mut ctx = context_with_raw_query(raw_query);
+            if name == "tok%41" {
+                assert!(!ctx.query_params.contains_key(name));
+            }
+            ctx.headers
+                .insert("x-api-key".to_string(), "test-api-key".to_string());
+            assert!(
+                ferrum_edge::proxy::run_authentication_phase(
+                    ferrum_edge::config::types::AuthMode::Multi,
+                    &auth_plugins,
+                    &mut ctx,
+                    &consumer_index,
+                )
+                .await
+                .is_none(),
+                "{raw_query}"
+            );
+            assert_eq!(ctx.auth_method, Some("key_auth"));
+            assert_eq!(
+                ctx.metadata
+                    .get(&format!("auth.query_credential_param.{name}"))
+                    .map(String::as_str),
+                Some("true"),
+                "{raw_query}"
+            );
+            let mut backend_headers = ctx.headers.clone();
+            for plugin in &auth_plugins {
+                assert_continue(plugin.before_proxy(&mut ctx, &mut backend_headers).await);
+            }
+            let forwarded =
+                ferrum_edge::_test_support::effective_backend_query_string_for_test(&ctx);
+            assert_eq!(forwarded, "keep=1", "{raw_query}");
+        }
+    }
+}
+
 /// Another mechanism wins a multi-auth chain before `jwt_auth` runs while the
 /// custom query token rides only behind a `;`. Discovery runs for every auth
 /// instance before the chain short-circuits, and `before_proxy` runs for every

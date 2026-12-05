@@ -355,7 +355,6 @@ auth_flow::impl_auth_plugin!(
         }
     }
 
-
     fn request_headers_to_redact(&self) -> &[String] {
         &self.request_headers_to_redact
     }

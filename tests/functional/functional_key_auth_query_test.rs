@@ -1,4 +1,5 @@
-//! End-to-end key_auth query credential parity across HTTP/1.1, HTTP/2, and HTTP/3.
+//! End-to-end key_auth query credential parity across HTTP/1.1, HTTP/2, HTTP/3,
+//! WebSocket upgrades, and gRPC over HTTP/3.
 
 use crate::common::{EchoServer, TestGateway, spawn_http_echo};
 use crate::scaffolding::clients::{GetOptions, Http3Client};
@@ -57,6 +58,28 @@ async fn key_auth_decodes_and_strips_query_credentials_on_h1_h2_h3() {
             body.contains("Ambiguous API key query parameter"),
             "{protocol} refused a repeated API-key query parameter for another reason: {body}"
         );
+    }
+
+    // The WebSocket upgrade runs the same authentication phase before the
+    // handshake completes.
+    let ws_url = harness
+        .http1_url(REPEATED_QUERY)
+        .replacen("http://", "ws://", 1);
+    match tokio_tungstenite::connect_async(&ws_url).await {
+        Ok(_) => panic!("a WebSocket upgrade with a repeated API-key query parameter was admitted"),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            let body = response
+                .body()
+                .as_ref()
+                .map(|body| String::from_utf8_lossy(body).into_owned())
+                .unwrap_or_default();
+            assert!(
+                body.contains("Ambiguous API key query parameter"),
+                "the WebSocket upgrade was refused for another reason: {body}"
+            );
+        }
+        Err(other) => panic!("expected an HTTP 401 handshake rejection, got {other:?}"),
     }
 
     let client = Http3Client::insecure().expect("h3 client");

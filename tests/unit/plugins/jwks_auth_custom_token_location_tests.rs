@@ -446,6 +446,10 @@ async fn custom_header_token_does_not_reach_default_provider_without_authorizati
 const AMBIGUOUS_QUERY_TOKEN_BODY: &str = r#"{"error":"Ambiguous token query parameter"}"#;
 
 fn query_only_plugin(forward_original_token: bool) -> JwksAuth {
+    query_only_plugin_named("access_token", forward_original_token)
+}
+
+fn query_only_plugin_named(param: &str, forward_original_token: bool) -> JwksAuth {
     let jwks = build_rsa_jwks_from_pem(include_bytes!(
         "../../../tests/fixtures/test_rsa_public.pem"
     ))
@@ -455,7 +459,7 @@ fn query_only_plugin(forward_original_token: bool) -> JwksAuth {
             "providers": [{
                 "issuer": "https://issuer.example.com",
                 "jwks": jwks,
-                "from_params": ["access_token"],
+                "from_params": [param],
                 "forward_original_token": forward_original_token
             }]
         }),
@@ -724,6 +728,57 @@ async fn ambiguous_query_token_is_terminal_beside_a_valid_header_token() {
             Some("header-user"),
             "{config}"
         );
+    }
+}
+
+/// The repeated-name discovery branch for a name Ferrum's decoded map does
+/// not hold under the configured spelling (a configured name with a percent
+/// escape is matched on its raw spelling): with either plugin order, another
+/// mechanism wins, and every occurrence is marked for redaction and stripped.
+#[tokio::test]
+async fn repeated_raw_spelled_query_token_is_hidden_in_either_plugin_order() {
+    let jwks_plugin = std::sync::Arc::new(query_only_plugin_named("tok%41", false));
+    let key_plugin = std::sync::Arc::new(
+        ferrum_edge::plugins::key_auth::KeyAuth::new(&json!({})).expect("valid key auth config"),
+    );
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for auth_plugins in [
+        vec![
+            key_plugin.clone() as std::sync::Arc<dyn Plugin>,
+            jwks_plugin.clone() as std::sync::Arc<dyn Plugin>,
+        ],
+        vec![
+            jwks_plugin.clone() as std::sync::Arc<dyn Plugin>,
+            key_plugin.clone() as std::sync::Arc<dyn Plugin>,
+        ],
+    ] {
+        let mut ctx = ctx_with_raw_query("tok%41=one&keep=1&tok%41=two");
+        assert!(!ctx.query_params.contains_key("tok%41"));
+        ctx.headers
+            .insert("x-api-key".to_string(), "test-api-key".to_string());
+        assert!(
+            ferrum_edge::proxy::run_authentication_phase(
+                ferrum_edge::config::types::AuthMode::Multi,
+                &auth_plugins,
+                &mut ctx,
+                &consumer_index,
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(ctx.auth_method, Some("key_auth"));
+        assert_eq!(
+            ctx.metadata
+                .get("auth.query_credential_param.tok%41")
+                .map(String::as_str),
+            Some("true")
+        );
+        let mut headers = ctx.headers.clone();
+        for plugin in &auth_plugins {
+            assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+        }
+        let forwarded = ferrum_edge::_test_support::effective_backend_query_string_for_test(&ctx);
+        assert_eq!(forwarded, "keep=1");
     }
 }
 

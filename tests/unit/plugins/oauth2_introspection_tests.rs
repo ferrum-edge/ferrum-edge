@@ -3609,6 +3609,13 @@ fn discovery_refresh_interval_is_bounded_and_requires_discovery() {
 const AMBIGUOUS_QUERY_TOKEN_BODY: &str = r#"{"error":"Ambiguous token query parameter"}"#;
 
 fn query_only_introspection(forward_original_token: bool) -> Oauth2Introspection {
+    query_only_introspection_named("access_token", forward_original_token)
+}
+
+fn query_only_introspection_named(
+    param: &str,
+    forward_original_token: bool,
+) -> Oauth2Introspection {
     // The endpoint is never dialed: every request below is decided before
     // introspection.
     Oauth2Introspection::new(
@@ -3616,7 +3623,7 @@ fn query_only_introspection(forward_original_token: bool) -> Oauth2Introspection
             "providers": [{
                 "introspection_endpoint": "http://127.0.0.1:8181/introspect",
                 "client_auth": {"method": "none"},
-                "from_params": ["access_token"],
+                "from_params": [param],
                 "forward_original_token": forward_original_token
             }]
         }),
@@ -4003,6 +4010,50 @@ async fn repeated_query_token_is_terminal_beside_a_header_token_without_introspe
     );
 }
 
+/// The repeated-name discovery branch for a name Ferrum's decoded map does
+/// not hold under the configured spelling: with either plugin order, another
+/// mechanism wins without an introspection call, and every occurrence is
+/// marked for redaction and stripped.
+#[tokio::test]
+async fn repeated_raw_spelled_query_token_is_hidden_in_either_plugin_order() {
+    let introspection = Arc::new(query_only_introspection_named("tok%41", false));
+    let key_auth = Arc::new(KeyAuth::new(&json!({})).expect("valid key auth config"));
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for auth_plugins in [
+        vec![
+            key_auth.clone() as Arc<dyn Plugin>,
+            introspection.clone() as Arc<dyn Plugin>,
+        ],
+        vec![
+            introspection.clone() as Arc<dyn Plugin>,
+            key_auth.clone() as Arc<dyn Plugin>,
+        ],
+    ] {
+        let mut ctx = ctx_with_raw_query("tok%41=one&keep=1&tok%41=two");
+        assert!(!ctx.query_params.contains_key("tok%41"));
+        ctx.headers
+            .insert("x-api-key".to_string(), "test-api-key".to_string());
+        assert!(
+            run_authentication_phase(AuthMode::Multi, &auth_plugins, &mut ctx, &consumer_index)
+                .await
+                .is_none()
+        );
+        assert_eq!(ctx.auth_method, Some("key_auth"));
+        assert_eq!(
+            ctx.metadata
+                .get("auth.query_credential_param.tok%41")
+                .map(String::as_str),
+            Some("true")
+        );
+        let mut headers = ctx.headers.clone();
+        for plugin in &auth_plugins {
+            assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+        }
+        let forwarded = ferrum_edge::_test_support::effective_backend_query_string_for_test(&ctx);
+        assert_eq!(forwarded, "keep=1");
+    }
+}
+
 /// Another mechanism wins a multi-auth chain before `oauth2_introspection`
 /// runs while the query token is repeated: discovery marks it for redaction
 /// and, because the provider does not forward the original token, removes
@@ -4023,6 +4074,12 @@ async fn repeated_query_token_is_hidden_when_another_mechanism_wins() {
             .is_none()
     );
     assert_eq!(ctx.auth_method, Some("key_auth"));
+    assert_eq!(
+        ctx.metadata
+            .get("auth.query_credential_param.access_token")
+            .map(String::as_str),
+        Some("true")
+    );
     assert_eq!(
         ctx.metadata
             .get("auth.strip_query_param.access_token")

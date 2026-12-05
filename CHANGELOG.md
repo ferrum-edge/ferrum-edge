@@ -15,14 +15,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`Ambiguous API key query parameter` / `Ambiguous token query parameter`),
   a request whose configured query credential name occurs in more than one
   `&`-separated pair (matched by raw spelling or any percent/form decoding),
-  the same way a `;` sub-parameter alias is already refused. When another
-  mechanism authenticates the request first, the repeated parameter is
-  treated like a `;` alias: marked for policy redaction and removed from the
-  forwarded query under `hide_credentials` (`forward_original_token: false`
-  for `jwks_auth` / `oauth2_introspection`). `oidc_relying_party` refuses a
-  callback that repeats `state`, `code` or `error` with `400`
-  (`Repeated callback parameter`) before it consumes the pending login.
-  Clients must send each of these parameters once.
+  the same way a `;` sub-parameter alias is already refused. The refusal is
+  that plugin's own result: another mechanism can still authenticate the
+  request (an earlier plugin in either `auth_mode`, or a later one in
+  `auth_mode: multi`, whose success supersedes the refusal), and the request
+  is then admitted as that mechanism's identity. The repeated parameter is
+  then treated like a `;` alias: marked for policy redaction and removed from
+  the forwarded query under `hide_credentials` (`forward_original_token:
+  false` for `jwks_auth` / `oauth2_introspection`); otherwise it is forwarded
+  unchanged. `oidc_relying_party` refuses a callback that repeats `state`,
+  `code` or `error` with `400` (`Repeated callback parameter`) before it
+  consumes the pending login. Each of these parameters may appear at most
+  once.
 
 ## [1.0.1] - 2026-12-04
 

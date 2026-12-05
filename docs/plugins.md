@@ -2752,7 +2752,7 @@ carrying `&` segment is removed from the forwarded query even when another
 mechanism authenticates the request.
 A `from_params` name that occurs in more than one `&` pair
 (`?access_token=a&access_token=b`, matched the same way) is refused the same
-way and is equally terminal for the instance (when another mechanism authenticates first, it is hidden the same way as a
+way and is equally terminal for the instance (when another mechanism authenticates the request, it is hidden the same way as a
 `;` alias; see
 [`key_auth`](#key_auth) **Repeated query credentials**).
 
@@ -2889,7 +2889,7 @@ mechanism authenticates the request.
 A `from_params` name that occurs in more than one `&` pair
 (`?access_token=a&access_token=b`, matched the same way) is refused the same
 way, before any introspection call, and is equally terminal for the instance
-(when another mechanism authenticates first, it is hidden the same way as a
+(when another mechanism authenticates the request, it is hidden the same way as a
 `;` alias; see [`key_auth`](#key_auth) **Repeated query credentials**).
 
 Ordinary bearer tokens are supported, and with `providers[].accept_mtls_bound_tokens: true` so are RFC 8705 certificate-bound tokens: an active response whose `cnf` is exactly one non-empty `x5t#S256` member is admitted only when the request arrived over frontend mTLS with a client certificate whose base64url SHA-256 DER thumbprint matches (see [Frontend TLS](frontend_tls.md)); a missing or different certificate is a `401` with `Bearer error="invalid_token"` and the body `{"error":"mTLS binding mismatch"}`. The binding is retained with the cached result and re-verified on every request, including cache hits, before any scope or role decision is revealed. Every other confirmation — DPoP `jkt`, `jwk`, a `cnf` with additional or unknown members, or any `cnf` while the flag is off — and every non-Bearer `token_type` (including `DPoP`) fail closed with a `401`, because this plugin does not validate DPoP proofs. A JSON `null` `cnf` or `token_type` is read as omitted. Missing or non-Boolean `active` members, oversized/malformed responses, provider transport failures, and non-success provider responses are treated as dependency failures and return `503`; only explicit `active: false` is negative-cached and returned as `401`.
@@ -3125,8 +3125,10 @@ forwarded query. A `;` inside a value is part of that value, not an alias.
 The `key_auth` rule for repeated query credentials applies too: a configured
 query name that occurs in more than one `&` pair (`?jwt=a&jwt=b`) is refused
 with `401` `{"error":"Ambiguous token query parameter"}`, and when another
-mechanism authenticates first it is marked for redaction and, with
-`hide_credentials`, removed from the forwarded query.
+mechanism authenticates the request it is marked for redaction and, with
+`hide_credentials`, removed from the forwarded query (see
+[`key_auth`](#key_auth) **Repeated query credentials** for when another
+mechanism's success supersedes the refusal).
 
 Registered claims are validated for shape as well as value. A present `iss` must be exactly one string (RFC 7519 §4.1.1): an array, object, number, boolean, or null `iss` is rejected with the generic `401` even when one array element matches a configured issuer, and even when no issuer is configured. `exp` is an RFC 7519 §2 NumericDate — a JSON number that may carry a fractional part — so a conforming fractional expiry bounds the authenticated stream exactly like an integer one; fractional `exp` seconds truncate toward the past, so the enforced expiry is never later than the one the token states. `nbf` presence and validation are delegated to the JWT validation layer, which decides them on its own terms; Ferrum does not normalize a fractional `nbf`.
 
@@ -3226,11 +3228,24 @@ including a valueless `?api_key` or a repeat of the same value), it refuses it
 with `401` `{"error":"Ambiguous API key query parameter"}`, whichever
 occurrence holds a valid key. If the request also carries a key in another
 configured location, the multi-location refusal
-(`Ambiguous API key locations`) is reported instead. When another mechanism
-authenticates the request before `key_auth` runs (multi-auth, or an earlier
-plugin in single mode), the repeated parameter is handled like a `;` alias:
-it is marked for policy redaction and, with `hide_credentials`, every
-occurrence is removed from the forwarded query. Send the credential once.
+(`Ambiguous API key locations`) is reported instead.
+
+The refusal is `key_auth`'s own result, like any other `key_auth` rejection,
+so another mechanism can still authenticate the request: an earlier plugin
+in either `auth_mode` (`key_auth` then does not run), or, in
+`auth_mode: multi`, a later plugin, whose success supersedes the refusal. The
+request is then admitted as that mechanism's identity, never as either
+repeated key. If no mechanism succeeds in `auth_mode: multi`, the usual
+precedence picks the response, so another plugin's rejection can be reported
+instead of the ambiguity (see [Multi-Authentication Mode](#multi-authentication-mode)
+above). Whenever the request is admitted, the repeated parameter is handled
+like a `;` alias: every occurrence is marked for policy redaction and, with
+`hide_credentials`, removed from the forwarded query. With
+`hide_credentials: false` the backend receives every occurrence unchanged,
+exactly as it receives a single unvalidated `api_key` beside another
+mechanism's credential; a backend must rely on the gateway's consumer
+headers, not on a forwarded query key, to know who was authenticated. Send
+the credential once.
 
 **Request trailers.** Every configured `header:<name>` location is also removed
 from the client's request trailers on every protocol path (HTTP/1.1, HTTP/2,
