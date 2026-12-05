@@ -708,31 +708,33 @@ docker-compose --profile postgres up -d ferrum-postgres
 
 ## Docker Compose Commands
 
-Every service belongs to a profile, so name the profile (or the service) when you
-start, stop, or restart a stack; `up` or `down` with neither selects no services.
-The SQLite stack is shown; substitute `postgres`, `mongodb`, or `cp-dp`.
+Every service belongs to a profile, so `up` needs the profile or the service
+name; a bare `up` selects no services. To stop or remove one stack, name its
+services: depending on the Compose version, `down` (with or without `--profile`)
+can stop every stack in the project and `down -v` can delete every stack's
+volumes. The SQLite stack is shown; for the others use their profile
+(`postgres`, `mongodb`, `cp-dp`) and service names.
 
 ```bash
 # Start services
 docker-compose --profile sqlite up -d
 
 # View logs
-docker-compose --profile sqlite logs -f ferrum-sqlite
+docker-compose logs -f ferrum-sqlite
 
-# Stop services
-docker-compose --profile sqlite down
+# Stop services (containers and data are kept; start again with `up`)
+docker-compose stop ferrum-sqlite
 
-# Remove the SQLite data volume. Stop the service and delete the volume by name
-# (check `docker volume ls` for the project-prefixed name); do not rely on
-# `down -v`, which on some Compose versions also deletes other profiles' volumes
-docker-compose --profile sqlite rm -sf ferrum-sqlite
+# Remove the containers, then the SQLite data volume by name
+# (check `docker volume ls` for the project-prefixed name)
+docker-compose rm -sf ferrum-sqlite
 docker volume rm <project>_ferrum_data
 
 # Restart a service
-docker-compose --profile sqlite restart ferrum-sqlite
+docker-compose restart ferrum-sqlite
 
 # Check health (container HEALTHCHECK; admin port is not published by default)
-docker-compose --profile sqlite ps
+docker-compose ps
 
 # View resource usage
 docker stats

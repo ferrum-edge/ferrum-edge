@@ -2,8 +2,9 @@
 # Hosted check for the disposable Compose fixtures: each profile renders with
 # only its own variables, Mongo and PostgreSQL stay out of default startup and
 # refuse a missing password, SQL ports bind loopback only, SQL requires TLS,
-# and generated passwords never reach argv, Docker metadata, healthcheck
-# output, or container logs. Secrets are compared with bash
+# and the SQL TLS fixture's generated passwords (secret files) never reach argv,
+# Docker metadata, healthcheck output, or container logs. The sample-stack
+# PostgreSQL and Mongo passwords are plain service environment by design. Secrets are compared with bash
 # pattern matching only, so the check itself never puts one on argv.
 set +x
 set -euo pipefail
