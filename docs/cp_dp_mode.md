@@ -926,6 +926,8 @@ DPs handle both types transparently: full snapshots replace the entire config; d
 
 By default a CP serves a single namespace. Every DP that connects MUST set `FERRUM_NAMESPACE` to a value the CP serves; the CP rejects `Subscribe` and `GetFullConfig` calls from DPs that advertise an unserved namespace with `FailedPrecondition` and an error message naming both namespaces.
 
+The DP logs every refused connect or `Subscribe` as `CP [i/n] connection error (<redacted scalar>): code: <gRPC code>, message: <CP message>`, where `i` is the CP's position in `FERRUM_DP_CP_GRPC_URLS`. The code (`Unauthenticated` for a wrong secret or `kid`, `PermissionDenied` for a missing or non-matching `ns` claim, `FailedPrecondition` for an unserved namespace or a build mismatch) and the CP's reason text are kept. Following the [diagnostic redaction](cli.md#diagnostic-redaction) rules, configuration values the CP quotes, such as the two namespace names, and the CP URL are withheld in the DP log; the CP's `Tenant subscription rejected` audit record carries the namespace.
+
 This is a hard requirement, not a warning:
 
 - In the default single-namespace mode the CP loads only its own namespace, so without this check it would silently serve `production` config to a DP that booted with `FERRUM_NAMESPACE=staging` — a multi-tenant security gap.

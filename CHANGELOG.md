@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A refused data plane logs why** (#7575). When a CP refused a DP's
+  ConfigSync connection, the DP logged
+  `code: <redacted scalar>, message: <redacted scalar>`: tonic's status text
+  quotes the code's description, which diagnostic redaction withheld, and the
+  apostrophe in `operation's` opened a withheld span that swallowed the rest.
+  The DP now logs the gRPC code by name (`Unauthenticated`,
+  `PermissionDenied`, `FailedPrecondition`, ...) and the CP's message, still
+  withholding quoted configuration values. Diagnostic redaction no longer
+  treats an apostrophe in an English contraction or possessive as an opening
+  quote. A run with no mode now reports `FERRUM_MODE is not set` instead of
+  `Invalid FERRUM_MODE <redacted scalar>`, matching the README troubleshooting
+  table. The CP namespace-tenancy guide now says the startup log prints the
+  scope's shape and count, not the namespace names.
+
 ## [1.0.1] - 2026-12-04
 
 1.0.1 is the `v1.0.1` release of Ferrum Edge, prepared to publish the first 1.0

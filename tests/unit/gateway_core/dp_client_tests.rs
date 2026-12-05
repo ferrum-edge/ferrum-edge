@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ferrum_edge::grpc::dp_client::{
     DpCpConnectionState, DpGrpcTlsConfig, GrpcJwtSecret, configsync_client_tls_config,
-    generate_dp_jwt, generate_dp_jwt_with_issuer, subscribe_admission_refusal,
+    generate_dp_jwt, generate_dp_jwt_with_issuer, render_configsync_connect_error,
+    subscribe_admission_refusal,
 };
 use serial_test::serial;
 
@@ -512,4 +513,60 @@ fn configsync_client_tls_selects_webpki_roots_only_without_a_pinned_ca() {
         rendered.contains("with_webpki_roots: false"),
         "a pinned CA must not be widened with public roots: {rendered}"
     );
+}
+
+// ── ConfigSync connect-error rendering (issue #7575) ────────────────────────
+
+#[test]
+fn configsync_refusal_log_keeps_status_code_and_reason() {
+    let cp_url = "http://cp-1.internal:50051";
+    let unauthenticated = anyhow::Error::new(tonic::Status::unauthenticated(
+        "Invalid token: authentication failed",
+    ));
+    assert_eq!(
+        render_configsync_connect_error(&unauthenticated, cp_url),
+        "code: Unauthenticated, message: Invalid token: authentication failed"
+    );
+
+    // The CP quotes namespace names with Debug escaping. They stay withheld,
+    // but the code and the actionable reason survive, ungarbled.
+    let unserved = anyhow::Error::new(tonic::Status::failed_precondition(
+        "CP scope (single namespace \"ferrum\") does not include DP namespace \"other\". \
+         Add it to FERRUM_CP_NAMESPACES (or use `*` for cluster-wide).",
+    ));
+    let rendered = render_configsync_connect_error(&unserved, cp_url);
+    assert_eq!(
+        rendered,
+        "code: FailedPrecondition, message: CP scope (single namespace <redacted scalar>) \
+         does not include DP namespace <redacted scalar>. Add it to FERRUM_CP_NAMESPACES \
+         (or use `*` for cluster-wide)."
+    );
+    assert!(!rendered.contains("other"), "{rendered}");
+}
+
+#[test]
+fn configsync_refusal_log_never_renders_status_metadata() {
+    let mut status = tonic::Status::permission_denied("Presented credential is not authorised");
+    status.metadata_mut().insert(
+        "x-leak",
+        tonic::metadata::MetadataValue::from_static("UNREGISTERED_METADATA_5591"),
+    );
+    let rendered = render_configsync_connect_error(&anyhow::Error::new(status), "http://cp:50051");
+    assert_eq!(
+        rendered,
+        "code: PermissionDenied, message: Presented credential is not authorised"
+    );
+}
+
+#[test]
+fn configsync_transport_error_log_redacts_the_cp_url() {
+    let cp_url = "http://user:UNREGISTERED_PASS@cp.internal:50051";
+    let error = anyhow::anyhow!("transport error: failed to connect to {cp_url}")
+        .context("ConfigSync connect failed");
+    let rendered = render_configsync_connect_error(&error, cp_url);
+    assert!(
+        rendered.starts_with("ConfigSync connect failed: transport error"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("UNREGISTERED_PASS"), "{rendered}");
 }

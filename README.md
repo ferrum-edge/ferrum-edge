@@ -511,7 +511,7 @@ See [`comparison/README.md`](comparison/README.md) and [`comparison/run_comparis
 
 | Issue | Solution |
 |---|---|
-| `Invalid FERRUM_MODE ""` | Set `FERRUM_MODE` (or pass `--mode`). File mode is inferred only when a spec path is available; see [docs/cli.md](docs/cli.md) |
+| `FERRUM_MODE is not set` | Set `FERRUM_MODE` (or pass `--mode`). File mode is inferred only when a spec path is available; see [docs/cli.md](docs/cli.md) |
 | `duplicate listen_path(s) found` | Ensure all proxy `listen_path` values are unique |
 | `Database connection failed` | Verify `FERRUM_DB_TYPE` and `FERRUM_DB_URL` |
 | `401 on Admin API` | Check JWT is signed with `FERRUM_ADMIN_JWT_SECRET` |

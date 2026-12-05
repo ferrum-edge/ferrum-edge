@@ -1336,7 +1336,7 @@ pub async fn start_dp_client_with_stream_timings(
                         backoff.current_cp_index + 1,
                         cp_count,
                         sanitize_startup_cause(format!("{cp_url:?}"), &[]),
-                        sanitize_startup_cause(&e, &[cp_url.as_str()])
+                        render_configsync_connect_error(&e, cp_url.as_str())
                     );
                     // A failed connect/subscribe attempt is the authority-loss
                     // signal the bound latches on.
@@ -1578,6 +1578,35 @@ pub fn subscribe_admission_refusal(error: &anyhow::Error) -> Option<&tonic::Stat
             && status.message().contains("(FERRUM_XDS_MAX_")
             && status.message().ends_with(')')
     })
+}
+
+/// Render a failed ConfigSync connect/subscribe for the DP log (issue #7575).
+///
+/// When the CP answered with a gRPC status, the DP log is often the only place
+/// the DP operator can learn why it was refused (a wrong secret or `kid`, an
+/// unserved namespace, a missing claim). `tonic::Status`'s own `Display` puts
+/// the code's prose description in single quotes, so the diagnostic sanitizer
+/// withheld it as a quoted value and lost the code. Each cause is therefore
+/// rendered separately: a status cause as its code name (`Unauthenticated`,
+/// `FailedPrecondition`, ...), which is a fixed enum label and never
+/// configuration, plus its message; every other cause as before. Messages
+/// still pass the same configured-URL, registered-secret and quoted-span
+/// redaction as every other startup diagnostic, so values the CP quotes (for
+/// example namespace names) stay withheld. Status metadata and details are
+/// never rendered.
+pub fn render_configsync_connect_error(error: &anyhow::Error, cp_url: &str) -> String {
+    error
+        .chain()
+        .map(|cause| match cause.downcast_ref::<tonic::Status>() {
+            Some(status) => format!(
+                "code: {:?}, message: {}",
+                status.code(),
+                sanitize_startup_cause(status.message(), &[cp_url])
+            ),
+            None => sanitize_startup_cause(cause, &[cp_url]),
+        })
+        .collect::<Vec<_>>()
+        .join(": ")
 }
 
 /// Recognise the CP's ConfigSync build-mismatch refusal inside a Subscribe

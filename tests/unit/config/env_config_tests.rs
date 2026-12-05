@@ -13,7 +13,7 @@ use ferrum_edge::ebpf::NodeAgentProxyMode;
 // guardrail tests that also mutate `FERRUM_MESH_PRODUCTION_MODE` and
 // hides ambient `FERRUM_*` from a locally running gateway
 // (see tests/unit/env_lock.rs).
-use crate::unit::env_lock::with_env_vars;
+use crate::unit::env_lock::{with_env_vars, without_env_vars};
 
 #[test]
 fn gateway_per_ip_ipv6_prefix_is_limited_to_one_through_128() {
@@ -248,6 +248,19 @@ fn test_operating_mode_invalid() {
         let result = OperatingMode::from_env();
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Invalid FERRUM_MODE"));
+    });
+}
+
+#[test]
+fn test_operating_mode_unset_says_so() {
+    // Issue #7575: an unset mode is not a withheld value.
+    without_env_vars(&["FERRUM_MODE"], || {
+        let error = OperatingMode::from_env().unwrap_err();
+        assert!(error.starts_with("FERRUM_MODE is not set"), "{error}");
+        assert!(
+            error.contains("Expected: database, file, cp, dp"),
+            "{error}"
+        );
     });
 }
 
