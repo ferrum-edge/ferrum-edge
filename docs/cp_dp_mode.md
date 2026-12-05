@@ -1124,7 +1124,7 @@ intentionally run plaintext on a non-loopback address (trusted network only).
 ```bash
 FERRUM_MODE=cp \
 FERRUM_DB_TYPE=sqlite \
-FERRUM_DB_URL=sqlite://ferrum.db \
+FERRUM_DB_URL="sqlite://ferrum.db?mode=rwc" \
 FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret \
 FERRUM_CP_GRPC_LISTEN_ADDR=127.0.0.1:50051 \
 FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret \

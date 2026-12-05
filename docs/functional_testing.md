@@ -199,7 +199,7 @@ allowed. See [configuration.md](configuration.md) for the gRPC TLS settings.
 FERRUM_MODE=cp
 FERRUM_ADMIN_JWT_SECRET=<change-me-to-a-32-character-admin-secret>
 FERRUM_DB_TYPE=sqlite  # or postgres, mysql
-FERRUM_DB_URL=sqlite://ferrum.db
+FERRUM_DB_URL="sqlite://ferrum.db?mode=rwc"  # mode=rwc creates the file if missing
 FERRUM_CP_GRPC_LISTEN_ADDR=0.0.0.0:50051
 FERRUM_CP_DP_GRPC_JWT_SECRET=<change-me-to-a-32-character-grpc-secret>
 # Non-loopback plaintext gRPC also needs gRPC TLS or:
@@ -268,8 +268,8 @@ curl -X POST http://localhost:9000/consumers \
 
 1. Create database:
 ```bash
-# Using in-memory or file SQLite
-export FERRUM_DB_URL="sqlite://./test-ferrum.db"
+# File SQLite; mode=rwc creates the file on first start
+export FERRUM_DB_URL="sqlite://./test-ferrum.db?mode=rwc"
 ```
 
 2. Start CP in one terminal:
@@ -277,7 +277,7 @@ export FERRUM_DB_URL="sqlite://./test-ferrum.db"
 FERRUM_MODE=cp \
 FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret \
 FERRUM_DB_TYPE=sqlite \
-FERRUM_DB_URL=sqlite://./test-ferrum.db \
+FERRUM_DB_URL="sqlite://./test-ferrum.db?mode=rwc" \
 FERRUM_CP_GRPC_LISTEN_ADDR=127.0.0.1:50051 \
 FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret \
 FERRUM_ADMIN_HTTP_PORT=9000 \
