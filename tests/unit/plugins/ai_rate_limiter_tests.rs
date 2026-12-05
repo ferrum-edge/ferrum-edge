@@ -3037,11 +3037,12 @@ async fn completion_count_mode_estimates_from_max_tokens_only() {
     )
     .unwrap();
 
-    // Tiny prompt but a max_tokens of 500 > limit 100 → deny on reservation.
+    // Tiny prompt but a max_tokens of 500 > limit 100 → the reservation alone
+    // exceeds the limit, so it can never be admitted: non-retryable 400.
     let mut ctx = ai_request_ctx(500, "hi");
     let mut headers = HashMap::new();
     let result = plugin.before_proxy(&mut ctx, &mut headers).await;
-    assert_reject(result, Some(429));
+    assert_reject(result, Some(400));
 }
 
 #[tokio::test]
@@ -10469,4 +10470,202 @@ async fn consumer_limits_and_windows_never_apply_to_an_external_identity() {
         scoped_meta(&external, "ai_ratelimit_reserved_tokens"),
         "the external window holds only this call's reservation"
     );
+}
+
+// ─── Reservation larger than the ceiling (issue #7568) ──────────────────
+
+/// The reservation `ai_request_ctx(max_tokens, "hi")` takes, measured on an
+/// unconstrained instance.
+async fn hi_reservation(max_tokens: u64) -> u64 {
+    let plugin = AiRateLimiter::new(
+        &json!({
+            "token_limit": 1_000_000,
+            "window_seconds": 60,
+            "limit_by": "ip",
+            "expose_headers": true
+        }),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    let mut ctx = ai_request_ctx(max_tokens, "hi");
+    assert_continue(plugin.before_proxy(&mut ctx, &mut json_headers()).await);
+    let usage: u64 = scoped_meta(&ctx, "ai_ratelimit_usage")
+        .expect("exposed usage")
+        .parse()
+        .unwrap();
+    assert!(
+        usage > max_tokens,
+        "the prompt estimate is added to the cap"
+    );
+    usage
+}
+
+/// A request whose own reservation exceeds the ceiling can never be admitted,
+/// so it gets a non-retryable `400` naming the estimate, with no
+/// `Retry-After` and no false `remaining: 0` / `usage: 0`, and it reserves
+/// nothing: a smaller request is admitted straight afterwards.
+#[tokio::test]
+async fn reservation_above_the_token_limit_is_a_non_retryable_400() {
+    let oversized = hi_reservation(4000).await;
+    let small = hi_reservation(10).await;
+    let plugin = AiRateLimiter::new(
+        &json!({
+            "token_limit": 3000,
+            "window_seconds": 3600,
+            "limit_by": "ip",
+            "expose_headers": true
+        }),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+
+    let mut ctx = ai_request_ctx(4000, "hi");
+    match plugin.before_proxy(&mut ctx, &mut json_headers()).await {
+        PluginResult::Reject {
+            status_code,
+            body,
+            headers,
+        } => {
+            assert_eq!(status_code, 400, "{body}");
+            assert!(
+                !headers.contains_key("retry-after"),
+                "no retry can succeed, so no Retry-After: {headers:?}"
+            );
+            assert_eq!(headers.get("x-ai-ratelimit-limit").unwrap(), "3000");
+            assert_eq!(headers.get("x-ai-ratelimit-window").unwrap(), "3600");
+            assert!(
+                !headers.contains_key("x-ai-ratelimit-remaining")
+                    && !headers.contains_key("x-ai-ratelimit-usage"),
+                "the budget was not consulted, so no usage/remaining: {headers:?}"
+            );
+            let parsed: serde_json::Value = serde_json::from_str(&body).expect("JSON body");
+            assert_eq!(parsed["error"], "AI request exceeds token limit");
+            let details = parsed["details"].as_str().unwrap();
+            assert!(
+                details.contains(&format!("estimated {oversized} tokens")),
+                "{details}"
+            );
+            assert!(details.contains("limit of 3000 tokens"), "{details}");
+            assert!(!details.contains("Token usage 0"), "{details}");
+        }
+        other => panic!("expected the oversized reservation to be refused, got {other:?}"),
+    }
+    assert!(
+        !has_scoped_meta(&ctx, "ai_ratelimit_request"),
+        "a refused request must not be marked as an admitted AI call"
+    );
+
+    // Nothing was reserved: a request that fits is admitted against the full
+    // budget.
+    let mut fits = ai_request_ctx(10, "hi");
+    assert_continue(plugin.before_proxy(&mut fits, &mut json_headers()).await);
+    assert_eq!(
+        scoped_meta(&fits, "ai_ratelimit_usage").map(String::as_str),
+        Some(small.to_string().as_str())
+    );
+    assert_eq!(
+        scoped_meta(&fits, "ai_ratelimit_remaining").map(String::as_str),
+        Some((3000 - small).to_string().as_str())
+    );
+}
+
+/// A reservation exactly at the ceiling still fits an empty window; one token
+/// more is refused with the `400`.
+#[tokio::test]
+async fn reservation_equal_to_the_token_limit_is_admitted() {
+    let exact = hi_reservation(100).await;
+    let plugin = AiRateLimiter::new(
+        &json!({"token_limit": exact, "window_seconds": 60, "limit_by": "ip"}),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    let mut ctx = ai_request_ctx(100, "hi");
+    assert_continue(plugin.before_proxy(&mut ctx, &mut json_headers()).await);
+
+    let plugin = AiRateLimiter::new(
+        &json!({"token_limit": exact - 1, "window_seconds": 60, "limit_by": "ip"}),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    let mut ctx = ai_request_ctx(100, "hi");
+    match plugin.before_proxy(&mut ctx, &mut json_headers()).await {
+        PluginResult::Reject { status_code, .. } => assert_eq!(status_code, 400),
+        other => panic!("expected a 400 one token over the ceiling, got {other:?}"),
+    }
+}
+
+/// The comparison uses the effective ceiling: a consumer override lower than
+/// the default refuses a reservation the default would admit.
+#[tokio::test]
+async fn reservation_above_a_consumer_override_is_a_400() {
+    let plugin = AiRateLimiter::new(
+        &json!({
+            "token_limit": 100000,
+            "window_seconds": 60,
+            "limit_by": "consumer",
+            "consumer_limits": {"testuser": 50}
+        }),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    // `create_test_context` maps the request to Consumer `testuser`.
+    let mut ctx = ai_request_ctx(100, "hi");
+    match plugin.before_proxy(&mut ctx, &mut json_headers()).await {
+        PluginResult::Reject {
+            status_code, body, ..
+        } => {
+            assert_eq!(status_code, 400, "{body}");
+            assert!(body.contains("limit of 50 tokens"), "{body}");
+        }
+        other => panic!("expected a 400 against the override, got {other:?}"),
+    }
+}
+
+/// An ordinary budget refusal caused by the reservation names the
+/// reservation and reports the budget actually left, while keeping the
+/// `429` + `Retry-After` contract.
+#[tokio::test]
+async fn budget_refusal_names_the_reservation_and_the_real_remaining() {
+    let first_cost = hi_reservation(60).await;
+    let second_cost = hi_reservation(30).await;
+    let limit = first_cost + second_cost - 1;
+    let plugin = AiRateLimiter::new(
+        &json!({
+            "token_limit": limit,
+            "window_seconds": 60,
+            "limit_by": "ip",
+            "expose_headers": true
+        }),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    let mut first = ai_request_ctx(60, "hi");
+    assert_continue(plugin.before_proxy(&mut first, &mut json_headers()).await);
+
+    let mut second = ai_request_ctx(30, "hi");
+    match plugin.before_proxy(&mut second, &mut json_headers()).await {
+        PluginResult::Reject {
+            status_code,
+            body,
+            headers,
+        } => {
+            assert_eq!(status_code, 429, "{body}");
+            assert_eq!(headers.get("retry-after").unwrap(), "60");
+            assert_eq!(
+                headers.get("x-ai-ratelimit-usage").unwrap(),
+                &first_cost.to_string()
+            );
+            assert_eq!(
+                headers.get("x-ai-ratelimit-remaining").unwrap(),
+                &(second_cost - 1).to_string()
+            );
+            assert!(
+                body.contains(&format!(
+                    "Token usage {first_cost} plus this request's estimated {second_cost} tokens exceeds limit {limit}"
+                )),
+                "{body}"
+            );
+        }
+        other => panic!("expected a budget 429, got {other:?}"),
+    }
 }

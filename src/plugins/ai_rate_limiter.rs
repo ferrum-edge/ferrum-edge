@@ -1022,8 +1022,12 @@ impl AiRateLimiter {
     /// Budget refusal (`429`). Always carries `Retry-After` — it is flow
     /// control, not telemetry, so it does not depend on `expose_headers` —
     /// and the four `x-ai-ratelimit-*` values when they are exposed. `limit`
-    /// is the ceiling the refused window is enforced against.
-    fn reject(&self, usage: u64, limit: u64) -> PluginResult {
+    /// is the ceiling the refused window is enforced against; `reserved_tokens`
+    /// is this request's estimate (`0` for a plain budget check), so a refusal
+    /// caused by the reservation names it rather than claiming the current
+    /// usage alone exceeds the limit, and `remaining` reports the budget that
+    /// is actually left (issue #7568).
+    fn reject(&self, usage: u64, limit: u64, reserved_tokens: u64) -> PluginResult {
         let mut headers = HashMap::new();
         headers.insert(
             "retry-after".to_string(),
@@ -1031,7 +1035,10 @@ impl AiRateLimiter {
         );
         if self.expose_headers {
             headers.insert("x-ai-ratelimit-limit".to_string(), limit.to_string());
-            headers.insert("x-ai-ratelimit-remaining".to_string(), "0".to_string());
+            headers.insert(
+                "x-ai-ratelimit-remaining".to_string(),
+                limit.saturating_sub(usage).to_string(),
+            );
             headers.insert(
                 "x-ai-ratelimit-window".to_string(),
                 self.window_seconds.to_string(),
@@ -1039,11 +1046,45 @@ impl AiRateLimiter {
             headers.insert("x-ai-ratelimit-usage".to_string(), usage.to_string());
         }
 
-        PluginResult::Reject {
-            status_code: 429,
-            body: format!(
+        let body = if reserved_tokens > 0 {
+            format!(
+                r#"{{"error":"AI token rate limit exceeded","details":"Token usage {} plus this request's estimated {} tokens exceeds limit {} in window of {} seconds"}}"#,
+                usage, reserved_tokens, limit, self.window_seconds
+            )
+        } else {
+            format!(
                 r#"{{"error":"AI token rate limit exceeded","details":"Token usage {} exceeds limit {} in window of {} seconds"}}"#,
                 usage, limit, self.window_seconds
+            )
+        };
+        PluginResult::Reject {
+            status_code: 429,
+            body,
+            headers,
+        }
+    }
+
+    /// Refusal for a request whose own reservation estimate is larger than
+    /// the effective ceiling (issue #7568). No window can ever admit it, so
+    /// this is a non-retryable `400` with no `Retry-After`, not a budget
+    /// `429`: a client that honoured the budget refusal's `Retry-After` would
+    /// wait a full window and fail again forever. The budget's current usage
+    /// is not consulted, so only the static `limit` and `window` values are
+    /// exposed.
+    fn reject_reservation_over_limit(&self, reserved_tokens: u64, limit: u64) -> PluginResult {
+        let mut headers = HashMap::new();
+        if self.expose_headers {
+            headers.insert("x-ai-ratelimit-limit".to_string(), limit.to_string());
+            headers.insert(
+                "x-ai-ratelimit-window".to_string(),
+                self.window_seconds.to_string(),
+            );
+        }
+        PluginResult::Reject {
+            status_code: 400,
+            body: format!(
+                r#"{{"error":"AI request exceeds token limit","details":"This request's estimated {} tokens exceed the limit of {} tokens per {}-second window, so it can never be admitted; lower the request's output-token cap or prompt size"}}"#,
+                reserved_tokens, limit, self.window_seconds
             ),
             headers,
         }
@@ -1098,14 +1139,27 @@ impl AiRateLimiter {
     /// [`Self::effective_limit`]; they are resolved by the caller so no
     /// request context is held across the backend round trip.
     ///
-    /// `Err` carries the refusal to return: the state-capacity `429`, the
-    /// centralized-enforcement `503`, or the budget `429`.
+    /// `Err` carries the refusal to return: the oversized-reservation `400`,
+    /// the state-capacity `429`, the centralized-enforcement `503`, or the
+    /// budget `429`.
     async fn admit(
         &self,
         key: String,
         limit: u64,
         reserved_tokens: u64,
     ) -> Result<RateLimitOutcome, PluginResult> {
+        // A reservation larger than the ceiling can never fit, however empty
+        // the window is: refuse it as non-retryable before touching any
+        // budget state (issue #7568).
+        if reserved_tokens > limit {
+            warn_sampled!(
+                reserved_tokens = reserved_tokens,
+                limit = limit,
+                plugin = "ai_rate_limiter",
+                "AI request token reservation exceeds the token limit"
+            );
+            return Err(self.reject_reservation_over_limit(reserved_tokens, limit));
+        }
         // Advance sampled idle reclamation before admission so an exactly-full
         // map of expired keys cannot remain pinned closed when only new
         // identities arrive. Cleanup never removes live budgets.
@@ -1146,7 +1200,7 @@ impl AiRateLimiter {
                 plugin = "ai_rate_limiter",
                 "AI token rate limit exceeded"
             );
-            return Err(self.reject(usage, limit));
+            return Err(self.reject(usage, limit, reserved_tokens));
         }
         Ok(outcome)
     }
