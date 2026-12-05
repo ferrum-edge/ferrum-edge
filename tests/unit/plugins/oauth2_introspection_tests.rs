@@ -3665,6 +3665,37 @@ async fn semicolon_aliased_query_token_is_refused_in_single_auth() {
     }
 }
 
+/// A repeated `&` `from_params` token is refused before any introspection
+/// call, like a `;` alias: Ferrum's decoded map keeps the last occurrence,
+/// while many backends read the first.
+#[tokio::test]
+async fn repeated_query_token_is_refused_in_single_auth() {
+    let plugin = Arc::new(query_only_introspection(true));
+    let auth_plugins: Vec<Arc<dyn Plugin>> = vec![plugin.clone()];
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for raw_query in [
+        "access_token=garbage&access_token=opaque-token",
+        "access_token=opaque-token&access_token=garbage",
+        "access_token=opaque-token&keep=1&access%5Ftoken=opaque-token",
+    ] {
+        let mut ctx = ctx_with_raw_query(raw_query);
+        assert_reject_body(
+            plugin.authenticate(&mut ctx, &consumer_index).await,
+            AMBIGUOUS_QUERY_TOKEN_BODY,
+        );
+        assert!(ctx.identified_consumer.is_none(), "{raw_query}");
+        assert!(ctx.authenticated_identity.is_none(), "{raw_query}");
+
+        let mut ctx = ctx_with_raw_query(raw_query);
+        let (status, _, _) =
+            run_authentication_phase(AuthMode::Single, &auth_plugins, &mut ctx, &consumer_index)
+                .await
+                .expect("a repeated query token must be rejected");
+        assert_eq!(status, 401, "{raw_query}");
+        assert!(ctx.identified_consumer.is_none(), "{raw_query}");
+    }
+}
+
 /// Another mechanism wins a multi-auth chain before `oauth2_introspection`
 /// runs while the query token rides only behind a `;`. Discovery runs for
 /// every auth instance before the chain short-circuits, so the alias is

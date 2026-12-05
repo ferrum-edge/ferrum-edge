@@ -66,7 +66,7 @@ use super::utils::token_extract::{
     TokenLocation, TokenLocationExtract, extract_authorization_bearer, extract_authorization_dpop,
     extract_from_location, mark_provider_query_credential_locations,
     provider_locations_extract_token, push_stripped_credential_header_names,
-    query_locations_have_semicolon_alias, stage_original_token_stripping as stage_token_stripping,
+    query_locations_are_ambiguous, stage_original_token_stripping as stage_token_stripping,
 };
 use super::{JwtAuthAttributeValue, PluginResult, RequestContext};
 
@@ -1853,15 +1853,15 @@ impl JwksAuth {
     }
 
     fn extract_jwks_credential(&self, ctx: &RequestContext) -> JwksExtractedCredential {
-        // A `;`-aliased query token at ANY configured query location is
-        // terminal for this instance, before any header, `Authorization`, or
-        // fallback source is read (issue #6579, GHSA-c259-vchc-3vgr): a valid
-        // token elsewhere must not mask a credential Ferrum and a
-        // `;`-splitting backend read differently. With this rule, an
+        // A `;`-aliased or repeated query token at ANY configured query
+        // location is terminal for this instance, before any header,
+        // `Authorization`, or fallback source is read (issue #6579,
+        // GHSA-c259-vchc-3vgr): a valid token elsewhere must not mask a
+        // credential Ferrum and the backend read differently. With this rule, an
         // accepted token can never leave an aliased copy behind for
         // accepted-token stripping to miss.
         if self.has_custom_query_token_locations
-            && query_locations_have_semicolon_alias(
+            && query_locations_are_ambiguous(
                 ctx,
                 self.providers
                     .iter()

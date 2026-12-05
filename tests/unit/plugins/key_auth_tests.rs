@@ -951,6 +951,56 @@ async fn test_key_auth_semicolon_inside_a_value_is_not_an_alias() {
     assert!(ctx.identified_consumer.is_some());
 }
 
+// ── Repeated `&` credential parameters ─────────────────────────────────────
+
+/// Ferrum's decoded query map keeps the last occurrence of a repeated name,
+/// while many backends read the first, so a repeated credential parameter is
+/// refused as ambiguous whichever occurrence holds a valid key, exactly like a
+/// `;` alias.
+#[tokio::test]
+async fn test_key_auth_refuses_a_repeated_query_credential() {
+    let plugin = KeyAuth::new(&json!({"key_location": "query:api_key"})).unwrap();
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for raw_query in [
+        // Valid key last: the last-wins map would have authenticated it.
+        "api_key=garbage&api_key=test-api-key",
+        // Valid key first.
+        "api_key=test-api-key&api_key=garbage",
+        // The same valid key twice is still a repeat.
+        "api_key=test-api-key&api_key=test-api-key",
+        // A valueless occurrence beside a valid one.
+        "api_key&api_key=test-api-key",
+        // Percent- and form-encoded spellings of the same name.
+        "api_key=garbage&api%5Fkey=test-api-key",
+        "api%5fkey=test-api-key&keep=1&api_key=garbage",
+    ] {
+        let mut ctx = context_with_raw_query(raw_query);
+        assert_reject_body(
+            plugin.authenticate(&mut ctx, &consumer_index).await,
+            AMBIGUOUS_QUERY_BODY,
+        );
+        assert!(ctx.identified_consumer.is_none(), "{raw_query}");
+    }
+}
+
+/// A single occurrence among other parameters, or a different name that
+/// merely shares a prefix, still authenticates.
+#[tokio::test]
+async fn test_key_auth_single_query_credential_still_authenticates() {
+    let plugin = KeyAuth::new(&json!({"key_location": "query:api_key"})).unwrap();
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for raw_query in [
+        "api_key=test-api-key",
+        "keep=1&api_key=test-api-key&keep=2",
+        "api_key=test-api-key&api_key_hint=x&xapi_key=y",
+        "api_key=test-api-key&&",
+    ] {
+        let mut ctx = context_with_raw_query(raw_query);
+        assert_continue(plugin.authenticate(&mut ctx, &consumer_index).await);
+        assert!(ctx.identified_consumer.is_some(), "{raw_query}");
+    }
+}
+
 // ── Borrowed credential lookup (no behavior change) ────────────────────────
 
 /// The authenticate hook borrows the key from the request instead of copying

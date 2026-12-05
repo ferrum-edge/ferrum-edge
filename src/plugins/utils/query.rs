@@ -537,6 +537,50 @@ pub fn query_has_semicolon_credential_alias(raw_query: Option<&str>, name: &str)
     })
 }
 
+/// Whether `raw_query` carries `name` in more than one `&`-separated pair
+/// (`api_key=a&api_key=b`).
+///
+/// Ferrum's decoded query map keeps the LAST occurrence, while many backends
+/// read the FIRST, so a repeated credential parameter would let the gateway
+/// authenticate one value while the backend reads another. Each pair matches
+/// by its raw name or by any decoding [`query_name_decodings`] reports (the
+/// [`query_name_matches`] contract the outbound strip uses), so
+/// `api_key=a&api%5Fkey=b` is a repeat too. Any second occurrence counts,
+/// including a valueless `?api_key` and a value identical to the first.
+/// Allocation-free unless a pair name holds `%` or `+`.
+pub fn query_has_repeated_credential_param(raw_query: Option<&str>, name: &str) -> bool {
+    let Some(raw_query) = raw_query else {
+        return false;
+    };
+    let mut seen = false;
+    for pair in raw_query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let raw_name = pair
+            .split_once('=')
+            .map_or(pair, |(pair_name, _)| pair_name);
+        if query_name_matches(raw_name, name) {
+            if seen {
+                return true;
+            }
+            seen = true;
+        }
+    }
+    false
+}
+
+/// Whether a configured query credential location is ambiguous in
+/// `raw_query`: its name rides behind a `;` sub-parameter
+/// ([`query_has_semicolon_credential_alias`]) or occurs in more than one `&`
+/// pair ([`query_has_repeated_credential_param`]). Either way Ferrum and the
+/// backend can read different values as the credential, so every
+/// authentication plugin refuses such a request instead of choosing one.
+pub fn query_credential_param_is_ambiguous(raw_query: Option<&str>, name: &str) -> bool {
+    query_has_semicolon_credential_alias(raw_query, name)
+        || query_has_repeated_credential_param(raw_query, name)
+}
+
 /// Whether every `%` in `value` begins a complete `%HH` triplet.
 pub fn has_valid_percent_triplets(value: &str) -> bool {
     let bytes = value.as_bytes();

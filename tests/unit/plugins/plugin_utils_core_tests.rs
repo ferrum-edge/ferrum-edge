@@ -13,7 +13,8 @@ use ferrum_edge::plugins::utils::jwt_verifier::{
 };
 use ferrum_edge::plugins::utils::query::{
     CanonicalQuery, OrderedQuery, QueryAmbiguity, canonical_query_for_policy,
-    has_conflicting_duplicate_among, query_has_semicolon_credential_alias, query_name_matches,
+    has_conflicting_duplicate_among, query_credential_param_is_ambiguous,
+    query_has_repeated_credential_param, query_has_semicolon_credential_alias, query_name_matches,
     query_name_matches_any, query_pair_names_any, semicolon_sub_pair_names,
     semicolon_sub_pair_names_with_raw,
 };
@@ -29,7 +30,7 @@ use ferrum_edge::plugins::utils::sse::{
 use ferrum_edge::plugins::utils::token_extract::{
     TokenHeaderLocation, TokenLocation, TokenLocationExtract, extract_authorization_bearer,
     extract_from_location, mark_present_query_credential_locations,
-    mark_provider_query_credential_locations, query_locations_have_semicolon_alias,
+    mark_provider_query_credential_locations, query_locations_are_ambiguous,
 };
 use ferrum_edge::startup::render_startup_error;
 use ferrum_edge::time_compat::UtcTimestamp;
@@ -1410,18 +1411,67 @@ fn query_locations_alias_check_spans_every_configured_query_location() {
         TokenLocation::QueryParam("first".to_string()),
         TokenLocation::QueryParam("second".to_string()),
     ];
-    assert!(query_locations_have_semicolon_alias(
+    assert!(query_locations_are_ambiguous(
         &materialized_ctx_for("carrier=;second=t"),
         &locations
     ));
-    assert!(!query_locations_have_semicolon_alias(
+    assert!(!query_locations_are_ambiguous(
         &materialized_ctx_for("first=t&carrier=a;b=c"),
         &locations
     ));
-    assert!(!query_locations_have_semicolon_alias(
+    assert!(!query_locations_are_ambiguous(
         &materialized_ctx_for("first=t"),
         &locations
     ));
+    // A repeated `&` pair at any configured query location is ambiguous too.
+    assert!(query_locations_are_ambiguous(
+        &materialized_ctx_for("first=t&second=a&second=b"),
+        &locations
+    ));
+    assert!(query_locations_are_ambiguous(
+        &materialized_ctx_for("first=a&keep=1&first=t"),
+        &locations
+    ));
+    assert!(!query_locations_are_ambiguous(
+        &materialized_ctx_for("first=t&second=t&other=1&other=2"),
+        &locations
+    ));
+}
+
+#[test]
+fn repeated_credential_param_matches_raw_and_decoded_names() {
+    for raw_query in [
+        "access_token=a&access_token=b",
+        "access_token&access_token=b",
+        "access_token=a&x=1&access%5Ftoken=b",
+        "access%5Ftoken=a&access%5ftoken=b",
+    ] {
+        assert!(
+            query_has_repeated_credential_param(Some(raw_query), "access_token"),
+            "{raw_query}"
+        );
+        assert!(
+            query_credential_param_is_ambiguous(Some(raw_query), "access_token"),
+            "{raw_query}"
+        );
+    }
+    // Form decoding counts too: a `+` in a raw name reads as a space.
+    assert!(query_has_repeated_credential_param(
+        Some("my+token=a&my%20token=b"),
+        "my token"
+    ));
+    for raw_query in [
+        "access_token=a",
+        "access_token=a&&",
+        "access_token=a&access_token_hint=b&xaccess_token=c",
+        "access_token=a;access_token=b",
+    ] {
+        assert!(
+            !query_has_repeated_credential_param(Some(raw_query), "access_token"),
+            "{raw_query}"
+        );
+    }
+    assert!(!query_has_repeated_credential_param(None, "access_token"));
 }
 
 fn materialized_ctx_for(raw_query: &str) -> RequestContext {

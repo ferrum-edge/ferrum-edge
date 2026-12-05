@@ -2750,6 +2750,10 @@ valid token elsewhere never masks it. The alias is always marked for policy
 redaction, and for a provider with `forward_original_token: false` the whole
 carrying `&` segment is removed from the forwarded query even when another
 mechanism authenticates the request.
+A `from_params` name that occurs in more than one `&` pair
+(`?access_token=a&access_token=b`, matched the same way) is refused the same
+way and is equally terminal for the instance (see
+[`key_auth`](#key_auth) **Repeated query credentials**).
 
 Unknown top-level, provider, and custom-header-location fields are rejected so misspelled authentication controls cannot silently fail open. For each remote or managed provider, `jwks_refresh_interval_secs` must not exceed its effective `jwks_max_stale_seconds`. Shared stores use both the minimum refresh interval and the minimum maximum-stale value requested by active consumers. A newly added stricter consumer takes effect immediately; full or incremental publication deterministically reconciles the exact minima, so removing the strict consumer may relax policy without replacing the store or resetting key age. Discovery-backed reloads retain the last validated URI/store until rediscovery produces a usable replacement, but discovery success alone never refreshes key trust. A discovery-backed provider is never frozen into the publication snapshot; its current store is tracked only through a generation-owned contribution that rediscovery repoints, so a superseded `jwks_uri` leaves the active set (and readiness) as soon as the provider stops using it unless another consumer still does. A store an OIDC discovery task resolves *after* its generation was published joins the active refresh/maximum-stale arbitration and the trust aggregate at that moment rather than at the next reload, and leaves it when that generation retires or repoints to a different URI; a staged generation that is never published contributes nothing to readiness or metrics.
 
@@ -2881,6 +2885,10 @@ token elsewhere never masks it. The alias is always marked for policy
 redaction, and for a provider with `forward_original_token: false` the whole
 carrying `&` segment is removed from the forwarded query even when another
 mechanism authenticates the request.
+A `from_params` name that occurs in more than one `&` pair
+(`?access_token=a&access_token=b`, matched the same way) is refused the same
+way, before any introspection call, and is equally terminal for the instance
+(see [`key_auth`](#key_auth) **Repeated query credentials**).
 
 Ordinary bearer tokens are supported, and with `providers[].accept_mtls_bound_tokens: true` so are RFC 8705 certificate-bound tokens: an active response whose `cnf` is exactly one non-empty `x5t#S256` member is admitted only when the request arrived over frontend mTLS with a client certificate whose base64url SHA-256 DER thumbprint matches (see [Frontend TLS](frontend_tls.md)); a missing or different certificate is a `401` with `Bearer error="invalid_token"` and the body `{"error":"mTLS binding mismatch"}`. The binding is retained with the cached result and re-verified on every request, including cache hits, before any scope or role decision is revealed. Every other confirmation — DPoP `jkt`, `jwk`, a `cnf` with additional or unknown members, or any `cnf` while the flag is off — and every non-Bearer `token_type` (including `DPoP`) fail closed with a `401`, because this plugin does not validate DPoP proofs. A JSON `null` `cnf` or `token_type` is read as omitted. Missing or non-Boolean `active` members, oversized/malformed responses, provider transport failures, and non-success provider responses are treated as dependency failures and return `503`; only explicit `active: false` is negative-cached and returned as `401`.
 
@@ -3112,6 +3120,9 @@ whichever spelling holds a valid token. When another mechanism authenticates
 the request instead, the alias is still marked for policy redaction and, with
 `hide_credentials: true`, the whole carrying `&` segment is removed from the
 forwarded query. A `;` inside a value is part of that value, not an alias.
+The `key_auth` rule for repeated query credentials applies too: a configured
+query name that occurs in more than one `&` pair (`?jwt=a&jwt=b`) is refused
+with `401` `{"error":"Ambiguous token query parameter"}`.
 
 Registered claims are validated for shape as well as value. A present `iss` must be exactly one string (RFC 7519 §4.1.1): an array, object, number, boolean, or null `iss` is rejected with the generic `401` even when one array element matches a configured issuer, and even when no issuer is configured. `exp` is an RFC 7519 §2 NumericDate — a JSON number that may carry a fractional part — so a conforming fractional expiry bounds the authenticated stream exactly like an integer one; fractional `exp` seconds truncate toward the past, so the enforced expiry is never later than the one the token states. `nbf` presence and validation are delegated to the JWT validation layer, which decides them on its own terms; Ferrum does not normalize a fractional `nbf`.
 
@@ -3200,6 +3211,16 @@ authenticates the request instead, the alias is still marked for policy
 redaction and, with `hide_credentials`, the whole carrying `&` segment is
 removed from the forwarded query. A `;` inside a value (`api_key=k;x=1`) is
 part of that value, not an alias.
+
+**Repeated query credentials.** Ferrum's decoded query map keeps the **last**
+occurrence of a repeated parameter, while many backend frameworks read the
+**first**, so `?api_key=k1&api_key=k2` could authenticate one key while the
+backend reads the other. A request whose configured query name occurs in more
+than one `&`-separated pair (matched by raw spelling or any percent/form
+decoding, so `?api_key=a&api%5Fkey=b` counts, and including a valueless
+`?api_key` or a repeat of the same value) is refused with `401`
+`{"error":"Ambiguous API key query parameter"}`, whichever occurrence holds a
+valid key. Send the credential once.
 
 **Request trailers.** Every configured `header:<name>` location is also removed
 from the client's request trailers on every protocol path (HTTP/1.1, HTTP/2,

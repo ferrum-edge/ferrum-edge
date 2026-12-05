@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Authentication plugins refuse a repeated query credential.** With a query
+  credential location (`key_auth` `query:<name>`, `jwt_auth`
+  `token_lookup: query:<name>`, `jwks_auth` and `oauth2_introspection`
+  `from_params`), Ferrum read the **last** occurrence of a repeated parameter,
+  so `?api_key=k1&api_key=k2` authenticated `k2` while the forwarded query
+  still carried both values and a backend that reads the **first** occurrence
+  saw `k1`. A configured query name that occurs in more than one `&`-separated
+  pair (matched by raw spelling or any percent/form decoding) is now refused
+  with `401` as ambiguous (`Ambiguous API key query parameter` /
+  `Ambiguous token query parameter`), as a `;` sub-parameter alias already
+  was; for `jwks_auth` and `oauth2_introspection` the refusal is terminal for
+  the instance. Clients must send the credential once.
+
 ## [1.0.1] - 2026-12-04
 
 1.0.1 is the `v1.0.1` release of Ferrum Edge, prepared to publish the first 1.0

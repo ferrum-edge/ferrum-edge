@@ -1862,6 +1862,52 @@ async fn semicolon_aliased_query_token_is_refused_in_single_auth() {
     }
 }
 
+/// A repeated `&` query token is refused like a `;` alias: Ferrum's decoded
+/// map keeps the last occurrence, while many backends read the first, so the
+/// gateway and the backend could read different tokens.
+#[tokio::test]
+async fn repeated_query_token_is_refused_in_single_auth() {
+    let plugin = std::sync::Arc::new(JwtAuth::new(&json!({"token_lookup": "query:jwt"})).unwrap());
+    let auth_plugins: Vec<std::sync::Arc<dyn Plugin>> = vec![plugin.clone()];
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    let token = create_jwt_token(
+        &json!({"sub": "testuser"}),
+        "test-jwt-secret-0123456789abcdefghij",
+    );
+    for raw_query in [
+        // Valid token last: the last-wins map would have authenticated it.
+        format!("jwt=garbage&jwt={token}"),
+        format!("jwt={token}&jwt=garbage"),
+        format!("jwt={token}&jwt={token}"),
+        // Percent-encoded spelling of the same name.
+        format!("jwt=garbage&j%77t={token}"),
+    ] {
+        let mut ctx = context_with_raw_query(&raw_query);
+        assert_reject_body(
+            plugin.authenticate(&mut ctx, &consumer_index).await,
+            AMBIGUOUS_QUERY_TOKEN_BODY,
+        );
+        assert!(ctx.identified_consumer.is_none(), "{raw_query}");
+
+        let mut ctx = context_with_raw_query(&raw_query);
+        let (status, _, _) = ferrum_edge::proxy::run_authentication_phase(
+            ferrum_edge::config::types::AuthMode::Single,
+            &auth_plugins,
+            &mut ctx,
+            &consumer_index,
+        )
+        .await
+        .expect("a repeated query token must be rejected");
+        assert_eq!(status, 401, "{raw_query}");
+        assert!(ctx.identified_consumer.is_none(), "{raw_query}");
+    }
+
+    // One occurrence still authenticates.
+    let mut ctx = context_with_raw_query(&format!("keep=1&jwt={token}&keep=2"));
+    assert_continue(plugin.authenticate(&mut ctx, &consumer_index).await);
+    assert!(ctx.identified_consumer.is_some());
+}
+
 #[tokio::test]
 async fn semicolon_inside_a_query_value_is_not_a_token_alias() {
     let plugin = JwtAuth::new(&json!({"token_lookup": "query:jwt"})).unwrap();

@@ -471,6 +471,51 @@ fn ctx_with_raw_query(raw_query: &str) -> ferrum_edge::plugins::RequestContext {
     ctx
 }
 
+/// A repeated `&` `from_params` token is refused like a `;` alias, whichever
+/// occurrence holds the valid token, and it is terminal for the instance even
+/// when a valid `Authorization: Bearer` token is also present.
+#[tokio::test]
+async fn repeated_query_token_is_refused_in_single_auth() {
+    let plugin = std::sync::Arc::new(query_only_plugin(true));
+    let auth_plugins: Vec<std::sync::Arc<dyn Plugin>> = vec![plugin.clone()];
+    let token = token_for("query-user");
+    for raw_query in [
+        format!("access_token=garbage&access_token={token}"),
+        format!("access_token={token}&access_token=garbage"),
+        format!("access_token=garbage&access%5Ftoken={token}"),
+    ] {
+        let mut ctx = ctx_with_raw_query(&raw_query);
+        assert_reject_body(
+            plugin
+                .authenticate(&mut ctx, &ConsumerIndex::new(&[]))
+                .await,
+            AMBIGUOUS_QUERY_TOKEN_BODY,
+        );
+        assert!(ctx.authenticated_identity.is_none(), "{raw_query}");
+
+        let mut ctx = ctx_with_raw_query(&raw_query);
+        let (status, _, _) = ferrum_edge::proxy::run_authentication_phase(
+            ferrum_edge::config::types::AuthMode::Single,
+            &auth_plugins,
+            &mut ctx,
+            &ConsumerIndex::new(&[]),
+        )
+        .await
+        .expect("a repeated query token must be rejected");
+        assert_eq!(status, 401, "{raw_query}");
+        assert!(ctx.authenticated_identity.is_none(), "{raw_query}");
+    }
+
+    // One occurrence still authenticates.
+    let mut ctx = ctx_with_raw_query(&format!("keep=1&access_token={token}&keep=2"));
+    assert_continue(
+        plugin
+            .authenticate(&mut ctx, &ConsumerIndex::new(&[]))
+            .await,
+    );
+    assert_eq!(ctx.authenticated_identity.as_deref(), Some("query-user"));
+}
+
 #[tokio::test]
 async fn semicolon_aliased_query_token_is_refused_in_single_auth() {
     let plugin = std::sync::Arc::new(query_only_plugin(false));

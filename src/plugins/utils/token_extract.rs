@@ -4,7 +4,7 @@ use crate::plugins::RequestContext;
 use super::auth_attempt::AuthenticationAttempt;
 use super::auth_flow::ExtractedCredential;
 use super::header_extract::{ConfiguredHeaderLookup, lookup_configured_header};
-use super::query::query_has_semicolon_credential_alias;
+use super::query::{query_credential_param_is_ambiguous, query_has_semicolon_credential_alias};
 
 /// Metadata-key prefix marking a query parameter that carried the auth token and
 /// must be stripped from the URL forwarded upstream. It is shared by every auth
@@ -36,8 +36,9 @@ pub(crate) fn mark_query_credential_metadata(ctx: &mut RequestContext, name: &st
 }
 
 /// Rejection body for a query token location whose name also rides behind a
-/// `;` sub-parameter (issue #6579, GHSA-c259-vchc-3vgr): Ferrum's `&`-only
-/// parser and a `;`-splitting backend disagree about which value is the token.
+/// `;` sub-parameter (issue #6579, GHSA-c259-vchc-3vgr), or occurs in more
+/// than one `&` pair: Ferrum's parser and the backend's can disagree about
+/// which value is the token.
 pub(crate) const AMBIGUOUS_QUERY_TOKEN_BODY: &str =
     r#"{"error":"Ambiguous token query parameter"}"#;
 
@@ -83,26 +84,28 @@ pub fn mark_provider_query_credential_locations(
     }
 }
 
-/// Whether any configured query token location in `token_locations` also
-/// rides behind a `;` sub-parameter (issue #6579, GHSA-c259-vchc-3vgr).
+/// Whether any configured query token location in `token_locations` is
+/// ambiguous: it rides behind a `;` sub-parameter (issue #6579,
+/// GHSA-c259-vchc-3vgr) or occurs in more than one `&` pair
+/// ([`query_credential_param_is_ambiguous`]).
 ///
-/// Multi-location plugins (`jwks_auth`, `oauth2_introspection`) treat such an
-/// alias as terminal for the whole instance — checked before any header,
+/// Multi-location plugins (`jwks_auth`, `oauth2_introspection`) treat such a
+/// location as terminal for the whole instance — checked before any header,
 /// `Authorization`, or fallback extraction, across every provider — exactly
 /// as `key_auth` refuses a request whose query key is ambiguous whatever its
-/// other locations carry. Free unless the raw query holds a `;`.
-pub fn query_locations_have_semicolon_alias<'a>(
+/// other locations carry. Free when the request has no query.
+pub fn query_locations_are_ambiguous<'a>(
     ctx: &RequestContext,
     token_locations: impl IntoIterator<Item = &'a TokenLocation>,
 ) -> bool {
-    let Some(raw_query) = ctx.raw_query_string().filter(|raw| raw.contains(';')) else {
+    let Some(raw_query) = ctx.raw_query_string() else {
         return false;
     };
     token_locations.into_iter().any(|location| {
         matches!(
             location,
             TokenLocation::QueryParam(name)
-                if query_has_semicolon_credential_alias(Some(raw_query), name)
+                if query_credential_param_is_ambiguous(Some(raw_query), name)
         )
     })
 }
@@ -217,7 +220,7 @@ pub fn extract_from_location(
             }
         },
         TokenLocation::QueryParam(name) => {
-            if query_has_semicolon_credential_alias(ctx.raw_query_string(), name) {
+            if query_credential_param_is_ambiguous(ctx.raw_query_string(), name) {
                 return TokenLocationExtract::Credential(ExtractedCredential::InvalidFormat(
                     AMBIGUOUS_QUERY_TOKEN_BODY.to_string(),
                 ));

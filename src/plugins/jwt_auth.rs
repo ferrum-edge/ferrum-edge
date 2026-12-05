@@ -47,7 +47,9 @@ use crate::fips::backend::rand::{SecureRandom, SystemRandom};
 use super::utils::auth_flow::{self, AuthMechanism, ExtractedCredential, VerifyOutcome};
 use super::utils::header_extract::{ConfiguredHeaderLookup, lookup_configured_header};
 use super::utils::jwt_verifier::{audience_claim_is_acceptable, issuer_claim_is_single_string};
-use super::utils::query::query_has_semicolon_credential_alias;
+use super::utils::query::{
+    query_credential_param_is_ambiguous, query_has_semicolon_credential_alias,
+};
 use super::utils::token_extract::{
     AMBIGUOUS_QUERY_TOKEN_BODY, STRIP_QUERY_PARAM_METADATA_PREFIX,
     bearer_credential_from_authorization_value,
@@ -255,10 +257,11 @@ impl JwtAuth {
             }
             TokenLookup::Query(param_name) => {
                 // A `;`-aliased spelling is ambiguous between Ferrum's
-                // `&`-only parser and a `;`-splitting backend, so it is
-                // refused rather than skipped (issue #6579,
-                // GHSA-c259-vchc-3vgr).
-                if query_has_semicolon_credential_alias(ctx.raw_query_string(), param_name) {
+                // `&`-only parser and a `;`-splitting backend, and a repeated
+                // `&` pair between Ferrum's last-wins map and a first-wins
+                // backend, so both are refused rather than skipped (issue
+                // #6579, GHSA-c259-vchc-3vgr).
+                if query_credential_param_is_ambiguous(ctx.raw_query_string(), param_name) {
                     return ExtractedCredential::InvalidFormat(
                         AMBIGUOUS_QUERY_TOKEN_BODY.to_string(),
                     );

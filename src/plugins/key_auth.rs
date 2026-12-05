@@ -38,7 +38,9 @@ use super::utils::auth_flow::{
     self, AuthMechanism, CredentialRejection, ExtractedCredential, VerifyOutcome,
 };
 use super::utils::header_extract::{ConfiguredUtf8HeaderLookup, lookup_configured_header_utf8};
-use super::utils::query::query_has_semicolon_credential_alias;
+use super::utils::query::{
+    query_credential_param_is_ambiguous, query_has_semicolon_credential_alias,
+};
 use super::utils::token_extract::STRIP_QUERY_PARAM_METADATA_PREFIX;
 use super::{PluginResult, RequestContext};
 
@@ -128,7 +130,10 @@ impl KeyLocation {
                 utf8_header_lookup_to_key(lookup_configured_header_utf8(ctx, lower, Some(original)))
             }
             Self::Query { name, .. } => {
-                if query_has_semicolon_credential_alias(ctx.raw_query_string(), name) {
+                // A `;` sub-parameter alias or a repeated `&` pair is read
+                // differently by Ferrum's last-wins map and by backends, so
+                // it is refused rather than resolved.
+                if query_credential_param_is_ambiguous(ctx.raw_query_string(), name) {
                     return KeyLookup::InvalidFormat(AMBIGUOUS_QUERY_API_KEY_BODY);
                 }
                 match ctx.query_params.get(name) {
