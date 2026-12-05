@@ -13181,9 +13181,9 @@ components:
         objects for zero-downtime rotation. Credential arrays must be non-empty
         and elements must be JSON objects. Credential values that serve as
         lookup keys must be unique across all consumers in the namespace.
-        Keep each value once per array as well: `POST /restore` and file-mode
-        config reject a value repeated within an array, and a repeated entry
-        uses a rotation slot. Max entries per type is controlled by
+        Keep each `keyauth` key once per array as well: `POST /restore` and
+        file-mode config reject a `keyauth` key or `mtls_auth` identity
+        repeated within an array, and a repeated entry uses a rotation slot. Max entries per type is controlled by
         `FERRUM_MAX_CREDENTIALS_PER_TYPE` (default: 2). Any other path-safe
         key (`additionalProperties`) is stored as a custom credential type:
         ordinary Consumer responses omit it (only admin-role reads such as
