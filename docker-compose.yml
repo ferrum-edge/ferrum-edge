@@ -22,12 +22,25 @@
 #       - "127.0.0.1:9000:9000"                     # publish to host loopback only
 # The gateway refuses to start a non-loopback plaintext admin listener in database/cp
 # modes without this explicit opt-in. See docs/configuration.md (Admin API).
+#
+# =============================================================================
+# Profiles and required variables
+# =============================================================================
+# Every service belongs to a profile (sqlite, postgres, mongodb, cp-dp), so a
+# command starts only the stack it names; `docker-compose up ferrum-sqlite`
+# enables the sqlite profile by naming its service. Compose interpolates the
+# WHOLE file before it selects profiles, so only FERRUM_ADMIN_JWT_SECRET (used
+# by every gateway service) is a `:?` compose-time requirement. Profile-specific
+# secrets (POSTGRES_PASSWORD, MONGO_PASSWORD, FERRUM_CP_DP_GRPC_JWT_SECRET)
+# default to empty here and are refused at startup by the service that needs
+# them, so a single-node stack never needs another profile's secrets.
 services:
   # ============================================================================
   # Single-Node Database Mode with SQLite
   # ============================================================================
   # This is the simplest setup - single gateway instance using SQLite
   # No CP/DP complexity, no external database required
+  # Start it with `docker-compose up ferrum-sqlite` (profile `sqlite`).
   ferrum-sqlite:
     build:
       context: .
@@ -54,17 +67,34 @@ services:
       timeout: 10s
       retries: 3
       start_period: 5s
+    profiles:
+      - sqlite
 
   # ============================================================================
   # PostgreSQL Database (for use with database mode)
   # ============================================================================
+  # Shared by the `postgres` and `cp-dp` profiles. POSTGRES_PASSWORD is checked
+  # inside this service (not during interpolation of unrelated profiles); the
+  # gateways that use it wait for this service to be healthy, so a missing
+  # password stops the stack here with a clear message.
   postgres:
     image: postgres:16-alpine
     container_name: ferrum-postgres-db
     environment:
       POSTGRES_DB: ferrum
       POSTGRES_USER: ferrum
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a strong secret}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        if [ -z "$${POSTGRES_PASSWORD:-}" ]; then
+          echo 'Set POSTGRES_PASSWORD to a strong secret' >&2
+          exit 1
+        fi
+        exec /usr/local/bin/docker-entrypoint.sh "$$@"
+      - --
+    command: ["postgres"]
     volumes:
       - postgres_data:/var/lib/postgresql/data
     networks:
@@ -74,6 +104,9 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    profiles:
+      - postgres
+      - cp-dp
 
   # ============================================================================
   # Single-Node Database Mode with PostgreSQL
@@ -95,7 +128,7 @@ services:
     environment:
       FERRUM_MODE: database
       FERRUM_DB_TYPE: postgres
-      FERRUM_DB_URL: postgres://ferrum:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a strong secret}@postgres:5432/ferrum
+      FERRUM_DB_URL: postgres://ferrum:${POSTGRES_PASSWORD:-}@postgres:5432/ferrum
       FERRUM_ADMIN_JWT_SECRET: ${FERRUM_ADMIN_JWT_SECRET:?Set FERRUM_ADMIN_JWT_SECRET to a strong secret}
       FERRUM_LOG_LEVEL: info
       FERRUM_DB_POLL_INTERVAL: 30
@@ -222,13 +255,13 @@ services:
     environment:
       FERRUM_MODE: cp
       FERRUM_DB_TYPE: postgres
-      FERRUM_DB_URL: postgres://ferrum:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a strong secret}@postgres:5432/ferrum
+      FERRUM_DB_URL: postgres://ferrum:${POSTGRES_PASSWORD:-}@postgres:5432/ferrum
       FERRUM_ADMIN_JWT_SECRET: ${FERRUM_ADMIN_JWT_SECRET:?Set FERRUM_ADMIN_JWT_SECRET to a strong secret}
       FERRUM_CP_GRPC_LISTEN_ADDR: 0.0.0.0:50051
       # Local demo runs CP/DP gRPC config sync in plaintext on the compose network.
       # Production must use TLS (FERRUM_CP_GRPC_TLS_CERT_PATH/KEY_PATH) instead of this flag.
       FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT: "true"
-      FERRUM_CP_DP_GRPC_JWT_SECRET: ${FERRUM_CP_DP_GRPC_JWT_SECRET:?Set FERRUM_CP_DP_GRPC_JWT_SECRET to a strong secret}
+      FERRUM_CP_DP_GRPC_JWT_SECRET: ${FERRUM_CP_DP_GRPC_JWT_SECRET:-}
       FERRUM_LOG_LEVEL: info
     networks:
       - ferrum-network
@@ -264,7 +297,7 @@ services:
       FERRUM_DP_CP_GRPC_URLS: http://ferrum-cp:50051
       # Local demo: plaintext CP/DP gRPC on the compose network (use TLS in production).
       FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT: "true"
-      FERRUM_CP_DP_GRPC_JWT_SECRET: ${FERRUM_CP_DP_GRPC_JWT_SECRET:?Set FERRUM_CP_DP_GRPC_JWT_SECRET to a strong secret}
+      FERRUM_CP_DP_GRPC_JWT_SECRET: ${FERRUM_CP_DP_GRPC_JWT_SECRET:-}
       FERRUM_LOG_LEVEL: info
     networks:
       - ferrum-network
@@ -299,7 +332,7 @@ services:
       FERRUM_DP_CP_GRPC_URLS: http://ferrum-cp:50051
       # Local demo: plaintext CP/DP gRPC on the compose network (use TLS in production).
       FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT: "true"
-      FERRUM_CP_DP_GRPC_JWT_SECRET: ${FERRUM_CP_DP_GRPC_JWT_SECRET:?Set FERRUM_CP_DP_GRPC_JWT_SECRET to a strong secret}
+      FERRUM_CP_DP_GRPC_JWT_SECRET: ${FERRUM_CP_DP_GRPC_JWT_SECRET:-}
       FERRUM_LOG_LEVEL: info
     networks:
       - ferrum-network

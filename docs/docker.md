@@ -235,12 +235,22 @@ HEALTHCHECK CMD ["/app/ferrum-edge", "health", "--tls", "--tls-no-verify"]
 ## Running with Docker Compose
 
 Ferrum Edge includes a comprehensive `docker-compose.yml` with multiple deployment configurations.
+Each configuration is a Compose profile (`sqlite`, `postgres`, `mongodb`, `cp-dp`), so a
+command starts only the services it names and needs only the variables its section exports.
+Every gateway service requires `FERRUM_ADMIN_JWT_SECRET` (at least 32 characters); Compose
+refuses to render the file without it. Profile-specific secrets (`POSTGRES_PASSWORD`,
+`MONGO_PASSWORD`, `FERRUM_CP_DP_GRPC_JWT_SECRET`) are checked at startup by the service that
+uses them.
 
 ### 1. SQLite Single-Node (Development/Testing)
 
 Simplest setup - no external dependencies:
 
 ```bash
+# Required: compose refuses to start without it
+export FERRUM_ADMIN_JWT_SECRET="change-me-to-a-32-character-admin-secret"
+
+# Start the single SQLite-backed gateway (naming the service enables its `sqlite` profile)
 docker-compose up ferrum-sqlite
 ```
 
@@ -257,7 +267,7 @@ docker-compose up ferrum-sqlite
 Production-grade setup with managed PostgreSQL:
 
 ```bash
-# Required: compose refuses to start without these
+# Required: the stack refuses to start without these
 export POSTGRES_PASSWORD="secure-password"
 export FERRUM_ADMIN_JWT_SECRET="change-me-to-a-32-character-admin-secret"
 
@@ -315,7 +325,7 @@ export POSTGRES_PASSWORD="secure-password"
 export FERRUM_ADMIN_JWT_SECRET="change-me-to-a-32-character-admin-secret"
 export FERRUM_CP_DP_GRPC_JWT_SECRET="change-me-to-a-32-character-grpc-secret"
 
-# Start all services
+# Start the CP/DP services
 docker-compose --profile cp-dp up
 ```
 
@@ -357,7 +367,7 @@ The DPs' read-only Admin API binds to loopback inside each container and is not 
 1. Client connects to DP node (load balanced)
 2. DP requests config from CP
 3. CP manages all proxies/consumers in PostgreSQL
-4. Config changes pushed to all DPs in real-time
+4. Config changes reach all DPs within about one database poll: the CP reads new changes every `FERRUM_DB_POLL_INTERVAL` seconds (default 30) and pushes each one to every connected DP as soon as it reads it (see [Config Sync Flow](cp_dp_mode.md#config-sync-flow))
 5. If CP unavailable, DPs continue with cached config
 
 **Multi-CP failover**: For high availability, DPs can be configured with multiple CP URLs. Set `FERRUM_DP_CP_GRPC_URLS` to a comma-separated, priority-ordered list in the DP service environment. The DP automatically fails over to the next CP when the primary is unreachable. See [multi_region_ha.md](multi_region_ha.md) for multi-region deployment patterns.
@@ -434,13 +444,13 @@ FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret
 POSTGRES_PASSWORD=pg-secret
 EOF
 
-docker-compose up
+docker-compose --profile postgres up ferrum-postgres
 ```
 
 **Via environment substitution**:
 ```bash
 export FERRUM_ADMIN_JWT_SECRET="change-me-to-a-32-character-admin-secret"
-docker-compose up
+docker-compose up ferrum-sqlite
 ```
 
 ## Production Deployment Tips
