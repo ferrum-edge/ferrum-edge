@@ -195,7 +195,7 @@ upstreams:
 
 **Algorithm:** `round_robin` (default)
 
-Rotates requests in sequential order across the final candidate list for the pick, ignoring weight. That list is normally the healthy targets after any narrowing that runs first (locality preference can leave only the closest targets, and a locality-distribute pick rotates inside its chosen bucket), but it can include unhealthy targets: when every target eligible for an initial pick is unhealthy, the selector falls back to those targets, still applying locality preference first, so it can rotate over only the closest unhealthy targets; and strict locality can keep unhealthy local candidates when only remote ones pass health checks. The eligible targets are the upstream's, or a port override's, further limited to the destination's address family for destination-aware UDP. See [Fallback When All Unhealthy](#fallback-when-all-unhealthy) for the subset and retry exceptions. While that list stays the same, its targets' shares approach equality over the long run under the ticket-sharing conditions in the concurrency model below; short runs vary, as the example shows.
+Rotates requests in sequential order across the final candidate list for the pick, ignoring weight. That list is normally the healthy targets after any narrowing that runs first (locality preference can leave only the closest targets, and a locality-distribute pick rotates inside its chosen bucket), but it can include unhealthy targets: when no target eligible for an initial pick passes health filtering, the selector falls back to those targets, still applying locality preference first, so it can rotate over only the closest unhealthy targets; and strict locality can keep unhealthy local candidates when only remote ones pass health checks. The eligible targets are the upstream's or a port override's (for destination-aware UDP, without literal addresses of the other family). See [Fallback When All Unhealthy](#fallback-when-all-unhealthy) for the exact rule and the subset and retry exceptions. While that list stays the same, its targets' shares approach equality over the long run under the ticket-sharing conditions in the concurrency model below; short runs vary, as the example shows.
 
 **Concurrency model:** Parent, port-override, and locality-distribute selection counters reuse the same 16 cache-line-padded per-thread shards as WRR (`wrr_counter_shard`). Each worker thread advances the shard assigned to it, so small healthy sets do not bounce a single shared cache line on every pick; shards are assigned to threads in turn, so with more than 16 threads several threads share a shard. Shards are initialized with distinct golden-ratio phase offsets (same stride family as non-zero WRR schedules) which reduces how often a synchronized first wave lands on one RR target, random seed, or distribute bucket; with few targets, several shards can still start on the same target. Workers do not share one global interleaving; each shard's tickets are themselves a full round-robin (or random / warm-up RR) walk, so long-run ratios stay even when every ticket on a shard is used by the same round-robin rotation over the same ordered candidate list. Which tickets any one thread gets depends on how it interleaves with other threads on the same shard. Any other pick that takes a ticket from the same counter with a different algorithm or a different ordered candidate list can skew the parent's share even over the long run: for example a retry that excludes the target already tried, or a subset pick that uses `random` or warms up `least_latency`.
 
@@ -685,17 +685,17 @@ Each layer is marked and recovered independently — a probe result never clears
 - **Passive layer (on-success recovery)**: a successful proxied response to the target removes only the calling proxy's passive mark.
 - **Passive layer (timer)**: the passive recovery timer (`healthy_after_seconds`) scans only passive ejections; it does not touch active marks.
 
-> **Best practice:** When using passive-only health checks, always keep `healthy_after_seconds` enabled (the default is 30s). With combined checks, active probes recover the *active* layer — they do not replace a disabled passive timer, and they do not clear a proxy's passive ejection. If `healthy_after_seconds` is `0`, a passively-ejected target stays excluded while at least one other eligible target remains healthy (it receives no traffic, so on-success recovery never fires). The passive ejection caps (`max_ejection_percent` re-admits the earliest excess ejections first) and the all-unhealthy fallback (a successful fallback request restores the target) are the only additional recovery paths.
+> **Best practice:** When using passive-only health checks, always keep `healthy_after_seconds` enabled (the default is 30s). With combined checks, active probes recover the *active* layer — they do not replace a disabled passive timer, and they do not clear a proxy's passive ejection. If `healthy_after_seconds` is `0`, a passively-ejected target stays excluded while at least one other eligible target remains healthy (it receives no traffic, so on-success recovery never fires). The passive ejection caps (`max_ejection_percent` re-admits the earliest excess ejections first) and the all-unhealthy fallback (a successful fallback request clears that proxy's passive ejection) are the only additional recovery paths.
 
 ### Fallback When All Unhealthy
 
-If every target eligible for an initial pick is marked unhealthy, the load balancer **falls back to routing to those targets** rather than returning errors. This ensures the gateway continues to serve traffic even in degraded conditions — some targets may still be partially functional. If the fallback request succeeds, the target is immediately restored to the healthy rotation via passive health check recovery.
+If no target eligible for an initial pick is left after health filtering, the load balancer **falls back to routing to those targets** rather than returning errors. Health filtering already includes the passive ejection cap: targets that `max_ejection_percent` re-admits stay in normal rotation, so every target can carry a passive unhealthy mark without fallback starting. Fallback keeps the gateway serving traffic in degraded conditions, because some targets may still be partially functional. A successful fallback request clears only the reporting proxy's passive ejection of that target; a target that active health checks marked unhealthy stays out of the healthy rotation until an active probe recovers it (the two layers are independent, see above).
 
 The eligible targets depend on the pick:
 
 - **Upstream:** all of the upstream's targets.
 - **Port override:** the port's own targets. A port enters fallback when all of its targets are unhealthy, even if targets on another port are healthy.
-- **Destination-aware UDP:** the upstream's (or port's) targets in the destination's address family. An IPv4 pick can fall back to an unhealthy IPv4 target while an IPv6 target in the same upstream is healthy.
+- **Destination-aware UDP:** the upstream's (or port's) targets whose literal IP address is in the destination's address family. A target configured by hostname stays eligible at this stage and its DNS answers are filtered by family later, when the session is set up. So an IPv4 pick can fall back to an unhealthy IPv4 target while an IPv6 target in the same upstream is healthy, and a healthy hostname target keeps an IPv4 pick out of fallback even if it resolves only to IPv6 addresses (the session then fails the DNS family check).
 
 Fallback still applies locality preference first, so with locality-aware routing it can rotate over only the closest unhealthy targets rather than all of them.
 
@@ -703,7 +703,7 @@ For subset routing, if the selected subset has no healthy targets, selection fai
 
 A retry never uses the fallback: when no healthy target other than the ones already tried remains, the retry finds no alternative target.
 
-When operating in fallback mode, the gateway sets the `X-Gateway-Upstream-Status: degraded` response header so clients and monitoring systems can detect degraded routing. See [Client Observability Headers](#client-observability-headers) for details.
+When an HTTP-family request is routed in fallback mode, the gateway sets the `X-Gateway-Upstream-Status: degraded` response header so clients and monitoring systems can detect degraded routing. Strict locality sets the same flag when it keeps an unhealthy local target while a remote target is healthy. Stream (TCP/UDP) proxying has no response headers to carry it. See [Client Observability Headers](#client-observability-headers) for details.
 
 ## Client Observability Headers
 
@@ -750,7 +750,7 @@ stale-config fences are unchanged (they do not carry `X-Gateway-Error`).
 
 | Value | Meaning |
 |-------|---------|
-| `degraded` | All targets in the upstream were marked unhealthy. The request was routed via the all-unhealthy fallback path — the selected target may still be failing |
+| `degraded` | The request was routed to a target that is marked unhealthy: either no target eligible for the pick (the upstream's, or a port override's) was healthy and the all-unhealthy fallback was used, or strict locality kept an unhealthy local target while a remote target was healthy. The selected target may still be failing |
 
 HTTP/3 responses carry `X-Gateway-Upstream-Status: degraded` under the same
 condition. With `FERRUM_ADD_VIA_HEADER=true`, HTTP/3 responses append the
