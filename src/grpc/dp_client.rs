@@ -1605,24 +1605,36 @@ pub fn render_configsync_connect_error(error: &anyhow::Error, cp_url: &str) -> S
 }
 
 /// Fixed CP refusal messages that carry no configured or request value, kept
-/// verbatim in the DP log. They mirror literal `Status` messages in
-/// `cp_server.rs` and `auth.rs`; a message that drifts from this list only
-/// falls back to the value-free class text in [`configsync_refusal_reason`].
-const CONFIGSYNC_VALUE_FREE_REFUSALS: &[&str] = &[
-    "Invalid token: authentication failed",
-    "Invalid token: malformed JWS header",
-    "Missing authorization token",
-    "Stream verification credential is no longer trusted",
-    "Stream authorization expired",
-    "DP did not advertise a namespace",
-    "DP did not advertise its effective FERRUM_REAL_IP_HEADER; upgrade or restart the DP with \
-     the current CP/DP ownership contract",
+/// verbatim in the DP log. The trust-bundle verifier's messages come from
+/// its own enum; the rest mirror literal `Status` messages in `cp_server.rs`
+/// and `auth.rs`. A message that drifts from this list only falls back to the
+/// value-free class text in [`configsync_refusal_reason`].
+const CONFIGSYNC_VALUE_FREE_REFUSALS: &[&str] = {
+    use super::cp_trust::TenantAuthRejectReason as Reject;
+    &[
+        Reject::MalformedHeader.as_status_message(),
+        Reject::MissingKeyId.as_status_message(),
+        Reject::TokenValidation.as_status_message(),
+        Reject::NoAuthorizedNamespace.as_status_message(),
+        "Missing authorization token",
+        "Stream verification credential is no longer trusted",
+        "Stream authorization expired",
+        "DP did not advertise a namespace",
+        "DP did not advertise its effective FERRUM_REAL_IP_HEADER; upgrade or restart the DP with \
+         the current CP/DP ownership contract",
+        "Subscribe node_id must match the authenticated JWT subject",
+        "GetFullConfig node_id must match the authenticated JWT subject",
+    ]
+};
+
+/// CP refusals for a JWT without an `ns` claim. The CP's wording names its
+/// scope shape or its `FERRUM_CP_REQUIRE_NAMESPACE_CLAIM` setting, so the DP
+/// logs one fixed sentence instead.
+const CONFIGSYNC_NS_CLAIM_REQUIRED: &[&str] = &[
     "FERRUM_CP_REQUIRE_NAMESPACE_CLAIM=true on this CP: the JWT must include an `ns` claim \
      listing the namespaces this DP may subscribe to",
     "Multi-namespace CP scope requires the JWT to include an `ns` claim listing the namespaces \
      this DP may subscribe to",
-    "Subscribe node_id must match the authenticated JWT subject",
-    "GetFullConfig node_id must match the authenticated JWT subject",
 ];
 
 /// Closed, value-free reason for a CP status refusal, for the DP log.
@@ -1638,6 +1650,10 @@ pub fn configsync_refusal_reason(status: &tonic::Status) -> &'static str {
         .find(|known| **known == message)
     {
         return known;
+    }
+    if CONFIGSYNC_NS_CLAIM_REQUIRED.contains(&message) {
+        return "the CP requires the JWT to include an `ns` claim listing the namespaces this DP \
+                may subscribe to";
     }
     if message.starts_with("CP scope (") && message.contains(") does not include DP namespace ") {
         return "the CP's scope (FERRUM_CP_NAMESPACES, or its FERRUM_NAMESPACE) does not include \

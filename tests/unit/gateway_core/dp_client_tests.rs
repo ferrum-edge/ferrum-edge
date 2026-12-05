@@ -523,20 +523,63 @@ fn render_status(status: tonic::Status) -> String {
 
 #[test]
 fn configsync_refusal_log_keeps_status_code_and_known_reason() {
+    use ferrum_edge::grpc::cp_trust::TenantAuthRejectReason;
     assert_eq!(
         render_status(tonic::Status::unauthenticated(
             "Invalid token: authentication failed"
         )),
         "code: Unauthenticated, reason: Invalid token: authentication failed"
     );
-    assert_eq!(
-        render_status(tonic::Status::permission_denied(
-            "Multi-namespace CP scope requires the JWT to include an `ns` claim listing the \
-             namespaces this DP may subscribe to"
-        )),
-        "code: PermissionDenied, reason: Multi-namespace CP scope requires the JWT to include \
-         an `ns` claim listing the namespaces this DP may subscribe to"
+    // The trust-bundle verifier's actionable refusals, as the CP sends them.
+    for (status, reason) in [
+        (
+            tonic::Status::unauthenticated(
+                TenantAuthRejectReason::MissingKeyId.as_status_message(),
+            ),
+            TenantAuthRejectReason::MissingKeyId.as_status_message(),
+        ),
+        (
+            tonic::Status::permission_denied(
+                TenantAuthRejectReason::NoAuthorizedNamespace.as_status_message(),
+            ),
+            TenantAuthRejectReason::NoAuthorizedNamespace.as_status_message(),
+        ),
+    ] {
+        let rendered = render_status(status);
+        assert!(
+            rendered.ends_with(&format!("reason: {reason}")),
+            "{rendered}"
+        );
+    }
+    assert!(
+        TenantAuthRejectReason::MissingKeyId
+            .as_status_message()
+            .contains("`kid`")
     );
+}
+
+#[test]
+fn configsync_ns_claim_refusal_log_omits_cp_settings() {
+    // The CP's wire messages name its FERRUM_CP_REQUIRE_NAMESPACE_CLAIM
+    // setting or its scope shape; the DP logs one fixed sentence.
+    for message in [
+        "FERRUM_CP_REQUIRE_NAMESPACE_CLAIM=true on this CP: the JWT must include an `ns` claim \
+         listing the namespaces this DP may subscribe to",
+        "Multi-namespace CP scope requires the JWT to include an `ns` claim listing the \
+         namespaces this DP may subscribe to",
+    ] {
+        let rendered = render_status(tonic::Status::permission_denied(message));
+        assert_eq!(
+            rendered,
+            "code: PermissionDenied, reason: the CP requires the JWT to include an `ns` claim \
+             listing the namespaces this DP may subscribe to"
+        );
+        assert!(
+            !rendered.contains("FERRUM_CP_REQUIRE_NAMESPACE_CLAIM"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Multi-namespace"), "{rendered}");
+    }
 }
 
 #[test]
