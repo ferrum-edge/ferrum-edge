@@ -171,7 +171,7 @@ Gemini function calls do not carry an OpenAI call ID in the native response shap
 | `connect_timeout_seconds` | Integer | `5` | Per-provider TCP + TLS handshake timeout for outbound provider calls (`1`–`86400`) |
 | `read_timeout_seconds` | Integer | `60` | Overall per-request deadline for outbound provider calls (`1`–`86400`; a larger budget would let one hanging provider hold a `max_concurrent_requests` permit indefinitely) |
 | `max_response_body_bytes` | Integer | `8388608` | Bounded provider response collection (maximum `67108864`) |
-| `base_url` | String | _(provider default)_ | Custom endpoint with an explicit lowercase `https://` or `http://` scheme; userinfo, query, and fragment are rejected |
+| `base_url` | String | _(provider default)_ | Custom endpoint, used as the **complete request URL**: the plugin sends every request for this provider to exactly this URL and appends no provider path or model (see **`base_url` is the complete request URL** below the provider-specific fields). Needs an explicit lowercase `https://` or `http://` scheme; userinfo, query, and fragment are rejected |
 | `allow_plaintext` | Boolean | `false` | Permit an explicit `http://` base URL; HTTPS remains the safe default |
 | `circuit_breaker` | Object | _(disabled)_ | Optional **provider-local** passive circuit with `failure_threshold` (3), `cooldown_seconds` (30), and `success_threshold` (1). This is not the proxy `circuit_breaker` object (`CircuitBreakerConfig`), whose canonical field is `timeout_seconds` (`cooldown_seconds` is only an input alias there). |
 
@@ -180,6 +180,29 @@ Gemini function calls do not carry an OpenAI call ID in the native response shap
 **Google Vertex additional fields:** `google_project_id`, `google_region`, `google_service_account_json`.
 
 **AWS Bedrock additional fields:** `aws_region`, `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, `allow_custom_endpoint_with_ambient_credentials` (Boolean, default `false`). Credentials fall back to standard AWS environment variables (`AWS_DEFAULT_REGION` / `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`). `AWS_SESSION_TOKEN` is used only when the key id and secret also come from the environment. A credential resolved from the process environment may only be signed for an official Amazon Bedrock Runtime endpoint of the configured region (`bedrock-runtime[-fips].<region>.amazonaws.com`, `bedrock-runtime[-fips].<region>.api.aws`, or `vpce-<id>[-<az>].bedrock-runtime[-fips].<region>.vpce.amazonaws.com` for a commercial or GovCloud region; `amazonaws.com.cn` and the dual-stack `api.amazonwebservices.com.cn` for a `cn-*` region); a `base_url` or `aws_region` outside that scope is refused at admission unless `allow_custom_endpoint_with_ambient_credentials: true` is set on the provider, and every provider call re-checks the rendered endpoint. The default endpoint is partition-aware (`bedrock-runtime.<region>.amazonaws.com.cn` for a `cn-*` region). Credentials written into the provider config are not scoped. See [Ambient AWS credential scope](serverless_function.md#ambient-aws-credential-scope).
+
+**`base_url` is the complete request URL.** `base_url` replaces the provider's whole default request URL. It is not a base that the plugin extends, unlike the `base_url` of the OpenAI SDKs: nothing is appended, and the per-model path of `google_gemini`, `google_vertex`, and `aws_bedrock` is not rendered. Set it to the full URL that the provider's API answers on.
+
+| `provider_type` | Default request URL (no `base_url`) | `base_url` example for a compatible endpoint |
+|---|---|---|
+| `openai` | `https://api.openai.com/v1/chat/completions` | `https://llm.internal.example/v1/chat/completions` |
+| `mistral` | `https://api.mistral.ai/v1/chat/completions` | `https://llm.internal.example/v1/chat/completions` |
+| `xai` | `https://api.x.ai/v1/chat/completions` | `https://llm.internal.example/v1/chat/completions` |
+| `deepseek` | `https://api.deepseek.com/v1/chat/completions` | `https://llm.internal.example/v1/chat/completions` |
+| `meta_llama` | `https://api.llama.com/v1/chat/completions` | `https://llm.internal.example/v1/chat/completions` |
+| `hugging_face` | `https://router.huggingface.co/v1/chat/completions` | `https://llm.internal.example/v1/chat/completions` |
+| `anthropic` | `https://api.anthropic.com/v1/messages` | `https://llm.internal.example/v1/messages` |
+| `cohere` | `https://api.cohere.com/v2/chat` | `https://llm.internal.example/v2/chat` |
+| `azure_openai` | `https://<azure_resource>.openai.azure.com/openai/deployments/<azure_deployment>/chat/completions?api-version=<azure_api_version>` | `https://llm.internal.example/openai/deployments/gpt-4o/chat/completions` |
+| `google_gemini` | `https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent` | `https://llm.internal.example/v1beta/models/gemini-1.5-pro:generateContent` |
+| `google_vertex` | `https://<google_region>-aiplatform.googleapis.com/v1/projects/<google_project_id>/locations/<google_region>/publishers/google/models/<model>:generateContent` | `https://llm.internal.example/v1/projects/my-project/locations/us-central1/publishers/google/models/gemini-1.5-pro:generateContent` |
+| `aws_bedrock` | `https://bedrock-runtime.<aws_region>.amazonaws.com/model/<model>/converse` (`.amazonaws.com.cn` for a `cn-*` region) | `https://vpce-0123456789abcdef0.bedrock-runtime.us-east-1.vpce.amazonaws.com/model/amazon.titan-text-express-v1/converse` |
+
+`<model>` is the model the plugin resolved for the request (after `model_mapping` and `default_model`). Consequences of the full-URL rule:
+
+- A `base_url` that stops at a prefix such as `https://llm.internal.example/v1` or `https://llm.internal.example` sends every request to `/v1` or `/`. If the endpoint answers that path with a success response that is not in the provider's format, the plugin returns `502` with `response_normalization_failed`; an error status from that path is handled like any other provider error.
+- For `google_gemini`, `google_vertex`, and `aws_bedrock` the model is part of the URL, so a `base_url` pins the provider entry to the model named in that URL. Requests that resolve to a different model still go to the same URL. To serve several models through one custom endpoint, configure one provider entry per model, each with its own `base_url` and `model_patterns`.
+- The URL-building fields do not affect the request URL once `base_url` is set: `azure_resource`, `azure_deployment`, and `azure_api_version` for `azure_openai`, and `google_region` and `google_project_id` for `google_vertex`. `azure_resource`, `azure_deployment`, `google_project_id`, and `google_region` are still required and validated. Because `base_url` cannot carry a query, an Azure endpoint reached through `base_url` receives no `api-version` query parameter. `aws_region` is still used for SigV4 signing and for the ambient-credential endpoint scope described above.
 
 **Example configuration:**
 
