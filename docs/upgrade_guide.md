@@ -636,8 +636,9 @@ docker compose --profile mongodb up -d ferrum-mongodb
 If the data is disposable, delete the volume instead. Find its name with
 `docker volume ls --filter name=mongodb_data` (normally `<project>_mongodb_data`),
 stop the Mongo services with `docker compose --profile mongodb rm -sf mongodb ferrum-mongodb`,
-then run `docker volume rm <project>_mongodb_data`. Do not use
-`docker compose down -v` unless you also mean to delete the PostgreSQL volume.
+then run `docker volume rm <project>_mongodb_data`. `docker compose --profile mongodb down -v`
+also works and removes only the Mongo services' volume; do not add `--profile postgres`
+or `--profile cp-dp` unless you also mean to delete the PostgreSQL volume.
 
 **SQL TLS test stack.** `scripts/setup_db_tls.sh` (still reachable as
 `tests/scripts/setup_db_tls.sh`) now:

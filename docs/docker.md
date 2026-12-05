@@ -297,11 +297,11 @@ export MONGO_PASSWORD="$(openssl rand -hex 32)"
 export FERRUM_ADMIN_JWT_SECRET="change-me-to-a-32-character-admin-secret"
 
 # Start only the MongoDB services (they are not part of default startup)
-docker compose --profile mongodb up -d mongodb ferrum-mongodb
+docker-compose --profile mongodb up -d mongodb ferrum-mongodb
 
 # Verify (the container's built-in HEALTHCHECK runs `ferrum-edge health` on
 # loopback inside the pod; the admin port is not published to the host by default)
-docker compose ps   # STATUS column shows healthy/unhealthy
+docker-compose --profile mongodb ps   # STATUS column shows healthy/unhealthy
 ```
 
 **Environment**:
@@ -367,7 +367,7 @@ The DPs' read-only Admin API binds to loopback inside each container and is not 
 1. Client connects to DP node (load balanced)
 2. DP requests config from CP
 3. CP manages all proxies/consumers in PostgreSQL
-4. Config changes reach all DPs within about one database poll: the CP reads new changes every `FERRUM_DB_POLL_INTERVAL` seconds (default 30) and pushes each one to every connected DP as soon as it reads it (see [Config Sync Flow](cp_dp_mode.md#config-sync-flow))
+4. Config changes reach the DPs after the CP's next database poll, not instantly: the CP polls every `FERRUM_DB_POLL_INTERVAL` seconds (default 30) and then broadcasts the accepted changes from that poll to the connected DPs of each affected namespace (see [Config Sync Flow](cp_dp_mode.md#config-sync-flow))
 5. If CP unavailable, DPs continue with cached config
 
 **Multi-CP failover**: For high availability, DPs can be configured with multiple CP URLs. Set `FERRUM_DP_CP_GRPC_URLS` to a comma-separated, priority-ordered list in the DP service environment. The DP automatically fails over to the next CP when the primary is unreachable. See [multi_region_ha.md](multi_region_ha.md) for multi-region deployment patterns.
@@ -664,11 +664,12 @@ lifecycle:
 
 **Rolling Updates** (docker-compose):
 ```bash
-# Update image
-docker-compose pull
+# Rebuild the gateway image from the updated source and pull the database image
+docker-compose --profile cp-dp build
+docker-compose --profile cp-dp pull postgres
 
 # Restart one service with the new image (repeat per service)
-docker-compose up -d --no-deps --build ferrum-dp-1
+docker-compose --profile cp-dp up -d --no-deps ferrum-dp-1
 ```
 
 **Blue-Green Deployment**:
@@ -707,24 +708,28 @@ docker-compose --profile postgres up -d ferrum-postgres
 
 ## Docker Compose Commands
 
+Every service belongs to a profile, so name the profile (or the service) on each
+command; a command with neither selects no services. The SQLite stack is shown;
+substitute `postgres`, `mongodb`, or `cp-dp`.
+
 ```bash
 # Start services
-docker-compose up -d
+docker-compose --profile sqlite up -d
 
 # View logs
-docker-compose logs -f ferrum-sqlite
+docker-compose --profile sqlite logs -f ferrum-sqlite
 
 # Stop services
-docker-compose down
+docker-compose --profile sqlite down
 
-# Remove volumes
-docker-compose down -v
+# Remove volumes (only the volumes of the selected profile's services)
+docker-compose --profile sqlite down -v
 
 # Restart a service
-docker-compose restart ferrum-sqlite
+docker-compose --profile sqlite restart ferrum-sqlite
 
 # Check health (container HEALTHCHECK; admin port is not published by default)
-docker-compose ps
+docker-compose --profile sqlite ps
 
 # View resource usage
 docker stats

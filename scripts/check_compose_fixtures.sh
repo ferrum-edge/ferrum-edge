@@ -60,7 +60,18 @@ output="$(compose --profile postgres run --rm --no-deps -T postgres </dev/null 2
     && fail "PostgreSQL started without POSTGRES_PASSWORD"
 [[ "$output" == *"Set POSTGRES_PASSWORD"* ]] || fail "PostgreSQL guard did not reject the missing password"
 compose --profile postgres down --volumes >/dev/null 2>&1
-pass "Each profile renders alone and starts only its own services; PostgreSQL refuses a missing password"
+# The guard must hand off to the image entrypoint: a disposable password starts
+# a healthy server that accepts it.
+POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+export POSTGRES_PASSWORD
+compose --profile postgres up -d --wait --wait-timeout 120 postgres >/dev/null 2>&1 \
+    || fail "PostgreSQL did not start with a valid password"
+[[ "$(docker exec ferrum-postgres-db sh -c \
+    'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U ferrum -d ferrum -Atqc "SELECT 1"' 2>&1)" == 1 ]] \
+    || fail "PostgreSQL did not accept its configured password"
+compose --profile postgres down --volumes >/dev/null 2>&1
+unset POSTGRES_PASSWORD
+pass "Each profile renders alone and starts only its own services; PostgreSQL refuses a missing password and starts with one"
 
 # --- Mongo profile boundary ---------------------------------------------------
 if grep -qx -e mongodb -e ferrum-mongodb <<<"$services"; then
