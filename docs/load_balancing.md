@@ -212,7 +212,7 @@ upstreams:
         port: 8080
 ```
 
-With 3 targets and 30 requests, each target receives exactly 10 requests.
+With 3 targets, each target receives an equal one-third share over the long run. Over a short run the split is approximately even rather than exact: 30 requests give each target about 10, and a run of 11/10/9 is normal. Requests handled by different worker threads advance different shards, each shard starts its walk at a different phase (see the concurrency model above), and a short run usually ends partway through one or more shard walks. This applies even to sequential requests from a single client, including requests on one keep-alive connection, because the worker that handles a request can change between requests. With a stable healthy target set, each shard's walk is within one request of even, so the difference between targets is bounded by the number of shards in use (at most 16) and does not grow with traffic.
 
 **Best for:** Homogeneous backends with equal capacity.
 
@@ -235,7 +235,7 @@ upstreams:
         weight: 1
 ```
 
-With weights 5:1 and 60 requests, `large-server` receives 50 requests and `small-server` receives 10.
+With weights 5:1, `large-server` receives five out of every six requests over the long run. As with round robin, a short run is approximate rather than exact: 60 requests give about 50 and 10, and a run of 51/9 is normal, because each worker shard walks the weighted order independently from its own phase (see the concurrency model below).
 
 The smooth WRR algorithm ensures the distribution is interleaved. For example, with weights 5:1, the sequence is approximately: `L, L, L, L, S, L, L, L, L, L, S, L, ...` rather than `L, L, L, L, L, S, L, L, L, L, L, S, ...`.
 
