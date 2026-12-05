@@ -795,20 +795,6 @@ impl AiRateLimiter {
         self.reject(usage, limit, reserved_tokens, None)
     }
 
-    /// The budget refusal for a store outcome that also reports `remaining`
-    /// (for example `0` when a centralized rollback was not confirmed). Not a
-    /// production API.
-    #[doc(hidden)]
-    pub fn budget_refusal_with_remaining_for_test(
-        &self,
-        usage: u64,
-        limit: u64,
-        reserved_tokens: u64,
-        remaining: u64,
-    ) -> PluginResult {
-        self.reject(usage, limit, reserved_tokens, Some(remaining))
-    }
-
     fn rate_key(&self, ctx: &RequestContext) -> String {
         // A mapped Consumer (`consumer:`) and an unmapped external principal
         // (`external:`, keyed with its realm) never share a token window
@@ -939,14 +925,15 @@ impl AiRateLimiter {
 
     /// `Retry-After` for a budget refusal, in whole seconds.
     ///
-    /// The configured window: by then every token the local sliding window
-    /// counted at refusal time has aged out, so for a local token-budget
-    /// refusal it bounds when the refused usage stops counting (a smaller
-    /// request may fit sooner). In centralized mode it is the retry interval,
-    /// not a bound: usage from the refused window still carries weight in the
-    /// next window's previous-window term. A state-capacity refusal can last
-    /// until the next sampled sweep reclaims idle identities. Either way a
-    /// client that honours it cannot hammer an exhausted budget.
+    /// The configured window, as the retry interval rather than a bound. For
+    /// a local token-budget refusal the usage counted at refusal time
+    /// normally ages out within one window (a smaller request may fit
+    /// sooner), but bounded history merges its oldest records under the newer
+    /// timestamp, so merged usage can count for longer. In centralized mode
+    /// usage from the refused window still carries weight in the next
+    /// window's previous-window term. A state-capacity refusal can last until
+    /// the next sampled sweep reclaims idle identities. Either way a client
+    /// that honours it cannot hammer an exhausted budget.
     fn retry_after_seconds(&self) -> u64 {
         self.window_seconds.max(1)
     }
