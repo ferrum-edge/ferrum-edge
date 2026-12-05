@@ -3916,3 +3916,122 @@ async fn accepted_token_strip_spans_another_providers_query_location() {
     .unwrap();
     assert!(!forwarding.modifies_request_query());
 }
+
+/// A repeated `&` pair at any configured query location is terminal for the
+/// instance and is decided before introspection: a bearer token in another
+/// location (explicit `Authorization`, the implicit fallback, or a provider
+/// with the opposite forwarding setting) must not mask it, in either provider
+/// order, and the provider never receives a request.
+#[tokio::test]
+async fn repeated_query_token_is_terminal_beside_a_header_token_without_introspecting() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"active": true, "sub": "header-user"})),
+        )
+        .mount(&server)
+        .await;
+    let endpoint = format!("{}/introspect", server.uri());
+    let param_provider = json!({
+        "introspection_endpoint": endpoint,
+        "client_auth": {"method": "none"},
+        "from_params": ["access_token"],
+        "forward_original_token": true
+    });
+    let implicit_provider = json!({
+        "introspection_endpoint": endpoint,
+        "client_auth": {"method": "none"},
+        "forward_original_token": false
+    });
+    let explicit_provider = json!({
+        "introspection_endpoint": endpoint,
+        "client_auth": {"method": "none"},
+        "from_headers": [{"name": "Authorization"}],
+        "forward_original_token": false
+    });
+    let configs = [
+        json!({"providers": [{
+            "introspection_endpoint": endpoint,
+            "client_auth": {"method": "none"},
+            "from_headers": [{"name": "Authorization"}],
+            "from_params": ["access_token"]
+        }]}),
+        json!({"providers": [param_provider.clone(), implicit_provider.clone()]}),
+        json!({"providers": [implicit_provider, param_provider.clone()]}),
+        json!({"providers": [param_provider.clone(), explicit_provider.clone()]}),
+        json!({"providers": [explicit_provider, param_provider]}),
+    ];
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for config in configs {
+        let plugin =
+            Arc::new(Oauth2Introspection::new(&config, PluginHttpClient::default()).unwrap());
+        let auth_plugins: Vec<Arc<dyn Plugin>> = vec![plugin.clone()];
+        for raw_query in [
+            "access_token=garbage&access_token=opaque-token",
+            "access_token=opaque-token&keep=1&access%5Ftoken=opaque-token",
+        ] {
+            let mut ctx = ctx_with_raw_query(raw_query);
+            ctx.headers.insert(
+                "authorization".to_string(),
+                "Bearer opaque-token".to_string(),
+            );
+            assert_reject_body(
+                plugin.authenticate(&mut ctx, &consumer_index).await,
+                AMBIGUOUS_QUERY_TOKEN_BODY,
+            );
+            assert!(ctx.authenticated_identity.is_none(), "{config} {raw_query}");
+
+            let mut ctx = ctx_with_raw_query(raw_query);
+            ctx.headers.insert(
+                "authorization".to_string(),
+                "Bearer opaque-token".to_string(),
+            );
+            let (status, _, _) = run_authentication_phase(
+                AuthMode::Single,
+                &auth_plugins,
+                &mut ctx,
+                &consumer_index,
+            )
+            .await
+            .expect("a repeated query token must be rejected");
+            assert_eq!(status, 401, "{config} {raw_query}");
+        }
+    }
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "a repeated query token must be refused before any introspection call"
+    );
+}
+
+/// Another mechanism wins a multi-auth chain before `oauth2_introspection`
+/// runs while the query token is repeated: discovery marks it for redaction
+/// and, because the provider does not forward the original token, removes
+/// every occurrence from the forwarded query.
+#[tokio::test]
+async fn repeated_query_token_is_hidden_when_another_mechanism_wins() {
+    let introspection = Arc::new(query_only_introspection(false));
+    let key_auth = Arc::new(KeyAuth::new(&json!({})).expect("valid key auth config"));
+    let auth_plugins: Vec<Arc<dyn Plugin>> = vec![key_auth.clone(), introspection.clone()];
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    let mut ctx = ctx_with_raw_query("access_token=one&keep=1&access_token=two");
+    ctx.headers
+        .insert("x-api-key".to_string(), "test-api-key".to_string());
+
+    assert!(
+        run_authentication_phase(AuthMode::Multi, &auth_plugins, &mut ctx, &consumer_index)
+            .await
+            .is_none()
+    );
+    assert_eq!(ctx.auth_method, Some("key_auth"));
+    assert_eq!(
+        ctx.metadata
+            .get("auth.strip_query_param.access_token")
+            .map(String::as_str),
+        Some("true")
+    );
+    let mut headers = ctx.headers.clone();
+    assert_continue(key_auth.before_proxy(&mut ctx, &mut headers).await);
+    assert_continue(introspection.before_proxy(&mut ctx, &mut headers).await);
+    let forwarded = ferrum_edge::_test_support::effective_backend_query_string_for_test(&ctx);
+    assert_eq!(forwarded, "keep=1");
+}

@@ -76,6 +76,22 @@ async fn key_auth_decodes_and_strips_query_credentials_on_h1_h2_h3() {
         Some("16"),
         "invalid H3 gRPC key must use UNAUTHENTICATED framing"
     );
+    let grpc = h3_request_with_retry(
+        &client,
+        &harness.h3_url(REPEATED_QUERY),
+        GetOptions::default()
+            .method(Method::POST)
+            .header("content-type", "application/grpc"),
+    )
+    .await;
+    assert_eq!(grpc.status, StatusCode::OK, "gRPC errors ride on HTTP 200");
+    assert_eq!(
+        grpc.headers
+            .get("grpc-status")
+            .and_then(|value| value.to_str().ok()),
+        Some("16"),
+        "a repeated H3 gRPC query key must use UNAUTHENTICATED framing"
+    );
 
     harness.shutdown();
 }

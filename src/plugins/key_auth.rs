@@ -38,9 +38,7 @@ use super::utils::auth_flow::{
     self, AuthMechanism, CredentialRejection, ExtractedCredential, VerifyOutcome,
 };
 use super::utils::header_extract::{ConfiguredUtf8HeaderLookup, lookup_configured_header_utf8};
-use super::utils::query::{
-    query_credential_param_is_ambiguous, query_has_semicolon_credential_alias,
-};
+use super::utils::query::query_credential_param_is_ambiguous;
 use super::utils::token_extract::STRIP_QUERY_PARAM_METADATA_PREFIX;
 use super::{PluginResult, RequestContext};
 
@@ -346,7 +344,7 @@ auth_flow::impl_auth_plugin!(
                 strip_metadata_key,
             } = location
                 && (ctx.query_params.contains_key(name)
-                    || query_has_semicolon_credential_alias(ctx.raw_query_string(), name))
+                    || query_credential_param_is_ambiguous(ctx.raw_query_string(), name))
             {
                 crate::plugins::utils::token_extract::mark_query_credential_metadata(ctx, name);
                 if self.hide_credentials {
@@ -356,6 +354,7 @@ auth_flow::impl_auth_plugin!(
             }
         }
     }
+
 
     fn request_headers_to_redact(&self) -> &[String] {
         &self.request_headers_to_redact
@@ -398,7 +397,7 @@ auth_flow::impl_auth_plugin!(
                     strip_metadata_key,
                 } => {
                     let sub_pair_alias =
-                        query_has_semicolon_credential_alias(ctx.raw_query_string(), name);
+                        query_credential_param_is_ambiguous(ctx.raw_query_string(), name);
                     if ctx.query_params.remove(name).is_some() || sub_pair_alias {
                         ctx.metadata
                             .insert(strip_metadata_key.clone(), "true".to_string());

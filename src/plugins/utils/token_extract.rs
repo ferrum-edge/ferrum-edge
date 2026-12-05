@@ -4,7 +4,7 @@ use crate::plugins::RequestContext;
 use super::auth_attempt::AuthenticationAttempt;
 use super::auth_flow::ExtractedCredential;
 use super::header_extract::{ConfiguredHeaderLookup, lookup_configured_header};
-use super::query::{query_credential_param_is_ambiguous, query_has_semicolon_credential_alias};
+use super::query::query_credential_param_is_ambiguous;
 
 /// Metadata-key prefix marking a query parameter that carried the auth token and
 /// must be stripped from the URL forwarded upstream. It is shared by every auth
@@ -69,12 +69,16 @@ pub fn mark_provider_query_credential_locations(
         let TokenLocation::QueryParam(name) = location else {
             continue;
         };
-        let sub_pair_alias = query_has_semicolon_credential_alias(ctx.raw_query_string(), name);
-        if !sub_pair_alias && !ctx.query_params.contains_key(name) {
+        // A `;` alias or a repeated `&` pair (matched by any spelling the
+        // outbound strip matches) is refused by extraction, so it is never a
+        // token this provider accepted; mark it so it is hidden whichever
+        // mechanism wins.
+        let ambiguous = query_credential_param_is_ambiguous(ctx.raw_query_string(), name);
+        if !ambiguous && !ctx.query_params.contains_key(name) {
             continue;
         }
         mark_query_credential_metadata(ctx, name);
-        if sub_pair_alias && !forward_original_token {
+        if ambiguous && !forward_original_token {
             let mut key =
                 String::with_capacity(STRIP_QUERY_PARAM_METADATA_PREFIX.len() + name.len());
             key.push_str(STRIP_QUERY_PARAM_METADATA_PREFIX);

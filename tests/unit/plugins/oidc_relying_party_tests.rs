@@ -6823,3 +6823,59 @@ async fn logout_refuses_cross_site_requests() {
         }
     }
 }
+
+/// RFC 6749 §3.1: a callback parameter must not appear more than once. A
+/// repeated `state`, `code` or `error` is refused before the pending flow is
+/// consumed or the provider is contacted, so the same browser can still
+/// complete the login with a well-formed callback.
+#[tokio::test]
+async fn repeated_callback_parameters_are_refused_without_consuming_the_flow() {
+    let plugin = OidcRelyingParty::new(&base_config(), PluginHttpClient::default()).unwrap();
+    let challenge = issue_browser_challenge(&plugin).await;
+    let state = challenge.state.clone();
+    let cookie_pair = cookie_pair(&challenge.cookie).to_string();
+    let callback = |raw_query: String| {
+        let mut ctx =
+            RequestContext::new("127.0.0.1".into(), "GET".into(), "/oauth/callback".into());
+        ctx.headers
+            .insert("cookie".to_string(), cookie_pair.clone());
+        ctx.set_raw_query_string(raw_query);
+        ctx.materialize_query_params();
+        ctx
+    };
+    for raw_query in [
+        format!("state={state}&state={state}&code=c1"),
+        format!("state=other&state={state}&code=c1"),
+        format!("state={state}&code=c1&code=c2"),
+        format!("state={state}&code=c1&co%64e=c2"),
+        format!("state={state}&error=access_denied&error=x"),
+    ] {
+        let mut ctx = callback(raw_query.clone());
+        match plugin.on_request_received(&mut ctx).await {
+            PluginResult::Reject {
+                status_code,
+                body,
+                headers,
+            } => {
+                assert_eq!(status_code, 400, "{raw_query}");
+                assert_eq!(
+                    body, r#"{"error":"Repeated callback parameter"}"#,
+                    "{raw_query}"
+                );
+                assert!(
+                    !headers.contains_key("set-cookie"),
+                    "the correlation cookie must survive: {raw_query}"
+                );
+            }
+            other => panic!("expected repeated-parameter reject for {raw_query}, got {other:?}"),
+        }
+    }
+
+    // The flow was not consumed: a well-formed callback from the same browser
+    // reaches the next validation step.
+    let mut ctx = callback(format!("state={state}"));
+    match plugin.on_request_received(&mut ctx).await {
+        PluginResult::Reject { body, .. } => assert_eq!(body, r#"{"error":"Missing code"}"#),
+        other => panic!("expected missing-code rejection, got {other:?}"),
+    }
+}

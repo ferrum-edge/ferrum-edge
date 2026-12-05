@@ -472,8 +472,9 @@ fn ctx_with_raw_query(raw_query: &str) -> ferrum_edge::plugins::RequestContext {
 }
 
 /// A repeated `&` `from_params` token is refused like a `;` alias, whichever
-/// occurrence holds the valid token, and it is terminal for the instance even
-/// when a valid `Authorization: Bearer` token is also present.
+/// occurrence holds the valid token. (Terminal refusal beside a valid header
+/// token is covered by
+/// `ambiguous_query_token_is_terminal_beside_a_valid_header_token`.)
 #[tokio::test]
 async fn repeated_query_token_is_refused_in_single_auth() {
     let plugin = std::sync::Arc::new(query_only_plugin(true));
@@ -640,12 +641,13 @@ async fn semicolon_aliased_query_token_respects_forward_original_token() {
     );
 }
 
-/// A `;` alias at any configured query location is terminal for the
-/// instance: a valid token in another location (explicit `Authorization`, a
-/// later provider's implicit `Bearer` fallback, or a provider with the
-/// opposite forwarding setting) must not mask it, in either provider order.
+/// A `;` alias or a repeated `&` pair at any configured query location is
+/// terminal for the instance: a valid token in another location (explicit
+/// `Authorization`, a later provider's implicit `Bearer` fallback, or a
+/// provider with the opposite forwarding setting) must not mask it, in either
+/// provider order.
 #[tokio::test]
-async fn semicolon_aliased_query_token_is_terminal_beside_a_valid_header_token() {
+async fn ambiguous_query_token_is_terminal_beside_a_valid_header_token() {
     let jwks = build_rsa_jwks_from_pem(include_bytes!(
         "../../../tests/fixtures/test_rsa_public.pem"
     ))
@@ -679,6 +681,8 @@ async fn semicolon_aliased_query_token_is_terminal_beside_a_valid_header_token()
         for raw_query in [
             "carrier=;access_token=other.jwt.value",
             "access_token;x=1&carrier=1",
+            "access_token=one.jwt.value&access_token=other.jwt.value",
+            "access_token=one.jwt.value&keep=1&access%5Ftoken=one.jwt.value",
         ] {
             let mut ctx = ctx_with_raw_query(raw_query);
             ctx.headers
@@ -721,4 +725,56 @@ async fn semicolon_aliased_query_token_is_terminal_beside_a_valid_header_token()
             "{config}"
         );
     }
+}
+
+/// Another mechanism wins a multi-auth chain before `jwks_auth` runs while
+/// the query token is repeated. Discovery marks the repeated name for policy
+/// redaction and, because the provider does not forward the original token,
+/// removes every occurrence from the forwarded query.
+#[tokio::test]
+async fn repeated_query_token_is_hidden_when_another_mechanism_wins() {
+    let jwks_plugin = std::sync::Arc::new(query_only_plugin(false));
+    let key_plugin = std::sync::Arc::new(
+        ferrum_edge::plugins::key_auth::KeyAuth::new(&json!({})).expect("valid key auth config"),
+    );
+    let auth_plugins: Vec<std::sync::Arc<dyn Plugin>> =
+        vec![key_plugin.clone(), jwks_plugin.clone()];
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    let token = token_for("query-user");
+    let mut ctx = ctx_with_raw_query(&format!(
+        "access_token=garbage&keep=1&access%5Ftoken={token}"
+    ));
+    ctx.headers
+        .insert("x-api-key".to_string(), "test-api-key".to_string());
+
+    assert!(
+        ferrum_edge::proxy::run_authentication_phase(
+            ferrum_edge::config::types::AuthMode::Multi,
+            &auth_plugins,
+            &mut ctx,
+            &consumer_index,
+        )
+        .await
+        .is_none()
+    );
+    assert_eq!(ctx.auth_method, Some("key_auth"));
+    assert!(ctx.authenticated_identity.is_none());
+    assert_eq!(
+        ctx.metadata
+            .get("auth.query_credential_param.access_token")
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        ctx.metadata
+            .get("auth.strip_query_param.access_token")
+            .map(String::as_str),
+        Some("true")
+    );
+
+    let mut headers = ctx.headers.clone();
+    assert_continue(key_plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_continue(jwks_plugin.before_proxy(&mut ctx, &mut headers).await);
+    let forwarded = ferrum_edge::_test_support::effective_backend_query_string_for_test(&ctx);
+    assert_eq!(forwarded, "keep=1");
 }

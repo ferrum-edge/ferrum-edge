@@ -9,18 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **Authentication plugins refuse a repeated query credential.** With a query
-  credential location (`key_auth` `query:<name>`, `jwt_auth`
-  `token_lookup: query:<name>`, `jwks_auth` and `oauth2_introspection`
-  `from_params`), Ferrum read the **last** occurrence of a repeated parameter,
-  so `?api_key=k1&api_key=k2` authenticated `k2` while the forwarded query
-  still carried both values and a backend that reads the **first** occurrence
-  saw `k1`. A configured query name that occurs in more than one `&`-separated
-  pair (matched by raw spelling or any percent/form decoding) is now refused
-  with `401` as ambiguous (`Ambiguous API key query parameter` /
-  `Ambiguous token query parameter`), as a `;` sub-parameter alias already
-  was; for `jwks_auth` and `oauth2_introspection` the refusal is terminal for
-  the instance. Clients must send the credential once.
+- **Repeated query credentials are refused.** `key_auth` (`query:<name>`),
+  `jwt_auth` (`token_lookup: query:<name>`), `jwks_auth` and
+  `oauth2_introspection` (`from_params`) now refuse, with `401`
+  (`Ambiguous API key query parameter` / `Ambiguous token query parameter`),
+  a request whose configured query credential name occurs in more than one
+  `&`-separated pair (matched by raw spelling or any percent/form decoding),
+  the same way a `;` sub-parameter alias is already refused. When another
+  mechanism authenticates the request first, the repeated parameter is
+  treated like a `;` alias: marked for policy redaction and removed from the
+  forwarded query under `hide_credentials` (`forward_original_token: false`
+  for `jwks_auth` / `oauth2_introspection`). `oidc_relying_party` refuses a
+  callback that repeats `state`, `code` or `error` with `400`
+  (`Repeated callback parameter`) before it consumes the pending login.
+  Clients must send each of these parameters once.
 
 ## [1.0.1] - 2026-12-04
 
