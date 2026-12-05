@@ -51112,7 +51112,7 @@ pub fn build_backend_url(
 /// Shared with the reqwest `Host` builders so the scheme that decides
 /// default-port omission in [`outbound_host_header_value`] is the same one
 /// the URL (and therefore hyper's `:authority`) was actually built with.
-fn backend_url_scheme_for_dispatch(proxy: &Proxy) -> &'static str {
+pub(crate) fn backend_url_scheme_for_dispatch(proxy: &Proxy) -> &'static str {
     match proxy.dispatch_kind {
         DispatchKind::HttpPool | DispatchKind::TcpRaw | DispatchKind::UdpRaw => "http",
         DispatchKind::HttpsPool | DispatchKind::TcpTls | DispatchKind::UdpDtls => "https",

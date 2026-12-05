@@ -1350,7 +1350,7 @@ where
 // Plain flavor — reqwest + streaming response with coalescing
 // ---------------------------------------------------------------------------
 
-// `#[inline(never)]`: 99 lines with 12 parameters, called twice from the
+// `#[inline(never)]`: about 100 lines with 13 parameters, called twice from the
 // prebuffered arm of `dispatch_plain` and 13 times in this file. At
 // `opt-level = 0` every temporary it inlines becomes a permanent frame slot in
 // each caller, and `dispatch_plain` is the largest coroutine on the H3 path —
@@ -1367,6 +1367,7 @@ pub(crate) fn build_plain_request_builder(
     proxy_headers: &HashMap<String, String>,
     backend_url: &str,
     effective_host: &str,
+    effective_port: u16,
     client_ip: &str,
     xff_append_ip: &str,
     request_is_secure: bool,
@@ -1406,7 +1407,18 @@ pub(crate) fn build_plain_request_builder(
                 if proxy.preserve_host_header {
                     req_builder = req_builder.header("Host", v.as_str());
                 } else {
-                    req_builder = req_builder.header("Host", effective_host);
+                    // The selected target's FULL authority, default port
+                    // omitted, exactly as proxy core's reqwest dispatch and
+                    // the native H3 backend builder send it (issues #4539,
+                    // #7566). A hostname-only `Host` beside the `host:port`
+                    // URL authority breaks backend vhost selection and
+                    // absolute redirects for a non-default-port backend.
+                    let outbound_host = crate::proxy::outbound_host_header_value(
+                        effective_host,
+                        effective_port,
+                        Some(crate::proxy::backend_url_scheme_for_dispatch(proxy)),
+                    );
+                    req_builder = req_builder.header("Host", &*outbound_host);
                 }
             }
             // RFC 8470 §5.2: strip any client-supplied `Early-Data` header
@@ -4440,6 +4452,7 @@ where
                         attempt_span.headers(proxy_headers),
                         dial_url,
                         effective_host,
+                        dispatch_dial_port,
                         client_ip,
                         xff_append_ip,
                         ctx.request_is_secure,
@@ -5391,6 +5404,7 @@ where
                     attempt_span.headers(proxy_headers),
                     dial_url,
                     effective_host,
+                    dispatch_dial_port,
                     client_ip,
                     xff_append_ip,
                     ctx.request_is_secure,
@@ -15881,6 +15895,7 @@ mod tests {
             &headers,
             "https://backend.example/path",
             "backend.example",
+            443,
             "203.0.113.1",
             "203.0.113.1",
             /* request_is_secure = */ false,
@@ -15935,6 +15950,7 @@ mod tests {
             &headers,
             "https://backend.example/path",
             "backend.example",
+            443,
             "203.0.113.1",
             "203.0.113.1",
             /* request_is_secure = */ true,
@@ -15972,6 +15988,7 @@ mod tests {
             &headers,
             "https://backend.example/path",
             "backend.example",
+            443,
             "203.0.113.1",
             "203.0.113.1",
             /* request_is_secure = */ true,
@@ -16007,6 +16024,7 @@ mod tests {
             &headers,
             "https://backend.example/path",
             "backend.example",
+            443,
             "203.0.113.1",
             "203.0.113.1",
             /* request_is_secure = */ true,
@@ -16048,6 +16066,7 @@ mod tests {
             &headers,
             "https://backend.example/path",
             "backend.example",
+            443,
             "203.0.113.1",
             "203.0.113.1",
             /* request_is_secure = */ true,
@@ -16093,6 +16112,7 @@ mod tests {
             &headers,
             "https://backend.example/path",
             "backend.example",
+            443,
             "203.0.113.1",
             "203.0.113.1",
             true,
@@ -16147,6 +16167,7 @@ mod tests {
             &headers,
             "https://backend.example/path",
             "backend.example",
+            443,
             "198.51.100.7", // resolved client (already in the chain)
             "10.0.0.7",     // immediate QUIC peer (the LB)
             true,
@@ -16198,6 +16219,7 @@ mod tests {
             &headers,
             "https://backend.example/path",
             "backend.example",
+            443,
             "203.0.113.9", // resolved from FERRUM_REAL_IP_HEADER
             "10.0.0.7",    // immediate QUIC peer (the LB)
             true,
@@ -16226,6 +16248,7 @@ mod tests {
             &fallback_headers,
             "https://backend.example/path",
             "backend.example",
+            443,
             "10.0.0.7",
             "10.0.0.7",
             true,
@@ -16295,6 +16318,7 @@ mod tests {
             &headers,
             "https://backend.example/path",
             "backend.example",
+            443,
             "203.0.113.1",
             "203.0.113.1",
             true,

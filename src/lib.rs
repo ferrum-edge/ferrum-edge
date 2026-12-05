@@ -11064,6 +11064,9 @@ pub mod _test_support {
 
     /// The backend request the HTTP/3 plain bridge builds for one attempt,
     /// for `proxy_headers` under the RPC deadline in force (#5734).
+    ///
+    /// The attempt's selected target is the proxy's own `backend_host` /
+    /// `backend_port`, as on a proxy without an upstream.
     pub fn h3_plain_bridge_backend_request_for_test(
         state: &crate::proxy::ProxyState,
         proxy: &crate::config::types::Proxy,
@@ -11079,7 +11082,8 @@ pub mod _test_support {
             reqwest::Method::POST,
             proxy_headers,
             backend_url,
-            "backend.example",
+            &proxy.backend_host,
+            proxy.backend_port,
             "203.0.113.1",
             "203.0.113.1",
             /* request_is_secure = */ true,

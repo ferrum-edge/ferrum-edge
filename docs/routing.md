@@ -176,8 +176,9 @@ proxies:
 
 The `Host` Ferrum sends to the backend is **not** the client's `Host` by default. On every backend
 transport — the reqwest HTTP/1.1 and HTTP/2 path, the direct-HTTP/2 pool, native gRPC, and native
-HTTP/3 — the outbound `Host` is the **full authority of the load-balanced target that was actually
-selected**, with a default port omitted:
+HTTP/3 — and for every frontend protocol, including an HTTP/3 request bridged to an HTTP/1.1 or
+HTTP/2 backend, the outbound `Host` is the **full authority of the load-balanced target that was
+actually selected**, with a default port omitted:
 
 | Selected target | Backend scheme | Outbound `Host` |
 |---|---|---|
