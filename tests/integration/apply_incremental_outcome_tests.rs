@@ -461,6 +461,41 @@ async fn update_config_empty_candidate_is_stored_as_the_delta_base() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn update_config_empty_resource_mesh_update_reaches_the_request_epoch() {
+    // The empty-snapshot fast path stores its candidate without publishing a
+    // request epoch, so it is limited to metadata-only differences. A
+    // resource-free candidate whose mesh block changed must be published like
+    // any other request-visible change: the stored document and the request
+    // epoch must agree.
+    let state = empty_proxy_state();
+    let mesh = ferrum_edge::modes::mesh::config::MeshConfig {
+        istio_root_namespace: "mesh-root".to_string(),
+        ..Default::default()
+    };
+    let candidate = GatewayConfig {
+        version: "1".to_string(),
+        mesh: Some(Box::new(mesh.clone())),
+        ..GatewayConfig::default()
+    };
+
+    let outcome = state.update_config(candidate);
+    assert!(
+        outcome.accepted(),
+        "mesh-only candidate must be accepted: {outcome:?}"
+    );
+    assert_eq!(
+        state.config.load().mesh.as_deref(),
+        Some(&mesh),
+        "the stored document must carry the new mesh block"
+    );
+    assert_eq!(
+        state.request_epoch.load().config().mesh.as_deref(),
+        Some(&mesh),
+        "the request epoch must serve the same mesh block as the stored document"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn update_config_publishes_trust_only_create_rotation_and_revocation() {
     let state = empty_proxy_state();
     let authority = {

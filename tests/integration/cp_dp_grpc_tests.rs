@@ -5960,6 +5960,7 @@ async fn dp_refuses_stale_delta_after_equivalent_older_failover_snapshot_takes_t
 struct EmptyFirstSnapshotFailover {
     proxy_state: ProxyState,
     connection_state: Arc<ArcSwap<DpCpConnectionState>>,
+    primary_url: String,
     fallback_url: String,
     /// `last_config_received_at` once the primary's delta was accepted.
     accepted_before_failover: Option<UtcTimestamp>,
@@ -5997,7 +5998,7 @@ async fn fail_over_after_empty_first_snapshot(
 
     let ps = proxy_state.clone();
     let cs = connection_state.clone();
-    let urls = vec![primary_url, fallback_url.clone()];
+    let urls = vec![primary_url.clone(), fallback_url.clone()];
     let client_handle = tokio::spawn(async move {
         dp_client::start_dp_client_with_shutdown_and_startup_ready(
             urls,
@@ -6054,6 +6055,7 @@ async fn fail_over_after_empty_first_snapshot(
     EmptyFirstSnapshotFailover {
         proxy_state,
         connection_state,
+        primary_url,
         fallback_url,
         accepted_before_failover,
         client_handle,
@@ -6129,8 +6131,33 @@ async fn dp_with_empty_first_snapshot_still_refuses_a_stale_fallback() {
     )
     .await;
 
-    // Give the DP several failover cycles against the stale CP.
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    // The fallback fixture is the same CP server, secret and namespace that
+    // the companion test above proves will subscribe the DP and deliver its
+    // snapshot; only the content differs here. A DP that refused the stale
+    // snapshot terminates that stream and cycles back to the (severed)
+    // primary. One that merely skipped the frame would stay attached to the
+    // fallback forever, so require the DP to leave it.
+    assert!(
+        wait_for_cp_url(
+            &run.connection_state,
+            &run.primary_url,
+            Duration::from_secs(30)
+        )
+        .await,
+        "the DP must terminate the stale fallback's stream and fail over again, \
+         not stay subscribed to it"
+    );
+    assert!(
+        wait_for_cp_url(
+            &run.connection_state,
+            &run.fallback_url,
+            Duration::from_secs(30)
+        )
+        .await,
+        "the DP keeps retrying the fallback CP"
+    );
+    // Give the DP further failover cycles against the stale CP.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(
         run.connection_state.load().last_config_received_at,
         run.accepted_before_failover,

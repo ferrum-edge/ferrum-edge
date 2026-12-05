@@ -1206,6 +1206,31 @@ fn config_empty_ignoring_gateway_managed_plugins(config: &GatewayConfig, namespa
         })
 }
 
+/// True when `a` and `b` differ at most in document metadata that no request
+/// reads: the schema `version`, `known_namespaces`, and the `loaded_at` stamp.
+///
+/// The empty-snapshot fast path in `update_config` stores such a candidate as
+/// the delta base without publishing a request epoch, so it must never carry
+/// anything the request path serves from the epoch. Every other serialized
+/// field, plus the mesh block compared structurally (it carries
+/// `#[serde(skip)]` derived state), must be identical. Fails closed (`false`)
+/// when either side cannot be serialized.
+fn config_differs_only_in_document_metadata(a: &GatewayConfig, b: &GatewayConfig) -> bool {
+    if a.mesh != b.mesh {
+        return false;
+    }
+    let (Ok(serde_json::Value::Object(mut a)), Ok(serde_json::Value::Object(mut b))) =
+        (serde_json::to_value(a), serde_json::to_value(b))
+    else {
+        return false;
+    };
+    for key in ["version", "known_namespaces", "loaded_at"] {
+        a.remove(key);
+        b.remove(key);
+    }
+    a == b
+}
+
 fn gateway_hbone_mtls_observed(error_class: Option<retry::ErrorClass>) -> bool {
     !matches!(
         error_class,
@@ -15096,7 +15121,20 @@ impl ProxyState {
         // CP-delivered trust decision still has to be committed: a rotation or
         // revocation is authoritative even for a gateway that currently serves
         // no resources (issue #3727).
-        if old_is_empty && new_is_empty {
+        //
+        // Only a candidate that differs from the live request epoch in document
+        // metadata alone takes this path. Anything request-visible (a mesh
+        // block, gateway-managed plugins, Gateway listener or TLS fields) goes
+        // through the ordinary staging below, which publishes a new epoch when
+        // the request view changes instead of storing a document the epoch
+        // does not serve.
+        if old_is_empty
+            && new_is_empty
+            && config_differs_only_in_document_metadata(
+                &self.request_epoch.load().config,
+                &new_config,
+            )
+        {
             let staged_config = Arc::new(new_config);
             if let Err(error) = self.publish_request_epoch_with_gateway_trust(
                 &staged_config,
@@ -15109,6 +15147,9 @@ impl ProxyState {
                     if !config_empty_ignoring_gateway_managed_plugins(
                         &current.config,
                         &self.env_config.namespace,
+                    ) || !config_differs_only_in_document_metadata(
+                        &current.config,
+                        &staged_config,
                     ) {
                         return Err("Configuration changed during empty snapshot staging; retry from the authoritative source".to_string());
                     }

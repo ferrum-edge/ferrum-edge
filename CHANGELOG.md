@@ -11,17 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **DP failover to a current fallback CP no longer fails closed (#7571)**: A
   data plane whose first ConfigSync snapshot was empty kept its startup
-  placeholder document as the base for later deltas, so its applied config
-  never matched an equivalent FULL_SNAPSHOT from another CP. When the fallback
-  CP had polled the shared database before the primary (an older
-  `loaded_at`), the DP refused it as stale, lost CP authority, and, once past
-  `FERRUM_DP_CONFIG_MAX_STALE_SECONDS`, returned 503 while a current CP was up.
-  An accepted empty snapshot is now stored like any other, and the
-  identical-payload comparison treats `proxies`, `consumers`,
-  `plugin_configs` and `upstreams` as sets keyed by `(namespace, id)`, since
-  CPs that full-loaded the database and CPs that built the same state from
-  incremental polls list those rows in different orders. A fallback snapshot
-  whose content differs from the applied config is still refused.
+  placeholder document (empty `version` and `known_namespaces`) as the base
+  for later deltas, because an accepted empty-to-empty snapshot was not
+  stored. Its applied config then never matched an equivalent FULL_SNAPSHOT
+  from another CP, so when the fallback CP had polled the shared database
+  before the primary (an older `loaded_at`) the DP refused it as stale, lost
+  CP authority and, once past `FERRUM_DP_CONFIG_MAX_STALE_SECONDS`, returned
+  503 while a current CP was up. An accepted empty snapshot is now stored as
+  the delta base. An older snapshot from a different CP whose content differs
+  from the applied config is still refused. A resource-free update that
+  changes a request-visible field (for example the mesh block) now publishes
+  a new request generation instead of being dropped.
 
 ## [1.0.1] - 2026-12-04
 

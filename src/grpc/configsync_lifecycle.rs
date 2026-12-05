@@ -219,16 +219,7 @@ pub fn monotonic_watermark(prior: Option<UtcTimestamp>, committed: UtcTimestamp)
 /// CP-local `loaded_at` stamps are deliberately excluded: independently
 /// polling CPs can produce identical snapshots with different timestamps.
 /// Object keys are canonicalized recursively so map insertion order cannot
-/// create a false mismatch.
-///
-/// The top-level resource collections (`proxies`, `consumers`,
-/// `plugin_configs`, `upstreams`) are compared as sets keyed by
-/// `(namespace, id)`: a CP that full-loaded the
-/// database holds them in `ORDER BY id` order, while a CP (or DP) that built
-/// the same state from incremental polls appended new resources at the end,
-/// so two CPs serving the same committed rows can list them in different
-/// orders (issue #7571). Every other array, including the nested ones inside a
-/// resource, stays order-significant.
+/// create a false mismatch; array order remains significant.
 ///
 /// This compares only `GatewayConfig` JSON. CP full snapshots deliver gateway
 /// trust bundles exclusively through `ConfigUpdate.trust_bundles_json`, so
@@ -249,31 +240,7 @@ pub fn gateway_config_content_matches(current: &GatewayConfig, incoming: &Gatewa
     };
     current_object.remove("loaded_at");
     incoming_object.remove("loaded_at");
-    sort_keyed_resource_collections(current_object);
-    sort_keyed_resource_collections(incoming_object);
     canonical_json_value(current) == canonical_json_value(incoming)
-}
-
-/// Top-level `GatewayConfig` collections whose elements are unique by
-/// `(namespace, id)` and whose order carries no meaning across CPs.
-const KEYED_RESOURCE_COLLECTIONS: [&str; 4] =
-    ["proxies", "consumers", "plugin_configs", "upstreams"];
-
-/// Sort each keyed resource collection by `(namespace, id)`.
-///
-/// The sort is stable, so elements that lack either key (which validation
-/// does not admit) keep their relative order and still have to match
-/// position for position.
-fn sort_keyed_resource_collections(config: &mut serde_json::Map<String, Value>) {
-    fn key(element: &Value) -> (&str, &str) {
-        let field = |name: &str| element.get(name).and_then(Value::as_str).unwrap_or("");
-        (field("namespace"), field("id"))
-    }
-    for name in KEYED_RESOURCE_COLLECTIONS {
-        if let Some(Value::Array(elements)) = config.get_mut(name) {
-            elements.sort_by(|left, right| key(left).cmp(&key(right)));
-        }
-    }
 }
 
 /// Build the bounded trust-equivalence view for an accepted explicit CP trust
