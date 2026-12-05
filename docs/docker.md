@@ -145,6 +145,12 @@ docker run -d \
 > instead serve admin over TLS (`FERRUM_ADMIN_TLS_CERT_PATH`/`KEY_PATH`, publish
 > `9443`, set `FERRUM_ADMIN_HTTP_PORT=0`) and/or restrict with
 > `FERRUM_ADMIN_ALLOWED_CIDRS`. Use a 32+ character `FERRUM_ADMIN_JWT_SECRET`.
+> When you set `FERRUM_ADMIN_ALLOWED_CIDRS`, include loopback in it
+> (`127.0.0.1/32` for a `0.0.0.0` bind, `::1/128` for a `::` bind) or the
+> built-in health check fails; see [Health Check](#health-check). An allowlist
+> that covers a whole address family (`0.0.0.0/0`, `::/0`,
+> `0.0.0.0/1,128.0.0.0/1`) restricts nothing, so `database`/`cp` modes refuse
+> it like no allowlist.
 
 ### Port Mappings
 
@@ -222,6 +228,15 @@ docker ps
 # published, as in Basic Usage above; admin binds loopback by default)
 curl -f http://localhost:9000/health
 ```
+
+With a wildcard admin bind, `ferrum-edge health` connects to loopback: `127.0.0.1` for `FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0`, `::1` for `::`. `FERRUM_ADMIN_ALLOWED_CIDRS` is enforced on every admin connection, loopback included, so an allowlist that omits that address resets the health check and the container stays `unhealthy` (and anything gated on it, such as `depends_on: condition: service_healthy`, never starts) even though the gateway is serving. Add the loopback address to the list, for example:
+
+```bash
+-e FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0 \
+-e FERRUM_ADMIN_ALLOWED_CIDRS=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32
+```
+
+The gateway logs a startup warning when the allowlist does not admit the address the health command uses.
 
 When the plaintext admin listener is disabled (`FERRUM_ADMIN_HTTP_PORT=0`), the health command automatically detects this and connects via TLS instead. For self-signed certificates, add `--tls-no-verify`:
 

@@ -440,6 +440,79 @@ fn test_union_coverage_allowlist_does_not_satisfy_database_guard() {
 }
 
 #[test]
+fn test_unrestricted_refusal_names_the_actual_allowlist_gap() {
+    // Issue #7576: an operator who DID set a catch-all allowlist must not be
+    // told there is no allowlist; the refusal must say it is too broad.
+    let unset = EnvConfig {
+        mode: OperatingMode::Database,
+        admin_bind_address: "0.0.0.0".to_string(),
+        ..Default::default()
+    };
+    let err = unset.admin_insecure_plaintext_startup_error().unwrap();
+    assert!(
+        err.contains("with no FERRUM_ADMIN_ALLOWED_CIDRS allowlist"),
+        "unset allowlist must be reported as missing: {err}"
+    );
+
+    for cidrs in ["0.0.0.0/0", "::/0", "0.0.0.0/1,128.0.0.0/1"] {
+        let config = EnvConfig {
+            mode: OperatingMode::Database,
+            admin_bind_address: "0.0.0.0".to_string(),
+            admin_allowed_cidrs: cidrs.to_string(),
+            ..Default::default()
+        };
+        let err = config.admin_insecure_plaintext_startup_error().unwrap();
+        assert!(
+            !err.contains("no FERRUM_ADMIN_ALLOWED_CIDRS allowlist"),
+            "{cidrs}: a set allowlist must not be reported as missing: {err}"
+        );
+        assert!(
+            err.contains("covers an entire address family"),
+            "{cidrs}: refusal must say the allowlist is too broad: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_allowlist_without_loopback_is_flagged_for_local_health_probe() {
+    // Issue #7576: with a wildcard bind, `ferrum-edge health` (the image
+    // HEALTHCHECK) connects from loopback, which the allowlist must admit.
+    let cases: [(&str, &str, Option<&str>); 9] = [
+        // Private ranges only: the IPv4 probe is refused.
+        (
+            "0.0.0.0",
+            "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+            Some("127.0.0.1"),
+        ),
+        ("0.0.0.0", "10.0.0.0/8,127.0.0.1/32", None),
+        ("0.0.0.0", "10.0.0.0/8,127.0.0.0/8", None),
+        // IPv6 wildcard: the CLI probes ::1.
+        ("::", "10.0.0.0/8,127.0.0.1/32", Some("::1")),
+        ("::", "fd00::/8,::1/128", None),
+        // No allowlist, or a non-wildcard bind: nothing to flag here.
+        ("0.0.0.0", "", None),
+        ("10.0.0.5", "10.0.0.0/8", None),
+        ("127.0.0.1", "10.0.0.0/8", None),
+        // An invalid list is reported by validation, not here.
+        ("0.0.0.0", "not-a-cidr", None),
+    ];
+    for (bind, cidrs, expected) in cases {
+        let config = EnvConfig {
+            admin_bind_address: bind.to_string(),
+            admin_allowed_cidrs: cidrs.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            config
+                .admin_allowlist_refuses_local_health_probe()
+                .map(|ip| ip.to_string()),
+            expected.map(str::to_string),
+            "bind={bind} cidrs={cidrs}"
+        );
+    }
+}
+
+#[test]
 fn test_read_only_database_admin_is_hard_failed_when_plaintext_unrestricted() {
     // FERRUM_ADMIN_READ_ONLY=true blocks mutations, but it does not protect
     // sensitive read endpoints or bearer tokens sent to a plaintext listener.
