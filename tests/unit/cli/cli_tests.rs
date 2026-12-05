@@ -312,28 +312,30 @@ fn test_gateway_pids_from_procfs_skips_concurrent_cli_invocations() {
     let root = TempDir::new().unwrap();
     write_fake_proc_entry(root.path(), "1", "ferrum-edge\n");
     write_fake_cmdline(root.path(), "1", &["/app/ferrum-edge", "run"]);
-    for (pid, sub) in [
-        ("30", "health"),
-        ("31", "version"),
-        ("32", "validate"),
-        ("33", "reload"),
-        ("34", "ambient-udp-preflight"),
-        ("35", "help"),
-        ("36", "--help"),
-        ("37", "--version"),
-    ] {
+    // Non-serving invocations, as the CLI's own parser reads them.
+    let cli_only: [(&str, &[&str]); 13] = [
+        ("30", &["health"]),
+        ("31", &["health", "--live"]),
+        ("32", &["version"]),
+        ("33", &["validate"]),
+        ("34", &["reload"]),
+        ("35", &["help"]),
+        ("36", &["--help"]),
+        ("37", &["--version"]),
+        ("38", &["run", "--help"]),
+        ("39", &["run", "-s", "x.conf", "-h"]),
+        // Short-flag clusters that include help.
+        ("43", &["run", "-vh"]),
+        ("44", &["run", "-hv"]),
+        // No arguments: clap prints help and exits.
+        ("45", &[]),
+    ];
+    for (pid, args) in cli_only {
+        let mut argv = vec!["/app/ferrum-edge"];
+        argv.extend_from_slice(args);
         write_fake_proc_entry(root.path(), pid, "ferrum-edge\n");
-        write_fake_cmdline(root.path(), pid, &["/app/ferrum-edge", sub, "--live"]);
+        write_fake_cmdline(root.path(), pid, &argv);
     }
-    // `run --help` / `run -h` print help and exit.
-    write_fake_proc_entry(root.path(), "38", "ferrum-edge\n");
-    write_fake_cmdline(root.path(), "38", &["/app/ferrum-edge", "run", "--help"]);
-    write_fake_proc_entry(root.path(), "39", "ferrum-edge\n");
-    write_fake_cmdline(
-        root.path(),
-        "39",
-        &["/app/ferrum-edge", "run", "-s", "x.conf", "-h"],
-    );
     // A gateway whose later arguments merely mention a subcommand or help.
     write_fake_proc_entry(root.path(), "40", "ferrum-edge\n");
     write_fake_cmdline(root.path(), "40", &["ferrum-edge", "run", "-s", "health"]);
@@ -343,13 +345,16 @@ fn test_gateway_pids_from_procfs_skips_concurrent_cli_invocations() {
         "42",
         &["ferrum-edge", "run", "-s", "/etc/help/--help.conf"],
     );
+    // `-svh` attaches `vh` as the settings path: a real `run`.
+    write_fake_proc_entry(root.path(), "46", "ferrum-edge\n");
+    write_fake_cmdline(root.path(), "46", &["ferrum-edge", "run", "-svh"]);
     // A cmdline that exists but cannot be read (a directory here, standing in
     // for a permission error): kept, since ambiguity is safer than a wrong pick.
     write_fake_proc_entry(root.path(), "41", "ferrum-edge\n");
     std::fs::create_dir(root.path().join("41").join("cmdline")).unwrap();
 
     let pids = gateway_pids_from_procfs(root.path()).unwrap();
-    assert_eq!(pids, vec![1, 40, 41, 42]);
+    assert_eq!(pids, vec![1, 40, 41, 42, 46]);
 }
 
 #[test]
@@ -391,11 +396,16 @@ fn test_procfs_cmdline_read_errors_classify_exited_processes() {
     assert!(procfs_cmdline_is_gateway_candidate(&Ok(
         b"/app/ferrum-edge\0run\0".to_vec()
     )));
-    assert!(procfs_cmdline_is_gateway_candidate(&Ok(
+    // Bare argv0: clap prints help and exits.
+    assert!(!procfs_cmdline_is_gateway_candidate(&Ok(
         b"/app/ferrum-edge\0".to_vec()
     )));
     assert!(!procfs_cmdline_is_gateway_candidate(&Ok(
         b"/app/ferrum-edge\0help\0".to_vec()
+    )));
+    // A command line this build cannot parse (another build's flags) is kept.
+    assert!(procfs_cmdline_is_gateway_candidate(&Ok(
+        b"/app/ferrum-edge\0run\0--flag-from-another-build\0".to_vec()
     )));
 }
 
@@ -434,7 +444,7 @@ fn test_gateway_pids_from_procfs_matches_exact_process_name() {
     write_fake_proc_entry(root.path(), "1", "ferrum-edge\n");
     write_fake_cmdline(root.path(), "1", &["/app/ferrum-edge", "run"]);
     write_fake_proc_entry(root.path(), "42", "ferrum-edge\n");
-    write_fake_cmdline(root.path(), "42", &["ferrum-edge"]);
+    write_fake_cmdline(root.path(), "42", &["ferrum-edge", "run"]);
     // Neighbours that `pgrep -x ferrum-edge` would not match either, each with
     // a live gateway-like command line so only the name check excludes them.
     for (pid, name) in [("7", "ferrum-edge-x\n"), ("8", "ferrum\n"), ("9", "sh\n")] {
