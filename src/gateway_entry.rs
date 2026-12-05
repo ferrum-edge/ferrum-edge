@@ -962,19 +962,8 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
     // serves (issue #7576). The probe is a separate process: it sees these
     // settings only through the same environment or FERRUM_CONF_PATH, not a
     // settings file passed to `run -s`.
-    let effective_admin_bind = if env_config.mode == OperatingMode::NodeAgent {
-        modes::node_agent::node_agent_effective_admin_bind(&env_config.admin_bind_address)
-    } else {
-        env_config.admin_bind_address.clone()
-    };
-    if let Some(source) = env_config.admin_allowlist_refused_health_probe_at(&effective_admin_bind) {
-        warn!(
-            "FERRUM_ADMIN_ALLOWED_CIDRS does not admit {source}, the address a local \
-             `ferrum-edge health` connects from for a wildcard FERRUM_ADMIN_BIND_ADDRESS, so \
-             health probes that read the same settings (the container image HEALTHCHECK and exec \
-             probes) will be refused. Add {source}/{prefix} to FERRUM_ADMIN_ALLOWED_CIDRS.",
-            prefix = if source.is_ipv4() { 32 } else { 128 }
-        );
+    if let Some(warning) = env_config.admin_health_probe_startup_warning() {
+        warn!("{warning}");
     }
 
     // Detect IPv6 dual-stack support and log a hint if listeners are IPv4-only

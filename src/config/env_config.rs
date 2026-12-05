@@ -6810,6 +6810,28 @@ impl EnvConfig {
         (!allowlist.contains(&source)).then(|| source.to_canonical())
     }
 
+    /// The startup warning for an allowlist that refuses a local
+    /// `ferrum-edge health` probe, or `None`. Uses the admin listener's
+    /// effective bind: node-agent admin with only an allowlist set binds
+    /// `0.0.0.0` (see [`crate::modes::node_agent::node_agent_effective_admin_bind`]);
+    /// every other mode binds `FERRUM_ADMIN_BIND_ADDRESS`.
+    pub fn admin_health_probe_startup_warning(&self) -> Option<String> {
+        let effective_bind = if self.mode == OperatingMode::NodeAgent {
+            crate::modes::node_agent::node_agent_effective_admin_bind(&self.admin_bind_address)
+        } else {
+            self.admin_bind_address.clone()
+        };
+        let source = self.admin_allowlist_refused_health_probe_at(&effective_bind)?;
+        let prefix = if source.is_ipv4() { 32 } else { 128 };
+        Some(format!(
+            "FERRUM_ADMIN_ALLOWED_CIDRS does not admit {source}, the address a local \
+             `ferrum-edge health` connects from when the admin listener binds a wildcard \
+             address, so health probes that read the same settings (the container image \
+             HEALTHCHECK and exec probes) will be refused. Add {source}/{prefix} to \
+             FERRUM_ADMIN_ALLOWED_CIDRS."
+        ))
+    }
+
     /// Allowlist advice for the local health probe, for the startup refusal.
     /// A wildcard bind is probed over loopback. A specific bind is probed at
     /// that address from a source the OS picks; the message does not echo the
