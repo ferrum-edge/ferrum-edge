@@ -770,6 +770,19 @@ impl AiRateLimiter {
         format!("{base}#{}", self.instance_id)
     }
 
+    /// The budget refusal `admit` returns for a store-reported `usage`, so the
+    /// refusal telemetry can be checked against usage the centralized window
+    /// reports truncated. Not a production API.
+    #[doc(hidden)]
+    pub fn budget_refusal_for_test(
+        &self,
+        usage: u64,
+        limit: u64,
+        reserved_tokens: u64,
+    ) -> PluginResult {
+        self.reject(usage, limit, reserved_tokens)
+    }
+
     fn rate_key(&self, ctx: &RequestContext) -> String {
         // A mapped Consumer (`consumer:`) and an unmapped external principal
         // (`external:`, keyed with its realm) never share a token window
@@ -1028,6 +1041,17 @@ impl AiRateLimiter {
     /// usage alone exceeds the limit, and `remaining` reports the budget that
     /// is actually left (issue #7568).
     fn reject(&self, usage: u64, limit: u64, reserved_tokens: u64) -> PluginResult {
+        // A refused reservation means `usage + reserved_tokens > limit`. The
+        // centralized window weighs the previous window fractionally and
+        // reports usage truncated to a whole token, which can understate it by
+        // up to one token and make `remaining` look large enough for the
+        // refused request. Report the smallest whole usage consistent with the
+        // refusal instead (a no-op whenever the reported usage already is).
+        let usage = if reserved_tokens > 0 {
+            usage.max(limit.saturating_add(1).saturating_sub(reserved_tokens))
+        } else {
+            usage
+        };
         let mut headers = HashMap::new();
         headers.insert(
             "retry-after".to_string(),
@@ -1158,6 +1182,8 @@ impl AiRateLimiter {
                 plugin = "ai_rate_limiter",
                 "AI request token reservation exceeds the token limit"
             );
+            // Still a rate-limit rejection for dashboards that count them.
+            super::prometheus_metrics::global_registry().record_rate_limit_exceeded();
             return Err(self.reject_reservation_over_limit(reserved_tokens, limit));
         }
         // Advance sampled idle reclamation before admission so an exactly-full
@@ -1752,6 +1778,13 @@ impl AiRateLimiter {
         ctx.metadata.remove(&self.keys.reserved_tokens);
         ctx.metadata.remove(&self.keys.reservation_id);
         ctx.metadata.remove(&self.keys.reserved_window_index);
+        // The telemetry staged by `before_proxy` describes the abandoned
+        // budget. Drop it so `after_proxy` cannot replay it over a refusal of
+        // the final model's budget (whose own headers describe that budget);
+        // an admission below stages fresh values (issue #7568).
+        for (_, meta_key, _) in &self.keys.exposed_headers {
+            ctx.metadata.remove(meta_key);
+        }
         match final_model {
             Some(model) => {
                 ctx.metadata.insert(self.keys.budget_model.clone(), model);

@@ -10669,3 +10669,159 @@ async fn budget_refusal_names_the_reservation_and_the_real_remaining() {
         other => panic!("expected a budget 429, got {other:?}"),
     }
 }
+
+/// Issue #7568: the centralized window reports usage truncated to a whole
+/// token, so a refused reservation can come back with `usage + reserved`
+/// equal to the limit. The refusal must not advertise room for the request it
+/// just refused.
+#[tokio::test]
+async fn budget_refusal_never_advertises_room_for_the_refused_reservation() {
+    let plugin = AiRateLimiter::new(
+        &json!({"token_limit": 100, "window_seconds": 60, "expose_headers": true}),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    // Weighted usage 99.45 is reported as 99; a 1-token reservation was refused.
+    match plugin.budget_refusal_for_test(99, 100, 1) {
+        PluginResult::Reject {
+            status_code,
+            body,
+            headers,
+        } => {
+            assert_eq!(status_code, 429, "{body}");
+            assert_eq!(headers.get("x-ai-ratelimit-usage").unwrap(), "100");
+            assert_eq!(headers.get("x-ai-ratelimit-remaining").unwrap(), "0");
+            assert!(
+                body.contains("Token usage 100 plus this request's estimated 1 tokens"),
+                "{body}"
+            );
+        }
+        other => panic!("expected a budget 429, got {other:?}"),
+    }
+    // A reported usage that already explains the refusal is kept as is.
+    match plugin.budget_refusal_for_test(60, 100, 50) {
+        PluginResult::Reject { headers, .. } => {
+            assert_eq!(headers.get("x-ai-ratelimit-usage").unwrap(), "60");
+            assert_eq!(headers.get("x-ai-ratelimit-remaining").unwrap(), "40");
+        }
+        other => panic!("expected a budget 429, got {other:?}"),
+    }
+}
+
+/// Issue #7568: the oversized-reservation `400` is still a rate-limit
+/// rejection for `ferrum_rate_limit_exceeded_total`.
+#[tokio::test]
+async fn oversized_reservation_counts_as_a_rate_limit_rejection() {
+    let registry = ferrum_edge::plugins::prometheus_metrics::global_registry();
+    let plugin = AiRateLimiter::new(
+        &json!({"token_limit": 50, "window_seconds": 60, "limit_by": "ip"}),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    let before = registry.rate_limit_exceeded.load(Ordering::Relaxed);
+    let mut ctx = ai_request_ctx(4000, "hi");
+    assert_reject(
+        plugin.before_proxy(&mut ctx, &mut json_headers()).await,
+        Some(400),
+    );
+    assert!(registry.rate_limit_exceeded.load(Ordering::Relaxed) > before);
+}
+
+/// Issue #7568: when a body transform moves a request to another model's
+/// budget and that budget refuses it, the rejection replay through
+/// `after_proxy` must keep the final budget's headers rather than replaying
+/// the telemetry `before_proxy` staged for the abandoned default budget.
+#[tokio::test]
+async fn a_final_model_refusal_keeps_its_own_headers_through_rejection_replay() {
+    let plugin = model_budget_limiter();
+    let cheap = chat_body("cheap");
+    let oversized_o1 = json!({
+        "model": "o1",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 4000
+    })
+    .to_string();
+
+    // 400: the final model's reservation exceeds its own ceiling.
+    let mut ctx = post_ctx_with_body(&cheap);
+    assert_continue(plugin.before_proxy(&mut ctx, &mut json_headers()).await);
+    assert_eq!(
+        scoped_meta(&ctx, "ai_ratelimit_limit").map(String::as_str),
+        Some("100000")
+    );
+    let mut response_headers = match plugin
+        .on_final_request_body_with_context(&mut ctx, &json_headers(), oversized_o1.as_bytes())
+        .await
+    {
+        PluginResult::Reject {
+            status_code,
+            headers,
+            body,
+        } => {
+            assert_eq!(status_code, 400, "{body}");
+            headers
+        }
+        other => panic!("expected a 400, got {other:?}"),
+    };
+    ctx.metadata
+        .insert("ferrum:rejection_response".to_string(), "true".to_string());
+    assert_continue(
+        plugin
+            .after_proxy(&mut ctx, 400, &mut response_headers)
+            .await,
+    );
+    assert_eq!(response_headers.get("x-ai-ratelimit-limit").unwrap(), "100");
+    assert!(!response_headers.contains_key("x-ai-ratelimit-remaining"));
+    assert!(!response_headers.contains_key("x-ai-ratelimit-usage"));
+
+    // 429: fill o1's window, then a rewrite into o1 is refused by its budget.
+    let o1 = chat_body("o1");
+    let mut filler = post_ctx_with_body(&cheap);
+    assert_continue(plugin.before_proxy(&mut filler, &mut json_headers()).await);
+    assert_continue(
+        plugin
+            .on_final_request_body_with_context(&mut filler, &json_headers(), o1.as_bytes())
+            .await,
+    );
+    assert_continue(
+        plugin
+            .on_response_body(
+                &mut filler,
+                200,
+                &mut json_headers(),
+                &openai_response(80, 40),
+            )
+            .await,
+    );
+    let mut again = post_ctx_with_body(&cheap);
+    assert_continue(plugin.before_proxy(&mut again, &mut json_headers()).await);
+    let mut response_headers = match plugin
+        .on_final_request_body_with_context(&mut again, &json_headers(), o1.as_bytes())
+        .await
+    {
+        PluginResult::Reject {
+            status_code,
+            headers,
+            body,
+        } => {
+            assert_eq!(status_code, 429, "{body}");
+            headers
+        }
+        other => panic!("expected a 429, got {other:?}"),
+    };
+    let refused_usage = response_headers.get("x-ai-ratelimit-usage").cloned();
+    again
+        .metadata
+        .insert("ferrum:rejection_response".to_string(), "true".to_string());
+    assert_continue(
+        plugin
+            .after_proxy(&mut again, 429, &mut response_headers)
+            .await,
+    );
+    assert_eq!(response_headers.get("x-ai-ratelimit-limit").unwrap(), "100");
+    assert_eq!(
+        response_headers.get("x-ai-ratelimit-usage").cloned(),
+        refused_usage
+    );
+    assert_eq!(response_headers.get("retry-after").unwrap(), "60");
+}

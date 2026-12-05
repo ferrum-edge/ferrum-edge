@@ -10,8 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **`ai_rate_limiter` refuses a request larger than the whole budget with
-  `400`** (#7568). A request whose own reservation (prompt estimate plus
-  output cap such as `max_tokens`) is larger than the effective ceiling
+  `400`** (#7568). A request whose own reservation (the estimate for the
+  configured `count_mode`; by default the prompt estimate plus an output cap
+  such as `max_tokens`) is larger than the effective ceiling
   (`token_limit`, or the matching `consumer_limits` / `model_limits` entry) can
   never be admitted. It was refused with a budget `429` that reported
   `Token usage 0 exceeds limit`, `x-ai-ratelimit-remaining: 0` and
@@ -21,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose body names the estimate and the ceiling. Ordinary budget `429`s are
   unchanged in status and `Retry-After`; when the reservation causes the
   refusal, the body now names it and `x-ai-ratelimit-remaining` reports the
-  budget actually left. See
+  budget actually left. The `400` still counts in
+  `ferrum_rate_limit_exceeded_total`. See
   [docs/plugins/ai_rate_limiter.md](docs/plugins/ai_rate_limiter.md).
 
 ## [1.0.1] - 2026-12-04
