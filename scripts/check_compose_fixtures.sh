@@ -61,14 +61,20 @@ output="$(compose --profile postgres run --rm --no-deps -T postgres </dev/null 2
 [[ "$output" == *"Set POSTGRES_PASSWORD"* ]] || fail "PostgreSQL guard did not reject the missing password"
 compose --profile postgres down --volumes >/dev/null 2>&1
 # The guard must hand off to the image entrypoint: a disposable password starts
-# a healthy server that accepts it.
+# a healthy server that authenticates with it. Connect through the service
+# address, not loopback (which the image trusts without a password).
 POSTGRES_PASSWORD="$(openssl rand -hex 24)"
 export POSTGRES_PASSWORD
 compose --profile postgres up -d --wait --wait-timeout 120 postgres >/dev/null 2>&1 \
     || fail "PostgreSQL did not start with a valid password"
-[[ "$(docker exec ferrum-postgres-db sh -c \
-    'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U ferrum -d ferrum -Atqc "SELECT 1"' 2>&1)" == 1 ]] \
-    || fail "PostgreSQL did not accept its configured password"
+pg_service_sql() { # $1 = prefix for the container's own password ("" = correct password)
+    docker exec -e PW_PREFIX="$1" ferrum-postgres-db sh -c \
+        'PGPASSWORD="$PW_PREFIX$POSTGRES_PASSWORD" psql -h postgres -U ferrum -d ferrum -Atqc "SELECT 1"' 2>&1
+}
+[[ "$(pg_service_sql "")" == 1 ]] \
+    || fail "PostgreSQL did not accept its configured password over the network"
+[[ "$(pg_service_sql wrong-)" != 1 ]] \
+    || fail "PostgreSQL accepted a wrong password over the network"
 compose --profile postgres down --volumes >/dev/null 2>&1
 unset POSTGRES_PASSWORD
 pass "Each profile renders alone and starts only its own services; PostgreSQL refuses a missing password and starts with one"

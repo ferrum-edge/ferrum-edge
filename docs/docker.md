@@ -708,9 +708,9 @@ docker-compose --profile postgres up -d ferrum-postgres
 
 ## Docker Compose Commands
 
-Every service belongs to a profile, so name the profile (or the service) on each
-command; a command with neither selects no services. The SQLite stack is shown;
-substitute `postgres`, `mongodb`, or `cp-dp`.
+Every service belongs to a profile, so name the profile (or the service) when you
+start, stop, or restart a stack; `up` or `down` with neither selects no services.
+The SQLite stack is shown; substitute `postgres`, `mongodb`, or `cp-dp`.
 
 ```bash
 # Start services
@@ -722,8 +722,11 @@ docker-compose --profile sqlite logs -f ferrum-sqlite
 # Stop services
 docker-compose --profile sqlite down
 
-# Remove volumes (only the volumes of the selected profile's services)
-docker-compose --profile sqlite down -v
+# Remove the SQLite data volume. Stop the service and delete the volume by name
+# (check `docker volume ls` for the project-prefixed name); do not rely on
+# `down -v`, which on some Compose versions also deletes other profiles' volumes
+docker-compose --profile sqlite rm -sf ferrum-sqlite
+docker volume rm <project>_ferrum_data
 
 # Restart a service
 docker-compose --profile sqlite restart ferrum-sqlite
