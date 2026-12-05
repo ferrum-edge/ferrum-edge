@@ -20,14 +20,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/`, if your backend answers `/base//x` and `/base/x` differently:
   `ai_semantic_cache` keys do not include the backend path, so Redis entries
   answered by `/base//x` before the upgrade can be served for the same
-  request until `ttl_seconds` expires, and during a rolling upgrade old and
-  new gateways that share a Redis prefix serve each other's entries. Set a
-  new `ai_semantic_cache` `redis_key_prefix` on the upgraded gateways only, as
-  part of the upgrade, so no old gateway ever writes under it (an entry's TTL
-  restarts each time it is stored, so an old gateway still writing under the
-  shared prefix keeps old-path entries alive). Redis-backed
-  `request_deduplication` records likewise still replay an operation
-  completed before the upgrade for a retry with the same idempotency key
+  request until `ttl_seconds` expires, and while old and upgraded gateways
+  share a Redis prefix they serve each other's entries. To start clean,
+  rotate only the `ai_semantic_cache` `redis_key_prefix` to an unused value.
+  If the upgraded gateways have their own configuration, set it on them as
+  part of the upgrade. If every gateway reads the same configuration (a
+  control plane, or database mode), rotate it after the last old gateway has
+  drained: an old gateway that receives the new prefix writes old-path
+  entries under it, and each store restarts an entry's TTL. If cross-version
+  hits are unacceptable during that overlap, switch the affected caches to
+  `sync_mode: local` before mixing versions and back to Redis, on the new
+  prefix, once the old gateways have drained. Redis-backed
+  `request_deduplication` records still replay an operation completed before
+  the upgrade for a retry with the same idempotency key
   (`X-Idempotent-Replayed: true`); that is the intended protection, and a new
   key reaches `/base/x`. Do not rotate the `request_deduplication` prefix for
   this upgrade: a retry of an operation that already completed would then
