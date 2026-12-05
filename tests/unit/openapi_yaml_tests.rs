@@ -15221,6 +15221,44 @@ fn omitted_backend_scheme_https_default_has_openapi_and_docs_parity() {
 }
 
 #[test]
+fn plugin_named_credential_type_is_documented_as_accepted_custom_type() {
+    // Issue #7572: `POST /consumers` stores `credentials.key_auth` as a hidden
+    // custom credential type (201). The docs must not promise a rejection.
+    let spec: serde_json::Value =
+        serde_yaml::from_str(include_str!("../../openapi.yaml")).expect("openapi.yaml parses");
+    let input_desc = spec["components"]["schemas"]["ConsumerCredentialsInput"]["description"]
+        .as_str()
+        .expect("ConsumerCredentialsInput description")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        input_desc
+            .contains("a `key_auth` key (the plugin's name) is accepted as such a custom type"),
+        "ConsumerCredentialsInput must say a `key_auth` key is a custom type: {input_desc}"
+    );
+
+    let admin_docs = include_str!("../../docs/admin_api.md")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !admin_docs.contains("`key_auth` is rejected here"),
+        "docs/admin_api.md must not claim the `key_auth` credential type is rejected"
+    );
+    assert!(
+        !admin_docs.contains("| rejected type key |"),
+        "docs/admin_api.md common-rejections table must not list `key_auth` as rejected"
+    );
+    assert!(
+        admin_docs.contains(
+            "including `key_auth`, is accepted (`201`) and stored as a custom credential type"
+        ),
+        "docs/admin_api.md must explain that `key_auth` is stored as a hidden custom type"
+    );
+}
+
+#[test]
 fn admin_referential_delete_conflicts_have_openapi_parity() {
     let spec: serde_json::Value =
         serde_yaml::from_str(include_str!("../../openapi.yaml")).expect("openapi.yaml parses");
