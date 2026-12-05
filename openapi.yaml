@@ -13189,7 +13189,8 @@ components:
         no built-in auth plugin reads it. The API-key type is `keyauth`; a
         `key_auth` key (the plugin's name) is accepted as such a custom type
         and never authenticates. To fix that typo, first write every key
-        still needed (each a valid `KeyAuthCredential`) with `PUT` (replaces
+        still needed once (each a valid `KeyAuthCredential` that no other
+        consumer uses; skip keys already under `keyauth`) with `PUT` (replaces
         the whole array) or `POST` (appends) on
         `/consumers/{id}/credentials/keyauth`, then remove all `key_auth`
         entries with `DELETE /consumers/{id}/credentials/key_auth`.

@@ -15267,7 +15267,7 @@ fn plugin_named_credential_type_is_documented_as_accepted_custom_type() {
     let put_warning =
         "`PUT /consumers/{id}/credentials/keyauth` replaces the whole `keyauth` array";
     let write_step = create_section
-        .find("1. Store every key you still need under `keyauth`.")
+        .find("1. Store every key you still need under `keyauth`, each once.")
         .expect("repair step 1 writes `keyauth`");
     let delete_step = create_section
         .find("2. After those writes succeed, remove the custom type")

@@ -320,9 +320,10 @@ rotation array** of objects, not a single object. `keyauth` is the API-key
 credential type. Each `keyauth` `key` needs at least 16 non-whitespace
 characters; a shorter key is rejected with `400`.
 
-Do not spell the credential type like the plugin. Any other path-safe map key,
-including `key_auth`, is accepted (`201`) and stored as a custom credential
-type. Ordinary Consumer responses omit custom types (a create that sends only
+Do not spell the credential type like the plugin. Any other map key of 1-64
+ASCII letters, digits, `_` or `-`, including `key_auth`, is accepted (`201`)
+and stored as a custom credential type. Ordinary Consumer responses omit custom
+types (a create that sends only
 `key_auth` returns `"credentials": {}`); only admin-role reads such as
 `GET /backup` and `GET /consumers/{id}/verification` return them. No built-in
 auth plugin reads a custom type, so the `key_auth` plugin answers `401` for that
@@ -330,14 +331,16 @@ key unless the same key is also stored under `keyauth`. (Ordinary responses
 also omit a valid `basicauth` type, so a missing type in the response is not by
 itself a typo.) If you sent `key_auth`, fix it in two steps:
 
-1. Store every key you still need under `keyauth`. Each must be a
-   `{"key": "..."}` entry with at least 16 non-whitespace characters; for a
-   `key_auth` entry that does not meet that, issue a new valid key and update
-   its clients. The resulting `keyauth` array must stay within
+1. Store every key you still need under `keyauth`, each once. A key the
+   consumer already has under `keyauth` needs no new entry. Each new entry must
+   be a `{"key": "..."}` with at least 16 non-whitespace characters that no
+   other consumer in the namespace uses (that write fails with `409`). For a
+   `key_auth` entry that fails either rule, issue a new key and update its
+   clients. The resulting `keyauth` array must stay within
    `FERRUM_MAX_CREDENTIALS_PER_TYPE`. `PUT /consumers/{id}/credentials/keyauth`
-   replaces the whole `keyauth` array, so if the consumer already has active
-   `keyauth` keys, either include every key to keep in the `PUT` array or
-   append with `POST /consumers/{id}/credentials/keyauth`.
+   replaces the whole `keyauth` array, so either include every key to keep in
+   the `PUT` array or append only the missing keys with
+   `POST /consumers/{id}/credentials/keyauth`.
 2. After those writes succeed, remove the custom type, with all of its entries,
    using `DELETE /consumers/{id}/credentials/key_auth`.
 
