@@ -10877,11 +10877,14 @@ fn a_fractional_redis_refusal_reports_whole_tokens_rounded_up() {
     use ferrum_edge::plugins::utils::rate_limit::refused_reservation_usage_for_test as refused;
     // Weighted usage 80.4 before a 30-token reservation (110.4 with it): only
     // 19 whole tokens still fit under a ceiling of 100, so usage reads 81.
-    assert_eq!(refused(110.4, 30), 81);
+    assert_eq!(refused(110.4, 30, true), 81);
     // Whole values are unchanged.
-    assert_eq!(refused(110.0, 30), 80);
+    assert_eq!(refused(110.0, 30, true), 80);
     // A reservation alone over an empty window reports no usage.
-    assert_eq!(refused(150.0, 150), 0);
+    assert_eq!(refused(150.0, 150, true), 0);
     // Negative weighted usage (a negative previous counter) floors at zero.
-    assert_eq!(refused(-3.5, 10), 0);
+    assert_eq!(refused(-3.5, 10, true), 0);
+    // An unconfirmed rollback keeps the reservation in the usage, so the
+    // refusal (already over the ceiling) advertises no remaining capacity.
+    assert_eq!(refused(110.4, 30, false), 111);
 }

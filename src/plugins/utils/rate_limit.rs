@@ -1968,14 +1968,29 @@ pub(crate) fn weighted_window_count(previous: i64, current: i64, elapsed_fractio
 /// Whole-token usage reported with a refused AI token reservation, given the
 /// weighted usage that already includes the refused `tokens`. The weighted
 /// value is fractional; it is rounded UP so the `remaining` derived from it
-/// never advertises a token the budget could not admit (issue #7568).
-fn refused_reservation_usage(weighted_with_reservation: f64, tokens: u64) -> u64 {
-    (weighted_with_reservation.max(0.0).ceil() as u64).saturating_sub(tokens)
+/// never advertises a token the budget could not admit (issue #7568). The
+/// refused `tokens` are subtracted only when their rollback was confirmed: an
+/// unconfirmed rollback may have left them charged.
+fn refused_reservation_usage(
+    weighted_with_reservation: f64,
+    tokens: u64,
+    rolled_back: bool,
+) -> u64 {
+    let charged = weighted_with_reservation.max(0.0).ceil() as u64;
+    if rolled_back {
+        charged.saturating_sub(tokens)
+    } else {
+        charged
+    }
 }
 
 #[doc(hidden)]
-pub fn refused_reservation_usage_for_test(weighted_with_reservation: f64, tokens: u64) -> u64 {
-    refused_reservation_usage(weighted_with_reservation, tokens)
+pub fn refused_reservation_usage_for_test(
+    weighted_with_reservation: f64,
+    tokens: u64,
+    rolled_back: bool,
+) -> u64 {
+    refused_reservation_usage(weighted_with_reservation, tokens, rolled_back)
 }
 
 #[cfg(test)]
@@ -3667,11 +3682,13 @@ impl RateLimitAlgorithm for AiTokenRateAlgorithm {
                     // rollback (Redis blip) so a leaked reservation is
                     // observable rather than silently charged until TTL. A zero
                     // reservation charged nothing, so it has nothing to hand back.
+                    let mut rolled_back = true;
                     if increment > 0
                         && let Err(()) = redis
                             .incrby_with_expire_floor_zero(&curr_key, -increment, ttl)
                             .await
                     {
+                        rolled_back = false;
                         // `curr_key` embeds the caller-supplied identity
                         // dimension, so it is not logged.
                         warn_sampled!(
@@ -3682,8 +3699,10 @@ impl RateLimitAlgorithm for AiTokenRateAlgorithm {
                     // Report the refusal in whole tokens rounded UP: the
                     // weighted usage is fractional, and truncating it would
                     // advertise a `remaining` the budget cannot actually
-                    // admit (issue #7568).
-                    let refused_usage = refused_reservation_usage(weighted, tokens);
+                    // admit (issue #7568). A rollback that was not confirmed
+                    // leaves the reservation charged, so it stays in the
+                    // reported usage and no capacity is advertised.
+                    let refused_usage = refused_reservation_usage(weighted, tokens, rolled_back);
                     return Ok(RateLimitOutcome::deny()
                         .with_limit(limit)
                         .with_window(self.window_seconds)

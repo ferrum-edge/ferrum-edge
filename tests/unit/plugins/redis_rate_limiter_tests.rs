@@ -2452,6 +2452,9 @@ struct KeyspaceServerOptions {
     /// Append one bogus element to every `EXEC` array, so the client's
     /// reply-length validation sees a shape it cannot pair with its windows.
     extra_exec_element: bool,
+    /// Drop the connection instead of answering an `EXEC` that queued a
+    /// negative `INCRBY` (a rollback), so the client cannot confirm it.
+    fail_negative_incrby: bool,
 }
 
 impl Default for KeyspaceServerOptions {
@@ -2464,6 +2467,7 @@ impl Default for KeyspaceServerOptions {
             delayed_compensations: 0,
             time_mode: ServerTimeMode::RealClock,
             extra_exec_element: false,
+            fail_negative_incrby: false,
         }
     }
 }
@@ -2732,6 +2736,16 @@ impl KeyspaceState {
             "EXEC" => {
                 self.execs.fetch_add(1, Ordering::Relaxed);
                 let batch = queued.take().unwrap_or_default();
+                if self.options.fail_negative_incrby
+                    && batch.iter().any(|command| {
+                        command
+                            .first()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("INCRBY"))
+                            && command.get(2).is_some_and(|amount| amount.starts_with('-'))
+                    })
+                {
+                    return false;
+                }
                 let schedule = self.schedule_for(&batch);
                 if !schedule.hold.is_zero() && schedule.phase == HoldPhase::BeforeApply {
                     tokio::time::sleep(schedule.hold).await;
@@ -10440,4 +10454,126 @@ async fn ws_aggregate_redis_refusals_leave_no_lasting_charge() {
     );
 
     let _ = server.shutdown.send(());
+}
+
+/// Issue #7568: a refused centralized reservation reports its usage in whole
+/// tokens rounded UP from the fractional two-window weight, so the advertised
+/// `remaining` is a reservation the budget can actually admit. Truncating the
+/// weight would advertise one token too many.
+#[tokio::test]
+async fn a_refused_ai_reservation_reports_fractional_usage_rounded_up() {
+    use ferrum_edge::plugins::utils::rate_limit::{
+        AiRateLimitOp, AiTokenRateAlgorithm, RateLimitAlgorithm, two_window_ttl_seconds,
+    };
+
+    let server = spawn_keyspace_redis_server(KeyspaceServerOptions::default()).await;
+    let client = Arc::new(keyspace_client(server.port));
+    let window_seconds = 86_400;
+    let limit = 100;
+    let algorithm = AiTokenRateAlgorithm::new(limit, window_seconds);
+
+    for attempt in 0..5 {
+        let key = format!("consumer:fractional-refusal-{attempt}");
+        let before = RedisRateLimitClient::window_progress(window_seconds);
+        let previous_key =
+            client.make_slot_key(&key, &[&before.index.saturating_sub(1).to_string()]);
+        let current_key = client.make_slot_key(&key, &[&before.index.to_string()]);
+        // Seed the previous window so its decayed share is about 90.5 tokens
+        // right now: a 30-token reservation is then refused, and the share is
+        // fractional.
+        let remaining_share = 1.0 - before.elapsed_fraction;
+        if remaining_share < 0.01 {
+            continue;
+        }
+        let previous = (90.5 / remaining_share).round();
+        client
+            .incrby_with_expire(
+                &previous_key,
+                previous as i64,
+                two_window_ttl_seconds(window_seconds),
+            )
+            .await
+            .expect("seed the previous window");
+        let refused = algorithm
+            .check_redis(&client, &key, &AiRateLimitOp::Reserve { tokens: 30 })
+            .await
+            .expect("the reservation reaches the fake keyspace");
+        let after = RedisRateLimitClient::window_progress(window_seconds);
+        let low = previous * (1.0 - after.elapsed_fraction);
+        let high = previous * (1.0 - before.elapsed_fraction);
+        // Retry if the window rolled over or the weight sits on a whole token.
+        if after.index != before.index || low.ceil() != high.ceil() || low.fract() == 0.0 {
+            continue;
+        }
+        assert!(!refused.allowed);
+        let expected_usage = high.ceil() as u64;
+        assert_eq!(
+            refused.usage,
+            Some(expected_usage),
+            "weight in [{low}, {high}]"
+        );
+        assert_eq!(
+            refused.remaining,
+            Some(limit.saturating_sub(expected_usage)),
+            "remaining must not count the fractional token"
+        );
+        assert_eq!(
+            server.counter(&current_key),
+            0,
+            "the refusal is rolled back"
+        );
+        let _ = server.shutdown.send(());
+        return;
+    }
+    panic!("no attempt observed a stable fractional weight");
+}
+
+/// Issue #7568: when the rollback of a refused centralized reservation cannot
+/// be confirmed, the reservation may still be charged. The refusal keeps its
+/// `429` semantics but reports the reservation in its usage, so it advertises
+/// no remaining capacity it cannot vouch for.
+#[tokio::test]
+async fn an_unconfirmed_rollback_advertises_no_remaining_capacity() {
+    use ferrum_edge::plugins::utils::rate_limit::{
+        AiRateLimitOp, AiTokenRateAlgorithm, RateLimitAlgorithm, two_window_ttl_seconds,
+    };
+
+    let server = spawn_keyspace_redis_server(KeyspaceServerOptions {
+        fail_negative_incrby: true,
+        ..KeyspaceServerOptions::default()
+    })
+    .await;
+    let client = Arc::new(keyspace_client(server.port));
+    let window_seconds = 86_400;
+    let limit = 100;
+    let algorithm = AiTokenRateAlgorithm::new(limit, window_seconds);
+
+    for attempt in 0..3 {
+        let key = format!("consumer:unconfirmed-rollback-{attempt}");
+        let before = RedisRateLimitClient::window_progress(window_seconds);
+        let current_key = client.make_slot_key(&key, &[&before.index.to_string()]);
+        // 80 tokens already charged in the current window; a 30-token
+        // reservation takes it to 110 and is refused.
+        client
+            .incrby_with_expire(&current_key, 80, two_window_ttl_seconds(window_seconds))
+            .await
+            .expect("seed the current window");
+        let refused = algorithm
+            .check_redis(&client, &key, &AiRateLimitOp::Reserve { tokens: 30 })
+            .await;
+        if RedisRateLimitClient::window_progress(window_seconds).index != before.index {
+            continue;
+        }
+        let refused = refused.expect("the refusal is reported even when the rollback fails");
+        assert!(!refused.allowed);
+        assert!(
+            refused.usage.is_some_and(|usage| usage > limit),
+            "the possibly retained reservation stays in the usage: {:?}",
+            refused.usage
+        );
+        assert_eq!(refused.remaining, Some(0));
+        let _ = server.shutdown.send(());
+        return;
+    }
+    panic!("the window index rolled over during every attempt");
 }

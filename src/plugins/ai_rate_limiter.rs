@@ -926,11 +926,13 @@ impl AiRateLimiter {
     /// `Retry-After` for a budget refusal, in whole seconds.
     ///
     /// The configured window: by then every token the local sliding window
-    /// counted at refusal time has aged out, and in centralized mode the
-    /// weighted two-window estimate has decayed by a full window. It is an
-    /// upper bound for the earliest retry that can succeed, never a promise —
-    /// a smaller request may fit sooner — so a client that honours it cannot
-    /// hammer an exhausted budget.
+    /// counted at refusal time has aged out, so for a local token-budget
+    /// refusal it bounds when the refused usage stops counting (a smaller
+    /// request may fit sooner). In centralized mode it is the retry interval,
+    /// not a bound: usage from the refused window still carries weight in the
+    /// next window's previous-window term. A state-capacity refusal can last
+    /// until the next sampled sweep reclaims idle identities. Either way a
+    /// client that honours it cannot hammer an exhausted budget.
     fn retry_after_seconds(&self) -> u64 {
         self.window_seconds.max(1)
     }
