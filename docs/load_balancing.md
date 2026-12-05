@@ -160,7 +160,7 @@ When `path` is not set on a target, the proxy's `backend_path` is used as the pa
 
 Upstreams can define named `subsets` for Istio DestinationRule-style routing. A proxy selects a subset with `upstream_subset`; the referenced name must exist on the proxy's `upstream_id`, and the gateway rejects invalid references during config/admin validation.
 
-Subset matching is exact label matching: a target belongs to a subset when its `tags` contain every key/value pair from the subset's `labels`. Subsets can optionally override the parent upstream's load-balancing algorithm with `traffic_policy.load_balancer_algorithm`, and subset-scoped consistent hashing can set `traffic_policy.hash_on` using the same `ip`, `header:<name>`, or `cookie:<name>` syntax as upstream-level `hash_on`. Weighted round-robin state and consistent-hash rings are isolated per subset, so subset traffic does not perturb parent or sibling subset selection.
+Subset matching is exact label matching: a target belongs to a subset when its `tags` contain every key/value pair from the subset's `labels`. Subsets can optionally override the parent upstream's load-balancing algorithm with `traffic_policy.load_balancer_algorithm`, and subset-scoped consistent hashing can set `traffic_policy.hash_on` using the same `ip`, `header:<name>`, or `cookie:<name>` syntax as upstream-level `hash_on`. Consistent-hash rings are kept per subset, and subset picks never use the parent upstream's weighted round-robin state. Sibling subsets can still share WRR state through a port override: on a port whose `port_overrides` entry explicitly sets weighted round robin, every subset's port pick uses the port's WRR state, so two subsets whose eligible targets match advance the same counters (see the sharing rules under [Weighted Round Robin](#weighted-round-robin)).
 
 If the selected subset has no healthy targets, selection fails **within** the subset: the load balancer stays in the configured subset and returns no target, and the parent upstream is not consulted or substituted. Unknown subset names never silently fall through to the full upstream. A passive ejection does not necessarily eliminate a member — an effective ejection cap can keep a passively-marked member eligible inside the subset.
 
@@ -220,7 +220,7 @@ With 3 healthy targets, when every ticket on these counters is a round-robin pic
 
 **Algorithm:** `weighted_round_robin`
 
-Uses the smooth weighted round-robin algorithm (the same algorithm used by NGINX) to distribute traffic proportionally based on target weights. This produces a well-interleaved distribution rather than burst patterns.
+Uses the smooth weighted round-robin algorithm (the same algorithm used by NGINX) to distribute traffic proportionally based on target weights. Within one period of the cached order the targets are spaced out rather than grouped, but the order repeats, so the heavier target's picks can still run together across a period boundary and across concurrent workers (see the example below).
 
 ```yaml
 upstreams:
