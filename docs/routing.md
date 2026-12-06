@@ -143,7 +143,7 @@ Behavior:
 - Every request whose Host header matches `api.example.com` routes to `api-backend:8080`, regardless of path.
 - An HTTP/1.1 **absolute-form** request-target (`GET http://host/path HTTP/1.1`) whose authority disagrees with the `Host` field is rejected with **400** before routing, matching the HTTP/2 / HTTP/3 `Host`/`:authority` agreement rule. RFC 9112 §3.2.1 has a recipient route on the request-target authority and ignore `Host`, while Ferrum routes on `Host`, so a disagreeing pair would let an upstream hop authorize one host tier while Ferrum selects another. Absolute-form *without* a `Host` field is still accepted and routes on the target authority; HTTP/1.0 is unaffected (RFC 9112 §3.2.2 does not require `Host` on 1.0).
 - Request path is forwarded **unchanged** (there is no prefix to strip). `strip_listen_path: true` is a silent no-op.
-- `backend_path`, if set, still prepends to the forwarded path.
+- `backend_path`, if set, still prepends to the forwarded path (see [Joining `backend_path` and the forwarded path](#joining-backend_path-and-the-forwarded-path)).
 - Host-only is the **last** tier within a host group — any exact path or regex match wins first. This lets you pin `/api/v2/*` to one backend and everything else on the same host to a different backend:
 
 ```yaml
@@ -176,8 +176,9 @@ proxies:
 
 The `Host` Ferrum sends to the backend is **not** the client's `Host` by default. On every backend
 transport — the reqwest HTTP/1.1 and HTTP/2 path, the direct-HTTP/2 pool, native gRPC, and native
-HTTP/3 — the outbound `Host` is the **full authority of the load-balanced target that was actually
-selected**, with a default port omitted:
+HTTP/3 — and for every frontend protocol, including an HTTP/3 request bridged to an HTTP/1.1 or
+HTTP/2 backend, the outbound `Host` is the **full authority of the load-balanced target that was
+actually selected**, with a default port omitted:
 
 | Selected target | Backend scheme | Outbound `Host` |
 |---|---|---|
@@ -266,15 +267,37 @@ URL construction refuses offsets outside the path or inside a UTF-8 character;
 it does not clamp them to a different forwarded path. Rejection diagnostics use
 the router's matched offset (or zero after a rewrite), just like dispatch.
 
+### Joining `backend_path` and the forwarded path
+
+The backend path is the base path (the selected target's `path`, else the proxy's
+`backend_path`) followed by the forwarded path, joined with exactly one `/`:
+
+| Base path | Forwarded path | Backend receives |
+|---|---|---|
+| `/base` | `/x` | `/base/x` |
+| `/base/` | `/x` | `/base/x` |
+| `base` | `x` | `/base/x` |
+| `/base/` | _(empty, fully stripped)_ | `/base/` |
+| `base/` | _(empty, fully stripped)_ | `/base/` |
+| `/base` | _(empty, fully stripped)_ | `/base` |
+
+With no base path, a fully stripped request is sent to `/`.
+
+A trailing `/` on the base path and the leading `/` of the forwarded path collapse to one, so
+the join itself never creates the `//` empty segment the gateway refuses from clients (see
+[request_path_canonicalization.md](request_path_canonicalization.md)). Only that one join
+separator is collapsed; any `//` written in the base path itself, including at its end, is
+sent as written.
+
 ### Path Stripping with Regex Routes
 
 When `strip_listen_path: true`, the **matched portion** of the path is stripped (not the literal pattern text). With full-path anchoring, the entire path is the matched portion:
 
 | Request Path | Regex Pattern | Match? | Remaining (to backend) |
 |---|---|---|---|
-| `/users/42/orders` | `/users/[^/]+/orders` | Yes | `/` |
+| `/users/42/orders` | `/users/[^/]+/orders` | Yes | _(empty)_ |
 | `/users/42/orders/pending` | `/users/[^/]+/orders` | **No** (blocked by `$`) | — |
-| `/users/42/orders/pending` | `/users/[^/]+/orders(/.*)?` | Yes | `/` |
+| `/users/42/orders/pending` | `/users/[^/]+/orders(/.*)?` | Yes | _(empty)_ |
 
 To match a prefix-shaped route and strip the full dynamic match, use an optional trailing group:
 
@@ -282,8 +305,8 @@ To match a prefix-shaped route and strip the full dynamic match, use an optional
 listen_path: "~/users/[^/]+/orders(/.*)?"
 strip_listen_path: true
 backend_path: "/internal"
-# /users/42/orders → backend receives /internal/
-# /users/42/orders/pending → backend receives /internal/
+# /users/42/orders → backend receives /internal
+# /users/42/orders/pending → backend receives /internal
 ```
 
 Because regex routes strip the whole matched range, the example above does not preserve `/pending` for the backend. If the backend needs the dynamic suffix, set `strip_listen_path: false` and let the backend consume the full request path, or model the suffix as separate routes.
@@ -294,7 +317,7 @@ For exact-path proxying (the default with full-path anchoring):
 listen_path: "~/users/[^/]+/orders"
 strip_listen_path: true
 backend_path: "/internal"
-# /users/42/orders → backend receives /internal/
+# /users/42/orders → backend receives /internal
 # /users/42/orders/pending → no match (404)
 ```
 

@@ -12116,7 +12116,7 @@ components:
         backend_path:
           type: [string, "null"]
 
-          description: Optional path prefix prepended to forwarded requests
+          description: Optional path prefix prepended to forwarded requests. It is joined to the forwarded path with exactly one slash, so a trailing slash here and the forwarded path's leading slash collapse to one (/base/ + /x forwards /base/x); a fully stripped request forwards the prefix with its configured trailing slash kept (and a leading slash added if missing, so base/ forwards /base/).
         strip_listen_path:
           type: boolean
           default: true
@@ -13180,16 +13180,31 @@ components:
         update, and batch requests. Each type maps to an array of credential
         objects for zero-downtime rotation. Credential arrays must be non-empty
         and elements must be JSON objects. Credential values that serve as
-        lookup keys must be unique across all consumers and across all entries
-        within arrays. Max entries per type is controlled by
-        `FERRUM_MAX_CREDENTIALS_PER_TYPE` (default: 2).
+        lookup keys must be unique across all consumers in the namespace.
+        Keep each `keyauth` key once per array as well: `POST /restore` and
+        file-mode config reject a `keyauth` key or `mtls_auth` identity
+        repeated within an array, and a repeated entry uses a rotation slot. Max entries per type is controlled by
+        `FERRUM_MAX_CREDENTIALS_PER_TYPE` (default: 2). Any other path-safe
+        key (`additionalProperties`) is stored as a custom credential type:
+        ordinary Consumer responses omit it (only admin-role reads such as
+        `GET /backup` and `GET /consumers/{id}/verification` return it) and
+        no built-in auth plugin reads it. The API-key type is `keyauth`; a
+        `key_auth` key (the plugin's name) is accepted as such a custom type
+        and never authenticates. To fix that typo, first store every key
+        still needed under `keyauth`, each once.
+        `PUT /consumers/{id}/credentials/keyauth` replaces the whole array, so
+        a `PUT` payload must include every key to keep; `POST` on the same
+        path appends only the missing keys. Each new key must be a valid
+        `KeyAuthCredential` that no other consumer in the namespace uses.
+        Then remove all `key_auth` entries with
+        `DELETE /consumers/{id}/credentials/key_auth`.
       properties:
         keyauth:
           type: array
           items:
             $ref: "#/components/schemas/KeyAuthCredential"
           minItems: 1
-          description: Multiple API key entries for zero-downtime rotation. Each `key` must be globally unique.
+          description: Multiple API key entries for zero-downtime rotation. Each `key` must be unique across all consumers in the namespace.
         basicauth:
           type: array
           items:
@@ -13287,8 +13302,9 @@ components:
         `mtls_auth.identity` is a non-secret lookup key and remains visible.
         Unknown/custom credential types and legacy extra fields are omitted so
         ordinary responses expose only the explicitly modeled safe projection.
-        `GET /backup` is the only surface that returns canonical unredacted
-        values.
+        Only admin-role reads such as `GET /backup` and
+        `GET /consumers/{id}/verification` return the stored, unredacted
+        values, custom types included.
       properties:
         keyauth:
           type: array
@@ -13460,7 +13476,7 @@ components:
           description: >-
             API key value. Must contain at least 16 non-whitespace characters
             and no more than 4096 characters, be free of disallowed ASCII
-            control bytes, and be globally unique across all consumers. The exact string `[REDACTED]` is
+            control bytes, and be unique across all consumers in the namespace. The exact string `[REDACTED]` is
             reserved as the response redaction placeholder and is rejected as a
             stored key on every write surface; `jwt` and `hmac_auth` secrets
             exclude it implicitly through their 32-character minimum.
@@ -40451,7 +40467,7 @@ components:
     AiRateLimiterConfig:
       type: object
       additionalProperties: false
-      description: "Plugin: ai_rate_limiter — HTTP-only token-aware rate limiting for LLM APIs. Native gRPC is unsupported (not registered for the Grpc protocol view): protobuf message frames have no supported usage schema, so an attachment there would never charge the budget. Framed gRPC-Web bodies are likewise never classified as JSON AI traffic and are never charged as zero usage. Pre-dispatch prompt estimates walk the request JSON once, counting billable string values, visited object member names (including tool/function schema property names), and JSON scalar literals at serialized width so a present recognized field cannot suppress unknown billed text; exclusions are path/context aware (unsigned numeric output caps only at the exact paths also read for completion-budget reservation — negative/fractional values count fail-closed; multimodal URL/base64/file leaves only inside matching provider content-part family and part type — member names and unrelated textual siblings still count; wrong-family/malformed parts and ordinary strings including data: URLs in instructions/schemas always count). The estimate weights each character by its UTF-8 width (ASCII at chars/4 as before; two-byte scalars such as Cyrillic or Greek at two per token; CJK, kana, Hangul, Indic, and emoji at one token each) and adds media_token_estimate per recognized image/audio/file part; it is a reservation heuristic, not provider tokenizer parity. Only identified AI calls (or POST bodies it cannot inspect) consult the budget: GETs, framed gRPC-Web, and parsed non-LLM JSON are never refused or counted. Every uncompressed POST is classified from its bytes whatever its Content-Type label, and a body a request transform turns into an AI call is re-classified and admitted at the final request-body stage. Budget refusals (429) carry Retry-After. Supports centralized Redis-backed mode for cross-instance token budget coordination. Counter storage supports only local memory and Redis; database-backed counters are intentionally unsupported. When Redis is unavailable at terminal reconciliation, actual usage is charged locally within the existing identity cap and the reservation lifecycle is finalized, including zero-token reservations and committed streams. Successful fallback sets instance-scoped ai_ratelimit_locally_accounted=true. Local usage is not replayed to Redis. Process counters ferrum_ai_rate_limit_local_accounting_tokens_total and ferrum_ai_rate_limit_unaccounted_tokens_total expose fallback charges and capacity-limited accounting gaps. Admission remains fail closed; buffered/federated successful responses still receive 503 and committed streams retain their response."
+      description: "Plugin: ai_rate_limiter — HTTP-only token-aware rate limiting for LLM APIs. Native gRPC is unsupported (not registered for the Grpc protocol view): protobuf message frames have no supported usage schema, so an attachment there would never charge the budget. Framed gRPC-Web bodies are likewise never classified as JSON AI traffic and are never charged as zero usage. Pre-dispatch prompt estimates walk the request JSON once, counting billable string values, visited object member names (including tool/function schema property names), and JSON scalar literals at serialized width so a present recognized field cannot suppress unknown billed text; exclusions are path/context aware (unsigned numeric output caps only at the exact paths also read for completion-budget reservation — negative/fractional values count fail-closed; multimodal URL/base64/file leaves only inside matching provider content-part family and part type — member names and unrelated textual siblings still count; wrong-family/malformed parts and ordinary strings including data: URLs in instructions/schemas always count). The estimate weights each character by its UTF-8 width (ASCII at chars/4 as before; two-byte scalars such as Cyrillic or Greek at two per token; CJK, kana, Hangul, Indic, and emoji at one token each) and adds media_token_estimate per recognized image/audio/file part; it is a reservation heuristic, not provider tokenizer parity. Only identified AI calls (or POST bodies it cannot inspect) consult the budget: GETs, framed gRPC-Web, and parsed non-LLM JSON are never refused or counted. Every uncompressed POST is classified from its bytes whatever its Content-Type label, and a body a request transform turns into an AI call is re-classified and admitted at the final request-body stage. Budget refusals (429) carry Retry-After. A request whose own reservation estimate exceeds the effective token ceiling can never be admitted and is refused with a non-retryable 400 without Retry-After. Supports centralized Redis-backed mode for cross-instance token budget coordination. Counter storage supports only local memory and Redis; database-backed counters are intentionally unsupported. When Redis is unavailable at terminal reconciliation, actual usage is charged locally within the existing identity cap and the reservation lifecycle is finalized, including zero-token reservations and committed streams. Successful fallback sets instance-scoped ai_ratelimit_locally_accounted=true. Local usage is not replayed to Redis. Process counters ferrum_ai_rate_limit_local_accounting_tokens_total and ferrum_ai_rate_limit_unaccounted_tokens_total expose fallback charges and capacity-limited accounting gaps. Admission remains fail closed; buffered/federated successful responses still receive 503 and committed streams retain their response."
       required: [token_limit]
       allOf:
         - if:
@@ -41600,7 +41616,7 @@ components:
                 type: string
                 format: uri
                 pattern: '^https?://[^/?#@]+(?:/[^?#]*)?$'
-                description: Override the provider endpoint. Userinfo, query strings, and fragments are rejected. HTTPS is required unless allow_plaintext is explicitly true; literal and resolved IPs remain subject to FERRUM_BACKEND_ALLOW_IPS.
+                description: Override the provider endpoint with the complete request URL. The plugin appends no provider path or model, so it must include the provider API path (for example https://llm.internal.example/v1/chat/completions for an OpenAI-compatible endpoint). For google_gemini, google_vertex, and aws_bedrock the per-model path is not rendered, so a base_url pins the provider entry to the model named in the URL. Buffered calls are sent to exactly this URL with no query, so an azure_openai override receives no api-version on them; a claimed stream uses the same scheme, host, port, and path and forwards the effective backend query present when the stream is claimed (the client query after earlier plugin changes and credential strips). Userinfo, query strings, and fragments are rejected. HTTPS is required unless allow_plaintext is explicitly true; literal and resolved IPs remain subject to FERRUM_BACKEND_ALLOW_IPS.
               allow_plaintext:
                 type: boolean
                 default: false

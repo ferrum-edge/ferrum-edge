@@ -1,6 +1,10 @@
 //! Unit tests for CLI argument parsing, path resolution, and subcommand behavior.
 
 use clap::Parser;
+use ferrum_edge::_test_support::{
+    reload_cmdline_is_gateway_candidate_for_test as procfs_cmdline_is_gateway_candidate,
+    reload_gateway_pids_from_procfs_for_test as gateway_pids_from_procfs,
+};
 use ferrum_edge::cli::{
     AmbientUdpPreflightArgs, Cli, Command, HealthArgs, ReloadArgs, RunArgs, ValidateArgs,
     VersionArgs, execute_health, resolve_settings_path, resolve_spec_path, select_gateway_pid,
@@ -283,6 +287,222 @@ fn test_parse_ambient_udp_preflight_settings_and_verbose() {
         }
         _ => panic!("Expected AmbientUdpPreflight command"),
     }
+}
+
+// ── gateway_pids_from_procfs tests (issue #7577) ─────────────────────────────
+
+/// Write a fake `<root>/<entry>/comm` holding `comm` exactly.
+fn write_fake_proc_entry(root: &Path, entry: &str, comm: &str) {
+    let dir = root.join(entry);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("comm"), comm).unwrap();
+}
+
+/// Give a fake process its NUL-separated `cmdline`.
+fn write_fake_cmdline(root: &Path, entry: &str, args: &[&str]) {
+    let mut cmdline = Vec::new();
+    for arg in args {
+        cmdline.extend_from_slice(arg.as_bytes());
+        cmdline.push(0);
+    }
+    std::fs::write(root.join(entry).join("cmdline"), cmdline).unwrap();
+}
+
+#[test]
+fn test_gateway_pids_from_procfs_skips_concurrent_cli_invocations() {
+    // The image HEALTHCHECK runs `ferrum-edge health` every 30 s; a reload
+    // overlapping it must still find exactly the gateway.
+    let root = TempDir::new().unwrap();
+    write_fake_proc_entry(root.path(), "1", "ferrum-edge\n");
+    write_fake_cmdline(root.path(), "1", &["/app/ferrum-edge", "run"]);
+    // Non-serving invocations, as the CLI's own parser reads them.
+    let cli_only: [(&str, &[&str]); 16] = [
+        ("30", &["health"]),
+        ("31", &["health", "--live"]),
+        ("32", &["version"]),
+        ("33", &["validate"]),
+        ("34", &["reload"]),
+        ("35", &["help"]),
+        ("36", &["--help"]),
+        ("37", &["--version"]),
+        ("38", &["run", "--help"]),
+        ("39", &["run", "-s", "x.conf", "-h"]),
+        // Short-flag clusters that include help.
+        ("43", &["run", "-vh"]),
+        ("44", &["run", "-hv"]),
+        // No arguments: clap prints help and exits.
+        ("45", &[]),
+        // Known non-serving subcommands whose options fail to parse, still
+        // writing clap's error.
+        ("47", &["health", "--port", "invalid"]),
+        ("48", &["reload", "--pid", "x"]),
+        ("49", &["help", "no-such-subcommand"]),
+    ];
+    for (pid, args) in cli_only {
+        let mut argv = vec!["/app/ferrum-edge"];
+        argv.extend_from_slice(args);
+        write_fake_proc_entry(root.path(), pid, "ferrum-edge\n");
+        write_fake_cmdline(root.path(), pid, &argv);
+    }
+    // A gateway whose later arguments merely mention a subcommand or help.
+    write_fake_proc_entry(root.path(), "40", "ferrum-edge\n");
+    write_fake_cmdline(root.path(), "40", &["ferrum-edge", "run", "-s", "health"]);
+    write_fake_proc_entry(root.path(), "42", "ferrum-edge\n");
+    write_fake_cmdline(
+        root.path(),
+        "42",
+        &["ferrum-edge", "run", "-s", "/etc/help/--help.conf"],
+    );
+    // `-svh` attaches `vh` as the settings path: a real `run`.
+    write_fake_proc_entry(root.path(), "46", "ferrum-edge\n");
+    write_fake_cmdline(root.path(), "46", &["ferrum-edge", "run", "-svh"]);
+    // A cmdline that exists but cannot be read (a directory here, standing in
+    // for a permission error): kept, since ambiguity is safer than a wrong pick.
+    write_fake_proc_entry(root.path(), "41", "ferrum-edge\n");
+    std::fs::create_dir(root.path().join("41").join("cmdline")).unwrap();
+
+    let pids = gateway_pids_from_procfs(root.path()).unwrap();
+    assert_eq!(pids, vec![1, 40, 41, 42, 46]);
+}
+
+#[test]
+fn test_gateway_pids_from_procfs_skips_exited_processes() {
+    // A health probe that already exited but is not yet reaped is a zombie:
+    // Linux keeps its `comm` and serves an empty `cmdline`. One that vanished
+    // between the `comm` and `cmdline` reads has no `cmdline` at all. Neither
+    // may make the reload ambiguous.
+    let root = TempDir::new().unwrap();
+    write_fake_proc_entry(root.path(), "1", "ferrum-edge\n");
+    write_fake_cmdline(root.path(), "1", &["/app/ferrum-edge", "run"]);
+    write_fake_proc_entry(root.path(), "53", "ferrum-edge\n");
+    write_fake_cmdline(root.path(), "53", &[]);
+    write_fake_proc_entry(root.path(), "54", "ferrum-edge\n");
+
+    let pids = gateway_pids_from_procfs(root.path()).unwrap();
+    assert_eq!(pids, vec![1]);
+    assert_eq!(select_gateway_pid(pids, 60).unwrap(), 1);
+}
+
+#[test]
+fn test_procfs_cmdline_read_errors_classify_exited_processes() {
+    // ENOENT: reaped before `cmdline` was opened. ESRCH: reaped after it was
+    // opened but before it was read. Both are gone, never candidates.
+    let not_found: std::io::Result<Vec<u8>> =
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    assert!(!procfs_cmdline_is_gateway_candidate(&not_found));
+    #[cfg(unix)]
+    {
+        let esrch: std::io::Result<Vec<u8>> = Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+        assert!(!procfs_cmdline_is_gateway_candidate(&esrch));
+    }
+    // Any other read failure keeps the process.
+    let denied: std::io::Result<Vec<u8>> =
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    assert!(procfs_cmdline_is_gateway_candidate(&denied));
+    // Zombie: empty cmdline.
+    assert!(!procfs_cmdline_is_gateway_candidate(&Ok(Vec::new())));
+    assert!(procfs_cmdline_is_gateway_candidate(&Ok(
+        b"/app/ferrum-edge\0run\0".to_vec()
+    )));
+    // Bare argv0: clap prints help and exits.
+    assert!(!procfs_cmdline_is_gateway_candidate(&Ok(
+        b"/app/ferrum-edge\0".to_vec()
+    )));
+    assert!(!procfs_cmdline_is_gateway_candidate(&Ok(
+        b"/app/ferrum-edge\0help\0".to_vec()
+    )));
+    // A command line this build cannot parse (another build's flags) is kept.
+    assert!(procfs_cmdline_is_gateway_candidate(&Ok(
+        b"/app/ferrum-edge\0run\0--flag-from-another-build\0".to_vec()
+    )));
+    // ... as is an unknown subcommand, which another build could serve with.
+    assert!(procfs_cmdline_is_gateway_candidate(&Ok(
+        b"/app/ferrum-edge\0serve-from-another-build\0".to_vec()
+    )));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_gateway_pids_from_pgrep_output_separates_no_match_from_failure() {
+    use ferrum_edge::_test_support::reload_gateway_pids_from_pgrep_output_for_test as gateway_pids_from_pgrep_output;
+    use std::os::unix::process::ExitStatusExt;
+    // Raw wait statuses: exit code N is `N << 8`, a signal is its number.
+    let exited = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+
+    assert_eq!(
+        gateway_pids_from_pgrep_output(exited(0), b"1\n42\n").unwrap(),
+        vec![1, 42]
+    );
+    assert!(
+        gateway_pids_from_pgrep_output(exited(1), b"")
+            .unwrap()
+            .is_empty(),
+        "exit 1 is pgrep's no-match result"
+    );
+    for status in [exited(2), exited(3), std::process::ExitStatus::from_raw(9)] {
+        let error = gateway_pids_from_pgrep_output(status, b"").unwrap_err();
+        assert!(
+            error.contains("pgrep could not search") && error.contains("--pid"),
+            "{status}: {error}"
+        );
+    }
+    let error = gateway_pids_from_pgrep_output(exited(0), b"abc\n").unwrap_err();
+    assert!(
+        error.contains("non-numeric") && error.contains("--pid"),
+        "{error}"
+    );
+}
+
+#[test]
+fn test_gateway_pids_from_procfs_matches_exact_process_name() {
+    let root = TempDir::new().unwrap();
+    // The kernel writes `comm` with a trailing newline.
+    write_fake_proc_entry(root.path(), "1", "ferrum-edge\n");
+    write_fake_cmdline(root.path(), "1", &["/app/ferrum-edge", "run"]);
+    write_fake_proc_entry(root.path(), "42", "ferrum-edge\n");
+    write_fake_cmdline(root.path(), "42", &["ferrum-edge", "run"]);
+    // Neighbours that `pgrep -x ferrum-edge` would not match either, each with
+    // a live gateway-like command line so only the name check excludes them.
+    for (pid, name) in [("7", "ferrum-edge-x\n"), ("8", "ferrum\n"), ("9", "sh\n")] {
+        write_fake_proc_entry(root.path(), pid, name);
+        write_fake_cmdline(root.path(), pid, &["/app/ferrum-edge", "run"]);
+    }
+    // Non-PID entries (`self`, `sys`, ...) are not processes.
+    write_fake_proc_entry(root.path(), "self", "ferrum-edge\n");
+    // A process that exited between readdir and the `comm` read.
+    std::fs::create_dir_all(root.path().join("99")).unwrap();
+    std::fs::write(root.path().join("uptime"), "1.0 1.0\n").unwrap();
+
+    let pids = gateway_pids_from_procfs(root.path()).unwrap();
+    assert_eq!(pids, vec![1, 42]);
+}
+
+#[test]
+fn test_gateway_pids_from_procfs_feeds_single_gateway_selection() {
+    // The distroless image shape: the gateway is PID 1 and the reload CLI is a
+    // second `ferrum-edge` process. Selection must pick PID 1.
+    let root = TempDir::new().unwrap();
+    write_fake_proc_entry(root.path(), "1", "ferrum-edge\n");
+    write_fake_cmdline(root.path(), "1", &["/app/ferrum-edge", "run"]);
+    write_fake_proc_entry(root.path(), "17", "ferrum-edge\n");
+    write_fake_cmdline(root.path(), "17", &["/app/ferrum-edge", "reload"]);
+    let pids = gateway_pids_from_procfs(root.path()).unwrap();
+    assert_eq!(select_gateway_pid(pids, 17).unwrap(), 1);
+}
+
+#[test]
+fn test_gateway_pids_from_procfs_unlistable_root_is_an_error() {
+    let root = TempDir::new().unwrap();
+    assert!(gateway_pids_from_procfs(&root.path().join("missing")).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_gateway_pids_from_real_procfs_lists_only_named_processes() {
+    // The test binary is not named `ferrum-edge`, so the real /proc scan must
+    // succeed and must not report this process.
+    let pids = gateway_pids_from_procfs(Path::new("/proc")).unwrap();
+    assert!(!pids.contains(&std::process::id()));
 }
 
 // ── select_gateway_pid tests ─────────────────────────────────────────────────

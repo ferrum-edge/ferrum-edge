@@ -81,6 +81,18 @@ const EVICTION_CHECK_INTERVAL_REQUESTS: u64 = 1024;
 /// drop idle keys without waiting for the next cool-down window. Live
 /// budgets are never force-evicted.
 const EVICTION_COOLDOWN_SECS: u64 = 1;
+/// Shared marker set when any `ai_rate_limiter` instance refuses a request.
+/// The refusal carries that instance's own rate-limit headers, so during the
+/// rejection replay no instance republishes its staged telemetry over them
+/// (issue #7568).
+const LIMITER_REFUSAL_METADATA_KEY: &str = "ai_ratelimit_refused";
+
+fn mark_limiter_refusal(ctx: &mut RequestContext, rejection: PluginResult) -> PluginResult {
+    ctx.metadata
+        .insert(LIMITER_REFUSAL_METADATA_KEY.to_string(), "true".to_string());
+    rejection
+}
+
 const CAPACITY_REJECT_BODY: &str = r#"{"error":"AI token rate limit exceeded","details":"Rate-limit state capacity exceeded (max 100000 keys)"}"#;
 const UNKNOWN_MODEL_REJECT_BODY: &str = r#"{"error":"AI request model unavailable","details":"model_limits requires an uncompressed, parseable request body so the requested model's token budget can be enforced"}"#;
 
@@ -770,6 +782,20 @@ impl AiRateLimiter {
         format!("{base}#{}", self.instance_id)
     }
 
+    /// The budget refusal `admit` returns for a store-reported `usage`, so the
+    /// refusal telemetry can be checked against usage the centralized window
+    /// reports truncated. Not a production API.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn budget_refusal_for_test(
+        &self,
+        usage: u64,
+        limit: u64,
+        reserved_tokens: u64,
+    ) -> PluginResult {
+        self.reject(usage, limit, reserved_tokens, None)
+    }
+
     fn rate_key(&self, ctx: &RequestContext) -> String {
         // A mapped Consumer (`consumer:`) and an unmapped external principal
         // (`external:`, keyed with its realm) never share a token window
@@ -900,12 +926,15 @@ impl AiRateLimiter {
 
     /// `Retry-After` for a budget refusal, in whole seconds.
     ///
-    /// The configured window: by then every token the local sliding window
-    /// counted at refusal time has aged out, and in centralized mode the
-    /// weighted two-window estimate has decayed by a full window. It is an
-    /// upper bound for the earliest retry that can succeed, never a promise —
-    /// a smaller request may fit sooner — so a client that honours it cannot
-    /// hammer an exhausted budget.
+    /// The configured window, as the retry interval rather than a bound. For
+    /// a local token-budget refusal the usage counted at refusal time
+    /// normally ages out within one window (a smaller request may fit
+    /// sooner), but bounded history merges its oldest records under the newer
+    /// timestamp, so merged usage can count for longer. In centralized mode
+    /// usage from the refused window still carries weight in the next
+    /// window's previous-window term. A state-capacity refusal can last until
+    /// the next sampled sweep reclaims idle identities. Either way a client
+    /// that honours it cannot hammer an exhausted budget.
     fn retry_after_seconds(&self) -> u64 {
         self.window_seconds.max(1)
     }
@@ -1022,8 +1051,32 @@ impl AiRateLimiter {
     /// Budget refusal (`429`). Always carries `Retry-After` — it is flow
     /// control, not telemetry, so it does not depend on `expose_headers` —
     /// and the four `x-ai-ratelimit-*` values when they are exposed. `limit`
-    /// is the ceiling the refused window is enforced against.
-    fn reject(&self, usage: u64, limit: u64) -> PluginResult {
+    /// is the ceiling the refused window is enforced against; `reserved_tokens`
+    /// is this request's estimate (`0` for a plain budget check), so a refusal
+    /// caused by the reservation names it rather than claiming the current
+    /// usage alone exceeds the limit, and `remaining` reports the budget that
+    /// is actually left (issue #7568). `store_remaining` is the store's own
+    /// `remaining`, when it reported one; the header never exceeds it, so a
+    /// store that cannot vouch for the capacity (an unconfirmed centralized
+    /// rollback reports `0`) is not overridden.
+    fn reject(
+        &self,
+        usage: u64,
+        limit: u64,
+        reserved_tokens: u64,
+        store_remaining: Option<u64>,
+    ) -> PluginResult {
+        // A refused reservation means `usage + reserved_tokens > limit`. The
+        // centralized window weighs the previous window fractionally and
+        // reports usage truncated to a whole token, which can understate it by
+        // up to one token and make `remaining` look large enough for the
+        // refused request. Report the smallest whole usage consistent with the
+        // refusal instead (a no-op whenever the reported usage already is).
+        let usage = if reserved_tokens > 0 {
+            usage.max(limit.saturating_add(1).saturating_sub(reserved_tokens))
+        } else {
+            usage
+        };
         let mut headers = HashMap::new();
         headers.insert(
             "retry-after".to_string(),
@@ -1031,7 +1084,12 @@ impl AiRateLimiter {
         );
         if self.expose_headers {
             headers.insert("x-ai-ratelimit-limit".to_string(), limit.to_string());
-            headers.insert("x-ai-ratelimit-remaining".to_string(), "0".to_string());
+            let remaining = limit.saturating_sub(usage);
+            let remaining = store_remaining.map_or(remaining, |store| store.min(remaining));
+            headers.insert(
+                "x-ai-ratelimit-remaining".to_string(),
+                remaining.to_string(),
+            );
             headers.insert(
                 "x-ai-ratelimit-window".to_string(),
                 self.window_seconds.to_string(),
@@ -1039,14 +1097,66 @@ impl AiRateLimiter {
             headers.insert("x-ai-ratelimit-usage".to_string(), usage.to_string());
         }
 
-        PluginResult::Reject {
-            status_code: 429,
-            body: format!(
+        let body = if reserved_tokens > 0 {
+            format!(
+                r#"{{"error":"AI token rate limit exceeded","details":"Token usage {} plus this request's estimated {} tokens exceeds limit {} in window of {} seconds"}}"#,
+                usage, reserved_tokens, limit, self.window_seconds
+            )
+        } else {
+            format!(
                 r#"{{"error":"AI token rate limit exceeded","details":"Token usage {} exceeds limit {} in window of {} seconds"}}"#,
                 usage, limit, self.window_seconds
+            )
+        };
+        PluginResult::Reject {
+            status_code: 429,
+            body,
+            headers,
+        }
+    }
+
+    /// Refusal for a request whose own reservation estimate is larger than
+    /// the effective ceiling (issue #7568). No window can ever admit it, so
+    /// this is a non-retryable `400` with no `Retry-After`, not a budget
+    /// `429`: a client that honoured the budget refusal's `Retry-After` would
+    /// wait a full window and fail again forever. The budget's current usage
+    /// is not consulted, so only the static `limit` and `window` values are
+    /// exposed.
+    fn reject_reservation_over_limit(&self, reserved_tokens: u64, limit: u64) -> PluginResult {
+        let mut headers = HashMap::new();
+        if self.expose_headers {
+            headers.insert("x-ai-ratelimit-limit".to_string(), limit.to_string());
+            headers.insert(
+                "x-ai-ratelimit-window".to_string(),
+                self.window_seconds.to_string(),
+            );
+        }
+        PluginResult::Reject {
+            status_code: 400,
+            body: format!(
+                r#"{{"error":"AI request exceeds token limit","details":"This request's estimated {} tokens exceed the limit of {} tokens per {}-second window, so it can never be admitted; lower the request's output-token cap or prompt size"}}"#,
+                reserved_tokens, limit, self.window_seconds
             ),
             headers,
         }
+    }
+
+    /// `Err` with the non-retryable oversized `400` when `estimate` is larger
+    /// than the whole `limit` (issue #7568), counted as a rate-limit
+    /// rejection. Checked before any budget state is consulted.
+    fn refuse_estimate_over_limit(&self, estimate: u64, limit: u64) -> Result<(), PluginResult> {
+        if estimate <= limit {
+            return Ok(());
+        }
+        warn_sampled!(
+            reserved_tokens = estimate,
+            limit = limit,
+            plugin = "ai_rate_limiter",
+            "AI request token reservation exceeds the token limit"
+        );
+        // Still a rate-limit rejection for dashboards that count them.
+        super::prometheus_metrics::global_registry().record_rate_limit_exceeded();
+        Err(self.reject_reservation_over_limit(estimate, limit))
     }
 
     /// Generic refusal for "centralized enforcement could not be consulted".
@@ -1078,8 +1188,9 @@ impl AiRateLimiter {
         // warning per attacker-selected new key would turn fail-closed
         // admission into log amplification.
         super::prometheus_metrics::global_registry().record_rate_limit_exceeded();
-        // Idle identity state is reclaimed once it has been inactive for a
-        // window, so the window is also the bound for this refusal.
+        // Idle identity state becomes reclaimable once it has been inactive
+        // for a window, but it is only reclaimed by the next sampled sweep, so
+        // the window is the retry interval here rather than a bound.
         let mut headers = HashMap::new();
         headers.insert(
             "retry-after".to_string(),
@@ -1098,14 +1209,19 @@ impl AiRateLimiter {
     /// [`Self::effective_limit`]; they are resolved by the caller so no
     /// request context is held across the backend round trip.
     ///
-    /// `Err` carries the refusal to return: the state-capacity `429`, the
-    /// centralized-enforcement `503`, or the budget `429`.
+    /// `Err` carries the refusal to return: the oversized-reservation `400`,
+    /// the state-capacity `429`, the centralized-enforcement `503`, or the
+    /// budget `429`.
     async fn admit(
         &self,
         key: String,
         limit: u64,
         reserved_tokens: u64,
     ) -> Result<RateLimitOutcome, PluginResult> {
+        // A reservation larger than the ceiling can never fit, however empty
+        // the window is: refuse it as non-retryable before touching any
+        // budget state (issue #7568).
+        self.refuse_estimate_over_limit(reserved_tokens, limit)?;
         // Advance sampled idle reclamation before admission so an exactly-full
         // map of expired keys cannot remain pinned closed when only new
         // identities arrive. Cleanup never removes live budgets.
@@ -1146,7 +1262,7 @@ impl AiRateLimiter {
                 plugin = "ai_rate_limiter",
                 "AI token rate limit exceeded"
             );
-            return Err(self.reject(usage, limit));
+            return Err(self.reject(usage, limit, reserved_tokens, outcome.remaining));
         }
         Ok(outcome)
     }
@@ -1499,11 +1615,12 @@ impl AiRateLimiter {
     /// the default `charge_estimate` rejects a usage-less 2xx instead of
     /// treating the absent estimate as a free charge.
     ///
-    /// With `model_limits`, `before_proxy` could only check the default window
-    /// because the model was unknown. Now that the model is readable, a listed
-    /// model's request is attributed to its own budget window and checked
-    /// against it; nothing was reserved, so moving the window releases
-    /// nothing. A plaintext that still cannot be read is refused, since no
+    /// `before_proxy` consulted no budget for this request, because neither
+    /// the model nor the estimate was readable. Now a listed model's request
+    /// is attributed to its own budget window, an estimate that exceeds that
+    /// window's ceiling is refused with the non-retryable `400`, and only then
+    /// is the window checked. A body that turns out not to be an AI call never
+    /// consults the budget, as in `before_proxy`. Nothing is reserved. A plaintext that still cannot be read is refused, since no
     /// model budget can be established for it (`PR6847-SOL-2`).
     async fn classify_deferred_final_body(
         &self,
@@ -1537,19 +1654,26 @@ impl AiRateLimiter {
         } else {
             RequestClass::Uninspectable
         };
-        let matched_model = match class {
-            RequestClass::Ai { budget_model, .. } => Some(budget_model),
+        let (matched_model, estimate) = match class {
+            RequestClass::Ai {
+                budget_model,
+                estimate,
+            } => (Some(budget_model), estimate),
             RequestClass::Uninspectable if !self.model_limits.is_empty() => {
                 return self.reject_unknown_model(has_non_identity_content_encoding(headers));
             }
-            RequestClass::Uninspectable => None,
+            RequestClass::Uninspectable => (None, 0),
+            // Not an AI call after all: like out-of-scope traffic in
+            // `before_proxy`, it never consults the token budget
+            // (`ai_rate_limiter-MUSE-4`).
             RequestClass::Deferred | RequestClass::NonAi => return PluginResult::Continue,
         };
-        if let Some(matched_model) = matched_model
-            && !self.model_limits.is_empty()
-            && matched_model.as_deref() != self.budget_model(ctx)
-        {
-            match matched_model {
+        let model_changed = matches!(
+            &matched_model,
+            Some(model) if !self.model_limits.is_empty() && model.as_deref() != self.budget_model(ctx)
+        );
+        if model_changed && let Some(model) = matched_model {
+            match model {
                 Some(model) => {
                     ctx.metadata.insert(self.keys.budget_model.clone(), model);
                 }
@@ -1557,11 +1681,21 @@ impl AiRateLimiter {
                     ctx.metadata.remove(&self.keys.budget_model);
                 }
             }
-            let key = self.budget_key(ctx);
-            let limit = self.effective_limit(ctx);
-            if let Err(rejection) = self.admit(key, limit, 0).await {
-                return rejection;
-            }
+        }
+        // The decoded body's estimate is first visible here. Nothing is
+        // reserved for it (see above), but an estimate larger than the final
+        // effective ceiling can never be admitted, so it gets the same
+        // non-retryable `400` as an uncompressed call, before any budget is
+        // consulted (issue #7568). `before_proxy` consulted none for this
+        // request, so the final window's budget check happens only now.
+        let limit = self.effective_limit(ctx);
+        if let Err(rejection) = self.refuse_estimate_over_limit(estimate, limit) {
+            return mark_limiter_refusal(ctx, rejection);
+        }
+        let key = self.budget_key(ctx);
+        match self.admit(key, limit, 0).await {
+            Ok(outcome) => self.store_metadata(ctx, &outcome),
+            Err(rejection) => return mark_limiter_refusal(ctx, rejection),
         }
         ctx.metadata
             .insert(self.keys.ai_request.clone(), "true".to_string());
@@ -1634,7 +1768,7 @@ impl AiRateLimiter {
         let limit = self.effective_limit(ctx);
         let outcome = match self.admit(key, limit, estimate).await {
             Ok(outcome) => outcome,
-            Err(rejection) => return rejection,
+            Err(rejection) => return mark_limiter_refusal(ctx, rejection),
         };
         ctx.metadata
             .insert(self.keys.ai_request.clone(), "true".to_string());
@@ -1698,6 +1832,13 @@ impl AiRateLimiter {
         ctx.metadata.remove(&self.keys.reserved_tokens);
         ctx.metadata.remove(&self.keys.reservation_id);
         ctx.metadata.remove(&self.keys.reserved_window_index);
+        // The telemetry staged by `before_proxy` describes the abandoned
+        // budget. Drop it so `after_proxy` cannot replay it over a refusal of
+        // the final model's budget (whose own headers describe that budget);
+        // an admission below stages fresh values (issue #7568).
+        for (_, meta_key, _) in &self.keys.exposed_headers {
+            ctx.metadata.remove(meta_key);
+        }
         match final_model {
             Some(model) => {
                 ctx.metadata.insert(self.keys.budget_model.clone(), model);
@@ -1711,7 +1852,7 @@ impl AiRateLimiter {
         let limit = self.effective_limit(ctx);
         let outcome = match self.admit(key, limit, estimate).await {
             Ok(outcome) => outcome,
-            Err(rejection) => return rejection,
+            Err(rejection) => return mark_limiter_refusal(ctx, rejection),
         };
         self.record_admission(ctx, &outcome, estimate);
         PluginResult::Continue
@@ -3478,9 +3619,9 @@ impl Plugin for AiRateLimiter {
         //    can therefore never turn the missing estimate into a free call.
         // With model budgets, a candidate whose model cannot be read cannot be
         // enforced against any single model window, so it is refused
-        // (`PR6847-SOL-2`). The deferred decode fallback is budget-checked on
-        // its default window here and attributed to its real model by the
-        // final request-body hook, before anything is reserved.
+        // (`PR6847-SOL-2`). The deferred decode fallback touches no budget
+        // here: the final request-body hook attributes it to its real model,
+        // applies the oversized check, and only then checks that window.
         if !self.model_limits.is_empty() && matches!(class, RequestClass::Uninspectable) {
             return self.reject_unknown_model(still_compressed);
         }
@@ -3491,6 +3632,20 @@ impl Plugin for AiRateLimiter {
         if let Some(model) = budget_model {
             ctx.metadata.insert(self.keys.budget_model.clone(), model);
         }
+        // The deferred decode fallback has no estimate and no model yet, so
+        // any budget answer here could only come from the wrong window or
+        // precede the oversized check: a `429` from the default window would
+        // pre-empt the non-retryable `400` for an estimate that can never fit,
+        // and a model-budgeted call would be refused on a window it is never
+        // charged to. Its whole budget decision is made by the final
+        // request-body hook, once the body is classified (issue #7568).
+        if matches!(class, RequestClass::Deferred) {
+            ctx.metadata.insert(
+                self.keys.deferred_compressed_classification.clone(),
+                "true".to_string(),
+            );
+            return PluginResult::Continue;
+        }
         let reserved_tokens = match &class {
             RequestClass::Ai { estimate, .. } => *estimate,
             _ => 0,
@@ -3499,7 +3654,7 @@ impl Plugin for AiRateLimiter {
         let limit = self.effective_limit(ctx);
         let outcome = match self.admit(key, limit, reserved_tokens).await {
             Ok(outcome) => outcome,
-            Err(rejection) => return rejection,
+            Err(rejection) => return mark_limiter_refusal(ctx, rejection),
         };
 
         // Record this request's `on_unmetered_response` classification:
@@ -3511,12 +3666,8 @@ impl Plugin for AiRateLimiter {
         //     `charge_estimate` path rejects a usage-less 2xx (no safe estimate).
         //   - Estimated AI: mark from the parsed body.
         match class {
-            RequestClass::Deferred => {
-                ctx.metadata.insert(
-                    self.keys.deferred_compressed_classification.clone(),
-                    "true".to_string(),
-                );
-            }
+            // Returned above, before any budget access.
+            RequestClass::Deferred => {}
             RequestClass::Uninspectable => {
                 ctx.metadata
                     .insert(self.keys.ai_request.clone(), "true".to_string());
@@ -3725,6 +3876,12 @@ impl Plugin for AiRateLimiter {
         }
 
         if !self.expose_headers {
+            return PluginResult::Continue;
+        }
+        // A limiter refusal already carries the refusing instance's headers;
+        // replaying any instance's staged telemetry would overwrite them with
+        // another budget's values.
+        if in_rejection_context && ctx.metadata.contains_key(LIMITER_REFUSAL_METADATA_KEY) {
             return PluginResult::Continue;
         }
 

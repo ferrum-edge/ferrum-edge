@@ -933,27 +933,37 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
             if env_config.allow_insecure_admin_http {
                 warn!(
                     "FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true: the plaintext admin HTTP listener is \
-                     bound to {} with no FERRUM_ADMIN_ALLOWED_CIDRS allowlist — the admin API and \
-                     operator bearer tokens are exposed in cleartext on every matching interface. \
-                     Development only; never use this in production.",
+                     bound to {} {} — the admin API and operator bearer tokens are exposed in \
+                     cleartext on every matching interface. Development only; never use this in \
+                     production.",
                     sanitize_startup_scalar(secrets::report_env_field(
                         "FERRUM_ADMIN_BIND_ADDRESS",
                         &env_config.admin_bind_address,
-                    ))
+                    )),
+                    env_config.admin_allowlist_gap_clause()
                 );
             } else {
                 warn!(
-                    "Admin API plaintext HTTP listener is bound to {} with no \
-                     FERRUM_ADMIN_ALLOWED_CIDRS allowlist; ensure it is not publicly reachable. \
-                     Prefer FERRUM_ADMIN_BIND_ADDRESS=127.0.0.1, an allowlist, or admin TLS with \
-                     FERRUM_ADMIN_HTTP_PORT=0.",
+                    "Admin API plaintext HTTP listener is bound to {} {}; ensure it is not \
+                     publicly reachable. Prefer FERRUM_ADMIN_BIND_ADDRESS=127.0.0.1, an \
+                     allowlist, or admin TLS with FERRUM_ADMIN_HTTP_PORT=0.",
                     sanitize_startup_scalar(secrets::report_env_field(
                         "FERRUM_ADMIN_BIND_ADDRESS",
                         &env_config.admin_bind_address,
-                    ))
+                    )),
+                    env_config.admin_allowlist_gap_clause()
                 );
             }
         }
+    }
+    // With a wildcard bind, an allowlist that omits loopback refuses a local
+    // `ferrum-edge health` probe (the image HEALTHCHECK and exec probes) at TCP
+    // accept, so the container never reports healthy even though the gateway
+    // serves (issue #7576). The probe is a separate process: it sees these
+    // settings only through the same environment or FERRUM_CONF_PATH, not a
+    // settings file passed to `run -s`.
+    if let Some(warning) = env_config.admin_health_probe_startup_warning() {
+        warn!("{warning}");
     }
 
     // Detect IPv6 dual-stack support and log a hint if listeners are IPv4-only
@@ -1210,7 +1220,7 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
         // the gateway with no drain in every mode that does not install its
         // own handler (database, cp, dp, injector, node_agent, migrate, and
         // native-MeshSubscribe mesh). `ferrum-edge reload` resolves its target
-        // with `pgrep`, so the documented command could take production
+        // by process name, so the documented command could take production
         // traffic down. This task registers hangup for every mode and logs
         // what the signal actually means.
         //

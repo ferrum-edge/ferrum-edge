@@ -1761,12 +1761,14 @@ async fn h3_client_without_host_header_synthesizes_from_authority_preserve_false
         "backend received no Host header for the GET request.\n\
          prelude:\n{prelude}"
     );
-    // preserve_host_header=false: backend Host should be the upstream target host.
-    // For the default config in `file_mode_yaml_for_h3`, that's "127.0.0.1".
+    // preserve_host_header=false: backend Host is the dialed target's
+    // authority, with its non-default port, exactly as the HTTP/1.1 and
+    // HTTP/2 paths send it (issue #7566).
+    let expected_host = format!("127.0.0.1:{backend_port}");
     assert_eq!(
         host_value.as_deref(),
-        Some("127.0.0.1"),
-        "preserve_host_header=false: backend Host should be the upstream target host (127.0.0.1).\n\
+        Some(expected_host.as_str()),
+        "preserve_host_header=false: backend Host should be the dialed target authority ({expected_host}).\n\
          prelude:\n{prelude}"
     );
 }

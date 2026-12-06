@@ -99,6 +99,34 @@ pub use router_cache::RouterCache;
 /// The leading underscore signals that this module is not part of the public API.
 #[doc(hidden)]
 pub mod _test_support {
+    /// `ferrum-edge reload`'s `/proc` scan over a fake procfs tree
+    /// (issue #7577).
+    #[cfg(feature = "test-support")]
+    pub fn reload_gateway_pids_from_procfs_for_test(
+        proc_root: &std::path::Path,
+    ) -> std::io::Result<Vec<u32>> {
+        crate::cli::gateway_pids_from_procfs(proc_root)
+    }
+
+    /// Whether `ferrum-edge reload` treats a `ferrum-edge` process with this
+    /// `/proc/<pid>/cmdline` read result as a possible gateway (issue #7577).
+    #[cfg(feature = "test-support")]
+    pub fn reload_cmdline_is_gateway_candidate_for_test(
+        cmdline: &std::io::Result<Vec<u8>>,
+    ) -> bool {
+        crate::cli::procfs_cmdline_is_gateway_candidate(cmdline)
+    }
+
+    /// `ferrum-edge reload`'s reading of one `pgrep -x ferrum-edge` run
+    /// (issue #7577).
+    #[cfg(feature = "test-support")]
+    pub fn reload_gateway_pids_from_pgrep_output_for_test(
+        status: std::process::ExitStatus,
+        stdout: &[u8],
+    ) -> Result<Vec<u32>, String> {
+        crate::cli::gateway_pids_from_pgrep_output(status, stdout)
+    }
+
     /// Build a core SQL migration runner whose declarations are the shipped
     /// list followed by `migrations`. Tests drive a real forward migration
     /// (`V002`+) through the production runner with it; no fake migration ships.
@@ -11092,6 +11120,9 @@ pub mod _test_support {
 
     /// The backend request the HTTP/3 plain bridge builds for one attempt,
     /// for `proxy_headers` under the RPC deadline in force (#5734).
+    ///
+    /// The attempt's selected target is the proxy's own `backend_host` /
+    /// `backend_port`, as on a proxy without an upstream.
     pub fn h3_plain_bridge_backend_request_for_test(
         state: &crate::proxy::ProxyState,
         proxy: &crate::config::types::Proxy,
@@ -11107,7 +11138,8 @@ pub mod _test_support {
             reqwest::Method::POST,
             proxy_headers,
             backend_url,
-            "backend.example",
+            &proxy.backend_host,
+            proxy.backend_port,
             "203.0.113.1",
             "203.0.113.1",
             /* request_is_secure = */ true,

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Hosted check for the disposable Compose fixtures: Mongo stays out of default
-# startup and refuses a missing password, SQL ports bind loopback only, SQL
-# requires TLS, and generated passwords never reach argv, Docker metadata,
-# healthcheck output, or container logs. Secrets are compared with bash
+# Hosted check for the disposable Compose fixtures: each profile renders with
+# only its own variables, Mongo and PostgreSQL stay out of default startup and
+# refuse a missing password, SQL ports bind loopback only, SQL requires TLS,
+# and the SQL TLS fixture's generated passwords (secret files) never reach argv,
+# Docker metadata, healthcheck output, or container logs. The sample-stack
+# PostgreSQL and Mongo passwords are plain service environment by design. Secrets are compared with bash
 # pattern matching only, so the check itself never puts one on argv.
 set +x
 set -euo pipefail
@@ -28,7 +30,7 @@ mysql_sql() { # $1 = extra client option (or --batch), $2 = query
         --skip-column-names -e "$2" 2>&1
 }
 cleanup() {
-    compose --profile mongodb down --volumes >/dev/null 2>&1 || true
+    compose --profile mongodb --profile postgres down --volumes >/dev/null 2>&1 || true
     if [[ -f "$SQL_DIR/.fixture-owned" ]]; then
         bash scripts/setup_db_tls.sh --cleanup "$SQL_DIR" >/dev/null || true
     fi
@@ -36,14 +38,49 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' TERM INT
 
-# Placeholders satisfy unrelated `:?` interpolation guards; they are not secrets.
+# FERRUM_ADMIN_JWT_SECRET is the only compose-time (`:?`) requirement; this
+# placeholder is not a secret. Profile secrets stay unset so every profile must
+# render without another profile's variables (issue #7573).
 export FERRUM_ADMIN_JWT_SECRET=compose-fixture-check-placeholder-admin-secret
-export POSTGRES_PASSWORD=compose-fixture-check-placeholder-postgres
-export FERRUM_CP_DP_GRPC_JWT_SECRET=compose-fixture-check-placeholder-grpc-secret
-unset MONGO_PASSWORD COMPOSE_PROFILES
+unset POSTGRES_PASSWORD FERRUM_CP_DP_GRPC_JWT_SECRET MONGO_PASSWORD COMPOSE_PROFILES
+
+# --- Profile isolation ----------------------------------------------------------
+services="$(compose config --services)"
+[[ -z "$services" ]] || fail "Services start without a profile: $services"
+expect_profile() { # $1 = profile, $2 = expected services, sorted and space-separated
+    local selected
+    selected="$(compose --profile "$1" config --services | sort | paste -sd' ' -)" \
+        || fail "Profile $1 does not render with only FERRUM_ADMIN_JWT_SECRET set"
+    [[ "$selected" == "$2" ]] || fail "Profile $1 selects '$selected', expected '$2'"
+}
+expect_profile sqlite "ferrum-sqlite"
+expect_profile postgres "ferrum-postgres postgres"
+expect_profile mongodb "ferrum-mongodb mongodb"
+expect_profile cp-dp "ferrum-cp ferrum-dp-1 ferrum-dp-2 postgres"
+output="$(compose --profile postgres run --rm --no-deps -T postgres </dev/null 2>&1)" \
+    && fail "PostgreSQL started without POSTGRES_PASSWORD"
+[[ "$output" == *"Set POSTGRES_PASSWORD"* ]] || fail "PostgreSQL guard did not reject the missing password"
+compose --profile postgres down --volumes >/dev/null 2>&1
+# The guard must hand off to the image entrypoint: a disposable password starts
+# a healthy server that authenticates with it. Connect through the service
+# address, not loopback (which the image trusts without a password).
+POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+export POSTGRES_PASSWORD
+compose --profile postgres up -d --wait --wait-timeout 120 postgres >/dev/null 2>&1 \
+    || fail "PostgreSQL did not start with a valid password"
+pg_service_sql() { # $1 = prefix for the container's own password ("" = correct password)
+    docker exec -e PW_PREFIX="$1" ferrum-postgres-db sh -c \
+        'PGPASSWORD="$PW_PREFIX$POSTGRES_PASSWORD" psql -h postgres -U ferrum -d ferrum -Atqc "SELECT 1"' 2>&1
+}
+[[ "$(pg_service_sql "")" == 1 ]] \
+    || fail "PostgreSQL did not accept its configured password over the network"
+[[ "$(pg_service_sql wrong-)" != 1 ]] \
+    || fail "PostgreSQL accepted a wrong password over the network"
+compose --profile postgres down --volumes >/dev/null 2>&1
+unset POSTGRES_PASSWORD
+pass "Each profile renders alone and starts only its own services; PostgreSQL refuses a missing password and starts with one"
 
 # --- Mongo profile boundary ---------------------------------------------------
-services="$(compose config --services)"
 if grep -qx -e mongodb -e ferrum-mongodb <<<"$services"; then
     fail "Mongo is part of default startup"
 fi

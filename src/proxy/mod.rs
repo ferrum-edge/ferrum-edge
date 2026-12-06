@@ -1099,15 +1099,35 @@ fn ensure_workload_spiffe_id_config(config: &mut serde_json::Value, spiffe_id: &
     );
 }
 
+/// Decorate `config` with the gateway SVID's `workload_metrics` identity and
+/// record the plugin list as the source delivered it.
+///
+/// The decoration is DP-local: it appends a managed plugin, rewrites a
+/// managed-id row, or adds `workload_spiffe_id` to an operator row, depending
+/// on which rows the source supplied. `apply_incremental` restores the
+/// recorded source list before merging a delta and then decorates again, so a
+/// delta-built document is the same function of the source's rows as a full
+/// snapshot of that state. Merging onto the decorated list instead left
+/// earlier decorations in place (a managed entry ahead of later rows, an
+/// injected SPIFFE ID on a no-longer-selected row), and the ConfigSync
+/// freshness check then fenced a current fallback CP (issue #7571).
 fn inject_gateway_workload_metrics_if_svid(
     config: &mut GatewayConfig,
     gateway_svid: &SharedSvidBundle,
     namespace: &str,
 ) {
+    // A record carried over from a document this candidate was cloned from
+    // describes that document, not this one.
+    config.plugin_configs_before_local_injection = None;
     let Some(spiffe_id) = gateway_svid_spiffe_id(gateway_svid) else {
         return;
     };
+    let source_plugin_configs = config.plugin_configs.clone();
+    decorate_gateway_workload_metrics(config, &spiffe_id, namespace);
+    config.plugin_configs_before_local_injection = Some(Arc::new(source_plugin_configs));
+}
 
+fn decorate_gateway_workload_metrics(config: &mut GatewayConfig, spiffe_id: &str, namespace: &str) {
     let operator_idx = config
         .plugin_configs
         .iter()
@@ -1130,7 +1150,7 @@ fn inject_gateway_workload_metrics_if_svid(
     if let Some(operator_idx) = operator_idx {
         ensure_workload_spiffe_id_config(
             &mut config.plugin_configs[operator_idx].config,
-            &spiffe_id,
+            spiffe_id,
         );
         config.plugin_configs.retain(|plugin| {
             plugin.namespace != namespace || plugin.id != GATEWAY_WORKLOAD_METRICS_PLUGIN_ID
@@ -1204,6 +1224,32 @@ fn config_empty_ignoring_gateway_managed_plugins(config: &GatewayConfig, namespa
                 && plugin.trigger.is_none()
                 && plugin.api_spec_id.is_none()
         })
+}
+
+/// True when `a` and `b` differ at most in document metadata that no request
+/// reads: the schema `version`, `known_namespaces`, and the `loaded_at` stamp.
+///
+/// The empty-snapshot fast path in `update_config` and the no-op path in
+/// `apply_incremental` store such a candidate as the delta base without
+/// publishing a request epoch, so it must never carry anything the request
+/// path serves from the epoch. Every other serialized
+/// field, plus the mesh block compared structurally (it carries
+/// `#[serde(skip)]` derived state), must be identical. Fails closed (`false`)
+/// when either side cannot be serialized.
+fn config_differs_only_in_document_metadata(a: &GatewayConfig, b: &GatewayConfig) -> bool {
+    if a.mesh != b.mesh {
+        return false;
+    }
+    let (Ok(serde_json::Value::Object(mut a)), Ok(serde_json::Value::Object(mut b))) =
+        (serde_json::to_value(a), serde_json::to_value(b))
+    else {
+        return false;
+    };
+    for key in ["version", "known_namespaces", "loaded_at"] {
+        a.remove(key);
+        b.remove(key);
+    }
+    a == b
 }
 
 fn gateway_hbone_mtls_observed(error_class: Option<retry::ErrorClass>) -> bool {
@@ -15096,9 +15142,26 @@ impl ProxyState {
         // CP-delivered trust decision still has to be committed: a rotation or
         // revocation is authoritative even for a gateway that currently serves
         // no resources (issue #3727).
-        if old_is_empty && new_is_empty {
-            if let Err(error) = self.publish_request_epoch_with_gateway_trust(
+        //
+        // Only a candidate that differs from the live request epoch in document
+        // metadata alone takes this path. Any other difference goes through
+        // the ordinary staging below, whose no-resource-delta check publishes
+        // a new epoch for the request-visible changes it tracks (the mesh
+        // block, gateway trust, listener-class / DestinationRule projections,
+        // node-local MMDB files) and otherwise stores the document exactly as
+        // it does for a non-empty config. Changes the epoch does not carry,
+        // such as frontend TLS certificate sources, are committed by their own
+        // paths (the DP's listener TLS commit), not by this function.
+        if old_is_empty
+            && new_is_empty
+            && config_differs_only_in_document_metadata(
+                &self.request_epoch.load().config,
                 &new_config,
+            )
+        {
+            let staged_config = Arc::new(new_config);
+            if let Err(error) = self.publish_request_epoch_with_gateway_trust(
+                &staged_config,
                 Some(explicit_trust.unwrap_or(GatewayTrustCommit::Unchanged)),
                 &jwt_shared,
                 |current| {
@@ -15108,9 +15171,22 @@ impl ProxyState {
                     if !config_empty_ignoring_gateway_managed_plugins(
                         &current.config,
                         &self.env_config.namespace,
+                    ) || !config_differs_only_in_document_metadata(
+                        &current.config,
+                        &staged_config,
                     ) {
                         return Err("Configuration changed during empty snapshot staging; retry from the authoritative source".to_string());
                     }
+                    // Still store the accepted empty snapshot, exactly as the
+                    // non-empty Unchanged path does and under the same
+                    // publication lock (issue #7168). It is the base every
+                    // later resource delta clones: keeping the previous
+                    // (startup-default) document here left a DP whose first
+                    // CP snapshot was empty with the wrong `version`,
+                    // `known_namespaces` and `loaded_at`, so a current fallback
+                    // CP's equivalent snapshot never matched the applied
+                    // payload and was fenced as stale (issue #7571).
+                    self.config.store(Arc::clone(&staged_config));
                     Ok(None)
                 },
                 |_| {},
@@ -15713,6 +15789,13 @@ impl ProxyState {
         // `dispatch_kind` after `new_config.proxies` has had them retained-out.
         let old_config = self.config.load_full();
         let mut new_config = (*old_config).clone();
+        // Merge onto the plugin list as the source delivered it, not onto the
+        // gateway SVID's local decoration of it; the decoration is re-applied
+        // below (issue #7571).
+        if let Some(source_plugin_configs) = new_config.plugin_configs_before_local_injection.take()
+        {
+            new_config.plugin_configs = Arc::unwrap_or_clone(source_plugin_configs);
+        }
 
         // Remove deleted resources by (namespace, id) so a misrouted removal
         // cannot delete a same-id object belonging to another namespace.
@@ -16003,6 +16086,43 @@ impl ProxyState {
                         Self::projected_route_proxy_content_changed(&current.config, new_config)
                             || Self::mesh_route_table_inputs_changed(&current.config, new_config);
                     if plugin_cache.is_none() && !rebuild_routes {
+                        // Nothing request-visible changed, but the accepted
+                        // delta is still the new base, as on the
+                        // `update_config` Unchanged path and under the same
+                        // publication lock (issue #7168): its `loaded_at` and
+                        // a source plugin row that the gateway SVID's
+                        // `workload_metrics` decoration hides from ConfigDelta
+                        // must reach the next delta and the ConfigSync
+                        // freshness check (issue #7571).
+                        //
+                        // Only when the candidate still descends from the
+                        // base it was built on: every writer stores that base
+                        // under this lock, so a different pointer means a
+                        // concurrent writer accepted a newer base that this
+                        // candidate must not overwrite. And only when the
+                        // candidate differs from that base in document
+                        // metadata alone (the source record is not
+                        // serialized). Even then, record just that metadata
+                        // and the source record on a copy of the base rather
+                        // than storing the candidate: a typed upsert can also
+                        // change serde-skipped dispatch or admission inputs
+                        // (e.g. `Upstream::k8s_service_uid`) that are not
+                        // staged into the route table, load balancers or
+                        // admission lanes here, and the base must never claim
+                        // content the request path does not serve.
+                        let stored = self.config.load_full();
+                        if Arc::ptr_eq(&stored, &old_config)
+                            && config_differs_only_in_document_metadata(&stored, new_config)
+                        {
+                            let mut base = (*stored).clone();
+                            base.version.clone_from(&new_config.version);
+                            base.known_namespaces
+                                .clone_from(&new_config.known_namespaces);
+                            base.loaded_at = new_config.loaded_at;
+                            base.plugin_configs_before_local_injection
+                                .clone_from(&new_config.plugin_configs_before_local_injection);
+                            self.config.store(Arc::new(base));
+                        }
                         return Ok(None);
                     }
                     route_changed.set(rebuild_routes);
@@ -19692,11 +19812,20 @@ fn refresh_effective_backend_gateway_assertion_headers(
     }
 }
 
+/// How a base path (`backend_path`, or the selected target's `path`) and the
+/// forwarded remainder join: with exactly one `/` between them. A missing
+/// separator is inserted (`/base` + `x` -> `/base/x`), and when both sides
+/// carry one, the remainder's leading `/` is dropped (`/base/` + `/x` ->
+/// `/base/x`, issue #7567) so the gateway never manufactures the `//` empty
+/// segment it refuses from clients. An empty remainder keeps the base path's
+/// configured trailing slash (`/base/` stays `/base/`; a relative `base/`
+/// gains only its leading slash and forwards `/base/`).
 #[derive(Clone, Copy)]
 struct BackendPathLayout {
     is_root: bool,
     needs_leading_slash: bool,
     needs_between_slash: bool,
+    drops_remaining_leading_slash: bool,
     len: usize,
 }
 
@@ -19712,6 +19841,8 @@ fn backend_path_layout(backend_path: &str, remaining_path: &str) -> BackendPathL
         && !remaining_path.is_empty()
         && !backend_path.ends_with('/')
         && !remaining_path.starts_with('/');
+    let drops_remaining_leading_slash =
+        !backend_path.is_empty() && backend_path.ends_with('/') && remaining_path.starts_with('/');
     let len = if is_root {
         1
     } else {
@@ -19719,12 +19850,14 @@ fn backend_path_layout(backend_path: &str, remaining_path: &str) -> BackendPathL
             + backend_path.len()
             + (if needs_between_slash { 1 } else { 0 })
             + remaining_path.len()
+            - (if drops_remaining_leading_slash { 1 } else { 0 })
     };
 
     BackendPathLayout {
         is_root,
         needs_leading_slash,
         needs_between_slash,
+        drops_remaining_leading_slash,
         len,
     }
 }
@@ -19742,7 +19875,13 @@ fn push_backend_path(url: &mut String, backend_path: &str, remaining_path: &str)
     if layout.needs_between_slash {
         url.push('/');
     }
-    url.push_str(remaining_path);
+    if layout.drops_remaining_leading_slash {
+        // `remaining_path` starts with the ASCII `/`, so index 1 is a char
+        // boundary.
+        url.push_str(&remaining_path[1..]);
+    } else {
+        url.push_str(remaining_path);
+    }
 }
 
 /// The router offset does not identify a UTF-8 boundary in this path.
@@ -51188,7 +51327,7 @@ pub fn build_backend_url(
 /// Shared with the reqwest `Host` builders so the scheme that decides
 /// default-port omission in [`outbound_host_header_value`] is the same one
 /// the URL (and therefore hyper's `:authority`) was actually built with.
-fn backend_url_scheme_for_dispatch(proxy: &Proxy) -> &'static str {
+pub(crate) fn backend_url_scheme_for_dispatch(proxy: &Proxy) -> &'static str {
     match proxy.dispatch_kind {
         DispatchKind::HttpPool | DispatchKind::TcpRaw | DispatchKind::UdpRaw => "http",
         DispatchKind::HttpsPool | DispatchKind::TcpTls | DispatchKind::UdpDtls => "https",
@@ -82021,6 +82160,7 @@ mod tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             validated_country_mmdb_generation: None,
+            plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
         }
     }
