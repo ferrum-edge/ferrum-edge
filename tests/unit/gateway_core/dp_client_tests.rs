@@ -557,9 +557,11 @@ fn configsync_refusal_log_keeps_status_code_and_known_reason() {
             .contains("`kid`")
     );
     // Value-free refusals that are not authentication failures, as the CP
-    // sends them: stale verification trust at admission, stream ends, and
-    // an oversized initial snapshot.
-    use ferrum_edge::grpc::auth::{STALE_TRUST_ADMISSION_REFUSAL, StreamAuthEndReason};
+    // sends them on connect or Subscribe: stale verification trust at
+    // admission, the native admission checks that are not capacity budgets,
+    // and an oversized initial snapshot.
+    use ferrum_edge::grpc::admission::CpGrpcAdmissionRejection;
+    use ferrum_edge::grpc::auth::STALE_TRUST_ADMISSION_REFUSAL;
     use ferrum_edge::grpc::cp_server::CONFIGSYNC_MESSAGE_TOO_LARGE;
     let mut statuses = vec![
         tonic::Status::unavailable(STALE_TRUST_ADMISSION_REFUSAL),
@@ -567,18 +569,23 @@ fn configsync_refusal_log_keeps_status_code_and_known_reason() {
     ];
     statuses.extend(
         [
-            StreamAuthEndReason::Expired,
-            StreamAuthEndReason::VerificationKeyRemoved,
-            StreamAuthEndReason::ServerMaxLifetime,
-            StreamAuthEndReason::TrustStale,
-            StreamAuthEndReason::TransportClosed,
+            CpGrpcAdmissionRejection::NodeIdEmpty,
+            CpGrpcAdmissionRejection::NodeIdTooLong,
+            CpGrpcAdmissionRejection::NodeIdUnsafeCharacters,
+            CpGrpcAdmissionRejection::FirstRequestTimeout,
+            CpGrpcAdmissionRejection::FullConfigRateLimit,
         ]
-        .map(StreamAuthEndReason::status),
+        .map(CpGrpcAdmissionRejection::into_native_status),
     );
     for status in statuses {
         let expected = format!("code: {:?}, reason: {}", status.code(), status.message());
         assert_eq!(render_status(status), expected);
     }
+    assert_eq!(
+        render_status(CpGrpcAdmissionRejection::NodeIdTooLong.into_native_status()),
+        "code: InvalidArgument, reason: CP gRPC stream node_id exceeds the maximum length \
+         (FERRUM_XDS_MAX_NODE_ID_BYTES)"
+    );
     assert_eq!(
         render_status(tonic::Status::unavailable(STALE_TRUST_ADMISSION_REFUSAL)),
         "code: Unavailable, reason: This control plane cannot currently revalidate its \

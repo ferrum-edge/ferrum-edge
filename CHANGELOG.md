@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fragment: tonic's status text quotes the code's description, which
   diagnostic redaction withheld. The DP now logs
   `code: <gRPC code name>, reason: <reason>`, where the reason is the CP's
-  message when it is one of the CP's fixed, value-free refusals (for example
+  message when the DP recognises it as one of the CP's fixed, value-free
+  refusals (for example
   `Invalid token: authentication failed`), a fixed sentence for refusals that
   name values (an unserved namespace, a non-matching `ns` claim), and
   otherwise a class summary with the CP's message withheld. A run with no mode now reports `FERRUM_MODE is not set` instead of

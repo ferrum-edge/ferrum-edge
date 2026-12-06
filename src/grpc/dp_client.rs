@@ -1610,6 +1610,7 @@ pub fn render_configsync_connect_error(error: &anyhow::Error, cp_url: &str) -> S
 /// and `auth.rs`. A message that drifts from this list only falls back to the
 /// value-free class text in [`configsync_refusal_reason`].
 const CONFIGSYNC_VALUE_FREE_REFUSALS: &[&str] = {
+    use super::admission::CpGrpcAdmissionRejection as Admission;
     use super::cp_trust::TenantAuthRejectReason as Reject;
     &[
         Reject::MalformedHeader.as_status_message(),
@@ -1617,8 +1618,8 @@ const CONFIGSYNC_VALUE_FREE_REFUSALS: &[&str] = {
         Reject::TokenValidation.as_status_message(),
         Reject::NoAuthorizedNamespace.as_status_message(),
         "Missing authorization token",
+        // Admission refuses a credential removed since the token was minted.
         "Stream verification credential is no longer trusted",
-        "Stream authorization expired",
         "DP did not advertise a namespace",
         "DP did not advertise its effective FERRUM_REAL_IP_HEADER; upgrade or restart the DP with \
          the current CP/DP ownership contract",
@@ -1629,17 +1630,20 @@ const CONFIGSYNC_VALUE_FREE_REFUSALS: &[&str] = {
         "Invalid token: subject claim must not be empty",
         "Invalid token: expiry claim is malformed",
         "Invalid token: expiry is out of range",
-        // Stream admission and stream ends (StreamAuthEndReason::status).
+        // Stream admission while the CP cannot revalidate its trust source.
         super::auth::STALE_TRUST_ADMISSION_REFUSAL,
-        "This control plane cannot currently revalidate its verification trust source",
-        "Authenticated stream reached server maximum lifetime",
-        "Configuration stream transport closed",
-        // CP-side failures building the snapshot.
+        // Native admission checks that are not capacity budgets (those have
+        // their own log line): node_id validation, the first-request deadline
+        // and the GetFullConfig rate limit.
+        Admission::NodeIdEmpty.native_message(),
+        Admission::NodeIdTooLong.native_message(),
+        Admission::NodeIdUnsafeCharacters.native_message(),
+        Admission::FirstRequestTimeout.native_message(),
+        Admission::FullConfigRateLimit.native_message(),
+        // CP-side failures building the initial snapshot.
         super::cp_server::CONFIGSYNC_MESSAGE_TOO_LARGE,
         "Failed to prepare configuration snapshot",
         "Failed to serialize configuration",
-        "Failed to prepare ConfigSync recovery snapshot",
-        "Failed to serialize ConfigSync recovery snapshot",
         "System clock is before the Unix epoch",
     ]
 };
