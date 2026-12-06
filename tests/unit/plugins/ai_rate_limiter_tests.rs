@@ -10945,9 +10945,12 @@ fn a_fractional_redis_refusal_reports_whole_tokens_rounded_up() {
     assert_eq!(refused(0, 80, 0.6, 100, true), (80, 20));
     // An empty window reports no usage.
     assert_eq!(refused(0, 0, 0.5, 100, true), (0, 100));
-    // Negative counters floor at zero.
+    // Negative counters floor at zero only in the final usage: a negative
+    // previous count (read between a decrement and its compensating write)
+    // offsets a positive current count exactly as admission counts it.
     assert_eq!(refused(-7, 0, 0.5, 100, true), (0, 100));
     assert_eq!(refused(0, -3, 0.5, 100, true), (0, 100));
+    assert_eq!(refused(-20, 80, 0.5, 100, true), (70, 30));
     // An unconfirmed rollback keeps the admission-time usage (the refusal
     // body names the reservation separately) but advertises no capacity,
     // because the reservation may still be charged.
@@ -10957,8 +10960,20 @@ fn a_fractional_redis_refusal_reports_whole_tokens_rounded_up() {
     // exactly 2^53 - 7.
     let ceiling = 9_007_199_254_740_991_u64;
     assert_eq!(refused(0, 6, 0.0, ceiling, true), (6, ceiling - 6));
+    // Where `f64` makes admission stricter than integer arithmetic, the
+    // advertised remaining is what admission would actually accept: with a
+    // 2^53 + 5 ceiling, six current tokens and a previous share of 1.5,
+    // integer arithmetic says 2^53 - 3 fit, but admission (which rounds the
+    // ceiling down to 2^53 + 4 and the totals to even values) accepts only
+    // 2^53 - 4.
+    let ceiling = 9_007_199_254_740_997_u64;
+    let (usage, remaining) = refused(2, 6, 0.25, ceiling, true);
+    assert_eq!(usage, 8);
+    assert_eq!(remaining, 9_007_199_254_740_988);
+    // A Redis counter cannot grow past `i64::MAX`, so only one more token
+    // fits on top of `i64::MAX - 1` whatever the ceiling.
     assert_eq!(
         refused(0, i64::MAX - 1, 0.0, u64::MAX, true),
-        (i64::MAX as u64 - 1, u64::MAX - (i64::MAX as u64 - 1))
+        (i64::MAX as u64 - 1, 1)
     );
 }

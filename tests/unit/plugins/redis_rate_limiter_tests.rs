@@ -2287,12 +2287,12 @@ fn token_accounting_paths_share_the_one_weighted_formula() {
         source.contains("pub(crate) fn weighted_window_count("),
         "the weighted estimate must live in one shared helper"
     );
-    // Three ai_rate_limiter arms, the refused-reservation report's
-    // previous-window share, the ws_rate_limiting frame budget, and
-    // FixedWindow::weighted_count.
+    // Three ai_rate_limiter arms, the refused-reservation report (its
+    // previous-window share and its admission replay), the ws_rate_limiting
+    // frame budget, and FixedWindow::weighted_count.
     assert_eq!(
         source.matches("weighted_window_count(").count(),
-        7,
+        8,
         "every weighted caller must route through the shared helper"
     );
     assert!(
@@ -10523,24 +10523,29 @@ async fn a_refused_ai_reservation_reports_fractional_usage_rounded_up() {
 /// `f64` cannot hold (`2^53 + 5` rounds to `2^53 + 4`); deriving the usage
 /// from that rounded total would report 5 and advertise one token more than
 /// fits. The pre-charge counter is derived in integer arithmetic instead.
+/// With a previous-window share as well, the advertised remaining is what
+/// admission itself accepts: reserving exactly that amount right after the
+/// refusal is admitted (time only shrinks the previous share).
 #[tokio::test]
 async fn a_refused_reservation_counts_a_large_current_window_exactly() {
     use ferrum_edge::plugins::utils::rate_limit::{
         AiRateLimitOp, AiTokenRateAlgorithm, RateLimitAlgorithm, two_window_ttl_seconds,
     };
 
-    let ceiling = 9_007_199_254_740_991_u64;
     let server = spawn_keyspace_redis_server(KeyspaceServerOptions::default()).await;
     let client = Arc::new(keyspace_client(server.port));
     let window_seconds = 86_400;
-    let algorithm = AiTokenRateAlgorithm::new(ceiling, window_seconds);
+    let ttl = two_window_ttl_seconds(window_seconds);
 
+    let ceiling = 9_007_199_254_740_991_u64;
+    let algorithm = AiTokenRateAlgorithm::new(ceiling, window_seconds);
+    let mut checked_exact = false;
     for attempt in 0..3 {
         let key = format!("consumer:exact-current-{attempt}");
         let before = RedisRateLimitClient::window_progress(window_seconds);
         let current_key = client.make_slot_key(&key, &[&before.index.to_string()]);
         client
-            .incrby_with_expire(&current_key, 6, two_window_ttl_seconds(window_seconds))
+            .incrby_with_expire(&current_key, 6, ttl)
             .await
             .expect("seed the current window");
         let refused = algorithm
@@ -10557,6 +10562,51 @@ async fn a_refused_reservation_counts_a_large_current_window_exactly() {
             server.counter(&current_key),
             6,
             "the refusal is rolled back"
+        );
+        checked_exact = true;
+        break;
+    }
+    assert!(
+        checked_exact,
+        "the window index rolled over during every attempt"
+    );
+
+    let ceiling = 9_007_199_254_740_997_u64;
+    let algorithm = AiTokenRateAlgorithm::new(ceiling, window_seconds);
+    for attempt in 0..3 {
+        let key = format!("consumer:exact-advertised-{attempt}");
+        let before = RedisRateLimitClient::window_progress(window_seconds);
+        let previous_key =
+            client.make_slot_key(&key, &[&before.index.saturating_sub(1).to_string()]);
+        let current_key = client.make_slot_key(&key, &[&before.index.to_string()]);
+        client
+            .incrby_with_expire(&previous_key, 2, ttl)
+            .await
+            .expect("seed the previous window");
+        client
+            .incrby_with_expire(&current_key, 6, ttl)
+            .await
+            .expect("seed the current window");
+        let refused = algorithm
+            .check_redis(&client, &key, &AiRateLimitOp::Reserve { tokens: ceiling })
+            .await
+            .expect("the reservation reaches the fake keyspace");
+        let advertised = refused.remaining.expect("remaining is reported");
+        let admitted = algorithm
+            .check_redis(
+                &client,
+                &key,
+                &AiRateLimitOp::Reserve { tokens: advertised },
+            )
+            .await
+            .expect("the follow-up reaches the fake keyspace");
+        if RedisRateLimitClient::window_progress(window_seconds).index != before.index {
+            continue;
+        }
+        assert!(!refused.allowed);
+        assert!(
+            admitted.allowed,
+            "the advertised remaining {advertised} must be admissible"
         );
         let _ = server.shutdown.send(());
         return;
@@ -10623,8 +10673,15 @@ async fn a_refused_reservation_above_i64_max_reports_the_real_usage() {
             "usage {usage} must be the previous window's weighted share \
              ({lowest}..={highest}), not erased by the requested estimate"
         );
-        assert_eq!(refused.remaining, Some(limit - usage));
-        assert!(refused.remaining < Some(limit));
+        // Never above the integer capacity; `f64` admission can only make it
+        // smaller (here by less than the spacing near 1.8e19).
+        let remaining = refused.remaining.expect("remaining is reported");
+        assert!(
+            remaining <= limit - usage,
+            "{remaining} > {}",
+            limit - usage
+        );
+        assert!(remaining + tolerance >= limit - usage, "{remaining}");
         assert_eq!(
             server.counter(&current_key),
             0,

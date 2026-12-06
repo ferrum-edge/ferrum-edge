@@ -1973,11 +1973,18 @@ pub(crate) fn weighted_window_count(previous: i64, current: i64, elapsed_fractio
 /// derived in integer arithmetic from the counter Redis returned and the
 /// amount actually charged (the reservation saturated to `i64::MAX`), so
 /// neither a reservation above `i64::MAX` nor the `f64` rounding of a large
-/// post-charge total can erase or shift real usage. Only the previous window's
-/// decayed share is fractional; it is rounded UP so the `remaining` derived
-/// from it never advertises a token the budget could not admit (issue #7568).
-/// When the rollback of the refused reservation was not confirmed it may
-/// still be charged, so no remaining capacity is advertised.
+/// post-charge total can erase or shift real usage. The previous window's
+/// decayed share keeps its sign (a counter read between a decrement and its
+/// compensating write can be negative, and admission counts it as such) and
+/// is rounded UP; only the final usage is floored at zero (issue #7568).
+///
+/// The remaining capacity is the largest further reservation, up to
+/// `limit - usage`, that the same admission check ([`weighted_window_count`]
+/// against the ceiling, in `f64`) would accept at this snapshot, so it never
+/// advertises a token the budget could not admit, even where `f64` rounding
+/// makes the admission check stricter than integer arithmetic. When the rollback of the refused
+/// reservation was not confirmed it may still be charged, so no remaining
+/// capacity is advertised.
 fn refused_reservation_report(
     previous: i64,
     current_before: i64,
@@ -1985,17 +1992,42 @@ fn refused_reservation_report(
     limit: u64,
     rolled_back: bool,
 ) -> (u64, u64) {
-    let previous_share = weighted_window_count(previous, 0, elapsed_fraction)
-        .max(0.0)
-        .ceil() as u64;
-    let usage = u64::try_from((i128::from(previous_share) + i128::from(current_before)).max(0))
-        .unwrap_or(u64::MAX);
-    let remaining = if rolled_back {
-        limit.saturating_sub(usage)
-    } else {
-        0
+    let previous_share = weighted_window_count(previous, 0, elapsed_fraction).ceil() as i128;
+    let usage =
+        u64::try_from((previous_share + i128::from(current_before)).max(0)).unwrap_or(u64::MAX);
+    if !rolled_back {
+        return (usage, 0);
+    }
+    // Admission refuses when the weighted total exceeds the ceiling; that
+    // total only grows with the reservation, so the largest admissible
+    // reservation is found by bisection, capped at the integer capacity
+    // `limit - usage` (where `f64` rounding makes admission more lenient, the
+    // smaller integer bound is advertised).
+    let capacity = limit.saturating_sub(usage);
+    let admits = |reservation: u64| {
+        i64::try_from(reservation)
+            .ok()
+            .and_then(|reservation| current_before.checked_add(reservation))
+            .is_some_and(|current| {
+                weighted_window_count(previous, current, elapsed_fraction) <= limit as f64
+            })
     };
-    (usage, remaining)
+    if !admits(0) {
+        return (usage, 0);
+    }
+    if admits(capacity) {
+        return (usage, capacity);
+    }
+    let (mut fits, mut refused) = (0_u64, capacity);
+    while refused - fits > 1 {
+        let middle = fits + (refused - fits) / 2;
+        if admits(middle) {
+            fits = middle;
+        } else {
+            refused = middle;
+        }
+    }
+    (usage, fits)
 }
 
 /// `(usage, remaining)` a refused AI token reservation reports. Not a
