@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ferrum_edge::grpc::dp_client::{
     DpCpConnectionState, DpGrpcTlsConfig, GrpcJwtSecret, configsync_client_tls_config,
-    generate_dp_jwt, generate_dp_jwt_with_issuer, subscribe_admission_refusal,
+    generate_dp_jwt, generate_dp_jwt_with_issuer, render_configsync_connect_error,
+    subscribe_admission_refusal,
 };
 use serial_test::serial;
 
@@ -511,5 +512,212 @@ fn configsync_client_tls_selects_webpki_roots_only_without_a_pinned_ca() {
     assert!(
         rendered.contains("with_webpki_roots: false"),
         "a pinned CA must not be widened with public roots: {rendered}"
+    );
+}
+
+// ── ConfigSync connect-error rendering (issue #7575) ────────────────────────
+
+fn render_status(status: tonic::Status) -> String {
+    render_configsync_connect_error(&anyhow::Error::new(status), "http://cp-1.internal:50051")
+}
+
+#[test]
+fn configsync_refusal_log_keeps_status_code_and_known_reason() {
+    use ferrum_edge::grpc::cp_trust::TenantAuthRejectReason;
+    assert_eq!(
+        render_status(tonic::Status::unauthenticated(
+            "Invalid token: authentication failed"
+        )),
+        "code: Unauthenticated, reason: Invalid token: authentication failed"
+    );
+    // The trust-bundle verifier's actionable refusals, as the CP sends them.
+    for (status, reason) in [
+        (
+            tonic::Status::unauthenticated(
+                TenantAuthRejectReason::MissingKeyId.as_status_message(),
+            ),
+            TenantAuthRejectReason::MissingKeyId.as_status_message(),
+        ),
+        (
+            tonic::Status::permission_denied(
+                TenantAuthRejectReason::NoAuthorizedNamespace.as_status_message(),
+            ),
+            TenantAuthRejectReason::NoAuthorizedNamespace.as_status_message(),
+        ),
+    ] {
+        let rendered = render_status(status);
+        assert!(
+            rendered.ends_with(&format!("reason: {reason}")),
+            "{rendered}"
+        );
+    }
+    assert!(
+        TenantAuthRejectReason::MissingKeyId
+            .as_status_message()
+            .contains("`kid`")
+    );
+    // Value-free refusals that are not authentication failures, as the CP
+    // sends them on Subscribe: stale verification trust at admission, the
+    // native node_id admission checks, and an oversized initial snapshot.
+    use ferrum_edge::grpc::admission::CpGrpcAdmissionRejection;
+    use ferrum_edge::grpc::auth::STALE_TRUST_ADMISSION_REFUSAL;
+    use ferrum_edge::grpc::cp_server::CONFIGSYNC_MESSAGE_TOO_LARGE;
+    let mut statuses = vec![
+        tonic::Status::unavailable(STALE_TRUST_ADMISSION_REFUSAL),
+        tonic::Status::resource_exhausted(CONFIGSYNC_MESSAGE_TOO_LARGE),
+    ];
+    statuses.extend(
+        [
+            CpGrpcAdmissionRejection::NodeIdEmpty,
+            CpGrpcAdmissionRejection::NodeIdTooLong,
+            CpGrpcAdmissionRejection::NodeIdUnsafeCharacters,
+        ]
+        .map(CpGrpcAdmissionRejection::into_native_status),
+    );
+    for status in statuses {
+        let expected = format!("code: {:?}, reason: {}", status.code(), status.message());
+        assert_eq!(render_status(status), expected);
+    }
+    assert_eq!(
+        render_status(CpGrpcAdmissionRejection::NodeIdTooLong.into_native_status()),
+        "code: InvalidArgument, reason: CP gRPC stream node_id exceeds the maximum length \
+         (FERRUM_XDS_MAX_NODE_ID_BYTES)"
+    );
+    assert_eq!(
+        render_status(tonic::Status::unavailable(STALE_TRUST_ADMISSION_REFUSAL)),
+        "code: Unavailable, reason: This control plane cannot currently revalidate its \
+         verification trust source and is not admitting new configuration streams"
+    );
+}
+
+#[test]
+fn configsync_ns_claim_refusal_log_omits_cp_settings() {
+    // The CP's wire messages name its FERRUM_CP_REQUIRE_NAMESPACE_CLAIM
+    // setting or its scope shape; the DP logs one fixed sentence.
+    for message in [
+        "FERRUM_CP_REQUIRE_NAMESPACE_CLAIM=true on this CP: the JWT must include an `ns` claim \
+         listing the namespaces this DP may subscribe to",
+        "Multi-namespace CP scope requires the JWT to include an `ns` claim listing the \
+         namespaces this DP may subscribe to",
+    ] {
+        let rendered = render_status(tonic::Status::permission_denied(message));
+        assert_eq!(
+            rendered,
+            "code: PermissionDenied, reason: the CP requires the JWT to include an `ns` claim \
+             listing the namespaces this DP may subscribe to"
+        );
+        assert!(
+            !rendered.contains("FERRUM_CP_REQUIRE_NAMESPACE_CLAIM"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("Multi-namespace"), "{rendered}");
+    }
+}
+
+#[test]
+fn configsync_scope_refusal_log_withholds_every_namespace_name() {
+    // Single-namespace CPs quote the names; multi-namespace CPs list their
+    // served set unquoted. Neither may reach the DP log.
+    for message in [
+        "CP scope (single namespace \"ferrum-cp-ns\") does not include DP namespace \
+         \"dp-ns-other\". Add it to FERRUM_CP_NAMESPACES (or use `*` for cluster-wide).",
+        "CP scope (2 namespaces: [tenant-alpha, tenant-beta]) does not include DP namespace \
+         \"dp-ns-other\". Add it to FERRUM_CP_NAMESPACES (or use `*` for cluster-wide).",
+    ] {
+        let rendered = render_status(tonic::Status::failed_precondition(message));
+        assert!(
+            rendered.starts_with("code: FailedPrecondition, reason: the CP's scope"),
+            "{rendered}"
+        );
+        for name in ["ferrum-cp-ns", "tenant-alpha", "tenant-beta", "dp-ns-other"] {
+            assert!(!rendered.contains(name), "{name} leaked: {rendered}");
+        }
+    }
+    let claim = render_status(tonic::Status::permission_denied(
+        "JWT `ns` claim does not authorise namespace \"dp-ns-other\"; the bearer can only \
+         subscribe to the namespaces listed in its token",
+    ));
+    assert_eq!(
+        claim,
+        "code: PermissionDenied, reason: the JWT `ns` claim does not authorise this DP's \
+         FERRUM_NAMESPACE"
+    );
+}
+
+#[test]
+fn configsync_unknown_refusal_message_is_withheld() {
+    // Arbitrary peer or intermediary text: only the code survives, plus a
+    // fixed class sentence.
+    for (status, class) in [
+        (
+            tonic::Status::unauthenticated("token rejected by cp-1.internal:50051 for tenant-x"),
+            "the CP rejected this DP's credential",
+        ),
+        (
+            tonic::Status::permission_denied("denied: tenant-x on cp-1.internal:50051"),
+            "the CP did not authorise",
+        ),
+        (
+            tonic::Status::unavailable("upstream cp-1.internal:50051 tenant-x unreachable"),
+            "CP message withheld",
+        ),
+    ] {
+        let rendered = render_status(status);
+        assert!(rendered.contains(class), "{rendered}");
+        assert!(
+            !rendered.contains("cp-1.internal") && !rendered.contains("tenant-x"),
+            "{rendered}"
+        );
+    }
+}
+
+#[test]
+fn configsync_refusal_log_never_renders_status_metadata() {
+    let mut status = tonic::Status::permission_denied("Presented credential is not authorised");
+    status.metadata_mut().insert(
+        "x-leak",
+        tonic::metadata::MetadataValue::from_static("UNREGISTERED_METADATA_5591"),
+    );
+    let rendered = render_status(status);
+    assert!(
+        rendered.starts_with("code: PermissionDenied, reason: "),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("UNREGISTERED_METADATA_5591"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn configsync_transport_error_log_keeps_its_previous_rendering() {
+    // Non-status errors render as before: the outer error only, through the
+    // startup sanitizer, so inner transport causes stay out of the log.
+    let cp_url = "http://user:UNREGISTERED_PASS@cp.internal:50051";
+    let error = anyhow::anyhow!("transport error: failed to connect to {cp_url}")
+        .context("ConfigSync connect failed");
+    let rendered = render_configsync_connect_error(&error, cp_url);
+    assert_eq!(rendered, "ConfigSync connect failed");
+}
+
+#[test]
+fn configsync_real_ip_header_mismatch_log_withholds_both_header_names() {
+    // The CP's FailedPrecondition names the DP's advertised header and its own
+    // expected header (cp_server.rs); the DP logs a fixed sentence instead.
+    let status = tonic::Status::failed_precondition(format!(
+        "DP effective FERRUM_REAL_IP_HEADER ({:?}) does not match the CP cluster ownership \
+         contract ({:?}); configure the same value on every CP and DP",
+        Some("X-Dp-Tenant-Header"),
+        Some("X-Cp-Secret-Header"),
+    ));
+    let rendered = render_status(status);
+    assert_eq!(
+        rendered,
+        "code: FailedPrecondition, reason: this DP's FERRUM_REAL_IP_HEADER does not match the CP \
+         cluster ownership contract; configure the same value on every CP and DP"
+    );
+    assert!(
+        !rendered.contains("X-Dp-Tenant-Header") && !rendered.contains("X-Cp-Secret-Header"),
+        "{rendered}"
     );
 }

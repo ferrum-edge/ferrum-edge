@@ -1336,7 +1336,7 @@ pub async fn start_dp_client_with_stream_timings(
                         backoff.current_cp_index + 1,
                         cp_count,
                         sanitize_startup_cause(format!("{cp_url:?}"), &[]),
-                        sanitize_startup_cause(&e, &[cp_url.as_str()])
+                        render_configsync_connect_error(&e, cp_url.as_str())
                     );
                     // A failed connect/subscribe attempt is the authority-loss
                     // signal the bound latches on.
@@ -1578,6 +1578,128 @@ pub fn subscribe_admission_refusal(error: &anyhow::Error) -> Option<&tonic::Stat
             && status.message().contains("(FERRUM_XDS_MAX_")
             && status.message().ends_with(')')
     })
+}
+
+/// Render a failed ConfigSync connect/subscribe for the DP log (issue #7575).
+///
+/// When the CP answered with a gRPC status, the DP log is often the only place
+/// the DP operator can learn why it was refused (a wrong secret or `kid`, an
+/// unserved namespace, a missing claim). `tonic::Status`'s own `Display`
+/// quotes the code's description, so the diagnostic sanitizer withheld the
+/// code along with everything else. A status is therefore rendered as its code
+/// name (`Unauthenticated`, `FailedPrecondition`, ...), a fixed enum label,
+/// plus [`configsync_refusal_reason`], a closed, value-free reason. The CP's
+/// message text itself is never logged: it can name configured values (for
+/// example a multi-namespace CP lists its served namespaces unquoted), and a
+/// peer or intermediary can put anything in it. Status metadata and details
+/// are never rendered. Any other error keeps its previous rendering.
+pub fn render_configsync_connect_error(error: &anyhow::Error, cp_url: &str) -> String {
+    match error.downcast_ref::<tonic::Status>() {
+        Some(status) => format!(
+            "code: {:?}, reason: {}",
+            status.code(),
+            configsync_refusal_reason(status)
+        ),
+        None => sanitize_startup_cause(error, &[cp_url]),
+    }
+}
+
+/// Fixed CP refusal messages that carry no configured or request value, kept
+/// verbatim in the DP log. The trust-bundle verifier's messages come from
+/// its own enum; the rest mirror literal `Status` messages in `cp_server.rs`
+/// and `auth.rs`. A message that drifts from this list only falls back to the
+/// value-free class text in [`configsync_refusal_reason`].
+const CONFIGSYNC_VALUE_FREE_REFUSALS: &[&str] = {
+    use super::admission::CpGrpcAdmissionRejection as Admission;
+    use super::cp_trust::TenantAuthRejectReason as Reject;
+    &[
+        Reject::MalformedHeader.as_status_message(),
+        Reject::MissingKeyId.as_status_message(),
+        Reject::TokenValidation.as_status_message(),
+        Reject::NoAuthorizedNamespace.as_status_message(),
+        "Missing authorization token",
+        // Admission refuses a credential removed since the token was minted.
+        "Stream verification credential is no longer trusted",
+        "DP did not advertise a namespace",
+        "DP did not advertise its effective FERRUM_REAL_IP_HEADER; upgrade or restart the DP with \
+         the current CP/DP ownership contract",
+        "Subscribe node_id must match the authenticated JWT subject",
+        "Invalid token: required subject claim is missing",
+        "Invalid token: subject claim must be a string",
+        "Invalid token: subject claim must not be empty",
+        "Invalid token: expiry claim is malformed",
+        "Invalid token: expiry is out of range",
+        // Stream admission while the CP cannot revalidate its trust source.
+        super::auth::STALE_TRUST_ADMISSION_REFUSAL,
+        // Native node_id admission checks on Subscribe (the capacity budgets
+        // have their own log line).
+        Admission::NodeIdEmpty.native_message(),
+        Admission::NodeIdTooLong.native_message(),
+        Admission::NodeIdUnsafeCharacters.native_message(),
+        // CP-side failures building the initial snapshot.
+        super::cp_server::CONFIGSYNC_MESSAGE_TOO_LARGE,
+        "Failed to prepare configuration snapshot",
+        "Failed to serialize configuration",
+        "System clock is before the Unix epoch",
+    ]
+};
+
+/// CP refusals for a JWT without an `ns` claim. The CP's wording names its
+/// scope shape or its `FERRUM_CP_REQUIRE_NAMESPACE_CLAIM` setting, so the DP
+/// logs one fixed sentence instead.
+const CONFIGSYNC_NS_CLAIM_REQUIRED: &[&str] = &[
+    "FERRUM_CP_REQUIRE_NAMESPACE_CLAIM=true on this CP: the JWT must include an `ns` claim \
+     listing the namespaces this DP may subscribe to",
+    "Multi-namespace CP scope requires the JWT to include an `ns` claim listing the namespaces \
+     this DP may subscribe to",
+];
+
+/// Closed, value-free reason for a CP status refusal, for the DP log.
+///
+/// Known fixed messages are kept verbatim. CP refusals that embed values
+/// (namespace names, the scope's namespace list, header names) are recognised
+/// by their fixed prefix and replaced by a fixed sentence. Anything else is
+/// summarised by its gRPC code with the message withheld.
+pub fn configsync_refusal_reason(status: &tonic::Status) -> &'static str {
+    let message = status.message();
+    if let Some(known) = CONFIGSYNC_VALUE_FREE_REFUSALS
+        .iter()
+        .find(|known| **known == message)
+    {
+        return known;
+    }
+    if CONFIGSYNC_NS_CLAIM_REQUIRED.contains(&message) {
+        return "the CP requires the JWT to include an `ns` claim listing the namespaces this DP \
+                may subscribe to";
+    }
+    if message.starts_with("CP scope (") && message.contains(") does not include DP namespace ") {
+        return "the CP's scope (FERRUM_CP_NAMESPACES, or its FERRUM_NAMESPACE) does not include \
+                this DP's FERRUM_NAMESPACE (namespace names withheld; the CP's rate-limited \
+                tenant subscription audit record may name the namespace)";
+    }
+    if message.starts_with("JWT `ns` claim does not authorise namespace ") {
+        return "the JWT `ns` claim does not authorise this DP's FERRUM_NAMESPACE";
+    }
+    if message.starts_with("Presented credential is not authorised for namespace ") {
+        return "the presented credential is not authorised for this DP's FERRUM_NAMESPACE";
+    }
+    if message.starts_with("DP effective FERRUM_REAL_IP_HEADER (") {
+        return "this DP's FERRUM_REAL_IP_HEADER does not match the CP cluster ownership \
+                contract; configure the same value on every CP and DP";
+    }
+    match status.code() {
+        tonic::Code::Unauthenticated => {
+            "the CP rejected this DP's credential (check FERRUM_CP_DP_GRPC_JWT_SECRET or the \
+             trust-bundle key and FERRUM_CP_DP_GRPC_JWT_KEY_ID; CP message withheld)"
+        }
+        tonic::Code::PermissionDenied => {
+            "the CP did not authorise this DP's credential for the request (CP message withheld)"
+        }
+        tonic::Code::FailedPrecondition => {
+            "the CP refused this DP's advertised settings (CP message withheld)"
+        }
+        _ => "CP message withheld",
+    }
 }
 
 /// Recognise the CP's ConfigSync build-mismatch refusal inside a Subscribe
@@ -3053,12 +3175,25 @@ async fn connect_and_subscribe_with_startup_ready_inner(
                                     // config delivery even though the gateway object
                                     // is unchanged — keep `received_config` in step
                                     // with the connection-state timestamp.
-                                    // Do NOT advance snapshot authority watermark:
-                                    // trust-only side-channels are not resource-config
-                                    // freshness. Trust equivalence state is updated
-                                    // above so later complete-payload comparisons
-                                    // cannot see a stale trust view.
+                                    // The trust side channel alone does not advance
+                                    // the snapshot authority watermark: it is not
+                                    // resource-config freshness. Trust equivalence
+                                    // state is updated above so later complete-payload
+                                    // comparisons cannot see a stale trust view.
                                     received_config = true;
+                                    // A non-empty resource body that rode along was
+                                    // still accepted as the new delta base, so it
+                                    // advances freshness exactly as in the
+                                    // trust-free branch below; otherwise an older
+                                    // cross-source snapshot stamped between the two
+                                    // could replace that base (issue #7571).
+                                    if resource_delta_advances_authority(true, was_empty) {
+                                        advance_authority_from_committed(
+                                            snapshot_authority,
+                                            cp_url,
+                                            committed_delta,
+                                        );
+                                    }
                                     info!("Gateway trust bundle update applied from CP");
                                     continue;
                                 }
@@ -4005,6 +4140,7 @@ mod tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             validated_country_mmdb_generation: None,
+            plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
         };
 
@@ -4053,6 +4189,7 @@ mod tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             validated_country_mmdb_generation: None,
+            plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
         };
 
@@ -4093,6 +4230,7 @@ mod tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             validated_country_mmdb_generation: None,
+            plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
         };
         assert_eq!(filter_config_to_namespace(&mut cfg, "production"), 0);

@@ -1647,20 +1647,22 @@ CustomPluginMigration {
 ### Running Migrations
 
 ```bash
-# Apply all pending migrations (core + plugin)
+# Apply all pending migrations (core + plugin); mode=rwc creates ferrum.db if missing
 FERRUM_MODE=migrate FERRUM_MIGRATE_ACTION=up \
-  FERRUM_DB_TYPE=sqlite FERRUM_DB_URL=sqlite://ferrum.db \
-  cargo run -- run
+  FERRUM_DB_TYPE=sqlite FERRUM_DB_URL="sqlite://ferrum.db?mode=rwc" \
+  cargo run --bin ferrum-edge -- run
 
 # Dry run — show what would be applied without making changes
+# (with this plain URL, status and dry run need an existing SQLite file;
+#  neither changes the schema or migration history)
 FERRUM_MODE=migrate FERRUM_MIGRATE_ACTION=up FERRUM_MIGRATE_DRY_RUN=true \
   FERRUM_DB_TYPE=sqlite FERRUM_DB_URL=sqlite://ferrum.db \
-  cargo run -- run
+  cargo run --bin ferrum-edge -- run
 
 # Check migration status (core + plugin)
 FERRUM_MODE=migrate FERRUM_MIGRATE_ACTION=status \
   FERRUM_DB_TYPE=sqlite FERRUM_DB_URL=sqlite://ferrum.db \
-  cargo run -- run
+  cargo run --bin ferrum-edge -- run
 ```
 
 Example output:

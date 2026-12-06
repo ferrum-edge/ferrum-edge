@@ -319,7 +319,20 @@ impl CpGrpcAdmissionRejection {
 
     /// Surface-neutral status for native ConfigSync and MeshSubscribe.
     pub fn into_native_status(self) -> tonic::Status {
-        let message = match self {
+        let message = self.native_message();
+        if self.is_capacity() {
+            tonic::Status::resource_exhausted(message)
+        } else if matches!(self, Self::FirstRequestTimeout) {
+            tonic::Status::deadline_exceeded(message)
+        } else {
+            tonic::Status::invalid_argument(message)
+        }
+    }
+
+    /// The fixed, value-free status message for this refusal: it names at
+    /// most the governing setting, never the node ID or a configured limit.
+    pub const fn native_message(self) -> &'static str {
+        match self {
             Self::TotalStreams => {
                 "CP gRPC total concurrent configuration stream limit exceeded \
                  (FERRUM_XDS_MAX_TOTAL_STREAMS)"
@@ -354,13 +367,6 @@ impl CpGrpcAdmissionRejection {
             Self::FullConfigRateLimit => {
                 "CP gRPC per-principal GetFullConfig request rate exceeded"
             }
-        };
-        if self.is_capacity() {
-            tonic::Status::resource_exhausted(message)
-        } else if matches!(self, Self::FirstRequestTimeout) {
-            tonic::Status::deadline_exceeded(message)
-        } else {
-            tonic::Status::invalid_argument(message)
         }
     }
 }
