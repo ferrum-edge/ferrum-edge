@@ -36882,40 +36882,29 @@ pub async fn run_authentication_phase_with_envelope(
     // pair is ambiguous: Ferrum's decoded map keeps the last occurrence while
     // many backends read the first. It is refused for the whole request, in
     // either auth mode, before any mechanism can authenticate it or supersede
-    // the refusal, with the owning plugin's own rejection. (A `;` sub-pair
-    // alias keeps its established contract: refused by its own plugin, hidden
-    // when another mechanism wins.)
-    if let Some(ambiguous_plugin) = auth_plugins.iter().find(|plugin| {
-        plugin.authentication_applies(ctx) && plugin.has_repeated_query_credential(ctx)
-    }) {
-        let deadline = ctx.grpc_deadline_at();
-        match crate::plugins::await_request_plugin_deadline_with_provenance(
-            deadline,
-            ambiguous_plugin.authenticate(ctx, consumer_index),
-        )
-        .await
-        .into_plugin_result(ctx)
-        {
-            reject @ PluginResult::Reject { .. } | reject @ PluginResult::RejectBinary { .. } => {
-                if let Some(reject) = plugin_result_into_reject_parts(reject) {
-                    crate::diagnostic_ref::note_rejecting_plugin(ctx, ambiguous_plugin.as_ref());
-                    let mut reject = (reject.status_code, reject.body, reject.headers);
-                    let mut rejection_challenges = AuthRejectionChallenges::default();
-                    rejection_challenges.collect(ambiguous_plugin, reject.0, &reject.2);
-                    rejection_challenges.apply(&mut reject, auth_plugins, ctx);
-                    attach_auth_rejection_set_cookie(ctx, &mut reject.2);
-                    return Some(adapt_auth_reject_for_openai_envelope(
-                        uses_openai_auth_error_envelope,
-                        reject.0,
-                        reject.1,
-                        reject.2,
-                        false,
-                    ));
-                }
-            }
-            // Extraction refuses a repeated name, so this is not reached; if
-            // it were, the ordinary chain below still decides the request.
-            PluginResult::Continue => {}
+    // the refusal, with the owning plugin's own rejection. Every configured
+    // auth plugin is consulted, including one an execution trigger skips,
+    // because its query names still reach the backend. (A `;` sub-pair alias
+    // keeps its established contract: refused by its own plugin, hidden when
+    // another mechanism wins.)
+    for auth_plugin in auth_plugins {
+        let Some(rejection) = auth_plugin.repeated_query_credential_rejection(ctx) else {
+            continue;
+        };
+        if let Some(reject) = plugin_result_into_reject_parts(rejection) {
+            crate::diagnostic_ref::note_rejecting_plugin(ctx, auth_plugin.as_ref());
+            let mut reject = (reject.status_code, reject.body, reject.headers);
+            let mut rejection_challenges = AuthRejectionChallenges::default();
+            rejection_challenges.collect(auth_plugin, reject.0, &reject.2);
+            rejection_challenges.apply(&mut reject, auth_plugins, ctx);
+            attach_auth_rejection_set_cookie(ctx, &mut reject.2);
+            return Some(adapt_auth_reject_for_openai_envelope(
+                uses_openai_auth_error_envelope,
+                reject.0,
+                reject.1,
+                reject.2,
+                false,
+            ));
         }
     }
 

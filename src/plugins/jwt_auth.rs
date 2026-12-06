@@ -452,15 +452,24 @@ auth_flow::impl_auth_plugin!(
         }
     }
 
-    fn has_repeated_query_credential(&self, ctx: &crate::plugins::RequestContext) -> bool {
-        matches!(
-            &self.token_lookup,
-            TokenLookup::Query(name)
-                if crate::plugins::utils::query::query_has_repeated_credential_param(
-                    ctx.raw_query_string(),
-                    name,
-                )
+    fn repeated_query_credential_rejection(
+        &self,
+        ctx: &crate::plugins::RequestContext,
+    ) -> Option<crate::plugins::PluginResult> {
+        let TokenLookup::Query(name) = &self.token_lookup else {
+            return None;
+        };
+        crate::plugins::utils::query::query_has_repeated_credential_param(
+            ctx.raw_query_string(),
+            name,
         )
+        .then(|| {
+            auth_flow::auth_rejection(
+                401,
+                AMBIGUOUS_QUERY_TOKEN_BODY.to_string(),
+                self.rejection_challenge(auth_flow::CredentialRejection::InvalidFormat),
+            )
+        })
     }
 
     fn request_headers_to_redact(&self) -> &[String] {

@@ -1340,6 +1340,72 @@ fn semicolon_sub_pair_names_with_raw_is_decoded_names_plus_raw_spellings() {
     assert_eq!(semicolon_sub_pair_names_with_raw(&segment).len(), 2049);
 }
 
+/// The streaming name comparison agrees with comparing against every
+/// allocated decoding (`query_name_decodings`), including invalid UTF-8,
+/// incomplete escapes, mixed-case hex, multi-byte characters, a raw `+` next
+/// to an escape, and a configured name that itself holds U+FFFD.
+#[test]
+fn query_name_matching_agrees_with_the_allocated_decodings() {
+    use ferrum_edge::plugins::utils::query::query_name_decodings;
+
+    let raws = [
+        "api_key",
+        "api%5Fkey",
+        "api%5fkey",
+        "api%5Fkey%",
+        "api%5",
+        "api%",
+        "%",
+        "%%",
+        "%+2",
+        "%2+",
+        "+",
+        "a+b",
+        "a%2Bb",
+        "a%20b",
+        "caf%C3%A9",
+        "caf%c3%a9",
+        "%FF",
+        "a%FFb",
+        "%C3",
+        "%EF%BF%BD",
+        "%zz",
+        "",
+    ];
+    let names = [
+        "api_key",
+        "api_key%",
+        "api%5",
+        "api%",
+        "%",
+        "%%",
+        "% 2",
+        "%2 ",
+        " ",
+        "+",
+        "a b",
+        "a+b",
+        "café",
+        "\u{FFFD}",
+        "a\u{FFFD}b",
+        "%zz",
+        "",
+    ];
+    for raw in raws {
+        for name in names {
+            let expected = raw == name
+                || query_name_decodings(raw)
+                    .iter()
+                    .any(|decoded| decoded == name);
+            assert_eq!(
+                query_name_matches(raw, name),
+                expected,
+                "raw {raw:?} vs name {name:?}"
+            );
+        }
+    }
+}
+
 /// The one shared name-equivalence predicate: raw spelling, percent
 /// decoding, or (with a raw `+`) form decoding — the outbound strip's rule.
 #[test]

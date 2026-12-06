@@ -1676,10 +1676,11 @@ impl Plugin for PluginInstanceWrapper {
     fn mark_query_credentials_for_redaction(&self, ctx: &mut RequestContext) {
         self.inner.mark_query_credentials_for_redaction(ctx);
     }
-    /// Consulted only for instances whose `authentication_applies` (which
-    /// honours the trigger) is true, so it needs no gate of its own.
-    fn has_repeated_query_credential(&self, ctx: &RequestContext) -> bool {
-        self.inner.has_repeated_query_credential(ctx)
+    /// Deliberately UNGATED, like redaction discovery: a skipped instance's
+    /// query credential names still reach the backend, so a repeated one is
+    /// refused for the whole request whatever the trigger decides.
+    fn repeated_query_credential_rejection(&self, ctx: &RequestContext) -> Option<PluginResult> {
+        self.inner.repeated_query_credential_rejection(ctx)
     }
     fn request_headers_to_redact(&self) -> &[String] {
         self.inner.request_headers_to_redact()

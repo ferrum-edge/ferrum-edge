@@ -3224,13 +3224,14 @@ query name occurs in more than one `&`-separated pair (matched by raw spelling
 or any percent/form decoding, so `?api_key=a&api%5Fkey=b` counts, and
 including a valueless `?api_key` or a repeat of the same value), it refuses it
 with `401` `{"error":"Ambiguous API key query parameter"}`, whichever
-occurrence holds a valid key. If the request also carries a key in another
-configured location, the multi-location refusal
-(`Ambiguous API key locations`) is reported instead.
+occurrence holds a valid key, and even if the request also carries a key in
+another configured location (the multi-location refusal,
+`Ambiguous API key locations`, applies only when each name appears once).
 
 The refusal is request-wide: in either `auth_mode`, the authentication
-phase refuses the request with this rejection before any mechanism runs, so
-no other plugin (a header key, a Bearer token, mTLS, or another query
+phase refuses the request with this rejection before any mechanism runs,
+including when the owning instance is skipped by its execution trigger
+(its query names still reach the backend), so no other plugin (a header key, a Bearer token, mTLS, or another query
 location whose name overlaps under decoding) can authenticate it or
 supersede the refusal. Every occurrence is still marked for policy
 redaction. A `;` sub-parameter alias keeps its own contract: it is refused by

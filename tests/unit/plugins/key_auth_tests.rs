@@ -1273,6 +1273,43 @@ async fn test_key_auth_array_retains_raw_utf8_and_semicolon_validation() {
     );
 }
 
+/// One instance with a header and a query location: a repeated query name is
+/// reported as the ambiguous query parameter even when the header location
+/// is populated too, so the client learns the repeat is the problem. A query
+/// name that appears once beside a populated header keeps the
+/// multi-location refusal.
+#[tokio::test]
+async fn test_key_auth_repeated_query_name_takes_precedence_over_multiple_locations() {
+    let plugin = KeyAuth::new(&json!({
+        "key_location": ["header:X-API-Key", "query:api_key"]
+    }))
+    .unwrap();
+    let index = ConsumerIndex::new(&[create_test_consumer()]);
+
+    for raw_query in [
+        "api_key=test-api-key&api_key=garbage",
+        "api_key=garbage&api%5Fkey=test-api-key",
+    ] {
+        let mut repeated = context_with_raw_query(raw_query);
+        repeated
+            .headers
+            .insert("x-api-key".to_string(), "test-api-key".to_string());
+        assert_reject_body(
+            plugin.authenticate(&mut repeated, &index).await,
+            AMBIGUOUS_QUERY_BODY,
+        );
+        assert!(repeated.identified_consumer.is_none(), "{raw_query}");
+    }
+
+    let mut once = context_with_raw_query("api_key=test-api-key&keep=1");
+    once.headers
+        .insert("x-api-key".to_string(), "test-api-key".to_string());
+    assert_reject_body(
+        plugin.authenticate(&mut once, &index).await,
+        r#"{"error":"Ambiguous API key locations"}"#,
+    );
+}
+
 #[tokio::test]
 async fn test_key_auth_repeated_locations_are_one_source_but_query_case_is_distinct() {
     let plugin = KeyAuth::new(&json!({

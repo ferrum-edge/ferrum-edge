@@ -122,6 +122,21 @@ async fn key_auth_decodes_and_strips_query_credentials_on_h1_h2_h3() {
         Some("16"),
         "a repeated H3 gRPC query key must use UNAUTHENTICATED framing"
     );
+    // `grpc-message` is percent-encoded on the wire (gRPC spec).
+    let grpc_message = grpc
+        .headers
+        .get("grpc-message")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            percent_encoding::percent_decode_str(value)
+                .decode_utf8_lossy()
+                .into_owned()
+        })
+        .unwrap_or_default();
+    assert!(
+        grpc_message.contains("Ambiguous API key query parameter"),
+        "a repeated H3 gRPC query key was refused for another reason: {grpc_message:?}"
+    );
 
     harness.shutdown();
 }

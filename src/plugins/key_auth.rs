@@ -224,9 +224,31 @@ impl KeyAuth {
         })
     }
 
+    /// Whether a configured `query:<name>` location occurs in more than one
+    /// `&`-separated pair of the raw query.
+    fn has_repeated_query_key(&self, ctx: &RequestContext) -> bool {
+        let raw_query = ctx.raw_query_string();
+        raw_query.is_some()
+            && self.locations.iter().any(|location| {
+                matches!(
+                    location,
+                    KeyLocation::Query { name, .. }
+                        if crate::plugins::utils::query::query_has_repeated_credential_param(
+                            raw_query, name,
+                        )
+                )
+            })
+    }
+
     /// Scan in configured order, but never let a valid key mask another
     /// configured source (including a blank or malformed credential).
     fn lookup_key<'a>(&'a self, ctx: &'a RequestContext) -> KeyLookup<'a> {
+        // A repeated query name is refused as such even when another
+        // configured location is also populated, so the client learns which
+        // credential to send once.
+        if self.has_repeated_query_key(ctx) {
+            return KeyLookup::InvalidFormat(AMBIGUOUS_QUERY_API_KEY_BODY);
+        }
         let mut found = None;
         for location in &self.locations {
             let candidate = location.lookup(ctx);
@@ -355,15 +377,15 @@ auth_flow::impl_auth_plugin!(
         }
     }
 
-    fn has_repeated_query_credential(&self, ctx: &crate::plugins::RequestContext) -> bool {
-        self.locations.iter().any(|location| {
-            matches!(
-                location,
-                KeyLocation::Query { name, .. }
-                    if crate::plugins::utils::query::query_has_repeated_credential_param(
-                        ctx.raw_query_string(),
-                        name,
-                    )
+    fn repeated_query_credential_rejection(
+        &self,
+        ctx: &crate::plugins::RequestContext,
+    ) -> Option<crate::plugins::PluginResult> {
+        self.has_repeated_query_key(ctx).then(|| {
+            auth_flow::auth_rejection(
+                401,
+                AMBIGUOUS_QUERY_API_KEY_BODY.to_string(),
+                self.rejection_challenge(CredentialRejection::InvalidFormat),
             )
         })
     }

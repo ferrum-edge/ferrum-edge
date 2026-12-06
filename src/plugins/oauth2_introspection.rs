@@ -1761,11 +1761,18 @@ impl super::Plugin for Oauth2Introspection {
         }
     }
 
-    fn has_repeated_query_credential(&self, ctx: &RequestContext) -> bool {
-        self.providers.iter().any(|provider| {
-            crate::plugins::utils::token_extract::query_locations_are_repeated(
-                ctx,
-                &provider.token_locations,
+    fn repeated_query_credential_rejection(&self, ctx: &RequestContext) -> Option<PluginResult> {
+        crate::plugins::utils::token_extract::query_locations_are_repeated(
+            ctx,
+            self.providers
+                .iter()
+                .flat_map(|provider| provider.token_locations.iter()),
+        )
+        .then(|| {
+            reject_bearer(
+                401,
+                AMBIGUOUS_QUERY_TOKEN_BODY.to_string(),
+                "invalid_request",
             )
         })
     }
