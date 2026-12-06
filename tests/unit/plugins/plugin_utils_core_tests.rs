@@ -1524,6 +1524,11 @@ fn request_query_credential_scans_follow_the_current_raw_query() {
         assert!(!ctx.query_credential_is_repeated("keep"));
     }
     let cloned = ctx.clone();
+    assert_eq!(
+        ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(&cloned),
+        0,
+        "a clone carries no recorded scan"
+    );
     assert!(cloned.query_credential_is_repeated("api_key"));
     ctx.set_raw_query_string("api_key=a".to_string());
     assert!(!ctx.query_credential_is_repeated("api_key"));
@@ -1532,6 +1537,49 @@ fn request_query_credential_scans_follow_the_current_raw_query() {
     assert!(!ctx.query_credential_is_repeated("api_key"));
     assert!(note(&mut ctx, "api_key"));
     assert!(ctx.query_credential_is_ambiguous("api_key"));
+}
+
+/// A scan is keyed by the address of the name it scanned, so a name whose
+/// storage changes text in place (same address and length) must never reuse
+/// the verdict recorded for its old text: not through the public discovery
+/// helper (it never records), and not on a clone made after a recording.
+#[test]
+fn query_credential_scans_never_answer_for_changed_name_storage() {
+    use ferrum_edge::plugins::utils::token_extract::{
+        TokenLocation, mark_present_query_credential_locations,
+    };
+    let raw_query = "carrier=;xyz=1&tok=2";
+    let mut ctx = RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/r".to_string());
+    ctx.set_raw_query_string(raw_query.to_string());
+    ctx.materialize_query_params();
+
+    // Caller-owned location through the public helper.
+    let mut locations = vec![TokenLocation::QueryParam("tok".to_string())];
+    mark_present_query_credential_locations(&mut ctx, &locations);
+    assert_eq!(
+        ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(&ctx),
+        0,
+        "the public helper records nothing"
+    );
+    let TokenLocation::QueryParam(name) = &mut locations[0] else {
+        unreachable!()
+    };
+    let address = name.as_ptr();
+    name.replace_range(.., "xyz");
+    assert_eq!(name.as_ptr(), address, "same storage, new text");
+    assert!(
+        ctx.query_credential_is_ambiguous(name),
+        "xyz rides behind `;`"
+    );
+
+    // A recorded scan, then a clone, then the name's storage changes.
+    let mut owned = "tok".to_string();
+    assert!(
+        !ferrum_edge::_test_support::note_query_credential_ambiguity_for_test(&mut ctx, &owned)
+    );
+    let cloned = ctx.clone();
+    owned.replace_range(.., "xyz");
+    assert!(cloned.query_credential_is_ambiguous(&owned));
 }
 
 #[test]

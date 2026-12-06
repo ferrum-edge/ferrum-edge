@@ -1660,7 +1660,9 @@ confusion, never remove work:
   with its own `401` body before any mechanism runs, in either `auth_mode`,
   because its query names still reach the backend, where a first-wins reader
   could take a value Ferrum's last-wins map did not. The `WWW-Authenticate`
-  challenge then lists only the applicable instances' mechanisms (see
+  challenge then lists only the applicable instances' mechanisms, or the
+  generic `ferrum-edge` challenge when every auth instance is skipped or no
+  applicable one advertises a challenge (see
   [Repeated query credentials](plugins.md#key_auth)).
 - **Owned request-header sanitization** (`sanitize_owned_request_headers`):
   where `before_proxy` would have run, a skipped instance still removes the

@@ -2489,6 +2489,38 @@ impl<T: Clone + Default> Clone for LazyShared<T> {
     }
 }
 
+/// The authentication phase's memo of query credential ambiguity scans,
+/// keyed by the address and length of the configured name scanned (no copy
+/// of the name), valued `(semicolon_alias, repeated)`.
+///
+/// An address identifies its text only while the storage is alive and
+/// unchanged, so entries are recorded only by built-in plugins' redaction
+/// discovery while [`crate::proxy::run_authentication_phase_with_envelope`]
+/// runs: their names are owned by plugin configs that the dispatcher's
+/// `auth_plugins` slice holds and that are not mutated through `&self`. The
+/// dispatcher clears the memo when it starts and before it returns, a clone
+/// starts empty, and a name nothing recorded (a custom plugin's, or any read
+/// outside the phase) is always scanned fresh.
+#[derive(Debug, Default)]
+pub(crate) struct QueryCredentialScans {
+    recording: bool,
+    scans: HashMap<(usize, usize), (bool, bool)>,
+}
+
+impl QueryCredentialScans {
+    fn key(name: &str) -> (usize, usize) {
+        (name.as_ptr() as usize, name.len())
+    }
+}
+
+impl Clone for QueryCredentialScans {
+    /// A clone may outlive the plugins whose names keyed the entries, so it
+    /// starts empty and not recording.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// Context passed through the plugin pipeline for a single request.
 ///
 /// Headers and query parameters are lazily materialized to avoid per-request
@@ -2621,18 +2653,11 @@ pub struct RequestContext {
     /// after query-param materialization so security plugins can inspect raw
     /// duplicate pairs. Unmodified when no query mutation/strip applies.
     raw_query_string: Option<String>,
-    /// Query credential ambiguity scans of `raw_query_string` that the
-    /// authentication phase's redaction discovery ran, keyed by the address
-    /// and length of the plugin-config-owned name it scanned (no copy of the
-    /// name), valued `(semicolon_alias, repeated)`. Discovery runs for every
-    /// auth plugin before the dispatcher's repeated-credential check and any
-    /// extraction, and those later reads of the same configured name hit this
-    /// map in O(1) instead of rescanning; a name discovery did not scan (a
-    /// custom authenticator's) is always scanned fresh. A recorded name is
-    /// owned by a plugin config that the request holds, so its address cannot
-    /// be reused for different text while the entry exists. Lock-free;
-    /// cleared when the raw query changes and not carried into clones.
-    query_credential_scans: HashMap<(usize, usize), (bool, bool)>,
+    /// Query credential ambiguity scans that built-in redaction discovery ran
+    /// during the current authentication phase; see
+    /// [`QueryCredentialScans`]. Lock-free, cleared when the raw query
+    /// changes, and never carried into a clone.
+    query_credential_scans: QueryCredentialScans,
     /// Backend-bound query after `request_transformer` ordered mutations.
     /// `None` means "use [`Self::raw_query_string`] unchanged" (ordinary
     /// no-transform hot path). `Some("")` is an explicit empty outbound query
@@ -4909,7 +4934,7 @@ impl RequestContext {
             headers_materialized: false,
             request_header_passthrough: None,
             raw_query_string: None,
-            query_credential_scans: HashMap::new(),
+            query_credential_scans: QueryCredentialScans::default(),
             outbound_query_string: None,
             replay_request_body_empty_proven: false,
             query_params_materialized: false,
@@ -6611,10 +6636,9 @@ impl RequestContext {
             headers_materialized: true,
             request_header_passthrough: None,
             raw_query_string: self.raw_query_string.clone(),
-            // Not carried: the scans are keyed by the address of a name owned
-            // by a plugin config, and this clone may outlive the request's
-            // plugin snapshot. Reads here rescan the carried raw query.
-            query_credential_scans: HashMap::new(),
+            // Never carried (see `QueryCredentialScans`); reads here rescan
+            // the carried raw query.
+            query_credential_scans: QueryCredentialScans::default(),
             outbound_query_string: self.outbound_query_string.clone(),
             replay_request_body_empty_proven: self.replay_request_body_empty_proven,
             // Carry the materialization state with the query strings. Leaving
@@ -8243,21 +8267,23 @@ impl RequestContext {
         self.query_params.clear();
         self.query_params_materialized = false;
         self.outbound_query_string = None;
-        self.query_credential_scans.clear();
+        self.query_credential_scans.scans.clear();
         self.raw_query_string = (!qs.is_empty()).then_some(qs);
     }
 
     /// The `(semicolon_alias, repeated)` scan of the raw query for one
-    /// configured query credential name: discovery's recorded scan of this
-    /// exact configured name when there is one, otherwise a fresh scan. Free
-    /// when the request has no query.
+    /// configured query credential name: the scan built-in discovery recorded
+    /// for this exact configured name during the current authentication
+    /// phase when there is one, otherwise a fresh scan. Free when the request
+    /// has no query.
     fn query_credential_scan(&self, name: &str) -> (bool, bool) {
         let Some(raw_query) = self.raw_query_string.as_deref() else {
             return (false, false);
         };
         if let Some(scan) = self
             .query_credential_scans
-            .get(&(name.as_ptr() as usize, name.len()))
+            .scans
+            .get(&QueryCredentialScans::key(name))
         {
             return *scan;
         }
@@ -8267,27 +8293,50 @@ impl RequestContext {
         )
     }
 
-    /// Scan the raw query for one configured query credential name, record
-    /// the scan for later reads of the same configured name, and return
-    /// whether it is ambiguous (as [`Self::query_credential_is_ambiguous`]).
-    /// Built-in authentication plugins call this from redaction discovery
-    /// with a name owned by their plugin config, which outlives the request,
-    /// so the name's address identifies it without copying it. Free when the
-    /// request has no query.
+    /// Scan the raw query for one configured query credential name and
+    /// return whether it is ambiguous (as
+    /// [`Self::query_credential_is_ambiguous`]). While the dispatcher runs a
+    /// built-in plugin's redaction discovery the scan is also recorded for
+    /// the rest of that authentication phase; any other caller only scans.
+    /// Free when the request has no query.
     pub(crate) fn note_query_credential_ambiguity(&mut self, name: &str) -> bool {
         if self.raw_query_string.is_none() {
             return false;
         }
-        let key = (name.as_ptr() as usize, name.len());
-        let (semicolon_alias, repeated) = match self.query_credential_scans.get(&key) {
-            Some(scan) => *scan,
-            None => {
-                let scan = self.query_credential_scan(name);
-                self.query_credential_scans.insert(key, scan);
-                scan
+        let (semicolon_alias, repeated) = if self.query_credential_scans.recording {
+            let key = QueryCredentialScans::key(name);
+            match self.query_credential_scans.scans.get(&key) {
+                Some(scan) => *scan,
+                None => {
+                    let scan = self.query_credential_scan(name);
+                    self.query_credential_scans.scans.insert(key, scan);
+                    scan
+                }
             }
+        } else {
+            self.query_credential_scan(name)
         };
         semicolon_alias || repeated
+    }
+
+    /// Start (or restart) the authentication phase's scan memo: forget every
+    /// recorded scan and stop recording.
+    pub(crate) fn reset_query_credential_scans(&mut self) {
+        self.query_credential_scans.recording = false;
+        self.query_credential_scans.scans.clear();
+    }
+
+    /// Record discovery scans only while `recording` is set. The dispatcher
+    /// sets it around a BUILT-IN plugin's redaction discovery only, whose
+    /// configured names live in the plugin config the dispatcher's
+    /// `auth_plugins` slice holds for the whole phase.
+    pub(crate) fn set_query_credential_scan_recording(&mut self, recording: bool) {
+        self.query_credential_scans.recording = recording;
+    }
+
+    /// How many scans are recorded (test support).
+    pub(crate) fn recorded_query_credential_scan_count(&self) -> usize {
+        self.query_credential_scans.scans.len()
     }
 
     /// Whether the configured query credential `name` is ambiguous in the raw

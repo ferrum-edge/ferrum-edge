@@ -1514,13 +1514,24 @@ pub mod _test_support {
         .await
     }
 
-    /// Record a query credential ambiguity scan as authentication-phase
-    /// redaction discovery does (crate-private in production).
+    /// Record a query credential ambiguity scan as a built-in plugin's
+    /// authentication-phase redaction discovery does (crate-private in
+    /// production). Leaves recording off afterwards.
     pub fn note_query_credential_ambiguity_for_test(
         ctx: &mut crate::plugins::RequestContext,
         name: &str,
     ) -> bool {
-        ctx.note_query_credential_ambiguity(name)
+        ctx.set_query_credential_scan_recording(true);
+        let ambiguous = ctx.note_query_credential_ambiguity(name);
+        ctx.set_query_credential_scan_recording(false);
+        ambiguous
+    }
+
+    /// How many query credential scans the context currently records.
+    pub fn recorded_query_credential_scan_count_for_test(
+        ctx: &crate::plugins::RequestContext,
+    ) -> usize {
+        ctx.recorded_query_credential_scan_count()
     }
 
     /// Report private compression ownership without exposing it through public

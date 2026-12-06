@@ -1151,6 +1151,111 @@ async fn a_custom_authenticator_still_sees_ambiguity_after_builtin_discovery() {
     }
 }
 
+/// A custom authentication plugin that marks its own (plugin-owned, mutable)
+/// query location through the public discovery helper, then changes the
+/// name's text in place (same storage, same length) before extracting it
+/// through the shared extractor.
+struct RenamingQueryAuth {
+    locations: std::sync::Mutex<Vec<ferrum_edge::plugins::utils::token_extract::TokenLocation>>,
+    seen_invalid_format: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl Plugin for RenamingQueryAuth {
+    fn name(&self) -> &str {
+        "renaming_query_auth"
+    }
+
+    fn is_auth_plugin(&self) -> bool {
+        true
+    }
+
+    fn mark_query_credentials_for_redaction(&self, ctx: &mut RequestContext) {
+        use ferrum_edge::plugins::utils::token_extract::{
+            TokenLocation, mark_present_query_credential_locations,
+        };
+        let mut locations = self.locations.lock().unwrap();
+        mark_present_query_credential_locations(ctx, &locations);
+        if let Some(TokenLocation::QueryParam(name)) = locations.first_mut() {
+            name.replace_range(.., "xyz");
+        }
+    }
+
+    async fn authenticate(
+        &self,
+        ctx: &mut RequestContext,
+        _consumer_index: &ConsumerIndex,
+    ) -> PluginResult {
+        use ferrum_edge::plugins::utils::auth_flow::ExtractedCredential;
+        use ferrum_edge::plugins::utils::token_extract::{
+            TokenLocationExtract, extract_from_location,
+        };
+        let locations = self.locations.lock().unwrap();
+        if matches!(
+            extract_from_location(&locations[0], ctx),
+            TokenLocationExtract::Credential(ExtractedCredential::InvalidFormat(_))
+        ) {
+            self.seen_invalid_format
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        PluginResult::Reject {
+            status_code: 401,
+            body: r#"{"error":"custom"}"#.to_string(),
+            headers: HashMap::new(),
+        }
+    }
+}
+
+/// A custom plugin's discovery records no scan, so its name changing text in
+/// place after discovery cannot reuse the old text's verdict: the shared
+/// extractor still refuses the `;` alias of the new text. The built-in scans
+/// recorded during the phase are forgotten when the dispatcher returns.
+#[tokio::test]
+async fn a_custom_name_changed_after_discovery_is_rescanned() {
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for mode in [
+        ferrum_edge::config::types::AuthMode::Single,
+        ferrum_edge::config::types::AuthMode::Multi,
+    ] {
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let custom: std::sync::Arc<dyn Plugin> = std::sync::Arc::new(RenamingQueryAuth {
+            locations: std::sync::Mutex::new(vec![
+                ferrum_edge::plugins::utils::token_extract::TokenLocation::QueryParam(
+                    "tok".to_string(),
+                ),
+            ]),
+            seen_invalid_format: seen.clone(),
+        });
+        let builtin: std::sync::Arc<dyn Plugin> = std::sync::Arc::new(
+            KeyAuth::new(&json!({"key_location": "query:other"}))
+                .expect("valid query key auth config"),
+        );
+        let auth_plugins = vec![custom, builtin];
+        let mut ctx = context_with_raw_query("carrier=;xyz=1&tok=2&other=3");
+        let label = format!("{mode:?}");
+        assert!(
+            ferrum_edge::proxy::run_authentication_phase(
+                mode,
+                &auth_plugins,
+                &mut ctx,
+                &consumer_index
+            )
+            .await
+            .is_some(),
+            "{label}"
+        );
+        assert!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            "{label}: the renamed location's `;` alias is refused"
+        );
+        assert_eq!(
+            ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(&ctx),
+            0,
+            "{label}: no scan outlives the authentication phase"
+        );
+    }
+}
+
 /// A single occurrence among other parameters, or a different name that
 /// merely shares a prefix, still authenticates.
 #[tokio::test]

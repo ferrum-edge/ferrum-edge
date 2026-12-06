@@ -36866,13 +36866,42 @@ pub async fn run_authentication_phase_with_envelope(
     consumer_index: &ConsumerIndex,
     uses_openai_auth_error_envelope: bool,
 ) -> Option<(u16, Bytes, HashMap<String, String>)> {
+    // The query credential scan memo is keyed by the address of names that
+    // `auth_plugins` owns, so it lives only while this call borrows them.
+    ctx.reset_query_credential_scans();
+    let outcome = run_authentication_phase_with_scan_memo(
+        auth_mode,
+        auth_plugins,
+        ctx,
+        consumer_index,
+        uses_openai_auth_error_envelope,
+    )
+    .await;
+    ctx.reset_query_credential_scans();
+    outcome
+}
+
+async fn run_authentication_phase_with_scan_memo(
+    auth_mode: AuthMode,
+    auth_plugins: &[Arc<dyn Plugin>],
+    ctx: &mut RequestContext,
+    consumer_index: &ConsumerIndex,
+    uses_openai_auth_error_envelope: bool,
+) -> Option<(u16, Bytes, HashMap<String, String>)> {
     // Mark every configured query credential location before multi-auth can
     // stop at the first successful mechanism. Presence is enough to redact:
     // an invalid token may coexist with a different successful credential and
-    // must not cross the OPA policy-service boundary.
+    // must not cross the OPA policy-service boundary. A built-in plugin's
+    // discovery also records its scans of its own configured names, which the
+    // repeated-credential check and extraction below reuse; a custom plugin's
+    // discovery records nothing, since its names may be temporary.
     for auth_plugin in auth_plugins {
+        ctx.set_query_credential_scan_recording(crate::plugins::is_builtin_plugin(
+            auth_plugin.as_ref(),
+        ));
         auth_plugin.mark_query_credentials_for_redaction(ctx);
     }
+    ctx.set_query_credential_scan_recording(false);
     let applicable_auth_plugin_count = auth_plugins
         .iter()
         .filter(|plugin| plugin.authentication_applies(ctx))
