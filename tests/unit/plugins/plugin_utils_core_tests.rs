@@ -1504,6 +1504,35 @@ fn query_locations_alias_check_spans_every_configured_query_location() {
     ));
 }
 
+/// The scans discovery records answer like the raw helpers, are reused by
+/// later reads (also on a clone), and are cleared when the raw query is
+/// replaced. Reads without a recorded scan compute it fresh.
+#[test]
+fn request_query_credential_scans_follow_the_current_raw_query() {
+    let mut ctx = RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/r".to_string());
+    assert!(!ctx.note_query_credential_ambiguity("api_key"));
+    assert!(!ctx.query_credential_is_ambiguous("api_key"));
+    ctx.set_raw_query_string("api_key=a&keep=1&api%5Fkey=b".to_string());
+    // Unrecorded reads scan fresh.
+    assert!(ctx.query_credential_is_repeated("api_key"));
+    assert!(ctx.note_query_credential_ambiguity("api_key"));
+    assert!(!ctx.note_query_credential_ambiguity("keep"));
+    for _ in 0..2 {
+        assert!(ctx.query_credential_is_repeated("api_key"));
+        assert!(ctx.query_credential_is_ambiguous("api_key"));
+        assert!(!ctx.query_credential_is_repeated("keep"));
+    }
+    let cloned = ctx.clone();
+    assert!(cloned.query_credential_is_repeated("api_key"));
+    ctx.set_raw_query_string("api_key=a".to_string());
+    assert!(!ctx.query_credential_is_repeated("api_key"));
+    assert!(!ctx.note_query_credential_ambiguity("api_key"));
+    ctx.set_raw_query_string("carrier=;api_key=a".to_string());
+    assert!(!ctx.query_credential_is_repeated("api_key"));
+    assert!(ctx.note_query_credential_ambiguity("api_key"));
+    assert!(ctx.query_credential_is_ambiguous("api_key"));
+}
+
 #[test]
 fn repeated_credential_param_matches_raw_and_decoded_names() {
     for raw_query in [
@@ -1511,6 +1540,10 @@ fn repeated_credential_param_matches_raw_and_decoded_names() {
         "access_token&access_token=b",
         "access_token=a&x=1&access%5Ftoken=b",
         "access%5Ftoken=a&access%5ftoken=b",
+        // An empty value beside another occurrence is still a repeat.
+        "access_token=&access_token=b",
+        "access_token=a&access_token=",
+        "access_token=&access_token=",
     ] {
         assert!(
             query_has_repeated_credential_param(Some(raw_query), "access_token"),

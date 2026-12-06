@@ -47,7 +47,6 @@ use crate::fips::backend::rand::{SecureRandom, SystemRandom};
 use super::utils::auth_flow::{self, AuthMechanism, ExtractedCredential, VerifyOutcome};
 use super::utils::header_extract::{ConfiguredHeaderLookup, lookup_configured_header};
 use super::utils::jwt_verifier::{audience_claim_is_acceptable, issuer_claim_is_single_string};
-use super::utils::query::query_credential_param_is_ambiguous;
 use super::utils::token_extract::{
     AMBIGUOUS_QUERY_TOKEN_BODY, STRIP_QUERY_PARAM_METADATA_PREFIX,
     bearer_credential_from_authorization_value,
@@ -259,7 +258,7 @@ impl JwtAuth {
                 // `&` pair between Ferrum's last-wins map and a first-wins
                 // backend, so both are refused rather than skipped (issue
                 // #6579, GHSA-c259-vchc-3vgr).
-                if query_credential_param_is_ambiguous(ctx.raw_query_string(), param_name) {
+                if ctx.query_credential_is_ambiguous(param_name) {
                     return ExtractedCredential::InvalidFormat(
                         AMBIGUOUS_QUERY_TOKEN_BODY.to_string(),
                     );
@@ -439,8 +438,8 @@ auth_flow::impl_auth_plugin!(
     /// mechanism authenticates the request (the same contract as `key_auth`).
     fn mark_query_credentials_for_redaction(&self, ctx: &mut crate::plugins::RequestContext) {
         if let TokenLookup::Query(name) = &self.token_lookup
-            && (ctx.query_params.contains_key(name)
-                || query_credential_param_is_ambiguous(ctx.raw_query_string(), name))
+            && (ctx.note_query_credential_ambiguity(name)
+                || ctx.query_params.contains_key(name))
         {
             crate::plugins::utils::token_extract::mark_query_credential_metadata(ctx, name);
             if self.hide_credentials
@@ -459,11 +458,7 @@ auth_flow::impl_auth_plugin!(
         let TokenLookup::Query(name) = &self.token_lookup else {
             return None;
         };
-        crate::plugins::utils::query::query_has_repeated_credential_param(
-            ctx.raw_query_string(),
-            name,
-        )
-        .then(|| {
+        ctx.query_credential_is_repeated(name).then(|| {
             auth_flow::auth_rejection(
                 401,
                 AMBIGUOUS_QUERY_TOKEN_BODY.to_string(),
@@ -522,7 +517,7 @@ auth_flow::impl_auth_plugin!(
             }
             TokenLookup::Query(name) => {
                 let sub_pair_alias =
-                    query_credential_param_is_ambiguous(ctx.raw_query_string(), name);
+                    ctx.query_credential_is_ambiguous(name);
                 if (ctx.query_params.remove(name.as_str()).is_some() || sub_pair_alias)
                     && let Some(metadata_key) = &self.strip_query_metadata_key
                 {

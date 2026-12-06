@@ -3231,7 +3231,8 @@ another configured location (the multi-location refusal,
 The refusal is request-wide: in either `auth_mode`, the authentication
 phase refuses the request with this rejection before any mechanism runs,
 including when the owning instance is skipped by its execution trigger
-(its query names still reach the backend), so no other plugin (a header key, a Bearer token, mTLS, or another query
+(its query names still reach the backend; the `WWW-Authenticate` challenge
+then lists only the applicable mechanisms), so no other plugin (a header key, a Bearer token, mTLS, or another query
 location whose name overlaps under decoding) can authenticate it or
 supersede the refusal. Every occurrence is still marked for policy
 redaction. A `;` sub-parameter alias keeps its own contract: it is refused by

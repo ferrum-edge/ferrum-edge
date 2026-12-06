@@ -2211,6 +2211,10 @@ impl super::Plugin for JwksAuth {
     }
 
     fn repeated_query_credential_rejection(&self, ctx: &RequestContext) -> Option<PluginResult> {
+        // Header-only providers have no query name to repeat.
+        if !self.has_custom_query_token_locations {
+            return None;
+        }
         crate::plugins::utils::token_extract::query_locations_are_repeated(
             ctx,
             self.providers

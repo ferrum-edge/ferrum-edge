@@ -38,7 +38,6 @@ use super::utils::auth_flow::{
     self, AuthMechanism, CredentialRejection, ExtractedCredential, VerifyOutcome,
 };
 use super::utils::header_extract::{ConfiguredUtf8HeaderLookup, lookup_configured_header_utf8};
-use super::utils::query::query_credential_param_is_ambiguous;
 use super::utils::token_extract::STRIP_QUERY_PARAM_METADATA_PREFIX;
 use super::{PluginResult, RequestContext};
 
@@ -131,7 +130,7 @@ impl KeyLocation {
                 // A `;` sub-parameter alias or a repeated `&` pair is read
                 // differently by Ferrum's last-wins map and by backends, so
                 // it is refused rather than resolved.
-                if query_credential_param_is_ambiguous(ctx.raw_query_string(), name) {
+                if ctx.query_credential_is_ambiguous(name) {
                     return KeyLookup::InvalidFormat(AMBIGUOUS_QUERY_API_KEY_BODY);
                 }
                 match ctx.query_params.get(name) {
@@ -227,15 +226,11 @@ impl KeyAuth {
     /// Whether a configured `query:<name>` location occurs in more than one
     /// `&`-separated pair of the raw query.
     fn has_repeated_query_key(&self, ctx: &RequestContext) -> bool {
-        let raw_query = ctx.raw_query_string();
-        raw_query.is_some()
+        ctx.raw_query_string().is_some()
             && self.locations.iter().any(|location| {
                 matches!(
                     location,
-                    KeyLocation::Query { name, .. }
-                        if crate::plugins::utils::query::query_has_repeated_credential_param(
-                            raw_query, name,
-                        )
+                    KeyLocation::Query { name, .. } if ctx.query_credential_is_repeated(name)
                 )
             })
     }
@@ -365,8 +360,8 @@ auth_flow::impl_auth_plugin!(
                 name,
                 strip_metadata_key,
             } = location
-                && (ctx.query_params.contains_key(name)
-                    || query_credential_param_is_ambiguous(ctx.raw_query_string(), name))
+                && (ctx.note_query_credential_ambiguity(name)
+                    || ctx.query_params.contains_key(name))
             {
                 crate::plugins::utils::token_extract::mark_query_credential_metadata(ctx, name);
                 if self.hide_credentials {
@@ -431,7 +426,7 @@ auth_flow::impl_auth_plugin!(
                     strip_metadata_key,
                 } => {
                     let sub_pair_alias =
-                        query_credential_param_is_ambiguous(ctx.raw_query_string(), name);
+                        ctx.query_credential_is_ambiguous(name);
                     if ctx.query_params.remove(name).is_some() || sub_pair_alias {
                         ctx.metadata
                             .insert(strip_metadata_key.clone(), "true".to_string());

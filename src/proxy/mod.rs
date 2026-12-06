@@ -36884,7 +36884,8 @@ pub async fn run_authentication_phase_with_envelope(
     // either auth mode, before any mechanism can authenticate it or supersede
     // the refusal, with the owning plugin's own rejection. Every configured
     // auth plugin is consulted, including one an execution trigger skips,
-    // because its query names still reach the backend. (A `;` sub-pair alias
+    // because its query names still reach the backend; such an owner's own
+    // challenge is left out, since its scheme does not apply here. (A `;` sub-pair alias
     // keeps its established contract: refused by its own plugin, hidden when
     // another mechanism wins.)
     for auth_plugin in auth_plugins {
@@ -36895,7 +36896,12 @@ pub async fn run_authentication_phase_with_envelope(
             crate::diagnostic_ref::note_rejecting_plugin(ctx, auth_plugin.as_ref());
             let mut reject = (reject.status_code, reject.body, reject.headers);
             let mut rejection_challenges = AuthRejectionChallenges::default();
-            rejection_challenges.collect(auth_plugin, reject.0, &reject.2);
+            // A trigger-skipped owner keeps the terminal body, but its scheme
+            // does not apply to this request, so the challenge comes only
+            // from the applicable mechanisms (or the generic fallback).
+            if auth_plugin.authentication_applies(ctx) {
+                rejection_challenges.collect(auth_plugin, reject.0, &reject.2);
+            }
             rejection_challenges.apply(&mut reject, auth_plugins, ctx);
             attach_auth_rejection_set_cookie(ctx, &mut reject.2);
             return Some(adapt_auth_reject_for_openai_envelope(

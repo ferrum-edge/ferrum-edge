@@ -4,7 +4,6 @@ use crate::plugins::RequestContext;
 use super::auth_attempt::AuthenticationAttempt;
 use super::auth_flow::ExtractedCredential;
 use super::header_extract::{ConfiguredHeaderLookup, lookup_configured_header};
-use super::query::{query_credential_param_is_ambiguous, query_has_repeated_credential_param};
 
 /// Metadata-key prefix marking a query parameter that carried the auth token and
 /// must be stripped from the URL forwarded upstream. It is shared by every auth
@@ -73,7 +72,7 @@ pub fn mark_provider_query_credential_locations(
         // outbound strip matches) is refused by extraction, so it is never a
         // token this provider accepted; mark it so it is hidden whichever
         // mechanism wins.
-        let ambiguous = query_credential_param_is_ambiguous(ctx.raw_query_string(), name);
+        let ambiguous = ctx.note_query_credential_ambiguity(name);
         if !ambiguous && !ctx.query_params.contains_key(name) {
             continue;
         }
@@ -102,16 +101,13 @@ pub fn query_locations_are_ambiguous<'a>(
     ctx: &RequestContext,
     token_locations: impl IntoIterator<Item = &'a TokenLocation>,
 ) -> bool {
-    let Some(raw_query) = ctx.raw_query_string() else {
-        return false;
-    };
-    token_locations.into_iter().any(|location| {
-        matches!(
-            location,
-            TokenLocation::QueryParam(name)
-                if query_credential_param_is_ambiguous(Some(raw_query), name)
-        )
-    })
+    ctx.raw_query_string().is_some()
+        && token_locations.into_iter().any(|location| {
+            matches!(
+                location,
+                TokenLocation::QueryParam(name) if ctx.query_credential_is_ambiguous(name)
+            )
+        })
 }
 
 /// Whether any configured query token location in `token_locations` occurs
@@ -121,16 +117,13 @@ pub fn query_locations_are_repeated<'a>(
     ctx: &RequestContext,
     token_locations: impl IntoIterator<Item = &'a TokenLocation>,
 ) -> bool {
-    let Some(raw_query) = ctx.raw_query_string() else {
-        return false;
-    };
-    token_locations.into_iter().any(|location| {
-        matches!(
-            location,
-            TokenLocation::QueryParam(name)
-                if query_has_repeated_credential_param(Some(raw_query), name)
-        )
-    })
+    ctx.raw_query_string().is_some()
+        && token_locations.into_iter().any(|location| {
+            matches!(
+                location,
+                TokenLocation::QueryParam(name) if ctx.query_credential_is_repeated(name)
+            )
+        })
 }
 
 #[derive(Clone)]
@@ -243,7 +236,7 @@ pub fn extract_from_location(
             }
         },
         TokenLocation::QueryParam(name) => {
-            if query_credential_param_is_ambiguous(ctx.raw_query_string(), name) {
+            if ctx.query_credential_is_ambiguous(name) {
                 return TokenLocationExtract::Credential(ExtractedCredential::InvalidFormat(
                     AMBIGUOUS_QUERY_TOKEN_BODY.to_string(),
                 ));
