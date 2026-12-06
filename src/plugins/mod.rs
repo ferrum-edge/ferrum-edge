@@ -2511,9 +2511,10 @@ pub(crate) struct QueryCredentialScans {
     /// The first recorded scan, held inline: a route with one configured
     /// query name (the common case) never allocates for the memo.
     first: Option<((usize, usize), QueryCredentialScan)>,
-    /// Every further distinct recorded scan; allocated only when a second
-    /// distinct name is recorded.
-    overflow: HashMap<(usize, usize), QueryCredentialScan>,
+    /// Every further distinct recorded scan. The map (and its hasher seed)
+    /// is created only when a second distinct name is recorded, so building
+    /// or cloning a context never constructs it.
+    overflow: Option<HashMap<(usize, usize), QueryCredentialScan>>,
 }
 
 /// One recorded scan and the plugin that owns the scanned name.
@@ -2533,10 +2534,8 @@ impl QueryCredentialScans {
         let key = Self::key(name);
         let scan = if *first_key == key {
             first
-        } else if self.overflow.is_empty() {
-            return None;
         } else {
-            self.overflow.get(&key)?
+            self.overflow.as_ref()?.get(&key)?
         };
         Some((scan.semicolon_alias, scan.repeated))
     }
@@ -2546,21 +2545,21 @@ impl QueryCredentialScans {
             None => self.first = Some((key, scan)),
             Some((first_key, first)) if *first_key == key => *first = scan,
             Some(_) => {
-                self.overflow.insert(key, scan);
+                self.overflow
+                    .get_or_insert_with(HashMap::new)
+                    .insert(key, scan);
             }
         }
     }
 
     fn len(&self) -> usize {
-        usize::from(self.first.is_some()) + self.overflow.len()
+        usize::from(self.first.is_some()) + self.overflow.as_ref().map_or(0, HashMap::len)
     }
 
     /// Forget every recorded scan, releasing any overflow storage.
     fn clear_entries(&mut self) {
         self.first = None;
-        if !self.overflow.is_empty() {
-            self.overflow = HashMap::new();
-        }
+        self.overflow = None;
     }
 }
 
