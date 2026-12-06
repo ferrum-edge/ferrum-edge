@@ -10636,6 +10636,14 @@ async fn a_floored_rollback_bounds_the_advertised_capacity() {
     for attempt in 0..3 {
         let key = format!("consumer:floored-rollback-{attempt}");
         let before = RedisRateLimitClient::window_progress(window_seconds);
+        // The refusal needs the previous window's share to exceed the five
+        // tokens the negative counter offsets; it decays at 10 tokens per
+        // second, so start outside the window's last five seconds.
+        let seconds_left = (1.0 - before.elapsed_fraction) * window_seconds as f64;
+        if seconds_left < 5.0 {
+            tokio::time::sleep(std::time::Duration::from_secs_f64(seconds_left + 0.1)).await;
+            continue;
+        }
         let previous_key =
             client.make_slot_key(&key, &[&before.index.saturating_sub(1).to_string()]);
         let current_key = client.make_slot_key(&key, &[&before.index.to_string()]);

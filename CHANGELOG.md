@@ -23,7 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unchanged in status and `Retry-After`; when the reservation causes the
   refusal, the body now names it and `x-ai-ratelimit-remaining` reports the
   budget actually left (`0` when a centralized rollback of the refused
-  reservation cannot be confirmed). The `400` still counts in
+  reservation cannot be confirmed). A compressed request whose decoded body
+  the limiter can first read only at the final request-body stage no longer
+  has its default window checked in `before_proxy`; at that stage it gets the
+  oversized check and then the check of the window it is actually charged to,
+  so an exhausted default window no longer refuses a call to a separately
+  budgeted model. The `400` still counts in
   `ferrum_rate_limit_exceeded_total`. See
   [docs/plugins/ai_rate_limiter.md](docs/plugins/ai_rate_limiter.md).
 

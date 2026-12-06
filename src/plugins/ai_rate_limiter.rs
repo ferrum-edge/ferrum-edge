@@ -1615,11 +1615,13 @@ impl AiRateLimiter {
     /// the default `charge_estimate` rejects a usage-less 2xx instead of
     /// treating the absent estimate as a free charge.
     ///
-    /// With `model_limits`, `before_proxy` could only check the default window
-    /// because the model was unknown. Now that the model is readable, a listed
-    /// model's request is attributed to its own budget window and checked
-    /// against it; nothing was reserved, so moving the window releases
-    /// nothing. A plaintext that still cannot be read is refused, since no
+    /// `before_proxy` consulted no budget for this request, because neither
+    /// the model nor the estimate was readable. Now a listed model's request
+    /// is attributed to its own budget window, an estimate that exceeds that
+    /// window's ceiling is refused with the non-retryable `400`, and only then
+    /// is the window checked (a body that turns out not to be an AI call is
+    /// checked against the default window, as in `before_proxy`). Nothing is
+    /// reserved. A plaintext that still cannot be read is refused, since no
     /// model budget can be established for it (`PR6847-SOL-2`).
     async fn classify_deferred_final_body(
         &self,
@@ -1653,16 +1655,18 @@ impl AiRateLimiter {
         } else {
             RequestClass::Uninspectable
         };
-        let (matched_model, estimate) = match class {
+        let (matched_model, estimate, ai_call) = match class {
             RequestClass::Ai {
                 budget_model,
                 estimate,
-            } => (Some(budget_model), estimate),
+            } => (Some(budget_model), estimate, true),
             RequestClass::Uninspectable if !self.model_limits.is_empty() => {
                 return self.reject_unknown_model(has_non_identity_content_encoding(headers));
             }
-            RequestClass::Uninspectable => (None, 0),
-            RequestClass::Deferred | RequestClass::NonAi => return PluginResult::Continue,
+            RequestClass::Uninspectable => (None, 0, true),
+            // Not an AI call after all; it still answers to the default
+            // window, exactly as a non-AI request does in `before_proxy`.
+            RequestClass::Deferred | RequestClass::NonAi => (None, 0, false),
         };
         let model_changed = matches!(
             &matched_model,
@@ -1682,21 +1686,23 @@ impl AiRateLimiter {
         // reserved for it (see above), but an estimate larger than the final
         // effective ceiling can never be admitted, so it gets the same
         // non-retryable `400` as an uncompressed call, before any budget is
-        // consulted (issue #7568).
+        // consulted (issue #7568). `before_proxy` consulted none for this
+        // request, so the final window's budget check happens only now.
         let limit = self.effective_limit(ctx);
         if let Err(rejection) = self.refuse_estimate_over_limit(estimate, limit) {
             return mark_limiter_refusal(ctx, rejection);
         }
-        if model_changed {
-            let key = self.budget_key(ctx);
-            if let Err(rejection) = self.admit(key, limit, 0).await {
-                return mark_limiter_refusal(ctx, rejection);
-            }
+        let key = self.budget_key(ctx);
+        match self.admit(key, limit, 0).await {
+            Ok(outcome) => self.store_metadata(ctx, &outcome),
+            Err(rejection) => return mark_limiter_refusal(ctx, rejection),
         }
-        ctx.metadata
-            .insert(self.keys.ai_request.clone(), "true".to_string());
-        ctx.metadata
-            .insert(self.keys.compressed_ai_request.clone(), "true".to_string());
+        if ai_call {
+            ctx.metadata
+                .insert(self.keys.ai_request.clone(), "true".to_string());
+            ctx.metadata
+                .insert(self.keys.compressed_ai_request.clone(), "true".to_string());
+        }
         PluginResult::Continue
     }
 
@@ -3615,9 +3621,9 @@ impl Plugin for AiRateLimiter {
         //    can therefore never turn the missing estimate into a free call.
         // With model budgets, a candidate whose model cannot be read cannot be
         // enforced against any single model window, so it is refused
-        // (`PR6847-SOL-2`). The deferred decode fallback is budget-checked on
-        // its default window here and attributed to its real model by the
-        // final request-body hook, before anything is reserved.
+        // (`PR6847-SOL-2`). The deferred decode fallback touches no budget
+        // here: the final request-body hook attributes it to its real model,
+        // applies the oversized check, and only then checks that window.
         if !self.model_limits.is_empty() && matches!(class, RequestClass::Uninspectable) {
             return self.reject_unknown_model(still_compressed);
         }
@@ -3627,6 +3633,20 @@ impl Plugin for AiRateLimiter {
         };
         if let Some(model) = budget_model {
             ctx.metadata.insert(self.keys.budget_model.clone(), model);
+        }
+        // The deferred decode fallback has no estimate and no model yet, so
+        // any budget answer here could only come from the wrong window or
+        // precede the oversized check: a `429` from the default window would
+        // pre-empt the non-retryable `400` for an estimate that can never fit,
+        // and a model-budgeted call would be refused on a window it is never
+        // charged to. Its whole budget decision is made by the final
+        // request-body hook, once the body is classified (issue #7568).
+        if matches!(class, RequestClass::Deferred) {
+            ctx.metadata.insert(
+                self.keys.deferred_compressed_classification.clone(),
+                "true".to_string(),
+            );
+            return PluginResult::Continue;
         }
         let reserved_tokens = match &class {
             RequestClass::Ai { estimate, .. } => *estimate,
@@ -3648,12 +3668,8 @@ impl Plugin for AiRateLimiter {
         //     `charge_estimate` path rejects a usage-less 2xx (no safe estimate).
         //   - Estimated AI: mark from the parsed body.
         match class {
-            RequestClass::Deferred => {
-                ctx.metadata.insert(
-                    self.keys.deferred_compressed_classification.clone(),
-                    "true".to_string(),
-                );
-            }
+            // Returned above, before any budget access.
+            RequestClass::Deferred => {}
             RequestClass::Uninspectable => {
                 ctx.metadata
                     .insert(self.keys.ai_request.clone(), "true".to_string());

@@ -10266,6 +10266,107 @@ async fn the_decoded_fallback_attributes_its_real_model() {
     );
 }
 
+/// Issue #7568: the decoded fallback consults no budget in `before_proxy`, so
+/// an exhausted DEFAULT window cannot answer a call that the final body
+/// attributes to another model: an oversized `o1` estimate still gets the
+/// non-retryable `400`, and a fitting `o1` call is admitted on its own empty
+/// window. A decoded call that stays on the default window, or a decoded body
+/// that is not an AI call, is still refused by the exhausted default window.
+#[tokio::test]
+async fn an_exhausted_default_window_does_not_preempt_the_decoded_fallback() {
+    let plugin = AiRateLimiter::new(
+        &json!({
+            "token_limit": 1_000,
+            "window_seconds": 60,
+            "limit_by": "ip",
+            "model_limits": {"o1": 100},
+            "expose_headers": true
+        }),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    let mut cheap = post_ctx_with_body(&chat_body("cheap"));
+    assert_continue(plugin.before_proxy(&mut cheap, &mut json_headers()).await);
+    assert_continue(
+        plugin
+            .on_response_body(
+                &mut cheap,
+                200,
+                &mut json_headers(),
+                &openai_response(900, 100),
+            )
+            .await,
+    );
+    let mut cheap_again = post_ctx_with_body(&chat_body("cheap"));
+    assert_reject(
+        plugin
+            .before_proxy(&mut cheap_again, &mut json_headers())
+            .await,
+        Some(429),
+    );
+
+    let deferred = || {
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        ctx.metadata.insert(
+            "compression:request_encoding".to_string(),
+            "gzip".to_string(),
+        );
+        ctx
+    };
+    let oversized = json!({
+        "model": "o1",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 500
+    })
+    .to_string();
+    let mut ctx = deferred();
+    let mut headers = json_headers();
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    match plugin
+        .on_final_request_body_with_context(&mut ctx, &headers, oversized.as_bytes())
+        .await
+    {
+        PluginResult::Reject {
+            status_code,
+            body,
+            headers,
+            ..
+        } => {
+            assert_eq!(status_code, 400);
+            assert!(body.contains("limit of 100 tokens"), "{body}");
+            assert!(!headers.contains_key("retry-after"));
+        }
+        other => panic!("an oversized decoded o1 call must be refused with 400, got {other:?}"),
+    }
+
+    let mut ctx = deferred();
+    let mut headers = json_headers();
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_continue(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, chat_body("o1").as_bytes())
+            .await,
+    );
+    assert_eq!(
+        scoped_meta(&ctx, "ai_ratelimit_budget_model").map(String::as_str),
+        Some("o1")
+    );
+    assert!(has_scoped_meta(&ctx, "ai_ratelimit_request"));
+
+    for body in [chat_body("cheap"), r#"{"hello":"world"}"#.to_string()] {
+        let mut ctx = deferred();
+        let mut headers = json_headers();
+        assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+        assert_reject(
+            plugin
+                .on_final_request_body_with_context(&mut ctx, &headers, body.as_bytes())
+                .await,
+            Some(429),
+        );
+    }
+}
+
 /// PR6847-SOL-3 (round 2): a transform that rewrites an admitted call into a
 /// body the gateway cannot parse may now name any model, so it is refused —
 /// and the gateway rejection releases the admitted reservation.
