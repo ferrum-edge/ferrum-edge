@@ -1543,12 +1543,22 @@ fn request_query_credential_scans_follow_the_current_raw_query() {
         "a header-only built-in records nothing"
     );
     discover(&mut ctx, &api_key);
+    assert_eq!(recorded_scans(&ctx), 1, "the first scan is held inline");
+    discover(&mut ctx, &api_key);
+    assert_eq!(
+        recorded_scans(&ctx),
+        1,
+        "rediscovering the same name reuses it"
+    );
     discover(&mut ctx, &keep);
-    assert_eq!(recorded_scans(&ctx), 2);
+    let other = query_key_auth("other");
+    discover(&mut ctx, &other);
+    assert_eq!(recorded_scans(&ctx), 3, "further names overflow");
     for _ in 0..2 {
         assert!(ctx.query_credential_is_repeated("api_key"));
         assert!(ctx.query_credential_is_ambiguous("api_key"));
         assert!(!ctx.query_credential_is_repeated("keep"));
+        assert!(!ctx.query_credential_is_ambiguous("other"));
     }
     let cloned = ctx.clone();
     assert_eq!(

@@ -2508,7 +2508,12 @@ impl<T: Clone + Default> Clone for LazyShared<T> {
 pub(crate) struct QueryCredentialScans {
     /// The built-in plugin whose discovery is running, while recording.
     recording: Option<Arc<dyn Plugin>>,
-    scans: HashMap<(usize, usize), QueryCredentialScan>,
+    /// The first recorded scan, held inline: a route with one configured
+    /// query name (the common case) never allocates for the memo.
+    first: Option<((usize, usize), QueryCredentialScan)>,
+    /// Every further distinct recorded scan; allocated only when a second
+    /// distinct name is recorded.
+    overflow: HashMap<(usize, usize), QueryCredentialScan>,
 }
 
 /// One recorded scan and the plugin that owns the scanned name.
@@ -2524,12 +2529,38 @@ impl QueryCredentialScans {
     }
 
     fn scan(&self, name: &str) -> Option<(bool, bool)> {
-        if self.scans.is_empty() {
+        let (first_key, first) = self.first.as_ref()?;
+        let key = Self::key(name);
+        let scan = if *first_key == key {
+            first
+        } else if self.overflow.is_empty() {
             return None;
+        } else {
+            self.overflow.get(&key)?
+        };
+        Some((scan.semicolon_alias, scan.repeated))
+    }
+
+    fn insert(&mut self, key: (usize, usize), scan: QueryCredentialScan) {
+        match &mut self.first {
+            None => self.first = Some((key, scan)),
+            Some((first_key, first)) if *first_key == key => *first = scan,
+            Some(_) => {
+                self.overflow.insert(key, scan);
+            }
         }
-        self.scans
-            .get(&Self::key(name))
-            .map(|scan| (scan.semicolon_alias, scan.repeated))
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.overflow.len()
+    }
+
+    /// Forget every recorded scan, releasing any overflow storage.
+    fn clear_entries(&mut self) {
+        self.first = None;
+        if !self.overflow.is_empty() {
+            self.overflow = HashMap::new();
+        }
     }
 }
 
@@ -2545,7 +2576,7 @@ impl std::fmt::Debug for QueryCredentialScans {
         formatter
             .debug_struct("QueryCredentialScans")
             .field("recording", &self.recording.is_some())
-            .field("scans", &self.scans.len())
+            .field("scans", &self.len())
             .finish()
     }
 }
@@ -8296,7 +8327,7 @@ impl RequestContext {
         self.query_params.clear();
         self.query_params_materialized = false;
         self.outbound_query_string = None;
-        self.query_credential_scans.scans.clear();
+        self.query_credential_scans.clear_entries();
         self.raw_query_string = (!qs.is_empty()).then_some(qs);
     }
 
@@ -8332,14 +8363,13 @@ impl RequestContext {
             return semicolon_alias || repeated;
         }
         let (semicolon_alias, repeated) = self.query_credential_scan(name);
-        if let Some(owner) = &self.query_credential_scans.recording {
+        if let Some(owner) = self.query_credential_scans.recording.clone() {
             let scan = QueryCredentialScan {
                 semicolon_alias,
                 repeated,
-                _owner: Arc::clone(owner),
+                _owner: owner,
             };
             self.query_credential_scans
-                .scans
                 .insert(QueryCredentialScans::key(name), scan);
         }
         semicolon_alias || repeated
@@ -8349,7 +8379,7 @@ impl RequestContext {
     pub(crate) fn clear_query_credential_scans(&mut self) {
         let memo = &mut self.query_credential_scans;
         memo.recording = None;
-        memo.scans.clear();
+        memo.clear_entries();
     }
 
     /// Record discovery scans only while `owner` is set: the dispatcher sets
@@ -8363,7 +8393,7 @@ impl RequestContext {
     /// How many scans are recorded (test support).
     #[cfg(feature = "test-support")]
     pub(crate) fn recorded_query_credential_scan_count(&self) -> usize {
-        self.query_credential_scans.scans.len()
+        self.query_credential_scans.len()
     }
 
     /// Whether the configured query credential `name` is ambiguous in the raw
