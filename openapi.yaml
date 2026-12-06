@@ -12116,7 +12116,7 @@ components:
         backend_path:
           type: [string, "null"]
 
-          description: Optional path prefix prepended to forwarded requests
+          description: Optional path prefix prepended to forwarded requests. It is joined to the forwarded path with exactly one slash, so a trailing slash here and the forwarded path's leading slash collapse to one (/base/ + /x forwards /base/x); a fully stripped request forwards the prefix with its configured trailing slash kept (and a leading slash added if missing, so base/ forwards /base/).
         strip_listen_path:
           type: boolean
           default: true
