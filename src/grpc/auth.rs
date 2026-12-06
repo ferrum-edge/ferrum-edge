@@ -54,6 +54,11 @@ use super::cp_trust_health::TrustStaleWatch;
 /// default.
 pub const GRPC_JWT_LEEWAY_SECONDS: u64 = 60;
 
+/// Status message for a stream refused while the CP cannot revalidate its
+/// verification trust source. Value-free: the DP logs it verbatim.
+pub const STALE_TRUST_ADMISSION_REFUSAL: &str = "This control plane cannot currently revalidate \
+     its verification trust source and is not admitting new configuration streams";
+
 /// Default independent server-side ceiling for authenticated configuration
 /// streams. The operator may lower or raise it within the validated bounds,
 /// but cannot disable it.
@@ -412,10 +417,7 @@ impl VerifiedGrpcIdentity {
         // at once. The refusal deliberately names no path, no expiry, no
         // credential, and no configuration detail.
         if verifier.trust_status().admission_blocked() {
-            return Err(Status::unavailable(
-                "This control plane cannot currently revalidate its verification trust source \
-                 and is not admitting new configuration streams",
-            ));
+            return Err(Status::unavailable(STALE_TRUST_ADMISSION_REFUSAL));
         }
         let generation = verifier
             .active_generation_from_snapshot(snapshot, &self.credential)

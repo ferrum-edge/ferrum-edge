@@ -835,8 +835,9 @@ pub fn execute_version(args: &VersionArgs) {
 
 /// Operator-facing scope of what SIGHUP actually does (issue #4548).
 ///
-/// The target is resolved by `pgrep -x ferrum-edge` when `--pid` is omitted,
-/// which cannot distinguish a file-mode gateway from a database-mode one. The
+/// When `--pid` is omitted the target is resolved by process name (`/proc` on
+/// Linux, otherwise `pgrep -x ferrum-edge`), which cannot distinguish a
+/// file-mode gateway from a database-mode one. The
 /// signal is delivered either way, so the exit status stays `0`; this line says
 /// what the receiving process will do with it. Every mode now registers a
 /// hangup stream, so a SIGHUP to a non-reloading mode is a logged no-op rather
@@ -888,7 +889,7 @@ pub fn execute_reload(args: &ReloadArgs) -> Result<(), String> {
 ///
 /// Identity and liveness of the target are not probed first: `/proc` or
 /// `kill(pid, 0)` would be racy with PID reuse, and explicit `--pid` already
-/// bypasses `pgrep` auto-detection by contract. `kill(SIGHUP)` itself reports
+/// bypasses process-name auto-detection by contract. `kill(SIGHUP)` itself reports
 /// ESRCH / EPERM.
 #[cfg(unix)]
 fn unix_reload_pid_t(pid: u32) -> Result<libc::pid_t, String> {
@@ -1816,38 +1817,200 @@ pub fn select_gateway_pid(pids: Vec<u32>, self_pid: u32) -> Result<u32, String> 
     }
 }
 
-/// Attempt to find a running ferrum-edge process via `pgrep`.
+/// Exact process name a running gateway carries (`/proc/<pid>/comm`, and what
+/// `pgrep -x` matches). It fits the kernel's 15-byte `comm` limit, so the name
+/// is never truncated.
+const GATEWAY_PROCESS_NAME: &str = "ferrum-edge";
+
+/// Hint appended when auto-detection cannot run at all.
 ///
-/// `pgrep -x ferrum-edge` matches by exact process name. Because the `reload`
-/// subcommand is itself named `ferrum-edge`, pgrep returns the reload process's
-/// PID alongside any gateway PIDs. `select_gateway_pid` filters out the caller's
-/// own PID before the zero/one/many selection, so a single-gateway host no
-/// longer reports "Found 2 ferrum-edge processes" and a no-gateway host no
-/// longer SIGHUPs itself.
+/// The official images are distroless: the gateway is PID 1 and there is no
+/// `pgrep` (issue #7577).
+const RELOAD_PID_HINT: &str = "Pass the gateway PID with --pid. In the official container \
+image the gateway is PID 1 when it runs with its default entrypoint in its own PID namespace \
+with no init wrapper (no `docker run --init`, daemon `--init` default or Compose `init: true`; \
+no shared `--pid`, including `--pid=host`): `docker exec <container> ferrum-edge reload --pid 1`. \
+Or use `docker kill -s HUP <container>`.";
+
+/// Find the PIDs whose process name is exactly `ferrum-edge` by reading a
+/// procfs tree (`/proc` in production).
+///
+/// This is the native equivalent of `pgrep -x ferrum-edge`: every numeric
+/// entry of `proc_root` is a process, and its `comm` file holds the process
+/// name followed by a newline. Entries that vanish or cannot be read while
+/// scanning (a process exiting, or one another user's `hidepid` mount hides)
+/// are skipped, as `pgrep` skips them. A `proc_root` that cannot be listed,
+/// or whose listing fails part-way, is an error, so the caller can fall back
+/// to `pgrep`.
+///
+/// A process whose first argument (`/proc/<pid>/cmdline`) is a non-serving
+/// subcommand such as `health` is skipped too: in the official image the
+/// built-in `HEALTHCHECK` runs `ferrum-edge health` every 30 seconds, and a
+/// reload that overlapped it would otherwise report two gateways. So is a
+/// process that has already exited: a zombie keeps its `comm` but has an empty
+/// `cmdline`, and a process that disappears between the two reads has no
+/// `cmdline` at all (or fails the read with `ESRCH`). A `cmdline` that is
+/// inconclusive (unreadable for another reason, such as permissions, or not
+/// parseable by this build) leaves the process eligible by its name, as
+/// `pgrep -x` would: it is signalled if it is the only candidate, and makes
+/// the selection ambiguous otherwise.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn gateway_pids_from_procfs(proc_root: &std::path::Path) -> std::io::Result<Vec<u32>> {
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir(proc_root)? {
+        // A failure while enumerating the directory makes the scan incomplete:
+        // report it so the caller falls back to `pgrep` instead of deciding
+        // from a partial list.
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+            continue;
+        };
+        if comm.strip_suffix('\n').unwrap_or(&comm) != GATEWAY_PROCESS_NAME {
+            continue;
+        }
+        if procfs_cmdline_is_gateway_candidate(&std::fs::read(entry.path().join("cmdline"))) {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    Ok(pids)
+}
+
+/// Whether a `ferrum-edge` process whose `/proc/<pid>/cmdline` read returned
+/// `cmdline` may be the gateway (see [`gateway_pids_from_procfs`]).
+///
+/// An exited process is not: a zombie's `cmdline` is empty, a fresh open of a
+/// reaped process's file fails with `ENOENT`, and a read of a file opened
+/// before the process was reaped fails with `ESRCH`. Any other read error
+/// keeps the process. A readable command line is parsed with this binary's own
+/// [`Cli`] parser, exactly as the process parsed it at startup: only `run`
+/// serves, so another subcommand (`health`, `reload`, ...) or a request for
+/// help or the version (`--help`, `-h`, a short-flag cluster such as `-vh`,
+/// `--version`, no arguments) is not a gateway. A command line this parser
+/// rejects for another reason is not a gateway when its first argument names
+/// a known subcommand other than `run` (for example `health --port invalid`
+/// still printing its error); otherwise (for example a different build's
+/// `run` flags) the result is inconclusive and the process stays eligible by
+/// name.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn procfs_cmdline_is_gateway_candidate(cmdline: &std::io::Result<Vec<u8>>) -> bool {
+    use clap::CommandFactory;
+    use clap::error::ErrorKind;
+    let cmdline = match cmdline {
+        Ok(cmdline) if cmdline.is_empty() => return false,
+        Ok(cmdline) => cmdline,
+        Err(error) => return !process_has_exited(error),
+    };
+    // `cmdline` is NUL-terminated argv; drop the final terminator so it does
+    // not become an empty trailing argument.
+    let argv = cmdline
+        .strip_suffix(&[0])
+        .unwrap_or(cmdline)
+        .split(|byte| *byte == 0)
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect::<Vec<_>>();
+    match Cli::try_parse_from(&argv) {
+        Ok(cli) => matches!(cli.command, Some(Command::Run(_))),
+        Err(error) => {
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp
+                    | ErrorKind::DisplayVersion
+                    | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) {
+                return false;
+            }
+            // The subcommand is the first argument (`Cli` has no top-level
+            // options that take a value). A known non-serving subcommand never
+            // serves, whatever its options; `help` is clap's built-in one.
+            let subcommand = argv.get(1).map(String::as_str).unwrap_or_default();
+            let known_non_serving = subcommand == "help"
+                || Cli::command()
+                    .find_subcommand(subcommand)
+                    .is_some_and(|command| command.get_name() != "run");
+            !known_non_serving
+        }
+    }
+}
+
+fn process_has_exited(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return true;
+    }
+    false
+}
+
+/// Find a running ferrum-edge process to reload.
+///
+/// On Linux the process table is read from `/proc` directly, so detection
+/// works in the distroless release image, which ships no `pgrep`
+/// (issue #7577). Elsewhere, or if `/proc` cannot be listed, it runs
+/// `pgrep -x ferrum-edge`.
+///
+/// Both sources match by exact process name. The `/proc` scan normally skips
+/// this `reload` process by its command line, but `pgrep` (and a scan entry
+/// whose command line is inconclusive) can still return it, so
+/// `select_gateway_pid` filters out the caller's own PID before the
+/// zero/one/many selection on either path: a single-gateway host does not
+/// report "Found 2 ferrum-edge processes" and a no-gateway host does not
+/// SIGHUP itself.
 #[cfg(unix)]
 fn find_gateway_pid() -> Result<u32, String> {
-    let output = std::process::Command::new("pgrep")
-        .args(["-x", "ferrum-edge"])
-        .output()
-        .map_err(|e| format!("Failed to run pgrep: {}", e))?;
-
-    if !output.status.success() {
-        return Err("No running ferrum-edge process found. Use --pid to specify the PID.".into());
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let self_pid = std::process::id();
-    let pids: Vec<u32> = stdout
-        .trim()
-        .lines()
-        .map(|line| {
-            line.trim()
-                .parse::<u32>()
-                .map_err(|_| "pgrep returned a non-numeric process ID".to_string())
-        })
-        .collect::<Result<_, _>>()?;
+    #[cfg(target_os = "linux")]
+    if let Ok(pids) = gateway_pids_from_procfs(std::path::Path::new("/proc")) {
+        return select_gateway_pid(pids, self_pid);
+    }
+    select_gateway_pid(gateway_pids_from_pgrep()?, self_pid)
+}
 
-    select_gateway_pid(pids, self_pid)
+/// `pgrep -x ferrum-edge`, for platforms without a readable `/proc`.
+#[cfg(unix)]
+fn gateway_pids_from_pgrep() -> Result<Vec<u32>, String> {
+    let output = std::process::Command::new("pgrep")
+        .args(["-x", GATEWAY_PROCESS_NAME])
+        .output()
+        .map_err(|e| format!("Failed to run pgrep to find the gateway: {e}. {RELOAD_PID_HINT}"))?;
+
+    gateway_pids_from_pgrep_output(output.status, &output.stdout)
+}
+
+/// Interpret one `pgrep -x ferrum-edge` run.
+///
+/// Exit 0 lists PIDs and exit 1 means nothing matched (`select_gateway_pid`
+/// reports that). Any other outcome (a syntax or internal error, or
+/// termination by a signal) means detection itself failed, which must not
+/// read as "no gateway is running".
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn gateway_pids_from_pgrep_output(
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+) -> Result<Vec<u32>, String> {
+    match status.code() {
+        Some(0) => String::from_utf8_lossy(stdout)
+            .lines()
+            .map(|line| {
+                line.trim().parse::<u32>().map_err(|_| {
+                    format!("pgrep returned a non-numeric process ID. {RELOAD_PID_HINT}")
+                })
+            })
+            .collect(),
+        Some(1) => Ok(Vec::new()),
+        _ => Err(format!(
+            "pgrep could not search for the gateway ({status}). {RELOAD_PID_HINT}"
+        )),
+    }
 }
 
 #[cfg(test)]

@@ -465,6 +465,7 @@ SQLite is an embedded, file-based database. It does not use network connections,
 ```bash
 export FERRUM_MODE=database
 export FERRUM_DB_TYPE=sqlite
+# mode=rwc creates the file, but not its directory: /data must exist and be writable
 export FERRUM_DB_URL="sqlite:///data/ferrum.db?mode=rwc"
 # Optional no-op for shared templates:
 # export FERRUM_DB_TLS_MODE=disable
