@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Sample `docker-compose.yml` profiles (#7573)**: every service now belongs to
+  a profile (`sqlite`, `postgres`, `mongodb`, `cp-dp`), so each documented
+  single-node command starts only its own stack and needs only the variables
+  its section of `docs/docker.md` exports. `POSTGRES_PASSWORD` and
+  `FERRUM_CP_DP_GRPC_JWT_SECRET` are no longer compose-time `:?` requirements;
+  the PostgreSQL container and the CP/DP gateways refuse to start without them
+  instead. **Operator action:** a bare `docker-compose up` no longer starts
+  `ferrum-sqlite` and `postgres`; run `docker-compose up ferrum-sqlite` (or pass
+  `--profile`). `--profile cp-dp up` no longer also starts `ferrum-sqlite`.
+
 ### Fixed
 
 - **DP failover to a current fallback CP no longer fails closed (#7571)**: A

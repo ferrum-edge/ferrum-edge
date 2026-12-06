@@ -235,12 +235,22 @@ HEALTHCHECK CMD ["/app/ferrum-edge", "health", "--tls", "--tls-no-verify"]
 ## Running with Docker Compose
 
 Ferrum Edge includes a comprehensive `docker-compose.yml` with multiple deployment configurations.
+Each configuration is a Compose profile (`sqlite`, `postgres`, `mongodb`, `cp-dp`), so a
+command starts only the services it names and needs only the variables its section exports.
+Every gateway service requires `FERRUM_ADMIN_JWT_SECRET` (at least 32 characters); Compose
+refuses to render the file without it. Profile-specific secrets (`POSTGRES_PASSWORD`,
+`MONGO_PASSWORD`, `FERRUM_CP_DP_GRPC_JWT_SECRET`) are checked at startup by the service that
+uses them.
 
 ### 1. SQLite Single-Node (Development/Testing)
 
 Simplest setup - no external dependencies:
 
 ```bash
+# Required: compose refuses to start without it
+export FERRUM_ADMIN_JWT_SECRET="change-me-to-a-32-character-admin-secret"
+
+# Start the single SQLite-backed gateway (naming the service enables its `sqlite` profile)
 docker-compose up ferrum-sqlite
 ```
 
@@ -257,7 +267,7 @@ docker-compose up ferrum-sqlite
 Production-grade setup with managed PostgreSQL:
 
 ```bash
-# Required: compose refuses to start without these
+# Required: the stack refuses to start without these
 export POSTGRES_PASSWORD="secure-password"
 export FERRUM_ADMIN_JWT_SECRET="change-me-to-a-32-character-admin-secret"
 
@@ -287,11 +297,11 @@ export MONGO_PASSWORD="$(openssl rand -hex 32)"
 export FERRUM_ADMIN_JWT_SECRET="change-me-to-a-32-character-admin-secret"
 
 # Start only the MongoDB services (they are not part of default startup)
-docker compose --profile mongodb up -d mongodb ferrum-mongodb
+docker-compose --profile mongodb up -d mongodb ferrum-mongodb
 
 # Verify (the container's built-in HEALTHCHECK runs `ferrum-edge health` on
 # loopback inside the pod; the admin port is not published to the host by default)
-docker compose ps   # STATUS column shows healthy/unhealthy
+docker-compose --profile mongodb ps   # STATUS column shows healthy/unhealthy
 ```
 
 **Environment**:
@@ -315,7 +325,7 @@ export POSTGRES_PASSWORD="secure-password"
 export FERRUM_ADMIN_JWT_SECRET="change-me-to-a-32-character-admin-secret"
 export FERRUM_CP_DP_GRPC_JWT_SECRET="change-me-to-a-32-character-grpc-secret"
 
-# Start all services
+# Start the CP/DP services
 docker-compose --profile cp-dp up
 ```
 
@@ -357,7 +367,7 @@ The DPs' read-only Admin API binds to loopback inside each container and is not 
 1. Client connects to DP node (load balanced)
 2. DP requests config from CP
 3. CP manages all proxies/consumers in PostgreSQL
-4. Config changes pushed to all DPs in real-time
+4. Config changes reach the DPs after the CP's next database poll, not instantly: the CP polls every `FERRUM_DB_POLL_INTERVAL` seconds (default 30) and then broadcasts the accepted changes from that poll to the connected DPs of each affected namespace (see [Config Sync Flow](cp_dp_mode.md#config-sync-flow))
 5. If CP unavailable, DPs continue with cached config
 
 **Multi-CP failover**: For high availability, DPs can be configured with multiple CP URLs. Set `FERRUM_DP_CP_GRPC_URLS` to a comma-separated, priority-ordered list in the DP service environment. The DP automatically fails over to the next CP when the primary is unreachable. See [multi_region_ha.md](multi_region_ha.md) for multi-region deployment patterns.
@@ -434,13 +444,13 @@ FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret
 POSTGRES_PASSWORD=pg-secret
 EOF
 
-docker-compose up
+docker-compose --profile postgres up ferrum-postgres
 ```
 
 **Via environment substitution**:
 ```bash
 export FERRUM_ADMIN_JWT_SECRET="change-me-to-a-32-character-admin-secret"
-docker-compose up
+docker-compose up ferrum-sqlite
 ```
 
 ## Production Deployment Tips
@@ -654,11 +664,12 @@ lifecycle:
 
 **Rolling Updates** (docker-compose):
 ```bash
-# Update image
-docker-compose pull
+# Rebuild the gateway image from the updated source and pull the database image
+docker-compose --profile cp-dp build
+docker-compose --profile cp-dp pull postgres
 
 # Restart one service with the new image (repeat per service)
-docker-compose up -d --no-deps --build ferrum-dp-1
+docker-compose --profile cp-dp up -d --no-deps ferrum-dp-1
 ```
 
 **Blue-Green Deployment**:
@@ -697,18 +708,27 @@ docker-compose --profile postgres up -d ferrum-postgres
 
 ## Docker Compose Commands
 
+Every service belongs to a profile, so `up` needs the profile or the service
+name; a bare `up` selects no services. To stop or remove one stack, name its
+services: depending on the Compose version, `down` (with or without `--profile`)
+can stop every stack in the project and `down -v` can delete every stack's
+volumes. The SQLite stack is shown; for the others use their profile
+(`postgres`, `mongodb`, `cp-dp`) and service names.
+
 ```bash
 # Start services
-docker-compose up -d
+docker-compose --profile sqlite up -d
 
 # View logs
 docker-compose logs -f ferrum-sqlite
 
-# Stop services
-docker-compose down
+# Stop services (containers and data are kept; start again with `up`)
+docker-compose stop ferrum-sqlite
 
-# Remove volumes
-docker-compose down -v
+# Remove the containers, then the SQLite data volume by name
+# (check `docker volume ls` for the project-prefixed name)
+docker-compose rm -sf ferrum-sqlite
+docker volume rm <project>_ferrum_data
 
 # Restart a service
 docker-compose restart ferrum-sqlite
