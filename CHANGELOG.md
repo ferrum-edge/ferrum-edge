@@ -21,6 +21,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`ferrum-edge reload` finds the gateway in the official container image**
+  (#7577). PID auto-detection ran `pgrep`, which the distroless image does not
+  ship, so `docker exec <container> ferrum-edge reload` always failed with
+  `Failed to run pgrep`. On Linux the CLI now reads `/proc/<pid>/comm` itself
+  and falls back to `pgrep -x ferrum-edge` only where `/proc` cannot be listed
+  (macOS and other Unix platforms keep using `pgrep`). If neither is available
+  the error now suggests `--pid` (the gateway is PID 1 in the official image
+  started with its default entrypoint in its own PID namespace, with no init
+  wrapper such as `docker run --init`, the daemon's `--init` default or
+  Compose `init: true`)
+  or `docker kill -s HUP <container>`.
+
 - **DP failover to a current fallback CP no longer fails closed (#7571)**: A
   data plane whose first ConfigSync snapshot was empty kept its startup
   placeholder document (empty `version` and `known_namespaces`) as the base

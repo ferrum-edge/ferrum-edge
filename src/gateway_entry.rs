@@ -1210,7 +1210,7 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
         // the gateway with no drain in every mode that does not install its
         // own handler (database, cp, dp, injector, node_agent, migrate, and
         // native-MeshSubscribe mesh). `ferrum-edge reload` resolves its target
-        // with `pgrep`, so the documented command could take production
+        // by process name, so the documented command could take production
         // traffic down. This task registers hangup for every mode and logs
         // what the signal actually means.
         //
