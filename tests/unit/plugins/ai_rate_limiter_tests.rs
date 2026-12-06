@@ -10270,8 +10270,9 @@ async fn the_decoded_fallback_attributes_its_real_model() {
 /// an exhausted DEFAULT window cannot answer a call that the final body
 /// attributes to another model: an oversized `o1` estimate still gets the
 /// non-retryable `400`, and a fitting `o1` call is admitted on its own empty
-/// window. A decoded call that stays on the default window, or a decoded body
-/// that is not an AI call, is still refused by the exhausted default window.
+/// window. A decoded call that stays on the default window is still refused by
+/// the exhausted default window, while a decoded body that is not an AI call
+/// never consults the budget, exactly like a plaintext non-AI body.
 #[tokio::test]
 async fn an_exhausted_default_window_does_not_preempt_the_decoded_fallback() {
     let plugin = AiRateLimiter::new(
@@ -10354,17 +10355,32 @@ async fn an_exhausted_default_window_does_not_preempt_the_decoded_fallback() {
     );
     assert!(has_scoped_meta(&ctx, "ai_ratelimit_request"));
 
-    for body in [chat_body("cheap"), r#"{"hello":"world"}"#.to_string()] {
-        let mut ctx = deferred();
-        let mut headers = json_headers();
-        assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
-        assert_reject(
-            plugin
-                .on_final_request_body_with_context(&mut ctx, &headers, body.as_bytes())
-                .await,
-            Some(429),
-        );
-    }
+    let mut ctx = deferred();
+    let mut headers = json_headers();
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_reject(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, chat_body("cheap").as_bytes())
+            .await,
+        Some(429),
+    );
+
+    let non_ai = r#"{"hello":"world"}"#;
+    let mut plaintext = post_ctx_with_body(non_ai);
+    assert_continue(
+        plugin
+            .before_proxy(&mut plaintext, &mut json_headers())
+            .await,
+    );
+    let mut ctx = deferred();
+    let mut headers = json_headers();
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_continue(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, non_ai.as_bytes())
+            .await,
+    );
+    assert!(!has_scoped_meta(&ctx, "ai_ratelimit_request"));
 }
 
 /// PR6847-SOL-3 (round 2): a transform that rewrites an admitted call into a

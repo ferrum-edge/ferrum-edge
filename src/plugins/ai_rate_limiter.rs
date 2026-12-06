@@ -1619,9 +1619,8 @@ impl AiRateLimiter {
     /// the model nor the estimate was readable. Now a listed model's request
     /// is attributed to its own budget window, an estimate that exceeds that
     /// window's ceiling is refused with the non-retryable `400`, and only then
-    /// is the window checked (a body that turns out not to be an AI call is
-    /// checked against the default window, as in `before_proxy`). Nothing is
-    /// reserved. A plaintext that still cannot be read is refused, since no
+    /// is the window checked. A body that turns out not to be an AI call never
+    /// consults the budget, as in `before_proxy`. Nothing is reserved. A plaintext that still cannot be read is refused, since no
     /// model budget can be established for it (`PR6847-SOL-2`).
     async fn classify_deferred_final_body(
         &self,
@@ -1655,18 +1654,19 @@ impl AiRateLimiter {
         } else {
             RequestClass::Uninspectable
         };
-        let (matched_model, estimate, ai_call) = match class {
+        let (matched_model, estimate) = match class {
             RequestClass::Ai {
                 budget_model,
                 estimate,
-            } => (Some(budget_model), estimate, true),
+            } => (Some(budget_model), estimate),
             RequestClass::Uninspectable if !self.model_limits.is_empty() => {
                 return self.reject_unknown_model(has_non_identity_content_encoding(headers));
             }
-            RequestClass::Uninspectable => (None, 0, true),
-            // Not an AI call after all; it still answers to the default
-            // window, exactly as a non-AI request does in `before_proxy`.
-            RequestClass::Deferred | RequestClass::NonAi => (None, 0, false),
+            RequestClass::Uninspectable => (None, 0),
+            // Not an AI call after all: like out-of-scope traffic in
+            // `before_proxy`, it never consults the token budget
+            // (`ai_rate_limiter-MUSE-4`).
+            RequestClass::Deferred | RequestClass::NonAi => return PluginResult::Continue,
         };
         let model_changed = matches!(
             &matched_model,
@@ -1697,12 +1697,10 @@ impl AiRateLimiter {
             Ok(outcome) => self.store_metadata(ctx, &outcome),
             Err(rejection) => return mark_limiter_refusal(ctx, rejection),
         }
-        if ai_call {
-            ctx.metadata
-                .insert(self.keys.ai_request.clone(), "true".to_string());
-            ctx.metadata
-                .insert(self.keys.compressed_ai_request.clone(), "true".to_string());
-        }
+        ctx.metadata
+            .insert(self.keys.ai_request.clone(), "true".to_string());
+        ctx.metadata
+            .insert(self.keys.compressed_ai_request.clone(), "true".to_string());
         PluginResult::Continue
     }
 

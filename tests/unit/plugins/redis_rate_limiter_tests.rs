@@ -10671,7 +10671,14 @@ async fn a_floored_rollback_bounds_the_advertised_capacity() {
             )
             .await
             .expect("the follow-up reaches the fake keyspace");
-        if RedisRateLimitClient::window_progress(window_seconds).index != before.index {
+        // Both checks ran before this sample. Discard the attempt if it
+        // crossed the rollover, or if it reached the window's last second,
+        // where the previous share (10 tokens per second) may no longer
+        // exceed the five tokens the negative counter offsets.
+        let after = RedisRateLimitClient::window_progress(window_seconds);
+        if after.index != before.index
+            || (1.0 - after.elapsed_fraction) * (window_seconds as f64) < 1.0
+        {
             continue;
         }
         assert!(!refused.allowed);
