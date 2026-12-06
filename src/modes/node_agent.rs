@@ -1665,11 +1665,15 @@ struct AdminBindSignals {
 
 impl AdminBindSignals {
     fn from_env() -> Self {
+        Self::from_lookup(resolve_ferrum_var)
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         Self {
-            bind_address_explicit: resolve_ferrum_var("FERRUM_ADMIN_BIND_ADDRESS")
+            bind_address_explicit: lookup("FERRUM_ADMIN_BIND_ADDRESS")
                 .map(|v| !v.trim().is_empty())
                 .unwrap_or(false),
-            allowed_cidrs_set: resolve_ferrum_var("FERRUM_ADMIN_ALLOWED_CIDRS")
+            allowed_cidrs_set: lookup("FERRUM_ADMIN_ALLOWED_CIDRS")
                 .map(|v| !v.trim().is_empty())
                 .unwrap_or(false),
         }
@@ -1680,9 +1684,13 @@ impl AdminBindSignals {
 /// picks it, without logging: an allowlist with no explicit
 /// `FERRUM_ADMIN_BIND_ADDRESS` binds `0.0.0.0`; otherwise the configured
 /// address (the no-signal loopback pin matters only without an allowlist).
-/// Used for the startup health-probe allowlist warning (issue #7576).
-pub fn node_agent_effective_admin_bind(configured_bind: &str) -> String {
-    let signals = AdminBindSignals::from_env();
+/// Used for the startup health-probe allowlist warning (issue #7576), with
+/// the settings read through `lookup` (startup passes `resolve_ferrum_var`).
+pub fn node_agent_effective_admin_bind(
+    configured_bind: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> String {
+    let signals = AdminBindSignals::from_lookup(lookup);
     if !signals.bind_address_explicit && signals.allowed_cidrs_set {
         "0.0.0.0".to_string()
     } else {

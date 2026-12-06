@@ -6720,7 +6720,8 @@ impl EnvConfig {
     /// An unset allowlist and a catch-all one ([`Self::admin_http_exposure`]
     /// treats a list that admits every address of either family, such as
     /// `0.0.0.0/0`, `::/0`, or `0.0.0.0/1,128.0.0.0/1`, as no restriction,
-    /// whatever the listener's own family) need different remedies, so the
+    /// whichever family the listener uses). The text has no quote characters:
+    /// the startup diagnostic sanitizer withholds quoted spans. need different remedies, so the
     /// message must not claim "no allowlist" to an operator who did set one
     /// (issue #7576).
     pub fn admin_allowlist_gap_clause(&self) -> &'static str {
@@ -6729,7 +6730,7 @@ impl EnvConfig {
         } else {
             "with a FERRUM_ADMIN_ALLOWED_CIDRS allowlist that covers an entire address family \
              (for example 0.0.0.0/0, ::/0, or 0.0.0.0/1,128.0.0.0/1), which this check does not \
-             count as a restriction whatever the listener's own family"
+             count as a restriction, whichever family the listener uses"
         }
     }
 
@@ -6811,13 +6812,26 @@ impl EnvConfig {
     }
 
     /// The startup warning for an allowlist that refuses a local
-    /// `ferrum-edge health` probe, or `None`. Uses the admin listener's
-    /// effective bind: node-agent admin with only an allowlist set binds
-    /// `0.0.0.0` (see [`crate::modes::node_agent::node_agent_effective_admin_bind`]);
-    /// every other mode binds `FERRUM_ADMIN_BIND_ADDRESS`.
+    /// `ferrum-edge health` probe, or `None`, with the settings resolved as
+    /// startup resolves them (environment, then the settings file).
     pub fn admin_health_probe_startup_warning(&self) -> Option<String> {
+        self.admin_health_probe_startup_warning_with(super::conf_file::resolve_ferrum_var)
+    }
+
+    /// [`Self::admin_health_probe_startup_warning`] with the settings read
+    /// through `lookup`. Uses the admin listener's effective bind: node-agent
+    /// admin with only an allowlist set binds `0.0.0.0` (see
+    /// [`crate::modes::node_agent::node_agent_effective_admin_bind`]); every
+    /// other mode binds `FERRUM_ADMIN_BIND_ADDRESS`.
+    pub fn admin_health_probe_startup_warning_with(
+        &self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
         let effective_bind = if self.mode == OperatingMode::NodeAgent {
-            crate::modes::node_agent::node_agent_effective_admin_bind(&self.admin_bind_address)
+            crate::modes::node_agent::node_agent_effective_admin_bind(
+                &self.admin_bind_address,
+                lookup,
+            )
         } else {
             self.admin_bind_address.clone()
         };
@@ -6832,7 +6846,8 @@ impl EnvConfig {
         ))
     }
 
-    /// Allowlist advice for the local health probe, for the startup refusal.
+    /// Allowlist advice for the local health probe, for the startup refusal
+    /// (no quote characters: the startup sanitizer withholds quoted spans).
     /// A wildcard bind is probed over loopback. A specific bind is probed at
     /// that address from a source the OS picks; the message does not echo the
     /// address because it is a configuration value.
@@ -6842,13 +6857,13 @@ impl EnvConfig {
             .map(|ip| ip.to_canonical())
         {
             Some(std::net::IpAddr::V4(_)) => {
-                "include 127.0.0.1/32 so a local `ferrum-edge health` still connects"
+                "include 127.0.0.1/32 so a local ferrum-edge health probe still connects"
             }
             Some(std::net::IpAddr::V6(_)) => {
-                "include ::1/128 so a local `ferrum-edge health` still connects"
+                "include ::1/128 so a local ferrum-edge health probe still connects"
             }
             None => {
-                "include the source address a local `ferrum-edge health` connects from: it \
+                "include the source address a local ferrum-edge health probe connects from: it \
                  targets the bind address and the OS picks the source, normally that same \
                  address"
             }

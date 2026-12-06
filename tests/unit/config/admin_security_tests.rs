@@ -471,7 +471,30 @@ fn test_unrestricted_refusal_names_the_actual_allowlist_gap() {
                 && err.contains("does not count as a restriction"),
             "{cidrs}: refusal must say the allowlist is too broad: {err}"
         );
+        // Startup prints the refusal through the diagnostic sanitizer, which
+        // withholds quoted spans: the explanation and every remedy must survive.
+        let rendered = ferrum_edge::startup::sanitize_startup_cause(&err, &[]);
+        for kept in [
+            "does not count as a restriction, whichever family the listener uses",
+            "served in cleartext",
+            "(1) bind admin to loopback",
+            "(2) restrict callers",
+            "include 127.0.0.1/32 so a local ferrum-edge health probe still connects",
+            "(3) serve admin over TLS",
+            "(4) for local development only",
+        ] {
+            assert!(
+                rendered.contains(kept),
+                "{cidrs}: {kept:?} lost: {rendered}"
+            );
+        }
     }
+    let rendered = ferrum_edge::startup::sanitize_startup_cause(&err, &[]);
+    assert!(
+        rendered.contains("with no FERRUM_ADMIN_ALLOWED_CIDRS allowlist")
+            && rendered.contains("(4) for local development only"),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -621,6 +644,15 @@ fn test_refusal_loopback_advice_matches_the_bind() {
         specific.contains("the OS picks the source") && !specific.contains("127.0.0.1/32"),
         "{specific}"
     );
+    for bind in ["0.0.0.0", "::", "10.0.0.5"] {
+        let rendered = ferrum_edge::startup::sanitize_startup_cause(refusal(bind), &[]);
+        assert!(
+            rendered.contains("health probe")
+                && rendered.contains("(3) serve admin over TLS")
+                && rendered.contains("(4) for local development only"),
+            "{bind}: {rendered}"
+        );
+    }
 }
 
 #[test]
@@ -685,10 +717,22 @@ fn test_readonly_modes_are_not_hard_failed_on_public_plaintext() {
 fn test_node_agent_allowlist_only_admin_is_probed_as_a_wildcard_bind() {
     // Issue #7576 review: node-agent admin with only an allowlist binds
     // 0.0.0.0 while FERRUM_ADMIN_BIND_ADDRESS (unset) keeps its 127.0.0.1
-    // default, which is where the bare health command connects.
-    use crate::unit::env_lock::EnvGuard;
+    // default, which is where the bare health command connects. The settings
+    // come from an isolated lookup, as startup's environment-then-file lookup
+    // would return them, so no ambient environment or settings file matters.
     use ferrum_edge::modes::node_agent::node_agent_effective_admin_bind;
+    use std::collections::HashMap;
 
+    let settings = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    };
+    let lookup = |map: &HashMap<String, String>| {
+        let map = map.clone();
+        move |key: &str| map.get(key).cloned()
+    };
     let node_agent = |cidrs: &str| EnvConfig {
         mode: OperatingMode::NodeAgent,
         node_agent_admin_enabled: true,
@@ -696,15 +740,16 @@ fn test_node_agent_allowlist_only_admin_is_probed_as_a_wildcard_bind() {
         ..Default::default()
     };
 
-    // The guard clears every ambient FERRUM_* variable, so the bind is unset.
-    let guard = EnvGuard::new(&[]);
-    assert!(std::env::var_os("FERRUM_ADMIN_BIND_ADDRESS").is_none());
-    guard.set("FERRUM_ADMIN_ALLOWED_CIDRS", "10.0.0.0/8");
-    assert_eq!(node_agent_effective_admin_bind("127.0.0.1"), "0.0.0.0");
+    // Allowlist only, bind unset: the listener binds 0.0.0.0.
+    let allowlist_only = settings(&[("FERRUM_ADMIN_ALLOWED_CIDRS", "10.0.0.0/8")]);
+    assert_eq!(
+        node_agent_effective_admin_bind("127.0.0.1", lookup(&allowlist_only)),
+        "0.0.0.0"
+    );
     let config = node_agent("10.0.0.0/8");
     assert_eq!(config.admin_bind_address, "127.0.0.1");
     let warning = config
-        .admin_health_probe_startup_warning()
+        .admin_health_probe_startup_warning_with(lookup(&allowlist_only))
         .expect("allowlist without loopback refuses the probe");
     assert!(
         warning.contains("does not admit 127.0.0.1")
@@ -713,38 +758,49 @@ fn test_node_agent_allowlist_only_admin_is_probed_as_a_wildcard_bind() {
     );
     assert!(!warning.contains("FERRUM_ADMIN_BIND_ADDRESS"), "{warning}");
 
-    guard.set("FERRUM_ADMIN_ALLOWED_CIDRS", "10.0.0.0/8,127.0.0.1/32");
+    let with_loopback = settings(&[("FERRUM_ADMIN_ALLOWED_CIDRS", "10.0.0.0/8,127.0.0.1/32")]);
     assert_eq!(
-        node_agent("10.0.0.0/8,127.0.0.1/32").admin_health_probe_startup_warning(),
+        node_agent("10.0.0.0/8,127.0.0.1/32")
+            .admin_health_probe_startup_warning_with(lookup(&with_loopback)),
         None
     );
 
     // An explicit specific bind is kept, and the OS picks the probe's source.
-    guard.set("FERRUM_ADMIN_ALLOWED_CIDRS", "10.0.0.0/8");
-    guard.set("FERRUM_ADMIN_BIND_ADDRESS", "10.0.0.5");
-    assert_eq!(node_agent_effective_admin_bind("10.0.0.5"), "10.0.0.5");
-    let explicit = EnvConfig {
+    let explicit = settings(&[
+        ("FERRUM_ADMIN_ALLOWED_CIDRS", "10.0.0.0/8"),
+        ("FERRUM_ADMIN_BIND_ADDRESS", "10.0.0.5"),
+    ]);
+    assert_eq!(
+        node_agent_effective_admin_bind("10.0.0.5", lookup(&explicit)),
+        "10.0.0.5"
+    );
+    let explicit_config = EnvConfig {
         admin_bind_address: "10.0.0.5".to_string(),
         ..node_agent("10.0.0.0/8")
     };
-    assert_eq!(explicit.admin_health_probe_startup_warning(), None);
-    drop(guard);
+    assert_eq!(
+        explicit_config.admin_health_probe_startup_warning_with(lookup(&explicit)),
+        None
+    );
 
     // Other modes use FERRUM_ADMIN_BIND_ADDRESS as is: its loopback default is
-    // a specific bind, so no warning.
+    // a specific bind, so no warning; a wildcard bind is warned about.
     let database = EnvConfig {
         mode: OperatingMode::Database,
         admin_allowed_cidrs: "10.0.0.0/8".to_string(),
         ..Default::default()
     };
-    assert_eq!(database.admin_health_probe_startup_warning(), None);
+    assert_eq!(
+        database.admin_health_probe_startup_warning_with(lookup(&allowlist_only)),
+        None
+    );
     let database_wildcard = EnvConfig {
         admin_bind_address: "0.0.0.0".to_string(),
         ..database
     };
     assert!(
         database_wildcard
-            .admin_health_probe_startup_warning()
+            .admin_health_probe_startup_warning_with(lookup(&allowlist_only))
             .is_some_and(|warning| warning.contains("does not admit 127.0.0.1"))
     );
 }
