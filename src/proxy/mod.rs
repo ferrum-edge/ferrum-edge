@@ -36870,9 +36870,13 @@ pub async fn run_authentication_phase_with_envelope(
     // stop at the first successful mechanism. Presence is enough to redact:
     // an invalid token may coexist with a different successful credential and
     // must not cross the OPA policy-service boundary.
+    ctx.set_query_credential_scans_complete(false);
     for auth_plugin in auth_plugins {
         auth_plugin.mark_query_credentials_for_redaction(ctx);
     }
+    // Every auth plugin has now scanned its configured query names; the
+    // repeated-credential check and extraction below reuse those scans.
+    ctx.set_query_credential_scans_complete(true);
     let applicable_auth_plugin_count = auth_plugins
         .iter()
         .filter(|plugin| plugin.authentication_applies(ctx))

@@ -90,7 +90,7 @@ pub fn mark_provider_query_credential_locations(
 /// Whether any configured query token location in `token_locations` is
 /// ambiguous: it rides behind a `;` sub-parameter (issue #6579,
 /// GHSA-c259-vchc-3vgr) or occurs in more than one `&` pair
-/// ([`query_credential_param_is_ambiguous`]).
+/// ([`super::query::query_credential_param_is_ambiguous`]).
 ///
 /// Multi-location plugins (`jwks_auth`, `oauth2_introspection`) treat such a
 /// location as terminal for the whole instance — checked before any header,
@@ -111,7 +111,8 @@ pub fn query_locations_are_ambiguous<'a>(
 }
 
 /// Whether any configured query token location in `token_locations` occurs
-/// in more than one `&`-separated pair ([`query_has_repeated_credential_param`]).
+/// in more than one `&`-separated pair
+/// ([`super::query::query_has_repeated_credential_param`]).
 /// Free when the request has no query.
 pub fn query_locations_are_repeated<'a>(
     ctx: &RequestContext,

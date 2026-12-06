@@ -3228,8 +3228,9 @@ occurrence holds a valid key, and even if the request also carries a key in
 another configured location (the multi-location refusal,
 `Ambiguous API key locations`, applies only when each name appears once).
 
-The refusal is request-wide: in either `auth_mode`, the authentication
-phase refuses the request with this rejection before any mechanism runs,
+The refusal is request-wide once the request reaches the authentication
+phase: in either `auth_mode`, that phase refuses the request with this
+rejection before any mechanism runs,
 including when the owning instance is skipped by its execution trigger
 (its query names still reach the backend; the `WWW-Authenticate` challenge
 then lists only the applicable mechanisms), so no other plugin (a header key, a Bearer token, mTLS, or another query
@@ -3238,7 +3239,10 @@ supersede the refusal. Every occurrence is still marked for policy
 redaction. A `;` sub-parameter alias keeps its own contract: it is refused by
 its own plugin and, when another mechanism authenticates the request, hidden
 (marked for redaction and, with `hide_credentials`, removed from the
-forwarded query). Send the credential once.
+forwarded query). Send the credential once. An `oidc_relying_party`
+callback is handled earlier, in `on_request_received`, and answers on its own
+(refusing only its own repeated `state`, `code` or `error`); it does not
+forward the request to the backend.
 
 **Request trailers.** Every configured `header:<name>` location is also removed
 from the client's request trailers on every protocol path (HTTP/1.1, HTTP/2,
