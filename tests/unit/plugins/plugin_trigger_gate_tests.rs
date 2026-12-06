@@ -1972,6 +1972,106 @@ async fn a_non_identity_trigger_removes_an_auth_plugin_from_the_effective_reques
     assert_eq!(rejection.0, 401);
 }
 
+/// A repeated query credential is refused for the whole request even when the
+/// auth instance that owns the query name is skipped by its execution
+/// trigger: that instance does not authenticate, but with forwarding enabled
+/// its query names still reach the backend, where a first-wins reader could
+/// take the other value. Another mechanism that would authenticate the
+/// request does not supersede the refusal, in either auth mode. The refusal
+/// keeps the owner's body, but the challenge lists only the applicable
+/// mechanisms: a skipped Bearer owner must not advertise Bearer. A single
+/// occurrence leaves the skipped instance out of the decision.
+#[tokio::test]
+async fn a_trigger_skipped_auth_instance_still_refuses_a_repeated_query_credential() {
+    let consumer_index = ConsumerIndex::new(&[super::plugin_utils::create_test_consumer()]);
+    let owners = [
+        (
+            "key_auth",
+            json!({"key_location": "query:api_key", "hide_credentials": false}),
+            "api_key",
+            br#"{"error":"Ambiguous API key query parameter"}"#.as_slice(),
+        ),
+        (
+            "jwt_auth",
+            json!({"token_lookup": "query:jwt", "hide_credentials": false}),
+            "jwt",
+            br#"{"error":"Ambiguous token query parameter"}"#.as_slice(),
+        ),
+    ];
+    for (owner, owner_config, name, body_expected) in owners {
+        for mode in [AuthMode::Single, AuthMode::Multi] {
+            let label = format!("{owner} {mode:?}");
+            let mut header = make_plugin_config_with_json(
+                "header",
+                "key_auth",
+                json!({"key_location": "header:X-API-Key"}),
+                PluginScope::Proxy,
+                Some("api"),
+            );
+            header.priority_override = Some(1_000);
+            let mut query = with_trigger(
+                make_plugin_config_with_json(
+                    "query",
+                    owner,
+                    owner_config.clone(),
+                    PluginScope::Proxy,
+                    Some("api"),
+                ),
+                json!({"when": {"match": {"path": {"prefix": ["/api/private"]}}}}),
+            );
+            query.priority_override = Some(1_100);
+            let mut proxy = make_proxy("api", "/api", vec!["header", "query"]);
+            proxy.auth_mode = mode.clone();
+            let plugins = published(&config(vec![proxy], vec![header, query]), "api");
+
+            let mut repeated = request("GET", "/api/public");
+            repeated.set_raw_query_string(format!("{name}=one&keep=1&{name}=two"));
+            repeated.materialize_query_params();
+            repeated
+                .headers
+                .insert("x-api-key".to_string(), "test-api-key".to_string());
+            for plugin in &plugins {
+                plugin.on_request_received(&mut repeated).await;
+            }
+            assert_eq!(
+                repeated
+                    .metadata
+                    .get("plugin_trigger.query.skipped")
+                    .map(String::as_str),
+                Some("true"),
+                "{label}: the query instance is trigger-skipped"
+            );
+            let (status, body, headers) =
+                run_authentication_phase(mode.clone(), &plugins, &mut repeated, &consumer_index)
+                    .await
+                    .unwrap_or_else(|| panic!("{label}: the repeated credential was admitted"));
+            assert_eq!(status, 401, "{label}");
+            assert_eq!(&body[..], body_expected, "{label}");
+            assert_eq!(
+                headers.get("WWW-Authenticate").map(String::as_str),
+                Some(r#"ApiKey realm="ferrum-edge""#),
+                "{label}: only the applicable header mechanism is advertised"
+            );
+            assert!(repeated.identified_consumer.is_none(), "{label}");
+
+            let mut once = request("GET", "/api/public");
+            once.set_raw_query_string(format!("{name}=one&keep=1"));
+            once.materialize_query_params();
+            once.headers
+                .insert("x-api-key".to_string(), "test-api-key".to_string());
+            for plugin in &plugins {
+                plugin.on_request_received(&mut once).await;
+            }
+            assert!(
+                run_authentication_phase(mode, &plugins, &mut once, &consumer_index)
+                    .await
+                    .is_none(),
+                "{label}: a single occurrence is not refused by the skipped instance"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_skipped_auth_instance_cannot_supply_an_inapplicable_challenge() {
     let mut skipped_basic = with_trigger(

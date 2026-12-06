@@ -951,6 +951,500 @@ async fn test_key_auth_semicolon_inside_a_value_is_not_an_alias() {
     assert!(ctx.identified_consumer.is_some());
 }
 
+// ── Repeated `&` credential parameters ─────────────────────────────────────
+
+/// Ferrum's decoded query map keeps the last occurrence of a repeated name,
+/// while many backends read the first, so a repeated credential parameter is
+/// refused as ambiguous whichever occurrence holds a valid key, exactly like a
+/// `;` alias.
+#[tokio::test]
+async fn test_key_auth_refuses_a_repeated_query_credential() {
+    let plugin = KeyAuth::new(&json!({"key_location": "query:api_key"})).unwrap();
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for raw_query in [
+        // Valid key last: the last-wins map would have authenticated it.
+        "api_key=garbage&api_key=test-api-key",
+        // Valid key first.
+        "api_key=test-api-key&api_key=garbage",
+        // The same valid key twice is still a repeat.
+        "api_key=test-api-key&api_key=test-api-key",
+        // A valueless occurrence beside a valid one.
+        "api_key&api_key=test-api-key",
+        // Percent- and form-encoded spellings of the same name.
+        "api_key=garbage&api%5Fkey=test-api-key",
+        "api%5fkey=test-api-key&keep=1&api_key=garbage",
+    ] {
+        let mut ctx = context_with_raw_query(raw_query);
+        assert_reject_body(
+            plugin.authenticate(&mut ctx, &consumer_index).await,
+            AMBIGUOUS_QUERY_BODY,
+        );
+        assert!(ctx.identified_consumer.is_none(), "{raw_query}");
+    }
+}
+
+/// A repeated query credential is refused for the whole request even when
+/// another mechanism would authenticate it: in either multi-auth order and
+/// after an earlier single-mode success, including a spelling Ferrum's
+/// decoded map does not hold under the configured name (a configured name
+/// carrying a percent escape is matched on its raw spelling). Discovery still
+/// marks every occurrence for policy redaction.
+#[tokio::test]
+async fn test_key_auth_repeated_credential_is_refused_even_beside_another_mechanism() {
+    let header_plugin =
+        std::sync::Arc::new(KeyAuth::new(&json!({})).expect("valid header key auth config"));
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for (name, raw_query) in [
+        (
+            "api_key",
+            "api_key=one-key-0123456789&keep=1&api%5Fkey=two-key-0123456789",
+        ),
+        ("api_key", "api_key=test-api-key&api_key=test-api-key"),
+        (
+            "tok%41",
+            "tok%41=one-key-0123456789&keep=1&tok%41=two-key-0123456789",
+        ),
+    ] {
+        let query_plugin = std::sync::Arc::new(
+            KeyAuth::new(&json!({"key_location": format!("query:{name}")}))
+                .expect("valid query key auth config"),
+        );
+        for (mode, plugins) in [
+            (
+                ferrum_edge::config::types::AuthMode::Multi,
+                vec![header_plugin.clone(), query_plugin.clone()],
+            ),
+            (
+                ferrum_edge::config::types::AuthMode::Multi,
+                vec![query_plugin.clone(), header_plugin.clone()],
+            ),
+            (
+                ferrum_edge::config::types::AuthMode::Single,
+                vec![header_plugin.clone(), query_plugin.clone()],
+            ),
+        ] {
+            let auth_plugins: Vec<std::sync::Arc<dyn ferrum_edge::plugins::Plugin>> = plugins
+                .into_iter()
+                .map(|plugin| plugin as std::sync::Arc<dyn ferrum_edge::plugins::Plugin>)
+                .collect();
+            let mode_label = format!("{mode:?}");
+            let mut ctx = context_with_raw_query(raw_query);
+            if name == "tok%41" {
+                assert!(
+                    !ctx.query_params.contains_key(name),
+                    "the decoded map does not hold the raw-spelled name"
+                );
+            }
+            ctx.headers
+                .insert("x-api-key".to_string(), "test-api-key".to_string());
+            let (status, body, headers) = ferrum_edge::proxy::run_authentication_phase(
+                mode,
+                &auth_plugins,
+                &mut ctx,
+                &consumer_index,
+            )
+            .await
+            .unwrap_or_else(|| panic!("{raw_query} ({mode_label}) was admitted"));
+            assert_eq!(status, 401, "{raw_query}");
+            assert_eq!(&body[..], AMBIGUOUS_QUERY_BODY.as_bytes(), "{raw_query}");
+            assert!(
+                headers
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case("www-authenticate")),
+                "{raw_query}: a 401 carries a challenge"
+            );
+            assert!(ctx.identified_consumer.is_none(), "{raw_query}");
+            assert_eq!(
+                ctx.metadata
+                    .get(&format!("auth.query_credential_param.{name}"))
+                    .map(String::as_str),
+                Some("true"),
+                "{raw_query}"
+            );
+        }
+    }
+}
+
+/// A custom authentication plugin that reads its own query credential name
+/// through the public `RequestContext` ambiguity helpers and records what it
+/// saw. It declares no redaction discovery, so the dispatcher never scans its
+/// name before `authenticate` runs.
+struct QueryReadingAuth {
+    name: String,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<(bool, bool)>>>,
+}
+
+#[async_trait::async_trait]
+impl Plugin for QueryReadingAuth {
+    fn name(&self) -> &str {
+        "query_reading_auth"
+    }
+
+    fn is_auth_plugin(&self) -> bool {
+        true
+    }
+
+    async fn authenticate(
+        &self,
+        ctx: &mut RequestContext,
+        _consumer_index: &ConsumerIndex,
+    ) -> PluginResult {
+        let observed = (
+            ctx.query_credential_is_ambiguous(&self.name),
+            ctx.query_credential_is_repeated(&self.name),
+        );
+        self.seen.lock().unwrap().push(observed);
+        PluginResult::Reject {
+            status_code: 401,
+            body: r#"{"error":"custom"}"#.to_string(),
+            headers: HashMap::new(),
+        }
+    }
+}
+
+/// Built-in discovery records its scans of the names it owns, but a custom
+/// authenticator's read of a name discovery never scanned (even one whose
+/// text equals a scanned built-in name) still sees the raw query, after the
+/// dispatcher's discovery and repeated-credential check, in both auth modes.
+#[tokio::test]
+async fn a_custom_authenticator_still_sees_ambiguity_after_builtin_discovery() {
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for (builtin_name, raw_query, expected) in [
+        // Same text as the built-in's name; `;` alias (not a repeat, so the
+        // dispatcher's repeated-credential check does not answer first).
+        ("tok", "carrier=;tok=x&keep=1", (true, false)),
+        // A name no built-in owns, repeated.
+        ("other", "tok=a&keep=1&tok=b", (true, true)),
+        ("other", "tok%5F=a&keep=1", (false, false)),
+        ("tok", "tok=x&keep=1", (false, false)),
+    ] {
+        for mode in [
+            ferrum_edge::config::types::AuthMode::Single,
+            ferrum_edge::config::types::AuthMode::Multi,
+        ] {
+            let label = format!("{raw_query} ({mode:?})");
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let custom: std::sync::Arc<dyn Plugin> = std::sync::Arc::new(QueryReadingAuth {
+                name: "tok".to_string(),
+                seen: seen.clone(),
+            });
+            let builtin: std::sync::Arc<dyn Plugin> = std::sync::Arc::new(
+                KeyAuth::new(&json!({"key_location": format!("query:{builtin_name}")}))
+                    .expect("valid query key auth config"),
+            );
+            let auth_plugins = vec![custom, builtin];
+            let mut ctx = context_with_raw_query(raw_query);
+            let rejection = ferrum_edge::proxy::run_authentication_phase(
+                mode,
+                &auth_plugins,
+                &mut ctx,
+                &consumer_index,
+            )
+            .await;
+            assert!(rejection.is_some(), "{label}: nothing authenticates");
+            assert_eq!(
+                seen.lock().unwrap().first().copied(),
+                Some(expected),
+                "{label}"
+            );
+        }
+    }
+}
+
+/// A custom authentication plugin that marks its own (plugin-owned, mutable)
+/// query location through the public discovery helper, then changes the
+/// name's text in place (same storage, same length) before extracting it
+/// through the shared extractor.
+struct RenamingQueryAuth {
+    locations: std::sync::Mutex<Vec<ferrum_edge::plugins::utils::token_extract::TokenLocation>>,
+    seen_invalid_format: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl Plugin for RenamingQueryAuth {
+    fn name(&self) -> &str {
+        "renaming_query_auth"
+    }
+
+    fn is_auth_plugin(&self) -> bool {
+        true
+    }
+
+    fn mark_query_credentials_for_redaction(&self, ctx: &mut RequestContext) {
+        use ferrum_edge::plugins::utils::token_extract::{
+            TokenLocation, mark_present_query_credential_locations,
+        };
+        let mut locations = self.locations.lock().unwrap();
+        mark_present_query_credential_locations(ctx, &locations);
+        if let Some(TokenLocation::QueryParam(name)) = locations.first_mut() {
+            name.replace_range(.., "xyz");
+        }
+    }
+
+    async fn authenticate(
+        &self,
+        ctx: &mut RequestContext,
+        _consumer_index: &ConsumerIndex,
+    ) -> PluginResult {
+        use ferrum_edge::plugins::utils::auth_flow::ExtractedCredential;
+        use ferrum_edge::plugins::utils::token_extract::{
+            TokenLocationExtract, extract_from_location,
+        };
+        let locations = self.locations.lock().unwrap();
+        if matches!(
+            extract_from_location(&locations[0], ctx),
+            TokenLocationExtract::Credential(ExtractedCredential::InvalidFormat(_))
+        ) {
+            self.seen_invalid_format
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        PluginResult::Reject {
+            status_code: 401,
+            body: r#"{"error":"custom"}"#.to_string(),
+            headers: HashMap::new(),
+        }
+    }
+}
+
+/// A custom plugin's discovery records no scan, so its name changing text in
+/// place after discovery cannot reuse the old text's verdict: the shared
+/// extractor still refuses the `;` alias of the new text. The built-in scans
+/// recorded during the phase are forgotten when the dispatcher returns.
+#[tokio::test]
+async fn a_custom_name_changed_after_discovery_is_rescanned() {
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for mode in [
+        ferrum_edge::config::types::AuthMode::Single,
+        ferrum_edge::config::types::AuthMode::Multi,
+    ] {
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let custom: std::sync::Arc<dyn Plugin> = std::sync::Arc::new(RenamingQueryAuth {
+            locations: std::sync::Mutex::new(vec![
+                ferrum_edge::plugins::utils::token_extract::TokenLocation::QueryParam(
+                    "tok".to_string(),
+                ),
+            ]),
+            seen_invalid_format: seen.clone(),
+        });
+        let builtin: std::sync::Arc<dyn Plugin> = std::sync::Arc::new(
+            KeyAuth::new(&json!({"key_location": "query:other"}))
+                .expect("valid query key auth config"),
+        );
+        let auth_plugins = vec![custom, builtin];
+        let mut ctx = context_with_raw_query("carrier=;xyz=1&tok=2&other=3");
+        let label = format!("{mode:?}");
+        assert!(
+            ferrum_edge::proxy::run_authentication_phase(
+                mode,
+                &auth_plugins,
+                &mut ctx,
+                &consumer_index
+            )
+            .await
+            .is_some(),
+            "{label}"
+        );
+        assert!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            "{label}: the renamed location's `;` alias is refused"
+        );
+        assert_eq!(
+            ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(&ctx),
+            0,
+            "{label}: no scan outlives the authentication phase"
+        );
+    }
+}
+
+/// A custom authentication plugin that never completes, after reporting how
+/// many query credential scans were recorded when it was called.
+struct PendingAuth {
+    scans_seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Plugin for PendingAuth {
+    fn name(&self) -> &str {
+        "pending_auth"
+    }
+
+    fn is_auth_plugin(&self) -> bool {
+        true
+    }
+
+    async fn authenticate(
+        &self,
+        ctx: &mut RequestContext,
+        _consumer_index: &ConsumerIndex,
+    ) -> PluginResult {
+        self.scans_seen.store(
+            ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(ctx),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+}
+
+/// Cancelling the authentication phase at an await point skips its own
+/// cleanup. A recorded scan left on the retained context keeps the plugin
+/// that owns the scanned name alive, so that name's storage cannot be freed
+/// and reused for different text while the entry exists; replacing the raw
+/// query drops the entry and releases the plugin.
+#[tokio::test]
+async fn a_cancelled_authentication_phase_leaves_only_pinned_scans() {
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for mode in [
+        ferrum_edge::config::types::AuthMode::Single,
+        ferrum_edge::config::types::AuthMode::Multi,
+    ] {
+        let label = format!("{mode:?}");
+        let scans_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut ctx = context_with_raw_query("tok=x&keep=1");
+        let key_auth: std::sync::Arc<dyn Plugin> = std::sync::Arc::new(
+            KeyAuth::new(&json!({"key_location": "query:tok"}))
+                .expect("valid query key auth config"),
+        );
+        let key_auth_alive = std::sync::Arc::downgrade(&key_auth);
+        {
+            let auth_plugins: Vec<std::sync::Arc<dyn Plugin>> = vec![
+                std::sync::Arc::new(PendingAuth {
+                    scans_seen: scans_seen.clone(),
+                }),
+                key_auth,
+            ];
+            let phase = ferrum_edge::proxy::run_authentication_phase(
+                mode,
+                &auth_plugins,
+                &mut ctx,
+                &consumer_index,
+            );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), phase)
+                    .await
+                    .is_err(),
+                "{label}: the phase is pending"
+            );
+        }
+        assert_eq!(
+            scans_seen.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{label}: key_auth's discovery scan was recorded during the phase"
+        );
+        assert_eq!(
+            ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(&ctx),
+            1,
+            "{label}: the cancelled phase did not clear its entry"
+        );
+        assert!(
+            key_auth_alive.upgrade().is_some(),
+            "{label}: the entry keeps the name's owner alive after the plugin list is gone"
+        );
+        ctx.set_raw_query_string("carrier=;tok=x".to_string());
+        assert!(
+            key_auth_alive.upgrade().is_none(),
+            "{label}: dropping the entry releases the owner"
+        );
+        let name = "tok".to_string();
+        assert!(ctx.query_credential_is_ambiguous(&name), "{label}");
+    }
+}
+
+/// A custom authentication plugin that reports how many query credential
+/// scans were recorded when it was called, then rejects.
+struct ScanCountingAuth {
+    scans_seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Plugin for ScanCountingAuth {
+    fn name(&self) -> &str {
+        "scan_counting_auth"
+    }
+
+    fn is_auth_plugin(&self) -> bool {
+        true
+    }
+
+    async fn authenticate(
+        &self,
+        ctx: &mut RequestContext,
+        _consumer_index: &ConsumerIndex,
+    ) -> PluginResult {
+        self.scans_seen.store(
+            ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(ctx),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        PluginResult::Reject {
+            status_code: 401,
+            body: r#"{"error":"custom"}"#.to_string(),
+            headers: HashMap::new(),
+        }
+    }
+}
+
+/// A route whose credentials come only from headers records no query
+/// credential scan for an ordinary query (pagination here), and a query-name
+/// owner records exactly its own name.
+#[tokio::test]
+async fn only_configured_query_names_are_recorded() {
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for (config, expected) in [
+        (json!({}), 0),
+        (json!({"key_location": "header:X-Key"}), 0),
+        (json!({"key_location": "query:tok"}), 1),
+    ] {
+        for mode in [
+            ferrum_edge::config::types::AuthMode::Single,
+            ferrum_edge::config::types::AuthMode::Multi,
+        ] {
+            let label = format!("{config} ({mode:?})");
+            let scans_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+            let auth_plugins: Vec<std::sync::Arc<dyn Plugin>> = vec![
+                std::sync::Arc::new(ScanCountingAuth {
+                    scans_seen: scans_seen.clone(),
+                }),
+                std::sync::Arc::new(KeyAuth::new(&config).expect("valid key auth config")),
+            ];
+            let mut ctx = context_with_raw_query("page=2&size=10");
+            assert!(
+                ferrum_edge::proxy::run_authentication_phase(
+                    mode,
+                    &auth_plugins,
+                    &mut ctx,
+                    &consumer_index
+                )
+                .await
+                .is_some(),
+                "{label}"
+            );
+            assert_eq!(
+                scans_seen.load(std::sync::atomic::Ordering::SeqCst),
+                expected,
+                "{label}"
+            );
+        }
+    }
+}
+
+/// A single occurrence among other parameters, or a different name that
+/// merely shares a prefix, still authenticates.
+#[tokio::test]
+async fn test_key_auth_single_query_credential_still_authenticates() {
+    let plugin = KeyAuth::new(&json!({"key_location": "query:api_key"})).unwrap();
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for raw_query in [
+        "api_key=test-api-key",
+        "keep=1&api_key=test-api-key&keep=2",
+        "api_key=test-api-key&api_key_hint=x&xapi_key=y",
+        "api_key=test-api-key&&",
+    ] {
+        let mut ctx = context_with_raw_query(raw_query);
+        assert_continue(plugin.authenticate(&mut ctx, &consumer_index).await);
+        assert!(ctx.identified_consumer.is_some(), "{raw_query}");
+    }
+}
+
 // ── Borrowed credential lookup (no behavior change) ────────────────────────
 
 /// The authenticate hook borrows the key from the request instead of copying
@@ -1138,6 +1632,43 @@ async fn test_key_auth_array_retains_raw_utf8_and_semicolon_validation() {
     assert_reject_body(
         plugin.authenticate(&mut alias, &index).await,
         AMBIGUOUS_QUERY_BODY,
+    );
+}
+
+/// One instance with a header and a query location: a repeated query name is
+/// reported as the ambiguous query parameter even when the header location
+/// is populated too, so the client learns the repeat is the problem. A query
+/// name that appears once beside a populated header keeps the
+/// multi-location refusal.
+#[tokio::test]
+async fn test_key_auth_repeated_query_name_takes_precedence_over_multiple_locations() {
+    let plugin = KeyAuth::new(&json!({
+        "key_location": ["header:X-API-Key", "query:api_key"]
+    }))
+    .unwrap();
+    let index = ConsumerIndex::new(&[create_test_consumer()]);
+
+    for raw_query in [
+        "api_key=test-api-key&api_key=garbage",
+        "api_key=garbage&api%5Fkey=test-api-key",
+    ] {
+        let mut repeated = context_with_raw_query(raw_query);
+        repeated
+            .headers
+            .insert("x-api-key".to_string(), "test-api-key".to_string());
+        assert_reject_body(
+            plugin.authenticate(&mut repeated, &index).await,
+            AMBIGUOUS_QUERY_BODY,
+        );
+        assert!(repeated.identified_consumer.is_none(), "{raw_query}");
+    }
+
+    let mut once = context_with_raw_query("api_key=test-api-key&keep=1");
+    once.headers
+        .insert("x-api-key".to_string(), "test-api-key".to_string());
+    assert_reject_body(
+        plugin.authenticate(&mut once, &index).await,
+        r#"{"error":"Ambiguous API key locations"}"#,
     );
 }
 

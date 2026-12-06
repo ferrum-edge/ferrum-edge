@@ -467,14 +467,66 @@ pub fn semicolon_sub_pair_names_any(segment: &str, names: &HashSet<&str>) -> boo
 /// still-encoded name reads as `name` by its raw spelling, its RFC 3986
 /// percent-decoding, or (with a raw `+`) its form decoding
 /// (GHSA-c259-vchc-3vgr). A name with neither `%` nor `+` decodes to itself
-/// under both readings, so only the raw comparison runs and nothing is
-/// allocated.
+/// under both readings, so only the raw comparison runs. The decodings are
+/// compared byte by byte as they are produced, so nothing is allocated unless
+/// `name` itself holds U+FFFD (the only case where a lossy decoding of invalid
+/// UTF-8 could equal it).
 pub fn query_name_matches(raw_name: &str, name: &str) -> bool {
-    raw_name == name
-        || ((raw_name.contains('%') || raw_name.contains('+'))
-            && query_name_decodings(raw_name)
-                .iter()
-                .any(|decoded| decoded == name))
+    if raw_name == name {
+        return true;
+    }
+    let has_plus = raw_name.contains('+');
+    if !has_plus && !raw_name.contains('%') {
+        return false;
+    }
+    if name.contains(char::REPLACEMENT_CHARACTER) {
+        return query_name_decodings(raw_name)
+            .iter()
+            .any(|decoded| decoded == name);
+    }
+    decoded_query_name_equals(raw_name, name, false)
+        || (has_plus && decoded_query_name_equals(raw_name, name, true))
+}
+
+/// Whether `raw`, percent-decoded (and with `form`, with each raw `+` read as
+/// a space first, so `%2B` stays a literal plus), is exactly the bytes of
+/// `name`. A `%` not followed by two hex digits stays literal, as in
+/// [`percent_decode_str`]. Because `name` is valid UTF-8, equal bytes mean
+/// the lossy decoding equals `name`; any invalid UTF-8 the decoding produced
+/// would make the bytes differ.
+fn decoded_query_name_equals(raw: &str, name: &str, form: bool) -> bool {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let raw = raw.as_bytes();
+    let mut expected = name.as_bytes().iter();
+    let mut index = 0;
+    while index < raw.len() {
+        let byte = match raw[index] {
+            b'%' => match (
+                raw.get(index + 1).copied().and_then(hex),
+                raw.get(index + 2).copied().and_then(hex),
+            ) {
+                (Some(high), Some(low)) => {
+                    index += 2;
+                    (high << 4) | low
+                }
+                _ => b'%',
+            },
+            b'+' if form => b' ',
+            other => other,
+        };
+        if expected.next() != Some(&byte) {
+            return false;
+        }
+        index += 1;
+    }
+    expected.next().is_none()
 }
 
 /// [`query_name_matches`] against a set of names.
@@ -535,6 +587,50 @@ pub fn query_has_semicolon_credential_alias(raw_query: Option<&str>, name: &str)
             query_name_matches(sub_name, name)
         })
     })
+}
+
+/// Whether `raw_query` carries `name` in more than one `&`-separated pair
+/// (`api_key=a&api_key=b`).
+///
+/// Ferrum's decoded query map keeps the LAST occurrence, while many backends
+/// read the FIRST, so a repeated credential parameter would let the gateway
+/// authenticate one value while the backend reads another. Each pair matches
+/// by its raw name or by any decoding [`query_name_decodings`] reports (the
+/// [`query_name_matches`] contract the outbound strip uses), so
+/// `api_key=a&api%5Fkey=b` is a repeat too. Any second occurrence counts,
+/// including a valueless `?api_key` and a value identical to the first.
+/// Allocation-free unless `name` itself contains `U+FFFD`.
+pub fn query_has_repeated_credential_param(raw_query: Option<&str>, name: &str) -> bool {
+    let Some(raw_query) = raw_query else {
+        return false;
+    };
+    let mut seen = false;
+    for pair in raw_query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let raw_name = pair
+            .split_once('=')
+            .map_or(pair, |(pair_name, _)| pair_name);
+        if query_name_matches(raw_name, name) {
+            if seen {
+                return true;
+            }
+            seen = true;
+        }
+    }
+    false
+}
+
+/// Whether a configured query credential location is ambiguous in
+/// `raw_query`: its name rides behind a `;` sub-parameter
+/// ([`query_has_semicolon_credential_alias`]) or occurs in more than one `&`
+/// pair ([`query_has_repeated_credential_param`]). Either way Ferrum and the
+/// backend can read different values as the credential, so every
+/// authentication plugin refuses such a request instead of choosing one.
+pub fn query_credential_param_is_ambiguous(raw_query: Option<&str>, name: &str) -> bool {
+    query_has_semicolon_credential_alias(raw_query, name)
+        || query_has_repeated_credential_param(raw_query, name)
 }
 
 /// Whether every `%` in `value` begins a complete `%HH` triplet.

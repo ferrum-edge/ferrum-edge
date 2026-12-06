@@ -45,6 +45,7 @@ use super::utils::jwks_store::{
 use super::utils::jwt_verifier::{JwtVerifyParams, verify_jwt_with_jwks};
 use super::utils::log_helpers::redacted_endpoint_url_str;
 use super::utils::oauth_client_auth::{self, PrivateKeyDecodeError};
+use super::utils::query::query_has_repeated_credential_param;
 use super::utils::response_body::read_response_body_bounded;
 use super::utils::scope_role_check::{self, ScopeRoleRequirements};
 use super::utils::session_cookie::{
@@ -1578,6 +1579,21 @@ impl OidcRelyingParty {
     }
 
     async fn handle_callback(&self, ctx: &mut RequestContext) -> PluginResult {
+        // RFC 6749 §3.1: a response parameter must not appear more than once.
+        // The decoded map keeps the last occurrence, so a repeated `state`,
+        // `code` or `error` is refused before any state is consumed or the
+        // provider is contacted, rather than resolved to one of the values.
+        let raw_query = ctx.raw_query_string();
+        if ["state", "code", "error"]
+            .iter()
+            .any(|name| query_has_repeated_credential_param(raw_query, name))
+        {
+            return self.callback_reject(
+                400,
+                r#"{"error":"Repeated callback parameter"}"#.to_string(),
+                None,
+            );
+        }
         let Some(state) = ctx.query_params.get("state").cloned() else {
             return self.callback_reject(400, r#"{"error":"Missing state"}"#.to_string(), None);
         };

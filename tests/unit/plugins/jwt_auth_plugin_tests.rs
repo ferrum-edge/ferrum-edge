@@ -1862,6 +1862,52 @@ async fn semicolon_aliased_query_token_is_refused_in_single_auth() {
     }
 }
 
+/// A repeated `&` query token is refused like a `;` alias: Ferrum's decoded
+/// map keeps the last occurrence, while many backends read the first, so the
+/// gateway and the backend could read different tokens.
+#[tokio::test]
+async fn repeated_query_token_is_refused_in_single_auth() {
+    let plugin = std::sync::Arc::new(JwtAuth::new(&json!({"token_lookup": "query:jwt"})).unwrap());
+    let auth_plugins: Vec<std::sync::Arc<dyn Plugin>> = vec![plugin.clone()];
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    let token = create_jwt_token(
+        &json!({"sub": "testuser"}),
+        "test-jwt-secret-0123456789abcdefghij",
+    );
+    for raw_query in [
+        // Valid token last: the last-wins map would have authenticated it.
+        format!("jwt=garbage&jwt={token}"),
+        format!("jwt={token}&jwt=garbage"),
+        format!("jwt={token}&jwt={token}"),
+        // Percent-encoded spelling of the same name.
+        format!("jwt=garbage&j%77t={token}"),
+    ] {
+        let mut ctx = context_with_raw_query(&raw_query);
+        assert_reject_body(
+            plugin.authenticate(&mut ctx, &consumer_index).await,
+            AMBIGUOUS_QUERY_TOKEN_BODY,
+        );
+        assert!(ctx.identified_consumer.is_none(), "{raw_query}");
+
+        let mut ctx = context_with_raw_query(&raw_query);
+        let (status, _, _) = ferrum_edge::proxy::run_authentication_phase(
+            ferrum_edge::config::types::AuthMode::Single,
+            &auth_plugins,
+            &mut ctx,
+            &consumer_index,
+        )
+        .await
+        .expect("a repeated query token must be rejected");
+        assert_eq!(status, 401, "{raw_query}");
+        assert!(ctx.identified_consumer.is_none(), "{raw_query}");
+    }
+
+    // One occurrence still authenticates.
+    let mut ctx = context_with_raw_query(&format!("keep=1&jwt={token}&keep=2"));
+    assert_continue(plugin.authenticate(&mut ctx, &consumer_index).await);
+    assert!(ctx.identified_consumer.is_some());
+}
+
 #[tokio::test]
 async fn semicolon_inside_a_query_value_is_not_a_token_alias() {
     let plugin = JwtAuth::new(&json!({"token_lookup": "query:jwt"})).unwrap();
@@ -1873,6 +1919,72 @@ async fn semicolon_inside_a_query_value_is_not_a_token_alias() {
     let mut ctx = context_with_raw_query(&format!("jwt={token}&carrier=a;b=c"));
     assert_continue(plugin.authenticate(&mut ctx, &consumer_index).await);
     assert!(ctx.identified_consumer.is_some());
+}
+
+/// A repeated query token is refused for the whole request even when another
+/// mechanism would authenticate it, in either multi-auth order, including a
+/// configured name that Ferrum's decoded map does not hold under its raw
+/// spelling. Discovery still marks every occurrence for policy redaction.
+#[tokio::test]
+async fn repeated_query_token_is_refused_even_beside_another_mechanism() {
+    let key_plugin = std::sync::Arc::new(
+        ferrum_edge::plugins::key_auth::KeyAuth::new(&json!({})).expect("valid key auth config"),
+    );
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for (name, raw_query) in [
+        (
+            "tenant_jwt",
+            "tenant_jwt=one.jwt.value&keep=1&tenant%5Fjwt=two.jwt.value",
+        ),
+        ("tok%41", "tok%41=one.jwt.value&keep=1&tok%41=two.jwt.value"),
+    ] {
+        let jwt_plugin = std::sync::Arc::new(
+            JwtAuth::new(&json!({
+                "token_lookup": format!("query:{name}"),
+                "hide_credentials": true
+            }))
+            .unwrap(),
+        );
+        for auth_plugins in [
+            vec![
+                key_plugin.clone() as std::sync::Arc<dyn Plugin>,
+                jwt_plugin.clone() as std::sync::Arc<dyn Plugin>,
+            ],
+            vec![
+                jwt_plugin.clone() as std::sync::Arc<dyn Plugin>,
+                key_plugin.clone() as std::sync::Arc<dyn Plugin>,
+            ],
+        ] {
+            let mut ctx = context_with_raw_query(raw_query);
+            if name == "tok%41" {
+                assert!(!ctx.query_params.contains_key(name));
+            }
+            ctx.headers
+                .insert("x-api-key".to_string(), "test-api-key".to_string());
+            let (status, body, _) = ferrum_edge::proxy::run_authentication_phase(
+                ferrum_edge::config::types::AuthMode::Multi,
+                &auth_plugins,
+                &mut ctx,
+                &consumer_index,
+            )
+            .await
+            .unwrap_or_else(|| panic!("{raw_query} was admitted"));
+            assert_eq!(status, 401, "{raw_query}");
+            assert_eq!(
+                &body[..],
+                AMBIGUOUS_QUERY_TOKEN_BODY.as_bytes(),
+                "{raw_query}"
+            );
+            assert!(ctx.identified_consumer.is_none(), "{raw_query}");
+            assert_eq!(
+                ctx.metadata
+                    .get(&format!("auth.query_credential_param.{name}"))
+                    .map(String::as_str),
+                Some("true"),
+                "{raw_query}"
+            );
+        }
+    }
 }
 
 /// Another mechanism wins a multi-auth chain before `jwt_auth` runs while the

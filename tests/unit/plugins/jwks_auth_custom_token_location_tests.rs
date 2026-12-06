@@ -446,6 +446,10 @@ async fn custom_header_token_does_not_reach_default_provider_without_authorizati
 const AMBIGUOUS_QUERY_TOKEN_BODY: &str = r#"{"error":"Ambiguous token query parameter"}"#;
 
 fn query_only_plugin(forward_original_token: bool) -> JwksAuth {
+    query_only_plugin_named("access_token", forward_original_token)
+}
+
+fn query_only_plugin_named(param: &str, forward_original_token: bool) -> JwksAuth {
     let jwks = build_rsa_jwks_from_pem(include_bytes!(
         "../../../tests/fixtures/test_rsa_public.pem"
     ))
@@ -455,7 +459,7 @@ fn query_only_plugin(forward_original_token: bool) -> JwksAuth {
             "providers": [{
                 "issuer": "https://issuer.example.com",
                 "jwks": jwks,
-                "from_params": ["access_token"],
+                "from_params": [param],
                 "forward_original_token": forward_original_token
             }]
         }),
@@ -469,6 +473,52 @@ fn ctx_with_raw_query(raw_query: &str) -> ferrum_edge::plugins::RequestContext {
     ctx.set_raw_query_string(raw_query.to_string());
     ctx.materialize_query_params();
     ctx
+}
+
+/// A repeated `&` `from_params` token is refused like a `;` alias, whichever
+/// occurrence holds the valid token. (Terminal refusal beside a valid header
+/// token is covered by
+/// `ambiguous_query_token_is_terminal_beside_a_valid_header_token`.)
+#[tokio::test]
+async fn repeated_query_token_is_refused_in_single_auth() {
+    let plugin = std::sync::Arc::new(query_only_plugin(true));
+    let auth_plugins: Vec<std::sync::Arc<dyn Plugin>> = vec![plugin.clone()];
+    let token = token_for("query-user");
+    for raw_query in [
+        format!("access_token=garbage&access_token={token}"),
+        format!("access_token={token}&access_token=garbage"),
+        format!("access_token=garbage&access%5Ftoken={token}"),
+    ] {
+        let mut ctx = ctx_with_raw_query(&raw_query);
+        assert_reject_body(
+            plugin
+                .authenticate(&mut ctx, &ConsumerIndex::new(&[]))
+                .await,
+            AMBIGUOUS_QUERY_TOKEN_BODY,
+        );
+        assert!(ctx.authenticated_identity.is_none(), "{raw_query}");
+
+        let mut ctx = ctx_with_raw_query(&raw_query);
+        let (status, _, _) = ferrum_edge::proxy::run_authentication_phase(
+            ferrum_edge::config::types::AuthMode::Single,
+            &auth_plugins,
+            &mut ctx,
+            &ConsumerIndex::new(&[]),
+        )
+        .await
+        .expect("a repeated query token must be rejected");
+        assert_eq!(status, 401, "{raw_query}");
+        assert!(ctx.authenticated_identity.is_none(), "{raw_query}");
+    }
+
+    // One occurrence still authenticates.
+    let mut ctx = ctx_with_raw_query(&format!("keep=1&access_token={token}&keep=2"));
+    assert_continue(
+        plugin
+            .authenticate(&mut ctx, &ConsumerIndex::new(&[]))
+            .await,
+    );
+    assert_eq!(ctx.authenticated_identity.as_deref(), Some("query-user"));
 }
 
 #[tokio::test]
@@ -595,12 +645,13 @@ async fn semicolon_aliased_query_token_respects_forward_original_token() {
     );
 }
 
-/// A `;` alias at any configured query location is terminal for the
-/// instance: a valid token in another location (explicit `Authorization`, a
-/// later provider's implicit `Bearer` fallback, or a provider with the
-/// opposite forwarding setting) must not mask it, in either provider order.
+/// A `;` alias or a repeated `&` pair at any configured query location is
+/// terminal for the instance: a valid token in another location (explicit
+/// `Authorization`, a later provider's implicit `Bearer` fallback, or a
+/// provider with the opposite forwarding setting) must not mask it, in either
+/// provider order.
 #[tokio::test]
-async fn semicolon_aliased_query_token_is_terminal_beside_a_valid_header_token() {
+async fn ambiguous_query_token_is_terminal_beside_a_valid_header_token() {
     let jwks = build_rsa_jwks_from_pem(include_bytes!(
         "../../../tests/fixtures/test_rsa_public.pem"
     ))
@@ -634,6 +685,8 @@ async fn semicolon_aliased_query_token_is_terminal_beside_a_valid_header_token()
         for raw_query in [
             "carrier=;access_token=other.jwt.value",
             "access_token;x=1&carrier=1",
+            "access_token=one.jwt.value&access_token=other.jwt.value",
+            "access_token=one.jwt.value&keep=1&access%5Ftoken=one.jwt.value",
         ] {
             let mut ctx = ctx_with_raw_query(raw_query);
             ctx.headers
@@ -675,5 +728,120 @@ async fn semicolon_aliased_query_token_is_terminal_beside_a_valid_header_token()
             Some("header-user"),
             "{config}"
         );
+    }
+}
+
+/// A repeated `from_params` token is refused for the whole request even when
+/// another mechanism would authenticate it, in either multi-auth order and
+/// after an earlier single-mode success, including a raw-spelled name the
+/// decoded map does not hold. Discovery still marks it for redaction.
+#[tokio::test]
+async fn repeated_query_token_is_refused_even_beside_another_mechanism() {
+    let key_plugin = std::sync::Arc::new(
+        ferrum_edge::plugins::key_auth::KeyAuth::new(&json!({})).expect("valid key auth config"),
+    );
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    let token = token_for("query-user");
+    for (name, raw_query) in [
+        (
+            "access_token",
+            format!("access_token=garbage&keep=1&access%5Ftoken={token}"),
+        ),
+        ("tok%41", "tok%41=one&keep=1&tok%41=two".to_string()),
+    ] {
+        let jwks_plugin = std::sync::Arc::new(query_only_plugin_named(name, false));
+        for (mode, auth_plugins) in [
+            (
+                ferrum_edge::config::types::AuthMode::Multi,
+                vec![
+                    key_plugin.clone() as std::sync::Arc<dyn Plugin>,
+                    jwks_plugin.clone() as std::sync::Arc<dyn Plugin>,
+                ],
+            ),
+            (
+                ferrum_edge::config::types::AuthMode::Multi,
+                vec![
+                    jwks_plugin.clone() as std::sync::Arc<dyn Plugin>,
+                    key_plugin.clone() as std::sync::Arc<dyn Plugin>,
+                ],
+            ),
+            (
+                ferrum_edge::config::types::AuthMode::Single,
+                vec![
+                    key_plugin.clone() as std::sync::Arc<dyn Plugin>,
+                    jwks_plugin.clone() as std::sync::Arc<dyn Plugin>,
+                ],
+            ),
+        ] {
+            let mode_label = format!("{mode:?}");
+            let mut ctx = ctx_with_raw_query(&raw_query);
+            if name == "tok%41" {
+                assert!(!ctx.query_params.contains_key(name));
+            }
+            ctx.headers
+                .insert("x-api-key".to_string(), "test-api-key".to_string());
+            let (status, body, _) = ferrum_edge::proxy::run_authentication_phase(
+                mode,
+                &auth_plugins,
+                &mut ctx,
+                &consumer_index,
+            )
+            .await
+            .unwrap_or_else(|| panic!("{raw_query} ({mode_label}) was admitted"));
+            assert_eq!(status, 401, "{raw_query}");
+            assert_eq!(
+                &body[..],
+                AMBIGUOUS_QUERY_TOKEN_BODY.as_bytes(),
+                "{raw_query}"
+            );
+            assert!(ctx.authenticated_identity.is_none());
+            assert!(ctx.identified_consumer.is_none());
+            assert_eq!(
+                ctx.metadata
+                    .get(&format!("auth.query_credential_param.{name}"))
+                    .map(String::as_str),
+                Some("true")
+            );
+        }
+    }
+}
+
+/// Two query mechanisms whose names overlap under form decoding: the pair
+/// `access+token=<key>` is the only occurrence of `key_auth`'s literal
+/// `access+token`, but together with `access%20token` it repeats `jwks_auth`'s
+/// `access token`. The request-wide refusal stops `key_auth` from
+/// authenticating one of the repeated pairs.
+#[tokio::test]
+async fn overlapping_query_names_cannot_authenticate_a_repeated_pair() {
+    let key_plugin = std::sync::Arc::new(
+        ferrum_edge::plugins::key_auth::KeyAuth::new(
+            &json!({"key_location": "query:access+token"}),
+        )
+        .expect("valid key auth config"),
+    );
+    let jwks_plugin = std::sync::Arc::new(query_only_plugin_named("access token", true));
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for auth_plugins in [
+        vec![
+            jwks_plugin.clone() as std::sync::Arc<dyn Plugin>,
+            key_plugin.clone() as std::sync::Arc<dyn Plugin>,
+        ],
+        vec![
+            key_plugin.clone() as std::sync::Arc<dyn Plugin>,
+            jwks_plugin.clone() as std::sync::Arc<dyn Plugin>,
+        ],
+    ] {
+        let mut ctx = ctx_with_raw_query("access+token=test-api-key&access%20token=other");
+        let (status, body, _) = ferrum_edge::proxy::run_authentication_phase(
+            ferrum_edge::config::types::AuthMode::Multi,
+            &auth_plugins,
+            &mut ctx,
+            &consumer_index,
+        )
+        .await
+        .expect("the repeated form-decoded name must be refused");
+        assert_eq!(status, 401);
+        assert_eq!(&body[..], AMBIGUOUS_QUERY_TOKEN_BODY.as_bytes());
+        assert!(ctx.identified_consumer.is_none());
     }
 }

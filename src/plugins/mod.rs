@@ -2489,6 +2489,97 @@ impl<T: Clone + Default> Clone for LazyShared<T> {
     }
 }
 
+/// The authentication phase's memo of query credential ambiguity scans,
+/// keyed by the address and length of the configured name scanned (no copy
+/// of the name).
+///
+/// An address identifies its text only while the storage is alive and
+/// unchanged, so entries are recorded only by built-in plugins' redaction
+/// discovery while [`crate::proxy::run_authentication_phase_with_envelope`]
+/// iterates them, for names owned by that plugin's own config (immutable
+/// through `&self`), and each entry holds a reference to that plugin. The
+/// name's storage therefore outlives the entry whatever happens to the
+/// dispatcher call or the caller's plugin list (a cancelled phase, a
+/// retained context), so a key can never match different text. The
+/// dispatcher clears the memo when it starts and before it returns, a clone
+/// starts empty, and a name nothing recorded (a custom plugin's, or any read
+/// outside the phase) is always scanned fresh.
+#[derive(Default)]
+pub(crate) struct QueryCredentialScans {
+    /// The built-in plugin whose discovery is running, while recording.
+    recording: Option<Arc<dyn Plugin>>,
+    /// The first recorded scan, held inline: a route with one configured
+    /// query name (the common case) never allocates for the memo.
+    first: Option<((usize, usize), QueryCredentialScan)>,
+    /// Every further distinct recorded scan. The map (and its hasher seed)
+    /// is created only when a second distinct name is recorded, so building
+    /// or cloning a context never constructs it.
+    overflow: Option<HashMap<(usize, usize), QueryCredentialScan>>,
+}
+
+/// One recorded scan and the plugin that owns the scanned name.
+struct QueryCredentialScan {
+    semicolon_alias: bool,
+    repeated: bool,
+    _owner: Arc<dyn Plugin>,
+}
+
+impl QueryCredentialScans {
+    fn key(name: &str) -> (usize, usize) {
+        (name.as_ptr() as usize, name.len())
+    }
+
+    fn scan(&self, name: &str) -> Option<(bool, bool)> {
+        let (first_key, first) = self.first.as_ref()?;
+        let key = Self::key(name);
+        let scan = if *first_key == key {
+            first
+        } else {
+            self.overflow.as_ref()?.get(&key)?
+        };
+        Some((scan.semicolon_alias, scan.repeated))
+    }
+
+    fn insert(&mut self, key: (usize, usize), scan: QueryCredentialScan) {
+        match &mut self.first {
+            None => self.first = Some((key, scan)),
+            Some((first_key, first)) if *first_key == key => *first = scan,
+            Some(_) => {
+                self.overflow
+                    .get_or_insert_with(HashMap::new)
+                    .insert(key, scan);
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.overflow.as_ref().map_or(0, HashMap::len)
+    }
+
+    /// Forget every recorded scan, releasing any overflow storage.
+    fn clear_entries(&mut self) {
+        self.first = None;
+        self.overflow = None;
+    }
+}
+
+impl Clone for QueryCredentialScans {
+    /// Starts empty and not recording: reads on a clone rescan.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for QueryCredentialScans {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("QueryCredentialScans")
+            .field("recording", &self.recording.is_some())
+            .field("scans", &self.len())
+            .finish()
+    }
+}
+
 /// Context passed through the plugin pipeline for a single request.
 ///
 /// Headers and query parameters are lazily materialized to avoid per-request
@@ -2621,6 +2712,11 @@ pub struct RequestContext {
     /// after query-param materialization so security plugins can inspect raw
     /// duplicate pairs. Unmodified when no query mutation/strip applies.
     raw_query_string: Option<String>,
+    /// Query credential ambiguity scans that built-in redaction discovery ran
+    /// during the current authentication phase; see
+    /// [`QueryCredentialScans`]. Lock-free, cleared when the raw query
+    /// changes, and never carried into a clone.
+    query_credential_scans: QueryCredentialScans,
     /// Backend-bound query after `request_transformer` ordered mutations.
     /// `None` means "use [`Self::raw_query_string`] unchanged" (ordinary
     /// no-transform hot path). `Some("")` is an explicit empty outbound query
@@ -4897,6 +4993,7 @@ impl RequestContext {
             headers_materialized: false,
             request_header_passthrough: None,
             raw_query_string: None,
+            query_credential_scans: QueryCredentialScans::default(),
             outbound_query_string: None,
             replay_request_body_empty_proven: false,
             query_params_materialized: false,
@@ -6598,6 +6695,9 @@ impl RequestContext {
             headers_materialized: true,
             request_header_passthrough: None,
             raw_query_string: self.raw_query_string.clone(),
+            // Never carried (see `QueryCredentialScans`); reads here rescan
+            // the carried raw query.
+            query_credential_scans: QueryCredentialScans::default(),
             outbound_query_string: self.outbound_query_string.clone(),
             replay_request_body_empty_proven: self.replay_request_body_empty_proven,
             // Carry the materialization state with the query strings. Leaving
@@ -8226,7 +8326,90 @@ impl RequestContext {
         self.query_params.clear();
         self.query_params_materialized = false;
         self.outbound_query_string = None;
+        self.query_credential_scans.clear_entries();
         self.raw_query_string = (!qs.is_empty()).then_some(qs);
+    }
+
+    /// The `(semicolon_alias, repeated)` scan of the raw query for one
+    /// configured query credential name: the scan built-in discovery recorded
+    /// for this exact configured name during the current authentication
+    /// phase when there is one, otherwise a fresh scan. Free when the request
+    /// has no query.
+    fn query_credential_scan(&self, name: &str) -> (bool, bool) {
+        let Some(raw_query) = self.raw_query_string.as_deref() else {
+            return (false, false);
+        };
+        if let Some(scan) = self.query_credential_scans.scan(name) {
+            return scan;
+        }
+        (
+            utils::query::query_has_semicolon_credential_alias(Some(raw_query), name),
+            utils::query::query_has_repeated_credential_param(Some(raw_query), name),
+        )
+    }
+
+    /// Scan the raw query for one configured query credential name and
+    /// return whether it is ambiguous (as
+    /// [`Self::query_credential_is_ambiguous`]). While the dispatcher runs a
+    /// built-in plugin's redaction discovery the scan is also recorded for
+    /// the rest of that authentication phase; any other caller only scans.
+    /// Free when the request has no query.
+    pub(crate) fn note_query_credential_ambiguity(&mut self, name: &str) -> bool {
+        if self.raw_query_string.is_none() {
+            return false;
+        }
+        if let Some((semicolon_alias, repeated)) = self.query_credential_scans.scan(name) {
+            return semicolon_alias || repeated;
+        }
+        let (semicolon_alias, repeated) = self.query_credential_scan(name);
+        if let Some(owner) = self.query_credential_scans.recording.clone() {
+            let scan = QueryCredentialScan {
+                semicolon_alias,
+                repeated,
+                _owner: owner,
+            };
+            self.query_credential_scans
+                .insert(QueryCredentialScans::key(name), scan);
+        }
+        semicolon_alias || repeated
+    }
+
+    /// Forget every recorded scan and stop recording.
+    pub(crate) fn clear_query_credential_scans(&mut self) {
+        let memo = &mut self.query_credential_scans;
+        memo.recording = None;
+        memo.clear_entries();
+    }
+
+    /// Record discovery scans only while `owner` is set: the dispatcher sets
+    /// it to the BUILT-IN plugin whose redaction discovery it is running, so
+    /// each recorded name is owned by that plugin's config, which the entry
+    /// keeps alive.
+    pub(crate) fn set_query_credential_scan_recording(&mut self, owner: Option<&Arc<dyn Plugin>>) {
+        self.query_credential_scans.recording = owner.cloned();
+    }
+
+    /// How many scans are recorded (test support).
+    #[cfg(feature = "test-support")]
+    pub(crate) fn recorded_query_credential_scan_count(&self) -> usize {
+        self.query_credential_scans.len()
+    }
+
+    /// Whether the configured query credential `name` is ambiguous in the raw
+    /// query: a `;` sub-pair alias or a repeated `&` pair
+    /// ([`utils::query::query_credential_param_is_ambiguous`]), reusing
+    /// discovery's scan of the same configured name.
+    pub fn query_credential_is_ambiguous(&self, name: &str) -> bool {
+        let (semicolon_alias, repeated) = self.query_credential_scan(name);
+        semicolon_alias || repeated
+    }
+
+    /// Whether the configured query credential `name` occurs in more than one
+    /// `&` pair of the raw query
+    /// ([`utils::query::query_has_repeated_credential_param`]), reusing
+    /// discovery's scan of the same configured name.
+    pub fn query_credential_is_repeated(&self, name: &str) -> bool {
+        self.query_credential_scan(name).1
     }
 
     /// Borrow the raw query string without materializing it.
@@ -12396,6 +12579,27 @@ pub trait Plugin: Any + Send + Sync {
     /// auth plugin before multi-auth can stop at the first success, allowing
     /// later authorization plugins to omit every possible query credential.
     fn mark_query_credentials_for_redaction(&self, _ctx: &mut RequestContext) {}
+
+    /// Whether this plugin's configuration reads a credential from a query
+    /// parameter. The authentication dispatcher records a built-in plugin's
+    /// discovery scans for reuse only when this is `true`, so for a header- or
+    /// certificate-only plugin it skips the built-in type lookup, the scan
+    /// recording, and the plugin reference an entry would hold.
+    fn has_query_credential_locations(&self) -> bool {
+        false
+    }
+
+    /// This plugin's rejection when one of its configured query credential
+    /// names occurs in more than one `&`-separated pair of the request's raw
+    /// query, or `None`. Ferrum and the backend can read different
+    /// occurrences as the credential, so the authentication dispatcher
+    /// refuses such a request before any mechanism can authenticate it. The
+    /// dispatcher consults every configured auth plugin, including an
+    /// instance an execution trigger skips, because a skipped instance's
+    /// query names still reach the backend.
+    fn repeated_query_credential_rejection(&self, _ctx: &RequestContext) -> Option<PluginResult> {
+        None
+    }
 
     /// Request header names whose values contain reusable credentials and must
     /// be omitted from diagnostics and policy calls. Names are collected once

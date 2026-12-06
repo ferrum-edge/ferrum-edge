@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Repeated query credentials are refused.** `key_auth` (`query:<name>`),
+  `jwt_auth` (`token_lookup: query:<name>`), `jwks_auth` and
+  `oauth2_introspection` (`from_params`) now refuse, with `401`
+  (`Ambiguous API key query parameter` / `Ambiguous token query parameter`),
+  a request whose configured query credential name occurs in more than one
+  `&`-separated pair (matched by raw spelling or any percent/form decoding),
+  the same way a `;` sub-parameter alias is already refused. The refusal
+  applies to the whole request once it reaches the authentication phase
+  (an `oidc_relying_party` callback is answered earlier and is not
+  forwarded), in either `auth_mode`, including when the
+  owning instance is skipped by its execution trigger: it is returned before
+  any mechanism runs, so another plugin cannot authenticate the request or
+  supersede the refusal. `oidc_relying_party` refuses a callback that repeats `state`,
+  `code` or `error` with `400` (`Repeated callback parameter`) before it
+  consumes the pending login. Each of these parameters may appear at most
+  once.
+
 ### Changed
 
 - **`ai_rate_limiter` refuses a request larger than the whole budget with

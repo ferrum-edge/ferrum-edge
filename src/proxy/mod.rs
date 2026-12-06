@@ -37005,17 +37005,93 @@ pub async fn run_authentication_phase_with_envelope(
     consumer_index: &ConsumerIndex,
     uses_openai_auth_error_envelope: bool,
 ) -> Option<(u16, Bytes, HashMap<String, String>)> {
+    // The query credential scan memo only saves rescans within this phase;
+    // every entry pins the plugin owning its name, so a cancellation that
+    // skips the clear below leaves only sound entries.
+    ctx.clear_query_credential_scans();
+    let outcome = run_authentication_phase_with_scan_memo(
+        auth_mode,
+        auth_plugins,
+        ctx,
+        consumer_index,
+        uses_openai_auth_error_envelope,
+    )
+    .await;
+    ctx.clear_query_credential_scans();
+    outcome
+}
+
+async fn run_authentication_phase_with_scan_memo(
+    auth_mode: AuthMode,
+    auth_plugins: &[Arc<dyn Plugin>],
+    ctx: &mut RequestContext,
+    consumer_index: &ConsumerIndex,
+    uses_openai_auth_error_envelope: bool,
+) -> Option<(u16, Bytes, HashMap<String, String>)> {
     // Mark every configured query credential location before multi-auth can
     // stop at the first successful mechanism. Presence is enough to redact:
     // an invalid token may coexist with a different successful credential and
-    // must not cross the OPA policy-service boundary.
+    // must not cross the OPA policy-service boundary. A built-in plugin's
+    // discovery also records its scans of its own configured names, which the
+    // repeated-credential check and extraction below reuse; a custom plugin's
+    // discovery records nothing, since its names may be temporary.
+    // Without a query there is nothing to scan, record, or refuse.
+    let has_query = ctx.raw_query_string().is_some();
     for auth_plugin in auth_plugins {
+        // Only a built-in plugin with a configured query location records,
+        // and only then is its reference taken for the entries to hold.
+        let records = has_query
+            && auth_plugin.has_query_credential_locations()
+            && crate::plugins::is_builtin_plugin(auth_plugin.as_ref());
+        if records {
+            ctx.set_query_credential_scan_recording(Some(auth_plugin));
+        }
         auth_plugin.mark_query_credentials_for_redaction(ctx);
+        if records {
+            ctx.set_query_credential_scan_recording(None);
+        }
     }
     let applicable_auth_plugin_count = auth_plugins
         .iter()
         .filter(|plugin| plugin.authentication_applies(ctx))
         .count();
+
+    // A configured query credential name that occurs in more than one `&`
+    // pair is ambiguous: Ferrum's decoded map keeps the last occurrence while
+    // many backends read the first. It is refused for the whole request, in
+    // either auth mode, before any mechanism can authenticate it or supersede
+    // the refusal, with the owning plugin's own rejection. Every configured
+    // auth plugin is consulted, including one an execution trigger skips,
+    // because its query names still reach the backend; such an owner's own
+    // challenge is left out, since its scheme does not apply here. (A `;` sub-pair alias
+    // keeps its established contract: refused by its own plugin, hidden when
+    // another mechanism wins.)
+    let repeat_checked_plugins: &[Arc<dyn Plugin>] = if has_query { auth_plugins } else { &[] };
+    for auth_plugin in repeat_checked_plugins {
+        let Some(rejection) = auth_plugin.repeated_query_credential_rejection(ctx) else {
+            continue;
+        };
+        if let Some(reject) = plugin_result_into_reject_parts(rejection) {
+            crate::diagnostic_ref::note_rejecting_plugin(ctx, auth_plugin.as_ref());
+            let mut reject = (reject.status_code, reject.body, reject.headers);
+            let mut rejection_challenges = AuthRejectionChallenges::default();
+            // A trigger-skipped owner keeps the terminal body, but its scheme
+            // does not apply to this request, so the challenge comes only
+            // from the applicable mechanisms (or the generic fallback).
+            if auth_plugin.authentication_applies(ctx) {
+                rejection_challenges.collect(auth_plugin, reject.0, &reject.2);
+            }
+            rejection_challenges.apply(&mut reject, auth_plugins, ctx);
+            attach_auth_rejection_set_cookie(ctx, &mut reject.2);
+            return Some(adapt_auth_reject_for_openai_envelope(
+                uses_openai_auth_error_envelope,
+                reject.0,
+                reject.1,
+                reject.2,
+                false,
+            ));
+        }
+    }
 
     match auth_mode {
         AuthMode::Multi => {

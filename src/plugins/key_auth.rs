@@ -128,7 +128,10 @@ impl KeyLocation {
                 utf8_header_lookup_to_key(lookup_configured_header_utf8(ctx, lower, Some(original)))
             }
             Self::Query { name, .. } => {
-                if query_has_semicolon_credential_alias(ctx.raw_query_string(), name) {
+                // A `;` sub-parameter alias or a repeated `&` pair is read
+                // differently by Ferrum's last-wins map and by backends, so
+                // it is refused rather than resolved.
+                if ctx.query_credential_is_ambiguous(name) {
                     return KeyLookup::InvalidFormat(AMBIGUOUS_QUERY_API_KEY_BODY);
                 }
                 match ctx.query_params.get(name) {
@@ -221,9 +224,27 @@ impl KeyAuth {
         })
     }
 
+    /// Whether a configured `query:<name>` location occurs in more than one
+    /// `&`-separated pair of the raw query.
+    fn has_repeated_query_key(&self, ctx: &RequestContext) -> bool {
+        ctx.raw_query_string().is_some()
+            && self.locations.iter().any(|location| {
+                matches!(
+                    location,
+                    KeyLocation::Query { name, .. } if ctx.query_credential_is_repeated(name)
+                )
+            })
+    }
+
     /// Scan in configured order, but never let a valid key mask another
     /// configured source (including a blank or malformed credential).
     fn lookup_key<'a>(&'a self, ctx: &'a RequestContext) -> KeyLookup<'a> {
+        // A repeated query name is refused as such even when another
+        // configured location is also populated, so the client learns which
+        // credential to send once.
+        if self.has_repeated_query_key(ctx) {
+            return KeyLookup::InvalidFormat(AMBIGUOUS_QUERY_API_KEY_BODY);
+        }
         let mut found = None;
         for location in &self.locations {
             let candidate = location.lookup(ctx);
@@ -340,8 +361,8 @@ auth_flow::impl_auth_plugin!(
                 name,
                 strip_metadata_key,
             } = location
-                && (ctx.query_params.contains_key(name)
-                    || query_has_semicolon_credential_alias(ctx.raw_query_string(), name))
+                && (ctx.note_query_credential_ambiguity(name)
+                    || ctx.query_params.contains_key(name))
             {
                 crate::plugins::utils::token_extract::mark_query_credential_metadata(ctx, name);
                 if self.hide_credentials {
@@ -350,6 +371,25 @@ auth_flow::impl_auth_plugin!(
                 }
             }
         }
+    }
+
+    fn has_query_credential_locations(&self) -> bool {
+        self.locations
+            .iter()
+            .any(|location| matches!(location, KeyLocation::Query { .. }))
+    }
+
+    fn repeated_query_credential_rejection(
+        &self,
+        ctx: &crate::plugins::RequestContext,
+    ) -> Option<crate::plugins::PluginResult> {
+        self.has_repeated_query_key(ctx).then(|| {
+            auth_flow::auth_rejection(
+                401,
+                AMBIGUOUS_QUERY_API_KEY_BODY.to_string(),
+                self.rejection_challenge(CredentialRejection::InvalidFormat),
+            )
+        })
     }
 
     fn request_headers_to_redact(&self) -> &[String] {

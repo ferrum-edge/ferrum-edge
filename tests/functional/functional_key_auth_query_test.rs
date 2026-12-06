@@ -1,4 +1,5 @@
-//! End-to-end key_auth query credential parity across HTTP/1.1, HTTP/2, and HTTP/3.
+//! End-to-end key_auth query credential parity across HTTP/1.1, HTTP/2, HTTP/3,
+//! WebSocket upgrades, and gRPC over HTTP/3.
 
 use crate::common::{EchoServer, TestGateway, spawn_http_echo};
 use crate::scaffolding::clients::{GetOptions, Http3Client};
@@ -11,8 +12,12 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::time::Duration;
 use tokio::net::TcpStream;
 
-const VALID_QUERY: &str = "api%5Fkey=wrong&api_key=alpha%2Fbeta-0123456789&keep=1";
+const VALID_QUERY: &str = "api%5Fkey=alpha%2Fbeta-0123456789&keep=1";
 const INVALID_QUERY: &str = "api%5Fkey=wrong%2Fkey";
+/// The configured name occurs twice (once percent-encoded); one occurrence
+/// holds the valid key. A first-wins backend would read the other one, so the
+/// request is refused as ambiguous on every protocol.
+const REPEATED_QUERY: &str = "api%5Fkey=wrong&api_key=alpha%2Fbeta-0123456789&keep=1";
 
 #[ignore]
 #[tokio::test]
@@ -39,6 +44,51 @@ async fn key_auth_decodes_and_strips_query_credentials_on_h1_h2_h3() {
         StatusCode::UNAUTHORIZED
     );
 
+    for (protocol, (status, body)) in [
+        ("HTTP/1.1", http1_request(&harness, REPEATED_QUERY).await),
+        ("HTTP/2", h2_request(&harness, REPEATED_QUERY).await),
+        ("HTTP/3", h3_request(&harness, REPEATED_QUERY).await),
+    ] {
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{protocol} admitted a repeated API-key query parameter: {body}"
+        );
+        assert!(
+            body.contains("Ambiguous API key query parameter"),
+            "{protocol} refused a repeated API-key query parameter for another reason: {body}"
+        );
+    }
+
+    // The WebSocket upgrade runs the same authentication phase before the
+    // handshake completes. An HTTP/1.1 client reads the whole rejection body,
+    // which a WebSocket client may not have buffered when it reports the
+    // non-101 status.
+    let ws_client = reqwest::Client::builder()
+        .http1_only()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("http1 client");
+    let ws_refusal = ws_client
+        .get(harness.http1_url(REPEATED_QUERY))
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await
+        .expect("WebSocket upgrade request");
+    assert_eq!(
+        ws_refusal.status(),
+        StatusCode::UNAUTHORIZED,
+        "a WebSocket upgrade with a repeated API-key query parameter must be refused"
+    );
+    let ws_body = ws_refusal.text().await.expect("upgrade refusal body");
+    assert!(
+        ws_body.contains("Ambiguous API key query parameter"),
+        "the WebSocket upgrade was refused for another reason: {ws_body}"
+    );
+
     let client = Http3Client::insecure().expect("h3 client");
     let grpc = h3_request_with_retry(
         &client,
@@ -56,6 +106,37 @@ async fn key_auth_decodes_and_strips_query_credentials_on_h1_h2_h3() {
         Some("16"),
         "invalid H3 gRPC key must use UNAUTHENTICATED framing"
     );
+    let grpc = h3_request_with_retry(
+        &client,
+        &harness.h3_url(REPEATED_QUERY),
+        GetOptions::default()
+            .method(Method::POST)
+            .header("content-type", "application/grpc"),
+    )
+    .await;
+    assert_eq!(grpc.status, StatusCode::OK, "gRPC errors ride on HTTP 200");
+    assert_eq!(
+        grpc.headers
+            .get("grpc-status")
+            .and_then(|value| value.to_str().ok()),
+        Some("16"),
+        "a repeated H3 gRPC query key must use UNAUTHENTICATED framing"
+    );
+    // `grpc-message` is percent-encoded on the wire (gRPC spec).
+    let grpc_message = grpc
+        .headers
+        .get("grpc-message")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            percent_encoding::percent_decode_str(value)
+                .decode_utf8_lossy()
+                .into_owned()
+        })
+        .unwrap_or_default();
+    assert!(
+        grpc_message.contains("Ambiguous API key query parameter"),
+        "a repeated H3 gRPC query key was refused for another reason: {grpc_message:?}"
+    );
 
     harness.shutdown();
 }
@@ -64,7 +145,7 @@ fn assert_success_without_credentials(status: StatusCode, body: &str, protocol: 
     assert_eq!(status, StatusCode::OK, "{protocol} auth failed: {body}");
     assert_eq!(
         body, r#"{"echo":"/resource?keep=1"}"#,
-        "{protocol} forwarded a duplicate API-key query occurrence"
+        "{protocol} forwarded the API-key query credential"
     );
 }
 

@@ -3609,6 +3609,13 @@ fn discovery_refresh_interval_is_bounded_and_requires_discovery() {
 const AMBIGUOUS_QUERY_TOKEN_BODY: &str = r#"{"error":"Ambiguous token query parameter"}"#;
 
 fn query_only_introspection(forward_original_token: bool) -> Oauth2Introspection {
+    query_only_introspection_named("access_token", forward_original_token)
+}
+
+fn query_only_introspection_named(
+    param: &str,
+    forward_original_token: bool,
+) -> Oauth2Introspection {
     // The endpoint is never dialed: every request below is decided before
     // introspection.
     Oauth2Introspection::new(
@@ -3616,7 +3623,7 @@ fn query_only_introspection(forward_original_token: bool) -> Oauth2Introspection
             "providers": [{
                 "introspection_endpoint": "http://127.0.0.1:8181/introspect",
                 "client_auth": {"method": "none"},
-                "from_params": ["access_token"],
+                "from_params": [param],
                 "forward_original_token": forward_original_token
             }]
         }),
@@ -3660,6 +3667,37 @@ async fn semicolon_aliased_query_token_is_refused_in_single_auth() {
             run_authentication_phase(AuthMode::Single, &auth_plugins, &mut ctx, &consumer_index)
                 .await
                 .expect("an ambiguous query token must be rejected");
+        assert_eq!(status, 401, "{raw_query}");
+        assert!(ctx.identified_consumer.is_none(), "{raw_query}");
+    }
+}
+
+/// A repeated `&` `from_params` token is refused before any introspection
+/// call, like a `;` alias: Ferrum's decoded map keeps the last occurrence,
+/// while many backends read the first.
+#[tokio::test]
+async fn repeated_query_token_is_refused_in_single_auth() {
+    let plugin = Arc::new(query_only_introspection(true));
+    let auth_plugins: Vec<Arc<dyn Plugin>> = vec![plugin.clone()];
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for raw_query in [
+        "access_token=garbage&access_token=opaque-token",
+        "access_token=opaque-token&access_token=garbage",
+        "access_token=opaque-token&keep=1&access%5Ftoken=opaque-token",
+    ] {
+        let mut ctx = ctx_with_raw_query(raw_query);
+        assert_reject_body(
+            plugin.authenticate(&mut ctx, &consumer_index).await,
+            AMBIGUOUS_QUERY_TOKEN_BODY,
+        );
+        assert!(ctx.identified_consumer.is_none(), "{raw_query}");
+        assert!(ctx.authenticated_identity.is_none(), "{raw_query}");
+
+        let mut ctx = ctx_with_raw_query(raw_query);
+        let (status, _, _) =
+            run_authentication_phase(AuthMode::Single, &auth_plugins, &mut ctx, &consumer_index)
+                .await
+                .expect("a repeated query token must be rejected");
         assert_eq!(status, 401, "{raw_query}");
         assert!(ctx.identified_consumer.is_none(), "{raw_query}");
     }
@@ -3884,4 +3922,154 @@ async fn accepted_token_strip_spans_another_providers_query_location() {
     )
     .unwrap();
     assert!(!forwarding.modifies_request_query());
+}
+
+/// A repeated `&` pair at any configured query location is terminal for the
+/// instance and is decided before introspection: a bearer token in another
+/// location (explicit `Authorization`, the implicit fallback, or a provider
+/// with the opposite forwarding setting) must not mask it, in either provider
+/// order, and the provider never receives a request.
+#[tokio::test]
+async fn repeated_query_token_is_terminal_beside_a_header_token_without_introspecting() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"active": true, "sub": "header-user"})),
+        )
+        .mount(&server)
+        .await;
+    let endpoint = format!("{}/introspect", server.uri());
+    let param_provider = json!({
+        "introspection_endpoint": endpoint,
+        "client_auth": {"method": "none"},
+        "from_params": ["access_token"],
+        "forward_original_token": true
+    });
+    let implicit_provider = json!({
+        "introspection_endpoint": endpoint,
+        "client_auth": {"method": "none"},
+        "forward_original_token": false
+    });
+    let explicit_provider = json!({
+        "introspection_endpoint": endpoint,
+        "client_auth": {"method": "none"},
+        "from_headers": [{"name": "Authorization"}],
+        "forward_original_token": false
+    });
+    let configs = [
+        json!({"providers": [{
+            "introspection_endpoint": endpoint,
+            "client_auth": {"method": "none"},
+            "from_headers": [{"name": "Authorization"}],
+            "from_params": ["access_token"]
+        }]}),
+        json!({"providers": [param_provider.clone(), implicit_provider.clone()]}),
+        json!({"providers": [implicit_provider, param_provider.clone()]}),
+        json!({"providers": [param_provider.clone(), explicit_provider.clone()]}),
+        json!({"providers": [explicit_provider, param_provider]}),
+    ];
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for config in configs {
+        let plugin =
+            Arc::new(Oauth2Introspection::new(&config, PluginHttpClient::default()).unwrap());
+        let auth_plugins: Vec<Arc<dyn Plugin>> = vec![plugin.clone()];
+        for raw_query in [
+            "access_token=garbage&access_token=opaque-token",
+            "access_token=opaque-token&keep=1&access%5Ftoken=opaque-token",
+        ] {
+            let mut ctx = ctx_with_raw_query(raw_query);
+            ctx.headers.insert(
+                "authorization".to_string(),
+                "Bearer opaque-token".to_string(),
+            );
+            assert_reject_body(
+                plugin.authenticate(&mut ctx, &consumer_index).await,
+                AMBIGUOUS_QUERY_TOKEN_BODY,
+            );
+            assert!(ctx.authenticated_identity.is_none(), "{config} {raw_query}");
+
+            let mut ctx = ctx_with_raw_query(raw_query);
+            ctx.headers.insert(
+                "authorization".to_string(),
+                "Bearer opaque-token".to_string(),
+            );
+            let (status, _, _) = run_authentication_phase(
+                AuthMode::Single,
+                &auth_plugins,
+                &mut ctx,
+                &consumer_index,
+            )
+            .await
+            .expect("a repeated query token must be rejected");
+            assert_eq!(status, 401, "{config} {raw_query}");
+        }
+    }
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "a repeated query token must be refused before any introspection call"
+    );
+}
+
+/// A repeated `from_params` token is refused for the whole request, with no
+/// introspection call, even when another mechanism would authenticate it: in
+/// either multi-auth order and after an earlier single-mode success,
+/// including a raw-spelled name the decoded map does not hold.
+#[tokio::test]
+async fn repeated_query_token_is_refused_even_beside_another_mechanism() {
+    let key_auth = Arc::new(KeyAuth::new(&json!({})).expect("valid key auth config"));
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for (name, raw_query) in [
+        ("access_token", "access_token=one&keep=1&access_token=two"),
+        ("tok%41", "tok%41=one&keep=1&tok%41=two"),
+    ] {
+        let introspection = Arc::new(query_only_introspection_named(name, false));
+        for (mode, auth_plugins) in [
+            (
+                AuthMode::Multi,
+                vec![
+                    key_auth.clone() as Arc<dyn Plugin>,
+                    introspection.clone() as Arc<dyn Plugin>,
+                ],
+            ),
+            (
+                AuthMode::Multi,
+                vec![
+                    introspection.clone() as Arc<dyn Plugin>,
+                    key_auth.clone() as Arc<dyn Plugin>,
+                ],
+            ),
+            (
+                AuthMode::Single,
+                vec![
+                    key_auth.clone() as Arc<dyn Plugin>,
+                    introspection.clone() as Arc<dyn Plugin>,
+                ],
+            ),
+        ] {
+            let mode_label = format!("{mode:?}");
+            let mut ctx = ctx_with_raw_query(raw_query);
+            if name == "tok%41" {
+                assert!(!ctx.query_params.contains_key(name));
+            }
+            ctx.headers
+                .insert("x-api-key".to_string(), "test-api-key".to_string());
+            let (status, body, _) =
+                run_authentication_phase(mode, &auth_plugins, &mut ctx, &consumer_index)
+                    .await
+                    .unwrap_or_else(|| panic!("{raw_query} ({mode_label}) was admitted"));
+            assert_eq!(status, 401, "{raw_query}");
+            assert_eq!(
+                &body[..],
+                AMBIGUOUS_QUERY_TOKEN_BODY.as_bytes(),
+                "{raw_query}"
+            );
+            assert!(ctx.identified_consumer.is_none());
+            assert_eq!(
+                ctx.metadata
+                    .get(&format!("auth.query_credential_param.{name}"))
+                    .map(String::as_str),
+                Some("true")
+            );
+        }
+    }
 }

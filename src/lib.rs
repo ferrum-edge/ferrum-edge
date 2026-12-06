@@ -1542,6 +1542,34 @@ pub mod _test_support {
         .await
     }
 
+    /// Run `plugin`'s query credential redaction discovery on `ctx` exactly
+    /// as the authentication dispatcher does, recording its scans when it is
+    /// a built-in plugin with a configured query location.
+    #[cfg(feature = "test-support")]
+    pub fn run_query_credential_discovery_for_test(
+        ctx: &mut crate::plugins::RequestContext,
+        plugin: &std::sync::Arc<dyn crate::plugins::Plugin>,
+    ) {
+        let records = ctx.raw_query_string().is_some()
+            && plugin.has_query_credential_locations()
+            && crate::plugins::is_builtin_plugin(plugin.as_ref());
+        if records {
+            ctx.set_query_credential_scan_recording(Some(plugin));
+        }
+        plugin.mark_query_credentials_for_redaction(ctx);
+        if records {
+            ctx.set_query_credential_scan_recording(None);
+        }
+    }
+
+    /// How many query credential scans the context records.
+    #[cfg(feature = "test-support")]
+    pub fn recorded_query_credential_scan_count_for_test(
+        ctx: &crate::plugins::RequestContext,
+    ) -> usize {
+        ctx.recorded_query_credential_scan_count()
+    }
+
     /// Report private compression ownership without exposing it through public
     /// transaction metadata in production.
     pub fn compression_ownership_for_test(

@@ -255,10 +255,11 @@ impl JwtAuth {
             }
             TokenLookup::Query(param_name) => {
                 // A `;`-aliased spelling is ambiguous between Ferrum's
-                // `&`-only parser and a `;`-splitting backend, so it is
-                // refused rather than skipped (issue #6579,
-                // GHSA-c259-vchc-3vgr).
-                if query_has_semicolon_credential_alias(ctx.raw_query_string(), param_name) {
+                // `&`-only parser and a `;`-splitting backend, and a repeated
+                // `&` pair between Ferrum's last-wins map and a first-wins
+                // backend, so both are refused rather than skipped (issue
+                // #6579, GHSA-c259-vchc-3vgr).
+                if ctx.query_credential_is_ambiguous(param_name) {
                     return ExtractedCredential::InvalidFormat(
                         AMBIGUOUS_QUERY_TOKEN_BODY.to_string(),
                     );
@@ -438,8 +439,8 @@ auth_flow::impl_auth_plugin!(
     /// mechanism authenticates the request (the same contract as `key_auth`).
     fn mark_query_credentials_for_redaction(&self, ctx: &mut crate::plugins::RequestContext) {
         if let TokenLookup::Query(name) = &self.token_lookup
-            && (ctx.query_params.contains_key(name)
-                || query_has_semicolon_credential_alias(ctx.raw_query_string(), name))
+            && (ctx.note_query_credential_ambiguity(name)
+                || ctx.query_params.contains_key(name))
         {
             crate::plugins::utils::token_extract::mark_query_credential_metadata(ctx, name);
             if self.hide_credentials
@@ -449,6 +450,26 @@ auth_flow::impl_auth_plugin!(
                     .insert(metadata_key.clone(), "true".to_string());
             }
         }
+    }
+
+    fn has_query_credential_locations(&self) -> bool {
+        matches!(self.token_lookup, TokenLookup::Query(_))
+    }
+
+    fn repeated_query_credential_rejection(
+        &self,
+        ctx: &crate::plugins::RequestContext,
+    ) -> Option<crate::plugins::PluginResult> {
+        let TokenLookup::Query(name) = &self.token_lookup else {
+            return None;
+        };
+        ctx.query_credential_is_repeated(name).then(|| {
+            auth_flow::auth_rejection(
+                401,
+                AMBIGUOUS_QUERY_TOKEN_BODY.to_string(),
+                self.rejection_challenge(auth_flow::CredentialRejection::InvalidFormat),
+            )
+        })
     }
 
     fn request_headers_to_redact(&self) -> &[String] {

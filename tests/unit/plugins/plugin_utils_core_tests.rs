@@ -13,7 +13,8 @@ use ferrum_edge::plugins::utils::jwt_verifier::{
 };
 use ferrum_edge::plugins::utils::query::{
     CanonicalQuery, OrderedQuery, QueryAmbiguity, canonical_query_for_policy,
-    has_conflicting_duplicate_among, query_has_semicolon_credential_alias, query_name_matches,
+    has_conflicting_duplicate_among, query_credential_param_is_ambiguous,
+    query_has_repeated_credential_param, query_has_semicolon_credential_alias, query_name_matches,
     query_name_matches_any, query_pair_names_any, semicolon_sub_pair_names,
     semicolon_sub_pair_names_with_raw,
 };
@@ -29,7 +30,7 @@ use ferrum_edge::plugins::utils::sse::{
 use ferrum_edge::plugins::utils::token_extract::{
     TokenHeaderLocation, TokenLocation, TokenLocationExtract, extract_authorization_bearer,
     extract_from_location, mark_present_query_credential_locations,
-    mark_provider_query_credential_locations, query_locations_have_semicolon_alias,
+    mark_provider_query_credential_locations, query_locations_are_ambiguous,
 };
 use ferrum_edge::startup::render_startup_error;
 use ferrum_edge::time_compat::UtcTimestamp;
@@ -1339,6 +1340,72 @@ fn semicolon_sub_pair_names_with_raw_is_decoded_names_plus_raw_spellings() {
     assert_eq!(semicolon_sub_pair_names_with_raw(&segment).len(), 2049);
 }
 
+/// The streaming name comparison agrees with comparing against every
+/// allocated decoding (`query_name_decodings`), including invalid UTF-8,
+/// incomplete escapes, mixed-case hex, multi-byte characters, a raw `+` next
+/// to an escape, and a configured name that itself holds U+FFFD.
+#[test]
+fn query_name_matching_agrees_with_the_allocated_decodings() {
+    use ferrum_edge::plugins::utils::query::query_name_decodings;
+
+    let raws = [
+        "api_key",
+        "api%5Fkey",
+        "api%5fkey",
+        "api%5Fkey%",
+        "api%5",
+        "api%",
+        "%",
+        "%%",
+        "%+2",
+        "%2+",
+        "+",
+        "a+b",
+        "a%2Bb",
+        "a%20b",
+        "caf%C3%A9",
+        "caf%c3%a9",
+        "%FF",
+        "a%FFb",
+        "%C3",
+        "%EF%BF%BD",
+        "%zz",
+        "",
+    ];
+    let names = [
+        "api_key",
+        "api_key%",
+        "api%5",
+        "api%",
+        "%",
+        "%%",
+        "% 2",
+        "%2 ",
+        " ",
+        "+",
+        "a b",
+        "a+b",
+        "café",
+        "\u{FFFD}",
+        "a\u{FFFD}b",
+        "%zz",
+        "",
+    ];
+    for raw in raws {
+        for name in names {
+            let expected = raw == name
+                || query_name_decodings(raw)
+                    .iter()
+                    .any(|decoded| decoded == name);
+            assert_eq!(
+                query_name_matches(raw, name),
+                expected,
+                "raw {raw:?} vs name {name:?}"
+            );
+        }
+    }
+}
+
 /// The one shared name-equivalence predicate: raw spelling, percent
 /// decoding, or (with a raw `+`) form decoding — the outbound strip's rule.
 #[test]
@@ -1410,18 +1477,188 @@ fn query_locations_alias_check_spans_every_configured_query_location() {
         TokenLocation::QueryParam("first".to_string()),
         TokenLocation::QueryParam("second".to_string()),
     ];
-    assert!(query_locations_have_semicolon_alias(
+    assert!(query_locations_are_ambiguous(
         &materialized_ctx_for("carrier=;second=t"),
         &locations
     ));
-    assert!(!query_locations_have_semicolon_alias(
+    assert!(!query_locations_are_ambiguous(
         &materialized_ctx_for("first=t&carrier=a;b=c"),
         &locations
     ));
-    assert!(!query_locations_have_semicolon_alias(
+    assert!(!query_locations_are_ambiguous(
         &materialized_ctx_for("first=t"),
         &locations
     ));
+    // A repeated `&` pair at any configured query location is ambiguous too.
+    assert!(query_locations_are_ambiguous(
+        &materialized_ctx_for("first=t&second=a&second=b"),
+        &locations
+    ));
+    assert!(query_locations_are_ambiguous(
+        &materialized_ctx_for("first=a&keep=1&first=t"),
+        &locations
+    ));
+    assert!(!query_locations_are_ambiguous(
+        &materialized_ctx_for("first=t&second=t&other=1&other=2"),
+        &locations
+    ));
+}
+
+fn query_key_auth(name: &str) -> std::sync::Arc<dyn ferrum_edge::plugins::Plugin> {
+    std::sync::Arc::new(
+        ferrum_edge::plugins::key_auth::KeyAuth::new(
+            &json!({"key_location": format!("query:{name}")}),
+        )
+        .expect("valid query key auth config"),
+    )
+}
+
+fn recorded_scans(ctx: &RequestContext) -> usize {
+    ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(ctx)
+}
+
+/// The scans built-in discovery records answer like the raw helpers, are
+/// reused by later reads, and are cleared when the raw query is replaced.
+/// Reads without a recorded scan (including on a clone) compute it fresh, and
+/// a header-only built-in records nothing.
+#[test]
+fn request_query_credential_scans_follow_the_current_raw_query() {
+    let discover = ferrum_edge::_test_support::run_query_credential_discovery_for_test;
+    let api_key = query_key_auth("api_key");
+    let keep = query_key_auth("keep");
+    let header_only: std::sync::Arc<dyn ferrum_edge::plugins::Plugin> = std::sync::Arc::new(
+        ferrum_edge::plugins::key_auth::KeyAuth::new(&json!({})).expect("valid key auth config"),
+    );
+    let mut ctx = RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/r".to_string());
+    discover(&mut ctx, &api_key);
+    assert_eq!(recorded_scans(&ctx), 0, "no query, nothing to scan");
+    assert!(!ctx.query_credential_is_ambiguous("api_key"));
+    ctx.set_raw_query_string("api_key=a&keep=1&api%5Fkey=b".to_string());
+    // Unrecorded reads scan fresh.
+    assert!(ctx.query_credential_is_repeated("api_key"));
+    discover(&mut ctx, &header_only);
+    assert_eq!(
+        recorded_scans(&ctx),
+        0,
+        "a header-only built-in records nothing"
+    );
+    discover(&mut ctx, &api_key);
+    assert_eq!(recorded_scans(&ctx), 1, "the first scan is held inline");
+    discover(&mut ctx, &api_key);
+    assert_eq!(
+        recorded_scans(&ctx),
+        1,
+        "rediscovering the same name reuses it"
+    );
+    discover(&mut ctx, &keep);
+    let other = query_key_auth("other");
+    discover(&mut ctx, &other);
+    assert_eq!(recorded_scans(&ctx), 3, "further names overflow");
+    for _ in 0..2 {
+        assert!(ctx.query_credential_is_repeated("api_key"));
+        assert!(ctx.query_credential_is_ambiguous("api_key"));
+        assert!(!ctx.query_credential_is_repeated("keep"));
+        assert!(!ctx.query_credential_is_ambiguous("other"));
+    }
+    let cloned = ctx.clone();
+    assert_eq!(
+        recorded_scans(&cloned),
+        0,
+        "a clone carries no recorded scan"
+    );
+    assert!(cloned.query_credential_is_repeated("api_key"));
+    ctx.set_raw_query_string("api_key=a".to_string());
+    assert_eq!(recorded_scans(&ctx), 0);
+    assert!(!ctx.query_credential_is_repeated("api_key"));
+    discover(&mut ctx, &api_key);
+    assert!(!ctx.query_credential_is_ambiguous("api_key"));
+    ctx.set_raw_query_string("carrier=;api_key=a".to_string());
+    assert!(!ctx.query_credential_is_repeated("api_key"));
+    discover(&mut ctx, &api_key);
+    assert!(ctx.query_credential_is_ambiguous("api_key"));
+    assert_eq!(recorded_scans(&ctx), 1);
+}
+
+/// A scan is keyed by the address of the name it scanned, so a name whose
+/// storage changes text in place (same address and length) must never reuse
+/// a verdict recorded for its old text: the public discovery helper never
+/// records, and a clone made after a recording carries none.
+#[test]
+fn query_credential_scans_never_answer_for_changed_name_storage() {
+    use ferrum_edge::plugins::utils::token_extract::{
+        TokenLocation, mark_present_query_credential_locations,
+    };
+    let raw_query = "carrier=;xyz=1&tok=2";
+    let mut ctx = RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/r".to_string());
+    ctx.set_raw_query_string(raw_query.to_string());
+    ctx.materialize_query_params();
+
+    // Caller-owned location through the public helper.
+    let mut locations = vec![TokenLocation::QueryParam("tok".to_string())];
+    mark_present_query_credential_locations(&mut ctx, &locations);
+    assert_eq!(recorded_scans(&ctx), 0, "the public helper records nothing");
+    let TokenLocation::QueryParam(name) = &mut locations[0] else {
+        unreachable!()
+    };
+    let address = name.as_ptr();
+    name.replace_range(.., "xyz");
+    assert_eq!(name.as_ptr(), address, "same storage, new text");
+    assert!(
+        ctx.query_credential_is_ambiguous(name),
+        "xyz rides behind `;`"
+    );
+
+    // A built-in's recorded scan, then a clone.
+    ferrum_edge::_test_support::run_query_credential_discovery_for_test(
+        &mut ctx,
+        &query_key_auth("tok"),
+    );
+    assert_eq!(recorded_scans(&ctx), 1);
+    let cloned = ctx.clone();
+    assert_eq!(recorded_scans(&cloned), 0);
+    let mut owned = "tok".to_string();
+    owned.replace_range(.., "xyz");
+    assert!(cloned.query_credential_is_ambiguous(&owned));
+}
+
+#[test]
+fn repeated_credential_param_matches_raw_and_decoded_names() {
+    for raw_query in [
+        "access_token=a&access_token=b",
+        "access_token&access_token=b",
+        "access_token=a&x=1&access%5Ftoken=b",
+        "access%5Ftoken=a&access%5ftoken=b",
+        // An empty value beside another occurrence is still a repeat.
+        "access_token=&access_token=b",
+        "access_token=a&access_token=",
+        "access_token=&access_token=",
+    ] {
+        assert!(
+            query_has_repeated_credential_param(Some(raw_query), "access_token"),
+            "{raw_query}"
+        );
+        assert!(
+            query_credential_param_is_ambiguous(Some(raw_query), "access_token"),
+            "{raw_query}"
+        );
+    }
+    // Form decoding counts too: a `+` in a raw name reads as a space.
+    assert!(query_has_repeated_credential_param(
+        Some("my+token=a&my%20token=b"),
+        "my token"
+    ));
+    for raw_query in [
+        "access_token=a",
+        "access_token=a&&",
+        "access_token=a&access_token_hint=b&xaccess_token=c",
+        "access_token=a;access_token=b",
+    ] {
+        assert!(
+            !query_has_repeated_credential_param(Some(raw_query), "access_token"),
+            "{raw_query}"
+        );
+    }
+    assert!(!query_has_repeated_credential_param(None, "access_token"));
 }
 
 fn materialized_ctx_for(raw_query: &str) -> RequestContext {
