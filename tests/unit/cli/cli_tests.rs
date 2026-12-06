@@ -1,10 +1,13 @@
 //! Unit tests for CLI argument parsing, path resolution, and subcommand behavior.
 
 use clap::Parser;
+use ferrum_edge::_test_support::{
+    reload_cmdline_is_gateway_candidate_for_test as procfs_cmdline_is_gateway_candidate,
+    reload_gateway_pids_from_procfs_for_test as gateway_pids_from_procfs,
+};
 use ferrum_edge::cli::{
     AmbientUdpPreflightArgs, Cli, Command, HealthArgs, ReloadArgs, RunArgs, ValidateArgs,
-    VersionArgs, execute_health, gateway_pids_from_procfs, procfs_cmdline_is_gateway_candidate,
-    resolve_settings_path, resolve_spec_path, select_gateway_pid,
+    VersionArgs, execute_health, resolve_settings_path, resolve_spec_path, select_gateway_pid,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -313,7 +316,7 @@ fn test_gateway_pids_from_procfs_skips_concurrent_cli_invocations() {
     write_fake_proc_entry(root.path(), "1", "ferrum-edge\n");
     write_fake_cmdline(root.path(), "1", &["/app/ferrum-edge", "run"]);
     // Non-serving invocations, as the CLI's own parser reads them.
-    let cli_only: [(&str, &[&str]); 13] = [
+    let cli_only: [(&str, &[&str]); 16] = [
         ("30", &["health"]),
         ("31", &["health", "--live"]),
         ("32", &["version"]),
@@ -329,6 +332,11 @@ fn test_gateway_pids_from_procfs_skips_concurrent_cli_invocations() {
         ("44", &["run", "-hv"]),
         // No arguments: clap prints help and exits.
         ("45", &[]),
+        // Known non-serving subcommands whose options fail to parse, still
+        // writing clap's error.
+        ("47", &["health", "--port", "invalid"]),
+        ("48", &["reload", "--pid", "x"]),
+        ("49", &["help", "no-such-subcommand"]),
     ];
     for (pid, args) in cli_only {
         let mut argv = vec!["/app/ferrum-edge"];
@@ -407,12 +415,16 @@ fn test_procfs_cmdline_read_errors_classify_exited_processes() {
     assert!(procfs_cmdline_is_gateway_candidate(&Ok(
         b"/app/ferrum-edge\0run\0--flag-from-another-build\0".to_vec()
     )));
+    // ... as is an unknown subcommand, which another build could serve with.
+    assert!(procfs_cmdline_is_gateway_candidate(&Ok(
+        b"/app/ferrum-edge\0serve-from-another-build\0".to_vec()
+    )));
 }
 
 #[cfg(unix)]
 #[test]
 fn test_gateway_pids_from_pgrep_output_separates_no_match_from_failure() {
-    use ferrum_edge::cli::gateway_pids_from_pgrep_output;
+    use ferrum_edge::_test_support::reload_gateway_pids_from_pgrep_output_for_test as gateway_pids_from_pgrep_output;
     use std::os::unix::process::ExitStatusExt;
     // Raw wait statuses: exit code N is `N << 8`, a signal is its number.
     let exited = |code: i32| std::process::ExitStatus::from_raw(code << 8);
@@ -434,7 +446,11 @@ fn test_gateway_pids_from_pgrep_output_separates_no_match_from_failure() {
             "{status}: {error}"
         );
     }
-    assert!(gateway_pids_from_pgrep_output(exited(0), b"abc\n").is_err());
+    let error = gateway_pids_from_pgrep_output(exited(0), b"abc\n").unwrap_err();
+    assert!(
+        error.contains("non-numeric") && error.contains("--pid"),
+        "{error}"
+    );
 }
 
 #[test]

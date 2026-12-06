@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (macOS and other Unix platforms keep using `pgrep`). If neither is available
   the error now suggests `--pid` (the gateway is PID 1 in the official image
   started with its default entrypoint in its own PID namespace, with no init
-  wrapper such as `docker run --init`)
+  wrapper such as `docker run --init`, the daemon's `--init` default or
+  Compose `init: true`)
   or `docker kill -s HUP <container>`.
 
 ## [1.0.1] - 2026-12-04
