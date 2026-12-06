@@ -3732,25 +3732,9 @@ async fn accepted_empty_full_snapshot_records_loader_stripped_jwt_secrets() {
     assert!(!live_has_jwt(&state, "alice"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn incremental_noop_never_stores_content_the_live_balancer_does_not_serve() {
-    // An upstream row can change a target while keeping its `updated_at`.
-    // ConfigDelta compares timestamps, so the incremental apply treats it as
-    // a no-op and does not rebuild the load balancer. The stored document (the
-    // delta base and the ConfigSync comparison input) must then keep matching
-    // what the request path serves instead of advancing past it.
-    let mut proxy = test_proxy("p1", "/p1");
-    proxy.upstream_id = Some("u1".to_string());
-    let upstream = test_upstream("u1", "127.0.0.1", 61420);
-    let state = proxy_state_with_config(GatewayConfig {
-        proxies: vec![proxy],
-        upstreams: vec![upstream.clone()],
-        ..GatewayConfig::default()
-    });
-
-    let mut moved = upstream;
-    moved.targets[0].port = 61421;
-    let outcome = state
+/// Apply one upstream upsert as an incremental delta.
+async fn apply_upstream_upsert(state: &ProxyState, upstream: Upstream) -> ConfigApplyOutcome {
+    state
         .apply_incremental(IncrementalResult {
             added_or_modified_proxies: vec![],
             removed_proxy_ids: vec![],
@@ -3758,12 +3742,67 @@ async fn incremental_noop_never_stores_content_the_live_balancer_does_not_serve(
             removed_consumer_ids: vec![],
             added_or_modified_plugin_configs: vec![],
             removed_plugin_config_ids: vec![],
-            added_or_modified_upstreams: vec![moved],
+            added_or_modified_upstreams: vec![upstream],
             removed_upstream_ids: vec![],
             sequence_cursor: 0,
             poll_timestamp: UtcTimestamp::now(),
         })
-        .await;
+        .await
+}
+
+fn state_with_upstream_route(upstream: Upstream) -> ProxyState {
+    let mut proxy = test_proxy("p1", "/p1");
+    proxy.upstream_id = Some(upstream.id.clone());
+    proxy_state_with_config(GatewayConfig {
+        proxies: vec![proxy],
+        upstreams: vec![upstream],
+        ..GatewayConfig::default()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_noop_never_stores_a_runtime_only_target_change_the_balancer_lacks() {
+    // `service_port_policy_key` is serde-skipped, so a same-`updated_at`
+    // in-process upsert that changes only it is invisible to a JSON
+    // comparison. It selects the per-port traffic policy, so the stored base
+    // must not take it unless the live balancer does.
+    let upstream = test_upstream("u1", "127.0.0.1", 61421);
+    let state = state_with_upstream_route(upstream.clone());
+    let mut rekeyed = upstream;
+    rekeyed.targets[0].service_port_policy_key = Some(61422);
+    let outcome = apply_upstream_upsert(&state, rekeyed).await;
+    assert!(outcome.accepted(), "{outcome:?}");
+
+    let stored_key = state.config.load().upstreams[0].targets[0].service_port_policy_key;
+    let served_key = ferrum_edge::load_balancer::LoadBalancerCache::select_target_from(
+        &state.load_balancer_cache.load(),
+        &ferrum_edge::config::types::default_namespace(),
+        "u1",
+        "key",
+        None,
+    )
+    .expect("balancer for u1")
+    .target
+    .service_port_policy_key;
+    assert_eq!(
+        stored_key, served_key,
+        "the stored document must match the live load balancer ({outcome:?})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_noop_never_stores_content_the_live_balancer_does_not_serve() {
+    // An upstream row can change a target while keeping its `updated_at`.
+    // ConfigDelta compares timestamps, so the incremental apply treats it as
+    // a no-op and does not rebuild the load balancer. The stored document (the
+    // delta base and the ConfigSync comparison input) must then keep matching
+    // what the request path serves instead of advancing past it.
+    let upstream = test_upstream("u1", "127.0.0.1", 61420);
+    let state = state_with_upstream_route(upstream.clone());
+
+    let mut moved = upstream;
+    moved.targets[0].port = 61421;
+    let outcome = apply_upstream_upsert(&state, moved).await;
     assert!(outcome.accepted(), "{outcome:?}");
 
     let stored_port = state.config.load().upstreams[0].targets[0].port;

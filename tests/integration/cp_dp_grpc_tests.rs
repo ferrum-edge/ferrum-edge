@@ -6094,20 +6094,19 @@ async fn fail_over_after_empty_first_snapshot(
     );
     let after_base = connection_state.load().last_config_received_at;
 
-    // The primary publishes the route it polled after the fallback did.
-    // Re-broadcast until the DP holds it: a frame sent between attempts is
-    // dropped by the broadcast channel.
+    // The primary publishes the route it polled after the fallback did. Send
+    // it exactly once to a live subscription (a frame sent while no stream is
+    // subscribed is dropped), so no late duplicate can be accepted after the
+    // timestamp sampled below.
     let delta = add_proxy_delta_at(route, delta_at);
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let mut applied = false;
-    while std::time::Instant::now() < deadline {
-        let _ = send_delta(&primary.update_tx, &delta);
-        if wait_for_proxy_id(&proxy_state, "r1", Duration::from_millis(500)).await {
-            applied = true;
-            break;
-        }
+    while send_delta(&primary.update_tx, &delta) == 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(applied, "the DP must apply the primary's route delta");
+    assert!(
+        wait_for_proxy_id(&proxy_state, "r1", Duration::from_secs(30)).await,
+        "the DP must apply the primary's route delta"
+    );
     assert!(
         wait_for_new_accepted_config(&connection_state, after_base).await,
         "the accepted delta must be recorded before failover"

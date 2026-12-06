@@ -1229,9 +1229,10 @@ fn config_empty_ignoring_gateway_managed_plugins(config: &GatewayConfig, namespa
 /// True when `a` and `b` differ at most in document metadata that no request
 /// reads: the schema `version`, `known_namespaces`, and the `loaded_at` stamp.
 ///
-/// The empty-snapshot fast path in `update_config` stores such a candidate as
-/// the delta base without publishing a request epoch, so it must never carry
-/// anything the request path serves from the epoch. Every other serialized
+/// The empty-snapshot fast path in `update_config` and the no-op path in
+/// `apply_incremental` store such a candidate as the delta base without
+/// publishing a request epoch, so it must never carry anything the request
+/// path serves from the epoch. Every other serialized
 /// field, plus the mesh block compared structurally (it carries
 /// `#[serde(skip)]` derived state), must be identical. Fails closed (`false`)
 /// when either side cannot be serialized.
@@ -16092,14 +16093,26 @@ impl ProxyState {
                         // a source plugin row that the gateway SVID's
                         // `workload_metrics` decoration hides from ConfigDelta
                         // must reach the next delta and the ConfigSync
-                        // freshness check (issue #7571). Store it only when it
-                        // differs from the served document in metadata alone
-                        // (the source record is not serialized): a row change
-                        // ConfigDelta cannot see (same `updated_at`) is not
-                        // staged into the route table or load balancers here,
-                        // so storing it would make the stored document claim
-                        // content the request path does not serve.
-                        if config_differs_only_in_document_metadata(&current.config, new_config) {
+                        // freshness check (issue #7571).
+                        //
+                        // Compare against the stored base (which every writer
+                        // updates under this lock, and which may legitimately
+                        // run ahead of the request epoch, e.g. frontend TLS
+                        // sources the DP commits to its listeners separately),
+                        // not against the epoch. Store only when the candidate
+                        // differs from that base in metadata alone (the source
+                        // record is not serialized) and in no timestamp-neutral
+                        // route or upstream dispatch input (serde-skipped
+                        // fields included): such a change is not staged into
+                        // the route table or load balancers here, so storing it
+                        // would make the base claim content the request path
+                        // does not serve.
+                        let stored = self.config.load();
+                        if config_differs_only_in_document_metadata(&stored, new_config)
+                            && !Self::projected_route_proxy_content_changed(&stored, new_config)
+                            && Self::projected_dr_dispatch_changed_upstreams(&stored, new_config)
+                                .is_empty()
+                        {
                             self.config.store(Arc::clone(&staged_config));
                         }
                         return Ok(None);

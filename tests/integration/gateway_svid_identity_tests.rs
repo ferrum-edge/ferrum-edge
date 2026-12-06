@@ -653,3 +653,77 @@ async fn gateway_svid_decoration_does_not_mask_a_source_difference() {
         handle.abort();
     }
 }
+
+#[tokio::test]
+async fn gateway_svid_hidden_row_removal_survives_a_certificate_only_snapshot() {
+    // A full snapshot that changes only the frontend certificate source is
+    // stored without a new request epoch (the DP commits the certificate to
+    // its listeners separately). A later delta that only removes a source row
+    // hidden by the SVID decoration must still become the delta base, or a
+    // current fallback with the same rows is fenced.
+    use ferrum_edge::grpc::configsync_lifecycle::gateway_config_content_matches;
+    use ferrum_edge::time_compat::UtcTimestamp;
+
+    let files = generate_gateway_svid();
+    let env_config = EnvConfig {
+        gateway_svid_cert_path: Some(files.cert_path.clone()),
+        gateway_svid_key_path: Some(files.key_path.clone()),
+        gateway_svid_trust_bundle_path: Some(files.trust_bundle_path.clone()),
+        ..Default::default()
+    };
+    let (state, handles) = ProxyState::new(
+        GatewayConfig::default(),
+        test_dns_cache(),
+        env_config,
+        None,
+        None,
+    )
+    .expect("proxy state");
+
+    let snapshot = |plugin_configs, with_certificate: bool, at: &str| GatewayConfig {
+        version: "1".to_string(),
+        known_namespaces: vec!["ferrum".to_string()],
+        loaded_at: at.parse::<UtcTimestamp>().unwrap(),
+        plugin_configs,
+        frontend_tls_cert_path: with_certificate.then(|| files.cert_path.clone()),
+        frontend_tls_key_path: with_certificate.then(|| files.key_path.clone()),
+        ..GatewayConfig::default()
+    };
+    let source_rows = || {
+        vec![
+            global_plugin("operator-metrics", "workload_metrics", true),
+            global_plugin(MANAGED_WORKLOAD_METRICS_ID, "stdout_logging", true),
+        ]
+    };
+
+    let outcome = state.update_config(snapshot(source_rows(), false, "2026-07-01T12:00:00Z"));
+    assert!(outcome.accepted(), "first snapshot: {outcome:?}");
+    let outcome = state.update_config(snapshot(source_rows(), true, "2026-07-01T12:01:00Z"));
+    assert!(outcome.accepted(), "certificate snapshot: {outcome:?}");
+    assert_ne!(
+        state.config.load().frontend_tls_cert_path,
+        state.request_epoch.load().config().frontend_tls_cert_path,
+        "precondition: the stored base runs ahead of the request epoch"
+    );
+
+    let outcome = state
+        .apply_incremental(plugin_delta(
+            (vec![], vec![MANAGED_WORKLOAD_METRICS_ID]),
+            "2026-07-01T12:02:00Z".parse::<UtcTimestamp>().unwrap(),
+        ))
+        .await;
+    assert!(outcome.accepted(), "hidden-row deletion: {outcome:?}");
+
+    let fallback = state.canonicalize_snapshot_for_comparison(&snapshot(
+        vec![global_plugin("operator-metrics", "workload_metrics", true)],
+        true,
+        "2026-07-01T12:01:30Z",
+    ));
+    assert!(
+        gateway_config_content_matches(&state.config.load_full(), &fallback),
+        "the hidden-row deletion must reach the delta base"
+    );
+    for handle in handles {
+        handle.abort();
+    }
+}
