@@ -6720,10 +6720,12 @@ impl EnvConfig {
     /// An unset allowlist and a catch-all one ([`Self::admin_http_exposure`]
     /// treats a list that admits every address of either family, such as
     /// `0.0.0.0/0`, `::/0`, or `0.0.0.0/1,128.0.0.0/1`, as no restriction,
-    /// whichever family the listener uses). The text has no quote characters:
-    /// the startup diagnostic sanitizer withholds quoted spans. need different remedies, so the
+    /// whichever family the listener uses) need different remedies, so the
     /// message must not claim "no allowlist" to an operator who did set one
     /// (issue #7576).
+    ///
+    /// The text has no quote characters, because the startup diagnostic
+    /// sanitizer withholds quoted spans.
     pub fn admin_allowlist_gap_clause(&self) -> &'static str {
         if self.admin_allowed_cidrs.trim().is_empty() {
             "with no FERRUM_ADMIN_ALLOWED_CIDRS allowlist"
