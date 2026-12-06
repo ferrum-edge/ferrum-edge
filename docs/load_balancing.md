@@ -645,7 +645,7 @@ separate gateway-error (`502`/`503`/`504`) detector or local-origin bucket.
 
 > **Connection errors vs. status codes:** Connection-level failures (TCP refused, timeout, DNS failure) are **always** counted as passive health check failures, even if you customize `unhealthy_status_codes`. You don't need to add 502 to your list to catch connection failures — they are handled separately.
 
-> **Why `healthy_after_seconds` matters:** Without it (or with active health checks disabled), passively-marked unhealthy targets recover only when they receive traffic again and a request succeeds — through the all-unhealthy fallback, the passive ejection cap, or strict locality keeping an unhealthy local target — so while healthy targets cover every pick they normally receive no traffic and stay ejected. The automatic recovery timer prevents this "stuck unhealthy" scenario.
+> **Why `healthy_after_seconds` matters:** A passive ejection recorded while the timer is `0` has no recovery deadline (a deadline already recorded stays in effect after a reload to `0`). Such a target recovers only when a request to it succeeds: one already in flight when it was ejected, or new traffic that still reaches it — for example through the all-unhealthy fallback, the passive ejection cap, or strict locality keeping an unhealthy local target. While healthy targets cover every pick it normally receives no new traffic and stays ejected. The automatic recovery timer prevents this "stuck unhealthy" scenario.
 
 **Trade-offs vs. active checks:**
 
@@ -685,7 +685,7 @@ Each layer is marked and recovered independently — a probe result never clears
 - **Passive layer (on-success recovery)**: a successful proxied response to the target removes only the calling proxy's passive mark.
 - **Passive layer (timer)**: the passive recovery timer (`healthy_after_seconds`) scans only passive ejections; it does not touch active marks.
 
-> **Best practice:** When using passive-only health checks, always keep `healthy_after_seconds` enabled (the default is 30s). With combined checks, active probes recover the *active* layer — they do not replace a disabled passive timer, and they do not clear a proxy's passive ejection. If `healthy_after_seconds` is `0`, a passively-ejected target normally receives no traffic while other eligible targets are healthy, so on-success recovery does not fire. It can still receive traffic, and recover when a request to it succeeds, in three cases: the passive ejection cap re-admits it (`max_ejection_percent` re-admits the earliest excess ejections first, without clearing the mark), the all-unhealthy fallback selects it, or strict locality keeps it as an unhealthy local target while a remote target is healthy.
+> **Best practice:** When using passive-only health checks, always keep `healthy_after_seconds` enabled (the default is 30s). With combined checks, active probes recover the *active* layer — they do not replace a disabled passive timer, and they do not clear a proxy's passive ejection. If `healthy_after_seconds` is `0`, a passively-ejected target normally receives no new traffic while other eligible targets are healthy, so on-success recovery rarely fires. It recovers when a request to it succeeds, for example a request already in flight when it was ejected, or new traffic that still reaches it: the passive ejection cap re-admits it (`max_ejection_percent` re-admits the earliest excess ejections first, without clearing the mark), the all-unhealthy fallback selects it, or strict locality keeps it as an unhealthy local target while a remote target is healthy.
 
 ### Fallback When All Unhealthy
 
@@ -701,13 +701,13 @@ Fallback still applies locality preference first, so with locality-aware routing
 
 For subset routing, if the selected subset has no healthy targets, selection fails **within** the subset: the load balancer returns no target and the request is not dispatched through the parent upstream. The all-unhealthy degraded fallback does not apply to a per-subset outage. Unknown subset names are still rejected at config/admin validation — they never silently fall through to the full upstream.
 
-A retry selection excludes only the target of the immediately preceding attempt (so with two targets, retries can alternate between them) and never uses the all-unhealthy fallback: when no target is left after that exclusion and health filtering, the retry finds no alternative target. Strict locality can still keep an unhealthy local target on a retry while a healthy remote target remains.
+A retry selection removes only the target of the immediately preceding attempt from its ordinary candidate pool (so with two targets, retries can alternate between them) and never uses the all-unhealthy fallback: when nothing is left in that pool after health filtering, the retry finds no alternative target. Strict locality decides from the pool before that exclusion, so it can reselect the previous target, healthy or not, as the only local target while a healthy remote target remains.
 
-When the initial target selection for an HTTP-family request used the all-unhealthy fallback, or strict locality kept an unhealthy local target while a remote target was healthy, the gateway sets the `X-Gateway-Upstream-Status: degraded` response header so clients and monitoring systems can detect degraded routing. The header reflects that initial selection: it stays on the response when a retry was served by another target, and it can accompany a successful response. Stream (TCP/UDP) proxying has no response headers to carry it. See [Client Observability Headers](#client-observability-headers) for details.
+The `X-Gateway-Upstream-Status: degraded` response header lets clients and monitoring systems detect degraded routing. When present, it means the request's initial target selection used the all-unhealthy fallback, or strict locality kept an unhealthy local target while a remote target was healthy. It reflects that initial selection: it stays on the response when a retry was served by another target, and it can accompany a successful response. It is added by the ordinary HTTP response path (HTTP/1.1, HTTP/2 and HTTP/3); responses built elsewhere, such as buffered native gRPC responses, WebSocket upgrades, and gateway-local refusals after selection (for example an open circuit breaker), can omit it, and stream (TCP/UDP) proxying has no response headers to carry it. See [Client Observability Headers](#client-observability-headers) for details.
 
 ## Client Observability Headers
 
-When proxying to upstream targets, the gateway adds response headers that help clients and ops teams distinguish between different failure modes. `X-Gateway-Error` is set only on 5xx error responses. `X-Gateway-Upstream-Status: degraded` is set when the initial target selection was degraded, whatever the final status, so it can appear on a successful response.
+When proxying to upstream targets, the gateway adds response headers that help clients and ops teams distinguish between different failure modes. `X-Gateway-Error` is normally set only on 5xx error responses (see the exception below). `X-Gateway-Upstream-Status: degraded`, where the response path adds it, reflects a degraded initial target selection whatever the final status, so it can appear on a successful response.
 
 ### `X-Gateway-Error`
 
@@ -721,7 +721,7 @@ gateway-authored tokens when there is no `ErrorClass` (`circuit_breaker_open`,
 `backend_error` for an unclassified backend 5xx). Map
 each granular class to its header token in
 [error_classification.md](error_classification.md#http-observability-vocabulary-x-gateway-error).
-The header is omitted on 2xx/3xx/4xx.
+The header is normally omitted on 2xx/3xx/4xx. One exception: when an `after_proxy` plugin replaces a connection-failure response with a 4xx, the original connection failure still classifies the response, so that 4xx can carry `connection_failure`.
 
 | Value | Meaning |
 |-------|---------|
@@ -750,7 +750,7 @@ stale-config fences are unchanged (they do not carry `X-Gateway-Error`).
 
 | Value | Meaning |
 |-------|---------|
-| `degraded` | The initial target selection picked a target marked unhealthy: either none of the pick's eligible targets (the upstream's, or a port override's) was left after health filtering and the all-unhealthy fallback was used, or strict locality kept an unhealthy local target while a remote target was healthy. The header stays when a retry is served by another target, and can accompany a successful response. The selected target may still be failing |
+| `degraded` | When present: the initial target selection picked a target marked unhealthy, either because none of the pick's eligible targets (the upstream's, or a port override's) was left after health filtering and the all-unhealthy fallback was used, or because strict locality kept an unhealthy local target while a remote target was healthy. The header stays when a retry is served by another target, and can accompany a successful response. Some response paths do not add it (see [Fallback When All Unhealthy](#fallback-when-all-unhealthy)). The selected target may still be failing |
 
 HTTP/3 responses carry `X-Gateway-Upstream-Status: degraded` under the same
 condition. With `FERRUM_ADD_VIA_HEADER=true`, HTTP/3 responses append the
