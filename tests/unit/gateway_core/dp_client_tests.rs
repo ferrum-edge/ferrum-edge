@@ -556,6 +556,34 @@ fn configsync_refusal_log_keeps_status_code_and_known_reason() {
             .as_status_message()
             .contains("`kid`")
     );
+    // Value-free refusals that are not authentication failures, as the CP
+    // sends them: stale verification trust at admission, stream ends, and
+    // an oversized initial snapshot.
+    use ferrum_edge::grpc::auth::{STALE_TRUST_ADMISSION_REFUSAL, StreamAuthEndReason};
+    use ferrum_edge::grpc::cp_server::CONFIGSYNC_MESSAGE_TOO_LARGE;
+    let mut statuses = vec![
+        tonic::Status::unavailable(STALE_TRUST_ADMISSION_REFUSAL),
+        tonic::Status::resource_exhausted(CONFIGSYNC_MESSAGE_TOO_LARGE),
+    ];
+    statuses.extend(
+        [
+            StreamAuthEndReason::Expired,
+            StreamAuthEndReason::VerificationKeyRemoved,
+            StreamAuthEndReason::ServerMaxLifetime,
+            StreamAuthEndReason::TrustStale,
+            StreamAuthEndReason::TransportClosed,
+        ]
+        .map(StreamAuthEndReason::status),
+    );
+    for status in statuses {
+        let expected = format!("code: {:?}, reason: {}", status.code(), status.message());
+        assert_eq!(render_status(status), expected);
+    }
+    assert_eq!(
+        render_status(tonic::Status::unavailable(STALE_TRUST_ADMISSION_REFUSAL)),
+        "code: Unavailable, reason: This control plane cannot currently revalidate its \
+         verification trust source and is not admitting new configuration streams"
+    );
 }
 
 #[test]

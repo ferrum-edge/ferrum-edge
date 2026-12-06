@@ -1624,6 +1624,23 @@ const CONFIGSYNC_VALUE_FREE_REFUSALS: &[&str] = {
          the current CP/DP ownership contract",
         "Subscribe node_id must match the authenticated JWT subject",
         "GetFullConfig node_id must match the authenticated JWT subject",
+        "Invalid token: required subject claim is missing",
+        "Invalid token: subject claim must be a string",
+        "Invalid token: subject claim must not be empty",
+        "Invalid token: expiry claim is malformed",
+        "Invalid token: expiry is out of range",
+        // Stream admission and stream ends (StreamAuthEndReason::status).
+        super::auth::STALE_TRUST_ADMISSION_REFUSAL,
+        "This control plane cannot currently revalidate its verification trust source",
+        "Authenticated stream reached server maximum lifetime",
+        "Configuration stream transport closed",
+        // CP-side failures building the snapshot.
+        super::cp_server::CONFIGSYNC_MESSAGE_TOO_LARGE,
+        "Failed to prepare configuration snapshot",
+        "Failed to serialize configuration",
+        "Failed to prepare ConfigSync recovery snapshot",
+        "Failed to serialize ConfigSync recovery snapshot",
+        "System clock is before the Unix epoch",
     ]
 };
 
