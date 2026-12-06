@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`ai_rate_limiter` refuses a request larger than the whole budget with
+  `400`** (#7568). A request whose own reservation (the estimate for the
+  configured `count_mode`; by default the prompt estimate plus an output cap
+  such as `max_tokens`) is larger than the effective ceiling
+  (`token_limit`, or the matching `consumer_limits` / `model_limits` entry) can
+  never be admitted. It was refused with a budget `429` that reported
+  `Token usage 0 exceeds limit`, `x-ai-ratelimit-remaining: 0` and
+  `Retry-After: <window_seconds>`, so a client that honoured `Retry-After`
+  waited a full window and failed again indefinitely. It is now refused before
+  the budget is consulted with a non-retryable `400` and no `Retry-After`,
+  whose body names the estimate and the ceiling. Ordinary budget `429`s are
+  unchanged in status and `Retry-After`; when the reservation causes the
+  refusal, the body now names it and `x-ai-ratelimit-remaining` reports the
+  budget actually left (`0` when a centralized rollback of the refused
+  reservation cannot be confirmed). A compressed request whose decoded body
+  the limiter can first read only at the final request-body stage no longer
+  has its default window checked in `before_proxy`; at that stage it gets the
+  oversized check and then the check of the window it is actually charged to,
+  so an exhausted default window no longer refuses a call to a separately
+  budgeted model. The `400` still counts in
+  `ferrum_rate_limit_exceeded_total`. See
+  [docs/plugins/ai_rate_limiter.md](docs/plugins/ai_rate_limiter.md).
+
 - **Sample `docker-compose.yml` profiles (#7573)**: every service now belongs to
   a profile (`sqlite`, `postgres`, `mongodb`, `cp-dp`), so each documented
   single-node command starts only its own stack and needs only the variables
