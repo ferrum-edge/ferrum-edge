@@ -599,7 +599,7 @@ pub fn query_has_semicolon_credential_alias(raw_query: Option<&str>, name: &str)
 /// [`query_name_matches`] contract the outbound strip uses), so
 /// `api_key=a&api%5Fkey=b` is a repeat too. Any second occurrence counts,
 /// including a valueless `?api_key` and a value identical to the first.
-/// Allocation-free unless a pair name holds `%` or `+`.
+/// Allocation-free unless `name` itself contains `U+FFFD`.
 pub fn query_has_repeated_credential_param(raw_query: Option<&str>, name: &str) -> bool {
     let Some(raw_query) = raw_query else {
         return false;
