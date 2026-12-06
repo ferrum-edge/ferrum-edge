@@ -348,7 +348,13 @@ async fn proxy_state_auto_injects_gateway_workload_metrics_from_svid() {
     }
 }
 
-fn global_stdout_logging(id: &str, enabled: bool) -> ferrum_edge::config::types::PluginConfig {
+const MANAGED_WORKLOAD_METRICS_ID: &str = "ferrum-internal-gateway-workload-metrics";
+
+fn global_plugin(
+    id: &str,
+    plugin_name: &str,
+    enabled: bool,
+) -> ferrum_edge::config::types::PluginConfig {
     let at = "2026-07-01T11:00:00Z"
         .parse::<ferrum_edge::time_compat::UtcTimestamp>()
         .expect("timestamp");
@@ -356,7 +362,7 @@ fn global_stdout_logging(id: &str, enabled: bool) -> ferrum_edge::config::types:
         labels: Default::default(),
         id: id.to_string(),
         namespace: "ferrum".to_string(),
-        plugin_name: "stdout_logging".to_string(),
+        plugin_name: plugin_name.to_string(),
         config: json!({}),
         scope: PluginScope::Global,
         proxy_id: None,
@@ -369,16 +375,36 @@ fn global_stdout_logging(id: &str, enabled: bool) -> ferrum_edge::config::types:
     }
 }
 
-/// Issue #7571 with a gateway SVID: the DP injects its managed
-/// `workload_metrics` plugin into every document it holds. After an empty first
-/// snapshot that managed entry is the only plugin, so a later CP delta appends
-/// operator plugins AFTER it, while a full snapshot of the same CP state gets
-/// the managed entry appended after them. Both documents must compare equal, or
-/// the ConfigSync freshness check fences a current fallback CP. A fallback
-/// whose content really differs must still be refused.
-#[tokio::test]
-async fn gateway_svid_delta_and_full_snapshot_of_same_state_compare_equal() {
-    use ferrum_edge::config::db_loader::IncrementalResult;
+fn plugin_delta(
+    plugins: Vec<ferrum_edge::config::types::PluginConfig>,
+    at: ferrum_edge::time_compat::UtcTimestamp,
+) -> ferrum_edge::config::db_loader::IncrementalResult {
+    ferrum_edge::config::db_loader::IncrementalResult {
+        added_or_modified_proxies: vec![],
+        removed_proxy_ids: vec![],
+        added_or_modified_consumers: vec![],
+        removed_consumer_ids: vec![],
+        added_or_modified_plugin_configs: plugins,
+        removed_plugin_config_ids: vec![],
+        added_or_modified_upstreams: vec![],
+        removed_upstream_ids: vec![],
+        sequence_cursor: 0,
+        poll_timestamp: at,
+    }
+}
+
+/// Issue #7571 with a gateway SVID. The DP decorates every document it holds
+/// with its SVID's `workload_metrics` identity (a managed plugin, a rewritten
+/// managed-id row, or an injected `workload_spiffe_id` on an operator row).
+/// A document built from `first_snapshot` plus `deltas` must compare equal to
+/// a FULL_SNAPSHOT of the resulting source state (`final_plugins`), or the
+/// ConfigSync freshness check fences a current fallback CP. Returns the
+/// state (and its background task handles) for further checks.
+async fn assert_delta_and_snapshot_paths_agree(
+    first_snapshot: Vec<ferrum_edge::config::types::PluginConfig>,
+    deltas: Vec<Vec<ferrum_edge::config::types::PluginConfig>>,
+    final_plugins: Vec<ferrum_edge::config::types::PluginConfig>,
+) -> (ProxyState, Vec<tokio::task::JoinHandle<()>>) {
     use ferrum_edge::grpc::configsync_lifecycle::gateway_config_content_matches;
     use ferrum_edge::time_compat::UtcTimestamp;
 
@@ -398,66 +424,141 @@ async fn gateway_svid_delta_and_full_snapshot_of_same_state_compare_equal() {
     )
     .expect("proxy state");
 
-    let base_at = "2026-07-01T12:00:00Z".parse::<UtcTimestamp>().unwrap();
-    let empty_snapshot = GatewayConfig {
+    let snapshot = |plugin_configs, loaded_at| GatewayConfig {
         version: "1".to_string(),
         known_namespaces: vec!["ferrum".to_string()],
-        loaded_at: base_at,
+        loaded_at,
+        plugin_configs,
         ..GatewayConfig::default()
     };
-    assert!(state.update_config(empty_snapshot).accepted());
+    let base_at = "2026-07-01T12:00:00Z".parse::<UtcTimestamp>().unwrap();
+    let outcome = state.update_config(snapshot(first_snapshot, base_at));
+    assert!(outcome.accepted(), "first snapshot: {outcome:?}");
 
-    let delta_at = "2026-07-01T12:01:00Z".parse::<UtcTimestamp>().unwrap();
-    let outcome = state
-        .apply_incremental(IncrementalResult {
-            added_or_modified_proxies: vec![],
-            removed_proxy_ids: vec![],
-            added_or_modified_consumers: vec![],
-            removed_consumer_ids: vec![],
-            added_or_modified_plugin_configs: vec![global_stdout_logging("operator-log", true)],
-            removed_plugin_config_ids: vec![],
-            added_or_modified_upstreams: vec![],
-            removed_upstream_ids: vec![],
-            sequence_cursor: 0,
-            poll_timestamp: delta_at,
-        })
-        .await;
-    assert!(outcome.accepted(), "delta must apply: {outcome:?}");
+    for (minute, plugins) in deltas.into_iter().enumerate() {
+        let at = base_at
+            .checked_add(::time::SignedDuration::minutes(minute as i64 + 1))
+            .unwrap();
+        let outcome = state.apply_incremental(plugin_delta(plugins, at)).await;
+        assert!(outcome.accepted(), "delta {minute}: {outcome:?}");
+    }
     let applied = state.config.load_full();
 
+    // The fallback CP polled the final state before the primary's last delta.
     let fallback_at = "2026-07-01T12:00:30Z".parse::<UtcTimestamp>().unwrap();
-    let fallback_snapshot = |plugin| GatewayConfig {
+    let fallback =
+        state.canonicalize_snapshot_for_comparison(&snapshot(final_plugins, fallback_at));
+    assert!(
+        gateway_config_content_matches(&applied, &fallback),
+        "a full snapshot of the same source state must match the delta-built document\n  \
+         applied:  {:?}\n  snapshot: {:?}",
+        applied.plugin_configs,
+        fallback.plugin_configs,
+    );
+    (state, handles.into_iter().collect())
+}
+
+#[tokio::test]
+async fn gateway_svid_managed_plugin_does_not_reorder_later_delta_rows() {
+    // Empty first snapshot: the managed plugin is the only entry. A delta then
+    // adds an operator plugin; a full snapshot of that state gets the managed
+    // entry appended after it.
+    let (state, handles) = assert_delta_and_snapshot_paths_agree(
+        vec![],
+        vec![vec![global_plugin("operator-log", "stdout_logging", true)]],
+        vec![global_plugin("operator-log", "stdout_logging", true)],
+    )
+    .await;
+
+    // A fallback whose content really differs is still told apart.
+    let applied = state.config.load_full();
+    let different = state.canonicalize_snapshot_for_comparison(&GatewayConfig {
         version: "1".to_string(),
         known_namespaces: vec!["ferrum".to_string()],
-        loaded_at: fallback_at,
-        plugin_configs: vec![plugin],
+        plugin_configs: vec![global_plugin("operator-log", "stdout_logging", false)],
         ..GatewayConfig::default()
-    };
-
-    let current = state.canonicalize_snapshot_for_comparison(&fallback_snapshot(
-        global_stdout_logging("operator-log", true),
-    ));
+    });
     assert!(
-        gateway_config_content_matches(&applied, &current),
-        "a full snapshot of the same CP state must match the delta-built document"
-    );
-    assert_eq!(
-        applied
-            .plugin_configs
-            .last()
-            .map(|plugin| plugin.id.as_str()),
-        Some("ferrum-internal-gateway-workload-metrics"),
-        "the gateway-managed entry stays last after a delta"
-    );
-
-    let different = state.canonicalize_snapshot_for_comparison(&fallback_snapshot(
-        global_stdout_logging("operator-log", false),
-    ));
-    assert!(
-        !gateway_config_content_matches(&applied, &different),
+        !ferrum_edge::grpc::configsync_lifecycle::gateway_config_content_matches(
+            &applied, &different
+        ),
         "a fallback snapshot whose content differs must still be told apart"
     );
+    assert!(
+        applied
+            .plugin_configs
+            .iter()
+            .any(|plugin| plugin.id == MANAGED_WORKLOAD_METRICS_ID),
+        "the managed plugin is still injected after a delta"
+    );
+    for handle in handles {
+        handle.abort();
+    }
+}
 
+#[tokio::test]
+async fn gateway_svid_source_row_with_managed_id_keeps_its_position_across_a_type_change() {
+    // The source itself supplies a `workload_metrics` row under the managed
+    // id, first in its list, and later changes that row's type.
+    let (_state, handles) = assert_delta_and_snapshot_paths_agree(
+        vec![
+            global_plugin(MANAGED_WORKLOAD_METRICS_ID, "workload_metrics", true),
+            global_plugin("operator-log", "stdout_logging", true),
+        ],
+        vec![vec![global_plugin(
+            MANAGED_WORKLOAD_METRICS_ID,
+            "stdout_logging",
+            true,
+        )]],
+        vec![
+            global_plugin(MANAGED_WORKLOAD_METRICS_ID, "stdout_logging", true),
+            global_plugin("operator-log", "stdout_logging", true),
+        ],
+    )
+    .await;
+    for handle in handles {
+        handle.abort();
+    }
+}
+
+#[tokio::test]
+async fn gateway_svid_delta_rows_land_in_source_order_over_the_managed_plugin() {
+    // Empty first snapshot, then one delta that appends an ordinary plugin and
+    // a non-metrics plugin that happens to use the managed id.
+    let rows = vec![
+        global_plugin("operator-log", "stdout_logging", true),
+        global_plugin(MANAGED_WORKLOAD_METRICS_ID, "stdout_logging", true),
+    ];
+    let (_state, handles) =
+        assert_delta_and_snapshot_paths_agree(vec![], vec![rows.clone()], rows).await;
+    for handle in handles {
+        handle.abort();
+    }
+}
+
+#[tokio::test]
+async fn gateway_svid_identity_moves_off_a_no_longer_selected_operator_row() {
+    // A disabled global `workload_metrics` row is decorated while it is the
+    // only one. Once an enabled one arrives, only that row carries the
+    // gateway identity, exactly as on a full snapshot of the same rows.
+    let disabled = global_plugin("operator-metrics-a", "workload_metrics", false);
+    let enabled = global_plugin("operator-metrics-b", "workload_metrics", true);
+    let (state, handles) = assert_delta_and_snapshot_paths_agree(
+        vec![],
+        vec![vec![disabled.clone()], vec![enabled.clone()]],
+        vec![disabled, enabled],
+    )
+    .await;
+    let applied = state.config.load_full();
+    let identity_of = |id: &str| {
+        applied
+            .plugin_configs
+            .iter()
+            .find(|plugin| plugin.id == id)
+            .and_then(|plugin| plugin.config.get("workload_spiffe_id").cloned())
+    };
+    assert_eq!(identity_of("operator-metrics-a"), None);
+    assert!(identity_of("operator-metrics-b").is_some());
     for handle in handles {
         handle.abort();
     }

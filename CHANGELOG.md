@@ -21,10 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the delta base. An older snapshot from a different CP whose content differs
   from the applied config is still refused. A resource-free update
   that changes only the mesh block now publishes a new request generation
-  instead of being dropped. A
-  `workload_metrics` plugin the DP injects for its gateway SVID is kept last
-  in the plugin list, so a delta-built config and a full snapshot of the same
-  CP state compare equal.
+  instead of being dropped. On a DP
+  with a gateway SVID, deltas are now merged onto the plugin list as the CP
+  sent it and the SVID's `workload_metrics` identity is then applied again,
+  so a config built from deltas and a full snapshot of the same CP state
+  compare equal.
 
 ## [1.0.1] - 2026-12-04
 

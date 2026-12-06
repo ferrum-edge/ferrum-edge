@@ -1099,15 +1099,35 @@ fn ensure_workload_spiffe_id_config(config: &mut serde_json::Value, spiffe_id: &
     );
 }
 
+/// Decorate `config` with the gateway SVID's `workload_metrics` identity and
+/// record the plugin list as the source delivered it.
+///
+/// The decoration is DP-local: it appends a managed plugin, rewrites a
+/// managed-id row, or adds `workload_spiffe_id` to an operator row, depending
+/// on which rows the source supplied. `apply_incremental` restores the
+/// recorded source list before merging a delta and then decorates again, so a
+/// delta-built document is the same function of the source's rows as a full
+/// snapshot of that state. Merging onto the decorated list instead left
+/// earlier decorations in place (a managed entry ahead of later rows, an
+/// injected SPIFFE ID on a no-longer-selected row), and the ConfigSync
+/// freshness check then fenced a current fallback CP (issue #7571).
 fn inject_gateway_workload_metrics_if_svid(
     config: &mut GatewayConfig,
     gateway_svid: &SharedSvidBundle,
     namespace: &str,
 ) {
+    // A record carried over from a document this candidate was cloned from
+    // describes that document, not this one.
+    config.plugin_configs_before_local_injection = None;
     let Some(spiffe_id) = gateway_svid_spiffe_id(gateway_svid) else {
         return;
     };
+    let source_plugin_configs = config.plugin_configs.clone();
+    decorate_gateway_workload_metrics(config, &spiffe_id, namespace);
+    config.plugin_configs_before_local_injection = Some(Arc::new(source_plugin_configs));
+}
 
+fn decorate_gateway_workload_metrics(config: &mut GatewayConfig, spiffe_id: &str, namespace: &str) {
     let operator_idx = config
         .plugin_configs
         .iter()
@@ -1130,7 +1150,7 @@ fn inject_gateway_workload_metrics_if_svid(
     if let Some(operator_idx) = operator_idx {
         ensure_workload_spiffe_id_config(
             &mut config.plugin_configs[operator_idx].config,
-            &spiffe_id,
+            spiffe_id,
         );
         config.plugin_configs.retain(|plugin| {
             plugin.namespace != namespace || plugin.id != GATEWAY_WORKLOAD_METRICS_PLUGIN_ID
@@ -1138,29 +1158,21 @@ fn inject_gateway_workload_metrics_if_svid(
         return;
     }
 
-    if let Some(existing_idx) = config.plugin_configs.iter().position(|plugin| {
+    if let Some(existing) = config.plugin_configs.iter_mut().find(|plugin| {
         plugin.namespace == namespace && plugin.id == GATEWAY_WORKLOAD_METRICS_PLUGIN_ID
     }) {
         // The managed ID is validation-safe and can therefore collide with an
         // operator-owned plugin. Never change the type (and potentially the
         // security role) of such a plugin merely because its ID collides.
-        if config.plugin_configs[existing_idx].plugin_name != WORKLOAD_METRICS_PLUGIN_NAME {
+        if existing.plugin_name != WORKLOAD_METRICS_PLUGIN_NAME {
             warn!(
                 namespace,
                 plugin_id = GATEWAY_WORKLOAD_METRICS_PLUGIN_ID,
-                plugin_name = %config.plugin_configs[existing_idx].plugin_name,
+                plugin_name = %existing.plugin_name,
                 "Gateway workload metrics injection skipped due to an operator plugin ID collision"
             );
             return;
         }
-        // Keep the gateway-managed entry last, exactly where a fresh injection
-        // appends it. A delta merged onto an already-injected document appends
-        // CP plugins after it, while a full snapshot of the same CP state gets
-        // it appended after them; without this move the two documents differ
-        // only in array position, and the ConfigSync freshness check fences an
-        // equivalent fallback CP snapshot (#7571). Plugin chains are assembled
-        // in canonical id order, so the position has no runtime effect.
-        let mut existing = config.plugin_configs.remove(existing_idx);
         existing.plugin_name = WORKLOAD_METRICS_PLUGIN_NAME.to_string();
         existing.namespace = namespace.to_string();
         existing.scope = PluginScope::Global;
@@ -1172,7 +1184,6 @@ fn inject_gateway_workload_metrics_if_svid(
         existing.config = serde_json::json!({
             "workload_spiffe_id": spiffe_id,
         });
-        config.plugin_configs.push(existing);
         return;
     }
 
@@ -15777,6 +15788,13 @@ impl ProxyState {
         // `dispatch_kind` after `new_config.proxies` has had them retained-out.
         let old_config = self.config.load_full();
         let mut new_config = (*old_config).clone();
+        // Merge onto the plugin list as the source delivered it, not onto the
+        // gateway SVID's local decoration of it; the decoration is re-applied
+        // below (issue #7571).
+        if let Some(source_plugin_configs) = new_config.plugin_configs_before_local_injection.take()
+        {
+            new_config.plugin_configs = Arc::unwrap_or_clone(source_plugin_configs);
+        }
 
         // Remove deleted resources by (namespace, id) so a misrouted removal
         // cannot delete a same-id object belonging to another namespace.
@@ -82009,6 +82027,7 @@ mod tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             validated_country_mmdb_generation: None,
+            plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
         }
     }

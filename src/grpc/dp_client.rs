@@ -4005,6 +4005,7 @@ mod tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             validated_country_mmdb_generation: None,
+            plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
         };
 
@@ -4053,6 +4054,7 @@ mod tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             validated_country_mmdb_generation: None,
+            plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
         };
 
@@ -4093,6 +4095,7 @@ mod tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             validated_country_mmdb_generation: None,
+            plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
         };
         assert_eq!(filter_config_to_namespace(&mut cfg, "production"), 0);

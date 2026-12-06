@@ -984,6 +984,7 @@ impl CpGrpcServer {
             node_waypoint_udp_destination_routes,
             k8s_mesh_overlay,
             validated_country_mmdb_generation: _,
+            plugin_configs_before_local_injection: _,
         } = config;
         let mut filtered = GatewayConfig {
             version: version.clone(),
@@ -1043,6 +1044,7 @@ impl CpGrpcServer {
             k8s_mesh_overlay: k8s_mesh_overlay.clone(),
             // Process-local MMDB handoff bookkeeping never leaves this node.
             validated_country_mmdb_generation: None,
+            plugin_configs_before_local_injection: None,
         };
         filter_frontend_tls_sources_to_namespace(&mut filtered, namespace);
         filtered
