@@ -9455,6 +9455,68 @@ async fn a_body_transform_that_creates_an_ai_call_is_admitted_and_metered() {
     );
 }
 
+/// Issue #7568: a body transform that creates an AI call larger than the
+/// whole budget is refused on the final-body pass with the non-retryable
+/// `400` (no `Retry-After`), and it charges nothing: a call that fits is
+/// admitted straight afterwards against an untouched budget.
+#[tokio::test]
+async fn a_body_transform_that_creates_an_oversized_ai_call_is_refused_with_400() {
+    let plugin = AiRateLimiter::new(
+        &json!({
+            "token_limit": 500,
+            "window_seconds": 60,
+            "limit_by": "ip",
+            "expose_headers": true
+        }),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    let inbound =
+        json!({"model": "gpt-4o-mini", "user_text": "hello", "max_output_tokens": 600}).to_string();
+    let oversized = serde_json::to_vec(
+        &json!({"model": "gpt-4o-mini", "input": "hello", "max_output_tokens": 600}),
+    )
+    .unwrap();
+
+    let mut ctx = post_ctx_with_body(&inbound);
+    let mut headers = json_headers();
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    match plugin
+        .on_final_request_body_with_context(&mut ctx, &headers, &oversized)
+        .await
+    {
+        PluginResult::Reject {
+            status_code,
+            body,
+            headers,
+        } => {
+            assert_eq!(status_code, 400, "{body}");
+            assert!(!headers.contains_key("retry-after"), "{headers:?}");
+            assert!(body.contains("limit of 500 tokens"), "{body}");
+        }
+        other => panic!("expected the oversized 400, got {other:?}"),
+    }
+    assert_eq!(
+        observed_usage(&plugin).await,
+        0,
+        "the refusal charged nothing"
+    );
+
+    let fits = serde_json::to_vec(
+        &json!({"model": "gpt-4o-mini", "input": "hello", "max_output_tokens": 100}),
+    )
+    .unwrap();
+    let mut ctx = post_ctx_with_body(&inbound);
+    let mut headers = json_headers();
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_continue(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, &fits)
+            .await,
+    );
+    assert!(reserved_tokens(&ctx) > 0, "the fitting call is admitted");
+}
+
 /// ai_rate_limiter-SOL-3: Cohere v1 chat makes `model` optional. A Cohere-scoped
 /// limiter (explicit provider, or the `/v1/chat` path) must meter it.
 #[tokio::test]
