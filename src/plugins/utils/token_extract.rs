@@ -87,6 +87,28 @@ pub fn mark_provider_query_credential_locations(
     }
 }
 
+/// Whether any configured query token location in `token_locations` also
+/// rides behind a `;` sub-parameter (issue #6579, GHSA-c259-vchc-3vgr).
+///
+/// Kept for existing callers; the built-in multi-location plugins now use
+/// [`query_locations_are_ambiguous`], which also refuses a name repeated
+/// across `&` pairs. Free unless the raw query holds a `;`.
+pub fn query_locations_have_semicolon_alias<'a>(
+    ctx: &RequestContext,
+    token_locations: impl IntoIterator<Item = &'a TokenLocation>,
+) -> bool {
+    let Some(raw_query) = ctx.raw_query_string().filter(|raw| raw.contains(';')) else {
+        return false;
+    };
+    token_locations.into_iter().any(|location| {
+        matches!(
+            location,
+            TokenLocation::QueryParam(name)
+                if super::query::query_has_semicolon_credential_alias(Some(raw_query), name)
+        )
+    })
+}
+
 /// Whether any configured query token location in `token_locations` is
 /// ambiguous: it rides behind a `;` sub-parameter (issue #6579,
 /// GHSA-c259-vchc-3vgr) or occurs in more than one `&` pair

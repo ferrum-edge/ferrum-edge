@@ -38,6 +38,7 @@ use super::utils::auth_flow::{
     self, AuthMechanism, CredentialRejection, ExtractedCredential, VerifyOutcome,
 };
 use super::utils::header_extract::{ConfiguredUtf8HeaderLookup, lookup_configured_header_utf8};
+use super::utils::query::query_has_semicolon_credential_alias;
 use super::utils::token_extract::STRIP_QUERY_PARAM_METADATA_PREFIX;
 use super::{PluginResult, RequestContext};
 
@@ -432,7 +433,7 @@ auth_flow::impl_auth_plugin!(
                     strip_metadata_key,
                 } => {
                     let sub_pair_alias =
-                        ctx.query_credential_is_ambiguous(name);
+                        query_has_semicolon_credential_alias(ctx.raw_query_string(), name);
                     if ctx.query_params.remove(name).is_some() || sub_pair_alias {
                         ctx.metadata
                             .insert(strip_metadata_key.clone(), "true".to_string());

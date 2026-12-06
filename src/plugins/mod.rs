@@ -12553,8 +12553,9 @@ pub trait Plugin: Any + Send + Sync {
 
     /// Whether this plugin's configuration reads a credential from a query
     /// parameter. The authentication dispatcher records a built-in plugin's
-    /// discovery scans for reuse only when this is `true`, so a header- or
-    /// certificate-only plugin costs nothing extra on a request with a query.
+    /// discovery scans for reuse only when this is `true`, so for a header- or
+    /// certificate-only plugin it skips the built-in type lookup, the scan
+    /// recording, and the plugin reference an entry would hold.
     fn has_query_credential_locations(&self) -> bool {
         false
     }

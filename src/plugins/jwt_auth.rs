@@ -47,6 +47,7 @@ use crate::fips::backend::rand::{SecureRandom, SystemRandom};
 use super::utils::auth_flow::{self, AuthMechanism, ExtractedCredential, VerifyOutcome};
 use super::utils::header_extract::{ConfiguredHeaderLookup, lookup_configured_header};
 use super::utils::jwt_verifier::{audience_claim_is_acceptable, issuer_claim_is_single_string};
+use super::utils::query::query_has_semicolon_credential_alias;
 use super::utils::token_extract::{
     AMBIGUOUS_QUERY_TOKEN_BODY, STRIP_QUERY_PARAM_METADATA_PREFIX,
     bearer_credential_from_authorization_value,
@@ -521,7 +522,7 @@ auth_flow::impl_auth_plugin!(
             }
             TokenLookup::Query(name) => {
                 let sub_pair_alias =
-                    ctx.query_credential_is_ambiguous(name);
+                    query_has_semicolon_credential_alias(ctx.raw_query_string(), name);
                 if (ctx.query_params.remove(name.as_str()).is_some() || sub_pair_alias)
                     && let Some(metadata_key) = &self.strip_query_metadata_key
                 {
