@@ -145,6 +145,13 @@ docker run -d \
 > instead serve admin over TLS (`FERRUM_ADMIN_TLS_CERT_PATH`/`KEY_PATH`, publish
 > `9443`, set `FERRUM_ADMIN_HTTP_PORT=0`) and/or restrict with
 > `FERRUM_ADMIN_ALLOWED_CIDRS`. Use a 32+ character `FERRUM_ADMIN_JWT_SECRET`.
+> When you set `FERRUM_ADMIN_ALLOWED_CIDRS`, include loopback in it
+> (`127.0.0.1/32` for a `0.0.0.0` bind, `::1/128` for a `::` bind) or the
+> built-in health check fails; see [Health Check](#health-check). For the
+> `database`/`cp` plaintext-admin startup check, an allowlist that covers a
+> whole address family (`0.0.0.0/0`, `::/0`, `0.0.0.0/1,128.0.0.0/1`) does not
+> count: a non-loopback plaintext listener with one is refused as if no
+> allowlist were set, unless `FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true`.
 
 ### Port Mappings
 
@@ -222,6 +229,15 @@ docker ps
 # published, as in Basic Usage above; admin binds loopback by default)
 curl -f http://localhost:9000/health
 ```
+
+With a wildcard admin bind, `ferrum-edge health` connects to loopback: `127.0.0.1` for `FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0` (or `::ffff:0.0.0.0`), `::1` for `::`. With a specific bind address it connects to that address and the OS picks the source, normally that same address. `FERRUM_ADMIN_ALLOWED_CIDRS` is enforced on every admin connection, loopback included, so an allowlist that omits that address resets the health check and the container stays `unhealthy` (and anything gated on it, such as `depends_on: condition: service_healthy`, never starts) even though the gateway is serving. Add the probe's source to the list: for a wildcard bind, the loopback address, for example:
+
+```bash
+-e FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0 \
+-e FERRUM_ADMIN_ALLOWED_CIDRS=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32
+```
+
+For a wildcard bind the gateway logs a startup warning when the allowlist does not admit the loopback address the health command uses. The built-in health check is a separate `ferrum-edge health` process: it reads the container environment and `FERRUM_CONF_PATH` (or the default `ferrum.conf` locations), not a settings file passed to `run -s`. If you configure the admin bind or allowlist in a settings file, point `FERRUM_CONF_PATH` at it instead of using `-s`, so the probe and the gateway agree. The release image sets `FERRUM_ADMIN_HTTP_PORT` and `FERRUM_ADMIN_HTTPS_PORT` in its environment, which take precedence over file values for both, so change admin ports with container environment variables.
 
 When the plaintext admin listener is disabled (`FERRUM_ADMIN_HTTP_PORT=0`), the health command automatically detects this and connects via TLS instead. For self-signed certificates, add `--tls-no-verify`:
 
