@@ -12397,6 +12397,15 @@ pub trait Plugin: Any + Send + Sync {
     /// later authorization plugins to omit every possible query credential.
     fn mark_query_credentials_for_redaction(&self, _ctx: &mut RequestContext) {}
 
+    /// Whether one of this plugin's configured query credential names occurs
+    /// in more than one `&`-separated pair of the request's raw query. Ferrum
+    /// and the backend can read different occurrences as the credential, so
+    /// the authentication dispatcher refuses such a request with this
+    /// plugin's own rejection before any mechanism can authenticate it.
+    fn has_repeated_query_credential(&self, _ctx: &RequestContext) -> bool {
+        false
+    }
+
     /// Request header names whose values contain reusable credentials and must
     /// be omitted from diagnostics and policy calls. Names are collected once
     /// when the plugin cache is built, not rediscovered on the request hot path.

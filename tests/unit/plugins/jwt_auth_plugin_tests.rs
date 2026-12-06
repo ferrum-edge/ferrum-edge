@@ -1921,12 +1921,12 @@ async fn semicolon_inside_a_query_value_is_not_a_token_alias() {
     assert!(ctx.identified_consumer.is_some());
 }
 
-/// A repeated query token beside another winning mechanism, including a
+/// A repeated query token is refused for the whole request even when another
+/// mechanism would authenticate it, in either multi-auth order, including a
 /// configured name that Ferrum's decoded map does not hold under its raw
-/// spelling: in either multi-auth order the request is admitted as the other
-/// mechanism's consumer, and every occurrence is marked and stripped.
+/// spelling. Discovery still marks every occurrence for policy redaction.
 #[tokio::test]
-async fn repeated_query_token_is_hidden_when_another_mechanism_wins() {
+async fn repeated_query_token_is_refused_even_beside_another_mechanism() {
     let key_plugin = std::sync::Arc::new(
         ferrum_edge::plugins::key_auth::KeyAuth::new(&json!({})).expect("valid key auth config"),
     );
@@ -1961,18 +1961,21 @@ async fn repeated_query_token_is_hidden_when_another_mechanism_wins() {
             }
             ctx.headers
                 .insert("x-api-key".to_string(), "test-api-key".to_string());
-            assert!(
-                ferrum_edge::proxy::run_authentication_phase(
-                    ferrum_edge::config::types::AuthMode::Multi,
-                    &auth_plugins,
-                    &mut ctx,
-                    &consumer_index,
-                )
-                .await
-                .is_none(),
+            let (status, body, _) = ferrum_edge::proxy::run_authentication_phase(
+                ferrum_edge::config::types::AuthMode::Multi,
+                &auth_plugins,
+                &mut ctx,
+                &consumer_index,
+            )
+            .await
+            .unwrap_or_else(|| panic!("{raw_query} was admitted"));
+            assert_eq!(status, 401, "{raw_query}");
+            assert_eq!(
+                &body[..],
+                AMBIGUOUS_QUERY_TOKEN_BODY.as_bytes(),
                 "{raw_query}"
             );
-            assert_eq!(ctx.auth_method, Some("key_auth"));
+            assert!(ctx.identified_consumer.is_none(), "{raw_query}");
             assert_eq!(
                 ctx.metadata
                     .get(&format!("auth.query_credential_param.{name}"))
@@ -1980,13 +1983,6 @@ async fn repeated_query_token_is_hidden_when_another_mechanism_wins() {
                 Some("true"),
                 "{raw_query}"
             );
-            let mut backend_headers = ctx.headers.clone();
-            for plugin in &auth_plugins {
-                assert_continue(plugin.before_proxy(&mut ctx, &mut backend_headers).await);
-            }
-            let forwarded =
-                ferrum_edge::_test_support::effective_backend_query_string_for_test(&ctx);
-            assert_eq!(forwarded, "keep=1", "{raw_query}");
         }
     }
 }

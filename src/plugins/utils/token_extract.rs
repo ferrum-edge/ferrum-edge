@@ -4,7 +4,7 @@ use crate::plugins::RequestContext;
 use super::auth_attempt::AuthenticationAttempt;
 use super::auth_flow::ExtractedCredential;
 use super::header_extract::{ConfiguredHeaderLookup, lookup_configured_header};
-use super::query::query_credential_param_is_ambiguous;
+use super::query::{query_credential_param_is_ambiguous, query_has_repeated_credential_param};
 
 /// Metadata-key prefix marking a query parameter that carried the auth token and
 /// must be stripped from the URL forwarded upstream. It is shared by every auth
@@ -110,6 +110,25 @@ pub fn query_locations_are_ambiguous<'a>(
             location,
             TokenLocation::QueryParam(name)
                 if query_credential_param_is_ambiguous(Some(raw_query), name)
+        )
+    })
+}
+
+/// Whether any configured query token location in `token_locations` occurs
+/// in more than one `&`-separated pair ([`query_has_repeated_credential_param`]).
+/// Free when the request has no query.
+pub fn query_locations_are_repeated<'a>(
+    ctx: &RequestContext,
+    token_locations: impl IntoIterator<Item = &'a TokenLocation>,
+) -> bool {
+    let Some(raw_query) = ctx.raw_query_string() else {
+        return false;
+    };
+    token_locations.into_iter().any(|location| {
+        matches!(
+            location,
+            TokenLocation::QueryParam(name)
+                if query_has_repeated_credential_param(Some(raw_query), name)
         )
     })
 }

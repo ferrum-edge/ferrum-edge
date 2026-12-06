@@ -61,26 +61,33 @@ async fn key_auth_decodes_and_strips_query_credentials_on_h1_h2_h3() {
     }
 
     // The WebSocket upgrade runs the same authentication phase before the
-    // handshake completes.
-    let ws_url = harness
-        .http1_url(REPEATED_QUERY)
-        .replacen("http://", "ws://", 1);
-    match tokio_tungstenite::connect_async(&ws_url).await {
-        Ok(_) => panic!("a WebSocket upgrade with a repeated API-key query parameter was admitted"),
-        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-            let body = response
-                .body()
-                .as_ref()
-                .map(|body| String::from_utf8_lossy(body).into_owned())
-                .unwrap_or_default();
-            assert!(
-                body.contains("Ambiguous API key query parameter"),
-                "the WebSocket upgrade was refused for another reason: {body}"
-            );
-        }
-        Err(other) => panic!("expected an HTTP 401 handshake rejection, got {other:?}"),
-    }
+    // handshake completes. An HTTP/1.1 client reads the whole rejection body,
+    // which a WebSocket client may not have buffered when it reports the
+    // non-101 status.
+    let ws_client = reqwest::Client::builder()
+        .http1_only()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("http1 client");
+    let ws_refusal = ws_client
+        .get(harness.http1_url(REPEATED_QUERY))
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await
+        .expect("WebSocket upgrade request");
+    assert_eq!(
+        ws_refusal.status(),
+        StatusCode::UNAUTHORIZED,
+        "a WebSocket upgrade with a repeated API-key query parameter must be refused"
+    );
+    let ws_body = ws_refusal.text().await.expect("upgrade refusal body");
+    assert!(
+        ws_body.contains("Ambiguous API key query parameter"),
+        "the WebSocket upgrade was refused for another reason: {ws_body}"
+    );
 
     let client = Http3Client::insecure().expect("h3 client");
     let grpc = h3_request_with_retry(

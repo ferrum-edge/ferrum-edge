@@ -355,6 +355,19 @@ auth_flow::impl_auth_plugin!(
         }
     }
 
+    fn has_repeated_query_credential(&self, ctx: &crate::plugins::RequestContext) -> bool {
+        self.locations.iter().any(|location| {
+            matches!(
+                location,
+                KeyLocation::Query { name, .. }
+                    if crate::plugins::utils::query::query_has_repeated_credential_param(
+                        ctx.raw_query_string(),
+                        name,
+                    )
+            )
+        })
+    }
+
     fn request_headers_to_redact(&self) -> &[String] {
         &self.request_headers_to_redact
     }

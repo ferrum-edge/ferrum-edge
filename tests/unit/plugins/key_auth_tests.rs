@@ -983,14 +983,14 @@ async fn test_key_auth_refuses_a_repeated_query_credential() {
     }
 }
 
-/// Another mechanism wins a multi-auth chain while the query credential is
-/// repeated, including a spelling that Ferrum's decoded map does not hold
-/// under the configured name (a configured name carrying a percent escape is
-/// matched on its raw spelling). Discovery runs for every auth instance before
-/// the chain short-circuits, so every occurrence is marked for policy
-/// redaction and stripped from the forwarded query.
+/// A repeated query credential is refused for the whole request even when
+/// another mechanism would authenticate it: in either multi-auth order and
+/// after an earlier single-mode success, including a spelling Ferrum's
+/// decoded map does not hold under the configured name (a configured name
+/// carrying a percent escape is matched on its raw spelling). Discovery still
+/// marks every occurrence for policy redaction.
 #[tokio::test]
-async fn test_key_auth_hides_a_repeated_credential_when_another_mechanism_wins() {
+async fn test_key_auth_repeated_credential_is_refused_even_beside_another_mechanism() {
     let header_plugin =
         std::sync::Arc::new(KeyAuth::new(&json!({})).expect("valid header key auth config"));
     let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
@@ -999,6 +999,7 @@ async fn test_key_auth_hides_a_repeated_credential_when_another_mechanism_wins()
             "api_key",
             "api_key=one-key-0123456789&keep=1&api%5Fkey=two-key-0123456789",
         ),
+        ("api_key", "api_key=test-api-key&api_key=test-api-key"),
         (
             "tok%41",
             "tok%41=one-key-0123456789&keep=1&tok%41=two-key-0123456789",
@@ -1009,7 +1010,6 @@ async fn test_key_auth_hides_a_repeated_credential_when_another_mechanism_wins()
                 .expect("valid query key auth config"),
         );
         for (mode, plugins) in [
-            // Multi-auth, the header mechanism first and second.
             (
                 ferrum_edge::config::types::AuthMode::Multi,
                 vec![header_plugin.clone(), query_plugin.clone()],
@@ -1018,8 +1018,6 @@ async fn test_key_auth_hides_a_repeated_credential_when_another_mechanism_wins()
                 ferrum_edge::config::types::AuthMode::Multi,
                 vec![query_plugin.clone(), header_plugin.clone()],
             ),
-            // Single mode: an earlier success means the query plugin never
-            // authenticates.
             (
                 ferrum_edge::config::types::AuthMode::Single,
                 vec![header_plugin.clone(), query_plugin.clone()],
@@ -1029,6 +1027,7 @@ async fn test_key_auth_hides_a_repeated_credential_when_another_mechanism_wins()
                 .into_iter()
                 .map(|plugin| plugin as std::sync::Arc<dyn ferrum_edge::plugins::Plugin>)
                 .collect();
+            let mode_label = format!("{mode:?}");
             let mut ctx = context_with_raw_query(raw_query);
             if name == "tok%41" {
                 assert!(
@@ -1038,24 +1037,23 @@ async fn test_key_auth_hides_a_repeated_credential_when_another_mechanism_wins()
             }
             ctx.headers
                 .insert("x-api-key".to_string(), "test-api-key".to_string());
+            let (status, body, headers) = ferrum_edge::proxy::run_authentication_phase(
+                mode,
+                &auth_plugins,
+                &mut ctx,
+                &consumer_index,
+            )
+            .await
+            .unwrap_or_else(|| panic!("{raw_query} ({mode_label}) was admitted"));
+            assert_eq!(status, 401, "{raw_query}");
+            assert_eq!(&body[..], AMBIGUOUS_QUERY_BODY.as_bytes(), "{raw_query}");
             assert!(
-                ferrum_edge::proxy::run_authentication_phase(
-                    mode,
-                    &auth_plugins,
-                    &mut ctx,
-                    &consumer_index,
-                )
-                .await
-                .is_none(),
-                "{raw_query}"
+                headers
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case("www-authenticate")),
+                "{raw_query}: a 401 carries a challenge"
             );
-            assert_eq!(
-                ctx.identified_consumer
-                    .as_ref()
-                    .map(|c| c.username.as_str()),
-                Some(create_test_consumer().username.as_str()),
-                "admitted as the header key's consumer, never a repeated key"
-            );
+            assert!(ctx.identified_consumer.is_none(), "{raw_query}");
             assert_eq!(
                 ctx.metadata
                     .get(&format!("auth.query_credential_param.{name}"))
@@ -1063,13 +1061,6 @@ async fn test_key_auth_hides_a_repeated_credential_when_another_mechanism_wins()
                 Some("true"),
                 "{raw_query}"
             );
-            let mut backend_headers = ctx.headers.clone();
-            for plugin in &auth_plugins {
-                assert_continue(plugin.before_proxy(&mut ctx, &mut backend_headers).await);
-            }
-            let forwarded =
-                ferrum_edge::_test_support::effective_backend_query_string_for_test(&ctx);
-            assert_eq!(forwarded, "keep=1", "{raw_query}");
         }
     }
 }

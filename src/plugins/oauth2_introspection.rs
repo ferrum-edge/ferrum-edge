@@ -1761,6 +1761,15 @@ impl super::Plugin for Oauth2Introspection {
         }
     }
 
+    fn has_repeated_query_credential(&self, ctx: &RequestContext) -> bool {
+        self.providers.iter().any(|provider| {
+            crate::plugins::utils::token_extract::query_locations_are_repeated(
+                ctx,
+                &provider.token_locations,
+            )
+        })
+    }
+
     fn request_headers_to_redact(&self) -> &[String] {
         &self.request_headers_to_redact
     }
