@@ -3826,3 +3826,73 @@ async fn incremental_noop_never_stores_content_the_live_balancer_does_not_serve(
         "the stored document must match the live load balancer ({outcome:?})"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_noop_never_stores_an_admission_identity_the_epoch_lacks() {
+    // `Upstream::k8s_service_uid` is serde-skipped and derives the upstream's
+    // pending-admission scope, and neither ConfigDelta nor the projected
+    // route/dispatch comparisons look at it. A same-`updated_at` upsert that
+    // changes only it is a no-op for the request path, so the stored base
+    // (the next delta's starting point) must keep the identity the request
+    // epoch serves rather than the candidate's.
+    let mut upstream = test_upstream("u1", "127.0.0.1", 61423);
+    upstream.k8s_service_uid = Some("uid-before".to_string());
+    let state = state_with_upstream_route(upstream.clone());
+    let loaded_before = state.config.load().loaded_at;
+
+    let mut reassigned = upstream;
+    reassigned.k8s_service_uid = Some("uid-after".to_string());
+    let outcome = apply_upstream_upsert(&state, reassigned).await;
+    assert!(outcome.accepted(), "{outcome:?}");
+
+    let stored = state.config.load();
+    let epoch_uid = state.request_epoch.load().config().upstreams[0]
+        .k8s_service_uid
+        .clone();
+    assert_eq!(
+        stored.upstreams[0].k8s_service_uid, epoch_uid,
+        "the stored document must keep the admission identity the request epoch serves ({outcome:?})"
+    );
+    assert_eq!(epoch_uid.as_deref(), Some("uid-before"));
+    assert!(
+        stored.loaded_at > loaded_before,
+        "the accepted delta's metadata is still recorded on the base"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incremental_noop_never_overwrites_a_base_accepted_while_it_staged() {
+    // A delta stages its candidate from the stored base before it takes the
+    // publication lock. If another writer accepts a newer base in between,
+    // the delta's no-op record must not carry the older document metadata
+    // over it.
+    let upstream = test_upstream("u1", "127.0.0.1", 61424);
+    let state = state_with_upstream_route(upstream.clone());
+
+    let publication_lock = Arc::clone(&state.gateway_trust_publication_lock);
+    let guard = publication_lock.lock().unwrap();
+    let applying = {
+        let state = state.clone();
+        // Re-delivering the same row is a request-visible no-op.
+        tokio::spawn(async move { apply_upstream_upsert(&state, upstream).await })
+    };
+    // Give the delta time to capture its base and block on the lock.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut concurrent = (*state.config.load_full()).clone();
+    concurrent.version = "concurrent-base".to_string();
+    concurrent.known_namespaces = vec!["concurrent-ns".to_string()];
+    concurrent.loaded_at = UtcTimestamp::now();
+    let concurrent_loaded_at = concurrent.loaded_at;
+    state.config.store(Arc::new(concurrent));
+    drop(guard);
+
+    let outcome = applying.await.expect("delta task");
+    assert!(outcome.accepted(), "{outcome:?}");
+    let stored = state.config.load();
+    assert_eq!(
+        stored.version, "concurrent-base",
+        "the delta must not overwrite a base accepted after it staged ({outcome:?})"
+    );
+    assert_eq!(stored.known_namespaces, vec!["concurrent-ns".to_string()]);
+    assert_eq!(stored.loaded_at, concurrent_loaded_at);
+}

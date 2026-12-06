@@ -16095,25 +16095,33 @@ impl ProxyState {
                         // must reach the next delta and the ConfigSync
                         // freshness check (issue #7571).
                         //
-                        // Compare against the stored base (which every writer
-                        // updates under this lock, and which may legitimately
-                        // run ahead of the request epoch, e.g. frontend TLS
-                        // sources the DP commits to its listeners separately),
-                        // not against the epoch. Store only when the candidate
-                        // differs from that base in metadata alone (the source
-                        // record is not serialized) and in no timestamp-neutral
-                        // route or upstream dispatch input (serde-skipped
-                        // fields included): such a change is not staged into
-                        // the route table or load balancers here, so storing it
-                        // would make the base claim content the request path
-                        // does not serve.
-                        let stored = self.config.load();
-                        if config_differs_only_in_document_metadata(&stored, new_config)
-                            && !Self::projected_route_proxy_content_changed(&stored, new_config)
-                            && Self::projected_dr_dispatch_changed_upstreams(&stored, new_config)
-                                .is_empty()
+                        // Only when the candidate still descends from the
+                        // base it was built on: every writer stores that base
+                        // under this lock, so a different pointer means a
+                        // concurrent writer accepted a newer base that this
+                        // candidate must not overwrite. And only when the
+                        // candidate differs from that base in document
+                        // metadata alone (the source record is not
+                        // serialized). Even then, record just that metadata
+                        // and the source record on a copy of the base rather
+                        // than storing the candidate: a typed upsert can also
+                        // change serde-skipped dispatch or admission inputs
+                        // (e.g. `Upstream::k8s_service_uid`) that are not
+                        // staged into the route table, load balancers or
+                        // admission lanes here, and the base must never claim
+                        // content the request path does not serve.
+                        let stored = self.config.load_full();
+                        if Arc::ptr_eq(&stored, &old_config)
+                            && config_differs_only_in_document_metadata(&stored, new_config)
                         {
-                            self.config.store(Arc::clone(&staged_config));
+                            let mut base = (*stored).clone();
+                            base.version.clone_from(&new_config.version);
+                            base.known_namespaces
+                                .clone_from(&new_config.known_namespaces);
+                            base.loaded_at = new_config.loaded_at;
+                            base.plugin_configs_before_local_injection
+                                .clone_from(&new_config.plugin_configs_before_local_injection);
+                            self.config.store(Arc::new(base));
                         }
                         return Ok(None);
                     }
