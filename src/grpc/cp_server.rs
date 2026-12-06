@@ -104,6 +104,11 @@ static TENANT_SUBSCRIPTION_REJECTION_LOGS: LazyLock<
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 const TENANT_REJECTION_LOG_INTERVAL_SECS: u64 = 60;
+
+/// Status message for a ConfigSync message over the size limit. Value-free:
+/// the DP logs it verbatim.
+pub const CONFIGSYNC_MESSAGE_TOO_LARGE: &str =
+    "Configuration exceeds the ConfigSync message size limit";
 fn bounded_log_value(value: &str) -> String {
     let mut output = String::new();
     for character in value.chars() {
@@ -2713,9 +2718,7 @@ impl CpGrpcServer {
                 max_bytes = MESH_CONFIG_GRPC_MAX_DECODING_MESSAGE_SIZE,
                 "Refusing oversized ConfigSync message"
             );
-            return Err(Status::resource_exhausted(
-                "Configuration exceeds the ConfigSync message size limit",
-            ));
+            return Err(Status::resource_exhausted(CONFIGSYNC_MESSAGE_TOO_LARGE));
         }
         Ok(())
     }

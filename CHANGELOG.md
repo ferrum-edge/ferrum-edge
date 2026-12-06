@@ -42,6 +42,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   delta delivered together with a gateway-trust update now advances the
   freshness watermark like any other accepted delta.
 
+- **A refused data plane logs why** (#7575). When a CP answered a DP's
+  ConfigSync connect or `Subscribe` with a gRPC status (other than the
+  build-mismatch and capacity refusals, which have their own log lines), the
+  DP logged `code: <redacted scalar>, message: <redacted scalar>` or a garbled
+  fragment: tonic's status text quotes the code's description, which
+  diagnostic redaction withheld. The DP now logs
+  `code: <gRPC code name>, reason: <reason>`, where the reason is the CP's
+  message when the DP recognises it as one of the CP's fixed, value-free
+  refusals (for example
+  `Invalid token: authentication failed`), a fixed sentence for refusals that
+  name values (an unserved namespace, a non-matching `ns` claim), and
+  otherwise a class summary with the CP's message withheld. A run with no mode now reports `FERRUM_MODE is not set` instead of
+  `Invalid FERRUM_MODE <redacted scalar>`, matching the README troubleshooting
+  table. The CP namespace-tenancy guide now says the startup log prints the
+  scope's shape and count, not the namespace names.
+
 ## [1.0.1] - 2026-12-04
 
 1.0.1 is the `v1.0.1` release of Ferrum Edge, prepared to publish the first 1.0

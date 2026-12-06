@@ -55,9 +55,13 @@ remain the way to require `ns` claims on a **single-namespace** CP.
 > not read, such as `kube-system` or a platform namespace.
 
 Both CP vars live in the *Control Plane / Data Plane (CP/DP)* section of
-`ferrum.conf` next to `FERRUM_CP_BROADCAST_CHANNEL_CAPACITY`. The resolved scope
-is printed in the CP startup log (`CP mode: serving single namespace ...`,
-`... N namespaces: [...]`, or `... ALL namespaces (cluster-wide)`).
+`ferrum.conf` next to `FERRUM_CP_BROADCAST_CHANNEL_CAPACITY`. The CP startup log
+prints the resolved scope's shape: `CP mode: serving single namespace ...`,
+`... N namespaces: [...]` with the namespace count, or
+`... ALL namespaces (cluster-wide)`. The namespace names themselves are
+configuration values and are withheld there (`<redacted scalar>`) under the
+[diagnostic redaction](cli.md#diagnostic-redaction) rules, so compare the count
+with the set you configured.
 
 ## Scope resolution
 
@@ -626,9 +630,10 @@ not revoke keys already distributed.
    trust-bundle CP, so roll data planes before flipping CP scope.
 
 5. **Expand scope incrementally**: set `FERRUM_CP_NAMESPACES="ns-a,ns-b"`
-   on one CP at a time. The CP startup log will print the resolved scope and
-   the namespace-authorization source. DPs whose credentials are bound to a
-   matching namespace can now subscribe; unbound credentials, missing `kid`s,
+   on one CP at a time. The CP startup log will print the resolved scope's
+   shape and namespace count (the names are withheld, see
+   [above](#env-var-reference)) and the namespace-authorization source. DPs
+   whose credentials are bound to a matching namespace can now subscribe; unbound credentials, missing `kid`s,
    and wrong claims fail before snapshot serialisation.
 
 6. **Rotate the old secret**: every DP that held the shared secret has
