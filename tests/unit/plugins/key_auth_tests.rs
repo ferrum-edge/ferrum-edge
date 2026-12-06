@@ -1065,6 +1065,92 @@ async fn test_key_auth_repeated_credential_is_refused_even_beside_another_mechan
     }
 }
 
+/// A custom authentication plugin that reads its own query credential name
+/// through the public `RequestContext` ambiguity helpers and records what it
+/// saw. It declares no redaction discovery, so the dispatcher never scans its
+/// name before `authenticate` runs.
+struct QueryReadingAuth {
+    name: String,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<(bool, bool)>>>,
+}
+
+#[async_trait::async_trait]
+impl Plugin for QueryReadingAuth {
+    fn name(&self) -> &str {
+        "query_reading_auth"
+    }
+
+    fn is_auth_plugin(&self) -> bool {
+        true
+    }
+
+    async fn authenticate(
+        &self,
+        ctx: &mut RequestContext,
+        _consumer_index: &ConsumerIndex,
+    ) -> PluginResult {
+        let observed = (
+            ctx.query_credential_is_ambiguous(&self.name),
+            ctx.query_credential_is_repeated(&self.name),
+        );
+        self.seen.lock().unwrap().push(observed);
+        PluginResult::Reject {
+            status_code: 401,
+            body: r#"{"error":"custom"}"#.to_string(),
+            headers: HashMap::new(),
+        }
+    }
+}
+
+/// Built-in discovery records its scans of the names it owns, but a custom
+/// authenticator's read of a name discovery never scanned (even one whose
+/// text equals a scanned built-in name) still sees the raw query, after the
+/// dispatcher's discovery and repeated-credential check, in both auth modes.
+#[tokio::test]
+async fn a_custom_authenticator_still_sees_ambiguity_after_builtin_discovery() {
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for (builtin_name, raw_query, expected) in [
+        // Same text as the built-in's name; `;` alias (not a repeat, so the
+        // dispatcher's repeated-credential check does not answer first).
+        ("tok", "carrier=;tok=x&keep=1", (true, false)),
+        // A name no built-in owns, repeated.
+        ("other", "tok=a&keep=1&tok=b", (true, true)),
+        ("other", "tok%5F=a&keep=1", (false, false)),
+        ("tok", "tok=x&keep=1", (false, false)),
+    ] {
+        for mode in [
+            ferrum_edge::config::types::AuthMode::Single,
+            ferrum_edge::config::types::AuthMode::Multi,
+        ] {
+            let label = format!("{raw_query} ({mode:?})");
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let custom: std::sync::Arc<dyn Plugin> = std::sync::Arc::new(QueryReadingAuth {
+                name: "tok".to_string(),
+                seen: seen.clone(),
+            });
+            let builtin: std::sync::Arc<dyn Plugin> = std::sync::Arc::new(
+                KeyAuth::new(&json!({"key_location": format!("query:{builtin_name}")}))
+                    .expect("valid query key auth config"),
+            );
+            let auth_plugins = vec![custom, builtin];
+            let mut ctx = context_with_raw_query(raw_query);
+            let rejection = ferrum_edge::proxy::run_authentication_phase(
+                mode,
+                &auth_plugins,
+                &mut ctx,
+                &consumer_index,
+            )
+            .await;
+            assert!(rejection.is_some(), "{label}: nothing authenticates");
+            assert_eq!(
+                seen.lock().unwrap().first().copied(),
+                Some(expected),
+                "{label}"
+            );
+        }
+    }
+}
+
 /// A single occurrence among other parameters, or a different name that
 /// merely shares a prefix, still authenticates.
 #[tokio::test]

@@ -1645,13 +1645,23 @@ is intentionally unauthenticated; if another instance applies, that instance's
 ordinary credential requirement and `WWW-Authenticate` challenge remain in
 force.
 
-Two pieces of fail-safe request work stay **outside** the trigger boundary,
-because gating them could only add disclosure or forgery, never remove work:
+Three pieces of fail-safe request work stay **outside** the trigger boundary,
+because gating them could only add disclosure, forgery, or credential
+confusion, never remove work:
 
 - **Credential-redaction discovery** (`mark_query_credentials_for_redaction`,
   `request_headers_to_redact`): a skipped auth instance still marks the query
   parameters and headers that carry its credentials, so a trigger never leaks
   a token into a log line.
+- **Repeated query credential refusal**
+  (`repeated_query_credential_rejection`): a skipped `key_auth`, `jwt_auth`,
+  `jwks_auth`, or `oauth2_introspection` instance whose configured query
+  credential name occurs in more than one `&` pair still refuses the request
+  with its own `401` body before any mechanism runs, in either `auth_mode`,
+  because its query names still reach the backend, where a first-wins reader
+  could take a value Ferrum's last-wins map did not. The `WWW-Authenticate`
+  challenge then lists only the applicable instances' mechanisms (see
+  [Repeated query credentials](plugins.md#key_auth)).
 - **Owned request-header sanitization** (`sanitize_owned_request_headers`):
   where `before_proxy` would have run, a skipped instance still removes the
   client copies of the request headers it owns as gateway assertions and

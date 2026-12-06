@@ -1505,18 +1505,19 @@ fn query_locations_alias_check_spans_every_configured_query_location() {
 }
 
 /// The scans discovery records answer like the raw helpers, are reused by
-/// later reads (also on a clone), and are cleared when the raw query is
-/// replaced. Reads without a recorded scan compute it fresh.
+/// later reads, and are cleared when the raw query is replaced. Reads without
+/// a recorded scan (including on a clone) compute it fresh.
 #[test]
 fn request_query_credential_scans_follow_the_current_raw_query() {
+    let note = ferrum_edge::_test_support::note_query_credential_ambiguity_for_test;
     let mut ctx = RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/r".to_string());
-    assert!(!ctx.note_query_credential_ambiguity("api_key"));
+    assert!(!note(&mut ctx, "api_key"));
     assert!(!ctx.query_credential_is_ambiguous("api_key"));
     ctx.set_raw_query_string("api_key=a&keep=1&api%5Fkey=b".to_string());
     // Unrecorded reads scan fresh.
     assert!(ctx.query_credential_is_repeated("api_key"));
-    assert!(ctx.note_query_credential_ambiguity("api_key"));
-    assert!(!ctx.note_query_credential_ambiguity("keep"));
+    assert!(note(&mut ctx, "api_key"));
+    assert!(!note(&mut ctx, "keep"));
     for _ in 0..2 {
         assert!(ctx.query_credential_is_repeated("api_key"));
         assert!(ctx.query_credential_is_ambiguous("api_key"));
@@ -1526,10 +1527,10 @@ fn request_query_credential_scans_follow_the_current_raw_query() {
     assert!(cloned.query_credential_is_repeated("api_key"));
     ctx.set_raw_query_string("api_key=a".to_string());
     assert!(!ctx.query_credential_is_repeated("api_key"));
-    assert!(!ctx.note_query_credential_ambiguity("api_key"));
+    assert!(!note(&mut ctx, "api_key"));
     ctx.set_raw_query_string("carrier=;api_key=a".to_string());
     assert!(!ctx.query_credential_is_repeated("api_key"));
-    assert!(ctx.note_query_credential_ambiguity("api_key"));
+    assert!(note(&mut ctx, "api_key"));
     assert!(ctx.query_credential_is_ambiguous("api_key"));
 }
 

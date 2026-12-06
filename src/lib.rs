@@ -1514,6 +1514,15 @@ pub mod _test_support {
         .await
     }
 
+    /// Record a query credential ambiguity scan as authentication-phase
+    /// redaction discovery does (crate-private in production).
+    pub fn note_query_credential_ambiguity_for_test(
+        ctx: &mut crate::plugins::RequestContext,
+        name: &str,
+    ) -> bool {
+        ctx.note_query_credential_ambiguity(name)
+    }
+
     /// Report private compression ownership without exposing it through public
     /// transaction metadata in production.
     pub fn compression_ownership_for_test(
