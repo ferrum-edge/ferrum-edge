@@ -128,6 +128,7 @@ fn prepared_mesh_plugin_configs(
         node_waypoint_udp_destination_routes: Vec::new(),
         k8s_mesh_overlay: Default::default(),
         validated_country_mmdb_generation: None,
+        plugin_configs_before_local_injection: None,
         gateway_trust_bundles: Vec::new(),
     };
     prepare_gateway_config_via_mesh_slice(config, runtime)
@@ -1927,6 +1928,7 @@ async fn trust_domain_alias_accepts_baggage_principal_from_aliased_domain() {
         node_waypoint_udp_destination_routes: Vec::new(),
         k8s_mesh_overlay: Default::default(),
         validated_country_mmdb_generation: None,
+        plugin_configs_before_local_injection: None,
         gateway_trust_bundles: Vec::new(),
     };
     let prepared = prepare_gateway_config_via_mesh_slice(config, &runtime).expect("mesh-prepared");

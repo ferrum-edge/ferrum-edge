@@ -13,7 +13,7 @@ use ferrum_edge::ebpf::NodeAgentProxyMode;
 // guardrail tests that also mutate `FERRUM_MESH_PRODUCTION_MODE` and
 // hides ambient `FERRUM_*` from a locally running gateway
 // (see tests/unit/env_lock.rs).
-use crate::unit::env_lock::with_env_vars;
+use crate::unit::env_lock::{with_env_vars, without_env_vars};
 
 #[test]
 fn gateway_per_ip_ipv6_prefix_is_limited_to_one_through_128() {
@@ -248,6 +248,19 @@ fn test_operating_mode_invalid() {
         let result = OperatingMode::from_env();
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Invalid FERRUM_MODE"));
+    });
+}
+
+#[test]
+fn test_operating_mode_unset_says_so() {
+    // Issue #7575: an unset mode is not a withheld value.
+    without_env_vars(&["FERRUM_MODE"], || {
+        let error = OperatingMode::from_env().unwrap_err();
+        assert!(error.starts_with("FERRUM_MODE is not set"), "{error}");
+        assert!(
+            error.contains("Expected: database, file, cp, dp"),
+            "{error}"
+        );
     });
 }
 
@@ -2267,6 +2280,53 @@ fn test_env_config_cp_mode_missing_grpc_jwt_secret() {
             assert!(result.unwrap_err().contains("FERRUM_CP_DP_GRPC_JWT_SECRET"));
         },
     );
+}
+
+/// The sample `docker-compose.yml` passes `${FERRUM_CP_DP_GRPC_JWT_SECRET:-}`,
+/// so a missing secret reaches the gateway as an empty string rather than an
+/// unset variable (issue #7573). CP and DP must refuse it at startup and name
+/// the variable, exactly as they do when it is unset.
+#[test]
+fn test_env_config_cp_and_dp_refuse_empty_grpc_jwt_secret() {
+    let admin = (
+        "FERRUM_ADMIN_JWT_SECRET",
+        "secret-padding-for-32-characters!!",
+    );
+    let empty_secret = ("FERRUM_CP_DP_GRPC_JWT_SECRET", "");
+    let cases: [(&str, Vec<(&str, &str)>); 2] = [
+        (
+            "cp mode",
+            vec![
+                ("FERRUM_MODE", "cp"),
+                admin,
+                ("FERRUM_DB_TYPE", "sqlite"),
+                ("FERRUM_DB_URL", "sqlite::memory:"),
+                ("FERRUM_CP_GRPC_LISTEN_ADDR", "0.0.0.0:50051"),
+                ("FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT", "true"),
+                empty_secret,
+            ],
+        ),
+        (
+            "dp mode",
+            vec![
+                ("FERRUM_MODE", "dp"),
+                admin,
+                ("FERRUM_DP_CP_GRPC_URLS", "http://cp:50051"),
+                ("FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT", "true"),
+                empty_secret,
+            ],
+        ),
+    ];
+    for (mode, vars) in cases {
+        with_env_vars(&vars, || {
+            let error = EnvConfig::from_env()
+                .expect_err("an empty FERRUM_CP_DP_GRPC_JWT_SECRET must be refused");
+            assert!(
+                error.contains("FERRUM_CP_DP_GRPC_JWT_SECRET is required in"),
+                "{mode}: unexpected error: {error}"
+            );
+        });
+    }
 }
 
 #[test]

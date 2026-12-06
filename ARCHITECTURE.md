@@ -613,7 +613,7 @@ cargo test
 # Start with example config
 FERRUM_MODE=file \
 FERRUM_FILE_CONFIG_PATH=tests/config.yaml \
-cargo run -- run
+cargo run --bin ferrum-edge -- run
 ```
 
 ### **2. Understanding the Codebase**

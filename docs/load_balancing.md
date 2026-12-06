@@ -123,16 +123,16 @@ Each target represents a single backend server within an upstream.
 
 ### Weight
 
-The `weight` field controls how much traffic a target receives relative to others in weighted algorithms. A target with `weight: 5` receives 5x the traffic of a target with `weight: 1`. Only `weighted_round_robin` uses weights; the other algorithms ignore them.
+The `weight` field controls how much traffic a target receives relative to others in weighted algorithms. In the example below, where the two targets are the whole eligible set on a stable `weighted_round_robin` schedule, the `weight: 5` target receives five of every six picks over the long run; short runs vary (see [Weighted Round Robin](#weighted-round-robin)). Ratios are not guaranteed in every mix: when the schedule's period would exceed 8192 entries it is apportioned, so very small weights beside very large ones can round to the same share. Among endpoint algorithms only `weighted_round_robin` uses weights. Locality distribution reads weights too, before the endpoint algorithm runs, and can leave out a target whose apportioned share rounds to zero, even with `round_robin`.
 
 ```yaml
 targets:
   - host: "10.0.1.1"
     port: 8080
-    weight: 5    # receives 5/6 of traffic
+    weight: 5    # long-run reference share: 5/6 of picks
   - host: "10.0.1.2"
     port: 8080
-    weight: 1    # receives 1/6 of traffic
+    weight: 1    # long-run reference share: 1/6 of picks
 ```
 
 ### Path
@@ -160,7 +160,7 @@ When `path` is not set on a target, the proxy's `backend_path` is used as the pa
 
 Upstreams can define named `subsets` for Istio DestinationRule-style routing. A proxy selects a subset with `upstream_subset`; the referenced name must exist on the proxy's `upstream_id`, and the gateway rejects invalid references during config/admin validation.
 
-Subset matching is exact label matching: a target belongs to a subset when its `tags` contain every key/value pair from the subset's `labels`. Subsets can optionally override the parent upstream's load-balancing algorithm with `traffic_policy.load_balancer_algorithm`, and subset-scoped consistent hashing can set `traffic_policy.hash_on` using the same `ip`, `header:<name>`, or `cookie:<name>` syntax as upstream-level `hash_on`. Weighted round-robin state and consistent-hash rings are isolated per subset, so subset traffic does not perturb parent or sibling subset selection.
+Subset matching is exact label matching: a target belongs to a subset when its `tags` contain every key/value pair from the subset's `labels`. Subsets can optionally override the parent upstream's load-balancing algorithm with `traffic_policy.load_balancer_algorithm`, and subset-scoped consistent hashing can set `traffic_policy.hash_on` using the same `ip`, `header:<name>`, or `cookie:<name>` syntax as upstream-level `hash_on`. Subset picks never use the parent upstream's weighted round-robin state or consistent-hash ring. A subset-only pick, or a port-plus-subset pick that inherits the subset's consistent hashing, uses the subset's ring; when a `port_overrides` entry explicitly sets consistent hashing, a port-plus-subset pick uses the port's ring instead, filtered to the subset's eligible members. Sibling subsets can still share WRR state through a port override: on a port whose `port_overrides` entry explicitly sets weighted round robin, every subset's port pick uses the port's WRR state, so two subsets whose eligible targets match advance the same counters (see the sharing rules under [Weighted Round Robin](#weighted-round-robin)).
 
 If the selected subset has no healthy targets, selection fails **within** the subset: the load balancer stays in the configured subset and returns no target, and the parent upstream is not consulted or substituted. Unknown subset names never silently fall through to the full upstream. A passive ejection does not necessarily eliminate a member — an effective ejection cap can keep a passively-marked member eligible inside the subset.
 
@@ -195,9 +195,9 @@ upstreams:
 
 **Algorithm:** `round_robin` (default)
 
-Distributes requests evenly across all healthy targets in sequential order. Each target gets an equal share of traffic regardless of weight.
+Rotates requests in sequential order across the final candidate list for the pick, ignoring weight. That list is normally the healthy targets after any narrowing that runs first (locality preference can leave only the closest targets, and a locality-distribute pick rotates inside its chosen bucket), but it can include unhealthy targets: when no target eligible for an initial pick passes health filtering, the selector falls back to those targets, still applying locality preference first, so it can rotate over only the closest unhealthy targets; and strict locality can keep unhealthy local candidates when only remote ones pass health checks. The list is drawn from the targets the pick is scoped to: the upstream's, a port override's, a subset's members, or for a pick with both a port override and a subset the port's targets that belong to the subset (for destination-aware UDP, without literal addresses of the other family). Only upstream and port-override picks use the all-unhealthy fallback (strict locality can still keep an unhealthy local target in any of these scopes, subsets included, while a remote one in the same scope is healthy); see [Fallback When All Unhealthy](#fallback-when-all-unhealthy) for the exact rule and the subset and retry exceptions. While that list stays the same, its targets' shares approach equality over the long run under the ticket-sharing conditions in the concurrency model below; short runs vary, as the example shows.
 
-**Concurrency model:** Parent, port-override, and locality-distribute selection counters reuse the same 16 cache-line-padded per-thread shards as WRR (`wrr_counter_shard`). Each worker advances its own shard, so small healthy sets do not bounce a single shared cache line on every pick. Shards are initialized with distinct golden-ratio phase offsets (same stride family as non-zero WRR schedules) so a synchronized first wave does not lockstep onto one RR target, random seed, or distribute bucket. Workers do not share one global interleaving; each shard is itself a full round-robin (or random / warm-up RR) walk, so long-run ratios stay even and a single worker's ticket stream remains deterministic within its shard.
+**Concurrency model:** Parent, port-override, and locality-distribute selection counters reuse the same 16 cache-line-padded per-thread shards as WRR (`wrr_counter_shard`). Each worker thread advances the shard assigned to it, so small healthy sets do not bounce a single shared cache line on every pick; shards are assigned to threads in turn, so with more than 16 threads several threads share a shard. Shards are initialized with distinct golden-ratio phase offsets (same stride family as non-zero WRR schedules) which reduces how often a synchronized first wave lands on one RR target, random seed, or distribute bucket; with few targets, several shards can still start on the same target. Workers do not share one global interleaving; each shard's tickets are themselves a full round-robin (or random / warm-up RR) walk, so long-run ratios stay even when every ticket on a shard is used by the same round-robin rotation over the same ordered candidate list. Which tickets any one thread gets depends on how it interleaves with other threads on the same shard. Any other pick that takes a ticket from the same counter with a different algorithm or a different ordered candidate list can skew the parent's share even over the long run: for example a retry that excludes the target already tried, or a subset pick that uses `random` or warms up `least_latency`.
 
 ```yaml
 upstreams:
@@ -212,7 +212,7 @@ upstreams:
         port: 8080
 ```
 
-With 3 targets and 30 requests, each target receives exactly 10 requests.
+With 3 healthy targets, when every ticket on these counters is a round-robin pick over the same three targets, picks approach one third per target over the long run (retries and other picks that share the counters can change this; see the concurrency model above). A short run can differ from the proportional reference: for 30 requests, 10 per target is that reference, and a result such as 11/10/9 is normal. Requests can be handled by different worker threads, which may advance different counter shards, and shards start their walks at different positions (see the concurrency model above), so a short run can end partway through one or more shard walks. This applies even to sequential requests on one keep-alive connection, because the worker thread that handles a request can change between requests. How far a short run deviates depends on how its picks land on shards and on any other traffic that advances the same counters, so one client's own sample can be skewed much further.
 
 **Best for:** Homogeneous backends with equal capacity.
 
@@ -220,7 +220,7 @@ With 3 targets and 30 requests, each target receives exactly 10 requests.
 
 **Algorithm:** `weighted_round_robin`
 
-Uses the smooth weighted round-robin algorithm (the same algorithm used by NGINX) to distribute traffic proportionally based on target weights. This produces a well-interleaved distribution rather than burst patterns.
+Uses the smooth weighted round-robin algorithm (the same algorithm used by NGINX) to distribute traffic proportionally based on target weights. It spreads each target's picks through the cycle of the cached order rather than grouping them, but runs of consecutive picks of the heavier target still occur within a period, across a period boundary, and across concurrent workers (see the example below).
 
 ```yaml
 upstreams:
@@ -235,13 +235,13 @@ upstreams:
         weight: 1
 ```
 
-With weights 5:1 and 60 requests, `large-server` receives 50 requests and `small-server` receives 10.
+With weights 5:1, when both targets stay healthy and every pick's final candidate set is this pair (no locality bucket or preference separates them, so the lane walks one stable schedule), `large-server` gets five out of every six picks over the long run. If locality puts the two targets in different buckets, the bucket is chosen first and each target is then the only candidate in its bucket, so the locality distribution, not this 5:1 schedule, sets the split. For 60 requests, 50 and 10 is the proportional reference, and a result such as 51/9 is normal, because each worker shard walks the weighted order independently from its own position (see the concurrency model below). As with round robin, one client's own sample can be skewed further by other traffic on the same counters. Picks made through a subset or port override use the effective algorithm and eligible targets of that pick. Depending on configuration they can share schedule counters with other picks or keep their own, so this example does not describe their share.
 
-The smooth WRR algorithm ensures the distribution is interleaved. For example, with weights 5:1, the sequence is approximately: `L, L, L, L, S, L, L, L, L, L, S, L, ...` rather than `L, L, L, L, L, S, L, L, L, L, L, S, ...`.
+Smooth WRR spreads each target's picks through the period of its cached order rather than grouping them, while still allowing runs of consecutive picks of the heavier target within a period, at its boundary, and across shards. With weights 5:1 (large server listed first), one period of the order is `L, L, L, S, L, L`, which each shard repeats: it starts with three consecutive large-server picks, the last two join the next period's first three into a run of five, and the small server gets every sixth pick of a shard. The interleaving shows with weights 3:2 (`A` listed first): one period is `A, B, A, B, A`, rather than the burst `A, A, A, B, B`.
 
 **Concurrency model:** Each WRR lane (parent upstream, subset, or port override) caches precomputed smooth-WRR orders for a bounded number of healthy sets, and steady-state picks are lock-free (an `ArcSwap` slot scan plus sharded atomic counters). Each worker shard walks the same order, so uncapped periods match configured weights, but workers intentionally do **not** share one global interleaving. A cache miss, contended publish, or schedule whose construction would exceed the work budget falls back to an allocation-free weighted lottery (or all-zero round-robin) over eligible targets; that fallback preserves reachability and unhealthy/excluded-target safety but not exact smooth interleaving. Exact periods up to 8192 entries are retained; larger periods are apportioned into 8192 entries that keep every positive-weight target, so extreme schedules approximate rather than exactly match configured ratios.
 
-Subset and port WRR lanes remain isolated from each other and from the parent lane.
+Subset and port WRR state is kept apart from the parent lane. Port and subset picks can share one another's WRR state: with an explicit WRR port override, port-only and port-plus-subset picks use the port's state (and advance the same counters when their eligible targets match), while with an inherited port algorithm a port-plus-subset pick uses the subset's state.
 
 **Best for:** Backends with unequal capacity (e.g., different hardware, different resources).
 
@@ -641,11 +641,11 @@ separate gateway-error (`502`/`503`/`504`) detector or local-origin bucket.
    Active-health failures are never re-admitted by this passive cap.
 5. Recovery happens via two mechanisms:
    - **Automatic recovery timer**: After `healthy_after_seconds`, the target is automatically restored to the rotation with a clean slate — similar to a circuit breaker's half-open state. If it immediately fails again, passive checks will re-mark it unhealthy. The recovery deadline is captured on the **ejection entry itself** from the **effective** passive policy that caused the ejection (per-port override, then subset overlay, then upstream). That deadline is honored across config reloads, applies only to the owning proxy's map (two proxies sharing one `host:port` keep independent cooldowns), and covers targets introduced only through service discovery — not merely the static `upstream.targets` list at timer spawn.
-   - **On-success recovery**: If a request to the target succeeds (e.g., via the all-unhealthy fallback path), it is immediately restored.
+   - **On-success recovery**: When the owning proxy reports a passive-health success for the target and the passive checker accepts it, that proxy's passive mark is removed immediately (for example after a request through the all-unhealthy fallback path). An active-health mark is separate: it keeps the target out of the healthy rotation until active probes recover it. HTTP-family responses are reported; UDP session setup and relayed replies are not, so an existing passive mark stays in place when UDP traffic to the target succeeds. A mark recorded before a reload that switched the passive mode (windowed to consecutive) may not be cleared by a success under the new mode.
 
 > **Connection errors vs. status codes:** Connection-level failures (TCP refused, timeout, DNS failure) are **always** counted as passive health check failures, even if you customize `unhealthy_status_codes`. You don't need to add 502 to your list to catch connection failures — they are handled separately.
 
-> **Why `healthy_after_seconds` matters:** Without it (or with active health checks disabled), passively-marked unhealthy targets can only recover via the all-unhealthy fallback path — and if even one target remains healthy, the unhealthy targets never receive traffic and can never recover. The automatic recovery timer prevents this "stuck unhealthy" scenario.
+> **Why `healthy_after_seconds` matters:** A passive ejection recorded while the timer is `0` has no recovery deadline (a deadline already recorded stays in effect after a reload to `0`). While that record stands, its passive mark is removed only when the owning proxy reports a passive-health success for it and the passive checker accepts it (an active-health mark, if any, is recovered separately by probes). A later ejection that replaces the record under a nonzero timer, for example consecutive-mode failures reaching the threshold after a reload from windowed mode, carries a deadline of its own, and the timer can then restore the target without a success. HTTP-family responses are reported; UDP session setup and relayed replies are not, so successful UDP traffic leaves the mark in place. The success can come from a request already in flight when the target was ejected, or from new traffic that still reaches it — for example through the all-unhealthy fallback, the passive ejection cap, or strict locality keeping an unhealthy local target. A mark recorded before a reload that switched the passive mode (windowed to consecutive) may not be cleared by a success under the new mode. While healthy targets cover every pick, a target whose record has no deadline normally receives no new traffic and stays ejected. The automatic recovery timer prevents this "stuck unhealthy" scenario.
 
 **Trade-offs vs. active checks:**
 
@@ -682,22 +682,32 @@ Each layer is marked and recovered independently — a probe result never clears
 
 - **Active layer**: probes mark a target unhealthy after `unhealthy_threshold` consecutive failures, and recover it after `healthy_threshold` consecutive probe successes. Both act only on the active (upstream-wide) state.
 - **Passive layer (marking)**: passive failures mark the calling proxy's target unhealthy.
-- **Passive layer (on-success recovery)**: a successful proxied response to the target removes only the calling proxy's passive mark.
+- **Passive layer (on-success recovery)**: a passive-health success that the calling proxy reports for the target, and that the passive checker accepts, removes only that proxy's passive mark. HTTP-family responses are reported; UDP sessions are not, so successful UDP traffic leaves the mark in place, and a mark recorded before a windowed-to-consecutive mode reload may survive the success (see the note above).
 - **Passive layer (timer)**: the passive recovery timer (`healthy_after_seconds`) scans only passive ejections; it does not touch active marks.
 
-> **Best practice:** When using passive-only health checks, always keep `healthy_after_seconds` enabled (the default is 30s). With combined checks, active probes recover the *active* layer — they do not replace a disabled passive timer, and they do not clear a proxy's passive ejection. If `healthy_after_seconds` is `0`, a passively-ejected target stays excluded while at least one other eligible target remains healthy (it receives no traffic, so on-success recovery never fires). The passive ejection caps (`max_ejection_percent` re-admits the earliest excess ejections first) and the all-unhealthy fallback (a successful fallback request restores the target) are the only additional recovery paths.
+> **Best practice:** When using passive-only health checks, always keep `healthy_after_seconds` enabled (the default is 30s). With combined checks, active probes recover the *active* layer — they do not replace a disabled passive timer, and they do not clear a proxy's passive ejection. An ejection recorded while `healthy_after_seconds` was `0` has no recovery deadline. Such a target normally receives no new traffic while other eligible targets are healthy, so on-success recovery rarely fires. Its passive mark is removed when the passive checker accepts a reported success for it (see the note above for which traffic reports one; an active mark still needs probe recovery), for example a request already in flight when it was ejected, or new traffic that still reaches it: the passive ejection cap re-admits it (`max_ejection_percent` re-admits the earliest excess ejections first, without clearing the mark), the all-unhealthy fallback selects it, or strict locality keeps it as an unhealthy local target while a remote target is healthy.
 
 ### Fallback When All Unhealthy
 
-If all targets in an upstream are marked unhealthy, the load balancer **falls back to routing to all targets** rather than returning errors. This ensures the gateway continues to serve traffic even in degraded conditions — some targets may still be partially functional. If the fallback request succeeds, the target is immediately restored to the healthy rotation via passive health check recovery.
+If a pick has eligible targets but none of them is left after health filtering, the load balancer **falls back to routing to those targets** rather than returning errors. A pick with no eligible targets at all selects nothing. Health filtering already includes the passive ejection cap: targets that `max_ejection_percent` re-admits stay in normal rotation, so every target can carry a passive unhealthy mark without fallback starting. Fallback keeps the gateway serving traffic in degraded conditions, because some targets may still be partially functional. A fallback request that the owning proxy reports as a passive-health success (HTTP-family responses are reported; successful UDP traffic leaves the mark in place) can clear only that proxy's passive ejection of the target; a target that active health checks marked unhealthy stays out of the healthy rotation until an active probe recovers it (the two layers are independent, see above).
 
-For subset routing, if the selected subset has no healthy targets, selection fails **within** the subset: the load balancer returns no target and the request is not dispatched through the parent upstream. The all-unhealthy degraded fallback applies only to the whole upstream path, not to a per-subset outage. Unknown subset names are still rejected at config/admin validation — they never silently fall through to the full upstream.
+The eligible targets depend on the pick:
 
-When operating in fallback mode, the gateway sets the `X-Gateway-Upstream-Status: degraded` response header so clients and monitoring systems can detect degraded routing. See [Client Observability Headers](#client-observability-headers) for details.
+- **Upstream:** all of the upstream's targets.
+- **Port override:** the port's own targets. A port enters fallback when none of its targets is left after health filtering (including the passive ejection cap), even if targets on another port are healthy.
+- **Destination-aware UDP:** the upstream's (or port's) targets whose literal IP address is in the destination's address family. A target configured by hostname stays eligible at this stage and its DNS answers are filtered by family later, when the session is set up. So an IPv4 pick can fall back to an unhealthy IPv4 target while an IPv6 target in the same upstream is healthy; an IPv4 pick whose upstream has only literal IPv6 targets has no eligible targets and selects nothing; and a healthy hostname target keeps an IPv4 pick out of fallback even if it resolves only to IPv6 addresses (if that hostname is selected, the session then fails the DNS family check).
+
+Fallback still applies locality preference first, so with locality-aware routing it can rotate over only the closest unhealthy targets rather than all of them.
+
+For subset routing, if the selected subset has no healthy targets, selection fails **within** the subset: the load balancer returns no target and the request is not dispatched through the parent upstream. The all-unhealthy degraded fallback does not apply to a per-subset outage. Unknown subset names are still rejected at config/admin validation — they never silently fall through to the full upstream.
+
+A retry selection removes the immediately preceding attempt from its ordinary candidate pool — its target identity, or for TCP connect retries every target sharing its host, dial port and policy lane (see [Retry Logic](#retry-logic)) — so with two targets, retries can alternate between them. HTTP/3 retries also drop candidates the transport cannot use. A retry never uses the all-unhealthy fallback: when nothing is left in that pool after health filtering, it finds no alternative target. Strict locality decides from the transport-eligible pool before the previous-attempt exclusion, so it can reselect the previous target, healthy or not, as the only local target while a healthy remote target remains.
+
+The `X-Gateway-Upstream-Status: degraded` response header lets clients and monitoring systems detect degraded routing. When present, it means the request's initial target selection used the all-unhealthy fallback, or strict locality kept an unhealthy local target while a remote target was healthy. It reflects that initial selection: it stays on the response when a retry was served by another target, and it can accompany a successful response. It is added by the ordinary HTTP response path (HTTP/1.1, HTTP/2 and HTTP/3); responses built elsewhere, such as buffered native gRPC responses, WebSocket upgrades, and gateway-local refusals after selection (for example an open circuit breaker), can omit it, and stream (TCP/UDP) proxying has no response headers to carry it. See [Client Observability Headers](#client-observability-headers) for details.
 
 ## Client Observability Headers
 
-When proxying to upstream targets, the gateway adds response headers that help clients and ops teams distinguish between different failure modes. These headers are **only** set on error responses (5xx) or degraded routing — successful 2xx/3xx/4xx responses do not include them.
+When proxying to upstream targets, the gateway adds response headers that help clients and ops teams distinguish between different failure modes. `X-Gateway-Error` is normally set only on 5xx error responses (see the exception below). `X-Gateway-Upstream-Status: degraded`, where the response path adds it, reflects a degraded initial target selection whatever the final status, so it can appear on a successful response.
 
 ### `X-Gateway-Error`
 
@@ -711,7 +721,7 @@ gateway-authored tokens when there is no `ErrorClass` (`circuit_breaker_open`,
 `backend_error` for an unclassified backend 5xx). Map
 each granular class to its header token in
 [error_classification.md](error_classification.md#http-observability-vocabulary-x-gateway-error).
-The header is omitted on 2xx/3xx/4xx.
+The header is normally omitted on 2xx/3xx/4xx. One exception: the header follows the original dispatch outcome, so when an `after_proxy` plugin replaces a connection-failure response with another status (for example a 4xx, but a 2xx or 3xx too), the original connection failure still classifies the response and the replacement can carry `connection_failure`.
 
 | Value | Meaning |
 |-------|---------|
@@ -740,7 +750,7 @@ stale-config fences are unchanged (they do not carry `X-Gateway-Error`).
 
 | Value | Meaning |
 |-------|---------|
-| `degraded` | All targets in the upstream were marked unhealthy. The request was routed via the all-unhealthy fallback path — the selected target may still be failing |
+| `degraded` | When present: the initial target selection picked a target marked unhealthy, either because none of the pick's eligible targets (the upstream's, or a port override's) was left after health filtering and the all-unhealthy fallback was used, or because strict locality kept an unhealthy local target while a remote target was healthy. The header stays when a retry is served by another target, and can accompany a successful response. Some response paths do not add it (see [Fallback When All Unhealthy](#fallback-when-all-unhealthy)). The selected target may still be failing |
 
 HTTP/3 responses carry `X-Gateway-Upstream-Status: degraded` under the same
 condition. With `FERRUM_ADD_VIA_HEADER=true`, HTTP/3 responses append the

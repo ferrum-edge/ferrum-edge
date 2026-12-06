@@ -104,7 +104,7 @@ FERRUM_DB_URL="postgres://user:pass@localhost/ferrum" \
 FERRUM_ADMIN_JWT_SECRET="change-me-to-a-32-character-admin-secret" \
 FERRUM_CP_GRPC_LISTEN_ADDR="127.0.0.1:50051" \
 FERRUM_CP_DP_GRPC_JWT_SECRET="change-me-to-a-32-character-grpc-secret" \
-cargo run --release -- run
+cargo run --release --bin ferrum-edge -- run
 ```
 
 A CP that authenticates DPs with a trust bundle can set
@@ -118,7 +118,7 @@ FERRUM_DP_CP_GRPC_URLS="http://127.0.0.1:50051" \
 FERRUM_ADMIN_JWT_SECRET="change-me-to-a-32-character-admin-secret" \
 FERRUM_ADMIN_HTTP_PORT=9001 \
 FERRUM_CP_DP_GRPC_JWT_SECRET="change-me-to-a-32-character-grpc-secret" \
-cargo run --release -- run
+cargo run --release --bin ferrum-edge -- run
 ```
 
 `FERRUM_ADMIN_HTTP_PORT=9001` keeps the DP's admin listener from colliding with
@@ -135,7 +135,7 @@ FERRUM_ADMIN_READ_ONLY=true \
 FERRUM_DB_TYPE=sqlite \
 FERRUM_DB_URL="sqlite://ferrum.db?mode=rwc" \
 FERRUM_ADMIN_JWT_SECRET="change-me-to-a-32-character-admin-secret" \
-cargo run --release -- run
+cargo run --release --bin ferrum-edge -- run
 ```
 
 ## Implementation Details

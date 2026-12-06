@@ -104,6 +104,11 @@ static TENANT_SUBSCRIPTION_REJECTION_LOGS: LazyLock<
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 const TENANT_REJECTION_LOG_INTERVAL_SECS: u64 = 60;
+
+/// Status message for a ConfigSync message over the size limit. Value-free:
+/// the DP logs it verbatim.
+pub const CONFIGSYNC_MESSAGE_TOO_LARGE: &str =
+    "Configuration exceeds the ConfigSync message size limit";
 fn bounded_log_value(value: &str) -> String {
     let mut output = String::new();
     for character in value.chars() {
@@ -984,6 +989,7 @@ impl CpGrpcServer {
             node_waypoint_udp_destination_routes,
             k8s_mesh_overlay,
             validated_country_mmdb_generation: _,
+            plugin_configs_before_local_injection: _,
         } = config;
         let mut filtered = GatewayConfig {
             version: version.clone(),
@@ -1043,6 +1049,7 @@ impl CpGrpcServer {
             k8s_mesh_overlay: k8s_mesh_overlay.clone(),
             // Process-local MMDB handoff bookkeeping never leaves this node.
             validated_country_mmdb_generation: None,
+            plugin_configs_before_local_injection: None,
         };
         filter_frontend_tls_sources_to_namespace(&mut filtered, namespace);
         filtered
@@ -2711,9 +2718,7 @@ impl CpGrpcServer {
                 max_bytes = MESH_CONFIG_GRPC_MAX_DECODING_MESSAGE_SIZE,
                 "Refusing oversized ConfigSync message"
             );
-            return Err(Status::resource_exhausted(
-                "Configuration exceeds the ConfigSync message size limit",
-            ));
+            return Err(Status::resource_exhausted(CONFIGSYNC_MESSAGE_TOO_LARGE));
         }
         Ok(())
     }

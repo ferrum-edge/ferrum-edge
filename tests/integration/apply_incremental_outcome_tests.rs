@@ -321,8 +321,17 @@ fn proxy_state_with_config(config: GatewayConfig) -> ProxyState {
 }
 
 fn proxy_state_with_config_and_mode(
-    mut config: GatewayConfig,
+    config: GatewayConfig,
     mode: ferrum_edge::config::env_config::OperatingMode,
+) -> ProxyState {
+    let mut env_config = test_env_config();
+    env_config.mode = mode;
+    proxy_state_with_config_and_env(config, env_config)
+}
+
+fn proxy_state_with_config_and_env(
+    mut config: GatewayConfig,
+    env_config: ferrum_edge::config::EnvConfig,
 ) -> ProxyState {
     // Production loaders normalize before `ProxyState::new`. Without that, the
     // stored snapshot keeps Default `resolved_tls` (verify=false) while the
@@ -350,8 +359,6 @@ fn proxy_state_with_config_and_mode(
         max_concurrent_refreshes: 64,
         shard_amount: 0,
     });
-    let mut env_config = test_env_config();
-    env_config.mode = mode;
     let (state, _health_check_handles) =
         ProxyState::new(config, dns_cache, env_config, None, None).unwrap();
     state
@@ -417,6 +424,81 @@ async fn update_config_empty_candidate_returns_unchanged() {
     assert!(
         state.config.load().proxies.is_empty(),
         "unchanged full candidate must not mutate runtime config"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_config_empty_candidate_is_stored_as_the_delta_base() {
+    // Issue #7571: an accepted empty snapshot is still the document every
+    // later resource delta is applied to. Dropping it kept the startup
+    // default `version` / `known_namespaces` / `loaded_at`, so a DP whose first
+    // CP snapshot was empty never matched an equivalent fallback CP snapshot.
+    let state = empty_proxy_state();
+    let committed = "2026-07-01T12:00:00Z".parse::<UtcTimestamp>().unwrap();
+    let candidate = GatewayConfig {
+        version: "1".to_string(),
+        known_namespaces: vec!["ferrum".to_string()],
+        loaded_at: committed,
+        ..GatewayConfig::default()
+    };
+
+    assert_eq!(
+        state.update_config(candidate),
+        ConfigApplyOutcome::Unchanged,
+        "an empty-to-empty apply publishes no new resource generation"
+    );
+    let stored = state.config.load_full();
+    assert_eq!(stored.version, "1");
+    assert_eq!(stored.known_namespaces, vec!["ferrum".to_string()]);
+    assert_eq!(stored.loaded_at, committed);
+
+    let delta_at = "2026-07-01T12:01:00Z".parse::<UtcTimestamp>().unwrap();
+    let outcome = state
+        .apply_incremental(delta_with_proxy(test_proxy("r1", "/r1"), delta_at))
+        .await;
+    assert_eq!(outcome, ConfigApplyOutcome::Applied);
+    let patched = state.config.load_full();
+    assert_eq!(patched.proxies.len(), 1);
+    assert_eq!(
+        patched.version, "1",
+        "the delta must patch the stored snapshot, not the startup default"
+    );
+    assert_eq!(patched.known_namespaces, vec!["ferrum".to_string()]);
+    assert_eq!(patched.loaded_at, delta_at);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn update_config_empty_resource_mesh_update_reaches_the_request_epoch() {
+    // The empty-snapshot fast path stores its candidate without publishing a
+    // request epoch, so it is limited to metadata-only differences. A
+    // resource-free candidate whose mesh block changed must be published like
+    // any other request-visible change: the stored document and the request
+    // epoch must agree.
+    let state = empty_proxy_state();
+    let mesh = ferrum_edge::modes::mesh::config::MeshConfig {
+        istio_root_namespace: "mesh-root".to_string(),
+        ..Default::default()
+    };
+    let candidate = GatewayConfig {
+        version: "1".to_string(),
+        mesh: Some(Box::new(mesh.clone())),
+        ..GatewayConfig::default()
+    };
+
+    let outcome = state.update_config(candidate);
+    assert!(
+        outcome.accepted(),
+        "mesh-only candidate must be accepted: {outcome:?}"
+    );
+    assert_eq!(
+        state.config.load().mesh.as_deref(),
+        Some(&mesh),
+        "the stored document must carry the new mesh block"
+    );
+    assert_eq!(
+        state.request_epoch.load().config().mesh.as_deref(),
+        Some(&mesh),
+        "the request epoch must serve the same mesh block as the stored document"
     );
 }
 
@@ -3655,4 +3737,234 @@ async fn accepted_empty_full_snapshot_records_loader_stripped_jwt_secrets() {
             .accepted()
     );
     assert!(!live_has_jwt(&state, "alice"));
+}
+
+/// Apply one upstream upsert as an incremental delta.
+async fn apply_upstream_upsert(state: &ProxyState, upstream: Upstream) -> ConfigApplyOutcome {
+    apply_upstream_upsert_at(state, upstream, UtcTimestamp::now()).await
+}
+
+/// Apply one upstream upsert as an incremental delta polled at `poll_timestamp`.
+async fn apply_upstream_upsert_at(
+    state: &ProxyState,
+    upstream: Upstream,
+    poll_timestamp: UtcTimestamp,
+) -> ConfigApplyOutcome {
+    state
+        .apply_incremental(IncrementalResult {
+            added_or_modified_proxies: vec![],
+            removed_proxy_ids: vec![],
+            added_or_modified_consumers: vec![],
+            removed_consumer_ids: vec![],
+            added_or_modified_plugin_configs: vec![],
+            removed_plugin_config_ids: vec![],
+            added_or_modified_upstreams: vec![upstream],
+            removed_upstream_ids: vec![],
+            sequence_cursor: 0,
+            poll_timestamp,
+        })
+        .await
+}
+
+fn state_with_upstream_route(upstream: Upstream) -> ProxyState {
+    let mut proxy = test_proxy("p1", "/p1");
+    proxy.upstream_id = Some(upstream.id.clone());
+    proxy_state_with_config(GatewayConfig {
+        proxies: vec![proxy],
+        upstreams: vec![upstream],
+        ..GatewayConfig::default()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_noop_never_stores_a_runtime_only_target_change_the_balancer_lacks() {
+    // `service_port_policy_key` is serde-skipped, so a same-`updated_at`
+    // in-process upsert that changes only it is invisible to a JSON
+    // comparison. It selects the per-port traffic policy, so the stored base
+    // must not take it unless the live balancer does.
+    let upstream = test_upstream("u1", "127.0.0.1", 61421);
+    let state = state_with_upstream_route(upstream.clone());
+    let mut rekeyed = upstream;
+    rekeyed.targets[0].service_port_policy_key = Some(61422);
+    let outcome = apply_upstream_upsert(&state, rekeyed).await;
+    assert!(outcome.accepted(), "{outcome:?}");
+
+    let stored_key = state.config.load().upstreams[0].targets[0].service_port_policy_key;
+    let served_key = ferrum_edge::load_balancer::LoadBalancerCache::select_target_from(
+        &state.load_balancer_cache.load(),
+        &ferrum_edge::config::types::default_namespace(),
+        "u1",
+        "key",
+        None,
+    )
+    .expect("balancer for u1")
+    .target
+    .service_port_policy_key;
+    assert_eq!(
+        stored_key, served_key,
+        "the stored document must match the live load balancer ({outcome:?})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_noop_never_stores_content_the_live_balancer_does_not_serve() {
+    // An upstream row can change a target while keeping its `updated_at`.
+    // ConfigDelta compares timestamps, so the incremental apply treats it as
+    // a no-op and does not rebuild the load balancer. The stored document (the
+    // delta base and the ConfigSync comparison input) must then keep matching
+    // what the request path serves instead of advancing past it.
+    let upstream = test_upstream("u1", "127.0.0.1", 61420);
+    let state = state_with_upstream_route(upstream.clone());
+
+    let mut moved = upstream;
+    moved.targets[0].port = 61421;
+    let outcome = apply_upstream_upsert(&state, moved).await;
+    assert!(outcome.accepted(), "{outcome:?}");
+
+    let stored_port = state.config.load().upstreams[0].targets[0].port;
+    let epoch_port = state.request_epoch.load().config().upstreams[0].targets[0].port;
+    let served_port = ferrum_edge::load_balancer::LoadBalancerCache::select_target_from(
+        &state.load_balancer_cache.load(),
+        &ferrum_edge::config::types::default_namespace(),
+        "u1",
+        "key",
+        None,
+    )
+    .expect("balancer for u1")
+    .target
+    .port;
+    assert_eq!(
+        stored_port, epoch_port,
+        "the stored document must match the request epoch ({outcome:?})"
+    );
+    assert_eq!(
+        stored_port, served_port,
+        "the stored document must match the live load balancer ({outcome:?})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_noop_never_stores_an_admission_identity_the_epoch_lacks() {
+    // `Upstream::k8s_service_uid` is serde-skipped and derives the upstream's
+    // pending-admission scope, and neither ConfigDelta nor the projected
+    // route/dispatch comparisons look at it. A same-`updated_at` upsert that
+    // changes only it is a no-op for the request path, so the stored base
+    // (the next delta's starting point) must keep the identity the request
+    // epoch serves rather than the candidate's.
+    let mut upstream = test_upstream("u1", "127.0.0.1", 61423);
+    upstream.k8s_service_uid = Some("uid-before".to_string());
+    let state = state_with_upstream_route(upstream.clone());
+    let loaded_before = state.config.load().loaded_at;
+
+    let mut reassigned = upstream;
+    reassigned.k8s_service_uid = Some("uid-after".to_string());
+    let outcome = apply_upstream_upsert(&state, reassigned).await;
+    assert!(outcome.accepted(), "{outcome:?}");
+
+    let stored = state.config.load();
+    let epoch_uid = state.request_epoch.load().config().upstreams[0]
+        .k8s_service_uid
+        .clone();
+    assert_eq!(
+        stored.upstreams[0].k8s_service_uid, epoch_uid,
+        "the stored document must keep the admission identity the request epoch serves ({outcome:?})"
+    );
+    assert_eq!(epoch_uid.as_deref(), Some("uid-before"));
+    assert!(
+        stored.loaded_at > loaded_before,
+        "the accepted delta's metadata is still recorded on the base"
+    );
+}
+
+#[test]
+fn incremental_noop_never_overwrites_a_base_accepted_while_it_staged() {
+    // A delta stages its candidate from the stored base before it takes the
+    // publication lock. If another writer accepts a newer base in between,
+    // the delta's no-op record must not carry the older document metadata
+    // over it.
+    //
+    // Nothing but the delta may read the stored base while this test watches
+    // its reference count. Build the state on a runtime that is shut down
+    // right after (cancelling every background task `ProxyState::new`
+    // started), with backend TLS live reload off as well.
+    let upstream = test_upstream("u1", "127.0.0.1", 61424);
+    let mut proxy = test_proxy("p1", "/p1");
+    proxy.upstream_id = Some(upstream.id.clone());
+    let mut env_config = test_env_config();
+    env_config.backend_tls_live_reload_enabled = false;
+    let setup_runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("setup runtime");
+    let state = {
+        let _entered = setup_runtime.enter();
+        proxy_state_with_config_and_env(
+            GatewayConfig {
+                proxies: vec![proxy],
+                upstreams: vec![upstream.clone()],
+                ..GatewayConfig::default()
+            },
+            env_config,
+        )
+    };
+    setup_runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+
+    // Distinct fixed stamps, so the final assertions tell the delta's record
+    // apart from the concurrent writer's.
+    let delta_polled_at = UtcTimestamp::from_unix_timestamp(1_700_000_000).unwrap();
+    let concurrent_loaded_at = UtcTimestamp::from_unix_timestamp(1_700_000_100).unwrap();
+
+    let publication_lock = Arc::clone(&state.gateway_trust_publication_lock);
+    let guard = publication_lock.lock().unwrap();
+    // The delta clones the stored base by taking a strong reference to it
+    // (`load_full`) and holds that reference until it publishes. Store a base
+    // only this test and the swap hold (same content, under the lock, as any
+    // writer would) and wait for the delta's reference instead of a fixed
+    // delay, so the concurrent store below always lands after the delta
+    // captured the original base.
+    let original_base = Arc::new((*state.config.load_full()).clone());
+    state.config.store(Arc::clone(&original_base));
+    assert_eq!(
+        Arc::strong_count(&original_base),
+        2,
+        "only the swap and this test hold the original base"
+    );
+    // Run the delta on its own thread and runtime: it blocks that thread on
+    // the publication lock this test holds.
+    let applying = {
+        let state = state.clone();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("delta runtime")
+                // Re-delivering the same row is a request-visible no-op.
+                .block_on(apply_upstream_upsert_at(&state, upstream, delta_polled_at))
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while Arc::strong_count(&original_base) < 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the delta never captured the stored base"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let mut concurrent = (*original_base).clone();
+    concurrent.version = "concurrent-base".to_string();
+    concurrent.known_namespaces = vec!["concurrent-ns".to_string()];
+    concurrent.loaded_at = concurrent_loaded_at;
+    state.config.store(Arc::new(concurrent));
+    drop(original_base);
+    drop(guard);
+
+    let outcome = applying.join().expect("delta thread");
+    assert!(outcome.accepted(), "{outcome:?}");
+    let stored = state.config.load();
+    assert_eq!(
+        stored.version, "concurrent-base",
+        "the delta must not overwrite a base accepted after it staged ({outcome:?})"
+    );
+    assert_eq!(stored.known_namespaces, vec!["concurrent-ns".to_string()]);
+    assert_eq!(stored.loaded_at, concurrent_loaded_at);
 }
