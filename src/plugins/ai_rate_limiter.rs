@@ -785,6 +785,7 @@ impl AiRateLimiter {
     /// The budget refusal `admit` returns for a store-reported `usage`, so the
     /// refusal telemetry can be checked against usage the centralized window
     /// reports truncated. Not a production API.
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn budget_refusal_for_test(
         &self,

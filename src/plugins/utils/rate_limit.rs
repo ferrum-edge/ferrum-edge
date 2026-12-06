@@ -1990,6 +1990,7 @@ fn refused_reservation_report(
 
 /// `(usage, remaining)` a refused AI token reservation reports. Not a
 /// production API.
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn refused_reservation_report_for_test(
     weighted_with_reservation: f64,
