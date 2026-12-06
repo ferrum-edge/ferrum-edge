@@ -1624,7 +1624,6 @@ const CONFIGSYNC_VALUE_FREE_REFUSALS: &[&str] = {
         "DP did not advertise its effective FERRUM_REAL_IP_HEADER; upgrade or restart the DP with \
          the current CP/DP ownership contract",
         "Subscribe node_id must match the authenticated JWT subject",
-        "GetFullConfig node_id must match the authenticated JWT subject",
         "Invalid token: required subject claim is missing",
         "Invalid token: subject claim must be a string",
         "Invalid token: subject claim must not be empty",
@@ -1632,14 +1631,11 @@ const CONFIGSYNC_VALUE_FREE_REFUSALS: &[&str] = {
         "Invalid token: expiry is out of range",
         // Stream admission while the CP cannot revalidate its trust source.
         super::auth::STALE_TRUST_ADMISSION_REFUSAL,
-        // Native admission checks that are not capacity budgets (those have
-        // their own log line): node_id validation, the first-request deadline
-        // and the GetFullConfig rate limit.
+        // Native node_id admission checks on Subscribe (the capacity budgets
+        // have their own log line).
         Admission::NodeIdEmpty.native_message(),
         Admission::NodeIdTooLong.native_message(),
         Admission::NodeIdUnsafeCharacters.native_message(),
-        Admission::FirstRequestTimeout.native_message(),
-        Admission::FullConfigRateLimit.native_message(),
         // CP-side failures building the initial snapshot.
         super::cp_server::CONFIGSYNC_MESSAGE_TOO_LARGE,
         "Failed to prepare configuration snapshot",
@@ -1678,8 +1674,8 @@ pub fn configsync_refusal_reason(status: &tonic::Status) -> &'static str {
     }
     if message.starts_with("CP scope (") && message.contains(") does not include DP namespace ") {
         return "the CP's scope (FERRUM_CP_NAMESPACES, or its FERRUM_NAMESPACE) does not include \
-                this DP's FERRUM_NAMESPACE (namespace names withheld; the CP audit log names the \
-                namespace)";
+                this DP's FERRUM_NAMESPACE (namespace names withheld; the CP's rate-limited \
+                tenant subscription audit record may name the namespace)";
     }
     if message.starts_with("JWT `ns` claim does not authorise namespace ") {
         return "the JWT `ns` claim does not authorise this DP's FERRUM_NAMESPACE";

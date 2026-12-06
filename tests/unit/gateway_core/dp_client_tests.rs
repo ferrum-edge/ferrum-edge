@@ -557,9 +557,8 @@ fn configsync_refusal_log_keeps_status_code_and_known_reason() {
             .contains("`kid`")
     );
     // Value-free refusals that are not authentication failures, as the CP
-    // sends them on connect or Subscribe: stale verification trust at
-    // admission, the native admission checks that are not capacity budgets,
-    // and an oversized initial snapshot.
+    // sends them on Subscribe: stale verification trust at admission, the
+    // native node_id admission checks, and an oversized initial snapshot.
     use ferrum_edge::grpc::admission::CpGrpcAdmissionRejection;
     use ferrum_edge::grpc::auth::STALE_TRUST_ADMISSION_REFUSAL;
     use ferrum_edge::grpc::cp_server::CONFIGSYNC_MESSAGE_TOO_LARGE;
@@ -572,8 +571,6 @@ fn configsync_refusal_log_keeps_status_code_and_known_reason() {
             CpGrpcAdmissionRejection::NodeIdEmpty,
             CpGrpcAdmissionRejection::NodeIdTooLong,
             CpGrpcAdmissionRejection::NodeIdUnsafeCharacters,
-            CpGrpcAdmissionRejection::FirstRequestTimeout,
-            CpGrpcAdmissionRejection::FullConfigRateLimit,
         ]
         .map(CpGrpcAdmissionRejection::into_native_status),
     );
@@ -701,4 +698,26 @@ fn configsync_transport_error_log_keeps_its_previous_rendering() {
         .context("ConfigSync connect failed");
     let rendered = render_configsync_connect_error(&error, cp_url);
     assert_eq!(rendered, "ConfigSync connect failed");
+}
+
+#[test]
+fn configsync_real_ip_header_mismatch_log_withholds_both_header_names() {
+    // The CP's FailedPrecondition names the DP's advertised header and its own
+    // expected header (cp_server.rs); the DP logs a fixed sentence instead.
+    let status = tonic::Status::failed_precondition(format!(
+        "DP effective FERRUM_REAL_IP_HEADER ({:?}) does not match the CP cluster ownership \
+         contract ({:?}); configure the same value on every CP and DP",
+        Some("X-Dp-Tenant-Header"),
+        Some("X-Cp-Secret-Header"),
+    ));
+    let rendered = render_status(status);
+    assert_eq!(
+        rendered,
+        "code: FailedPrecondition, reason: this DP's FERRUM_REAL_IP_HEADER does not match the CP \
+         cluster ownership contract; configure the same value on every CP and DP"
+    );
+    assert!(
+        !rendered.contains("X-Dp-Tenant-Header") && !rendered.contains("X-Cp-Secret-Header"),
+        "{rendered}"
+    );
 }
