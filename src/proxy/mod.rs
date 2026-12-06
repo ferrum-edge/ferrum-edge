@@ -16085,6 +16085,16 @@ impl ProxyState {
                         Self::projected_route_proxy_content_changed(&current.config, new_config)
                             || Self::mesh_route_table_inputs_changed(&current.config, new_config);
                     if plugin_cache.is_none() && !rebuild_routes {
+                        // Nothing request-visible changed, but the accepted
+                        // delta is still the new base, exactly as on the
+                        // `update_config` Unchanged path and under the same
+                        // publication lock (issue #7168). Its `loaded_at` and
+                        // any change that a local decoration hides from
+                        // ConfigDelta (a source plugin row behind the gateway
+                        // SVID's `workload_metrics` selection) must reach the
+                        // next delta and the ConfigSync freshness check
+                        // (issue #7571).
+                        self.config.store(Arc::clone(&staged_config));
                         return Ok(None);
                     }
                     route_changed.set(rebuild_routes);

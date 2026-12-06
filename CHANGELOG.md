@@ -24,8 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of being dropped. On a DP
   with a gateway SVID, deltas are now merged onto the plugin list as the CP
   sent it and the SVID's `workload_metrics` identity is then applied again,
-  so a config built from deltas and a full snapshot of the same CP state
-  compare equal.
+  and the ConfigSync freshness check compares those CP rows rather than
+  the decorated list, so a config built from deltas matches a full snapshot
+  that carries the same plugin rows in the same order.
 
 ## [1.0.1] - 2026-12-04
 
