@@ -321,8 +321,17 @@ fn proxy_state_with_config(config: GatewayConfig) -> ProxyState {
 }
 
 fn proxy_state_with_config_and_mode(
-    mut config: GatewayConfig,
+    config: GatewayConfig,
     mode: ferrum_edge::config::env_config::OperatingMode,
+) -> ProxyState {
+    let mut env_config = test_env_config();
+    env_config.mode = mode;
+    proxy_state_with_config_and_env(config, env_config)
+}
+
+fn proxy_state_with_config_and_env(
+    mut config: GatewayConfig,
+    env_config: ferrum_edge::config::EnvConfig,
 ) -> ProxyState {
     // Production loaders normalize before `ProxyState::new`. Without that, the
     // stored snapshot keeps Default `resolved_tls` (verify=false) while the
@@ -350,8 +359,6 @@ fn proxy_state_with_config_and_mode(
         max_concurrent_refreshes: 64,
         shard_amount: 0,
     });
-    let mut env_config = test_env_config();
-    env_config.mode = mode;
     let (state, _health_check_handles) =
         ProxyState::new(config, dns_cache, env_config, None, None).unwrap();
     state
@@ -3869,14 +3876,38 @@ async fn incremental_noop_never_stores_an_admission_identity_the_epoch_lacks() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn incremental_noop_never_overwrites_a_base_accepted_while_it_staged() {
+#[test]
+fn incremental_noop_never_overwrites_a_base_accepted_while_it_staged() {
     // A delta stages its candidate from the stored base before it takes the
     // publication lock. If another writer accepts a newer base in between,
     // the delta's no-op record must not carry the older document metadata
     // over it.
+    //
+    // Nothing but the delta may read the stored base while this test watches
+    // its reference count. Build the state on a runtime that is shut down
+    // right after (cancelling every background task `ProxyState::new`
+    // started), with backend TLS live reload off as well.
     let upstream = test_upstream("u1", "127.0.0.1", 61424);
-    let state = state_with_upstream_route(upstream.clone());
+    let mut proxy = test_proxy("p1", "/p1");
+    proxy.upstream_id = Some(upstream.id.clone());
+    let mut env_config = test_env_config();
+    env_config.backend_tls_live_reload_enabled = false;
+    let setup_runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("setup runtime");
+    let state = {
+        let _entered = setup_runtime.enter();
+        proxy_state_with_config_and_env(
+            GatewayConfig {
+                proxies: vec![proxy],
+                upstreams: vec![upstream.clone()],
+                ..GatewayConfig::default()
+            },
+            env_config,
+        )
+    };
+    setup_runtime.shutdown_timeout(std::time::Duration::from_secs(5));
 
     // Distinct fixed stamps, so the final assertions tell the delta's record
     // apart from the concurrent writer's.
@@ -3890,21 +3921,16 @@ async fn incremental_noop_never_overwrites_a_base_accepted_while_it_staged() {
     // only this test and the swap hold (same content, under the lock, as any
     // writer would) and wait for the delta's reference instead of a fixed
     // delay, so the concurrent store below always lands after the delta
-    // captured the original base. Background tasks may still hold the
-    // previous allocation; they never see this one.
+    // captured the original base.
     let original_base = Arc::new((*state.config.load_full()).clone());
     state.config.store(Arc::clone(&original_base));
-    let wait_for_references = |expected: usize, what: &str| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while Arc::strong_count(&original_base) != expected {
-            assert!(std::time::Instant::now() < deadline, "{what}");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    };
-    wait_for_references(2, "only the swap and this test hold the original base");
-    // Run the delta on its own thread and runtime: it blocks its thread on
-    // the publication lock this test holds, which keeps that wait off the
-    // test runtime's workers.
+    assert_eq!(
+        Arc::strong_count(&original_base),
+        2,
+        "only the swap and this test hold the original base"
+    );
+    // Run the delta on its own thread and runtime: it blocks that thread on
+    // the publication lock this test holds.
     let applying = {
         let state = state.clone();
         std::thread::spawn(move || {
@@ -3916,7 +3942,14 @@ async fn incremental_noop_never_overwrites_a_base_accepted_while_it_staged() {
                 .block_on(apply_upstream_upsert_at(&state, upstream, delta_polled_at))
         })
     };
-    wait_for_references(3, "the delta never captured the stored base");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while Arc::strong_count(&original_base) < 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the delta never captured the stored base"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     let mut concurrent = (*original_base).clone();
     concurrent.version = "concurrent-base".to_string();
     concurrent.known_namespaces = vec!["concurrent-ns".to_string()];
