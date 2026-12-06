@@ -19,9 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CP authority and, once past `FERRUM_DP_CONFIG_MAX_STALE_SECONDS`, returned
   503 while a current CP was up. An accepted empty snapshot is now stored as
   the delta base. An older snapshot from a different CP whose content differs
-  from the applied config is still refused. A resource-free update that
-  changes a request-visible field (for example the mesh block) now publishes
-  a new request generation instead of being dropped.
+  from the applied config is still refused. A resource-free update
+  that changes only the mesh block now publishes a new request generation
+  instead of being dropped. A
+  `workload_metrics` plugin the DP injects for its gateway SVID is kept last
+  in the plugin list, so a delta-built config and a full snapshot of the same
+  CP state compare equal.
 
 ## [1.0.1] - 2026-12-04
 

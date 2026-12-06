@@ -347,3 +347,118 @@ async fn proxy_state_auto_injects_gateway_workload_metrics_from_svid() {
         handle.abort();
     }
 }
+
+fn global_stdout_logging(id: &str, enabled: bool) -> ferrum_edge::config::types::PluginConfig {
+    let at = "2026-07-01T11:00:00Z"
+        .parse::<ferrum_edge::time_compat::UtcTimestamp>()
+        .expect("timestamp");
+    ferrum_edge::config::types::PluginConfig {
+        labels: Default::default(),
+        id: id.to_string(),
+        namespace: "ferrum".to_string(),
+        plugin_name: "stdout_logging".to_string(),
+        config: json!({}),
+        scope: PluginScope::Global,
+        proxy_id: None,
+        enabled,
+        priority_override: None,
+        trigger: None,
+        api_spec_id: None,
+        created_at: at,
+        updated_at: at,
+    }
+}
+
+/// Issue #7571 with a gateway SVID: the DP injects its managed
+/// `workload_metrics` plugin into every document it holds. After an empty first
+/// snapshot that managed entry is the only plugin, so a later CP delta appends
+/// operator plugins AFTER it, while a full snapshot of the same CP state gets
+/// the managed entry appended after them. Both documents must compare equal, or
+/// the ConfigSync freshness check fences a current fallback CP. A fallback
+/// whose content really differs must still be refused.
+#[tokio::test]
+async fn gateway_svid_delta_and_full_snapshot_of_same_state_compare_equal() {
+    use ferrum_edge::config::db_loader::IncrementalResult;
+    use ferrum_edge::grpc::configsync_lifecycle::gateway_config_content_matches;
+    use ferrum_edge::time_compat::UtcTimestamp;
+
+    let files = generate_gateway_svid();
+    let env_config = EnvConfig {
+        gateway_svid_cert_path: Some(files.cert_path),
+        gateway_svid_key_path: Some(files.key_path),
+        gateway_svid_trust_bundle_path: Some(files.trust_bundle_path),
+        ..Default::default()
+    };
+    let (state, handles) = ProxyState::new(
+        GatewayConfig::default(),
+        test_dns_cache(),
+        env_config,
+        None,
+        None,
+    )
+    .expect("proxy state");
+
+    let base_at = "2026-07-01T12:00:00Z".parse::<UtcTimestamp>().unwrap();
+    let empty_snapshot = GatewayConfig {
+        version: "1".to_string(),
+        known_namespaces: vec!["ferrum".to_string()],
+        loaded_at: base_at,
+        ..GatewayConfig::default()
+    };
+    assert!(state.update_config(empty_snapshot).accepted());
+
+    let delta_at = "2026-07-01T12:01:00Z".parse::<UtcTimestamp>().unwrap();
+    let outcome = state
+        .apply_incremental(IncrementalResult {
+            added_or_modified_proxies: vec![],
+            removed_proxy_ids: vec![],
+            added_or_modified_consumers: vec![],
+            removed_consumer_ids: vec![],
+            added_or_modified_plugin_configs: vec![global_stdout_logging("operator-log", true)],
+            removed_plugin_config_ids: vec![],
+            added_or_modified_upstreams: vec![],
+            removed_upstream_ids: vec![],
+            sequence_cursor: 0,
+            poll_timestamp: delta_at,
+        })
+        .await;
+    assert!(outcome.accepted(), "delta must apply: {outcome:?}");
+    let applied = state.config.load_full();
+
+    let fallback_at = "2026-07-01T12:00:30Z".parse::<UtcTimestamp>().unwrap();
+    let fallback_snapshot = |plugin| GatewayConfig {
+        version: "1".to_string(),
+        known_namespaces: vec!["ferrum".to_string()],
+        loaded_at: fallback_at,
+        plugin_configs: vec![plugin],
+        ..GatewayConfig::default()
+    };
+
+    let current = state.canonicalize_snapshot_for_comparison(&fallback_snapshot(
+        global_stdout_logging("operator-log", true),
+    ));
+    assert!(
+        gateway_config_content_matches(&applied, &current),
+        "a full snapshot of the same CP state must match the delta-built document"
+    );
+    assert_eq!(
+        applied
+            .plugin_configs
+            .last()
+            .map(|plugin| plugin.id.as_str()),
+        Some("ferrum-internal-gateway-workload-metrics"),
+        "the gateway-managed entry stays last after a delta"
+    );
+
+    let different = state.canonicalize_snapshot_for_comparison(&fallback_snapshot(
+        global_stdout_logging("operator-log", false),
+    ));
+    assert!(
+        !gateway_config_content_matches(&applied, &different),
+        "a fallback snapshot whose content differs must still be told apart"
+    );
+
+    for handle in handles {
+        handle.abort();
+    }
+}

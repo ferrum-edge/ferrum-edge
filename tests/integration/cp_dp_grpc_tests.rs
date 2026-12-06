@@ -5955,6 +5955,41 @@ async fn dp_refuses_stale_delta_after_equivalent_older_failover_snapshot_takes_t
     client_handle.abort();
 }
 
+/// What the DP logs when it fences a stale cross-source FULL_SNAPSHOT.
+const STALE_SNAPSHOT_FENCED_LOG: &str =
+    "Refusing stale cross-source FULL_SNAPSHOT and terminating this ConfigSync stream";
+
+/// The DP task's own tracing output, so a failover test can prove which
+/// ConfigSync decision the DP made instead of inferring it from reconnects.
+#[derive(Clone, Default)]
+struct DpTaskLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for DpTaskLogs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl DpTaskLogs {
+    fn contents(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+
+    fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
+        let writer = self.clone();
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish()
+    }
+}
+
 /// A DP whose first snapshot was empty, built up by a primary-CP delta, and
 /// now attached to a fallback CP — the issue #7571 failover shape.
 struct EmptyFirstSnapshotFailover {
@@ -5964,6 +5999,8 @@ struct EmptyFirstSnapshotFailover {
     fallback_url: String,
     /// `last_config_received_at` once the primary's delta was accepted.
     accepted_before_failover: Option<UtcTimestamp>,
+    /// Everything the DP task logged.
+    dp_logs: DpTaskLogs,
     client_handle: tokio::task::JoinHandle<()>,
     _fallback_handle: tokio::task::JoinHandle<()>,
 }
@@ -5999,22 +6036,27 @@ async fn fail_over_after_empty_first_snapshot(
     let ps = proxy_state.clone();
     let cs = connection_state.clone();
     let urls = vec![primary_url.clone(), fallback_url.clone()];
-    let client_handle = tokio::spawn(async move {
-        dp_client::start_dp_client_with_shutdown_and_startup_ready(
-            urls,
-            test_secret(),
-            ps,
-            None,
-            None,
-            None,
-            None,
-            "ferrum".to_string(),
-            0,
-            Some(cs),
-            None,
-        )
-        .await;
-    });
+    crate::diagnostic_test_interest::ensure_interest_floor();
+    let dp_logs = DpTaskLogs::default();
+    let client_handle = tokio::spawn(tracing::instrument::WithSubscriber::with_subscriber(
+        async move {
+            dp_client::start_dp_client_with_shutdown_and_startup_ready(
+                urls,
+                test_secret(),
+                ps,
+                None,
+                None,
+                None,
+                None,
+                "ferrum".to_string(),
+                0,
+                Some(cs),
+                None,
+            )
+            .await;
+        },
+        dp_logs.subscriber(),
+    ));
 
     assert!(
         wait_for_new_accepted_config(&connection_state, None).await,
@@ -6058,6 +6100,7 @@ async fn fail_over_after_empty_first_snapshot(
         primary_url,
         fallback_url,
         accepted_before_failover,
+        dp_logs,
         client_handle,
         _fallback_handle: fallback_handle,
     }
@@ -6096,6 +6139,11 @@ async fn dp_with_empty_first_snapshot_fails_over_to_current_fallback_that_polled
     );
     assert_eq!(run.connection_state.load().cp_url, run.fallback_url);
     assert!(
+        !run.dp_logs.contents().contains(STALE_SNAPSHOT_FENCED_LOG),
+        "the current fallback's snapshot must not be fenced\n  DP log:\n{}",
+        run.dp_logs.contents()
+    );
+    assert!(
         run.proxy_state
             .config
             .load()
@@ -6131,12 +6179,24 @@ async fn dp_with_empty_first_snapshot_still_refuses_a_stale_fallback() {
     )
     .await;
 
-    // The fallback fixture is the same CP server, secret and namespace that
-    // the companion test above proves will subscribe the DP and deliver its
-    // snapshot; only the content differs here. A DP that refused the stale
-    // snapshot terminates that stream and cycles back to the (severed)
-    // primary. One that merely skipped the frame would stay attached to the
-    // fallback forever, so require the DP to leave it.
+    // Positive evidence that this fixture delivered its snapshot and the DP
+    // fenced it: the primary is severed, so the only CP that can hand the DP a
+    // FULL_SNAPSHOT from here on is the stale fallback, and the DP logs the
+    // refusal it makes before it ends that stream.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !run.dp_logs.contents().contains(STALE_SNAPSHOT_FENCED_LOG)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        run.dp_logs.contents().contains(STALE_SNAPSHOT_FENCED_LOG),
+        "the DP must receive the stale fallback snapshot and fence it\n  DP log:\n{}",
+        run.dp_logs.contents()
+    );
+    // A DP that refused the stale snapshot ends that stream and cycles back to
+    // the (severed) primary. One that merely skipped the frame would stay
+    // attached to the fallback, so require the DP to leave it.
     assert!(
         wait_for_cp_url(
             &run.connection_state,

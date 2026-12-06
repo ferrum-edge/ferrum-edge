@@ -1138,21 +1138,29 @@ fn inject_gateway_workload_metrics_if_svid(
         return;
     }
 
-    if let Some(existing) = config.plugin_configs.iter_mut().find(|plugin| {
+    if let Some(existing_idx) = config.plugin_configs.iter().position(|plugin| {
         plugin.namespace == namespace && plugin.id == GATEWAY_WORKLOAD_METRICS_PLUGIN_ID
     }) {
         // The managed ID is validation-safe and can therefore collide with an
         // operator-owned plugin. Never change the type (and potentially the
         // security role) of such a plugin merely because its ID collides.
-        if existing.plugin_name != WORKLOAD_METRICS_PLUGIN_NAME {
+        if config.plugin_configs[existing_idx].plugin_name != WORKLOAD_METRICS_PLUGIN_NAME {
             warn!(
                 namespace,
                 plugin_id = GATEWAY_WORKLOAD_METRICS_PLUGIN_ID,
-                plugin_name = %existing.plugin_name,
+                plugin_name = %config.plugin_configs[existing_idx].plugin_name,
                 "Gateway workload metrics injection skipped due to an operator plugin ID collision"
             );
             return;
         }
+        // Keep the gateway-managed entry last, exactly where a fresh injection
+        // appends it. A delta merged onto an already-injected document appends
+        // CP plugins after it, while a full snapshot of the same CP state gets
+        // it appended after them; without this move the two documents differ
+        // only in array position, and the ConfigSync freshness check fences an
+        // equivalent fallback CP snapshot (#7571). Plugin chains are assembled
+        // in canonical id order, so the position has no runtime effect.
+        let mut existing = config.plugin_configs.remove(existing_idx);
         existing.plugin_name = WORKLOAD_METRICS_PLUGIN_NAME.to_string();
         existing.namespace = namespace.to_string();
         existing.scope = PluginScope::Global;
@@ -1164,6 +1172,7 @@ fn inject_gateway_workload_metrics_if_svid(
         existing.config = serde_json::json!({
             "workload_spiffe_id": spiffe_id,
         });
+        config.plugin_configs.push(existing);
         return;
     }
 
@@ -15123,11 +15132,14 @@ impl ProxyState {
         // no resources (issue #3727).
         //
         // Only a candidate that differs from the live request epoch in document
-        // metadata alone takes this path. Anything request-visible (a mesh
-        // block, gateway-managed plugins, Gateway listener or TLS fields) goes
-        // through the ordinary staging below, which publishes a new epoch when
-        // the request view changes instead of storing a document the epoch
-        // does not serve.
+        // metadata alone takes this path. Any other difference goes through
+        // the ordinary staging below, whose no-resource-delta check publishes
+        // a new epoch for the request-visible changes it tracks (the mesh
+        // block, gateway trust, listener-class / DestinationRule projections,
+        // node-local MMDB files) and otherwise stores the document exactly as
+        // it does for a non-empty config. Changes the epoch does not carry,
+        // such as frontend TLS certificate sources, are committed by their own
+        // paths (the DP's listener TLS commit), not by this function.
         if old_is_empty
             && new_is_empty
             && config_differs_only_in_document_metadata(
