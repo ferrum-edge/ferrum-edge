@@ -451,6 +451,10 @@ auth_flow::impl_auth_plugin!(
         }
     }
 
+    fn has_query_credential_locations(&self) -> bool {
+        matches!(self.token_lookup, TokenLookup::Query(_))
+    }
+
     fn repeated_query_credential_rejection(
         &self,
         ctx: &crate::plugins::RequestContext,

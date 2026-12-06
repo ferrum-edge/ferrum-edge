@@ -8361,6 +8361,7 @@ impl RequestContext {
     }
 
     /// How many scans are recorded (test support).
+    #[cfg(feature = "test-support")]
     pub(crate) fn recorded_query_credential_scan_count(&self) -> usize {
         self.query_credential_scans.scans.len()
     }
@@ -12549,6 +12550,14 @@ pub trait Plugin: Any + Send + Sync {
     /// auth plugin before multi-auth can stop at the first success, allowing
     /// later authorization plugins to omit every possible query credential.
     fn mark_query_credentials_for_redaction(&self, _ctx: &mut RequestContext) {}
+
+    /// Whether this plugin's configuration reads a credential from a query
+    /// parameter. The authentication dispatcher records a built-in plugin's
+    /// discovery scans for reuse only when this is `true`, so a header- or
+    /// certificate-only plugin costs nothing extra on a request with a query.
+    fn has_query_credential_locations(&self) -> bool {
+        false
+    }
 
     /// This plugin's rejection when one of its configured query credential
     /// names occurs in more than one `&`-separated pair of the request's raw

@@ -372,6 +372,12 @@ auth_flow::impl_auth_plugin!(
         }
     }
 
+    fn has_query_credential_locations(&self) -> bool {
+        self.locations
+            .iter()
+            .any(|location| matches!(location, KeyLocation::Query { .. }))
+    }
+
     fn repeated_query_credential_rejection(
         &self,
         ctx: &crate::plugins::RequestContext,

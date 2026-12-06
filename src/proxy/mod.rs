@@ -36899,15 +36899,18 @@ async fn run_authentication_phase_with_scan_memo(
     // Without a query there is nothing to scan, record, or refuse.
     let has_query = ctx.raw_query_string().is_some();
     for auth_plugin in auth_plugins {
-        if has_query {
-            ctx.set_query_credential_scan_recording(
-                crate::plugins::is_builtin_plugin(auth_plugin.as_ref()).then_some(auth_plugin),
-            );
+        // Only a built-in plugin with a configured query location records,
+        // and only then is its reference taken for the entries to hold.
+        let records = has_query
+            && auth_plugin.has_query_credential_locations()
+            && crate::plugins::is_builtin_plugin(auth_plugin.as_ref());
+        if records {
+            ctx.set_query_credential_scan_recording(Some(auth_plugin));
         }
         auth_plugin.mark_query_credentials_for_redaction(ctx);
-    }
-    if has_query {
-        ctx.set_query_credential_scan_recording(None);
+        if records {
+            ctx.set_query_credential_scan_recording(None);
+        }
     }
     let applicable_auth_plugin_count = auth_plugins
         .iter()

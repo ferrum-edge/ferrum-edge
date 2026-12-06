@@ -1504,24 +1504,47 @@ fn query_locations_alias_check_spans_every_configured_query_location() {
     ));
 }
 
-/// The scans discovery records answer like the raw helpers, are reused by
-/// later reads, and are cleared when the raw query is replaced. Reads without
-/// a recorded scan (including on a clone) compute it fresh.
+fn query_key_auth(name: &str) -> std::sync::Arc<dyn ferrum_edge::plugins::Plugin> {
+    std::sync::Arc::new(
+        ferrum_edge::plugins::key_auth::KeyAuth::new(
+            &json!({"key_location": format!("query:{name}")}),
+        )
+        .expect("valid query key auth config"),
+    )
+}
+
+fn recorded_scans(ctx: &RequestContext) -> usize {
+    ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(ctx)
+}
+
+/// The scans built-in discovery records answer like the raw helpers, are
+/// reused by later reads, and are cleared when the raw query is replaced.
+/// Reads without a recorded scan (including on a clone) compute it fresh, and
+/// a header-only built-in records nothing.
 #[test]
 fn request_query_credential_scans_follow_the_current_raw_query() {
-    let note = ferrum_edge::_test_support::note_query_credential_ambiguity_for_test;
-    let mut ctx = RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/r".to_string());
-    let owner: std::sync::Arc<dyn ferrum_edge::plugins::Plugin> = std::sync::Arc::new(
-        ferrum_edge::plugins::key_auth::KeyAuth::new(&serde_json::json!({})).unwrap(),
+    let discover = ferrum_edge::_test_support::run_query_credential_discovery_for_test;
+    let api_key = query_key_auth("api_key");
+    let keep = query_key_auth("keep");
+    let header_only: std::sync::Arc<dyn ferrum_edge::plugins::Plugin> = std::sync::Arc::new(
+        ferrum_edge::plugins::key_auth::KeyAuth::new(&json!({})).expect("valid key auth config"),
     );
-    let note = |ctx: &mut RequestContext, name: &str| note(ctx, &owner, name);
-    assert!(!note(&mut ctx, "api_key"));
+    let mut ctx = RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/r".to_string());
+    discover(&mut ctx, &api_key);
+    assert_eq!(recorded_scans(&ctx), 0, "no query, nothing to scan");
     assert!(!ctx.query_credential_is_ambiguous("api_key"));
     ctx.set_raw_query_string("api_key=a&keep=1&api%5Fkey=b".to_string());
     // Unrecorded reads scan fresh.
     assert!(ctx.query_credential_is_repeated("api_key"));
-    assert!(note(&mut ctx, "api_key"));
-    assert!(!note(&mut ctx, "keep"));
+    discover(&mut ctx, &header_only);
+    assert_eq!(
+        recorded_scans(&ctx),
+        0,
+        "a header-only built-in records nothing"
+    );
+    discover(&mut ctx, &api_key);
+    discover(&mut ctx, &keep);
+    assert_eq!(recorded_scans(&ctx), 2);
     for _ in 0..2 {
         assert!(ctx.query_credential_is_repeated("api_key"));
         assert!(ctx.query_credential_is_ambiguous("api_key"));
@@ -1529,28 +1552,27 @@ fn request_query_credential_scans_follow_the_current_raw_query() {
     }
     let cloned = ctx.clone();
     assert_eq!(
-        ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(&cloned),
+        recorded_scans(&cloned),
         0,
         "a clone carries no recorded scan"
     );
     assert!(cloned.query_credential_is_repeated("api_key"));
     ctx.set_raw_query_string("api_key=a".to_string());
+    assert_eq!(recorded_scans(&ctx), 0);
     assert!(!ctx.query_credential_is_repeated("api_key"));
-    assert!(!note(&mut ctx, "api_key"));
+    discover(&mut ctx, &api_key);
+    assert!(!ctx.query_credential_is_ambiguous("api_key"));
     ctx.set_raw_query_string("carrier=;api_key=a".to_string());
     assert!(!ctx.query_credential_is_repeated("api_key"));
-    assert!(note(&mut ctx, "api_key"));
+    discover(&mut ctx, &api_key);
     assert!(ctx.query_credential_is_ambiguous("api_key"));
-    assert_eq!(
-        ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(&ctx),
-        1
-    );
+    assert_eq!(recorded_scans(&ctx), 1);
 }
 
 /// A scan is keyed by the address of the name it scanned, so a name whose
 /// storage changes text in place (same address and length) must never reuse
-/// the verdict recorded for its old text: not through the public discovery
-/// helper (it never records), and not on a clone made after a recording.
+/// a verdict recorded for its old text: the public discovery helper never
+/// records, and a clone made after a recording carries none.
 #[test]
 fn query_credential_scans_never_answer_for_changed_name_storage() {
     use ferrum_edge::plugins::utils::token_extract::{
@@ -1564,11 +1586,7 @@ fn query_credential_scans_never_answer_for_changed_name_storage() {
     // Caller-owned location through the public helper.
     let mut locations = vec![TokenLocation::QueryParam("tok".to_string())];
     mark_present_query_credential_locations(&mut ctx, &locations);
-    assert_eq!(
-        ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(&ctx),
-        0,
-        "the public helper records nothing"
-    );
+    assert_eq!(recorded_scans(&ctx), 0, "the public helper records nothing");
     let TokenLocation::QueryParam(name) = &mut locations[0] else {
         unreachable!()
     };
@@ -1580,17 +1598,15 @@ fn query_credential_scans_never_answer_for_changed_name_storage() {
         "xyz rides behind `;`"
     );
 
-    // A recorded scan, then a clone, then the name's storage changes.
-    let owner: std::sync::Arc<dyn ferrum_edge::plugins::Plugin> = std::sync::Arc::new(
-        ferrum_edge::plugins::key_auth::KeyAuth::new(&serde_json::json!({})).unwrap(),
+    // A built-in's recorded scan, then a clone.
+    ferrum_edge::_test_support::run_query_credential_discovery_for_test(
+        &mut ctx,
+        &query_key_auth("tok"),
     );
-    let mut owned = "tok".to_string();
-    assert!(
-        !ferrum_edge::_test_support::note_query_credential_ambiguity_for_test(
-            &mut ctx, &owner, &owned
-        )
-    );
+    assert_eq!(recorded_scans(&ctx), 1);
     let cloned = ctx.clone();
+    assert_eq!(recorded_scans(&cloned), 0);
+    let mut owned = "tok".to_string();
     owned.replace_range(.., "xyz");
     assert!(cloned.query_credential_is_ambiguous(&owned));
 }
