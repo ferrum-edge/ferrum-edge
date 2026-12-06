@@ -10517,6 +10517,78 @@ async fn a_refused_ai_reservation_reports_fractional_usage_rounded_up() {
     panic!("the window index rolled over during every attempt");
 }
 
+/// Issue #7568: a reservation above `i64::MAX` charges the Redis counter only
+/// `i64::MAX`. The refusal derives its admission-time usage by subtracting
+/// that charged amount, not the requested estimate, so the real usage already
+/// in the window is reported instead of collapsing to zero (which would
+/// advertise the whole limit as remaining).
+#[tokio::test]
+async fn a_refused_reservation_above_i64_max_reports_the_real_usage() {
+    use ferrum_edge::plugins::utils::rate_limit::{
+        AiRateLimitOp, AiTokenRateAlgorithm, RateLimitAlgorithm, two_window_ttl_seconds,
+    };
+
+    const PREVIOUS: i64 = 9_000_000_000_000_000_000;
+    // Above `i64::MAX`, below the weighted usage of any refused attempt below.
+    let limit: u64 = 9_300_000_000_000_000_000;
+    // f64 spacing near 1.8e19 is 2048; leave room for the product's rounding.
+    let tolerance: u64 = 8_192;
+    let server = spawn_keyspace_redis_server(KeyspaceServerOptions::default()).await;
+    let client = Arc::new(keyspace_client(server.port));
+    let window_seconds = 60;
+    let algorithm = AiTokenRateAlgorithm::new(limit, window_seconds);
+
+    for attempt in 0..3 {
+        // The previous window's share must stay large enough that the
+        // reservation is refused: start early in a window.
+        let progress = RedisRateLimitClient::window_progress(window_seconds);
+        if progress.elapsed_fraction > 0.9 {
+            let left = (1.0 - progress.elapsed_fraction) * window_seconds as f64;
+            tokio::time::sleep(Duration::from_secs_f64(left + 0.05)).await;
+        }
+        let key = format!("consumer:oversized-refusal-{attempt}");
+        let before = RedisRateLimitClient::window_progress(window_seconds);
+        let previous_key =
+            client.make_slot_key(&key, &[&before.index.saturating_sub(1).to_string()]);
+        let current_key = client.make_slot_key(&key, &[&before.index.to_string()]);
+        client
+            .incrby_with_expire(
+                &previous_key,
+                PREVIOUS,
+                two_window_ttl_seconds(window_seconds),
+            )
+            .await
+            .expect("seed the previous window");
+        let refused = algorithm
+            .check_redis(&client, &key, &AiRateLimitOp::Reserve { tokens: u64::MAX })
+            .await
+            .expect("the reservation reaches the fake keyspace");
+        let after = RedisRateLimitClient::window_progress(window_seconds);
+        if after.index != before.index {
+            continue;
+        }
+        assert!(!refused.allowed);
+        let usage = refused.usage.expect("usage is reported");
+        let lowest = (PREVIOUS as f64 * (1.0 - after.elapsed_fraction)).floor() as u64;
+        let highest = (PREVIOUS as f64 * (1.0 - before.elapsed_fraction)).ceil() as u64;
+        assert!(
+            usage + tolerance >= lowest && usage <= highest + tolerance,
+            "usage {usage} must be the previous window's weighted share \
+             ({lowest}..={highest}), not erased by the requested estimate"
+        );
+        assert_eq!(refused.remaining, Some(limit - usage));
+        assert!(refused.remaining < Some(limit));
+        assert_eq!(
+            server.counter(&current_key),
+            0,
+            "the refusal rolls back exactly what it charged"
+        );
+        let _ = server.shutdown.send(());
+        return;
+    }
+    panic!("the window index rolled over during every attempt");
+}
+
 /// Issue #7568: when the rollback of a refused centralized reservation cannot
 /// be confirmed, the reservation may still be charged. The refusal keeps its
 /// `429` semantics and admission-time usage but advertises no remaining

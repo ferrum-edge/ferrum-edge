@@ -1967,19 +1967,22 @@ pub(crate) fn weighted_window_count(previous: i64, current: i64, elapsed_fractio
 
 /// Whole-token usage and remaining capacity reported with a refused AI token
 /// reservation, given the weighted usage that already includes the refused
-/// `tokens`. The usage is the admission-time usage (without the refused
-/// reservation), so a refusal body that names the reservation never counts it
-/// twice. The weighted value is fractional; it is rounded UP so the
+/// reservation and `charged`, the amount the reservation actually added to the
+/// counter (the requested tokens saturated to `i64::MAX`, the most a Redis
+/// counter accepts). The usage is the admission-time usage (without the
+/// refused reservation), so a refusal body that names the reservation never
+/// counts it twice. Subtracting the charged amount rather than the requested
+/// estimate keeps a reservation above `i64::MAX` from erasing the real usage. The weighted value is fractional; it is rounded UP so the
 /// `remaining` derived from it never advertises a token the budget could not
 /// admit (issue #7568). When the rollback of the refused reservation was not
 /// confirmed it may still be charged, so no remaining capacity is advertised.
 fn refused_reservation_report(
     weighted_with_reservation: f64,
-    tokens: u64,
+    charged: u64,
     limit: u64,
     rolled_back: bool,
 ) -> (u64, u64) {
-    let usage = (weighted_with_reservation.max(0.0).ceil() as u64).saturating_sub(tokens);
+    let usage = (weighted_with_reservation.max(0.0).ceil() as u64).saturating_sub(charged);
     let remaining = if rolled_back {
         limit.saturating_sub(usage)
     } else {
@@ -1994,11 +1997,11 @@ fn refused_reservation_report(
 #[doc(hidden)]
 pub fn refused_reservation_report_for_test(
     weighted_with_reservation: f64,
-    tokens: u64,
+    charged: u64,
     limit: u64,
     rolled_back: bool,
 ) -> (u64, u64) {
-    refused_reservation_report(weighted_with_reservation, tokens, limit, rolled_back)
+    refused_reservation_report(weighted_with_reservation, charged, limit, rolled_back)
 }
 
 #[cfg(test)]
@@ -3709,9 +3712,15 @@ impl RateLimitAlgorithm for AiTokenRateAlgorithm {
                     // advertise a `remaining` the budget cannot actually
                     // admit (issue #7568). A rollback that was not confirmed
                     // may leave the reservation charged, so no capacity is
-                    // advertised.
-                    let (refused_usage, refused_remaining) =
-                        refused_reservation_report(weighted, tokens, limit, rolled_back);
+                    // advertised. The usage subtracts what the counter was
+                    // actually charged (`increment`, saturated to `i64::MAX`),
+                    // not the requested estimate the refusal body names.
+                    let (refused_usage, refused_remaining) = refused_reservation_report(
+                        weighted,
+                        increment.max(0) as u64,
+                        limit,
+                        rolled_back,
+                    );
                     return Ok(RateLimitOutcome::deny()
                         .with_limit(limit)
                         .with_window(self.window_seconds)
