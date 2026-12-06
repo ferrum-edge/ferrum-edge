@@ -26,7 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sent it and the SVID's `workload_metrics` identity is then applied again,
   and the ConfigSync freshness check compares those CP rows rather than
   the decorated list, so a config built from deltas matches a full snapshot
-  that carries the same plugin rows in the same order.
+  that carries the same plugin rows in the same order. A non-empty resource
+  delta delivered together with a gateway-trust update now advances the
+  freshness watermark like any other accepted delta.
 
 ## [1.0.1] - 2026-12-04
 

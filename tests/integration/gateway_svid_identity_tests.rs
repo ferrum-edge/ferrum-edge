@@ -464,6 +464,13 @@ async fn assert_delta_and_snapshot_paths_agree(
         applied.plugin_configs,
         fallback.plugin_configs,
     );
+    // With one SVID, equal source rows must also give equal decorated rows:
+    // that is what the request path serves.
+    assert_eq!(
+        serde_json::to_value(&applied.plugin_configs).unwrap(),
+        serde_json::to_value(&fallback.plugin_configs).unwrap(),
+        "the decorated plugin lists must match too"
+    );
     (state, handles.into_iter().collect())
 }
 

@@ -5990,6 +5990,51 @@ impl DpTaskLogs {
     }
 }
 
+/// Run the production DP reconnect loop over `urls` with its own tracing
+/// output captured.
+fn spawn_logged_dp(
+    urls: Vec<String>,
+    proxy_state: &ProxyState,
+    connection_state: &Arc<ArcSwap<DpCpConnectionState>>,
+) -> (tokio::task::JoinHandle<()>, DpTaskLogs) {
+    let ps = proxy_state.clone();
+    let cs = connection_state.clone();
+    crate::diagnostic_test_interest::ensure_interest_floor();
+    let dp_logs = DpTaskLogs::default();
+    let handle = tokio::spawn(tracing::instrument::WithSubscriber::with_subscriber(
+        async move {
+            dp_client::start_dp_client_with_shutdown_and_startup_ready(
+                urls,
+                test_secret(),
+                ps,
+                None,
+                None,
+                None,
+                None,
+                "ferrum".to_string(),
+                0,
+                Some(cs),
+                None,
+            )
+            .await;
+        },
+        dp_logs.subscriber(),
+    ));
+    (handle, dp_logs)
+}
+
+/// Wait until the DP task has logged `needle`.
+async fn wait_for_dp_log(logs: &DpTaskLogs, needle: &str, budget: Duration) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    while std::time::Instant::now() < deadline {
+        if logs.contents().contains(needle) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    logs.contents().contains(needle)
+}
+
 /// A DP whose first snapshot was empty, built up by a primary-CP delta, and
 /// now attached to a fallback CP — the issue #7571 failover shape.
 struct EmptyFirstSnapshotFailover {
@@ -6033,30 +6078,11 @@ async fn fail_over_after_empty_first_snapshot(
         DpCpConnectionState::new_disconnected(&primary_url),
     )));
 
-    let ps = proxy_state.clone();
-    let cs = connection_state.clone();
-    let urls = vec![primary_url.clone(), fallback_url.clone()];
-    crate::diagnostic_test_interest::ensure_interest_floor();
-    let dp_logs = DpTaskLogs::default();
-    let client_handle = tokio::spawn(tracing::instrument::WithSubscriber::with_subscriber(
-        async move {
-            dp_client::start_dp_client_with_shutdown_and_startup_ready(
-                urls,
-                test_secret(),
-                ps,
-                None,
-                None,
-                None,
-                None,
-                "ferrum".to_string(),
-                0,
-                Some(cs),
-                None,
-            )
-            .await;
-        },
-        dp_logs.subscriber(),
-    ));
+    let (client_handle, dp_logs) = spawn_logged_dp(
+        vec![primary_url.clone(), fallback_url.clone()],
+        &proxy_state,
+        &connection_state,
+    );
 
     assert!(
         wait_for_new_accepted_config(&connection_state, None).await,
@@ -6132,6 +6158,19 @@ async fn dp_with_empty_first_snapshot_fails_over_to_current_fallback_that_polled
         wait_for_new_accepted_config(&run.connection_state, run.accepted_before_failover).await,
         "a fallback CP whose complete payload matches the applied config must be \
          accepted even though it polled the last change before the primary did"
+    );
+    // Identify the fallback's snapshot directly: a re-broadcast primary delta
+    // accepted before the sever also advances `last_config_received_at`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while run.proxy_state.current_config().loaded_at != fallback_at
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        run.proxy_state.current_config().loaded_at,
+        fallback_at,
+        "the DP must have applied the fallback CP's own snapshot"
     );
     assert!(
         wait_for_connected(&run.connection_state, Duration::from_secs(10)).await,
@@ -6234,6 +6273,86 @@ async fn dp_with_empty_first_snapshot_still_refuses_a_stale_fallback() {
     );
 
     run.client_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resource_delta_carried_with_trust_still_advances_the_freshness_watermark() {
+    // A DELTA may carry a non-empty resource body together with an explicit
+    // gateway-trust update. Even when that body changes nothing the request
+    // path serves, it is accepted as the new delta base, so its stamp must
+    // advance the freshness watermark: an older snapshot from another CP,
+    // stamped between the base and that delta, must still be fenced.
+    let now = UtcTimestamp::now();
+    let base_at = now
+        .checked_sub(::time::SignedDuration::minutes(10))
+        .unwrap();
+    let fallback_at = now.checked_sub(::time::SignedDuration::minutes(2)).unwrap();
+    let delta_at = now.checked_sub(::time::SignedDuration::minutes(1)).unwrap();
+
+    let mut primary_base = create_test_config(1);
+    primary_base.loaded_at = base_at;
+    let row = primary_base.proxies[0].clone();
+    let mut primary = start_severable_test_cp_server(primary_base).await;
+    let mut stale_fallback = create_test_config(0);
+    stale_fallback.loaded_at = fallback_at;
+    let (fallback_addr, _fallback_tx, _fallback_handle) =
+        start_test_cp_server(stale_fallback).await;
+
+    let proxy_state = create_test_proxy_state();
+    let primary_url = primary.url();
+    let fallback_url = format!("http://127.0.0.1:{}", fallback_addr.port());
+    let connection_state = Arc::new(ArcSwap::new(Arc::new(
+        DpCpConnectionState::new_disconnected(&primary_url),
+    )));
+    let (client_handle, dp_logs) = spawn_logged_dp(
+        vec![primary_url, fallback_url],
+        &proxy_state,
+        &connection_state,
+    );
+    assert!(
+        wait_for_new_accepted_config(&connection_state, None).await,
+        "the DP must accept the primary's first snapshot"
+    );
+    let row_id = row.id.clone();
+
+    // Re-send the unchanged row with a trust replacement, stamped after the
+    // fallback's snapshot. Re-broadcast until the DP holds the trust: a frame
+    // sent between attempts is dropped by the broadcast channel.
+    let delta = add_proxy_delta_at(row, delta_at);
+    let trust = create_test_trust_bundles();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while proxy_state.gateway_trust_bundles.load().is_none() && std::time::Instant::now() < deadline
+    {
+        CpGrpcServer::broadcast_delta_with_trust_bundles(
+            &primary.update_tx,
+            &delta,
+            &delta_at.to_rfc3339(),
+            GatewayTrustPublication::Replace(&trust),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        proxy_state.gateway_trust_bundles.load().is_some(),
+        "the DP must apply the combined trust + resource delta"
+    );
+    assert_eq!(
+        proxy_state.config.load().loaded_at,
+        delta_at,
+        "the accepted resource body is stored as the new delta base"
+    );
+
+    primary.sever();
+    assert!(
+        wait_for_dp_log(&dp_logs, STALE_SNAPSHOT_FENCED_LOG, Duration::from_secs(30)).await,
+        "the fallback's older, different snapshot must be fenced\n  DP log:\n{}",
+        dp_logs.contents()
+    );
+    assert!(
+        wait_for_proxy_id(&proxy_state, &row_id, Duration::from_millis(100)).await,
+        "the fenced snapshot must not roll the applied route back"
+    );
+
+    client_handle.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

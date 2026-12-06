@@ -3731,3 +3731,59 @@ async fn accepted_empty_full_snapshot_records_loader_stripped_jwt_secrets() {
     );
     assert!(!live_has_jwt(&state, "alice"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_noop_never_stores_content_the_live_balancer_does_not_serve() {
+    // An upstream row can change a target while keeping its `updated_at`.
+    // ConfigDelta compares timestamps, so the incremental apply treats it as
+    // a no-op and does not rebuild the load balancer. The stored document (the
+    // delta base and the ConfigSync comparison input) must then keep matching
+    // what the request path serves instead of advancing past it.
+    let mut proxy = test_proxy("p1", "/p1");
+    proxy.upstream_id = Some("u1".to_string());
+    let upstream = test_upstream("u1", "127.0.0.1", 61420);
+    let state = proxy_state_with_config(GatewayConfig {
+        proxies: vec![proxy],
+        upstreams: vec![upstream.clone()],
+        ..GatewayConfig::default()
+    });
+
+    let mut moved = upstream;
+    moved.targets[0].port = 61421;
+    let outcome = state
+        .apply_incremental(IncrementalResult {
+            added_or_modified_proxies: vec![],
+            removed_proxy_ids: vec![],
+            added_or_modified_consumers: vec![],
+            removed_consumer_ids: vec![],
+            added_or_modified_plugin_configs: vec![],
+            removed_plugin_config_ids: vec![],
+            added_or_modified_upstreams: vec![moved],
+            removed_upstream_ids: vec![],
+            sequence_cursor: 0,
+            poll_timestamp: UtcTimestamp::now(),
+        })
+        .await;
+    assert!(outcome.accepted(), "{outcome:?}");
+
+    let stored_port = state.config.load().upstreams[0].targets[0].port;
+    let epoch_port = state.request_epoch.load().config().upstreams[0].targets[0].port;
+    let served_port = ferrum_edge::load_balancer::LoadBalancerCache::select_target_from(
+        &state.load_balancer_cache.load(),
+        &ferrum_edge::config::types::default_namespace(),
+        "u1",
+        "key",
+        None,
+    )
+    .expect("balancer for u1")
+    .target
+    .port;
+    assert_eq!(
+        stored_port, epoch_port,
+        "the stored document must match the request epoch ({outcome:?})"
+    );
+    assert_eq!(
+        stored_port, served_port,
+        "the stored document must match the live load balancer ({outcome:?})"
+    );
+}

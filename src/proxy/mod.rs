@@ -16086,15 +16086,22 @@ impl ProxyState {
                             || Self::mesh_route_table_inputs_changed(&current.config, new_config);
                     if plugin_cache.is_none() && !rebuild_routes {
                         // Nothing request-visible changed, but the accepted
-                        // delta is still the new base, exactly as on the
+                        // delta is still the new base, as on the
                         // `update_config` Unchanged path and under the same
-                        // publication lock (issue #7168). Its `loaded_at` and
-                        // any change that a local decoration hides from
-                        // ConfigDelta (a source plugin row behind the gateway
-                        // SVID's `workload_metrics` selection) must reach the
-                        // next delta and the ConfigSync freshness check
-                        // (issue #7571).
-                        self.config.store(Arc::clone(&staged_config));
+                        // publication lock (issue #7168): its `loaded_at` and
+                        // a source plugin row that the gateway SVID's
+                        // `workload_metrics` decoration hides from ConfigDelta
+                        // must reach the next delta and the ConfigSync
+                        // freshness check (issue #7571). Store it only when it
+                        // differs from the served document in metadata alone
+                        // (the source record is not serialized): a row change
+                        // ConfigDelta cannot see (same `updated_at`) is not
+                        // staged into the route table or load balancers here,
+                        // so storing it would make the stored document claim
+                        // content the request path does not serve.
+                        if config_differs_only_in_document_metadata(&current.config, new_config) {
+                            self.config.store(Arc::clone(&staged_config));
+                        }
                         return Ok(None);
                     }
                     route_changed.set(rebuild_routes);
