@@ -3734,6 +3734,15 @@ async fn accepted_empty_full_snapshot_records_loader_stripped_jwt_secrets() {
 
 /// Apply one upstream upsert as an incremental delta.
 async fn apply_upstream_upsert(state: &ProxyState, upstream: Upstream) -> ConfigApplyOutcome {
+    apply_upstream_upsert_at(state, upstream, UtcTimestamp::now()).await
+}
+
+/// Apply one upstream upsert as an incremental delta polled at `poll_timestamp`.
+async fn apply_upstream_upsert_at(
+    state: &ProxyState,
+    upstream: Upstream,
+    poll_timestamp: UtcTimestamp,
+) -> ConfigApplyOutcome {
     state
         .apply_incremental(IncrementalResult {
             added_or_modified_proxies: vec![],
@@ -3745,7 +3754,7 @@ async fn apply_upstream_upsert(state: &ProxyState, upstream: Upstream) -> Config
             added_or_modified_upstreams: vec![upstream],
             removed_upstream_ids: vec![],
             sequence_cursor: 0,
-            poll_timestamp: UtcTimestamp::now(),
+            poll_timestamp,
         })
         .await
 }
@@ -3860,7 +3869,7 @@ async fn incremental_noop_never_stores_an_admission_identity_the_epoch_lacks() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 async fn incremental_noop_never_overwrites_a_base_accepted_while_it_staged() {
     // A delta stages its candidate from the stored base before it takes the
     // publication lock. If another writer accepts a newer base in between,
@@ -3869,24 +3878,54 @@ async fn incremental_noop_never_overwrites_a_base_accepted_while_it_staged() {
     let upstream = test_upstream("u1", "127.0.0.1", 61424);
     let state = state_with_upstream_route(upstream.clone());
 
+    // Distinct fixed stamps, so the final assertions tell the delta's record
+    // apart from the concurrent writer's.
+    let delta_polled_at = UtcTimestamp::from_unix_timestamp(1_700_000_000).unwrap();
+    let concurrent_loaded_at = UtcTimestamp::from_unix_timestamp(1_700_000_100).unwrap();
+
     let publication_lock = Arc::clone(&state.gateway_trust_publication_lock);
     let guard = publication_lock.lock().unwrap();
+    // The delta clones the stored base by taking a strong reference to it
+    // (`load_full`) and holds that reference until it publishes. Store a base
+    // only this test and the swap hold (same content, under the lock, as any
+    // writer would) and wait for the delta's reference instead of a fixed
+    // delay, so the concurrent store below always lands after the delta
+    // captured the original base. Background tasks may still hold the
+    // previous allocation; they never see this one.
+    let original_base = Arc::new((*state.config.load_full()).clone());
+    state.config.store(Arc::clone(&original_base));
+    let wait_for_references = |expected: usize, what: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while Arc::strong_count(&original_base) != expected {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    wait_for_references(2, "only the swap and this test hold the original base");
+    // Run the delta on its own thread and runtime: it blocks its thread on
+    // the publication lock this test holds, which keeps that wait off the
+    // test runtime's workers.
     let applying = {
         let state = state.clone();
-        // Re-delivering the same row is a request-visible no-op.
-        tokio::spawn(async move { apply_upstream_upsert(&state, upstream).await })
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("delta runtime")
+                // Re-delivering the same row is a request-visible no-op.
+                .block_on(apply_upstream_upsert_at(&state, upstream, delta_polled_at))
+        })
     };
-    // Give the delta time to capture its base and block on the lock.
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let mut concurrent = (*state.config.load_full()).clone();
+    wait_for_references(3, "the delta never captured the stored base");
+    let mut concurrent = (*original_base).clone();
     concurrent.version = "concurrent-base".to_string();
     concurrent.known_namespaces = vec!["concurrent-ns".to_string()];
-    concurrent.loaded_at = UtcTimestamp::now();
-    let concurrent_loaded_at = concurrent.loaded_at;
+    concurrent.loaded_at = concurrent_loaded_at;
     state.config.store(Arc::new(concurrent));
+    drop(original_base);
     drop(guard);
 
-    let outcome = applying.await.expect("delta task");
+    let outcome = applying.join().expect("delta thread");
     assert!(outcome.accepted(), "{outcome:?}");
     let stored = state.config.load();
     assert_eq!(
