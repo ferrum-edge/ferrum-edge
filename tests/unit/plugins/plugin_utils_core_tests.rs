@@ -1511,6 +1511,7 @@ fn query_locations_alias_check_spans_every_configured_query_location() {
 fn request_query_credential_scans_follow_the_current_raw_query() {
     let note = ferrum_edge::_test_support::note_query_credential_ambiguity_for_test;
     let mut ctx = RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/r".to_string());
+    let phase = ferrum_edge::_test_support::begin_query_credential_scan_phase_for_test(&mut ctx);
     assert!(!note(&mut ctx, "api_key"));
     assert!(!ctx.query_credential_is_ambiguous("api_key"));
     ctx.set_raw_query_string("api_key=a&keep=1&api%5Fkey=b".to_string());
@@ -1536,6 +1537,18 @@ fn request_query_credential_scans_follow_the_current_raw_query() {
     ctx.set_raw_query_string("carrier=;api_key=a".to_string());
     assert!(!ctx.query_credential_is_repeated("api_key"));
     assert!(note(&mut ctx, "api_key"));
+    assert!(ctx.query_credential_is_ambiguous("api_key"));
+    assert_eq!(
+        ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(&ctx),
+        1
+    );
+    // Once the phase token is gone, no recorded scan is answered.
+    drop(phase);
+    assert_eq!(
+        ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(&ctx),
+        0
+    );
+    assert!(!note(&mut ctx, "keep"));
     assert!(ctx.query_credential_is_ambiguous("api_key"));
 }
 
@@ -1573,6 +1586,7 @@ fn query_credential_scans_never_answer_for_changed_name_storage() {
     );
 
     // A recorded scan, then a clone, then the name's storage changes.
+    let _phase = ferrum_edge::_test_support::begin_query_credential_scan_phase_for_test(&mut ctx);
     let mut owned = "tok".to_string();
     assert!(
         !ferrum_edge::_test_support::note_query_credential_ambiguity_for_test(&mut ctx, &owned)

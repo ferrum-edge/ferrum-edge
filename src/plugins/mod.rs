@@ -2498,18 +2498,34 @@ impl<T: Clone + Default> Clone for LazyShared<T> {
 /// discovery while [`crate::proxy::run_authentication_phase_with_envelope`]
 /// runs: their names are owned by plugin configs that the dispatcher's
 /// `auth_plugins` slice holds and that are not mutated through `&self`. The
-/// dispatcher clears the memo when it starts and before it returns, a clone
-/// starts empty, and a name nothing recorded (a custom plugin's, or any read
-/// outside the phase) is always scanned fresh.
+/// entries are only answered while that dispatcher call is alive: they are
+/// tied to a token the call owns (`phase`), so a cancelled phase (its future
+/// dropped at an await point) leaves nothing a later read can use. The
+/// dispatcher also clears the memo when it starts and before it returns, a
+/// clone starts empty, and a name nothing recorded (a custom plugin's, or any
+/// read outside the phase) is always scanned fresh.
 #[derive(Debug, Default)]
 pub(crate) struct QueryCredentialScans {
     recording: bool,
+    phase: std::sync::Weak<()>,
     scans: HashMap<(usize, usize), (bool, bool)>,
 }
 
 impl QueryCredentialScans {
     fn key(name: &str) -> (usize, usize) {
         (name.as_ptr() as usize, name.len())
+    }
+
+    /// Whether the dispatcher call that owns these entries is still running.
+    fn phase_is_live(&self) -> bool {
+        self.phase.strong_count() > 0
+    }
+
+    fn live_scan(&self, name: &str) -> Option<(bool, bool)> {
+        if self.scans.is_empty() || !self.phase_is_live() {
+            return None;
+        }
+        self.scans.get(&Self::key(name)).copied()
     }
 }
 
@@ -8280,12 +8296,8 @@ impl RequestContext {
         let Some(raw_query) = self.raw_query_string.as_deref() else {
             return (false, false);
         };
-        if let Some(scan) = self
-            .query_credential_scans
-            .scans
-            .get(&QueryCredentialScans::key(name))
-        {
-            return *scan;
+        if let Some(scan) = self.query_credential_scans.live_scan(name) {
+            return scan;
         }
         (
             utils::query::query_has_semicolon_credential_alias(Some(raw_query), name),
@@ -8303,13 +8315,15 @@ impl RequestContext {
         if self.raw_query_string.is_none() {
             return false;
         }
-        let (semicolon_alias, repeated) = if self.query_credential_scans.recording {
-            let key = QueryCredentialScans::key(name);
-            match self.query_credential_scans.scans.get(&key) {
-                Some(scan) => *scan,
+        let memo = &self.query_credential_scans;
+        let (semicolon_alias, repeated) = if memo.recording && memo.phase_is_live() {
+            match memo.live_scan(name) {
+                Some(scan) => scan,
                 None => {
                     let scan = self.query_credential_scan(name);
-                    self.query_credential_scans.scans.insert(key, scan);
+                    self.query_credential_scans
+                        .scans
+                        .insert(QueryCredentialScans::key(name), scan);
                     scan
                 }
             }
@@ -8319,11 +8333,21 @@ impl RequestContext {
         semicolon_alias || repeated
     }
 
-    /// Start (or restart) the authentication phase's scan memo: forget every
-    /// recorded scan and stop recording.
-    pub(crate) fn reset_query_credential_scans(&mut self) {
-        self.query_credential_scans.recording = false;
-        self.query_credential_scans.scans.clear();
+    /// Start the authentication phase's scan memo: forget every recorded
+    /// scan, stop recording, and tie later entries to `phase`, a token the
+    /// dispatcher call owns, so they are answered only while it runs.
+    pub(crate) fn begin_query_credential_scan_phase(&mut self, phase: &std::sync::Arc<()>) {
+        self.end_query_credential_scan_phase();
+        self.query_credential_scans.phase = std::sync::Arc::downgrade(phase);
+    }
+
+    /// End the authentication phase's scan memo: forget every recorded scan,
+    /// stop recording, and drop the phase token.
+    pub(crate) fn end_query_credential_scan_phase(&mut self) {
+        let memo = &mut self.query_credential_scans;
+        memo.recording = false;
+        memo.phase = std::sync::Weak::new();
+        memo.scans.clear();
     }
 
     /// Record discovery scans only while `recording` is set. The dispatcher
@@ -8334,9 +8358,14 @@ impl RequestContext {
         self.query_credential_scans.recording = recording;
     }
 
-    /// How many scans are recorded (test support).
+    /// How many recorded scans a read could still use (test support).
     pub(crate) fn recorded_query_credential_scan_count(&self) -> usize {
-        self.query_credential_scans.scans.len()
+        let memo = &self.query_credential_scans;
+        if memo.phase_is_live() {
+            memo.scans.len()
+        } else {
+            0
+        }
     }
 
     /// Whether the configured query credential `name` is ambiguous in the raw

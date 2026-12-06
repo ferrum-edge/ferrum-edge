@@ -1256,6 +1256,88 @@ async fn a_custom_name_changed_after_discovery_is_rescanned() {
     }
 }
 
+/// A custom authentication plugin that never completes, after reporting how
+/// many recorded query credential scans were live when it was called.
+struct PendingAuth {
+    live_scans_seen: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Plugin for PendingAuth {
+    fn name(&self) -> &str {
+        "pending_auth"
+    }
+
+    fn is_auth_plugin(&self) -> bool {
+        true
+    }
+
+    async fn authenticate(
+        &self,
+        ctx: &mut RequestContext,
+        _consumer_index: &ConsumerIndex,
+    ) -> PluginResult {
+        self.live_scans_seen.store(
+            ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(ctx),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+}
+
+/// Cancelling the authentication phase at an await point skips its own
+/// cleanup, but leaves no recorded scan a later read of the retained context
+/// can use: the entries are tied to a token the cancelled call owned.
+#[tokio::test]
+async fn a_cancelled_authentication_phase_leaves_no_usable_scan() {
+    let consumer_index = ConsumerIndex::new(&[create_test_consumer()]);
+    for mode in [
+        ferrum_edge::config::types::AuthMode::Single,
+        ferrum_edge::config::types::AuthMode::Multi,
+    ] {
+        let label = format!("{mode:?}");
+        let live_scans_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut ctx = context_with_raw_query("tok=x&keep=1");
+        {
+            let auth_plugins: Vec<std::sync::Arc<dyn Plugin>> = vec![
+                std::sync::Arc::new(PendingAuth {
+                    live_scans_seen: live_scans_seen.clone(),
+                }),
+                std::sync::Arc::new(
+                    KeyAuth::new(&json!({"key_location": "query:tok"}))
+                        .expect("valid query key auth config"),
+                ),
+            ];
+            let phase = ferrum_edge::proxy::run_authentication_phase(
+                mode,
+                &auth_plugins,
+                &mut ctx,
+                &consumer_index,
+            );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), phase)
+                    .await
+                    .is_err(),
+                "{label}: the phase is pending"
+            );
+        }
+        assert_eq!(
+            live_scans_seen.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{label}: key_auth's discovery scan was live during the phase"
+        );
+        assert_eq!(
+            ferrum_edge::_test_support::recorded_query_credential_scan_count_for_test(&ctx),
+            0,
+            "{label}: nothing is usable after cancellation"
+        );
+        ctx.set_raw_query_string("carrier=;tok=x".to_string());
+        let name = "tok".to_string();
+        assert!(ctx.query_credential_is_ambiguous(&name), "{label}");
+    }
+}
+
 /// A single occurrence among other parameters, or a different name that
 /// merely shares a prefix, still authenticates.
 #[tokio::test]

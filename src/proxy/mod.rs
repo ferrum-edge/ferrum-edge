@@ -36867,8 +36867,16 @@ pub async fn run_authentication_phase_with_envelope(
     uses_openai_auth_error_envelope: bool,
 ) -> Option<(u16, Bytes, HashMap<String, String>)> {
     // The query credential scan memo is keyed by the address of names that
-    // `auth_plugins` owns, so it lives only while this call borrows them.
-    ctx.reset_query_credential_scans();
+    // `auth_plugins` owns, so it is answered only while this call borrows
+    // them: its entries are tied to `phase`, which this future owns, so even
+    // a cancellation at an await point (which skips the reset below) leaves
+    // no entry a later read can use. Allocated only for a request with a
+    // query, the only case in which anything is recorded.
+    let phase = ctx.raw_query_string().is_some().then(|| Arc::new(()));
+    match &phase {
+        Some(phase) => ctx.begin_query_credential_scan_phase(phase),
+        None => ctx.end_query_credential_scan_phase(),
+    }
     let outcome = run_authentication_phase_with_scan_memo(
         auth_mode,
         auth_plugins,
@@ -36877,7 +36885,8 @@ pub async fn run_authentication_phase_with_envelope(
         uses_openai_auth_error_envelope,
     )
     .await;
-    ctx.reset_query_credential_scans();
+    ctx.end_query_credential_scan_phase();
+    drop(phase);
     outcome
 }
 

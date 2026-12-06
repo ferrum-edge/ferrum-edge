@@ -1514,9 +1514,20 @@ pub mod _test_support {
         .await
     }
 
+    /// Start an authentication-phase scan memo on `ctx`, as the dispatcher
+    /// does; recorded scans are answered only while the returned token lives.
+    pub fn begin_query_credential_scan_phase_for_test(
+        ctx: &mut crate::plugins::RequestContext,
+    ) -> std::sync::Arc<()> {
+        let phase = std::sync::Arc::new(());
+        ctx.begin_query_credential_scan_phase(&phase);
+        phase
+    }
+
     /// Record a query credential ambiguity scan as a built-in plugin's
     /// authentication-phase redaction discovery does (crate-private in
-    /// production). Leaves recording off afterwards.
+    /// production), inside a phase begun with
+    /// [`begin_query_credential_scan_phase_for_test`]. Leaves recording off.
     pub fn note_query_credential_ambiguity_for_test(
         ctx: &mut crate::plugins::RequestContext,
         name: &str,
@@ -1527,7 +1538,7 @@ pub mod _test_support {
         ambiguous
     }
 
-    /// How many query credential scans the context currently records.
+    /// How many recorded query credential scans a read could still use.
     pub fn recorded_query_credential_scan_count_for_test(
         ctx: &crate::plugins::RequestContext,
     ) -> usize {
