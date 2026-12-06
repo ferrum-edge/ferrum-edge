@@ -1100,6 +1100,15 @@ impl OperatingMode {
                         crate::secrets::EXTERNAL_SECRET_PLACEHOLDER
                     ));
                 }
+                // An unset mode is not a value to withhold, and the quoted
+                // empty string was redacted like one, so the bare-run
+                // diagnostic read `Invalid FERRUM_MODE <redacted scalar>`
+                // (issue #7575).
+                if other.is_empty() {
+                    return Err(format!(
+                        "FERRUM_MODE is not set; set FERRUM_MODE or pass --mode. Expected: {MODES}"
+                    ));
+                }
                 Err(format!("Invalid FERRUM_MODE {other:?}. Expected: {MODES}"))
             }
         }

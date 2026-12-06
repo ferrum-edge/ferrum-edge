@@ -7,7 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Sample `docker-compose.yml` profiles (#7573)**: every service now belongs to
+  a profile (`sqlite`, `postgres`, `mongodb`, `cp-dp`), so each documented
+  single-node command starts only its own stack and needs only the variables
+  its section of `docs/docker.md` exports. `POSTGRES_PASSWORD` and
+  `FERRUM_CP_DP_GRPC_JWT_SECRET` are no longer compose-time `:?` requirements;
+  the PostgreSQL container and the CP/DP gateways refuse to start without them
+  instead. **Operator action:** a bare `docker-compose up` no longer starts
+  `ferrum-sqlite` and `postgres`; run `docker-compose up ferrum-sqlite` (or pass
+  `--profile`). `--profile cp-dp up` no longer also starts `ferrum-sqlite`.
+
 ### Fixed
+
+- **DP failover to a current fallback CP no longer fails closed (#7571)**: A
+  data plane whose first ConfigSync snapshot was empty kept its startup
+  placeholder document (empty `version` and `known_namespaces`) as the base
+  for later deltas, because an accepted empty-to-empty snapshot was not
+  stored. Its applied config then never matched an equivalent FULL_SNAPSHOT
+  from another CP, so when the fallback CP had polled the shared database
+  before the primary (an older `loaded_at`) the DP refused it as stale, lost
+  CP authority and, once past `FERRUM_DP_CONFIG_MAX_STALE_SECONDS`, returned
+  503 while a current CP was up. An accepted empty snapshot is now stored as
+  the delta base. An older snapshot from a different CP whose content differs
+  from the applied config is still refused. A resource-free update
+  that changes only the mesh block now publishes a new request generation
+  instead of being dropped. On a DP
+  with a gateway SVID, deltas are now merged onto the plugin list as the CP
+  sent it and the SVID's `workload_metrics` identity is then applied again,
+  and the ConfigSync freshness check compares those CP rows rather than
+  the decorated list, so a config built from deltas matches a full snapshot
+  that carries the same plugin rows in the same order. A non-empty resource
+  delta delivered together with a gateway-trust update now advances the
+  freshness watermark like any other accepted delta.
+
+- **A refused data plane logs why** (#7575). When a CP answered a DP's
+  ConfigSync connect or `Subscribe` with a gRPC status (other than the
+  build-mismatch and capacity refusals, which have their own log lines), the
+  DP logged `code: <redacted scalar>, message: <redacted scalar>` or a garbled
+  fragment: tonic's status text quotes the code's description, which
+  diagnostic redaction withheld. The DP now logs
+  `code: <gRPC code name>, reason: <reason>`, where the reason is the CP's
+  message when the DP recognises it as one of the CP's fixed, value-free
+  refusals (for example
+  `Invalid token: authentication failed`), a fixed sentence for refusals that
+  name values (an unserved namespace, a non-matching `ns` claim), and
+  otherwise a class summary with the CP's message withheld. A run with no mode now reports `FERRUM_MODE is not set` instead of
+  `Invalid FERRUM_MODE <redacted scalar>`, matching the README troubleshooting
+  table. The CP namespace-tenancy guide now says the startup log prints the
+  scope's shape and count, not the namespace names.
+
 - **Admin allowlist guidance no longer leaves Docker containers unhealthy**
   (#7576). README and `docs/docker.md` told Docker users to expose admin with
   `FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0` and `FERRUM_ADMIN_ALLOWED_CIDRS` but did

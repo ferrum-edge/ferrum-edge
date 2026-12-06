@@ -3928,6 +3928,15 @@ pub struct GatewayConfig {
     #[doc(hidden)]
     #[serde(skip)]
     pub validated_country_mmdb_generation: Option<u64>,
+    /// Process-local record of `plugin_configs` exactly as the source
+    /// delivered them, before a DP-local decoration (the gateway SVID's
+    /// managed `workload_metrics` injection) changed the list. Incremental
+    /// applies merge a delta onto this list and decorate again, so a
+    /// delta-built document matches a full snapshot of the same source state
+    /// (issue #7571). `None` when nothing was decorated. Never on the wire.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub plugin_configs_before_local_injection: Option<Arc<Vec<PluginConfig>>>,
 }
 
 /// Whether a Kubernetes config source claims authority over mesh state, and —
