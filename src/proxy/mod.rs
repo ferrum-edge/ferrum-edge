@@ -36866,17 +36866,10 @@ pub async fn run_authentication_phase_with_envelope(
     consumer_index: &ConsumerIndex,
     uses_openai_auth_error_envelope: bool,
 ) -> Option<(u16, Bytes, HashMap<String, String>)> {
-    // The query credential scan memo is keyed by the address of names that
-    // `auth_plugins` owns, so it is answered only while this call borrows
-    // them: its entries are tied to `phase`, which this future owns, so even
-    // a cancellation at an await point (which skips the reset below) leaves
-    // no entry a later read can use. Allocated only for a request with a
-    // query, the only case in which anything is recorded.
-    let phase = ctx.raw_query_string().is_some().then(|| Arc::new(()));
-    match &phase {
-        Some(phase) => ctx.begin_query_credential_scan_phase(phase),
-        None => ctx.end_query_credential_scan_phase(),
-    }
+    // The query credential scan memo only saves rescans within this phase;
+    // every entry pins the plugin owning its name, so a cancellation that
+    // skips the clear below leaves only sound entries.
+    ctx.clear_query_credential_scans();
     let outcome = run_authentication_phase_with_scan_memo(
         auth_mode,
         auth_plugins,
@@ -36885,8 +36878,7 @@ pub async fn run_authentication_phase_with_envelope(
         uses_openai_auth_error_envelope,
     )
     .await;
-    ctx.end_query_credential_scan_phase();
-    drop(phase);
+    ctx.clear_query_credential_scans();
     outcome
 }
 
@@ -36904,13 +36896,19 @@ async fn run_authentication_phase_with_scan_memo(
     // discovery also records its scans of its own configured names, which the
     // repeated-credential check and extraction below reuse; a custom plugin's
     // discovery records nothing, since its names may be temporary.
+    // Without a query there is nothing to scan, record, or refuse.
+    let has_query = ctx.raw_query_string().is_some();
     for auth_plugin in auth_plugins {
-        ctx.set_query_credential_scan_recording(crate::plugins::is_builtin_plugin(
-            auth_plugin.as_ref(),
-        ));
+        if has_query {
+            ctx.set_query_credential_scan_recording(
+                crate::plugins::is_builtin_plugin(auth_plugin.as_ref()).then_some(auth_plugin),
+            );
+        }
         auth_plugin.mark_query_credentials_for_redaction(ctx);
     }
-    ctx.set_query_credential_scan_recording(false);
+    if has_query {
+        ctx.set_query_credential_scan_recording(None);
+    }
     let applicable_auth_plugin_count = auth_plugins
         .iter()
         .filter(|plugin| plugin.authentication_applies(ctx))
@@ -36926,7 +36924,8 @@ async fn run_authentication_phase_with_scan_memo(
     // challenge is left out, since its scheme does not apply here. (A `;` sub-pair alias
     // keeps its established contract: refused by its own plugin, hidden when
     // another mechanism wins.)
-    for auth_plugin in auth_plugins {
+    let repeat_checked_plugins: &[Arc<dyn Plugin>] = if has_query { auth_plugins } else { &[] };
+    for auth_plugin in repeat_checked_plugins {
         let Some(rejection) = auth_plugin.repeated_query_credential_rejection(ctx) else {
             continue;
         };

@@ -2491,24 +2491,31 @@ impl<T: Clone + Default> Clone for LazyShared<T> {
 
 /// The authentication phase's memo of query credential ambiguity scans,
 /// keyed by the address and length of the configured name scanned (no copy
-/// of the name), valued `(semicolon_alias, repeated)`.
+/// of the name).
 ///
 /// An address identifies its text only while the storage is alive and
 /// unchanged, so entries are recorded only by built-in plugins' redaction
 /// discovery while [`crate::proxy::run_authentication_phase_with_envelope`]
-/// runs: their names are owned by plugin configs that the dispatcher's
-/// `auth_plugins` slice holds and that are not mutated through `&self`. The
-/// entries are only answered while that dispatcher call is alive: they are
-/// tied to a token the call owns (`phase`), so a cancelled phase (its future
-/// dropped at an await point) leaves nothing a later read can use. The
-/// dispatcher also clears the memo when it starts and before it returns, a
-/// clone starts empty, and a name nothing recorded (a custom plugin's, or any
-/// read outside the phase) is always scanned fresh.
-#[derive(Debug, Default)]
+/// iterates them, for names owned by that plugin's own config (immutable
+/// through `&self`), and each entry holds a reference to that plugin. The
+/// name's storage therefore outlives the entry whatever happens to the
+/// dispatcher call or the caller's plugin list (a cancelled phase, a
+/// retained context), so a key can never match different text. The
+/// dispatcher clears the memo when it starts and before it returns, a clone
+/// starts empty, and a name nothing recorded (a custom plugin's, or any read
+/// outside the phase) is always scanned fresh.
+#[derive(Default)]
 pub(crate) struct QueryCredentialScans {
-    recording: bool,
-    phase: std::sync::Weak<()>,
-    scans: HashMap<(usize, usize), (bool, bool)>,
+    /// The built-in plugin whose discovery is running, while recording.
+    recording: Option<Arc<dyn Plugin>>,
+    scans: HashMap<(usize, usize), QueryCredentialScan>,
+}
+
+/// One recorded scan and the plugin that owns the scanned name.
+struct QueryCredentialScan {
+    semicolon_alias: bool,
+    repeated: bool,
+    _owner: Arc<dyn Plugin>,
 }
 
 impl QueryCredentialScans {
@@ -2516,24 +2523,30 @@ impl QueryCredentialScans {
         (name.as_ptr() as usize, name.len())
     }
 
-    /// Whether the dispatcher call that owns these entries is still running.
-    fn phase_is_live(&self) -> bool {
-        self.phase.strong_count() > 0
-    }
-
-    fn live_scan(&self, name: &str) -> Option<(bool, bool)> {
-        if self.scans.is_empty() || !self.phase_is_live() {
+    fn scan(&self, name: &str) -> Option<(bool, bool)> {
+        if self.scans.is_empty() {
             return None;
         }
-        self.scans.get(&Self::key(name)).copied()
+        self.scans
+            .get(&Self::key(name))
+            .map(|scan| (scan.semicolon_alias, scan.repeated))
     }
 }
 
 impl Clone for QueryCredentialScans {
-    /// A clone may outlive the plugins whose names keyed the entries, so it
-    /// starts empty and not recording.
+    /// Starts empty and not recording: reads on a clone rescan.
     fn clone(&self) -> Self {
         Self::default()
+    }
+}
+
+impl std::fmt::Debug for QueryCredentialScans {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("QueryCredentialScans")
+            .field("recording", &self.recording.is_some())
+            .field("scans", &self.scans.len())
+            .finish()
     }
 }
 
@@ -8296,7 +8309,7 @@ impl RequestContext {
         let Some(raw_query) = self.raw_query_string.as_deref() else {
             return (false, false);
         };
-        if let Some(scan) = self.query_credential_scans.live_scan(name) {
+        if let Some(scan) = self.query_credential_scans.scan(name) {
             return scan;
         }
         (
@@ -8315,57 +8328,41 @@ impl RequestContext {
         if self.raw_query_string.is_none() {
             return false;
         }
-        let memo = &self.query_credential_scans;
-        let (semicolon_alias, repeated) = if memo.recording && memo.phase_is_live() {
-            match memo.live_scan(name) {
-                Some(scan) => scan,
-                None => {
-                    let scan = self.query_credential_scan(name);
-                    self.query_credential_scans
-                        .scans
-                        .insert(QueryCredentialScans::key(name), scan);
-                    scan
-                }
-            }
-        } else {
-            self.query_credential_scan(name)
-        };
+        if let Some((semicolon_alias, repeated)) = self.query_credential_scans.scan(name) {
+            return semicolon_alias || repeated;
+        }
+        let (semicolon_alias, repeated) = self.query_credential_scan(name);
+        if let Some(owner) = &self.query_credential_scans.recording {
+            let scan = QueryCredentialScan {
+                semicolon_alias,
+                repeated,
+                _owner: Arc::clone(owner),
+            };
+            self.query_credential_scans
+                .scans
+                .insert(QueryCredentialScans::key(name), scan);
+        }
         semicolon_alias || repeated
     }
 
-    /// Start the authentication phase's scan memo: forget every recorded
-    /// scan, stop recording, and tie later entries to `phase`, a token the
-    /// dispatcher call owns, so they are answered only while it runs.
-    pub(crate) fn begin_query_credential_scan_phase(&mut self, phase: &std::sync::Arc<()>) {
-        self.end_query_credential_scan_phase();
-        self.query_credential_scans.phase = std::sync::Arc::downgrade(phase);
-    }
-
-    /// End the authentication phase's scan memo: forget every recorded scan,
-    /// stop recording, and drop the phase token.
-    pub(crate) fn end_query_credential_scan_phase(&mut self) {
+    /// Forget every recorded scan and stop recording.
+    pub(crate) fn clear_query_credential_scans(&mut self) {
         let memo = &mut self.query_credential_scans;
-        memo.recording = false;
-        memo.phase = std::sync::Weak::new();
+        memo.recording = None;
         memo.scans.clear();
     }
 
-    /// Record discovery scans only while `recording` is set. The dispatcher
-    /// sets it around a BUILT-IN plugin's redaction discovery only, whose
-    /// configured names live in the plugin config the dispatcher's
-    /// `auth_plugins` slice holds for the whole phase.
-    pub(crate) fn set_query_credential_scan_recording(&mut self, recording: bool) {
-        self.query_credential_scans.recording = recording;
+    /// Record discovery scans only while `owner` is set: the dispatcher sets
+    /// it to the BUILT-IN plugin whose redaction discovery it is running, so
+    /// each recorded name is owned by that plugin's config, which the entry
+    /// keeps alive.
+    pub(crate) fn set_query_credential_scan_recording(&mut self, owner: Option<&Arc<dyn Plugin>>) {
+        self.query_credential_scans.recording = owner.cloned();
     }
 
-    /// How many recorded scans a read could still use (test support).
+    /// How many scans are recorded (test support).
     pub(crate) fn recorded_query_credential_scan_count(&self) -> usize {
-        let memo = &self.query_credential_scans;
-        if memo.phase_is_live() {
-            memo.scans.len()
-        } else {
-            0
-        }
+        self.query_credential_scans.scans.len()
     }
 
     /// Whether the configured query credential `name` is ambiguous in the raw
