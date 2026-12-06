@@ -169,6 +169,9 @@ pub fn retain_namespace(
         // tenant data. Preserve it across namespace projection so rejection
         // cleanup can still release this exact candidate's handoff.
         validated_country_mmdb_generation,
+        // A DP-local injection record describes the unfiltered plugin list,
+        // so it cannot survive a namespace projection.
+        plugin_configs_before_local_injection: _,
     } = config;
 
     let pre_filter_resources = proxies.len()
@@ -244,6 +247,7 @@ pub fn retain_namespace(
         node_waypoint_udp_destination_routes,
         k8s_mesh_overlay,
         validated_country_mmdb_generation,
+        plugin_configs_before_local_injection: None,
     };
 
     // Ownership is the owning Gateway's namespace, never the Secret's; this

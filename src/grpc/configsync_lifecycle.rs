@@ -221,14 +221,22 @@ pub fn monotonic_watermark(prior: Option<UtcTimestamp>, committed: UtcTimestamp)
 /// Object keys are canonicalized recursively so map insertion order cannot
 /// create a false mismatch; array order remains significant.
 ///
+/// Plugins are compared as the source delivered them: when a document carries
+/// `plugin_configs_before_local_injection` (a DP with a gateway SVID), that
+/// recorded list stands in for the locally decorated `plugin_configs`. The
+/// decoration is a function of those rows and the node's own SVID, and the
+/// recorded rows are what later deltas are merged onto, so two documents with
+/// the same source rows are equivalent and two whose source rows differ are
+/// not, even when the decoration hides the difference (issue #7571).
+///
 /// This compares only `GatewayConfig` JSON. CP full snapshots deliver gateway
 /// trust bundles exclusively through `ConfigUpdate.trust_bundles_json`, so
 /// older-cross-source identical-fallback decisions must use
 /// [`authoritative_snapshot_payload_matches`] instead.
 pub fn gateway_config_content_matches(current: &GatewayConfig, incoming: &GatewayConfig) -> bool {
-    let (Ok(mut current), Ok(mut incoming)) = (
-        serde_json::to_value(current),
-        serde_json::to_value(incoming),
+    let (Some(mut current), Some(mut incoming)) = (
+        source_content_value(current),
+        source_content_value(incoming),
     ) else {
         return false;
     };
@@ -241,6 +249,19 @@ pub fn gateway_config_content_matches(current: &GatewayConfig, incoming: &Gatewa
     current_object.remove("loaded_at");
     incoming_object.remove("loaded_at");
     canonical_json_value(current) == canonical_json_value(incoming)
+}
+
+/// Serialized `config` with any recorded pre-decoration plugin list in place
+/// of the decorated one. `None` when serialization fails.
+fn source_content_value(config: &GatewayConfig) -> Option<Value> {
+    let mut value = serde_json::to_value(config).ok()?;
+    if let Some(source_plugin_configs) = config.plugin_configs_before_local_injection.as_deref() {
+        let source_plugin_configs = serde_json::to_value(source_plugin_configs).ok()?;
+        value
+            .as_object_mut()?
+            .insert("plugin_configs".to_string(), source_plugin_configs);
+    }
+    Some(value)
 }
 
 /// Build the bounded trust-equivalence view for an accepted explicit CP trust
