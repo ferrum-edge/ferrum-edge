@@ -140,6 +140,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   union covering a family) now says the allowlist covers an entire address
   family instead of claiming none was set.
 
+- **HTTP/3 to HTTP/1.1 and HTTP/2 backends send the target's full authority as
+  `Host`** (#7566). A request that arrived over HTTP/3 and was bridged to a
+  plain HTTP/1.1 or HTTP/2 backend sent `Host` without the port (for example
+  `127.0.0.1` for a backend at `127.0.0.1:19101`), while HTTP/1.1 and HTTP/2
+  frontends sent `127.0.0.1:19101`. The bridge now sends the selected target's
+  host and port with the scheme's default port omitted, as
+  [docs/routing.md](docs/routing.md#outbound-host-header) documents for every
+  backend transport. `preserve_host_header: true` is unchanged.
+
 ## [1.0.1] - 2026-12-04
 
 1.0.1 is the `v1.0.1` release of Ferrum Edge, prepared to publish the first 1.0
