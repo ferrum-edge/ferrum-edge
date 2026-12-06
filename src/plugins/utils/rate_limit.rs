@@ -1966,23 +1966,30 @@ pub(crate) fn weighted_window_count(previous: i64, current: i64, elapsed_fractio
 }
 
 /// Whole-token usage and remaining capacity reported with a refused AI token
-/// reservation, given the weighted usage that already includes the refused
-/// reservation and `charged`, the amount the reservation actually added to the
-/// counter (the requested tokens saturated to `i64::MAX`, the most a Redis
-/// counter accepts). The usage is the admission-time usage (without the
-/// refused reservation), so a refusal body that names the reservation never
-/// counts it twice. Subtracting the charged amount rather than the requested
-/// estimate keeps a reservation above `i64::MAX` from erasing the real usage. The weighted value is fractional; it is rounded UP so the
-/// `remaining` derived from it never advertises a token the budget could not
-/// admit (issue #7568). When the rollback of the refused reservation was not
-/// confirmed it may still be charged, so no remaining capacity is advertised.
+/// reservation: the admission-time usage, without the refused reservation, so
+/// a refusal body that names the reservation never counts it twice.
+///
+/// `current_before` is the current window's counter before the reservation,
+/// derived in integer arithmetic from the counter Redis returned and the
+/// amount actually charged (the reservation saturated to `i64::MAX`), so
+/// neither a reservation above `i64::MAX` nor the `f64` rounding of a large
+/// post-charge total can erase or shift real usage. Only the previous window's
+/// decayed share is fractional; it is rounded UP so the `remaining` derived
+/// from it never advertises a token the budget could not admit (issue #7568).
+/// When the rollback of the refused reservation was not confirmed it may
+/// still be charged, so no remaining capacity is advertised.
 fn refused_reservation_report(
-    weighted_with_reservation: f64,
-    charged: u64,
+    previous: i64,
+    current_before: i64,
+    elapsed_fraction: f64,
     limit: u64,
     rolled_back: bool,
 ) -> (u64, u64) {
-    let usage = (weighted_with_reservation.max(0.0).ceil() as u64).saturating_sub(charged);
+    let previous_share = weighted_window_count(previous, 0, elapsed_fraction)
+        .max(0.0)
+        .ceil() as u64;
+    let usage = u64::try_from((i128::from(previous_share) + i128::from(current_before)).max(0))
+        .unwrap_or(u64::MAX);
     let remaining = if rolled_back {
         limit.saturating_sub(usage)
     } else {
@@ -1996,12 +2003,19 @@ fn refused_reservation_report(
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn refused_reservation_report_for_test(
-    weighted_with_reservation: f64,
-    charged: u64,
+    previous: i64,
+    current_before: i64,
+    elapsed_fraction: f64,
     limit: u64,
     rolled_back: bool,
 ) -> (u64, u64) {
-    refused_reservation_report(weighted_with_reservation, charged, limit, rolled_back)
+    refused_reservation_report(
+        previous,
+        current_before,
+        elapsed_fraction,
+        limit,
+        rolled_back,
+    )
 }
 
 #[cfg(test)]
@@ -3712,12 +3726,14 @@ impl RateLimitAlgorithm for AiTokenRateAlgorithm {
                     // advertise a `remaining` the budget cannot actually
                     // admit (issue #7568). A rollback that was not confirmed
                     // may leave the reservation charged, so no capacity is
-                    // advertised. The usage subtracts what the counter was
-                    // actually charged (`increment`, saturated to `i64::MAX`),
-                    // not the requested estimate the refusal body names.
+                    // advertised. The pre-reservation counter subtracts what
+                    // Redis actually charged (`increment`, saturated to
+                    // `i64::MAX`), not the requested estimate the refusal body
+                    // names, in integer arithmetic.
                     let (refused_usage, refused_remaining) = refused_reservation_report(
-                        weighted,
-                        increment.max(0) as u64,
+                        prev_count,
+                        new_curr_count.saturating_sub(increment),
+                        elapsed_fraction,
                         limit,
                         rolled_back,
                     );

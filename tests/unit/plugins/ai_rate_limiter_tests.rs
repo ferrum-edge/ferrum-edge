@@ -10937,17 +10937,28 @@ async fn a_second_limiters_refusal_keeps_its_headers_through_rejection_replay() 
 #[test]
 fn a_fractional_redis_refusal_reports_whole_tokens_rounded_up() {
     use ferrum_edge::plugins::utils::rate_limit::refused_reservation_report_for_test as refused;
-    // Weighted usage 80.4 before a 30-token reservation (110.4 with it): only
-    // 19 whole tokens still fit under a ceiling of 100, so usage reads 81.
-    assert_eq!(refused(110.4, 30, 100, true), (81, 19));
+    // One previous-window token with 60% of the window elapsed contributes
+    // 0.4, so the usage before an 80-token current window is 80.4: only 19
+    // whole tokens still fit under a ceiling of 100, so usage reads 81.
+    assert_eq!(refused(1, 80, 0.6, 100, true), (81, 19));
     // Whole values are unchanged.
-    assert_eq!(refused(110.0, 30, 100, true), (80, 20));
-    // A reservation alone over an empty window reports no usage.
-    assert_eq!(refused(150.0, 150, 100, true), (0, 100));
-    // Negative weighted usage (a negative previous counter) floors at zero.
-    assert_eq!(refused(-3.5, 10, 100, true), (0, 100));
+    assert_eq!(refused(0, 80, 0.6, 100, true), (80, 20));
+    // An empty window reports no usage.
+    assert_eq!(refused(0, 0, 0.5, 100, true), (0, 100));
+    // Negative counters floor at zero.
+    assert_eq!(refused(-7, 0, 0.5, 100, true), (0, 100));
+    assert_eq!(refused(0, -3, 0.5, 100, true), (0, 100));
     // An unconfirmed rollback keeps the admission-time usage (the refusal
     // body names the reservation separately) but advertises no capacity,
     // because the reservation may still be charged.
-    assert_eq!(refused(110.4, 30, 100, false), (81, 0));
+    assert_eq!(refused(1, 80, 0.6, 100, false), (81, 0));
+    // The current window is counted exactly even where `f64` cannot hold
+    // the post-charge total: six tokens under a 2^53 - 1 ceiling leave
+    // exactly 2^53 - 7.
+    let ceiling = 9_007_199_254_740_991_u64;
+    assert_eq!(refused(0, 6, 0.0, ceiling, true), (6, ceiling - 6));
+    assert_eq!(
+        refused(0, i64::MAX - 1, 0.0, u64::MAX, true),
+        (i64::MAX as u64 - 1, u64::MAX - (i64::MAX as u64 - 1))
+    );
 }
