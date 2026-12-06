@@ -1141,6 +1141,24 @@ impl AiRateLimiter {
         }
     }
 
+    /// `Err` with the non-retryable oversized `400` when `estimate` is larger
+    /// than the whole `limit` (issue #7568), counted as a rate-limit
+    /// rejection. Checked before any budget state is consulted.
+    fn refuse_estimate_over_limit(&self, estimate: u64, limit: u64) -> Result<(), PluginResult> {
+        if estimate <= limit {
+            return Ok(());
+        }
+        warn_sampled!(
+            reserved_tokens = estimate,
+            limit = limit,
+            plugin = "ai_rate_limiter",
+            "AI request token reservation exceeds the token limit"
+        );
+        // Still a rate-limit rejection for dashboards that count them.
+        super::prometheus_metrics::global_registry().record_rate_limit_exceeded();
+        Err(self.reject_reservation_over_limit(estimate, limit))
+    }
+
     /// Generic refusal for "centralized enforcement could not be consulted".
     ///
     /// Shared by admission (`before_proxy`) and by authoritative post-response
@@ -1203,17 +1221,7 @@ impl AiRateLimiter {
         // A reservation larger than the ceiling can never fit, however empty
         // the window is: refuse it as non-retryable before touching any
         // budget state (issue #7568).
-        if reserved_tokens > limit {
-            warn_sampled!(
-                reserved_tokens = reserved_tokens,
-                limit = limit,
-                plugin = "ai_rate_limiter",
-                "AI request token reservation exceeds the token limit"
-            );
-            // Still a rate-limit rejection for dashboards that count them.
-            super::prometheus_metrics::global_registry().record_rate_limit_exceeded();
-            return Err(self.reject_reservation_over_limit(reserved_tokens, limit));
-        }
+        self.refuse_estimate_over_limit(reserved_tokens, limit)?;
         // Advance sampled idle reclamation before admission so an exactly-full
         // map of expired keys cannot remain pinned closed when only new
         // identities arrive. Cleanup never removes live budgets.
@@ -1645,19 +1653,23 @@ impl AiRateLimiter {
         } else {
             RequestClass::Uninspectable
         };
-        let matched_model = match class {
-            RequestClass::Ai { budget_model, .. } => Some(budget_model),
+        let (matched_model, estimate) = match class {
+            RequestClass::Ai {
+                budget_model,
+                estimate,
+            } => (Some(budget_model), estimate),
             RequestClass::Uninspectable if !self.model_limits.is_empty() => {
                 return self.reject_unknown_model(has_non_identity_content_encoding(headers));
             }
-            RequestClass::Uninspectable => None,
+            RequestClass::Uninspectable => (None, 0),
             RequestClass::Deferred | RequestClass::NonAi => return PluginResult::Continue,
         };
-        if let Some(matched_model) = matched_model
-            && !self.model_limits.is_empty()
-            && matched_model.as_deref() != self.budget_model(ctx)
-        {
-            match matched_model {
+        let model_changed = matches!(
+            &matched_model,
+            Some(model) if !self.model_limits.is_empty() && model.as_deref() != self.budget_model(ctx)
+        );
+        if model_changed && let Some(model) = matched_model {
+            match model {
                 Some(model) => {
                     ctx.metadata.insert(self.keys.budget_model.clone(), model);
                 }
@@ -1665,8 +1677,18 @@ impl AiRateLimiter {
                     ctx.metadata.remove(&self.keys.budget_model);
                 }
             }
+        }
+        // The decoded body's estimate is first visible here. Nothing is
+        // reserved for it (see above), but an estimate larger than the final
+        // effective ceiling can never be admitted, so it gets the same
+        // non-retryable `400` as an uncompressed call, before any budget is
+        // consulted (issue #7568).
+        let limit = self.effective_limit(ctx);
+        if let Err(rejection) = self.refuse_estimate_over_limit(estimate, limit) {
+            return mark_limiter_refusal(ctx, rejection);
+        }
+        if model_changed {
             let key = self.budget_key(ctx);
-            let limit = self.effective_limit(ctx);
             if let Err(rejection) = self.admit(key, limit, 0).await {
                 return mark_limiter_refusal(ctx, rejection);
             }

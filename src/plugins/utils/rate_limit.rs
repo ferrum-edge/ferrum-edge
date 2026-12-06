@@ -1978,36 +1978,42 @@ pub(crate) fn weighted_window_count(previous: i64, current: i64, elapsed_fractio
 /// compensating write can be negative, and admission counts it as such) and
 /// is rounded UP; only the final usage is floored at zero (issue #7568).
 ///
-/// The remaining capacity is the largest further reservation, up to
-/// `limit - usage`, that the same admission check ([`weighted_window_count`]
-/// against the ceiling, in `f64`) would accept at this snapshot, so it never
-/// advertises a token the budget could not admit, even where `f64` rounding
-/// makes the admission check stricter than integer arithmetic. When the rollback of the refused
-/// reservation was not confirmed it may still be charged, so no remaining
-/// capacity is advertised.
+/// The remaining capacity is measured against `current_after_rollback`, the
+/// current counter the confirmed rollback left (the floor-at-zero rollback
+/// can leave it above `current_before` when a negative counter was read
+/// mid-compensation). It is the largest further reservation, up to the
+/// integer capacity left both at admission time and at that counter, that
+/// the same admission check ([`weighted_window_count`] against the ceiling,
+/// in `f64`) would accept at this snapshot, so it never advertises a token
+/// the budget could not admit, even where `f64` rounding makes the admission
+/// check stricter than integer arithmetic. `None` means the rollback was not
+/// confirmed: the reservation may still be charged, so no remaining capacity
+/// is advertised.
 fn refused_reservation_report(
     previous: i64,
     current_before: i64,
     elapsed_fraction: f64,
     limit: u64,
-    rolled_back: bool,
+    current_after_rollback: Option<i64>,
 ) -> (u64, u64) {
     let previous_share = weighted_window_count(previous, 0, elapsed_fraction).ceil() as i128;
-    let usage =
-        u64::try_from((previous_share + i128::from(current_before)).max(0)).unwrap_or(u64::MAX);
-    if !rolled_back {
+    let whole_usage = |current: i64| {
+        u64::try_from((previous_share + i128::from(current)).max(0)).unwrap_or(u64::MAX)
+    };
+    let usage = whole_usage(current_before);
+    let Some(current_now) = current_after_rollback else {
         return (usage, 0);
-    }
+    };
     // Admission refuses when the weighted total exceeds the ceiling; that
     // total only grows with the reservation, so the largest admissible
     // reservation is found by bisection, capped at the integer capacity
     // `limit - usage` (where `f64` rounding makes admission more lenient, the
     // smaller integer bound is advertised).
-    let capacity = limit.saturating_sub(usage);
+    let capacity = limit.saturating_sub(usage.max(whole_usage(current_now)));
     let admits = |reservation: u64| {
         i64::try_from(reservation)
             .ok()
-            .and_then(|reservation| current_before.checked_add(reservation))
+            .and_then(|reservation| current_now.checked_add(reservation))
             .is_some_and(|current| {
                 weighted_window_count(previous, current, elapsed_fraction) <= limit as f64
             })
@@ -2039,14 +2045,14 @@ pub fn refused_reservation_report_for_test(
     current_before: i64,
     elapsed_fraction: f64,
     limit: u64,
-    rolled_back: bool,
+    current_after_rollback: Option<i64>,
 ) -> (u64, u64) {
     refused_reservation_report(
         previous,
         current_before,
         elapsed_fraction,
         limit,
-        rolled_back,
+        current_after_rollback,
     )
 }
 
@@ -3739,13 +3745,14 @@ impl RateLimitAlgorithm for AiTokenRateAlgorithm {
                     // rollback (Redis blip) so a leaked reservation is
                     // observable rather than silently charged until TTL. A zero
                     // reservation charged nothing, so it has nothing to hand back.
-                    let mut rolled_back = true;
-                    if increment > 0
-                        && let Err(()) = redis
+                    let mut current_after_rollback = Some(new_curr_count);
+                    if increment > 0 {
+                        current_after_rollback = redis
                             .incrby_with_expire_floor_zero(&curr_key, -increment, ttl)
                             .await
-                    {
-                        rolled_back = false;
+                            .ok();
+                    }
+                    if current_after_rollback.is_none() {
                         // `curr_key` embeds the caller-supplied identity
                         // dimension, so it is not logged.
                         warn_sampled!(
@@ -3767,7 +3774,7 @@ impl RateLimitAlgorithm for AiTokenRateAlgorithm {
                         new_curr_count.saturating_sub(increment),
                         elapsed_fraction,
                         limit,
-                        rolled_back,
+                        current_after_rollback,
                     );
                     return Ok(RateLimitOutcome::deny()
                         .with_limit(limit)

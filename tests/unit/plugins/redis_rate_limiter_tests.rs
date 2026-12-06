@@ -10614,6 +10614,76 @@ async fn a_refused_reservation_counts_a_large_current_window_exactly() {
     panic!("the window index rolled over during every attempt");
 }
 
+/// Issue #7568: a confirmed rollback that had to floor a negative current
+/// counter (read mid-compensation) leaves less room than the admission-time
+/// usage suggests. The refusal keeps that admission-time usage but advertises
+/// only what fits on the counter the rollback left: reserving exactly the
+/// advertised amount right after is admitted.
+#[tokio::test]
+async fn a_floored_rollback_bounds_the_advertised_capacity() {
+    use ferrum_edge::plugins::utils::rate_limit::{
+        AiRateLimitOp, AiTokenRateAlgorithm, RateLimitAlgorithm, two_window_ttl_seconds,
+    };
+
+    const PREVIOUS: i64 = 864_000;
+    let limit = 1_000_000_u64;
+    let window_seconds = 86_400;
+    let ttl = two_window_ttl_seconds(window_seconds);
+    let server = spawn_keyspace_redis_server(KeyspaceServerOptions::default()).await;
+    let client = Arc::new(keyspace_client(server.port));
+    let algorithm = AiTokenRateAlgorithm::new(limit, window_seconds);
+
+    for attempt in 0..3 {
+        let key = format!("consumer:floored-rollback-{attempt}");
+        let before = RedisRateLimitClient::window_progress(window_seconds);
+        let previous_key =
+            client.make_slot_key(&key, &[&before.index.saturating_sub(1).to_string()]);
+        let current_key = client.make_slot_key(&key, &[&before.index.to_string()]);
+        client
+            .incrby_with_expire(&previous_key, PREVIOUS, ttl)
+            .await
+            .expect("seed the previous window");
+        // A negative current counter, as read between a decrement and its
+        // compensating write.
+        client
+            .incrby_with_expire(&current_key, -5, ttl)
+            .await
+            .expect("seed a negative current window");
+        let refused = algorithm
+            .check_redis(&client, &key, &AiRateLimitOp::Reserve { tokens: limit })
+            .await
+            .expect("the reservation reaches the fake keyspace");
+        let after_rollback = server.counter(&current_key);
+        let advertised = refused.remaining.expect("remaining is reported");
+        let admitted = algorithm
+            .check_redis(
+                &client,
+                &key,
+                &AiRateLimitOp::Reserve { tokens: advertised },
+            )
+            .await
+            .expect("the follow-up reaches the fake keyspace");
+        if RedisRateLimitClient::window_progress(window_seconds).index != before.index {
+            continue;
+        }
+        assert!(!refused.allowed);
+        assert_eq!(after_rollback, 0, "the rollback floors the counter at zero");
+        let usage = refused.usage.expect("usage is reported");
+        assert_eq!(
+            advertised,
+            limit - (usage + 5),
+            "five fewer tokens fit than the admission-time usage {usage} suggests"
+        );
+        assert!(
+            admitted.allowed,
+            "the advertised remaining {advertised} must be admissible"
+        );
+        let _ = server.shutdown.send(());
+        return;
+    }
+    panic!("the window index rolled over during every attempt");
+}
+
 /// Issue #7568: a reservation above `i64::MAX` charges the Redis counter only
 /// `i64::MAX`. The refusal derives its admission-time usage by subtracting
 /// that charged amount, not the requested estimate, so the real usage already

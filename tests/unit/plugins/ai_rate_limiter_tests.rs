@@ -10211,6 +10211,45 @@ async fn the_decoded_fallback_attributes_its_real_model() {
         Some(429),
     );
 
+    // A decoded o1 call whose own estimate exceeds o1's whole ceiling can
+    // never be admitted: the non-retryable oversized 400, not o1's 429.
+    let mut ctx = deferred();
+    let mut headers = json_headers();
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    let oversized = json!({
+        "model": "o1",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 500
+    })
+    .to_string();
+    match plugin
+        .on_final_request_body_with_context(&mut ctx, &headers, oversized.as_bytes())
+        .await
+    {
+        PluginResult::Reject {
+            status_code,
+            body,
+            headers,
+            ..
+        } => {
+            assert_eq!(status_code, 400);
+            assert!(body.contains("limit of 100 tokens"), "{body}");
+            assert!(!headers.contains_key("retry-after"));
+        }
+        other => panic!("an oversized decoded call must be refused with 400, got {other:?}"),
+    }
+    // The same on a budget with room: a fresh limiter whose o1 window is empty.
+    let fresh = model_budget_limiter();
+    let mut ctx = deferred();
+    let mut headers = json_headers();
+    assert_continue(fresh.before_proxy(&mut ctx, &mut headers).await);
+    assert_reject(
+        fresh
+            .on_final_request_body_with_context(&mut ctx, &headers, oversized.as_bytes())
+            .await,
+        Some(400),
+    );
+
     // A decoded plaintext that does not parse cannot name its model.
     let mut ctx = deferred();
     let mut headers = json_headers();
@@ -10940,26 +10979,31 @@ fn a_fractional_redis_refusal_reports_whole_tokens_rounded_up() {
     // One previous-window token with 60% of the window elapsed contributes
     // 0.4, so the usage before an 80-token current window is 80.4: only 19
     // whole tokens still fit under a ceiling of 100, so usage reads 81.
-    assert_eq!(refused(1, 80, 0.6, 100, true), (81, 19));
+    assert_eq!(refused(1, 80, 0.6, 100, Some(80)), (81, 19));
     // Whole values are unchanged.
-    assert_eq!(refused(0, 80, 0.6, 100, true), (80, 20));
+    assert_eq!(refused(0, 80, 0.6, 100, Some(80)), (80, 20));
     // An empty window reports no usage.
-    assert_eq!(refused(0, 0, 0.5, 100, true), (0, 100));
+    assert_eq!(refused(0, 0, 0.5, 100, Some(0)), (0, 100));
     // Negative counters floor at zero only in the final usage: a negative
     // previous count (read between a decrement and its compensating write)
     // offsets a positive current count exactly as admission counts it.
-    assert_eq!(refused(-7, 0, 0.5, 100, true), (0, 100));
-    assert_eq!(refused(0, -3, 0.5, 100, true), (0, 100));
-    assert_eq!(refused(-20, 80, 0.5, 100, true), (70, 30));
+    assert_eq!(refused(-7, 0, 0.5, 100, Some(0)), (0, 100));
+    assert_eq!(refused(0, -3, 0.5, 100, Some(-3)), (0, 100));
+    assert_eq!(refused(-20, 80, 0.5, 100, Some(80)), (70, 30));
+    // A confirmed rollback that had to floor a negative current counter
+    // leaves less room than admission time suggested: a previous share of 90
+    // and a current -5 give usage 85, but after the rollback floors the
+    // counter to 0 only 10 tokens fit, not 15.
+    assert_eq!(refused(180, -5, 0.5, 100, Some(0)), (85, 10));
     // An unconfirmed rollback keeps the admission-time usage (the refusal
     // body names the reservation separately) but advertises no capacity,
     // because the reservation may still be charged.
-    assert_eq!(refused(1, 80, 0.6, 100, false), (81, 0));
+    assert_eq!(refused(1, 80, 0.6, 100, None), (81, 0));
     // The current window is counted exactly even where `f64` cannot hold
     // the post-charge total: six tokens under a 2^53 - 1 ceiling leave
     // exactly 2^53 - 7.
     let ceiling = 9_007_199_254_740_991_u64;
-    assert_eq!(refused(0, 6, 0.0, ceiling, true), (6, ceiling - 6));
+    assert_eq!(refused(0, 6, 0.0, ceiling, Some(6)), (6, ceiling - 6));
     // Where `f64` makes admission stricter than integer arithmetic, the
     // advertised remaining is what admission would actually accept: with a
     // 2^53 + 5 ceiling, six current tokens and a previous share of 1.5,
@@ -10967,13 +11011,13 @@ fn a_fractional_redis_refusal_reports_whole_tokens_rounded_up() {
     // ceiling down to 2^53 + 4 and the totals to even values) accepts only
     // 2^53 - 4.
     let ceiling = 9_007_199_254_740_997_u64;
-    let (usage, remaining) = refused(2, 6, 0.25, ceiling, true);
+    let (usage, remaining) = refused(2, 6, 0.25, ceiling, Some(6));
     assert_eq!(usage, 8);
     assert_eq!(remaining, 9_007_199_254_740_988);
     // A Redis counter cannot grow past `i64::MAX`, so only one more token
     // fits on top of `i64::MAX - 1` whatever the ceiling.
     assert_eq!(
-        refused(0, i64::MAX - 1, 0.0, u64::MAX, true),
+        refused(0, i64::MAX - 1, 0.0, u64::MAX, Some(i64::MAX - 1)),
         (i64::MAX as u64 - 1, 1)
     );
 }
