@@ -468,9 +468,15 @@ on startup; the Job path is for `status`, dry-run, and operator-controlled
 FERRUM_MODE=migrate \
   FERRUM_MIGRATE_ACTION=up \
   FERRUM_DB_TYPE=sqlite \
-  FERRUM_DB_URL=sqlite://ferrum.db \
+  FERRUM_DB_URL="sqlite://ferrum.db?mode=rwc" \
   ferrum-edge run
 ```
+
+A plain SQLite file URL with no `mode` query parameter (`sqlite://ferrum.db`)
+opens the file read-write but never creates it, so on a new path every command
+fails with `(code: 14) unable to open database file`. Add the `mode=rwc` query
+parameter on `up` (and on any `database` or `cp` instance) that should create
+the file.
 
 ### Check Migration Status
 
@@ -482,7 +488,16 @@ FERRUM_MODE=migrate \
   ferrum-edge run
 ```
 
-`status` is strictly read-only. If the core or plugin tracking table does not
+For SQLite, the URL, not the command, decides whether a missing file is
+created. With the plain URL shown here, `status` (and the dry run below) opens
+an existing file and fails on a missing one with
+`(code: 14) unable to open database file`. With `?mode=rwc` they create an empty
+file instead. Either way they leave the schema and migration history untouched,
+so a new or empty file reports every migration as pending. To inspect a
+database that does not exist yet, create an empty file first (`touch ferrum.db`)
+or add `?mode=rwc`.
+
+`status` never writes the schema or migration history. If the core or plugin tracking table does not
 exist, Ferrum reports every known migration as pending without creating either
 tracking table. If any applied sequence is unknown, incomplete, duplicate,
 orphaned, or checksum-drifted, `status` returns an integrity error and exits

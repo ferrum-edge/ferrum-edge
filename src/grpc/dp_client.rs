@@ -3175,12 +3175,25 @@ async fn connect_and_subscribe_with_startup_ready_inner(
                                     // config delivery even though the gateway object
                                     // is unchanged — keep `received_config` in step
                                     // with the connection-state timestamp.
-                                    // Do NOT advance snapshot authority watermark:
-                                    // trust-only side-channels are not resource-config
-                                    // freshness. Trust equivalence state is updated
-                                    // above so later complete-payload comparisons
-                                    // cannot see a stale trust view.
+                                    // The trust side channel alone does not advance
+                                    // the snapshot authority watermark: it is not
+                                    // resource-config freshness. Trust equivalence
+                                    // state is updated above so later complete-payload
+                                    // comparisons cannot see a stale trust view.
                                     received_config = true;
+                                    // A non-empty resource body that rode along was
+                                    // still accepted as the new delta base, so it
+                                    // advances freshness exactly as in the
+                                    // trust-free branch below; otherwise an older
+                                    // cross-source snapshot stamped between the two
+                                    // could replace that base (issue #7571).
+                                    if resource_delta_advances_authority(true, was_empty) {
+                                        advance_authority_from_committed(
+                                            snapshot_authority,
+                                            cp_url,
+                                            committed_delta,
+                                        );
+                                    }
                                     info!("Gateway trust bundle update applied from CP");
                                     continue;
                                 }
@@ -4127,6 +4140,7 @@ mod tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             validated_country_mmdb_generation: None,
+            plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
         };
 
@@ -4175,6 +4189,7 @@ mod tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             validated_country_mmdb_generation: None,
+            plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
         };
 
@@ -4215,6 +4230,7 @@ mod tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             validated_country_mmdb_generation: None,
+            plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
         };
         assert_eq!(filter_config_to_namespace(&mut cfg, "production"), 0);

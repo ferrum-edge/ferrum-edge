@@ -8,6 +8,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+
+- **DP failover to a current fallback CP no longer fails closed (#7571)**: A
+  data plane whose first ConfigSync snapshot was empty kept its startup
+  placeholder document (empty `version` and `known_namespaces`) as the base
+  for later deltas, because an accepted empty-to-empty snapshot was not
+  stored. Its applied config then never matched an equivalent FULL_SNAPSHOT
+  from another CP, so when the fallback CP had polled the shared database
+  before the primary (an older `loaded_at`) the DP refused it as stale, lost
+  CP authority and, once past `FERRUM_DP_CONFIG_MAX_STALE_SECONDS`, returned
+  503 while a current CP was up. An accepted empty snapshot is now stored as
+  the delta base. An older snapshot from a different CP whose content differs
+  from the applied config is still refused. A resource-free update
+  that changes only the mesh block now publishes a new request generation
+  instead of being dropped. On a DP
+  with a gateway SVID, deltas are now merged onto the plugin list as the CP
+  sent it and the SVID's `workload_metrics` identity is then applied again,
+  and the ConfigSync freshness check compares those CP rows rather than
+  the decorated list, so a config built from deltas matches a full snapshot
+  that carries the same plugin rows in the same order. A non-empty resource
+  delta delivered together with a gateway-trust update now advances the
+  freshness watermark like any other accepted delta.
+
 - **A refused data plane logs why** (#7575). When a CP answered a DP's
   ConfigSync connect or `Subscribe` with a gRPC status (other than the
   build-mismatch and capacity refusals, which have their own log lines), the
