@@ -15221,6 +15221,89 @@ fn omitted_backend_scheme_https_default_has_openapi_and_docs_parity() {
 }
 
 #[test]
+fn plugin_named_credential_type_is_documented_as_accepted_custom_type() {
+    // Issue #7572: `POST /consumers` stores `credentials.key_auth` as a hidden
+    // custom credential type (201). The docs must not promise a rejection.
+    let spec: serde_json::Value =
+        serde_yaml::from_str(include_str!("../../openapi.yaml")).expect("openapi.yaml parses");
+    let input_desc = spec["components"]["schemas"]["ConsumerCredentialsInput"]["description"]
+        .as_str()
+        .expect("ConsumerCredentialsInput description")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        input_desc
+            .contains("a `key_auth` key (the plugin's name) is accepted as such a custom type"),
+        "ConsumerCredentialsInput must say a `key_auth` key is a custom type: {input_desc}"
+    );
+    // The OpenAPI repair must match the guide: PUT keeps every key, POST
+    // appends only the missing ones, and the DELETE comes last.
+    let put_keeps_all = input_desc.find("a `PUT` payload must include every key to keep");
+    let post_appends = input_desc.find("appends only the missing keys");
+    let delete_last = input_desc.find("Then remove all `key_auth` entries");
+    assert!(
+        matches!((put_keeps_all, post_appends, delete_last), (Some(p), Some(a), Some(d)) if p < d && a < d),
+        "ConsumerCredentialsInput must give the PUT/POST rules before the DELETE: {input_desc}"
+    );
+
+    let admin_docs = include_str!("../../docs/admin_api.md")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !admin_docs.contains("`key_auth` is rejected here"),
+        "docs/admin_api.md must not claim the `key_auth` credential type is rejected"
+    );
+    assert!(
+        !admin_docs.contains("| rejected type key |"),
+        "docs/admin_api.md common-rejections table must not list `key_auth` as rejected"
+    );
+    assert!(
+        admin_docs.contains(
+            "including `key_auth`, is accepted (`201`) and stored as a custom credential type"
+        ),
+        "docs/admin_api.md must explain that `key_auth` is stored as a hidden custom type"
+    );
+    // The typo fix must warn that PUT replaces the whole `keyauth` array and,
+    // inside the `POST /consumers` section, write `keyauth` before deleting
+    // the custom type.
+    let create_section = admin_docs
+        .split("### `POST /consumers`")
+        .nth(1)
+        .and_then(|rest| rest.split("### ").next())
+        .expect("docs/admin_api.md has a `POST /consumers` section");
+    let put_warning =
+        "`PUT /consumers/{id}/credentials/keyauth` replaces the whole `keyauth` array";
+    let write_step = create_section
+        .find("1. Store every key you still need under `keyauth`, each once.")
+        .expect("repair step 1 writes `keyauth`");
+    let delete_step = create_section
+        .find("2. After those writes succeed, remove the custom type")
+        .expect("repair step 2 deletes the custom type");
+    assert!(
+        create_section.contains(put_warning) && write_step < delete_step,
+        "docs/admin_api.md must write `keyauth` before deleting `key_auth`"
+    );
+    assert!(
+        create_section[delete_step..].contains("`DELETE /consumers/{id}/credentials/key_auth`"),
+        "repair step 2 must name the custom-type DELETE"
+    );
+
+    // The Common rejections row for `key_auth` must state the acceptance
+    // outcome in its outcome cell, not a rejection.
+    let row = include_str!("../../docs/admin_api.md")
+        .lines()
+        .find(|line| line.starts_with("| Consumer `\"credentials\": {\"key_auth\": ...}` |"))
+        .expect("Common rejections table has a Consumer `key_auth` row");
+    let outcome = row.split(" | ").nth(1).expect("row has an outcome cell");
+    assert!(
+        outcome.starts_with("not rejected: `201`, stored as a custom type"),
+        "the `key_auth` row must say the type is accepted (201) as a custom type: {outcome}"
+    );
+}
+
+#[test]
 fn admin_referential_delete_conflicts_have_openapi_parity() {
     let spec: serde_json::Value =
         serde_yaml::from_str(include_str!("../../openapi.yaml")).expect("openapi.yaml parses");
