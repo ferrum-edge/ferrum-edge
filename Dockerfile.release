@@ -12,8 +12,8 @@ RUN mkdir -m 0755 /data
 # built to the declared GLIBC_2.34 runtime floor (x86_64 from a digest-pinned
 # AlmaLinux 8.10 sysroot; ARM64 from the isolated Xenial Cross image) and
 # remain forward-compatible with this newer distroless libc.
-# Digest resolved 2026-11-30; the tag is kept for readability, the digest is authoritative.
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
+# Digest resolved 2026-12-07; the tag is kept for readability, the digest is authoritative.
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea
 
 ARG TARGETARCH
 
