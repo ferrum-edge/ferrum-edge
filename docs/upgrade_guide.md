@@ -48,8 +48,11 @@ downstream contract pins when each consumer adopts 1.1.0.
   window ([support policy](support_policy.md#control-plane--data-plane-version-skew),
   [Upgrade Order](#upgrade-order)). CP/DP require an exact ConfigSync build
   identity match (`1.1.0+configsync.r10`): an upgraded CP refuses a 1.0.1 DP,
-  which keeps serving its last applied configuration only until
-  `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` measured from its last applied snapshot,
+  which keeps serving its last applied configuration while it has no
+  authoritative CP. How long it keeps admitting new traffic depends on
+  `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` and `FERRUM_DP_CONFIG_STALE_ACTION`, and
+  the bound can already have elapsed when the last 1.0.1 CP goes away (see
+  [Bounded last-known-good configuration age](cp_dp_mode.md#bounded-last-known-good-configuration-age)),
   so replace the DPs right after the CPs, behind a load balancer that honours
   readiness. Native mesh data planes are upgraded in the same order:
   `MeshSubscribe` refuses a peer on another major.minor version, so a 1.0.x mesh
@@ -57,11 +60,13 @@ downstream contract pins when each consumer adopts 1.1.0.
   its last accepted slice) until it is upgraded too.
 - **Upgrading from 0.9.21:** Follow the full [Upgrading to 1.0.0](#upgrading-to-100)
   procedure below with the 1.1.0 artifacts. That procedure was written for
-  1.0.1: wherever it names the `v1.0.1` or 1.0.1 binary, Helm
-  `appVersion: 1.0.1` images, the `1.0.1+configsync.r10` build identity, or
-  `contracts-edge-1.0.1`, use the `v1.1.0` binary, `appVersion: 1.1.0` images,
-  `1.1.0+configsync.r10`, and `contracts-edge-1.1.0` instead. Then review the
-  1.1.0 behavior changes below.
+  1.0.1: read every `1.0.1` and `v1.0.1` in it as `1.1.0` and `v1.1.0`. This
+  covers the binary that checks documents and restores the database, the
+  Edge source that custom plugins are rebuilt against (a custom binary built
+  from 1.0.1 carries the 1.0.1 ConfigSync identity and cannot sync with a 1.1.0
+  CP), the `openapi.yaml` that generated clients are regenerated from, Helm
+  `appVersion` images, the `1.1.0+configsync.r10` build identity, and
+  `contracts-edge-1.1.0`. Then review the 1.1.0 behavior changes below.
 
 Review these behavior changes before upgrading (details in
 [CHANGELOG.md](../CHANGELOG.md#110---2026-12-07)):
@@ -89,10 +94,14 @@ Review these behavior changes before upgrading (details in
 5. **HTTP/3 requests bridged to HTTP/1.1 and HTTP/2 backends send the target's
    full authority as `Host`** (#7566), the same as the HTTP/1.1 and HTTP/2
    frontends. With `preserve_host_header: true` the client's `Host` is still
-   forwarded as before; if a request transform removes `Host`, the bridge now
-   sends the target authority explicitly, which differs from the old behavior
-   only when a backend TLS SNI override has rewritten the dial URL (the old
-   bridge derived `Host` from the SNI name).
+   forwarded as before. If a request transform removes `Host`, the bridge now
+   sends the selected target's authority as `Host`. Before, an HTTP/1.1 backend
+   got a `Host` derived from the dial URL (the SNI server name when a backend
+   TLS SNI override rewrote it), and an HTTP/2 backend got no `Host` field at
+   all, only `:authority` from the dial URL. An HTTP/2 backend in that setup now
+   receives a `Host` field, which differs from `:authority` when an SNI
+   override is set; a backend that rejects disagreeing authorities refuses
+   such requests.
 
 ## Upgrading to 1.0.1
 

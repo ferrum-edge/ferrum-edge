@@ -190,9 +190,12 @@ with `contracts-edge-1.1.0`. See
   [docs/routing.md](docs/routing.md#outbound-host-header) documents for every
   backend transport. A request that keeps its `Host` under
   `preserve_host_header: true` is unchanged. When a request transform removes
-  `Host`, the bridge now sends the selected target's authority instead of
-  letting the HTTP client derive it from the dial URL, which a backend TLS SNI
-  override has rewritten to the SNI server name.
+  `Host`, the bridge now sends the selected target's authority as `Host`.
+  Before, the HTTP/1.1 client derived `Host` from the dial URL (the SNI server
+  name when a backend TLS SNI override rewrote it), and an HTTP/2 backend got
+  no `Host` field, only `:authority` from the dial URL. An HTTP/2 backend now
+  receives a `Host` field in that case too, which differs from `:authority`
+  when an SNI override is set.
 
 ## [1.0.1] - 2026-12-04
 
