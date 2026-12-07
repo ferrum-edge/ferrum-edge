@@ -33,6 +33,78 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Upgrading to 1.1.0
+
+1.1.0 is a minor release on the 1.x line. The frozen `V001` core database
+schema is unchanged and 1.1.0 adds no forward migrations, so a 1.0.1 database
+is used as is. ConfigSync revision `10` is unchanged; the build identity is now
+`1.1.0+configsync.r10`. The matching `contracts-edge-1.1.0` release is cut from
+the verified `v1.1.0` release commit after the Edge release is published; move
+downstream contract pins when each consumer adopts 1.1.0.
+
+- **Upgrading from 1.0.1:** In-place binary/image replacement on the same
+  database. Take a `GET /backup` export first, as for every upgrade. Upgrade
+  every CP first, then every DP immediately afterwards, in one maintenance
+  window ([support policy](support_policy.md#control-plane--data-plane-version-skew),
+  [Upgrade Order](#upgrade-order)). CP/DP require an exact ConfigSync build
+  identity match (`1.1.0+configsync.r10`): an upgraded CP refuses a 1.0.1 DP,
+  which keeps serving its last applied configuration while it has no
+  authoritative CP. How long it keeps admitting new traffic depends on
+  `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` and `FERRUM_DP_CONFIG_STALE_ACTION`, and
+  the bound can already have elapsed when the last 1.0.1 CP goes away (see
+  [Bounded last-known-good configuration age](cp_dp_mode.md#bounded-last-known-good-configuration-age)),
+  so replace the DPs right after the CPs, behind a load balancer that honours
+  readiness. Native mesh data planes are upgraded in the same order:
+  `MeshSubscribe` refuses a peer on another major.minor version, so a 1.0.x mesh
+  data plane does not accept a 1.1.0 control plane's slices (it keeps serving
+  its last accepted slice) until it is upgraded too.
+- **Upgrading from 0.9.21:** Follow the full [Upgrading to 1.0.0](#upgrading-to-100)
+  procedure below with the 1.1.0 artifacts. That procedure was written for
+  1.0.1: read every `1.0.1` and `v1.0.1` in it as `1.1.0` and `v1.1.0`. This
+  covers the binary that checks documents and restores the database, the
+  Edge source that custom plugins are rebuilt against (a custom binary built
+  from 1.0.1 carries the 1.0.1 ConfigSync identity and cannot sync with a 1.1.0
+  CP), the `openapi.yaml` that generated clients are regenerated from, Helm
+  `appVersion` images, the `1.1.0+configsync.r10` build identity, and
+  `contracts-edge-1.1.0`. Then review the 1.1.0 behavior changes below.
+
+Review these behavior changes before upgrading (details in
+[CHANGELOG.md](../CHANGELOG.md#110---2026-12-07)):
+
+1. **Repeated query credentials are refused.** A request whose configured
+   `key_auth`, `jwt_auth`, `jwks_auth` or `oauth2_introspection` query
+   credential name occurs in more than one `&`-separated pair is refused with
+   `401` for the whole request once it reaches the authentication phase. An
+   `oidc_relying_party` callback is answered earlier, when the request is
+   received: one that repeats `state`, `code` or `error` gets `400` before the
+   authentication phase runs. Clients that send a query credential twice must
+   send it once.
+2. **`ai_rate_limiter` answers an oversized request with `400`** (#7568). A
+   request whose own reservation is larger than the whole effective ceiling is
+   refused before the budget is consulted with a non-retryable `400` and no
+   `Retry-After`, instead of a `429`. Clients that treated that `429` as
+   retryable now see a terminal error.
+3. **Sample `docker-compose.yml` profiles** (#7573). A bare
+   `docker-compose up` no longer starts `ferrum-sqlite` and `postgres`; run
+   `docker-compose up ferrum-sqlite` or pass `--profile`.
+4. **`backend_path` and target `path` ending in `/`** (#7567). The forwarded
+   path is joined with exactly one `/` (`/base/x`, not `/base//x`). If your
+   backend answers the two differently, read the `ai_semantic_cache` prefix
+   rotation note in the changelog entry before mixing versions.
+5. **HTTP/3 requests bridged to HTTP/1.1 and HTTP/2 backends send the target's
+   full authority as `Host`** (#7566), the same as the HTTP/1.1 and HTTP/2
+   frontends. With `preserve_host_header: true` the client's `Host` is still
+   forwarded as before. If a request transform removes `Host`, the bridge now
+   sends the selected target's authority as `Host`. Before, an HTTP/1.1 backend
+   got a `Host` derived from the dial URL (the SNI server name when a backend
+   TLS SNI override rewrote it), and an HTTP/2 backend got no `Host` field at
+   all, only `:authority` from the dial URL. An HTTP/2 backend in that setup now
+   also receives a `Host` field naming the selected target's normalized host
+   and port, with the scheme's default port omitted. A backend TLS SNI
+   override always dials over HTTP/1.1 on this bridge, so only an HTTP/1.1
+   backend's `Host` value changes with it (SNI name before, target authority
+   now).
+
 ## Upgrading to 1.0.1
 
 1.0.1 is the `v1.0.1` release of Ferrum Edge, prepared to publish the first 1.0

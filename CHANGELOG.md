@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-07
+
+1.1.0 is a minor release of Ferrum Edge on the 1.x line. It refuses repeated
+query credentials, changes how `ai_rate_limiter` answers a request larger than
+its whole budget and how the sample `docker-compose.yml` starts services, and
+carries the fixes below, including data-plane failover to a current fallback
+control plane (#7571). The frozen `V001` core database schema is unchanged and
+1.1.0 adds no migrations. ConfigSync revision `10` is unchanged; the build
+identity becomes `1.1.0+configsync.r10`, so mixed `1.0.1`/`1.1.0` CP/DP peers
+refuse to sync and must be upgraded together. Consumers pair Edge `v1.1.0`
+with `contracts-edge-1.1.0`. See
+[Upgrading to 1.1.0](docs/upgrade_guide.md#upgrading-to-110).
+
 ### Security
 
 - **Repeated query credentials are refused.** `key_auth` (`query:<name>`),
@@ -62,6 +75,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--profile`). `--profile cp-dp up` no longer also starts `ferrum-sqlite`.
 
 ### Fixed
+
+- **The repeated query credential check no longer enlarges every request**
+  (#7592). The check kept its per-phase scan memo inline in every request
+  context and added an async layer to the authentication phase, which grew
+  the HTTP/3 request handler's stack use for every request, including routes
+  without authentication. The memo is now allocated only while a built-in
+  plugin with a configured query credential location scans a request that has
+  a query, and the HTTP/3 handler runs the authentication phase out of line.
+  Behavior is unchanged.
 
 - **`ferrum-edge reload` finds the gateway in the official container image**
   (#7577). PID auto-detection ran `pgrep`, which the distroless image does not
@@ -166,7 +188,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   frontends sent `127.0.0.1:19101`. The bridge now sends the selected target's
   host and port with the scheme's default port omitted, as
   [docs/routing.md](docs/routing.md#outbound-host-header) documents for every
-  backend transport. `preserve_host_header: true` is unchanged.
+  backend transport. A request that keeps its `Host` under
+  `preserve_host_header: true` is unchanged. When a request transform removes
+  `Host`, the bridge now sends the selected target's authority as `Host`.
+  Before, the HTTP/1.1 client derived `Host` from the dial URL (the SNI server
+  name when a backend TLS SNI override rewrote it), and an HTTP/2 backend got
+  no `Host` field, only `:authority` from the dial URL. An HTTP/2 backend now
+  receives a `Host` field in that case too, naming the selected target's
+  normalized host and port. A backend
+  TLS SNI override always dials over HTTP/1.1 on this bridge, so only the
+  HTTP/1.1 `Host` value changes with it.
 
 ## [1.0.1] - 2026-12-04
 
