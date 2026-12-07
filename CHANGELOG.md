@@ -194,9 +194,8 @@ with `contracts-edge-1.1.0`. See
   Before, the HTTP/1.1 client derived `Host` from the dial URL (the SNI server
   name when a backend TLS SNI override rewrote it), and an HTTP/2 backend got
   no `Host` field, only `:authority` from the dial URL. An HTTP/2 backend now
-  receives a `Host` field in that case too, naming the target as configured
-  (a non-canonical IPv6 spelling stays in `Host` while `:authority` is
-  canonical). A backend
+  receives a `Host` field in that case too, naming the selected target's
+  normalized host and port. A backend
   TLS SNI override always dials over HTTP/1.1 on this bridge, so only the
   HTTP/1.1 `Host` value changes with it.
 
