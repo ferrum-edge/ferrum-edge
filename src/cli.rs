@@ -1479,6 +1479,11 @@ fn resolve_health_target(args: &HealthArgs) -> Result<(String, u16, bool), Strin
         match value.parse::<std::net::IpAddr>() {
             Ok(std::net::IpAddr::V4(ip)) if ip.is_unspecified() => "127.0.0.1".to_string(),
             Ok(std::net::IpAddr::V6(ip)) if ip.is_unspecified() => "::1".to_string(),
+            Ok(std::net::IpAddr::V6(ip))
+                if ip.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified()) =>
+            {
+                "127.0.0.1".to_string()
+            }
             Ok(ip) => ip.to_string(),
             Err(_) => return Err("FERRUM_ADMIN_BIND_ADDRESS must be an IP address".to_string()),
         }
@@ -2127,6 +2132,12 @@ mod tests {
                 "FERRUM_CONF_PATH_AWS",
                 "FERRUM_CONF_PATH_AZURE",
                 "FERRUM_CONF_PATH_GCP",
+                "FERRUM_ADMIN_BIND_ADDRESS",
+                "FERRUM_ADMIN_BIND_ADDRESS_FILE",
+                "FERRUM_ADMIN_BIND_ADDRESS_VAULT",
+                "FERRUM_ADMIN_BIND_ADDRESS_AWS",
+                "FERRUM_ADMIN_BIND_ADDRESS_AZURE",
+                "FERRUM_ADMIN_BIND_ADDRESS_GCP",
                 "FERRUM_ADMIN_HTTP_PORT",
                 "FERRUM_ADMIN_HTTPS_PORT",
             ] {
@@ -2192,5 +2203,96 @@ mod tests {
 
         execute_health(&args).unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn health_target_maps_wildcard_and_ipv4_mapped_unspecified_bind_addresses() {
+        // Issue #7591: wildcard binds map to loopback (`0.0.0.0`, `::ffff:0.0.0.0`,
+        // and `::ffff:0:0` -> `127.0.0.1`; `::` -> `::1`), while concrete IPv4,
+        // IPv6, and non-unspecified IPv4-mapped addresses are preserved.
+        const CHILD_CASE: &str = "FERRUM_TEST_HEALTH_BIND_CASE";
+        let cases: &[(&str, &str, &str, &str)] = &[
+            // (conf_settings, env_bind_addr, expected_host, expected_host_port)
+            ("", "::ffff:0.0.0.0", "127.0.0.1", "127.0.0.1:8080"),
+            ("", "::ffff:0:0", "127.0.0.1", "127.0.0.1:8080"),
+            ("", "::", "::1", "[::1]:8080"),
+            ("", "0.0.0.0", "127.0.0.1", "127.0.0.1:8080"),
+            ("", "10.0.0.5", "10.0.0.5", "10.0.0.5:8080"),
+            ("", "2001:db8::1", "2001:db8::1", "[2001:db8::1]:8080"),
+            (
+                "",
+                "::ffff:10.0.0.5",
+                "::ffff:10.0.0.5",
+                "[::ffff:10.0.0.5]:8080",
+            ),
+            (
+                "FERRUM_ADMIN_BIND_ADDRESS = ::ffff:0.0.0.0\n",
+                "",
+                "127.0.0.1",
+                "127.0.0.1:8080",
+            ),
+        ];
+
+        if let Ok(index) = std::env::var(CHILD_CASE) {
+            let (_, _, expected_host, expected_host_port) =
+                cases[index.parse::<usize>().expect("valid case index")];
+            let args = HealthArgs {
+                settings: None,
+                port: Some(8080),
+                host: None,
+                tls: false,
+                tls_no_verify: false,
+                live: false,
+            };
+            let (host, port, use_tls) =
+                resolve_health_target(&args).expect("health target should resolve");
+            assert_eq!(host, expected_host);
+            assert_eq!(port, 8080);
+            assert!(!use_tls);
+            assert_eq!(format_host_port(&host, port), expected_host_port);
+            return;
+        }
+
+        for (index, (settings, env_bind, _, _)) in cases.iter().enumerate() {
+            let directory = tempfile::tempdir().unwrap();
+            if !settings.is_empty() {
+                std::fs::write(directory.path().join("ferrum.conf"), settings).unwrap();
+            }
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .arg("--exact")
+                .arg("cli::tests::health_target_maps_wildcard_and_ipv4_mapped_unspecified_bind_addresses")
+                .current_dir(directory.path())
+                .env(CHILD_CASE, index.to_string());
+            for key in [
+                "FERRUM_CONF_PATH",
+                "FERRUM_CONF_PATH_FILE",
+                "FERRUM_CONF_PATH_VAULT",
+                "FERRUM_CONF_PATH_AWS",
+                "FERRUM_CONF_PATH_AZURE",
+                "FERRUM_CONF_PATH_GCP",
+                "FERRUM_ADMIN_BIND_ADDRESS",
+                "FERRUM_ADMIN_BIND_ADDRESS_FILE",
+                "FERRUM_ADMIN_BIND_ADDRESS_VAULT",
+                "FERRUM_ADMIN_BIND_ADDRESS_AWS",
+                "FERRUM_ADMIN_BIND_ADDRESS_AZURE",
+                "FERRUM_ADMIN_BIND_ADDRESS_GCP",
+                "FERRUM_ADMIN_HTTP_PORT",
+                "FERRUM_ADMIN_HTTPS_PORT",
+            ] {
+                command.env_remove(key);
+            }
+            if !env_bind.is_empty() {
+                command.env("FERRUM_ADMIN_BIND_ADDRESS", env_bind);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "case {index}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
     }
 }
