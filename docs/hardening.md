@@ -15,7 +15,7 @@ Companion documents:
 
 > **Release status.** Ferrum Edge publishes semantic-versioned releases; the
 > [Releases page](https://github.com/ferrum-edge/ferrum-edge/releases) shows the
-> current one (see [CHANGELOG.md](../CHANGELOG.md#100---2026-12-02)). From 1.0.0
+> current one (see [CHANGELOG.md](../CHANGELOG.md#110---2026-12-07)). From 1.0.0
 > onward, [support_policy.md](support_policy.md) defines what each setting here
 > promises across releases and which release receives security fixes.
 

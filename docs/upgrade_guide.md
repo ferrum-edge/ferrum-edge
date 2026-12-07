@@ -43,12 +43,25 @@ the verified `v1.1.0` release commit after the Edge release is published; move
 downstream contract pins when each consumer adopts 1.1.0.
 
 - **Upgrading from 1.0.1:** In-place binary/image replacement on the same
-  database. Take a `GET /backup` export first, as for every upgrade. Replace CP
-  and DP together in one maintenance window: CP/DP require an exact ConfigSync
-  build identity match (`1.1.0+configsync.r10`).
+  database. Take a `GET /backup` export first, as for every upgrade. Upgrade
+  every CP first, then every DP immediately afterwards, in one maintenance
+  window ([support policy](support_policy.md#control-plane--data-plane-version-skew),
+  [Upgrade Order](#upgrade-order)). CP/DP require an exact ConfigSync build
+  identity match (`1.1.0+configsync.r10`): an upgraded CP refuses a 1.0.1 DP,
+  which keeps serving its last applied configuration only until
+  `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` measured from its last applied snapshot,
+  so replace the DPs right after the CPs, behind a load balancer that honours
+  readiness. Native mesh data planes are upgraded in the same order:
+  `MeshSubscribe` refuses a peer on another major.minor version, so a 1.0.x mesh
+  data plane does not accept a 1.1.0 control plane's slices (it keeps serving
+  its last accepted slice) until it is upgraded too.
 - **Upgrading from 0.9.21:** Follow the full [Upgrading to 1.0.0](#upgrading-to-100)
-  procedure below using the `v1.1.0` binary, Helm `appVersion: 1.1.0` images,
-  and `contracts-edge-1.1.0`.
+  procedure below with the 1.1.0 artifacts. That procedure was written for
+  1.0.1: wherever it names the `v1.0.1` or 1.0.1 binary, Helm
+  `appVersion: 1.0.1` images, the `1.0.1+configsync.r10` build identity, or
+  `contracts-edge-1.0.1`, use the `v1.1.0` binary, `appVersion: 1.1.0` images,
+  `1.1.0+configsync.r10`, and `contracts-edge-1.1.0` instead. Then review the
+  1.1.0 behavior changes below.
 
 Review these behavior changes before upgrading (details in
 [CHANGELOG.md](../CHANGELOG.md#110---2026-12-07)):
@@ -56,9 +69,11 @@ Review these behavior changes before upgrading (details in
 1. **Repeated query credentials are refused.** A request whose configured
    `key_auth`, `jwt_auth`, `jwks_auth` or `oauth2_introspection` query
    credential name occurs in more than one `&`-separated pair is refused with
-   `401` for the whole request, and an `oidc_relying_party` callback that
-   repeats `state`, `code` or `error` gets `400`. Clients that send a query
-   credential twice must send it once.
+   `401` for the whole request once it reaches the authentication phase. An
+   `oidc_relying_party` callback is answered earlier, when the request is
+   received: one that repeats `state`, `code` or `error` gets `400` before the
+   authentication phase runs. Clients that send a query credential twice must
+   send it once.
 2. **`ai_rate_limiter` answers an oversized request with `400`** (#7568). A
    request whose own reservation is larger than the whole effective ceiling is
    refused before the budget is consulted with a non-retryable `400` and no
@@ -73,7 +88,11 @@ Review these behavior changes before upgrading (details in
    rotation note in the changelog entry before mixing versions.
 5. **HTTP/3 requests bridged to HTTP/1.1 and HTTP/2 backends send the target's
    full authority as `Host`** (#7566), the same as the HTTP/1.1 and HTTP/2
-   frontends. `preserve_host_header: true` is unchanged.
+   frontends. With `preserve_host_header: true` the client's `Host` is still
+   forwarded as before; if a request transform removes `Host`, the bridge now
+   sends the target authority explicitly, which differs from the old behavior
+   only when a backend TLS SNI override has rewritten the dial URL (the old
+   bridge derived `Host` from the SNI name).
 
 ## Upgrading to 1.0.1
 

@@ -188,7 +188,11 @@ with `contracts-edge-1.1.0`. See
   frontends sent `127.0.0.1:19101`. The bridge now sends the selected target's
   host and port with the scheme's default port omitted, as
   [docs/routing.md](docs/routing.md#outbound-host-header) documents for every
-  backend transport. `preserve_host_header: true` is unchanged.
+  backend transport. A request that keeps its `Host` under
+  `preserve_host_header: true` is unchanged. When a request transform removes
+  `Host`, the bridge now sends the selected target's authority instead of
+  letting the HTTP client derive it from the dial URL, which a backend TLS SNI
+  override has rewritten to the SNI server name.
 
 ## [1.0.1] - 2026-12-04
 
