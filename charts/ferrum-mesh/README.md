@@ -57,7 +57,7 @@ the data planes cannot reach it.
 
 ## Container image tag
 
-The current `appVersion` is **1.0.1**, the v1.0.1 release (until `v1.0.1`
+The current `appVersion` is **1.1.0**, the v1.1.0 release (until `v1.1.0`
 images are published, pin a published tag from the container registry). The
 shared tag feeds mesh/control-plane, injector sidecar/capture-init and
 CNI/node-agent images; explicit node-agent or injector overrides must match the same release.

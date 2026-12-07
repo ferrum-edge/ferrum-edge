@@ -588,16 +588,15 @@ Verify signed Contracts tags as described in the Contracts
 [release signing](https://github.com/ferrum-edge/ferrum-contracts/blob/main/docs/release-signing.md)
 guide.
 
-**v1.0.1** is the `1.0.1` release of Ferrum Edge, prepared to publish the first
-1.0 binary and container artifacts (`v1.0.0` was tagged at `300d8d064e` without
-published binaries or container images due to macOS runner timeouts fixed in
-#7563): the [support policy](docs/support_policy.md) applies from 1.0.0 onward,
-the core database schema is frozen with forward-only migrations, unknown
-configuration keys are refused, and settings that were accepted but never
-applied are removed. Once published, consumers pair Edge `v1.0.1` with
-`contracts-edge-1.0.1`. See the
-[upgrade guide](docs/upgrade_guide.md#upgrading-to-101) for deployment and
-fresh-database details.
+**v1.1.0** is the current release of Ferrum Edge, a minor release on the 1.x
+line: the [support policy](docs/support_policy.md) applies from 1.0.0 onward,
+and the core database schema stays frozen with forward-only migrations (1.1.0
+adds none). Once published, consumers pair Edge `v1.1.0` with
+`contracts-edge-1.1.0`. See the
+[upgrade guide](docs/upgrade_guide.md#upgrading-to-110) for the behavior
+changes to review before upgrading, and the
+[1.0.0 section](docs/upgrade_guide.md#upgrading-to-100) for upgrading from
+`0.x`.
 
 Changing any of the Edge source files below changes an Edge-owned contract and
 requires a matching ferrum-contracts PR that refreshes the vocabulary from the

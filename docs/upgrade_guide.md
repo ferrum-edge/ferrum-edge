@@ -33,6 +33,48 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Upgrading to 1.1.0
+
+1.1.0 is a minor release on the 1.x line. The frozen `V001` core database
+schema is unchanged and 1.1.0 adds no forward migrations, so a 1.0.1 database
+is used as is. ConfigSync revision `10` is unchanged; the build identity is now
+`1.1.0+configsync.r10`. The matching `contracts-edge-1.1.0` release is cut from
+the verified `v1.1.0` release commit after the Edge release is published; move
+downstream contract pins when each consumer adopts 1.1.0.
+
+- **Upgrading from 1.0.1:** In-place binary/image replacement on the same
+  database. Take a `GET /backup` export first, as for every upgrade. Replace CP
+  and DP together in one maintenance window: CP/DP require an exact ConfigSync
+  build identity match (`1.1.0+configsync.r10`).
+- **Upgrading from 0.9.21:** Follow the full [Upgrading to 1.0.0](#upgrading-to-100)
+  procedure below using the `v1.1.0` binary, Helm `appVersion: 1.1.0` images,
+  and `contracts-edge-1.1.0`.
+
+Review these behavior changes before upgrading (details in
+[CHANGELOG.md](../CHANGELOG.md#110---2026-12-07)):
+
+1. **Repeated query credentials are refused.** A request whose configured
+   `key_auth`, `jwt_auth`, `jwks_auth` or `oauth2_introspection` query
+   credential name occurs in more than one `&`-separated pair is refused with
+   `401` for the whole request, and an `oidc_relying_party` callback that
+   repeats `state`, `code` or `error` gets `400`. Clients that send a query
+   credential twice must send it once.
+2. **`ai_rate_limiter` answers an oversized request with `400`** (#7568). A
+   request whose own reservation is larger than the whole effective ceiling is
+   refused before the budget is consulted with a non-retryable `400` and no
+   `Retry-After`, instead of a `429`. Clients that treated that `429` as
+   retryable now see a terminal error.
+3. **Sample `docker-compose.yml` profiles** (#7573). A bare
+   `docker-compose up` no longer starts `ferrum-sqlite` and `postgres`; run
+   `docker-compose up ferrum-sqlite` or pass `--profile`.
+4. **`backend_path` and target `path` ending in `/`** (#7567). The forwarded
+   path is joined with exactly one `/` (`/base/x`, not `/base//x`). If your
+   backend answers the two differently, read the `ai_semantic_cache` prefix
+   rotation note in the changelog entry before mixing versions.
+5. **HTTP/3 requests bridged to HTTP/1.1 and HTTP/2 backends send the target's
+   full authority as `Host`** (#7566), the same as the HTTP/1.1 and HTTP/2
+   frontends. `preserve_host_header: true` is unchanged.
+
 ## Upgrading to 1.0.1
 
 1.0.1 is the `v1.0.1` release of Ferrum Edge, prepared to publish the first 1.0
