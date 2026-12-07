@@ -100,7 +100,7 @@ Review these behavior changes before upgrading (details in
    TLS SNI override rewrote it), and an HTTP/2 backend got no `Host` field at
    all, only `:authority` from the dial URL. An HTTP/2 backend in that setup now
    also receives a `Host` field naming the selected target's normalized host
-   and port. A backend TLS SNI
+   and port, with the scheme's default port omitted. A backend TLS SNI
    override always dials over HTTP/1.1 on this bridge, so only an HTTP/1.1
    backend's `Host` value changes with it (SNI name before, target authority
    now).
