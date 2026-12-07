@@ -5945,6 +5945,7 @@ fn h3_request_handler_boxes_its_largest_dispatch_relays() {
     for name in [
         "boxed_dispatch_grpc_native_h3",
         "boxed_proxy_to_backend_h3_streaming",
+        "boxed_run_authentication_phase_with_envelope",
     ] {
         let relay = name.strip_prefix("boxed_").expect("factory naming");
         let relay_call = format!("{relay}(");
