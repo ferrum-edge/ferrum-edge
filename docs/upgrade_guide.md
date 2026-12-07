@@ -99,9 +99,10 @@ Review these behavior changes before upgrading (details in
    got a `Host` derived from the dial URL (the SNI server name when a backend
    TLS SNI override rewrote it), and an HTTP/2 backend got no `Host` field at
    all, only `:authority` from the dial URL. An HTTP/2 backend in that setup now
-   receives a `Host` field, which differs from `:authority` when an SNI
-   override is set; a backend that rejects disagreeing authorities refuses
-   such requests.
+   also receives a `Host` field, equal to `:authority`. A backend TLS SNI
+   override always dials over HTTP/1.1 on this bridge, so only an HTTP/1.1
+   backend's `Host` value changes with it (SNI name before, target authority
+   now).
 
 ## Upgrading to 1.0.1
 
