@@ -69779,8 +69779,61 @@ fn build_http3_backend_headers(
     let mut http3_headers = Vec::with_capacity(headers.len() + 5);
     let connection_listed_strip = headers_mod::parse_connection_listed_from_str_map(headers);
     let peer_trusted = forwarding_peer_is_trusted(ctx.xff_append_ip, &state.trusted_proxies);
+    // `Host` / `:authority` is a singleton matched case-insensitively: exact
+    // lowercase `host` wins over other `host` spellings, which win over
+    // `:authority`, matching `http3::server::build_h3_backend_headers` and
+    // `http3::cross_protocol::build_plain_request_builder` (issue #7590).
+    let original_host_header = headers
+        .get("host")
+        .or_else(|| {
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+                .min_by(|(a, _), (b, _)| a.cmp(b))
+                .map(|(_, value)| value)
+        })
+        .or_else(|| headers.get(":authority"))
+        .or_else(|| {
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(":authority"))
+                .min_by(|(a, _), (b, _)| a.cmp(b))
+                .map(|(_, value)| value)
+        })
+        .map(String::as_str);
+
+    let mut host_sent = false;
     for (name, value) in headers {
         match name.as_str() {
+            n if n.eq_ignore_ascii_case("host") || n.eq_ignore_ascii_case(":authority") => {
+                if host_sent {
+                    continue;
+                }
+                host_sent = true;
+                // Apply per-route `preserve_host_header` override on the
+                // first-attempt H3-native backend path. Mirrors
+                // `proxy_to_backend_http3_retry`, the plain HTTP / direct
+                // H2 / gRPC dispatch paths, and `build_h3_backend_headers`
+                // (H3 frontend → H3 backend). Without this, an H2 frontend
+                // that synthesized `host` from `:authority` (see the
+                // `handle_proxy_request_inner` synthesis above) would
+                // forward the client's external authority to an H3-native
+                // backend even when `preserve_host_header == false`.
+                // HTTP/3 is TLS-only, so the default-port rule is the
+                // `https` one: 443 is omitted, any other port is appended.
+                let host_value: Cow<'_, str> = if proxy.preserve_host_header {
+                    Cow::Borrowed(original_host_header.unwrap_or(value.as_str()))
+                } else {
+                    outbound_host_header_value(
+                        ctx.effective_host,
+                        ctx.effective_port,
+                        Some("https"),
+                    )
+                };
+                if let Ok(hv) = host_value.parse::<hyper::header::HeaderValue>() {
+                    http3_headers.push((hyper::header::HOST, hv));
+                }
+            }
             n if headers_mod::is_backend_request_strip_header(n) => continue,
             // RFC 9110 §7.6.1: also strip every header NAMED in the
             // request's `Connection` field. Hyper rejects `Connection` on
@@ -69799,31 +69852,7 @@ fn build_http3_backend_headers(
             n if headers_mod::is_untrusted_real_ip_header(n, peer_trusted) => {
                 continue;
             }
-            "host" => {
-                // Apply per-route `preserve_host_header` override on the
-                // first-attempt H3-native backend path. Mirrors
-                // `proxy_to_backend_http3_retry`, the plain HTTP / direct
-                // H2 / gRPC dispatch paths, and `build_h3_backend_headers`
-                // (H3 frontend → H3 backend). Without this, an H2 frontend
-                // that synthesized `host` from `:authority` (see the
-                // `handle_proxy_request_inner` synthesis above) would
-                // forward the client's external authority to an H3-native
-                // backend even when `preserve_host_header == false`.
-                // HTTP/3 is TLS-only, so the default-port rule is the
-                // `https` one: 443 is omitted, any other port is appended.
-                let host_value: Cow<'_, str> = if proxy.preserve_host_header {
-                    Cow::Borrowed(value.as_str())
-                } else {
-                    outbound_host_header_value(
-                        ctx.effective_host,
-                        ctx.effective_port,
-                        Some("https"),
-                    )
-                };
-                if let Ok(hv) = host_value.parse::<hyper::header::HeaderValue>() {
-                    http3_headers.push((hyper::header::HOST, hv));
-                }
-            }
+            n if n.starts_with(':') => continue,
             _ => {
                 if let (Ok(header_name), Ok(header_value)) = (name.parse(), value.parse()) {
                     http3_headers.push((header_name, header_value));
@@ -69831,6 +69860,19 @@ fn build_http3_backend_headers(
                     debug!("Skipping invalid HTTP/3 header: {}={}", name, value);
                 }
             }
+        }
+    }
+
+    // No `host` / `:authority` survived the request pipeline (for example,
+    // `request_transformer` removed or renamed `host`). Because the native H3
+    // client builds a path-only URI, `h3` rejects a request with no `Host`
+    // pre-wire (`MissingAuthority`), so synthesize the selected backend
+    // target's authority (default port 443 omitted; issue #7590).
+    if !host_sent {
+        let outbound_host =
+            outbound_host_header_value(ctx.effective_host, ctx.effective_port, Some("https"));
+        if let Ok(hv) = outbound_host.parse::<hyper::header::HeaderValue>() {
+            http3_headers.push((hyper::header::HOST, hv));
         }
     }
 
@@ -69860,7 +69902,7 @@ fn build_http3_backend_headers(
             v,
         ));
     }
-    if let Some(host) = headers.get("host")
+    if let Some(host) = original_host_header
         && let Ok(v) = host.parse()
     {
         http3_headers.push((
@@ -69874,11 +69916,7 @@ fn build_http3_backend_headers(
         http3_headers.push((hyper::header::HeaderName::from_static("via"), v));
     }
     if state.add_forwarded_header {
-        let fwd = build_forwarded_value(
-            ctx.client_ip,
-            proto,
-            headers.get("host").map(|s| s.as_str()),
-        );
+        let fwd = build_forwarded_value(ctx.client_ip, proto, original_host_header);
         if let Ok(v) = fwd.parse() {
             http3_headers.push((hyper::header::HeaderName::from_static("forwarded"), v));
         }
@@ -76675,6 +76713,106 @@ mod tests {
             forwarded,
             vec!["for=203.0.113.9;proto=https;host=api.example"],
             "mixed-case / malformed-folded client Forwarded must not survive"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_h3_backend_headers_synthesize_and_deduplicate_host() {
+        // Shared-invariant sibling parity with `http3::server::build_h3_backend_headers`
+        // (issue #7590): H1/H2 → native-H3 backend headers also rely on a single
+        // `Host` header because the H3 client constructs a path-only URI.
+        let state = make_test_proxy_state_with_env(
+            GatewayConfig::default(),
+            crate::config::env_config::EnvConfig::default(),
+        );
+        let mut rewrite_proxy = test_proxy(ResponseBodyMode::Stream);
+        rewrite_proxy.backend_scheme = Some(BackendScheme::Https);
+        rewrite_proxy.preserve_host_header = false;
+        let mut preserve_proxy = rewrite_proxy.clone();
+        preserve_proxy.preserve_host_header = true;
+
+        let host_values = |out: &[(hyper::header::HeaderName, hyper::header::HeaderValue)]| {
+            out.iter()
+                .filter(|(n, _)| n == hyper::header::HOST)
+                .map(|(_, v)| v.to_str().expect("ascii host").to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let make_ctx = |effective_port: u16| Http3BackendHeaderContext {
+            client_ip: "203.0.113.9",
+            xff_append_ip: "10.0.0.7",
+            effective_host: "h3-backend.example",
+            effective_port,
+            request_is_secure: true,
+            inbound_version: hyper::Version::HTTP_2,
+            content_length: None,
+        };
+
+        // Removed/renamed host still synthesizes the selected backend authority.
+        let missing = HashMap::from([("x-orig-host".to_string(), "client.example".to_string())]);
+        assert_eq!(
+            host_values(&build_http3_backend_headers(
+                &state,
+                &rewrite_proxy,
+                &missing,
+                make_ctx(8443),
+            )),
+            vec!["h3-backend.example:8443"]
+        );
+        assert_eq!(
+            host_values(&build_http3_backend_headers(
+                &state,
+                &preserve_proxy,
+                &missing,
+                make_ctx(443),
+            )),
+            vec!["h3-backend.example"]
+        );
+
+        // Mixed-case `Host` cannot bypass `preserve_host_header = false`.
+        let mixed = HashMap::from([("Host".to_string(), "plugin.example".to_string())]);
+        assert_eq!(
+            host_values(&build_http3_backend_headers(
+                &state,
+                &rewrite_proxy,
+                &mixed,
+                make_ctx(8443),
+            )),
+            vec!["h3-backend.example:8443"]
+        );
+        assert_eq!(
+            host_values(&build_http3_backend_headers(
+                &state,
+                &preserve_proxy,
+                &mixed,
+                make_ctx(8443),
+            )),
+            vec!["plugin.example"]
+        );
+
+        // Multiple spellings + `:authority` collapse to a single `Host`.
+        let multi = HashMap::from([
+            ("HOST".to_string(), "upper.example".to_string()),
+            ("host".to_string(), "lower.example".to_string()),
+            (":authority".to_string(), "auth.example".to_string()),
+        ]);
+        assert_eq!(
+            host_values(&build_http3_backend_headers(
+                &state,
+                &rewrite_proxy,
+                &multi,
+                make_ctx(8443),
+            )),
+            vec!["h3-backend.example:8443"]
+        );
+        assert_eq!(
+            host_values(&build_http3_backend_headers(
+                &state,
+                &preserve_proxy,
+                &multi,
+                make_ctx(8443),
+            )),
+            vec!["lower.example"]
         );
     }
 

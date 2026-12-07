@@ -12700,13 +12700,47 @@ fn build_h3_backend_headers(
     let connection_listed_strip = parse_connection_listed_from_str_map(headers);
     let peer_trusted =
         crate::proxy::forwarding_peer_is_trusted(xff_append_ip, &state.trusted_proxies);
+    // `Host` / `:authority` is a singleton matched case-insensitively: a
+    // request plugin can leave an operator-cased spelling (`Host`) or both
+    // `host` and `:authority` in the map. Exact lowercase `host` wins over
+    // other `host` spellings, which win over `:authority` (matching
+    // `cross_protocol::build_plain_request_builder` and the shared
+    // canonicalizer; issue #7590).
+    let original_host_header = headers
+        .get("host")
+        .or_else(|| {
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+                .min_by(|(a, _), (b, _)| a.cmp(b))
+                .map(|(_, value)| value)
+        })
+        .or_else(|| headers.get(":authority"))
+        .or_else(|| {
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(":authority"))
+                .min_by(|(a, _), (b, _)| a.cmp(b))
+                .map(|(_, value)| value)
+        })
+        .map(String::as_str);
+
+    let mut host_sent = false;
     for (k, v) in headers {
         match k.as_str() {
-            "host" | ":authority" => {
+            // At most one `Host`, whatever spelling(s) of `host` / `:authority`
+            // the map holds (issue #7590).
+            name if name.eq_ignore_ascii_case("host")
+                || name.eq_ignore_ascii_case(":authority") =>
+            {
+                if host_sent {
+                    continue;
+                }
+                host_sent = true;
                 // HTTP/3 is TLS-only, so the default-port rule is the
                 // `https` one: 443 is omitted, any other port is appended.
                 let host_val: std::borrow::Cow<'_, str> = if proxy.preserve_host_header {
-                    std::borrow::Cow::Borrowed(v.as_str())
+                    std::borrow::Cow::Borrowed(original_host_header.unwrap_or(v.as_str()))
                 } else {
                     crate::proxy::outbound_host_header_value(
                         effective_backend_host,
@@ -12751,6 +12785,22 @@ fn build_h3_backend_headers(
         }
     }
 
+    // No `host` / `:authority` survived the request pipeline (for example,
+    // `request_transformer` removed or renamed `host`). Because the native H3
+    // client builds a path-only URI, `h3` rejects a request with no `Host`
+    // pre-wire (`MissingAuthority`), so synthesize the selected backend
+    // target's authority (default port 443 omitted; issue #7590).
+    if !host_sent {
+        let outbound_host = crate::proxy::outbound_host_header_value(
+            effective_backend_host,
+            effective_backend_port,
+            Some("https"),
+        );
+        if let Ok(val) = http::header::HeaderValue::from_str(&outbound_host) {
+            h3_headers.push((http::header::HOST, val));
+        }
+    }
+
     // RFC 8470 §5.2: when this request arrived over TLS 1.3 0-RTT early data
     // and the gateway forwards it to the backend, advertise `Early-Data: 1`
     // so the origin server can apply its own replay-safety policy (return
@@ -12788,7 +12838,7 @@ fn build_h3_backend_headers(
     ));
 
     // X-Forwarded-Host
-    if let Some(host) = headers.get("host").or_else(|| headers.get(":authority"))
+    if let Some(host) = original_host_header
         && let Ok(val) = http::header::HeaderValue::from_str(host)
     {
         h3_headers.push((
@@ -12806,11 +12856,8 @@ fn build_h3_backend_headers(
 
     // Forwarded (RFC 7239)
     if state.add_forwarded_header {
-        let host = headers
-            .get("host")
-            .or_else(|| headers.get(":authority"))
-            .map(|s| s.as_str());
-        let fwd = crate::proxy::build_forwarded_value(client_ip, request_scheme, host);
+        let fwd =
+            crate::proxy::build_forwarded_value(client_ip, request_scheme, original_host_header);
         if let Ok(val) = http::header::HeaderValue::from_str(&fwd) {
             h3_headers.push((http::header::HeaderName::from_static("forwarded"), val));
         }
@@ -23091,6 +23138,293 @@ mod build_h3_backend_headers_tests {
             Some(&b"203.0.113.1"[..]),
             "direct connections must not duplicate the peer"
         );
+    }
+
+    fn minimal_target(host: &str, port: u16) -> crate::config::types::UpstreamTarget {
+        serde_json::from_value(serde_json::json!({
+            "host": host,
+            "port": port,
+        }))
+        .expect("minimal upstream target should deserialize")
+    }
+
+    fn host_values(
+        headers: &[(http::header::HeaderName, http::header::HeaderValue)],
+    ) -> Vec<String> {
+        headers
+            .iter()
+            .filter(|(n, _)| n == http::header::HOST)
+            .map(|(_, v)| v.to_str().expect("ascii Host value").to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn native_h3_synthesizes_backend_authority_when_host_was_removed_or_renamed() {
+        // Issue #7590: when `request_transformer` removes or renames `host`,
+        // no authority survives in `headers`. Native H3 dispatch builds a
+        // path-only URI, so omitting `Host` fails pre-wire with
+        // `MissingAuthority`. Synthesize the selected backend authority under
+        // both `preserve_host_header = false` and `preserve_host_header = true`.
+        let state = minimal_proxy_state();
+        let headers =
+            HashMap::from([("x-original-host".to_string(), "client.example".to_string())]);
+
+        for preserve_host_header in [false, true] {
+            let mut proxy = minimal_proxy();
+            proxy.backend_host = "template.example".to_string();
+            proxy.backend_port = 443;
+            proxy.preserve_host_header = preserve_host_header;
+
+            // Default HTTPS port 443 is omitted.
+            let out_default = build_h3_backend_headers(
+                &proxy,
+                None,
+                &headers,
+                "203.0.113.1",
+                "203.0.113.1",
+                &state,
+                true,
+                false,
+            );
+            assert_eq!(
+                host_values(&out_default),
+                vec!["template.example"],
+                "preserve_host_header={preserve_host_header}: missing Host must synthesize default-port authority"
+            );
+
+            // Non-default port is included, and an upstream target overrides
+            // the proxy template host/port.
+            let target = minimal_target("upstream-1.internal", 8443);
+            let out_upstream = build_h3_backend_headers(
+                &proxy,
+                Some(&target),
+                &headers,
+                "203.0.113.1",
+                "203.0.113.1",
+                &state,
+                true,
+                false,
+            );
+            assert_eq!(
+                host_values(&out_upstream),
+                vec!["upstream-1.internal:8443"],
+                "preserve_host_header={preserve_host_header}: missing Host must synthesize selected upstream authority"
+            );
+            assert!(
+                !header_present(&out_upstream, "x-forwarded-host"),
+                "X-Forwarded-Host must stay absent when no inbound host survived"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_h3_host_rewrite_formats_default_non_default_and_ipv6_ports() {
+        let state = minimal_proxy_state();
+        let headers = HashMap::from([("host".to_string(), "client.example:9443".to_string())]);
+
+        let mut proxy_default = minimal_proxy();
+        proxy_default.backend_host = "backend.example".to_string();
+        proxy_default.backend_port = 443;
+        proxy_default.preserve_host_header = false;
+        let out_default = build_h3_backend_headers(
+            &proxy_default,
+            None,
+            &headers,
+            "203.0.113.1",
+            "203.0.113.1",
+            &state,
+            true,
+            false,
+        );
+        assert_eq!(host_values(&out_default), vec!["backend.example"]);
+
+        let mut proxy_non_default = minimal_proxy();
+        proxy_non_default.backend_host = "backend.example".to_string();
+        proxy_non_default.backend_port = 8443;
+        proxy_non_default.preserve_host_header = false;
+        let out_non_default = build_h3_backend_headers(
+            &proxy_non_default,
+            None,
+            &headers,
+            "203.0.113.1",
+            "203.0.113.1",
+            &state,
+            true,
+            false,
+        );
+        assert_eq!(host_values(&out_non_default), vec!["backend.example:8443"]);
+
+        // Port 80 is NOT the default for HTTP/3 (TLS-only), so it is kept.
+        let mut proxy_port_80 = minimal_proxy();
+        proxy_port_80.backend_host = "backend.example".to_string();
+        proxy_port_80.backend_port = 80;
+        proxy_port_80.preserve_host_header = false;
+        let out_port_80 = build_h3_backend_headers(
+            &proxy_port_80,
+            None,
+            &headers,
+            "203.0.113.1",
+            "203.0.113.1",
+            &state,
+            true,
+            false,
+        );
+        assert_eq!(host_values(&out_port_80), vec!["backend.example:80"]);
+
+        // IPv6 literals are bracketed for both default and non-default ports.
+        let ipv6_default = minimal_target("::1", 443);
+        let out_v6_default = build_h3_backend_headers(
+            &proxy_non_default,
+            Some(&ipv6_default),
+            &headers,
+            "203.0.113.1",
+            "203.0.113.1",
+            &state,
+            true,
+            false,
+        );
+        assert_eq!(host_values(&out_v6_default), vec!["[::1]"]);
+
+        let ipv6_custom = minimal_target("::1", 8443);
+        let out_v6_custom = build_h3_backend_headers(
+            &proxy_non_default,
+            Some(&ipv6_custom),
+            &headers,
+            "203.0.113.1",
+            "203.0.113.1",
+            &state,
+            true,
+            false,
+        );
+        assert_eq!(host_values(&out_v6_custom), vec!["[::1]:8443"]);
+    }
+
+    #[tokio::test]
+    async fn native_h3_deduplicates_host_and_authority_and_matches_mixed_case_host() {
+        // Issue #7590: `Host` / `:authority` must be treated as a
+        // case-insensitive singleton — never duplicated when both `host` and
+        // `:authority` (or multiple spellings) are present, and a lone
+        // mixed-case `Host` must not bypass `preserve_host_header = false`.
+        let mut state = minimal_proxy_state();
+        state.add_forwarded_header = true;
+
+        let mut rewrite_proxy = minimal_proxy();
+        rewrite_proxy.backend_host = "backend.example".to_string();
+        rewrite_proxy.backend_port = 8443;
+        rewrite_proxy.preserve_host_header = false;
+
+        let mut preserve_proxy = rewrite_proxy.clone();
+        preserve_proxy.preserve_host_header = true;
+
+        // Simultaneous `host` + `:authority` emits exactly one `Host`.
+        let both = HashMap::from([
+            ("host".to_string(), "client.example".to_string()),
+            (":authority".to_string(), "authority.example".to_string()),
+        ]);
+        let out_both_rewrite = build_h3_backend_headers(
+            &rewrite_proxy,
+            None,
+            &both,
+            "203.0.113.1",
+            "203.0.113.1",
+            &state,
+            true,
+            false,
+        );
+        assert_eq!(
+            host_values(&out_both_rewrite),
+            vec!["backend.example:8443"],
+            "simultaneous host + :authority must emit a single rewritten Host"
+        );
+        let out_both_preserve = build_h3_backend_headers(
+            &preserve_proxy,
+            None,
+            &both,
+            "203.0.113.1",
+            "203.0.113.1",
+            &state,
+            true,
+            false,
+        );
+        assert_eq!(
+            host_values(&out_both_preserve),
+            vec!["client.example"],
+            "simultaneous host + :authority must emit a single preserved Host preferring lowercase `host`"
+        );
+
+        // Lone mixed-case `Host` must not bypass `preserve_host_header = false`,
+        // and must be preserved + reflected in forwarding metadata when true.
+        let mixed_only = HashMap::from([("Host".to_string(), "plugin.example".to_string())]);
+        let out_mixed_rewrite = build_h3_backend_headers(
+            &rewrite_proxy,
+            None,
+            &mixed_only,
+            "203.0.113.1",
+            "203.0.113.1",
+            &state,
+            true,
+            false,
+        );
+        assert_eq!(
+            host_values(&out_mixed_rewrite),
+            vec!["backend.example:8443"],
+            "mixed-case Host must not bypass preserve_host_header = false"
+        );
+        assert_eq!(
+            header_value(&out_mixed_rewrite, "x-forwarded-host").and_then(|v| v.to_str().ok()),
+            Some("plugin.example")
+        );
+        assert_eq!(
+            header_value(&out_mixed_rewrite, "forwarded").and_then(|v| v.to_str().ok()),
+            Some("for=203.0.113.1;proto=https;host=plugin.example")
+        );
+
+        let out_mixed_preserve = build_h3_backend_headers(
+            &preserve_proxy,
+            None,
+            &mixed_only,
+            "203.0.113.1",
+            "203.0.113.1",
+            &state,
+            true,
+            false,
+        );
+        assert_eq!(host_values(&out_mixed_preserve), vec!["plugin.example"]);
+
+        // Multiple mixed-case spellings + `:authority` collapse to one `Host`,
+        // with exact lowercase `host` winning deterministically when preserved.
+        let multi = HashMap::from([
+            ("HOST".to_string(), "upper.example".to_string()),
+            ("host".to_string(), "lower.example".to_string()),
+            ("Host".to_string(), "mixed.example".to_string()),
+            (":authority".to_string(), "auth.example".to_string()),
+        ]);
+        let out_multi_rewrite = build_h3_backend_headers(
+            &rewrite_proxy,
+            None,
+            &multi,
+            "203.0.113.1",
+            "203.0.113.1",
+            &state,
+            true,
+            false,
+        );
+        assert_eq!(
+            host_values(&out_multi_rewrite),
+            vec!["backend.example:8443"]
+        );
+
+        let out_multi_preserve = build_h3_backend_headers(
+            &preserve_proxy,
+            None,
+            &multi,
+            "203.0.113.1",
+            "203.0.113.1",
+            &state,
+            true,
+            false,
+        );
+        assert_eq!(host_values(&out_multi_preserve), vec!["lower.example"]);
     }
 }
 
