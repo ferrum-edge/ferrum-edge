@@ -37008,54 +37008,236 @@ pub async fn run_authentication_phase_with_envelope(
     // The query credential scan memo only saves rescans within this phase;
     // every entry pins the plugin owning its name, so a cancellation that
     // skips the clear below leaves only sound entries.
+    //
+    // The phase is one labeled block, not a nested `async fn`: this future is
+    // awaited inline in `handle_h3_request`, whose worker-stack frame has a
+    // hard budget at `opt-level = 0`, and a second async layer adds a whole
+    // copy of the phase future to that poll chain (it overflowed the 2 MiB
+    // test worker in the H3 bridge dedup tests). Keep synchronous work with
+    // large locals in `#[inline(never)]` helpers for the same reason.
     ctx.clear_query_credential_scans();
-    let outcome = run_authentication_phase_with_scan_memo(
-        auth_mode,
-        auth_plugins,
-        ctx,
-        consumer_index,
-        uses_openai_auth_error_envelope,
-    )
-    .await;
+    let outcome = 'phase: {
+        // Mark every configured query credential location before multi-auth can
+        // stop at the first successful mechanism. Presence is enough to redact:
+        // an invalid token may coexist with a different successful credential and
+        // must not cross the OPA policy-service boundary. A built-in plugin's
+        // discovery also records its scans of its own configured names, which the
+        // repeated-credential check and extraction below reuse; a custom plugin's
+        // discovery records nothing, since its names may be temporary.
+        // Without a query there is nothing to scan, record, or refuse.
+        let has_query = ctx.raw_query_string().is_some();
+        for auth_plugin in auth_plugins {
+            // Only a built-in plugin with a configured query location records,
+            // and only then is its reference taken for the entries to hold.
+            let records = has_query
+                && auth_plugin.has_query_credential_locations()
+                && crate::plugins::is_builtin_plugin(auth_plugin.as_ref());
+            if records {
+                ctx.set_query_credential_scan_recording(Some(auth_plugin));
+            }
+            auth_plugin.mark_query_credentials_for_redaction(ctx);
+            if records {
+                ctx.set_query_credential_scan_recording(None);
+            }
+        }
+        let applicable_auth_plugin_count = auth_plugins
+            .iter()
+            .filter(|plugin| plugin.authentication_applies(ctx))
+            .count();
+
+        if has_query
+            && let Some(reject) =
+                repeated_query_credential_reject(auth_plugins, ctx, uses_openai_auth_error_envelope)
+        {
+            break 'phase Some(reject);
+        }
+
+        match auth_mode {
+            AuthMode::Multi => {
+                // Execute auth plugins; first success stops iteration.
+                // Multi-auth success includes external identity auth (e.g. jwks_auth)
+                // even when no gateway Consumer record exists.
+                let mut last_reject: Option<(u16, Bytes, HashMap<String, String>)> = None;
+                let mut server_reject: Option<(u16, Bytes, HashMap<String, String>)> = None;
+                // Which plugin produced each retained rejection, for the gateway
+                // diagnostic reference detail (issue #5846).
+                let mut last_reject_plugin: Option<&Arc<dyn Plugin>> = None;
+                let mut server_reject_plugin: Option<&Arc<dyn Plugin>> = None;
+                // Every rejecting mechanism's challenge, in chain order, so the
+                // last rejection selected below cannot erase an earlier one's.
+                let mut rejection_challenges = AuthRejectionChallenges::default();
+                for auth_plugin in auth_plugins {
+                    if !auth_plugin.authentication_applies(ctx) {
+                        continue;
+                    }
+                    let deadline = ctx.grpc_deadline_at();
+                    let auth_result = match crate::plugins::await_grpc_deadline(
+                        deadline,
+                        auth_plugin.authenticate(ctx, consumer_index),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(()) => {
+                            ctx.mark_gateway_deadline_response_selected();
+                            let reject = crate::plugins::grpc_deadline_exceeded_plugin_result();
+                            let Some(mut reject) = plugin_result_into_reject_parts(reject) else {
+                                // The phase removes the staged cookies on every
+                                // exit (issue #7162).
+                                ctx.metadata.remove(AUTH_REJECTION_SET_COOKIE_METADATA_KEY);
+                                break 'phase Some((
+                                    500,
+                                    Bytes::from_static(br#"{"error":"Internal error"}"#),
+                                    HashMap::new(),
+                                ));
+                            };
+                            // The deadline reject is this phase's final rejection,
+                            // exactly as single-mode's deadline reject is: it
+                            // carries (and consumes) cookies an earlier mechanism
+                            // staged (issue #7162).
+                            attach_auth_rejection_set_cookie(ctx, &mut reject.headers);
+                            break 'phase Some((reject.status_code, reject.body, reject.headers));
+                        }
+                    };
+                    match auth_result {
+                        reject @ PluginResult::Reject { .. }
+                        | reject @ PluginResult::RejectBinary { .. } => {
+                            if let Some(reject) = plugin_result_into_reject_parts(reject) {
+                                let reject = (reject.status_code, reject.body, reject.headers);
+                                rejection_challenges.collect(auth_plugin, reject.0, &reject.2);
+                                if reject.0 >= 500 {
+                                    if server_reject.is_none() {
+                                        server_reject = Some(reject);
+                                        server_reject_plugin = Some(auth_plugin);
+                                    }
+                                } else {
+                                    last_reject = Some(reject);
+                                    last_reject_plugin = Some(auth_plugin);
+                                }
+                            }
+                        }
+                        PluginResult::Continue => {
+                            if request_is_authenticated(ctx) {
+                                last_reject = None;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let mesh_permissive_only_auth_plugin = applicable_auth_plugin_count == 1
+                    && ctx
+                        .metadata
+                        .get("mesh_request_auth.permissive_missing_token")
+                        .is_some_and(|v| v == "true");
+                if request_is_authenticated(ctx)
+                    || auth_plugins.is_empty()
+                    || applicable_auth_plugin_count == 0
+                    || (last_reject.is_none() && mesh_permissive_only_auth_plugin)
+                {
+                    ctx.metadata.remove(AUTH_REJECTION_SET_COOKIE_METADATA_KEY);
+                    None
+                } else {
+                    let used_missing_reject = server_reject.is_none() && last_reject.is_none();
+                    if let Some(plugin) = server_reject_plugin.or(last_reject_plugin) {
+                        crate::diagnostic_ref::note_rejecting_plugin(ctx, plugin.as_ref());
+                    }
+                    let mut reject = server_reject
+                        .or(last_reject)
+                        .unwrap_or_else(|| missing_authentication_reject(auth_plugins, ctx));
+                    rejection_challenges.apply(&mut reject, auth_plugins, ctx);
+                    attach_auth_rejection_set_cookie(ctx, &mut reject.2);
+                    Some(adapt_auth_reject_for_openai_envelope(
+                        uses_openai_auth_error_envelope,
+                        reject.0,
+                        reject.1,
+                        reject.2,
+                        used_missing_reject,
+                    ))
+                }
+            }
+            AuthMode::Single => {
+                for auth_plugin in auth_plugins {
+                    if !auth_plugin.authentication_applies(ctx) {
+                        continue;
+                    }
+                    if request_is_authenticated(ctx) {
+                        break 'phase None;
+                    }
+                    let deadline = ctx.grpc_deadline_at();
+                    match crate::plugins::await_request_plugin_deadline_with_provenance(
+                        deadline,
+                        auth_plugin.authenticate(ctx, consumer_index),
+                    )
+                    .await
+                    .into_plugin_result(ctx)
+                    {
+                        reject @ PluginResult::Reject { .. }
+                        | reject @ PluginResult::RejectBinary { .. } => {
+                            if let Some(reject) = plugin_result_into_reject_parts(reject) {
+                                crate::diagnostic_ref::note_rejecting_plugin(
+                                    ctx,
+                                    auth_plugin.as_ref(),
+                                );
+                                let mut reject = (reject.status_code, reject.body, reject.headers);
+                                let mut rejection_challenges = AuthRejectionChallenges::default();
+                                rejection_challenges.collect(auth_plugin, reject.0, &reject.2);
+                                rejection_challenges.apply(&mut reject, auth_plugins, ctx);
+                                attach_auth_rejection_set_cookie(ctx, &mut reject.2);
+                                break 'phase Some(adapt_auth_reject_for_openai_envelope(
+                                    uses_openai_auth_error_envelope,
+                                    reject.0,
+                                    reject.1,
+                                    reject.2,
+                                    false,
+                                ));
+                            }
+                        }
+                        PluginResult::Continue => {
+                            if request_is_authenticated(ctx) {
+                                break 'phase None;
+                            }
+                        }
+                    }
+                }
+                let mesh_permissive_only_auth_plugin = applicable_auth_plugin_count == 1
+                    && ctx
+                        .metadata
+                        .get("mesh_request_auth.permissive_missing_token")
+                        .is_some_and(|v| v == "true");
+                ctx.metadata.remove(AUTH_REJECTION_SET_COOKIE_METADATA_KEY);
+                if request_is_authenticated(ctx)
+                    || auth_plugins.is_empty()
+                    || applicable_auth_plugin_count == 0
+                    || mesh_permissive_only_auth_plugin
+                {
+                    None
+                } else {
+                    let reject = missing_authentication_reject(auth_plugins, ctx);
+                    Some(adapt_auth_reject_for_openai_envelope(
+                        uses_openai_auth_error_envelope,
+                        reject.0,
+                        reject.1,
+                        reject.2,
+                        true,
+                    ))
+                }
+            }
+        }
+    };
     ctx.clear_query_credential_scans();
     outcome
 }
 
-async fn run_authentication_phase_with_scan_memo(
-    auth_mode: AuthMode,
+/// The request-wide refusal of a repeated configured query credential, or
+/// `None`. Synchronous and `#[inline(never)]` so its locals stay out of the
+/// authentication phase's async poll frame (see
+/// [`run_authentication_phase_with_envelope`]).
+#[inline(never)]
+fn repeated_query_credential_reject(
     auth_plugins: &[Arc<dyn Plugin>],
     ctx: &mut RequestContext,
-    consumer_index: &ConsumerIndex,
     uses_openai_auth_error_envelope: bool,
 ) -> Option<(u16, Bytes, HashMap<String, String>)> {
-    // Mark every configured query credential location before multi-auth can
-    // stop at the first successful mechanism. Presence is enough to redact:
-    // an invalid token may coexist with a different successful credential and
-    // must not cross the OPA policy-service boundary. A built-in plugin's
-    // discovery also records its scans of its own configured names, which the
-    // repeated-credential check and extraction below reuse; a custom plugin's
-    // discovery records nothing, since its names may be temporary.
-    // Without a query there is nothing to scan, record, or refuse.
-    let has_query = ctx.raw_query_string().is_some();
-    for auth_plugin in auth_plugins {
-        // Only a built-in plugin with a configured query location records,
-        // and only then is its reference taken for the entries to hold.
-        let records = has_query
-            && auth_plugin.has_query_credential_locations()
-            && crate::plugins::is_builtin_plugin(auth_plugin.as_ref());
-        if records {
-            ctx.set_query_credential_scan_recording(Some(auth_plugin));
-        }
-        auth_plugin.mark_query_credentials_for_redaction(ctx);
-        if records {
-            ctx.set_query_credential_scan_recording(None);
-        }
-    }
-    let applicable_auth_plugin_count = auth_plugins
-        .iter()
-        .filter(|plugin| plugin.authentication_applies(ctx))
-        .count();
-
     // A configured query credential name that occurs in more than one `&`
     // pair is ambiguous: Ferrum's decoded map keeps the last occurrence while
     // many backends read the first. It is refused for the whole request, in
@@ -37066,8 +37248,7 @@ async fn run_authentication_phase_with_scan_memo(
     // challenge is left out, since its scheme does not apply here. (A `;` sub-pair alias
     // keeps its established contract: refused by its own plugin, hidden when
     // another mechanism wins.)
-    let repeat_checked_plugins: &[Arc<dyn Plugin>] = if has_query { auth_plugins } else { &[] };
-    for auth_plugin in repeat_checked_plugins {
+    for auth_plugin in auth_plugins {
         let Some(rejection) = auth_plugin.repeated_query_credential_rejection(ctx) else {
             continue;
         };
@@ -37092,175 +37273,7 @@ async fn run_authentication_phase_with_scan_memo(
             ));
         }
     }
-
-    match auth_mode {
-        AuthMode::Multi => {
-            // Execute auth plugins; first success stops iteration.
-            // Multi-auth success includes external identity auth (e.g. jwks_auth)
-            // even when no gateway Consumer record exists.
-            let mut last_reject: Option<(u16, Bytes, HashMap<String, String>)> = None;
-            let mut server_reject: Option<(u16, Bytes, HashMap<String, String>)> = None;
-            // Which plugin produced each retained rejection, for the gateway
-            // diagnostic reference detail (issue #5846).
-            let mut last_reject_plugin: Option<&Arc<dyn Plugin>> = None;
-            let mut server_reject_plugin: Option<&Arc<dyn Plugin>> = None;
-            // Every rejecting mechanism's challenge, in chain order, so the
-            // last rejection selected below cannot erase an earlier one's.
-            let mut rejection_challenges = AuthRejectionChallenges::default();
-            for auth_plugin in auth_plugins {
-                if !auth_plugin.authentication_applies(ctx) {
-                    continue;
-                }
-                let deadline = ctx.grpc_deadline_at();
-                let auth_result = match crate::plugins::await_grpc_deadline(
-                    deadline,
-                    auth_plugin.authenticate(ctx, consumer_index),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(()) => {
-                        ctx.mark_gateway_deadline_response_selected();
-                        let reject = crate::plugins::grpc_deadline_exceeded_plugin_result();
-                        let Some(mut reject) = plugin_result_into_reject_parts(reject) else {
-                            // The phase removes the staged cookies on every
-                            // exit (issue #7162).
-                            ctx.metadata.remove(AUTH_REJECTION_SET_COOKIE_METADATA_KEY);
-                            return Some((
-                                500,
-                                Bytes::from_static(br#"{"error":"Internal error"}"#),
-                                HashMap::new(),
-                            ));
-                        };
-                        // The deadline reject is this phase's final rejection,
-                        // exactly as single-mode's deadline reject is: it
-                        // carries (and consumes) cookies an earlier mechanism
-                        // staged (issue #7162).
-                        attach_auth_rejection_set_cookie(ctx, &mut reject.headers);
-                        return Some((reject.status_code, reject.body, reject.headers));
-                    }
-                };
-                match auth_result {
-                    reject @ PluginResult::Reject { .. }
-                    | reject @ PluginResult::RejectBinary { .. } => {
-                        if let Some(reject) = plugin_result_into_reject_parts(reject) {
-                            let reject = (reject.status_code, reject.body, reject.headers);
-                            rejection_challenges.collect(auth_plugin, reject.0, &reject.2);
-                            if reject.0 >= 500 {
-                                if server_reject.is_none() {
-                                    server_reject = Some(reject);
-                                    server_reject_plugin = Some(auth_plugin);
-                                }
-                            } else {
-                                last_reject = Some(reject);
-                                last_reject_plugin = Some(auth_plugin);
-                            }
-                        }
-                    }
-                    PluginResult::Continue => {
-                        if request_is_authenticated(ctx) {
-                            last_reject = None;
-                            break;
-                        }
-                    }
-                }
-            }
-            let mesh_permissive_only_auth_plugin = applicable_auth_plugin_count == 1
-                && ctx
-                    .metadata
-                    .get("mesh_request_auth.permissive_missing_token")
-                    .is_some_and(|v| v == "true");
-            if request_is_authenticated(ctx)
-                || auth_plugins.is_empty()
-                || applicable_auth_plugin_count == 0
-                || (last_reject.is_none() && mesh_permissive_only_auth_plugin)
-            {
-                ctx.metadata.remove(AUTH_REJECTION_SET_COOKIE_METADATA_KEY);
-                None
-            } else {
-                let used_missing_reject = server_reject.is_none() && last_reject.is_none();
-                if let Some(plugin) = server_reject_plugin.or(last_reject_plugin) {
-                    crate::diagnostic_ref::note_rejecting_plugin(ctx, plugin.as_ref());
-                }
-                let mut reject = server_reject
-                    .or(last_reject)
-                    .unwrap_or_else(|| missing_authentication_reject(auth_plugins, ctx));
-                rejection_challenges.apply(&mut reject, auth_plugins, ctx);
-                attach_auth_rejection_set_cookie(ctx, &mut reject.2);
-                Some(adapt_auth_reject_for_openai_envelope(
-                    uses_openai_auth_error_envelope,
-                    reject.0,
-                    reject.1,
-                    reject.2,
-                    used_missing_reject,
-                ))
-            }
-        }
-        AuthMode::Single => {
-            for auth_plugin in auth_plugins {
-                if !auth_plugin.authentication_applies(ctx) {
-                    continue;
-                }
-                if request_is_authenticated(ctx) {
-                    return None;
-                }
-                let deadline = ctx.grpc_deadline_at();
-                match crate::plugins::await_request_plugin_deadline_with_provenance(
-                    deadline,
-                    auth_plugin.authenticate(ctx, consumer_index),
-                )
-                .await
-                .into_plugin_result(ctx)
-                {
-                    reject @ PluginResult::Reject { .. }
-                    | reject @ PluginResult::RejectBinary { .. } => {
-                        if let Some(reject) = plugin_result_into_reject_parts(reject) {
-                            crate::diagnostic_ref::note_rejecting_plugin(ctx, auth_plugin.as_ref());
-                            let mut reject = (reject.status_code, reject.body, reject.headers);
-                            let mut rejection_challenges = AuthRejectionChallenges::default();
-                            rejection_challenges.collect(auth_plugin, reject.0, &reject.2);
-                            rejection_challenges.apply(&mut reject, auth_plugins, ctx);
-                            attach_auth_rejection_set_cookie(ctx, &mut reject.2);
-                            return Some(adapt_auth_reject_for_openai_envelope(
-                                uses_openai_auth_error_envelope,
-                                reject.0,
-                                reject.1,
-                                reject.2,
-                                false,
-                            ));
-                        }
-                    }
-                    PluginResult::Continue => {
-                        if request_is_authenticated(ctx) {
-                            return None;
-                        }
-                    }
-                }
-            }
-            let mesh_permissive_only_auth_plugin = applicable_auth_plugin_count == 1
-                && ctx
-                    .metadata
-                    .get("mesh_request_auth.permissive_missing_token")
-                    .is_some_and(|v| v == "true");
-            ctx.metadata.remove(AUTH_REJECTION_SET_COOKIE_METADATA_KEY);
-            if request_is_authenticated(ctx)
-                || auth_plugins.is_empty()
-                || applicable_auth_plugin_count == 0
-                || mesh_permissive_only_auth_plugin
-            {
-                None
-            } else {
-                let reject = missing_authentication_reject(auth_plugins, ctx);
-                Some(adapt_auth_reject_for_openai_envelope(
-                    uses_openai_auth_error_envelope,
-                    reject.0,
-                    reject.1,
-                    reject.2,
-                    true,
-                ))
-            }
-        }
-    }
+    None
 }
 
 /// Apply the original HTTP-family scheme reported by a directly connected

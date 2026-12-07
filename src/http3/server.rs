@@ -5106,14 +5106,15 @@ async fn handle_h3_request(
 
     if !auth_plugins.is_empty() {
         let auth_phase_start = std::time::Instant::now();
-        if let Some((status_code, body, mut headers)) = run_authentication_phase_with_envelope(
-            proxy.auth_mode.clone(),
-            auth_plugins,
-            &mut ctx,
-            &consumer_index,
-            plugin_cache_view.uses_openai_auth_error_envelope(),
-        )
-        .await
+        if let Some((status_code, body, mut headers)) =
+            boxed_run_authentication_phase_with_envelope(
+                proxy.auth_mode.clone(),
+                auth_plugins,
+                &mut ctx,
+                &consumer_index,
+                plugin_cache_view.uses_openai_auth_error_envelope(),
+            )
+            .await
         {
             // A completed early body and its request-buffer charge are released
             // before the rejection hooks run (issues #6008, #6009).
@@ -15890,6 +15891,47 @@ impl Drop for H3GrpcUploadPumpGuard {
             pump.abort();
         }
     }
+}
+
+/// The authentication phase future, heap-allocated so it is not a frame slot in
+/// `handle_h3_request`. See [`boxed_run_authentication_phase_with_envelope`].
+type BoxedH3AuthenticationPhaseFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Option<(u16, Bytes, HashMap<String, String>)>> + Send + 'a,
+    >,
+>;
+
+/// The authentication phase, CONSTRUCTED OUT OF LINE and returned boxed.
+///
+/// `handle_h3_request` awaits the authentication phase inline, and at
+/// `opt-level = 0` its whole future is a fixed slot in that one generic poll
+/// frame, charged to every H3 request (with or without auth plugins). Growth in
+/// the phase (the repeated query credential refusal and its scan memo)
+/// overflowed the 2 MiB Tokio test worker in the H3 bridge dedup tests. Like
+/// [`boxed_dispatch_grpc_native_h3`], this boxes a thin `async move`
+/// trampoline, so the handler stores only a pointer and the phase future is
+/// built on the heap when first polled. The cost is one allocation, only for a
+/// request whose route has auth plugins, beside the boxed `authenticate`
+/// futures the phase already allocates. Do not fold this back into the call
+/// site without re-measuring that generic future's stack frame.
+#[inline(never)]
+fn boxed_run_authentication_phase_with_envelope<'a>(
+    auth_mode: crate::config::types::AuthMode,
+    auth_plugins: &'a [Arc<dyn Plugin>],
+    ctx: &'a mut RequestContext,
+    consumer_index: &'a ConsumerIndex,
+    uses_openai_auth_error_envelope: bool,
+) -> BoxedH3AuthenticationPhaseFuture<'a> {
+    Box::pin(async move {
+        run_authentication_phase_with_envelope(
+            auth_mode,
+            auth_plugins,
+            ctx,
+            consumer_index,
+            uses_openai_auth_error_envelope,
+        )
+        .await
+    })
 }
 
 /// One native-H3 gRPC dispatch future, heap-allocated so it is not a frame slot
