@@ -2508,8 +2508,10 @@ impl<T: Clone + Default> Clone for LazyShared<T> {
 pub(crate) struct QueryCredentialScans {
     /// The built-in plugin whose discovery is running, while recording.
     recording: Option<Arc<dyn Plugin>>,
-    /// The first recorded scan, held inline: a route with one configured
-    /// query name (the common case) never allocates for the memo.
+    /// The first recorded scan, held inline in the boxed memo: a route with
+    /// one configured query name (the common case) needs no further
+    /// allocation beyond the memo itself, which exists only while a built-in
+    /// plugin's discovery records during an authentication phase.
     first: Option<((usize, usize), QueryCredentialScan)>,
     /// Every further distinct recorded scan. The map (and its hasher seed)
     /// is created only when a second distinct name is recorded, so building
@@ -2715,8 +2717,12 @@ pub struct RequestContext {
     /// Query credential ambiguity scans that built-in redaction discovery ran
     /// during the current authentication phase; see
     /// [`QueryCredentialScans`]. Lock-free, cleared when the raw query
-    /// changes, and never carried into a clone.
-    query_credential_scans: QueryCredentialScans,
+    /// changes, and never carried into a clone. Boxed and created only when
+    /// discovery starts recording, so every other request's context stays one
+    /// pointer wider rather than carrying the memo inline: H3 request futures
+    /// hold the context in a stack-budgeted frame at `opt-level = 0`, and the
+    /// inline memo overflowed the 2 MiB test worker in the H3 bridge tests.
+    query_credential_scans: Option<Box<QueryCredentialScans>>,
     /// Backend-bound query after `request_transformer` ordered mutations.
     /// `None` means "use [`Self::raw_query_string`] unchanged" (ordinary
     /// no-transform hot path). `Some("")` is an explicit empty outbound query
@@ -4993,7 +4999,7 @@ impl RequestContext {
             headers_materialized: false,
             request_header_passthrough: None,
             raw_query_string: None,
-            query_credential_scans: QueryCredentialScans::default(),
+            query_credential_scans: None,
             outbound_query_string: None,
             replay_request_body_empty_proven: false,
             query_params_materialized: false,
@@ -6697,7 +6703,7 @@ impl RequestContext {
             raw_query_string: self.raw_query_string.clone(),
             // Never carried (see `QueryCredentialScans`); reads here rescan
             // the carried raw query.
-            query_credential_scans: QueryCredentialScans::default(),
+            query_credential_scans: None,
             outbound_query_string: self.outbound_query_string.clone(),
             replay_request_body_empty_proven: self.replay_request_body_empty_proven,
             // Carry the materialization state with the query strings. Leaving
@@ -8326,7 +8332,9 @@ impl RequestContext {
         self.query_params.clear();
         self.query_params_materialized = false;
         self.outbound_query_string = None;
-        self.query_credential_scans.clear_entries();
+        if let Some(memo) = self.query_credential_scans.as_deref_mut() {
+            memo.clear_entries();
+        }
         self.raw_query_string = (!qs.is_empty()).then_some(qs);
     }
 
@@ -8339,7 +8347,11 @@ impl RequestContext {
         let Some(raw_query) = self.raw_query_string.as_deref() else {
             return (false, false);
         };
-        if let Some(scan) = self.query_credential_scans.scan(name) {
+        if let Some(scan) = self
+            .query_credential_scans
+            .as_deref()
+            .and_then(|memo| memo.scan(name))
+        {
             return scan;
         }
         (
@@ -8358,27 +8370,30 @@ impl RequestContext {
         if self.raw_query_string.is_none() {
             return false;
         }
-        if let Some((semicolon_alias, repeated)) = self.query_credential_scans.scan(name) {
+        if let Some((semicolon_alias, repeated)) = self
+            .query_credential_scans
+            .as_deref()
+            .and_then(|memo| memo.scan(name))
+        {
             return semicolon_alias || repeated;
         }
         let (semicolon_alias, repeated) = self.query_credential_scan(name);
-        if let Some(owner) = self.query_credential_scans.recording.clone() {
+        if let Some(memo) = self.query_credential_scans.as_deref_mut()
+            && let Some(owner) = memo.recording.clone()
+        {
             let scan = QueryCredentialScan {
                 semicolon_alias,
                 repeated,
                 _owner: owner,
             };
-            self.query_credential_scans
-                .insert(QueryCredentialScans::key(name), scan);
+            memo.insert(QueryCredentialScans::key(name), scan);
         }
         semicolon_alias || repeated
     }
 
     /// Forget every recorded scan and stop recording.
     pub(crate) fn clear_query_credential_scans(&mut self) {
-        let memo = &mut self.query_credential_scans;
-        memo.recording = None;
-        memo.clear_entries();
+        self.query_credential_scans = None;
     }
 
     /// Record discovery scans only while `owner` is set: the dispatcher sets
@@ -8386,13 +8401,26 @@ impl RequestContext {
     /// each recorded name is owned by that plugin's config, which the entry
     /// keeps alive.
     pub(crate) fn set_query_credential_scan_recording(&mut self, owner: Option<&Arc<dyn Plugin>>) {
-        self.query_credential_scans.recording = owner.cloned();
+        match owner {
+            Some(owner) => {
+                self.query_credential_scans
+                    .get_or_insert_with(Box::default)
+                    .recording = Some(Arc::clone(owner));
+            }
+            None => {
+                if let Some(memo) = self.query_credential_scans.as_deref_mut() {
+                    memo.recording = None;
+                }
+            }
+        }
     }
 
     /// How many scans are recorded (test support).
     #[cfg(feature = "test-support")]
     pub(crate) fn recorded_query_credential_scan_count(&self) -> usize {
-        self.query_credential_scans.len()
+        self.query_credential_scans
+            .as_deref()
+            .map_or(0, QueryCredentialScans::len)
     }
 
     /// Whether the configured query credential `name` is ambiguous in the raw
