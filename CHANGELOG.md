@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-08
+
+1.1.1 is a patch release of Ferrum Edge on the 1.1 line. It updates
+`serde_json` to `1.0.157` for three RustSec advisories and fixes native HTTP/3
+backend `Host` synthesis/deduplication and `ferrum-edge health` probing for
+IPv4-mapped wildcard admin binds (#7594). The frozen `V001` core database
+schema is unchanged and 1.1.1 adds no migrations. ConfigSync revision `10` is
+unchanged; the build identity becomes `1.1.1+configsync.r10`, so mixed
+`1.1.0`/`1.1.1` CP/DP peers refuse to sync and must be upgraded together.
+Consumers pair Edge `v1.1.1` with `contracts-edge-1.1.1`. See
+[Upgrading to 1.1.1](docs/upgrade_guide.md#upgrading-to-111).
+
+### Security
+
+- **Update `serde_json` to `1.0.157` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`,
+  `RUSTSEC-2026-0659`).** Bumps `serde_json` to `1.0.157` across the root
+  workspace (`1.0.154 -> 1.0.157`), the `ebpf/` workspace (`1.0.149 -> 1.0.157`),
+  and every standalone fuzz/benchmark workspace lockfile, resolving:
+  - `RUSTSEC-2026-0649`: deserializing `serde_json::value::RawValue` from a
+    `Map` skipped JSON validation;
+  - `RUSTSEC-2026-0650`: crafted input containing
+    `"$serde_json::private::RawValue"` could bypass the 128-level nesting depth
+    limit and overflow the stack when parsing `Value`;
+  - `RUSTSEC-2026-0659`: deserializing `bool` map keys starting with a
+    non-ASCII character could produce a non-UTF-8 error message.
+
+### Fixed
+
+- **Native HTTP/3 backend requests synthesize and deduplicate the outbound
+  `Host` header** (#7590, #7594). Both the HTTP/3-to-HTTP/3 path
+  (`build_h3_backend_headers`) and the HTTP/1.1/HTTP/2-to-HTTP/3 path
+  (`build_http3_backend_headers`) now match `host` and `:authority`
+  case-insensitively, emit at most one `Host` header (with exact lowercase
+  `host` winning deterministically over other `host` spellings and `:authority`
+  when `preserve_host_header: true`), and synthesize the selected backend
+  target's normalized authority (default HTTPS port `443` omitted, IPv6
+  literals bracketed) whenever `preserve_host_header` is `false` or no
+  authority survives the request pipeline (for example, when
+  `request_transformer` removes or renames `Host`). Before, removing or
+  renaming `Host` left the path-only-URI HTTP/3 backend request with no
+  authority, causing the `h3` client to reject it pre-wire
+  (`MissingAuthority`), and mixed-case or simultaneous `host` + `:authority`
+  headers could emit duplicate `Host` fields or omit `X-Forwarded-Host` /
+  `Forwarded` `host=`. Both paths now also reuse the case-insensitively
+  resolved original host header for `X-Forwarded-Host` and `Forwarded`.
+- **`ferrum-edge health` maps IPv4-mapped unspecified admin bind addresses to
+  `127.0.0.1`** (#7591, #7594). When `FERRUM_ADMIN_BIND_ADDRESS` is set to
+  `::ffff:0.0.0.0` (or `::ffff:0:0`), `ferrum-edge health` now probes
+  `127.0.0.1` instead of trying to connect to the unspecified IPv4-mapped
+  address, matching `0.0.0.0`, [docs/docker.md](docs/docker.md), and
+  `EnvConfig::local_health_probe_source_for_bind`. Concrete IPv4, IPv6, and
+  non-unspecified IPv4-mapped addresses are unchanged.
+
 ## [1.1.0] - 2026-12-07
 
 1.1.0 is a minor release of Ferrum Edge on the 1.x line. It refuses repeated

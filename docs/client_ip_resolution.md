@@ -318,7 +318,7 @@ FERRUM_TRUSTED_PROXIES="10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 ```yaml
 services:
   gateway:
-    image: docker.io/ferrumedge/ferrum-edge:1.1.0
+    image: docker.io/ferrumedge/ferrum-edge:1.1.1
     environment:
       FERRUM_MODE: file
       FERRUM_FILE_CONFIG_PATH: /config/gateway.yaml
