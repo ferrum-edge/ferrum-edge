@@ -22,7 +22,7 @@ Consumers pair Edge `v1.1.1` with `contracts-edge-1.1.1`. See
 ### Security
 
 - **Update `serde_json` to `1.0.157` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`,
-  `RUSTSEC-2026-0659`).** Bumps `serde_json` to `1.0.157` across the root
+  `RUSTSEC-2026-0659`, #7599).** Bumps `serde_json` to `1.0.157` across the root
   workspace (`1.0.154 -> 1.0.157`), the `ebpf/` workspace (`1.0.149 -> 1.0.157`),
   and every standalone fuzz/benchmark workspace lockfile, resolving:
   - `RUSTSEC-2026-0649`: deserializing `serde_json::value::RawValue` from a
