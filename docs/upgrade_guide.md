@@ -33,6 +33,59 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Upgrading to 1.1.1
+
+1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database
+schema is unchanged and 1.1.1 adds no forward migrations, so a 1.1.0 (or 1.0.1)
+database is used as is. ConfigSync revision `10` is unchanged; the build
+identity is now `1.1.1+configsync.r10`. The matching `contracts-edge-1.1.1`
+release is cut from the verified `v1.1.1` release commit after the Edge release
+is published; move downstream contract pins when each consumer adopts 1.1.1.
+
+- **Upgrading from 1.1.0:** In-place binary/image replacement on the same
+  database. Take a `GET /backup` export first, as for every upgrade. Upgrade
+  every CP first, then every DP immediately afterwards, in one maintenance
+  window ([support policy](support_policy.md#control-plane--data-plane-version-skew),
+  [Upgrade Order](#upgrade-order)). CP/DP require an exact ConfigSync build
+  identity match (`1.1.1+configsync.r10`): an upgraded CP refuses a 1.1.0 DP,
+  which keeps serving its last applied configuration while it has no
+  authoritative CP (bounded by `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` and
+  `FERRUM_DP_CONFIG_STALE_ACTION`; see
+  [Bounded last-known-good configuration age](cp_dp_mode.md#bounded-last-known-good-configuration-age)),
+  so replace the DPs right after the CPs, behind a load balancer that honours
+  readiness. Native mesh data planes are upgraded in the same order (CPs before
+  mesh data planes); `MeshSubscribe` checks major.minor compatibility, so
+  `1.1.0` and `1.1.1` mesh peers remain compatible during the rolling upgrade.
+- **Upgrading from 1.0.1:** In-place binary/image replacement on the same
+  database, following the same CP-first then DP upgrade order above. Review the
+  [1.1.0 behavior changes](#upgrading-to-110) below as well as the 1.1.1 fixes,
+  and note that `MeshSubscribe` refuses cross-minor peers (`1.0.x` vs `1.1.1`)
+  until both sides are upgraded.
+- **Upgrading from 0.9.21:** Follow the full [Upgrading to 1.0.0](#upgrading-to-100)
+  procedure below with the 1.1.1 artifacts (reading every `1.0.1` / `v1.0.1` as
+  `1.1.1` / `v1.1.1`, including custom-plugin rebuilds, `openapi.yaml`, Helm
+  `appVersion` images, the `1.1.1+configsync.r10` build identity, and
+  `contracts-edge-1.1.1`), then review the [1.1.0](#upgrading-to-110) and 1.1.1
+  notes.
+
+Review these 1.1.1 fixes and security updates (details in
+[CHANGELOG.md](../CHANGELOG.md#111---2026-12-08)):
+
+1. **`serde_json` updated to `1.0.157`** (`RUSTSEC-2026-0649`,
+   `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`). No configuration or API changes;
+   upgrades the JSON parser across the shipped binary and auxiliary workspaces.
+2. **Native HTTP/3 backend `Host` synthesis and deduplication** (#7590, #7594).
+   Both H3→H3 and H1/H2→H3 backend dispatch now match `host` / `:authority`
+   case-insensitively, emit a single `Host` header, and synthesize the selected
+   backend target's normalized authority (omitting default HTTPS port `443`)
+   whenever `preserve_host_header` is `false` or a request plugin (such as
+   `request_transformer`) removes or renames `Host`. Mixed-case `Host` headers
+   are also propagated consistently to `X-Forwarded-Host` and `Forwarded`.
+3. **`ferrum-edge health` with IPv4-mapped wildcard admin binds** (#7591,
+   #7594). Configuring `FERRUM_ADMIN_BIND_ADDRESS=::ffff:0.0.0.0` (or
+   `::ffff:0:0`) now probes `127.0.0.1` instead of failing against the
+   unspecified IPv4-mapped address.
+
 ## Upgrading to 1.1.0
 
 1.1.0 is a minor release on the 1.x line. The frozen `V001` core database
