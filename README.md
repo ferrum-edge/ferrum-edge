@@ -78,6 +78,25 @@ a missing package; do not change `[profile.dev]` for it.
 
 ## Installation
 
+### Install with Homebrew
+
+The [Ferrum Edge Homebrew tap](https://github.com/ferrum-edge/homebrew-tap) installs the release binary on macOS
+(Apple Silicon and Intel) and Linux (x86_64 and ARM64):
+
+```bash
+brew install ferrum-edge/tap/ferrum-edge
+```
+
+Use the fully qualified name the first time; it trusts just that formula. Nothing
+starts automatically: the formula installs a loopback-only development configuration
+in `$(brew --prefix)/etc/ferrum-edge/`, and `brew services start ferrum-edge` runs it
+as a background service. The tap pins an exact release (`brew info
+ferrum-edge/tap/ferrum-edge` shows it) and verifies it against a SHA-256 digest; that
+is not Apple Developer ID signing or notarization. Linux-only capabilities (eBPF
+capture, the CNI plugin, the node agent, kTLS) are not available on macOS. Installing through Homebrew does not change the
+terms: PolyForm Noncommercial 1.0.0, with commercial use under a separate commercial
+license (see [License](#license)).
+
 ### From Source
 
 The bootstrap below requires Homebrew on macOS or apt- or dnf-based Linux. The
