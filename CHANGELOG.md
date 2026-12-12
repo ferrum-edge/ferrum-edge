@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.1.1] - 2026-12-08
+## [1.1.1] - 2026-12-12
 
 1.1.1 is a patch release of Ferrum Edge on the 1.1 line. It updates
 `serde_json` to `1.0.157` for three RustSec advisories and fixes native HTTP/3
