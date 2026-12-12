@@ -69,7 +69,7 @@ is published; move downstream contract pins when each consumer adopts 1.1.1.
   notes.
 
 Review these 1.1.1 fixes and security updates (details in
-[CHANGELOG.md](../CHANGELOG.md#111---2026-12-08)):
+[CHANGELOG.md](../CHANGELOG.md#111---2026-12-12)):
 
 1. **`serde_json` updated to `1.0.157`** (`RUSTSEC-2026-0649`,
    `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`). No configuration or API changes;
