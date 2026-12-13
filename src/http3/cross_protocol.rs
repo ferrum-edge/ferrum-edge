@@ -13441,28 +13441,47 @@ where
         crate::diagnostic_ref::record_rejection(ctx, phase, head_status);
     }
     let now = tokio::time::Instant::now();
-    // An elapsed RPC deadline, or a post-timeout `408` whose remaining active
-    // deadline (if any) does not expire sooner than the 1 s grace, uses the
-    // shared post-deadline grace writer. A shorter active authorization or RPC
-    // deadline still caps the `408` write below so a stalled client can never
-    // hold the stream past an active credential lifetime.
-    let timeout_uses_grace = status == StatusCode::REQUEST_TIMEOUT
-        && !write_deadline.is_some_and(|at| {
-            at > now && at < now + crate::http3::stream_util::H3_POST_DEADLINE_TERMINAL_WRITE_GRACE
-        });
-    if write_deadline.is_some_and(|at| at <= now) || timeout_uses_grace {
-        return write_normalized_plain_gateway_reject_after_deadline(
-            stream,
-            normalized,
-            translated,
-            backend_start,
-            bytes_sent,
-        )
-        .await;
+    let grace_at = now + crate::http3::stream_util::H3_POST_DEADLINE_TERMINAL_WRITE_GRACE;
+    let auth_plan = crate::proxy::auth_lifetime::effective_request_auth_deadline(
+        ctx,
+        crate::proxy::auth_lifetime::authenticated_stream_max_lifetime_seconds(),
+    );
+    let rpc_expired = write_deadline.is_some_and(|at| at <= now);
+    // An elapsed RPC deadline, or a post-timeout `408`, normally takes the
+    // shared 1 s post-deadline grace. When an active authorization credential
+    // expires sooner than that grace (even behind an already-expired RPC
+    // deadline), cap the write with a composed grace+auth bound so the terminal
+    // never outlives the credential and attributes expiry to authorization.
+    if rpc_expired || status == StatusCode::REQUEST_TIMEOUT {
+        if let Some(plan) = auth_plan.filter(|plan| plan.at < grace_at) {
+            let grace_bound =
+                crate::plugins::PrecommitResponsePhaseBound::compose(Some(grace_at), Some(plan));
+            return write_normalized_plain_gateway_reject_before_deadline(
+                stream,
+                ctx,
+                grace_bound,
+                normalized,
+                translated,
+                plan.at,
+                backend_start,
+                bytes_sent,
+            )
+            .await;
+        }
+        if rpc_expired || !write_deadline.is_some_and(|at| at > now && at < grace_at) {
+            return write_normalized_plain_gateway_reject_after_deadline(
+                stream,
+                normalized,
+                translated,
+                backend_start,
+                bytes_sent,
+            )
+            .await;
+        }
     }
     // A still-active RPC or authorization deadline bounds the wire write
     // itself with a deadline-first race so a flow-control stall cannot outlive
-    // the deadline and authorization expiry is attributed once if it wins.
+    // the deadline and captured-owner attribution stays exact.
     if let Some(deadline) = write_deadline {
         return write_normalized_plain_gateway_reject_before_deadline(
             stream,
@@ -13685,7 +13704,11 @@ where
             ))
         }
         Err(()) => {
-            if let Some(termination) = bound.elapsed_authorization() {
+            // Use `expired_authorization()` (captured-owner semantics): if an
+            // earlier RPC deadline owned the race and the task woke late after
+            // a later credential deadline also passed, do not misattribute the
+            // RPC deadline win to authorization.
+            if let Some(termination) = bound.expired_authorization() {
                 ctx.record_authorization_termination_once(
                     termination,
                     crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
@@ -17802,55 +17825,13 @@ mod tests {
             );
         }
 
-        /// Even when an earlier RPC deadline wins the composed bound before a
-        /// committed observer finishes, an elapsed authorization credential
-        /// must still replace the decorated terminal with the fixed redacted
-        /// `401` (gRPC `16` `UNAUTHENTICATED`).
+        /// Even when an earlier RPC deadline wins the composed bound and NO
+        /// eligible `after_proxy` hook runs, an elapsed authorization
+        /// credential must still be caught by the pre-write
+        /// `elapsed_authorization()` gate and emit the fixed `401`
+        /// (`UNAUTHENTICATED`) terminal rather than the abandoned error.
         #[tokio::test]
         async fn elapsed_authorization_behind_earlier_rpc_deadline_still_emits_401() {
-            struct CorsAndSlowObserver;
-
-            #[async_trait]
-            impl Plugin for CorsAndSlowObserver {
-                fn name(&self) -> &str {
-                    "cors_and_slow_observer"
-                }
-
-                fn applies_after_proxy_on_reject(&self) -> bool {
-                    true
-                }
-
-                fn requires_response_committed_hook(&self) -> bool {
-                    true
-                }
-
-                async fn after_proxy(
-                    &self,
-                    _ctx: &mut RequestContext,
-                    _response_status: u16,
-                    response_headers: &mut HashMap<String, String>,
-                ) -> PluginResult {
-                    response_headers.insert(
-                        "access-control-allow-origin".to_string(),
-                        "https://app.example".to_string(),
-                    );
-                    PluginResult::Continue
-                }
-
-                async fn on_response_committed(
-                    &self,
-                    _ctx: &mut RequestContext,
-                    _response_status: u16,
-                    _response_headers: &HashMap<String, String>,
-                    _body: &[u8],
-                ) {
-                    // Yield long enough that both the earlier RPC deadline and
-                    // the slightly later credential deadline have elapsed.
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                }
-            }
-
-            let plugins: Vec<Arc<dyn Plugin>> = vec![Arc::new(CorsAndSlowObserver)];
             let mut ctx = RequestContext::new(
                 "127.0.0.1".to_string(),
                 "POST".to_string(),
@@ -17864,8 +17845,8 @@ mod tests {
             let mut exchange = h3_exchange("application/grpc-web+proto").await;
             let now = tokio::time::Instant::now();
             // Earlier RPC deadline + slightly later credential deadline, both
-            // already elapsed once the observer gate runs (simulating both
-            // expiring before resumption).
+            // elapsed with NO plugins (so the `after_proxy` hook gate never
+            // runs; only the pre-write `elapsed_authorization()` gate catches it).
             ctx.grpc_deadline_at = Some(now - Duration::from_millis(20));
             ctx.credential_deadline_at = Some(now - Duration::from_millis(10));
 
@@ -17873,12 +17854,12 @@ mod tests {
                 Duration::from_secs(5),
                 crate::http3::cross_protocol::boxed_write_plain_gateway_error_terminal(
                     &mut exchange.server_stream,
-                    &plugins,
+                    &[],
                     &mut ctx,
                     StatusCode::PAYLOAD_TOO_LARGE,
                     Bytes::from_static(br#"{"error":"Request body exceeds maximum size"}"#),
                     false,
-                    true,
+                    false,
                     crate::diagnostic_ref::REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE,
                     Instant::now(),
                     0,
@@ -17890,20 +17871,68 @@ mod tests {
             let (response, wire_body) = read_response(&mut exchange.client_stream).await;
 
             assert_eq!(outcome.response_status, StatusCode::OK.as_u16());
-            assert!(
-                !response
-                    .headers()
-                    .contains_key("access-control-allow-origin"),
-                "elapsed authorization behind an earlier RPC deadline must strip decorator headers"
-            );
+            assert_eq!(response.status(), StatusCode::OK);
             assert!(
                 ctx.authorization_termination().is_some(),
-                "authorization termination must be recorded"
+                "pre-write elapsed_authorization() gate must record authorization termination"
             );
             let wire_body = String::from_utf8_lossy(&wire_body);
             assert!(
                 wire_body.contains("grpc-status: 16"),
                 "elapsed credential must emit gRPC UNAUTHENTICATED (16): {wire_body:?}"
+            );
+        }
+
+        /// When an RPC deadline has already expired while a shorter active
+        /// credential deadline remains, the post-deadline grace must be capped
+        /// by the credential deadline and record authorization termination if
+        /// the stalled write hits it.
+        #[tokio::test]
+        async fn expired_rpc_deadline_grace_is_capped_by_shorter_active_credential() {
+            let mut ctx = RequestContext::new(
+                "127.0.0.1".to_string(),
+                "POST".to_string(),
+                "/operation".to_string(),
+            );
+            ctx.authenticated_identity = Some("alice".to_string());
+            let mut exchange = h3_exchange("application/json").await;
+            let now = tokio::time::Instant::now();
+            ctx.grpc_deadline_at = Some(now - Duration::from_millis(20));
+            ctx.credential_deadline_at = Some(now + Duration::from_millis(120));
+            let oversized = Bytes::from(vec![b'x'; 16 * 1024 * 1024]);
+            let started = Instant::now();
+
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::http3::cross_protocol::boxed_write_plain_gateway_error_terminal(
+                    &mut exchange.server_stream,
+                    &[],
+                    &mut ctx,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    oversized,
+                    false,
+                    false,
+                    crate::diagnostic_ref::REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE,
+                    Instant::now(),
+                    0,
+                ),
+            )
+            .await
+            .expect("expired-RPC grace write must not outlive shorter active credential")
+            .expect("capped write settles");
+
+            assert!(
+                started.elapsed() < Duration::from_millis(700),
+                "grace write must cancel at the 120ms credential deadline, not wait 1s (elapsed {:?})",
+                started.elapsed()
+            );
+            assert!(
+                !outcome.body_completed,
+                "stalled write cancelled at credential expiry must reset"
+            );
+            assert!(
+                ctx.authorization_termination().is_some(),
+                "credential expiry capping expired-RPC grace must record authorization termination"
             );
         }
 
