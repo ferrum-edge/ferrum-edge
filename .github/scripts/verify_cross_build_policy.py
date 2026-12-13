@@ -3548,14 +3548,18 @@ jobs:
           set -euo pipefail
 
           directory="artifacts"
-          if [ ! -d "$directory" ]; then
-            exit 0
-          fi
-          # upload-artifact follows symbolic links by default. Reject the root
-          # path and every descendant unless it is a directory or regular file,
-          # so the fixed upload path cannot escape into unrelated runner state.
+          # upload-artifact follows symbolic links by default and also uploads
+          # a regular file when given its path. Check symlinks and existing
+          # non-directory objects BEFORE treating an absent directory as empty.
           if [ -L "$directory" ]; then
             echo "::error::the crash artifact directory must not be a symbolic link" >&2
+            exit 1
+          fi
+          if [ ! -e "$directory" ]; then
+            exit 0
+          fi
+          if [ ! -d "$directory" ]; then
+            echo "::error::the crash artifact path must be a directory" >&2
             exit 1
           fi
           if find "$directory" \( -type l -o \( ! -type d ! -type f \) \) -print -quit | grep -q .; then
@@ -29759,6 +29763,13 @@ pre_build = []
         "symlink-following artifact publication": (
             '          if [ -L "$directory" ]; then\n',
             '          if false; then\n',
+        ),
+        "non-directory artifact root bypass": (
+            '          if [ ! -d "$directory" ]; then\n'
+            '            echo "::error::the crash artifact path must be a directory" >&2\n'
+            '            exit 1\n'
+            '          fi\n',
+            '',
         ),
         "local action substitution": (
             "uses: actions/upload-artifact@0000000000000000000000000000000000000000",
