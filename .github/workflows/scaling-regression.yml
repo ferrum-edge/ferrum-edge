@@ -128,8 +128,11 @@ jobs:
             postgres:16
 
           echo "Waiting for PostgreSQL to be ready..."
+          # `-h 127.0.0.1`: the postgres entrypoint's init server runs with
+          # `listen_addresses=''`, so a socket-only pg_isready can succeed
+          # mid-init before Postgres restarts on TCP (same guard as ci.yml).
           for i in $(seq 1 30); do
-            if docker exec ferrum-scale-test-pg pg_isready -U ferrum 2>/dev/null; then
+            if docker exec ferrum-scale-test-pg pg_isready -h 127.0.0.1 -U ferrum -d ferrum_scale 2>/dev/null; then
               echo "PostgreSQL container ready"
               break
             fi
@@ -201,8 +204,9 @@ jobs:
             postgres:16
 
           echo "Waiting for PostgreSQL to be ready..."
+          # `-h 127.0.0.1`: avoid matching the socket-only initdb server.
           for i in $(seq 1 30); do
-            if docker exec ferrum-load-test-pg pg_isready -U ferrum 2>/dev/null; then
+            if docker exec ferrum-load-test-pg pg_isready -h 127.0.0.1 -U ferrum -d ferrum_load 2>/dev/null; then
               echo "PostgreSQL container ready"
               break
             fi

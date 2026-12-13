@@ -174,29 +174,88 @@ def validate_workflow_text(text: str, failures: list[str]) -> None:
         "matrix job must not receive actions: write",
         failures,
     )
+    swap_cmds = (
+        "sudo fallocate -l 12G /mnt/ferrum-swapfile",
+        "sudo chmod 600 /mnt/ferrum-swapfile",
+        "sudo mkswap /mnt/ferrum-swapfile",
+        "sudo swapon /mnt/ferrum-swapfile",
+    )
+    swap_positions = [matrix.find(cmd) for cmd in swap_cmds]
     require(
-        "sudo fallocate -l 12G /mnt/ferrum-swapfile" in matrix
-        and "sudo swapon /mnt/ferrum-swapfile" in matrix,
-        "matrix job must provision the 12 GiB /mnt/ferrum-swapfile swap step (issue #4116)",
+        all(pos >= 0 for pos in swap_positions)
+        and swap_positions == sorted(swap_positions),
+        "matrix job must provision the 12 GiB /mnt/ferrum-swapfile in order "
+        "(fallocate -> chmod -> mkswap -> swapon; issue #4116)",
+        failures,
+    )
+    release_build_cmd = "cargo build --release --bin ferrum-edge"
+    precompile_cmd = "cargo test --test functional_tests --no-run"
+    release_pos = matrix.find(release_build_cmd)
+    precompile_pos = matrix.find(precompile_cmd)
+    require(
+        release_pos >= 0,
+        "matrix job must prebuild target/release/ferrum-edge before running the suite",
         failures,
     )
     require(
-        "cargo test --test functional_tests --no-run" in matrix,
+        precompile_pos >= 0,
         "matrix job must precompile functional_tests before running the suite",
         failures,
     )
-    if "docker run " in matrix and "cargo test --test functional_tests --no-run" in matrix:
+    if all(pos >= 0 for pos in swap_positions) and release_pos >= 0 and precompile_pos >= 0:
+        swapon_pos = swap_positions[-1]
         require(
-            matrix.index("cargo test --test functional_tests --no-run")
-            < matrix.index("docker run "),
+            swapon_pos < release_pos and swapon_pos < precompile_pos,
+            "matrix job must activate /mnt/ferrum-swapfile before release and functional_tests compiles",
+            failures,
+        )
+    docker_pos = matrix.find("docker run ")
+    if docker_pos >= 0 and release_pos >= 0:
+        require(
+            release_pos < docker_pos,
+            "matrix job must build target/release/ferrum-edge before starting Docker DB containers",
+            failures,
+        )
+    if docker_pos >= 0 and precompile_pos >= 0:
+        require(
+            precompile_pos < docker_pos,
             "matrix job must precompile functional_tests before starting Docker DB containers",
             failures,
         )
+    # Scope FERRUM_SKIP_GATEWAY_BUILD: "1" to the actual execution step (or
+    # job-level env), not a neighbouring precompile step whose env does not
+    # carry forward in GitHub Actions.
+    job_preamble, _, steps_section = matrix.partition("\n    steps:\n")
+    step_blocks = re.split(r"(?m)^      - ", steps_section)[1:] if steps_section else []
+    run_steps = [
+        block
+        for block in step_blocks
+        if "cargo test --test functional_tests" in block and "--ignored" in block
+    ]
     require(
-        'FERRUM_SKIP_GATEWAY_BUILD: "1"' in matrix,
-        "matrix job must set FERRUM_SKIP_GATEWAY_BUILD: \"1\" so the test skips nested cargo builds",
+        len(run_steps) == 1,
+        "matrix job must have exactly one scaling execution step running functional_tests --ignored",
         failures,
     )
+    if len(run_steps) == 1:
+        has_job_skip = 'FERRUM_SKIP_GATEWAY_BUILD: "1"' in job_preamble
+        has_step_skip = 'FERRUM_SKIP_GATEWAY_BUILD: "1"' in run_steps[0]
+        require(
+            has_job_skip or has_step_skip,
+            'scaling execution step (or job env) must set FERRUM_SKIP_GATEWAY_BUILD: "1" '
+            "so the test skips nested cargo builds",
+            failures,
+        )
+    for line in matrix.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        if "pg_isready" in stripped:
+            require(
+                "-h 127.0.0.1" in stripped,
+                "PostgreSQL pg_isready probes must use -h 127.0.0.1 to avoid the socket-only initdb race",
+                failures,
+            )
     require("issues: write" in signal, "signal job must request issues: write", failures)
     require("actions: read" in signal, "signal job must request actions: read", failures)
     require("contents: write" not in signal, "signal job must not request contents: write", failures)
@@ -517,11 +576,17 @@ jobs:
       - name: Extend runner swap for release and functional-test compiles
         run: |
           sudo fallocate -l 12G /mnt/ferrum-swapfile
+          sudo chmod 600 /mnt/ferrum-swapfile
+          sudo mkswap /mnt/ferrum-swapfile
           sudo swapon /mnt/ferrum-swapfile
+      - name: Build release gateway binary
+        run: cargo build --release --bin ferrum-edge
       - name: Precompile functional test binary
         run: cargo test --test functional_tests --no-run
       - name: Start DB
-        run: docker run -d mongo:9
+        run: |
+          docker run -d postgres:16
+          docker exec pg pg_isready -h 127.0.0.1 -U ferrum -d ferrum_scale
       - name: Run scheduled scaling regression
         env:
           FERRUM_SKIP_GATEWAY_BUILD: "1"
@@ -572,19 +637,68 @@ jobs:
 
     missing_swap_failures: list[str] = []
     validate_workflow_text(
-        good_workflow.replace("          sudo swapon /mnt/ferrum-swapfile\n", ""),
+        good_workflow.replace("          sudo mkswap /mnt/ferrum-swapfile\n", ""),
         missing_swap_failures,
     )
     if not any("ferrum-swapfile" in item for item in missing_swap_failures):
-        failures.append("self-test expected missing swap step to fail")
+        failures.append("self-test expected missing mkswap in swap step to fail")
 
-    missing_skip_build_failures: list[str] = []
+    swap_after_build_failures: list[str] = []
     validate_workflow_text(
-        good_workflow.replace('          FERRUM_SKIP_GATEWAY_BUILD: "1"\n', ""),
-        missing_skip_build_failures,
+        good_workflow.replace(
+            "      - name: Extend runner swap for release and functional-test compiles\n"
+            "        run: |\n"
+            "          sudo fallocate -l 12G /mnt/ferrum-swapfile\n"
+            "          sudo chmod 600 /mnt/ferrum-swapfile\n"
+            "          sudo mkswap /mnt/ferrum-swapfile\n"
+            "          sudo swapon /mnt/ferrum-swapfile\n"
+            "      - name: Build release gateway binary\n"
+            "        run: cargo build --release --bin ferrum-edge\n",
+            "      - name: Build release gateway binary\n"
+            "        run: cargo build --release --bin ferrum-edge\n"
+            "      - name: Extend runner swap for release and functional-test compiles\n"
+            "        run: |\n"
+            "          sudo fallocate -l 12G /mnt/ferrum-swapfile\n"
+            "          sudo chmod 600 /mnt/ferrum-swapfile\n"
+            "          sudo mkswap /mnt/ferrum-swapfile\n"
+            "          sudo swapon /mnt/ferrum-swapfile\n",
+        ),
+        swap_after_build_failures,
     )
-    if not any("FERRUM_SKIP_GATEWAY_BUILD" in item for item in missing_skip_build_failures):
-        failures.append("self-test expected missing FERRUM_SKIP_GATEWAY_BUILD to fail")
+    if not any("before release and functional_tests compiles" in item for item in swap_after_build_failures):
+        failures.append("self-test expected swap after release build to fail")
+
+    missing_release_build_failures: list[str] = []
+    validate_workflow_text(
+        good_workflow.replace(
+            "      - name: Build release gateway binary\n"
+            "        run: cargo build --release --bin ferrum-edge\n",
+            "",
+        ),
+        missing_release_build_failures,
+    )
+    if not any("prebuild target/release/ferrum-edge" in item for item in missing_release_build_failures):
+        failures.append("self-test expected missing release build step to fail")
+
+    skip_on_precompile_only_failures: list[str] = []
+    validate_workflow_text(
+        good_workflow.replace(
+            "      - name: Precompile functional test binary\n"
+            "        run: cargo test --test functional_tests --no-run\n",
+            "      - name: Precompile functional test binary\n"
+            "        env:\n"
+            '          FERRUM_SKIP_GATEWAY_BUILD: "1"\n'
+            "        run: cargo test --test functional_tests --no-run\n",
+        ).replace(
+            "      - name: Run scheduled scaling regression\n"
+            "        env:\n"
+            '          FERRUM_SKIP_GATEWAY_BUILD: "1"\n',
+            "      - name: Run scheduled scaling regression\n",
+        ),
+        skip_on_precompile_only_failures,
+    )
+    if not any("FERRUM_SKIP_GATEWAY_BUILD" in item for item in skip_on_precompile_only_failures):
+        failures.append("self-test expected FERRUM_SKIP_GATEWAY_BUILD on precompile step only to fail")
 
     reordered_compile_failures: list[str] = []
     validate_workflow_text(
@@ -592,9 +706,13 @@ jobs:
             "      - name: Precompile functional test binary\n"
             "        run: cargo test --test functional_tests --no-run\n"
             "      - name: Start DB\n"
-            "        run: docker run -d mongo:9\n",
+            "        run: |\n"
+            "          docker run -d postgres:16\n"
+            "          docker exec pg pg_isready -h 127.0.0.1 -U ferrum -d ferrum_scale\n",
             "      - name: Start DB\n"
-            "        run: docker run -d mongo:9\n"
+            "        run: |\n"
+            "          docker run -d postgres:16\n"
+            "          docker exec pg pg_isready -h 127.0.0.1 -U ferrum -d ferrum_scale\n"
             "      - name: Precompile functional test binary\n"
             "        run: cargo test --test functional_tests --no-run\n",
         ),
@@ -602,6 +720,14 @@ jobs:
     )
     if not any("before starting Docker DB containers" in item for item in reordered_compile_failures):
         failures.append("self-test expected precompile after Docker DB start to fail")
+
+    socket_pg_ready_failures: list[str] = []
+    validate_workflow_text(
+        good_workflow.replace("pg_isready -h 127.0.0.1", "pg_isready"),
+        socket_pg_ready_failures,
+    )
+    if not any("pg_isready" in item for item in socket_pg_ready_failures):
+        failures.append("self-test expected socket-only pg_isready probe to fail")
 
     good_freshness = """
 name: Scheduled Scaling Gate Freshness

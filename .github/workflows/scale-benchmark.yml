@@ -158,10 +158,11 @@ jobs:
             -p 25432:5432 \
             postgres:16
 
-          # Wait for the container to be ready
+          # Wait for the container to be ready (`-h 127.0.0.1` avoids matching
+          # the socket-only initdb server before Postgres restarts on TCP).
           echo "Waiting for PostgreSQL to be ready..."
           for i in $(seq 1 30); do
-            if docker exec ferrum-scale-test-pg pg_isready -U ferrum 2>/dev/null; then
+            if docker exec ferrum-scale-test-pg pg_isready -h 127.0.0.1 -U ferrum -d ferrum_scale 2>/dev/null; then
               echo "PostgreSQL container ready"
               break
             fi
