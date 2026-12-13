@@ -3917,3 +3917,226 @@ fn passive_ejection_bounds_resolved_from_follows_port_subset_upstream_precedence
         (Some(10), Some(25))
     );
 }
+
+#[test]
+fn min_health_percent_respects_healthy_srv_failover_tier_bitset_and_vec() {
+    use ferrum_edge::config::types::PassiveHealthCheck;
+    use ferrum_edge::health_check::HealthChecker;
+
+    let srv_tag = ferrum_edge::_test_support::srv_priority_tag_for_test();
+    let make_srv_target = |host: &str, prio: &str| UpstreamTarget {
+        host: host.to_string(),
+        port: 8080,
+        weight: 1,
+        tags: std::collections::HashMap::from([(srv_tag.to_string(), prio.to_string())]),
+        locality: None,
+        service_port_policy_key: None,
+        path: None,
+    };
+
+    let passive_cfg = PassiveHealthCheck {
+        unhealthy_threshold: 1,
+        healthy_after_seconds: 60,
+        ..Default::default()
+    };
+
+    // Bitset path (<= 128 targets): 3 priority-0 primaries all passively ejected,
+    // 1 priority-1 secondary healthy (25% overall < 50% floor, but secondary tier is 100% healthy).
+    let targets4 = vec![
+        make_srv_target("p0-a.internal", "0"),
+        make_srv_target("p0-b.internal", "0"),
+        make_srv_target("p0-c.internal", "0"),
+        make_srv_target("p1-healthy.internal", "1"),
+    ];
+    let lb4 = LoadBalancer::new(
+        TEST_UPSTREAM,
+        LoadBalancerAlgorithm::RoundRobin,
+        &targets4,
+        None,
+    );
+    let active4 = ActiveUnhealthyTargets::new();
+    let checker4 = HealthChecker::new();
+    for t in &targets4[0..3] {
+        checker4.report_response(
+            "ferrum",
+            "p1",
+            TEST_UPSTREAM,
+            t,
+            500,
+            false,
+            Some(&passive_cfg),
+        );
+    }
+    let ctx4 = HealthContext {
+        active_unhealthy: &active4,
+        proxy_passive: checker4.passive_health.get("ferrum|p1").map(|e| e.clone()),
+        max_ejection_percent: Some(100),
+        min_health_percent: Some(50),
+    };
+    for _ in 0..16 {
+        let sel = lb4.select("", Some(&ctx4)).expect("secondary target");
+        assert_eq!(
+            sel.target.host, "p1-healthy.internal",
+            "healthy SRV priority-1 failover tier must receive traffic instead of panic-readmitting failed priority-0 primaries"
+        );
+    }
+
+    // Vec path (> 128 targets): 129 priority-0 primaries ejected, 1 priority-1 secondary healthy.
+    let mut targets130: Vec<UpstreamTarget> = (0..129)
+        .map(|i| make_srv_target(&format!("vec-p0-{i}.internal"), "0"))
+        .collect();
+    targets130.push(make_srv_target("vec-p1-healthy.internal", "1"));
+    let lb130 = LoadBalancer::new(
+        TEST_UPSTREAM,
+        LoadBalancerAlgorithm::RoundRobin,
+        &targets130,
+        None,
+    );
+    let active130 = ActiveUnhealthyTargets::new();
+    let checker130 = HealthChecker::new();
+    for t in &targets130[0..129] {
+        checker130.report_response(
+            "ferrum",
+            "p1",
+            TEST_UPSTREAM,
+            t,
+            500,
+            false,
+            Some(&passive_cfg),
+        );
+    }
+    let ctx130 = HealthContext {
+        active_unhealthy: &active130,
+        proxy_passive: checker130
+            .passive_health
+            .get("ferrum|p1")
+            .map(|e| e.clone()),
+        max_ejection_percent: Some(100),
+        min_health_percent: Some(50),
+    };
+    for _ in 0..16 {
+        let sel = lb130.select("", Some(&ctx130)).expect("secondary target");
+        assert_eq!(
+            sel.target.host, "vec-p1-healthy.internal",
+            "Vec path must route to healthy SRV priority-1 failover tier instead of panic-readmitting failed primaries"
+        );
+    }
+}
+
+#[test]
+fn min_health_percent_respects_healthy_locality_failover_priority_bitset_and_vec() {
+    use ferrum_edge::config::types::{
+        HealthCheckConfig, PassiveHealthCheck, UpstreamLocalityLbSetting,
+    };
+    use ferrum_edge::health_check::HealthChecker;
+
+    let make_loc_target = |host: &str, zone: &str| UpstreamTarget {
+        host: host.to_string(),
+        port: 8080,
+        weight: 1,
+        tags: std::collections::HashMap::from([(
+            "topology.istio.io/zone".to_string(),
+            zone.to_string(),
+        )]),
+        locality: Some(format!("us-west/{zone}")),
+        service_port_policy_key: None,
+        path: None,
+    };
+    let passive_cfg = PassiveHealthCheck {
+        unhealthy_threshold: 1,
+        healthy_after_seconds: 60,
+        max_ejection_percent: Some(100),
+        min_health_percent: Some(50),
+        ..Default::default()
+    };
+
+    // Bitset path (4 targets): 3 rank-0 primaries ejected, 1 rank-1 secondary healthy.
+    let targets4 = vec![
+        make_loc_target("fp0-a.internal", "zone-a"),
+        make_loc_target("fp0-b.internal", "zone-a"),
+        make_loc_target("fp0-c.internal", "zone-a"),
+        make_loc_target("fp1-healthy.internal", "zone-b"),
+    ];
+    let mut up4 = make_upstream("u-fp4", targets4.clone());
+    up4.source_locality = Some("us-west/zone-a".to_string());
+    up4.health_checks = Some(HealthCheckConfig {
+        active: None,
+        passive: Some(passive_cfg.clone()),
+    });
+    up4.locality_lb_setting = Some(UpstreamLocalityLbSetting {
+        enabled: true,
+        distribute: Vec::new(),
+        failover: Vec::new(),
+        failover_priority: vec!["topology.istio.io/zone=zone-a".to_string()],
+    });
+    let cache4 = LoadBalancerCache::new(&GatewayConfig {
+        upstreams: vec![up4],
+        ..GatewayConfig::default()
+    });
+    let snap4 = cache4.load();
+    let active4 = ActiveUnhealthyTargets::new();
+    let checker4 = HealthChecker::new();
+    for t in &targets4[0..3] {
+        checker4.report_response("ferrum", "p1", "u-fp4", t, 500, false, Some(&passive_cfg));
+    }
+    let ctx4 = HealthContext {
+        active_unhealthy: &active4,
+        proxy_passive: checker4.passive_health.get("ferrum|p1").map(|e| e.clone()),
+        max_ejection_percent: Some(100),
+        min_health_percent: Some(50),
+    };
+    for _ in 0..16 {
+        let sel = LoadBalancerCache::select_target_from(&snap4, "ferrum", "u-fp4", "", Some(&ctx4))
+            .expect("failover target");
+        assert_eq!(
+            sel.target.host, "fp1-healthy.internal",
+            "healthy failoverPriority secondary must receive traffic instead of panic-readmitting dead primaries"
+        );
+    }
+
+    // Vec path (130 targets): 129 rank-0 primaries ejected, 1 rank-1 secondary healthy.
+    let mut targets130: Vec<UpstreamTarget> = (0..129)
+        .map(|i| make_loc_target(&format!("vec-fp0-{i}.internal"), "zone-a"))
+        .collect();
+    targets130.push(make_loc_target("vec-fp1-healthy.internal", "zone-b"));
+    let mut up130 = make_upstream("u-fp130", targets130.clone());
+    up130.source_locality = Some("us-west/zone-a".to_string());
+    up130.health_checks = Some(HealthCheckConfig {
+        active: None,
+        passive: Some(passive_cfg.clone()),
+    });
+    up130.locality_lb_setting = Some(UpstreamLocalityLbSetting {
+        enabled: true,
+        distribute: Vec::new(),
+        failover: Vec::new(),
+        failover_priority: vec!["topology.istio.io/zone=zone-a".to_string()],
+    });
+    let cache130 = LoadBalancerCache::new(&GatewayConfig {
+        upstreams: vec![up130],
+        ..GatewayConfig::default()
+    });
+    let snap130 = cache130.load();
+    let active130 = ActiveUnhealthyTargets::new();
+    let checker130 = HealthChecker::new();
+    for t in &targets130[0..129] {
+        checker130.report_response("ferrum", "p1", "u-fp130", t, 500, false, Some(&passive_cfg));
+    }
+    let ctx130 = HealthContext {
+        active_unhealthy: &active130,
+        proxy_passive: checker130
+            .passive_health
+            .get("ferrum|p1")
+            .map(|e| e.clone()),
+        max_ejection_percent: Some(100),
+        min_health_percent: Some(50),
+    };
+    for _ in 0..16 {
+        let sel =
+            LoadBalancerCache::select_target_from(&snap130, "ferrum", "u-fp130", "", Some(&ctx130))
+                .expect("failover target");
+        assert_eq!(
+            sel.target.host, "vec-fp1-healthy.internal",
+            "Vec path must route to healthy failoverPriority secondary instead of panic-readmitting dead primaries"
+        );
+    }
+}

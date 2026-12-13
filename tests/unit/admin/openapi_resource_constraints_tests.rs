@@ -204,6 +204,19 @@ fn upstream_numeric_bounds_match_runtime_for_targets_health_and_discovery() {
                     false,
                 ),
                 ("/health_checks/passive/max_ejection_percent", 0, 100, true),
+                ("/health_checks/passive/min_health_percent", 0, 100, true),
+                (
+                    "/health_checks/passive/consecutive_gateway_errors",
+                    0,
+                    16_777_215,
+                    true,
+                ),
+                (
+                    "/health_checks/passive/consecutive_local_origin_failures",
+                    0,
+                    16_777_215,
+                    true,
+                ),
             ],
         );
         for provider in ["dns_sd", "kubernetes", "consul", "mesh"] {
@@ -306,10 +319,13 @@ fn passive_health_unknown_keys_are_rejected_by_schema_and_runtime() {
         assert_parity(&schema, component, &upstream(), true);
         for (field, value, expected) in [
             ("max_ejection_percent", json!(50), true),
+            ("min_health_percent", json!(40), true),
             ("consecutive_error_mode", json!(true), true),
+            ("consecutive_gateway_errors", json!(3), true),
+            ("consecutive_local_origin_failures", json!(2), true),
+            ("split_external_local_origin_errors", json!(true), true),
+            ("split_external_local_origin_errors", json!(false), true),
             ("gateway_error_codes", json!([502, 503, 504]), false),
-            ("split_external_local_origin_errors", json!(true), false),
-            ("split_external_local_origin_errors", json!(false), false),
             ("unhealthy_treshold", json!(3), false),
         ] {
             let mut body = upstream();

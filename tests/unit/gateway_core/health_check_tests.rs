@@ -3657,3 +3657,473 @@ fn split_external_local_origin_errors_isolates_connection_errors_from_5xx_and_ga
         "consecutiveLocalOriginFailures=0 with split=true must not eject on connection errors"
     );
 }
+
+#[test]
+fn partial_streak_reset_does_not_orphan_gateway_or_local_origin_ejection_from_success_recovery() {
+    let checker = HealthChecker::new();
+
+    // Gateway ejection -> non-gateway 500 (resets gateway streak) -> 200 must recover
+    // even with timer recovery disabled (`healthy_after_seconds: 0`).
+    let gw_target = make_target("backend-gw-orphan", 8080);
+    let gw_config = PassiveHealthCheck {
+        unhealthy_threshold: 10,
+        healthy_after_seconds: 0,
+        consecutive_error_mode: true,
+        consecutive_gateway_errors: Some(2),
+        ..PassiveHealthCheck::default()
+    };
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &gw_target,
+        502,
+        false,
+        Some(&gw_config),
+    );
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &gw_target,
+        503,
+        false,
+        Some(&gw_config),
+    );
+    assert!(is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-gw-orphan:8080"
+    ));
+    // Intervening 500 resets the gateway streak without recovering the ejection.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &gw_target,
+        500,
+        false,
+        Some(&gw_config),
+    );
+    assert!(is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-gw-orphan:8080"
+    ));
+    // Subsequent 200 must still retire the ejection.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &gw_target,
+        200,
+        false,
+        Some(&gw_config),
+    );
+    assert!(
+        !is_passive_unhealthy(&checker, TEST_PROXY, "backend-gw-orphan:8080"),
+        "a partial gateway reset (500) must not orphan an existing gateway ejection from 200 recovery"
+    );
+
+    // Local-origin ejection -> external 500 (resets local-origin streak) -> 200 must recover.
+    let local_target = make_target("backend-local-orphan", 8080);
+    let local_config = PassiveHealthCheck {
+        unhealthy_threshold: 10,
+        healthy_after_seconds: 0,
+        consecutive_error_mode: true,
+        split_external_local_origin_errors: true,
+        consecutive_local_origin_failures: Some(2),
+        ..PassiveHealthCheck::default()
+    };
+    for _ in 0..2 {
+        checker.report_response(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "test-upstream",
+            &local_target,
+            0,
+            true,
+            Some(&local_config),
+        );
+    }
+    assert!(is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-local-orphan:8080"
+    ));
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &local_target,
+        500,
+        false,
+        Some(&local_config),
+    );
+    assert!(is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-local-orphan:8080"
+    ));
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &local_target,
+        200,
+        false,
+        Some(&local_config),
+    );
+    assert!(
+        !is_passive_unhealthy(&checker, TEST_PROXY, "backend-local-orphan:8080"),
+        "an external 500 must not orphan an existing local-origin ejection from 200 recovery"
+    );
+}
+
+#[test]
+fn multi_bucket_success_and_concurrent_502_are_target_wide_linearizable() {
+    let checker = Arc::new(HealthChecker::new());
+    let target = make_target("backend-linearizable", 8080);
+    let config = PassiveHealthCheck {
+        unhealthy_threshold: 3,
+        consecutive_error_mode: true,
+        consecutive_gateway_errors: Some(2),
+        ..PassiveHealthCheck::default()
+    };
+
+    // Seed both 5xx=1 and gateway=1.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        502,
+        false,
+        Some(&config),
+    );
+
+    // Interleave a concurrent 502 right after the 200's reset point: the 200
+    // must have reset BOTH 5xx and gateway atomically before the hook ran.
+    let checker_for_hook = Arc::clone(&checker);
+    let target_for_hook = target.clone();
+    let config_for_hook = config.clone();
+    let mut hook = || {
+        checker_for_hook.report_response(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "test-upstream",
+            &target_for_hook,
+            502,
+            false,
+            Some(&config_for_hook),
+        );
+    };
+    checker.report_response_with_after_consecutive_success_reset_hook_for_test(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        200,
+        false,
+        Some(&config),
+        &mut hook,
+    );
+    assert!(
+        !is_passive_unhealthy(&checker, TEST_PROXY, "backend-linearizable:8080"),
+        "one post-200 502 must leave both buckets at streak 1"
+    );
+
+    // A second post-200 502 must hit gateway threshold 2 and eject immediately.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        502,
+        false,
+        Some(&config),
+    );
+    assert!(
+        is_passive_unhealthy(&checker, TEST_PROXY, "backend-linearizable:8080"),
+        "second post-200 502 must eject via gateway bucket (200 must not reset gateway after concurrent 502)"
+    );
+}
+
+#[test]
+fn native_windowed_split_mode_isolates_connection_errors_even_without_positive_consecutive_thresholds()
+ {
+    let checker = HealthChecker::new();
+
+    // Windowed policy with split=true and consecutive_local_origin_failures=0 (or None)
+    // must ignore connection errors completely.
+    for (host, local_cfg) in [
+        ("backend-win-split-zero", Some(0)),
+        ("backend-win-split-none", None),
+    ] {
+        let target = make_target(host, 8080);
+        let config = PassiveHealthCheck {
+            unhealthy_threshold: 2,
+            consecutive_error_mode: false,
+            split_external_local_origin_errors: true,
+            consecutive_local_origin_failures: local_cfg,
+            ..PassiveHealthCheck::default()
+        };
+        for _ in 0..5 {
+            checker.report_response(
+                DEFAULT_NAMESPACE,
+                TEST_PROXY,
+                "test-upstream",
+                &target,
+                0,
+                true,
+                Some(&config),
+            );
+        }
+        assert!(
+            !is_passive_unhealthy(&checker, TEST_PROXY, &format!("{host}:8080")),
+            "windowed split=true with disabled local-origin must not eject on connection errors"
+        );
+    }
+
+    // With a positive local-origin threshold on a windowed policy, connection errors
+    // eject via the local-origin bucket without polluting the windowed 5xx ring.
+    let target = make_target("backend-win-split-pos", 8080);
+    let config = PassiveHealthCheck {
+        unhealthy_threshold: 2,
+        consecutive_error_mode: false,
+        split_external_local_origin_errors: true,
+        consecutive_local_origin_failures: Some(2),
+        ..PassiveHealthCheck::default()
+    };
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        0,
+        true,
+        Some(&config),
+    );
+    assert_eq!(
+        checker.passive_recent_failure_len_for_test(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "backend-win-split-pos:8080"
+        ),
+        0
+    );
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        0,
+        true,
+        Some(&config),
+    );
+    assert!(is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-win-split-pos:8080"
+    ));
+}
+
+#[test]
+fn mixed_windowed_and_consecutive_detectors_share_timer_recovery_and_preserve_deadline() {
+    let checker = HealthChecker::new();
+    let target = make_target("backend-mixed", 8080);
+    let config = PassiveHealthCheck {
+        unhealthy_threshold: 2,
+        healthy_after_seconds: 30,
+        consecutive_error_mode: false,
+        consecutive_gateway_errors: Some(2),
+        ..PassiveHealthCheck::default()
+    };
+
+    // 500 then 502 triggers windowed ejection (gateway streak is 1).
+    checker.report_response_at_for_test(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        500,
+        false,
+        Some(&config),
+        1_000,
+        1_000,
+    );
+    checker.report_response_at_for_test(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        502,
+        false,
+        Some(&config),
+        1_100,
+        1_100,
+    );
+    assert!(is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-mixed:8080"
+    ));
+    let original_deadline = {
+        let ps = checker.passive_health.get(&rk(TEST_PROXY)).unwrap();
+        ps.unhealthy
+            .get("backend-mixed:8080")
+            .unwrap()
+            .recover_at_tick_ms
+    };
+
+    // Another 502 at a later tick hits gateway threshold 2 while the windowed
+    // ejection is live -> must preserve original recovery deadline.
+    checker.report_response_at_for_test(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        502,
+        false,
+        Some(&config),
+        5_000,
+        5_000,
+    );
+    let after_deadline = {
+        let ps = checker.passive_health.get(&rk(TEST_PROXY)).unwrap();
+        ps.unhealthy
+            .get("backend-mixed:8080")
+            .unwrap()
+            .recover_at_tick_ms
+    };
+    assert_eq!(
+        after_deadline, original_deadline,
+        "hitting a consecutive threshold during a live windowed ejection must preserve its original deadline"
+    );
+
+    // Timer recovery must clear BOTH windowed history and gateway streak.
+    checker.recover_due_passive_ejections_at_for_test(original_deadline);
+    assert!(!is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-mixed:8080"
+    ));
+
+    // One subsequent 502 must NOT immediately re-eject via a stale pre-recovery gateway streak.
+    checker.report_response_at_for_test(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        502,
+        false,
+        Some(&config),
+        original_deadline + 100,
+        original_deadline + 100,
+    );
+    assert!(
+        !is_passive_unhealthy(&checker, TEST_PROXY, "backend-mixed:8080"),
+        "timer recovery of a windowed ejection must clear consecutive gateway streak too"
+    );
+}
+
+#[test]
+fn disabled_gateway_detector_preserves_custom_unhealthy_status_codes_recovery() {
+    let checker = HealthChecker::new();
+    for (host, gw_cfg) in [
+        ("backend-custom-none", None),
+        ("backend-custom-zero", Some(0)),
+    ] {
+        let target = make_target(host, 8080);
+        let config = PassiveHealthCheck {
+            unhealthy_status_codes: vec![500],
+            unhealthy_threshold: 1,
+            healthy_after_seconds: 0,
+            consecutive_error_mode: true,
+            consecutive_gateway_errors: gw_cfg,
+            ..PassiveHealthCheck::default()
+        };
+        checker.report_response(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "test-upstream",
+            &target,
+            500,
+            false,
+            Some(&config),
+        );
+        assert!(is_passive_unhealthy(
+            &checker,
+            TEST_PROXY,
+            &format!("{host}:8080")
+        ));
+
+        // 502 is excluded from `unhealthy_status_codes` and gateway detection is disabled,
+        // so 502 is a passive-health success and must recover the target.
+        checker.report_response(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "test-upstream",
+            &target,
+            502,
+            false,
+            Some(&config),
+        );
+        assert!(
+            !is_passive_unhealthy(&checker, TEST_PROXY, &format!("{host}:8080")),
+            "502 must recover when excluded from unhealthy_status_codes and gateway detector is disabled"
+        );
+    }
+}
+
+#[test]
+fn disabling_gateway_or_local_origin_detector_across_reload_does_not_leak_stale_streaks() {
+    let checker = HealthChecker::new();
+    let target = make_target("backend-reload-streak", 8080);
+
+    let gw_enabled = PassiveHealthCheck {
+        unhealthy_threshold: 10,
+        consecutive_error_mode: false,
+        consecutive_gateway_errors: Some(2),
+        ..PassiveHealthCheck::default()
+    };
+    let gw_disabled = PassiveHealthCheck {
+        consecutive_gateway_errors: None,
+        ..gw_enabled.clone()
+    };
+
+    // Seed gateway streak = 1 under enabled policy.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        502,
+        false,
+        Some(&gw_enabled),
+    );
+    // Reload disables gateway detector; target serves a healthy 200.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        200,
+        false,
+        Some(&gw_disabled),
+    );
+    // Re-enable gateway detector; a single 502 must NOT eject using the pre-200 streak.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        502,
+        false,
+        Some(&gw_enabled),
+    );
+    assert!(
+        !is_passive_unhealthy(&checker, TEST_PROXY, "backend-reload-streak:8080"),
+        "intervening 200 while gateway detector was disabled must have cleared the stale gateway streak"
+    );
+}
