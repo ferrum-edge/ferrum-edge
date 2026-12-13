@@ -1,5 +1,10 @@
 # Rust CodeQL extraction diagnostic
 
+> **Status:** The opt-in `codeql-extraction-diagnostic.yml` workflow was retired
+> after advanced CodeQL setup (`.github/workflows/codeql.yml`) replaced default
+> setup. This document is kept as a historical record of the extraction study
+> (#6970).
+
 The CodeQL Rust scan completes, but its initial run at
 `00d94309caa774eee28409b5f9fef779e583ba14`, made by CodeQL default setup
 before `codeql.yml` (advanced setup) replaced it, reported macro-expansion,

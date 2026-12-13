@@ -14,9 +14,9 @@
 //! measured: a proxy with its own five-plugin chain, and a proxy with no scoped
 //! plugins, which resolves the global chain.
 //!
-//! Only public API is used, so hosted CI can compile this one file against an
-//! older revision and compare the two binaries on one runner. See
-//! `.github/scripts/run_plugin_request_view_comparison.sh`.
+//! Only public API is used, so this benchmark can be compiled against an older
+//! revision for local A/B comparisons. (The one-off hosted comparison lane for
+//! issue #7207 has been retired.)
 
 use std::hint::black_box;
 use std::path::Path;
