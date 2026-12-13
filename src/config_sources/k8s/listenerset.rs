@@ -344,6 +344,7 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
                 precedence,
                 port,
                 protocol: protocol.to_ascii_uppercase(),
+                requires_frontend_tls: policy.requires_frontend_tls,
                 hostname: policy.hostname.clone(),
                 eligible: policy.materializable && policy.conflict_reason.is_none(),
             });
@@ -385,7 +386,9 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
             if !candidate.eligible {
                 continue;
             }
-            if listener_port_family(candidate.protocol.as_str()).is_some() {
+            if listener_port_family(candidate.protocol.as_str(), candidate.requires_frontend_tls)
+                .is_some()
+            {
                 candidates_by_port
                     .entry(candidate.port)
                     .or_default()
@@ -393,15 +396,18 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
             }
         }
     }
+    let mut protocol_conflict_is_stream_tls_mode: HashSet<GatewayApiListenerKey> = HashSet::new();
     for port_candidates in candidates_by_port.values() {
-        let has_family = |family: ListenerPortFamily| {
-            port_candidates
-                .iter()
-                .any(|candidate| listener_port_family(candidate.protocol.as_str()) == Some(family))
-        };
-        if !(has_family(ListenerPortFamily::Http) && has_family(ListenerPortFamily::TcpStream)) {
+        let all_families: HashSet<ListenerPortFamily> = port_candidates
+            .iter()
+            .filter_map(|candidate| {
+                listener_port_family(candidate.protocol.as_str(), candidate.requires_frontend_tls)
+            })
+            .collect();
+        if all_families.len() <= 1 {
             continue;
         }
+        let is_stream_tls_mode_only = !all_families.contains(&ListenerPortFamily::Http);
         let Some(first_tier) = port_candidates
             .iter()
             .map(|candidate| candidate.precedence)
@@ -412,22 +418,31 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
         let first_tier_families: HashSet<ListenerPortFamily> = port_candidates
             .iter()
             .filter(|candidate| candidate.precedence == first_tier)
-            .filter_map(|candidate| listener_port_family(candidate.protocol.as_str()))
+            .filter_map(|candidate| {
+                listener_port_family(candidate.protocol.as_str(), candidate.requires_frontend_tls)
+            })
             .collect();
         let winning_family = match first_tier_families.len() {
             1 => first_tier_families.into_iter().next(),
             _ => None,
         };
         for candidate in port_candidates {
-            let family = listener_port_family(candidate.protocol.as_str());
+            let family =
+                listener_port_family(candidate.protocol.as_str(), candidate.requires_frontend_tls);
             match winning_family {
                 Some(winner) if family == Some(winner) => {}
                 Some(_) => {
                     conflicted.insert(candidate.key.clone(), "ProtocolConflict");
                     protocol_precedence_losers.insert(candidate.key.clone());
+                    if is_stream_tls_mode_only {
+                        protocol_conflict_is_stream_tls_mode.insert(candidate.key.clone());
+                    }
                 }
                 None => {
                     conflicted.insert(candidate.key.clone(), "ProtocolConflict");
+                    if is_stream_tls_mode_only {
+                        protocol_conflict_is_stream_tls_mode.insert(candidate.key.clone());
+                    }
                 }
             }
         }
@@ -505,7 +520,21 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
                     .unwrap_or(0);
                 // Deterministic bounded wording: numeric port + families only.
                 // Never echo object/listener/hostname names (cross-tenant risk).
-                if protocol_precedence_losers.contains(key) {
+                if protocol_conflict_is_stream_tls_mode.contains(key) {
+                    if protocol_precedence_losers.contains(key) {
+                        format!(
+                            "Port \"{port}\" is already claimed by a higher-precedence stream \
+                             listener with an incompatible TLS termination mode (TLS Terminate vs \
+                             TCP/TLS Passthrough), so this claim is refused (Conflicted)."
+                        )
+                    } else {
+                        format!(
+                            "Port \"{port}\" mixes incompatible stream TLS termination modes (TLS \
+                             Terminate vs TCP/TLS Passthrough), so every conflicting claim on this \
+                             port is refused (Conflicted)."
+                        )
+                    }
+                } else if protocol_precedence_losers.contains(key) {
                     format!(
                         "Port \"{port}\" is already claimed by a higher-precedence listener of the \
                          other protocol family on the same TCP transport (HTTP-family vs raw \
@@ -779,13 +808,16 @@ fn conflict_against_accepted(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ListenerPortFamily {
     Http,
-    TcpStream,
+    TcpStreamTerminating,
+    TcpStreamPlainOrPassthrough,
 }
 
-fn listener_port_family(protocol: &str) -> Option<ListenerPortFamily> {
+fn listener_port_family(protocol: &str, requires_frontend_tls: bool) -> Option<ListenerPortFamily> {
     match protocol.to_ascii_uppercase().as_str() {
         "HTTP" | "GRPC" | "HTTPS" | "GRPCS" => Some(ListenerPortFamily::Http),
-        "TCP" | "TLS" => Some(ListenerPortFamily::TcpStream),
+        "TCP" => Some(ListenerPortFamily::TcpStreamPlainOrPassthrough),
+        "TLS" if requires_frontend_tls => Some(ListenerPortFamily::TcpStreamTerminating),
+        "TLS" => Some(ListenerPortFamily::TcpStreamPlainOrPassthrough),
         _ => None,
     }
 }
@@ -861,6 +893,7 @@ struct ConflictCandidate {
     precedence: u64,
     port: u64,
     protocol: String,
+    requires_frontend_tls: bool,
     hostname: Option<String>,
     eligible: bool,
 }

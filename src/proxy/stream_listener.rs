@@ -826,17 +826,27 @@ fn joins_sni_plane(passthrough: bool, scheme: BackendScheme, frontend_tls: bool)
 /// companion `rustls::ServerConfig` instead of the shared HTTP/mesh config.
 ///
 /// Scoped to newly introduced terminating-TLS SNI groups (`sni_ids.is_some()`)
-/// and Gateway API `TLSRoute` Terminate listeners (`gwapi-l4-*`), leaving all
-/// pre-existing native TCP/TCPS and mesh-shared TLS listeners on their exact
-/// original `ServerConfig` and ALPN list.
+/// and explicitly marked `(namespace, port)` listeners in
+/// `GatewayConfig::stream_tls_alpn_disabled_ports` (populated for Gateway API
+/// `TLSRoute` Terminate listeners). Pre-existing native TCP/TCPS and
+/// mesh-shared TLS listeners stay on their exact original `ServerConfig` and
+/// ALPN list regardless of proxy ID naming.
 #[inline]
 fn listener_disables_frontend_alpn(
     frontend_tls: bool,
     passthrough: bool,
+    config: &GatewayConfig,
     identity: &NamespacedResourceId,
+    port: u16,
     sni_ids: Option<&[NamespacedResourceId]>,
 ) -> bool {
-    frontend_tls && !passthrough && (sni_ids.is_some() || identity.id.starts_with("gwapi-l4-"))
+    frontend_tls
+        && !passthrough
+        && (sni_ids.is_some()
+            || config
+                .stream_tls_alpn_disabled_ports
+                .iter()
+                .any(|(ns, p)| *p == port && ns == &identity.namespace))
 }
 
 /// Build the stream-listener companion `rustls::ServerConfig` with
@@ -2877,7 +2887,9 @@ impl StreamListenerManager {
             let disable_alpn = listener_disables_frontend_alpn(
                 entry.frontend_tls,
                 entry.passthrough,
+                &current_config,
                 identity,
+                entry.port,
                 None,
             );
             effective_desired.insert(
@@ -2948,7 +2960,9 @@ impl StreamListenerManager {
                 let disable_alpn = listener_disables_frontend_alpn(
                     entry.frontend_tls,
                     entry.passthrough,
+                    &current_config,
                     representative,
+                    entry.port,
                     Some(ids.as_slice()),
                 );
                 effective_desired.insert(
@@ -2980,7 +2994,9 @@ impl StreamListenerManager {
                 let disable_alpn = listener_disables_frontend_alpn(
                     entry.frontend_tls,
                     false,
+                    &current_config,
                     representative,
+                    entry.port,
                     None,
                 );
                 effective_desired.insert(

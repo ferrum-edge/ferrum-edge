@@ -2,9 +2,9 @@
 //! data-path integration tests for Gateway API `TLSRoute` Terminate mode
 //! (`TLSRouteModeTerminate`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
@@ -13,20 +13,28 @@ use base64::Engine as _;
 use ferrum_edge::adaptive_buffer::AdaptiveBufferTracker;
 use ferrum_edge::circuit_breaker::CircuitBreakerCache;
 use ferrum_edge::config::EnvConfig;
-use ferrum_edge::config::types::{BackendScheme, GatewayConfig, Proxy};
+use ferrum_edge::config::types::{
+    BackendScheme, FrontendTlsCertificateSource, GatewayConfig, Proxy,
+};
 use ferrum_edge::config_sources::k8s::{
     K8sMetadata, K8sObject, K8sTranslationOptions, translate_k8s_objects,
     translate_k8s_objects_collecting_skips,
 };
 use ferrum_edge::consumer_index::ConsumerIndex;
 use ferrum_edge::dns::{DnsCache, DnsConfig};
+use ferrum_edge::grpc::cp_server::CpGrpcServer;
+use ferrum_edge::grpc::dp_client::{
+    DpFrontendTlsRuntime, GrpcJwtSecret, start_dp_client_with_shutdown_and_startup_ready,
+};
 use ferrum_edge::identity::spiffe::TrustDomain;
 use ferrum_edge::k8s_controller::status::{
     FERRUM_GATEWAY_CONTROLLER_NAME, plan_gateway_api_status_updates,
 };
 use ferrum_edge::load_balancer::LoadBalancerCache;
+use ferrum_edge::modes::data_plane::dp_frontend_tls_slot_policy;
 use ferrum_edge::overload::OverloadState;
 use ferrum_edge::plugin_cache::PluginCache;
+use ferrum_edge::proxy::ProxyState;
 use ferrum_edge::proxy::client_ip::TrustedProxies;
 use ferrum_edge::proxy::stream_listener::StreamListenerManager;
 use ferrum_edge::request_epoch::RequestEpochStore;
@@ -1494,12 +1502,14 @@ async fn live_passthrough_to_terminate_reload_and_legacy_alpn_preservation() {
         };
 
     // Initial config:
-    // - `legacy-tcp-tls`: native non-SNI terminating TCP proxy (must preserve HTTP ALPN `h2`).
+    // - `gwapi-l4-legacy`: native non-SNI terminating TCP proxy whose ID starts
+    //   with `gwapi-l4-`, NOT listed in `stream_tls_alpn_disabled_ports` — proves
+    //   legacy ALPN (`h2`) is preserved regardless of proxy ID naming.
     // - `gwapi-l4-live`: starts in Passthrough mode (frontend_tls=false, passthrough=true).
     let mut initial_cfg = GatewayConfig {
         proxies: vec![
             make_proxy(
-                "legacy-tcp-tls",
+                "gwapi-l4-legacy",
                 legacy_listen_port,
                 legacy_backend_port,
                 true,
@@ -1569,7 +1579,8 @@ async fn live_passthrough_to_terminate_reload_and_legacy_alpn_preservation() {
         .await
         .expect("initial listeners started");
 
-    // 1. Legacy non-SNI terminating TCP listener preserves `h2` ALPN before and after TLS swap.
+    // 1. Native non-SNI terminating TCP listener (`gwapi-l4-legacy`) preserves `h2`
+    //    ALPN before and after TLS swap.
     let (leaf1, alpn1, reply1) = tls_roundtrip(
         legacy_listen_port,
         Some("svc.example.com"),
@@ -1598,23 +1609,27 @@ async fn live_passthrough_to_terminate_reload_and_legacy_alpn_preservation() {
 
     // 2. Flip `gwapi-l4-live` in-place from Passthrough -> Terminate in config + request_epoch
     //    WITHOUT calling `manager.reconcile()` yet!
+    let gw_proxy = make_proxy(
+        "gwapi-l4-live",
+        gw_listen_port,
+        gw_backend_port,
+        true,
+        false,
+    );
+    let mut alpn_disabled = BTreeSet::new();
+    alpn_disabled.insert((gw_proxy.namespace.clone(), gw_listen_port));
     let mut reloaded_cfg = GatewayConfig {
         proxies: vec![
             make_proxy(
-                "legacy-tcp-tls",
+                "gwapi-l4-legacy",
                 legacy_listen_port,
                 legacy_backend_port,
                 true,
                 false,
             ),
-            make_proxy(
-                "gwapi-l4-live",
-                gw_listen_port,
-                gw_backend_port,
-                true,
-                false,
-            ),
+            gw_proxy,
         ],
+        stream_tls_alpn_disabled_ports: alpn_disabled,
         ..Default::default()
     };
     reloaded_cfg.resolve_dispatch_kind();
@@ -1655,8 +1670,9 @@ async fn live_passthrough_to_terminate_reload_and_legacy_alpn_preservation() {
     );
     assert_eq!(gw_accepts.load(Ordering::SeqCst), 0);
 
-    // 3. Reconcile spawns the terminating Gateway API listener (disable_alpn=true).
-    //    Custom non-HTTP ALPN must now succeed and present cert_v2.
+    // 3. Reconcile spawns the terminating Gateway API listener (disable_alpn=true via
+    //    `stream_tls_alpn_disabled_ports`). Custom non-HTTP ALPN must now succeed and
+    //    present cert_v2.
     assert!(manager.reconcile().await.is_empty());
     manager
         .wait_until_started(Duration::from_secs(5))
@@ -1691,4 +1707,829 @@ async fn live_passthrough_to_terminate_reload_and_legacy_alpn_preservation() {
     assert_eq!(gw_accepts.load(Ordering::SeqCst), 1);
 
     manager.shutdown_all().await;
+}
+
+#[test]
+fn competing_tlsroutes_resolve_deterministically_for_exact_catchall_reversed_order_and_partial_overlap()
+ {
+    let cert = generate_cert("compete", &["a.example.com", "b.example.com"]);
+    let secret = tls_secret("default", "compete-cert", &cert);
+    let gw = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "default",
+        "compete-gw",
+        json!({
+            "gatewayClassName": "ferrum",
+            "listeners": [
+                {
+                    "name": "exact",
+                    "port": 16950,
+                    "protocol": "TLS",
+                    "tls": { "mode": "Terminate", "certificateRefs": [{"name": "compete-cert"}] }
+                },
+                {
+                    "name": "catchall",
+                    "port": 16951,
+                    "protocol": "TLS",
+                    "tls": { "mode": "Terminate", "certificateRefs": [{"name": "compete-cert"}] }
+                }
+            ]
+        }),
+    );
+
+    // 1. Exact duplicate + partial overlap on port 16950 (older wins a.example.com,
+    //    newer loses a.example.com but keeps b.example.com, third loses everything).
+    let mut older_exact = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "TLSRoute",
+        "default",
+        "route-older",
+        json!({
+            "parentRefs": [{"name": "compete-gw", "sectionName": "exact"}],
+            "hostnames": ["a.example.com"],
+            "rules": [{"backendRefs": [{"name": "svc-older", "port": 9001}]}]
+        }),
+    );
+    older_exact.metadata.creation_timestamp = Some("2026-01-01T00:00:00Z".to_string());
+
+    let mut partial_newer = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "TLSRoute",
+        "default",
+        "route-partial",
+        json!({
+            "parentRefs": [{"name": "compete-gw", "sectionName": "exact"}],
+            "hostnames": ["a.example.com", "b.example.com"],
+            "rules": [{"backendRefs": [{"name": "svc-partial", "port": 9002}]}]
+        }),
+    );
+    partial_newer.metadata.creation_timestamp = Some("2026-01-01T00:01:00Z".to_string());
+
+    let mut full_loser = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "TLSRoute",
+        "default",
+        "route-loser",
+        json!({
+            "parentRefs": [{"name": "compete-gw", "sectionName": "exact"}],
+            "hostnames": ["a.example.com"],
+            "rules": [{"backendRefs": [{"name": "svc-loser", "port": 9003}]}]
+        }),
+    );
+    full_loser.metadata.creation_timestamp = Some("2026-01-01T00:02:00Z".to_string());
+
+    // 2. Duplicate catch-alls on port 16951 (older wins catch-all, newer emits 0 proxies).
+    let mut catchall_older = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "TLSRoute",
+        "default",
+        "catchall-older",
+        json!({
+            "parentRefs": [{"name": "compete-gw", "sectionName": "catchall"}],
+            "rules": [{"backendRefs": [{"name": "svc-ca-older", "port": 9004}]}]
+        }),
+    );
+    catchall_older.metadata.creation_timestamp = Some("2026-01-01T00:00:00Z".to_string());
+
+    let mut catchall_newer = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "TLSRoute",
+        "default",
+        "catchall-newer",
+        json!({
+            "parentRefs": [{"name": "compete-gw", "sectionName": "catchall"}],
+            "rules": [{"backendRefs": [{"name": "svc-ca-newer", "port": 9005}]}]
+        }),
+    );
+    catchall_newer.metadata.creation_timestamp = Some("2026-01-01T00:01:00Z".to_string());
+
+    // Verify identical deterministic result in both forward and reversed snapshot order.
+    let forward = vec![
+        gateway_class(),
+        secret.clone(),
+        gw.clone(),
+        older_exact.clone(),
+        partial_newer.clone(),
+        full_loser.clone(),
+        catchall_older.clone(),
+        catchall_newer.clone(),
+    ];
+    let reversed = vec![
+        catchall_newer,
+        catchall_older,
+        full_loser,
+        partial_newer,
+        older_exact,
+        gw,
+        secret,
+        gateway_class(),
+    ];
+
+    for (label, objects) in [("forward", forward), ("reversed", reversed)] {
+        let translation = translate_k8s_objects(&objects, options()).expect("translation succeeds");
+        assert!(
+            translation.config.validate_stream_proxies().is_ok(),
+            "{label}: competing TLSRoutes must never produce an invalid stream proxy snapshot: {:?}",
+            translation.config.validate_stream_proxies()
+        );
+        // Exactly 3 proxies materialize: route-older (a.example.com), route-partial (b.example.com),
+        // and catchall-older (hosts: []). Both full losers emit 0 proxies.
+        assert_eq!(
+            translation.config.proxies.len(),
+            3,
+            "{label}: unexpected materialized proxies: {:?}",
+            translation
+                .config
+                .proxies
+                .iter()
+                .map(|p| (&p.id, p.listen_port, &p.hosts))
+                .collect::<Vec<_>>()
+        );
+        let p_older = translation
+            .config
+            .proxies
+            .iter()
+            .find(|p| p.id.contains("route-older"))
+            .expect("route-older proxy");
+        assert_eq!(p_older.hosts, vec!["a.example.com"]);
+        let p_partial = translation
+            .config
+            .proxies
+            .iter()
+            .find(|p| p.id.contains("route-partial"))
+            .expect("route-partial proxy");
+        assert_eq!(p_partial.hosts, vec!["b.example.com"]);
+        let p_ca = translation
+            .config
+            .proxies
+            .iter()
+            .find(|p| p.id.contains("catchall-older"))
+            .expect("catchall-older proxy");
+        assert!(p_ca.hosts.is_empty());
+        assert!(
+            !translation
+                .config
+                .proxies
+                .iter()
+                .any(|p| p.id.contains("route-loser") || p.id.contains("catchall-newer")),
+            "{label}: full conflict losers must not materialize"
+        );
+
+        let updates =
+            plan_gateway_api_status_updates(&objects, options(), &translation.route_conflicts);
+        let parent_conds = |name: &str| {
+            let u = updates
+                .iter()
+                .find(|u| u.kind == "TLSRoute" && u.name == name)
+                .unwrap_or_else(|| panic!("{label}: missing status update for {name}"));
+            u.status["parents"][0]["conditions"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let older_conds = parent_conds("route-older");
+        assert_eq!(
+            find_condition(&older_conds, "Programmed")["status"].as_str(),
+            Some("True"),
+            "{label}: route-older must be Programmed: {older_conds:?}"
+        );
+        let partial_conds = parent_conds("route-partial");
+        assert_eq!(
+            find_condition(&partial_conds, "Programmed")["status"].as_str(),
+            Some("True"),
+            "{label}: route-partial keeps b.example.com so Programmed=True: {partial_conds:?}"
+        );
+        assert_eq!(
+            find_condition(&partial_conds, "Conflicted")["status"].as_str(),
+            Some("True"),
+            "{label}: route-partial must report Conflicted=True for lost a.example.com: {partial_conds:?}"
+        );
+        for loser_name in ["route-loser", "catchall-newer"] {
+            let conds = parent_conds(loser_name);
+            assert_eq!(
+                find_condition(&conds, "Programmed")["status"].as_str(),
+                Some("False"),
+                "{label}: {loser_name} must report Programmed=False: {conds:?}"
+            );
+            assert_eq!(
+                find_condition(&conds, "Conflicted")["status"].as_str(),
+                Some("True"),
+                "{label}: {loser_name} must report Conflicted=True: {conds:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn multi_tier_credential_precedence_preserves_compatible_older_listenerset_when_newer_namespace_diverges()
+ {
+    let cert_x = generate_cert("cert-x", &["x.example.com"]);
+    let cert_y = generate_cert("cert-y", &["y.example.com"]);
+    let cert_z = generate_cert("cert-z", &["z.example.com"]);
+    let sec_x = tls_secret("ns-a", "cert-x", &cert_x);
+    let sec_y = tls_secret("ns-a", "cert-y", &cert_y);
+    let sec_z = tls_secret("ns-b", "cert-z", &cert_z);
+
+    let mut gw_a = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "ns-a",
+        "gw-a",
+        json!({
+            "gatewayClassName": "ferrum",
+            "allowedListeners": { "namespaces": { "from": "Same" } },
+            "listeners": [{
+                "name": "tls-x",
+                "port": 16960,
+                "protocol": "TLS",
+                "hostname": "x.example.com",
+                "tls": { "mode": "Terminate", "certificateRefs": [{"name": "cert-x"}] }
+            }]
+        }),
+    );
+    gw_a.metadata.creation_timestamp = Some("2026-01-01T00:00:00Z".to_string());
+
+    let mut gw_b = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "ns-b",
+        "gw-b",
+        json!({
+            "gatewayClassName": "ferrum",
+            "allowedListeners": { "namespaces": { "from": "Same" } },
+            "listeners": [{
+                "name": "http-b",
+                "port": 16961,
+                "protocol": "HTTP"
+            }]
+        }),
+    );
+    gw_b.metadata.creation_timestamp = Some("2026-01-01T00:00:30Z".to_string());
+
+    // Older ListenerSet in ns-a adds distinct cert-y on port 16960 (compatible with gw-a!).
+    let mut ls_older_a = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "ListenerSet",
+        "ns-a",
+        "ls-older-a",
+        json!({
+            "parentRef": { "name": "gw-a" },
+            "listeners": [{
+                "name": "tls-y",
+                "port": 16960,
+                "protocol": "TLS",
+                "hostname": "y.example.com",
+                "tls": { "mode": "Terminate", "certificateRefs": [{"name": "cert-y"}] }
+            }]
+        }),
+    );
+    ls_older_a.metadata.creation_timestamp = Some("2026-01-01T00:01:00Z".to_string());
+
+    // Newer ListenerSet in ns-b adds diverging cert-z on port 16960 -> ONLY this tier loses!
+    let mut ls_newer_b = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "ListenerSet",
+        "ns-b",
+        "ls-newer-b",
+        json!({
+            "parentRef": { "name": "gw-b" },
+            "listeners": [{
+                "name": "tls-z",
+                "port": 16960,
+                "protocol": "TLS",
+                "hostname": "z.example.com",
+                "tls": { "mode": "Terminate", "certificateRefs": [{"name": "cert-z"}] }
+            }]
+        }),
+    );
+    ls_newer_b.metadata.creation_timestamp = Some("2026-01-01T00:02:00Z".to_string());
+
+    let route_x = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "TLSRoute",
+        "ns-a",
+        "route-x",
+        json!({
+            "parentRefs": [{"name": "gw-a", "sectionName": "tls-x"}],
+            "hostnames": ["x.example.com"],
+            "rules": [{"backendRefs": [{"name": "svc-x", "port": 9001}]}]
+        }),
+    );
+    let route_y = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "TLSRoute",
+        "ns-a",
+        "route-y",
+        json!({
+            "parentRefs": [{"group": "gateway.networking.k8s.io", "kind": "ListenerSet", "name": "ls-older-a", "sectionName": "tls-y"}],
+            "hostnames": ["y.example.com"],
+            "rules": [{"backendRefs": [{"name": "svc-y", "port": 9002}]}]
+        }),
+    );
+    let route_z = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "TLSRoute",
+        "ns-b",
+        "route-z",
+        json!({
+            "parentRefs": [{"group": "gateway.networking.k8s.io", "kind": "ListenerSet", "name": "ls-newer-b", "sectionName": "tls-z"}],
+            "hostnames": ["z.example.com"],
+            "rules": [{"backendRefs": [{"name": "svc-z", "port": 9003}]}]
+        }),
+    );
+
+    let objects = vec![
+        gateway_class(),
+        sec_x,
+        sec_y,
+        sec_z,
+        gw_a,
+        gw_b,
+        ls_older_a,
+        ls_newer_b,
+        route_x,
+        route_y,
+        route_z,
+    ];
+    let translation = translate_k8s_objects(&objects, options_for_namespace("ns-a"))
+        .expect("translation succeeds");
+    assert_eq!(
+        translation.config.proxies.len(),
+        2,
+        "both gw-a (x) and older ls-older-a (y) must survive while newer ls-newer-b (z) is refused: {:?}",
+        translation
+            .config
+            .proxies
+            .iter()
+            .map(|p| (&p.id, &p.hosts))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        translation
+            .config
+            .proxies
+            .iter()
+            .any(|p| p.hosts == vec!["x.example.com"])
+    );
+    assert!(
+        translation
+            .config
+            .proxies
+            .iter()
+            .any(|p| p.hosts == vec!["y.example.com"])
+    );
+
+    let updates = plan_gateway_api_status_updates(
+        &objects,
+        options_for_namespace("ns-a"),
+        &translation.route_conflicts,
+    );
+    let ls_older_u = updates
+        .iter()
+        .find(|u| u.kind == "ListenerSet" && u.name == "ls-older-a")
+        .unwrap();
+    let ls_older_conds = ls_older_u.status["listeners"][0]["conditions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        find_condition(ls_older_conds, "Conflicted")["status"].as_str(),
+        Some("False")
+    );
+    assert_eq!(
+        find_condition(ls_older_conds, "Programmed")["status"].as_str(),
+        Some("True")
+    );
+
+    let ls_newer_u = updates
+        .iter()
+        .find(|u| u.kind == "ListenerSet" && u.name == "ls-newer-b")
+        .unwrap();
+    let ls_newer_conds = ls_newer_u.status["listeners"][0]["conditions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        find_condition(ls_newer_conds, "Conflicted")["status"].as_str(),
+        Some("True")
+    );
+    assert_eq!(
+        find_condition(ls_newer_conds, "Programmed")["status"].as_str(),
+        Some("False")
+    );
+}
+
+#[test]
+fn refused_passthrough_listenerset_cannot_suppress_newer_compatible_terminate_listenerset() {
+    let cert = generate_cert("m2", &["a.example.com", "b.example.com"]);
+    let secret = tls_secret("default", "m2-cert", &cert);
+
+    let mut gw = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "default",
+        "m2-gw",
+        json!({
+            "gatewayClassName": "ferrum",
+            "allowedListeners": { "namespaces": { "from": "Same" } },
+            "listeners": [{
+                "name": "term-a",
+                "port": 16970,
+                "protocol": "TLS",
+                "hostname": "a.example.com",
+                "tls": { "mode": "Terminate", "certificateRefs": [{"name": "m2-cert"}] }
+            }]
+        }),
+    );
+    gw.metadata.creation_timestamp = Some("2026-01-01T00:00:00Z".to_string());
+
+    // Older ListenerSet declares incompatible Passthrough on b.example.com (port 16970).
+    let mut ls_passthrough_older = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "ListenerSet",
+        "default",
+        "ls-passthrough-older",
+        json!({
+            "parentRef": { "name": "m2-gw" },
+            "listeners": [{
+                "name": "pass-b",
+                "port": 16970,
+                "protocol": "TLS",
+                "hostname": "b.example.com",
+                "tls": { "mode": "Passthrough" }
+            }]
+        }),
+    );
+    ls_passthrough_older.metadata.creation_timestamp = Some("2026-01-01T00:01:00Z".to_string());
+
+    // Newer ListenerSet declares compatible Terminate on b.example.com (port 16970).
+    // Must NOT be suppressed by the older incompatible Passthrough ListenerSet!
+    let mut ls_terminate_newer = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "ListenerSet",
+        "default",
+        "ls-terminate-newer",
+        json!({
+            "parentRef": { "name": "m2-gw" },
+            "listeners": [{
+                "name": "term-b",
+                "port": 16970,
+                "protocol": "TLS",
+                "hostname": "b.example.com",
+                "tls": { "mode": "Terminate", "certificateRefs": [{"name": "m2-cert"}] }
+            }]
+        }),
+    );
+    ls_terminate_newer.metadata.creation_timestamp = Some("2026-01-01T00:02:00Z".to_string());
+
+    let route_a = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "TLSRoute",
+        "default",
+        "route-a",
+        json!({
+            "parentRefs": [{"name": "m2-gw", "sectionName": "term-a"}],
+            "hostnames": ["a.example.com"],
+            "rules": [{"backendRefs": [{"name": "svc-a", "port": 9001}]}]
+        }),
+    );
+    let route_b = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "TLSRoute",
+        "default",
+        "route-b",
+        json!({
+            "parentRefs": [{
+                "group": "gateway.networking.k8s.io",
+                "kind": "ListenerSet",
+                "name": "ls-terminate-newer",
+                "sectionName": "term-b"
+            }],
+            "hostnames": ["b.example.com"],
+            "rules": [{"backendRefs": [{"name": "svc-b", "port": 9002}]}]
+        }),
+    );
+
+    let objects = vec![
+        gateway_class(),
+        secret,
+        gw,
+        ls_passthrough_older,
+        ls_terminate_newer,
+        route_a,
+        route_b,
+    ];
+    let translation = translate_k8s_objects(&objects, options()).expect("translation succeeds");
+    assert!(translation.config.validate_stream_proxies().is_ok());
+    assert_eq!(
+        translation.config.proxies.len(),
+        2,
+        "both Gateway term-a and newer compatible ListenerSet term-b must materialize: {:?}",
+        translation
+            .config
+            .proxies
+            .iter()
+            .map(|p| (&p.id, &p.hosts, p.frontend_tls, p.passthrough))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        translation
+            .config
+            .proxies
+            .iter()
+            .any(|p| p.hosts == vec!["b.example.com"] && p.frontend_tls && !p.passthrough)
+    );
+
+    let updates =
+        plan_gateway_api_status_updates(&objects, options(), &translation.route_conflicts);
+    let pass_u = updates
+        .iter()
+        .find(|u| u.kind == "ListenerSet" && u.name == "ls-passthrough-older")
+        .unwrap();
+    let pass_conds = pass_u.status["listeners"][0]["conditions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        find_condition(pass_conds, "Conflicted")["status"].as_str(),
+        Some("True")
+    );
+    assert_eq!(
+        find_condition(pass_conds, "Conflicted")["reason"].as_str(),
+        Some("ProtocolConflict")
+    );
+
+    let term_u = updates
+        .iter()
+        .find(|u| u.kind == "ListenerSet" && u.name == "ls-terminate-newer")
+        .unwrap();
+    let term_conds = term_u.status["listeners"][0]["conditions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        find_condition(term_conds, "Conflicted")["status"].as_str(),
+        Some("False"),
+        "compatible newer Terminate ListenerSet must not be suppressed: {term_conds:?}"
+    );
+    assert_eq!(
+        find_condition(term_conds, "Programmed")["status"].as_str(),
+        Some("True"),
+        "compatible newer Terminate ListenerSet must be Programmed: {term_conds:?}"
+    );
+}
+
+#[tokio::test]
+async fn stream_only_dp_receives_rotates_and_withdraws_cp_tls_certificate_with_https_disabled() {
+    ensure_crypto_provider();
+    let (backend_port, backend_accepts, _backend) = spawn_tagged_tcp_echo("DPTERM").await;
+    let stream_listen_port = reserve_future_tcp_port()
+        .expect("reserve stream listen port")
+        .drop_and_take_port();
+
+    let dir = TempDir::new().expect("temp dir");
+    let cert_v1 = generate_cert("dp-v1", &["dp.example.com"]);
+    let cert_v2 = generate_cert("dp-v2", &["dp.example.com"]);
+    let v1_crt = dir.path().join("v1.crt");
+    let v1_key = dir.path().join("v1.key");
+    let v2_crt = dir.path().join("v2.crt");
+    let v2_key = dir.path().join("v2.key");
+    std::fs::write(&v1_crt, &cert_v1.cert_pem).unwrap();
+    std::fs::write(&v1_key, &cert_v1.key_pem).unwrap();
+    std::fs::write(&v2_crt, &cert_v2.cert_pem).unwrap();
+    std::fs::write(&v2_key, &cert_v2.key_pem).unwrap();
+
+    // Verify production DP slot policy with `FERRUM_PROXY_HTTPS_PORT=0`:
+    // global HTTPS listener stays disabled while the dynamic TLS slot is armed.
+    let env_config = EnvConfig {
+        proxy_bind_address: "127.0.0.1".to_string(),
+        proxy_http_port: 0,
+        proxy_https_port: 0,
+        enable_http3: false,
+        ..Default::default()
+    };
+    let (proxy_frontend_tls_slot, global_https_enabled) =
+        dp_frontend_tls_slot_policy(env_config.proxy_https_port, None);
+    assert!(
+        !global_https_enabled,
+        "global HTTPS listener must stay disabled when proxy_https_port == 0"
+    );
+    let listener_slot = proxy_frontend_tls_slot.expect("dynamic TLS slot must be armed");
+    let (rev_tx, _rev_rx) = tokio::sync::watch::channel(0_u64);
+    let cp_materialized = Arc::new(AtomicBool::new(false));
+    let dp_frontend_tls_runtime = DpFrontendTlsRuntime {
+        listener_slot: listener_slot.clone(),
+        restore_source_slot: None,
+        h3_revision_tx: Some(rev_tx),
+        cp_materialized: cp_materialized.clone(),
+        h3_pairing: None,
+    };
+
+    let dns_cache = DnsCache::new(DnsConfig::default());
+    let (mut proxy_state, _hc) = ProxyState::new(
+        GatewayConfig::default(),
+        dns_cache,
+        env_config.clone(),
+        None,
+        None,
+    )
+    .expect("proxy state");
+    let tls_policy = Arc::new(TlsPolicy::from_env_config(&env_config).expect("tls policy"));
+    proxy_state.tls_policy = Some(tls_policy);
+
+    let make_cp_config = |crt: Option<&std::path::Path>, key: Option<&std::path::Path>| {
+        let proxy = serde_json::from_value::<Proxy>(json!({
+            "id": "gwapi-l4-dp-term",
+            "namespace": "ferrum",
+            "listen_port": stream_listen_port,
+            "hosts": ["dp.example.com"],
+            "backend_scheme": "tcp",
+            "backend_host": "127.0.0.1",
+            "backend_port": backend_port,
+            "frontend_tls": true,
+            "passthrough": false,
+        }))
+        .expect("valid proxy");
+        let mut alpn_disabled = BTreeSet::new();
+        alpn_disabled.insert(("ferrum".to_string(), stream_listen_port));
+        let (cert_path, key_path, source_ns, sources) = match (crt, key) {
+            (Some(c), Some(k)) => {
+                let c_str = c.to_string_lossy().into_owned();
+                let k_str = k.to_string_lossy().into_owned();
+                (
+                    Some(c_str.clone()),
+                    Some(k_str.clone()),
+                    Some("ferrum".to_string()),
+                    vec![FrontendTlsCertificateSource {
+                        namespace: "ferrum".to_string(),
+                        gateway: "Gateway:ferrum:dp-gw".to_string(),
+                        listener: "tls-term".to_string(),
+                        hostname: Some("dp.example.com".to_string()),
+                        cert_path: c_str,
+                        key_path: k_str,
+                        default_certificate: true,
+                    }],
+                )
+            }
+            _ => (None, None, None, Vec::new()),
+        };
+        let mut cfg = GatewayConfig {
+            proxies: vec![proxy],
+            frontend_tls_cert_path: cert_path,
+            frontend_tls_key_path: key_path,
+            frontend_tls_source_namespace: source_ns,
+            frontend_tls_certificate_sources: sources,
+            stream_tls_alpn_disabled_ports: alpn_disabled,
+            ..Default::default()
+        };
+        cfg.resolve_dispatch_kind();
+        cfg
+    };
+
+    // Start real in-process CP gRPC server carrying initial cert v1 snapshot.
+    let cp_secret = "test-dp-tlsroute-terminate-jwt-secret-32chars!!";
+    let initial_cp_cfg = make_cp_config(Some(&v1_crt), Some(&v1_key));
+    let cp_config_arc = Arc::new(ArcSwap::from_pointee(initial_cp_cfg));
+    let cp_server = CpGrpcServer::builder(cp_config_arc.clone(), cp_secret.to_string()).build();
+    let update_tx = cp_server.broadcasts().sender_for("ferrum");
+    let cp_listener = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind cp listener");
+    let cp_addr = cp_listener.local_addr().unwrap();
+    let (cp_shutdown_tx, mut cp_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let cp_handle = tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(cp_listener);
+        let _ = tonic::transport::Server::builder()
+            .add_service(cp_server.into_service())
+            .serve_with_incoming_shutdown(incoming, async move {
+                let _ = (&mut cp_shutdown_rx).await;
+            })
+            .await;
+    });
+
+    // Connect real DP client with `proxy_https_port = 0` and armed `DpFrontendTlsRuntime`.
+    let (dp_shutdown_tx, dp_shutdown_rx) = tokio::sync::watch::channel(false);
+    let startup_ready = Arc::new(AtomicBool::new(false));
+    let dp_state = proxy_state.clone();
+    let dp_ready = startup_ready.clone();
+    let dp_handle = tokio::spawn(async move {
+        start_dp_client_with_shutdown_and_startup_ready(
+            vec![format!("http://{cp_addr}")],
+            GrpcJwtSecret::new(cp_secret.to_string()),
+            dp_state,
+            Some(dp_shutdown_rx),
+            None,
+            None,
+            Some(dp_ready),
+            "ferrum".to_string(),
+            1,
+            None,
+            Some(dp_frontend_tls_runtime),
+        )
+        .await;
+    });
+
+    // Wait for initial CP snapshot + cert v1 to bind on StreamListenerManager.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if startup_ready.load(Ordering::Acquire)
+            && proxy_state
+                .stream_listener_manager
+                .snapshot_frontend_tls_config()
+                .is_some()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for stream-only DP to receive initial CP TLS certificate"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    proxy_state
+        .stream_listener_manager
+        .wait_until_started(Duration::from_secs(5))
+        .await
+        .expect("stream listener started");
+
+    // 1. Initial CP cert v1 serves live TLS with custom non-HTTP ALPN.
+    let (leaf1, alpn1, reply1) = tls_roundtrip(
+        stream_listen_port,
+        Some("dp.example.com"),
+        vec![b"custom-wire/1".to_vec()],
+        b"snap-1",
+    )
+    .await
+    .expect("stream-only DP must terminate TLSRoute with initial CP cert v1");
+    assert_eq!(leaf1, cert_v1.der);
+    assert_eq!(alpn1, None);
+    assert_eq!(reply1, b"DPTERM:snap-1");
+    assert_eq!(backend_accepts.load(Ordering::SeqCst), 1);
+
+    // 2. Rotate to cert v2 via CP broadcast -> DP swaps StreamListenerManager TLS atomically.
+    let rotated_cfg = make_cp_config(Some(&v2_crt), Some(&v2_key));
+    cp_config_arc.store(Arc::new(rotated_cfg.clone()));
+    CpGrpcServer::broadcast_update(&update_tx, &rotated_cfg);
+
+    let rot_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok((leaf, alpn, reply)) = tls_roundtrip(
+            stream_listen_port,
+            Some("dp.example.com"),
+            vec![b"custom-wire/1".to_vec()],
+            b"snap-2",
+        )
+        .await
+            && leaf == cert_v2.der
+        {
+            assert_eq!(alpn, None);
+            assert_eq!(reply, b"DPTERM:snap-2");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < rot_deadline,
+            "timed out waiting for stream-only DP to rotate to cert v2"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 3. Withdraw CP TLS cert -> StreamListenerManager clears TLS config and fails closed.
+    let withdrawn_cfg = make_cp_config(None, None);
+    cp_config_arc.store(Arc::new(withdrawn_cfg.clone()));
+    CpGrpcServer::broadcast_update(&update_tx, &withdrawn_cfg);
+
+    let withdraw_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if proxy_state
+            .stream_listener_manager
+            .snapshot_frontend_tls_config()
+            .is_none()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < withdraw_deadline,
+            "timed out waiting for stream-only DP to withdraw CP TLS certificate"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let accepts_before_withdraw = backend_accepts.load(Ordering::SeqCst);
+    let after_withdraw = tls_roundtrip(
+        stream_listen_port,
+        Some("dp.example.com"),
+        Vec::new(),
+        b"after-withdraw",
+    )
+    .await;
+    assert!(
+        after_withdraw.is_err(),
+        "withdrawn CP certificate on stream-only DP must fail closed: {after_withdraw:?}"
+    );
+    assert_eq!(
+        backend_accepts.load(Ordering::SeqCst),
+        accepts_before_withdraw
+    );
+
+    let _ = dp_shutdown_tx.send(true);
+    let _ = cp_shutdown_tx.send(());
+    proxy_state.stream_listener_manager.shutdown_all().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), dp_handle).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), cp_handle).await;
 }

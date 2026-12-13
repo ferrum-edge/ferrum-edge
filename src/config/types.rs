@@ -3844,6 +3844,15 @@ pub struct GatewayConfig {
     /// set is never consulted on the request path.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub http_tls_listen_ports: BTreeSet<(String, u16)>,
+    /// `(namespace, listen_port)` pairs whose terminating TCP/TLS stream
+    /// listener disables HTTP ALPN advertisement (populated for Gateway API
+    /// `TLSRoute` Terminate listeners so arbitrary non-HTTP protocols over TLS
+    /// succeed without depending on proxy ID naming conventions).
+    ///
+    /// Empty for non-Kubernetes / manually authored configs so pre-existing
+    /// native/mesh terminating TCP listeners preserve their exact ALPN list.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub stream_tls_alpn_disabled_ports: BTreeSet<(String, u16)>,
     /// Authoritative mesh config revision for this snapshot (issue #2473).
     ///
     /// DERIVED, CP-in-memory only: `#[serde(skip)]`, so it never rides the

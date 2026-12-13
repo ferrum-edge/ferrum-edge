@@ -102,6 +102,9 @@ pub fn source_namespace_count(config: &GatewayConfig) -> usize {
     for (entry_namespace, _) in &config.http_tls_listen_ports {
         namespaces.insert(entry_namespace.as_str());
     }
+    for (entry_namespace, _) in &config.stream_tls_alpn_disabled_ports {
+        namespaces.insert(entry_namespace.as_str());
+    }
     namespaces.len()
 }
 
@@ -150,6 +153,7 @@ pub fn retain_namespace(
         quarantined_jwt_shared_secrets,
         mesh,
         http_tls_listen_ports,
+        stream_tls_alpn_disabled_ports,
         // Monotonic revision of the source snapshot; a property of the
         // authority, not of any namespace.
         mesh_revision,
@@ -180,7 +184,8 @@ pub fn retain_namespace(
         + upstreams.len()
         + gateway_trust_bundles.len()
         + frontend_tls_certificate_sources.len()
-        + http_tls_listen_ports.len();
+        + http_tls_listen_ports.len()
+        + stream_tls_alpn_disabled_ports.len();
 
     let proxies: Vec<_> = proxies
         .into_iter()
@@ -209,6 +214,11 @@ pub fn retain_namespace(
         .into_iter()
         .filter(|(entry_namespace, _)| entry_namespace == namespace)
         .collect();
+    let stream_tls_alpn_disabled_ports: std::collections::BTreeSet<_> =
+        stream_tls_alpn_disabled_ports
+            .into_iter()
+            .filter(|(entry_namespace, _)| entry_namespace == namespace)
+            .collect();
 
     let known_namespaces = if retention.collapse_known_namespaces {
         vec![namespace.to_string()]
@@ -242,6 +252,7 @@ pub fn retain_namespace(
         quarantined_jwt_shared_secrets,
         mesh,
         http_tls_listen_ports,
+        stream_tls_alpn_disabled_ports,
         mesh_revision,
         node_waypoint_udp_steer_destinations,
         node_waypoint_udp_destination_routes,
@@ -260,7 +271,8 @@ pub fn retain_namespace(
         + filtered.upstreams.len()
         + filtered.gateway_trust_bundles.len()
         + filtered.frontend_tls_certificate_sources.len()
-        + filtered.http_tls_listen_ports.len();
+        + filtered.http_tls_listen_ports.len()
+        + filtered.stream_tls_alpn_disabled_ports.len();
 
     let summary = NamespaceFilterSummary {
         source_namespace_count: source_namespaces,
