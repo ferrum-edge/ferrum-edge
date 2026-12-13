@@ -3564,7 +3564,7 @@ fn fused_record_and_snapshot_matches_split_record_then_snapshot() {
 fn incident_key_correlates_trigger_and_resolve_per_policy_rule_and_proxy() {
     use ferrum_edge::notifications::EventAction;
     use ferrum_edge::plugins::proxy_alerts::render::{
-        AlertSubject, build_webhook_vars, incident_key,
+        AlertSubject, build_notification, build_webhook_vars, incident_key,
     };
 
     let parsed = parse_config(&minimal_config()).unwrap();
@@ -3607,6 +3607,26 @@ fn incident_key_correlates_trigger_and_resolve_per_policy_rule_and_proxy() {
         key, resolve["incident_key"],
         "Resolve must close the Trigger's incident"
     );
+    // Native Notification.dedup_key carries the exact same incident key so
+    // PagerDuty and Opsgenie correlate Trigger and Resolve identically.
+    let trigger_notif = build_notification(
+        rule,
+        &observation,
+        subject,
+        "alerts-a",
+        EventAction::Trigger,
+        UtcTimestamp::now(),
+    );
+    let resolve_notif = build_notification(
+        rule,
+        &observation,
+        subject,
+        "alerts-a",
+        EventAction::Resolve,
+        UtcTimestamp::now(),
+    );
+    assert_eq!(trigger_notif.dedup_key.as_deref(), Some(key.as_str()));
+    assert_eq!(resolve_notif.dedup_key.as_deref(), Some(key.as_str()));
     assert_eq!(key, incident_key("alerts-a", "ferrum", "p1", "proxy_5xx"));
     assert_eq!(key.len(), 4 + 64);
     assert!(key.starts_with("pa1-"));

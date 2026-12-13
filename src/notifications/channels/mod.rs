@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use http::header::{HeaderName, HeaderValue};
 use serde_json::Value;
 use url::Url;
 
@@ -25,6 +26,8 @@ use super::outcome::{DeliveryAttempt, FailureClass, http_status_failure};
 
 pub mod discord;
 pub mod email;
+pub mod opsgenie;
+pub mod pagerduty;
 pub mod slack;
 pub mod teams;
 pub mod webhook;
@@ -65,6 +68,14 @@ pub use discord::DiscordChannel;
 #[allow(unused_imports)]
 pub use email::{EMAIL_CHANNEL_KEYS, EMAIL_TEMPLATE_VARS, EmailChannel, TlsMode};
 #[allow(unused_imports)]
+pub use opsgenie::{
+    OPSGENIE_CHANNEL_KEYS, OPSGENIE_EU_API_URL, OPSGENIE_US_API_URL, OpsgenieChannel,
+};
+#[allow(unused_imports)]
+pub use pagerduty::{
+    PAGERDUTY_CHANNEL_KEYS, PAGERDUTY_EU_EVENTS_URL, PAGERDUTY_US_EVENTS_URL, PagerDutyChannel,
+};
+#[allow(unused_imports)]
 pub use slack::SlackChannel;
 #[allow(unused_imports)]
 pub use teams::TeamsChannel;
@@ -82,6 +93,8 @@ pub enum NotificationChannel {
     /// webhook-shaped variants, and every channel is already handled behind an
     /// `Arc`, so the indirection costs nothing on the dispatch path.
     Email(Box<EmailChannel>),
+    PagerDuty(PagerDutyChannel),
+    Opsgenie(OpsgenieChannel),
 }
 
 #[allow(dead_code)] // Public dispatch surface for non-plugin callers + tests.
@@ -93,6 +106,8 @@ impl NotificationChannel {
             Self::Discord(c) => c.name(),
             Self::Webhook(c) => c.name(),
             Self::Email(c) => c.name(),
+            Self::PagerDuty(c) => c.name(),
+            Self::Opsgenie(c) => c.name(),
         }
     }
 
@@ -103,6 +118,8 @@ impl NotificationChannel {
             Self::Discord(_) => "discord",
             Self::Webhook(_) => "webhook",
             Self::Email(_) => "email",
+            Self::PagerDuty(_) => "pagerduty",
+            Self::Opsgenie(_) => "opsgenie",
         }
     }
 
@@ -115,6 +132,8 @@ impl NotificationChannel {
             // The SMTP endpoint is a bare host, not a credential-bearing URL,
             // so warmup exposes the hostname without any redaction concern.
             Self::Email(c) => c.warmup_hostnames(),
+            Self::PagerDuty(c) => hostname_from_url(c.endpoint_url()),
+            Self::Opsgenie(c) => hostname_from_url(c.base_url()),
         }
     }
 
@@ -191,6 +210,8 @@ impl NotificationChannel {
                     .await
             }
             Self::Email(c) => c.dispatch_classified(notification, extras, http).await,
+            Self::PagerDuty(c) => c.dispatch_classified(notification, http).await,
+            Self::Opsgenie(c) => c.dispatch_classified(notification, http).await,
         }
     }
 }
@@ -289,8 +310,20 @@ fn build_channel(
                 backend_allow_ips,
             )?)))
         }
+        "pagerduty" => {
+            reject_unknown_keys(obj, &path, PAGERDUTY_CHANNEL_KEYS, "`channels`: ")?;
+            Ok(NotificationChannel::PagerDuty(PagerDutyChannel::new(
+                name, def,
+            )?))
+        }
+        "opsgenie" => {
+            reject_unknown_keys(obj, &path, OPSGENIE_CHANNEL_KEYS, "`channels`: ")?;
+            Ok(NotificationChannel::Opsgenie(OpsgenieChannel::new(
+                name, def,
+            )?))
+        }
         other => Err(format!(
-            "channel {name:?}: unknown `type` {other:?} (expected one of: slack, teams, discord, webhook, email)"
+            "channel {name:?}: unknown `type` {other:?} (expected one of: slack, teams, discord, webhook, email, pagerduty, opsgenie)"
         )),
     }
 }
@@ -361,6 +394,73 @@ pub(super) fn resolve_optional_string_with_lookup(
     Ok(None)
 }
 
+pub(super) fn resolve_exclusive_string_with_lookup(
+    value: &Value,
+    key: &str,
+    env_key: &str,
+    channel: &str,
+    env_lookup: EnvVarLookup<'_>,
+) -> Result<Option<String>, String> {
+    if value.get(key).is_some() && value.get(env_key).is_some() {
+        return Err(format!(
+            "channel {channel:?}: `{key}` and `{env_key}` are mutually exclusive"
+        ));
+    }
+    resolve_optional_string_with_lookup(value, key, env_key, channel, env_lookup)
+}
+
+pub(super) fn take_optional_nonempty_string(
+    value: &Value,
+    key: &str,
+    channel: &str,
+    kind: &str,
+) -> Result<Option<String>, String> {
+    match value.get(key) {
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| format!("channel {channel:?} ({kind}): `{key}` must be a string"))?;
+            if s.is_empty() {
+                return Err(format!(
+                    "channel {channel:?} ({kind}): `{key}` must not be empty"
+                ));
+            }
+            Ok(Some(s.to_string()))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Truncate `input` to at most `max_chars` Unicode scalar values, appending
+/// `"..."` when truncated and `max_chars > 3`.
+pub(super) fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    if max_chars <= 3 {
+        return input.chars().take(max_chars).collect();
+    }
+    let mut out: String = input.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+/// Preserve `raw` when it fits within `max_chars`; otherwise deterministically
+/// hash it (`<prefix>-<sha256-hex>`) so Trigger and Resolve always produce the
+/// exact same bounded correlation key without truncation collisions.
+pub(super) fn normalize_correlation_key(raw: &str, max_chars: usize, prefix: &str) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_string();
+    }
+    use crate::fips::approved::Sha256;
+    let mut hasher = Sha256::new();
+    hasher.update(b"ferrum-edge/notifications/correlation-key/v1");
+    hasher.update(prefix.as_bytes());
+    hasher.update((raw.len() as u64).to_le_bytes());
+    hasher.update(raw.as_bytes());
+    format!("{prefix}-{}", hex::encode(hasher.finalize()))
+}
+
 pub(super) fn validate_webhook_url(url: &str, channel: &str, kind: &str) -> Result<(), String> {
     validate_notification_url(url, channel, kind, "webhook_url")
 }
@@ -429,11 +529,26 @@ pub(super) async fn dispatch_json_payload_classified(
     payload: &Value,
     http: &PluginHttpClient,
 ) -> DeliveryAttempt {
-    let redacted_url = redacted_endpoint_url(webhook_url);
+    dispatch_json_request_classified(webhook_url, channel, client_label, payload, &[], http).await
+}
+
+pub(super) async fn dispatch_json_request_classified(
+    url: &str,
+    channel: &'static str,
+    client_label: &'static str,
+    payload: &Value,
+    extra_headers: &[(HeaderName, HeaderValue)],
+    http: &PluginHttpClient,
+) -> DeliveryAttempt {
+    let redacted_url = redacted_endpoint_url(url);
     let Ok(client) = http.get() else {
         return client_unavailable(channel, &redacted_url);
     };
-    let req = client.post(webhook_url).json(payload);
+    let mut req = client.post(url);
+    for (name, value) in extra_headers {
+        req = req.header(name.clone(), value.clone());
+    }
+    let req = req.json(payload);
     let resp = match http
         .execute_with_redacted_url(req, client_label, &redacted_url)
         .await

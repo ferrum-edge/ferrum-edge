@@ -7,7 +7,7 @@ Reusable, plugin-agnostic notification infrastructure in `src/notifications/`. T
 | Item | Path | Purpose |
 |------|------|---------|
 | `Notification` | `src/notifications/notification.rs` | Generic payload: title, body, severity, k/v fields, lifecycle action. No alert-specific fields. |
-| `NotificationChannel` | `src/notifications/channels/mod.rs` | Enum over Slack / Teams / Discord / Webhook / Email. Uniform `dispatch` surface. |
+| `NotificationChannel` | `src/notifications/channels/mod.rs` | Enum over Slack / Teams / Discord / Webhook / Email / PagerDuty / Opsgenie. Uniform `dispatch` surface. |
 | `parse_channels(egress_policy, json)` | `src/notifications/channels/mod.rs` | JSON → typed channel map with validation. |
 | `dispatch(...)` | `src/notifications/dispatch.rs` | Bounded-concurrency fan-out helper. |
 | `templating::render_template` | `src/notifications/templating.rs` | `${var}` substitution + dry-run validation. |
@@ -19,8 +19,8 @@ Reusable, plugin-agnostic notification infrastructure in `src/notifications/`. T
 ### Common rules
 - Channel name matches `[A-Za-z0-9_-]+`.
 - Unknown properties on a selected channel variant are rejected (including fields that belong only to a different channel type). Generic webhook `headers` remain an open string map.
-- `webhook_url` (Slack/Teams/Discord) and `url` (generic webhook) MUST be nonempty `http://` or `https://` with a host and no `user:pass@` userinfo segment. Empty strings, `ftp://`, and other schemes are rejected. The `email` channel takes a bare nonempty `smtp_host` instead — no scheme, port, path, or credentials in that field.
-- For each URL field there is a sibling `*_env` form (`webhook_url_env: "FERRUM_PLUGIN_SECRET_SLACK_WEBHOOK"`) that resolves via `std::env::var()` at construction. The env-var **name** must be a `FERRUM_PLUGIN_SECRET_<NAME>` variable (`<NAME>` uppercase `[A-Z_][A-Z0-9_]*`): channel configs are plugin configs, so any other process variable — including every other `FERRUM_*` setting — is refused before it is read. The named variable must be set and nonempty at construction. Combine with the gateway's secret resolver (`_FILE`, `_VAULT`, `_AWS`, `_AZURE`, `_GCP` env-var suffixes) to keep credentials out of config files.
+- `webhook_url` (Slack/Teams/Discord), `url` (generic webhook), and optional `api_url` (PagerDuty/Opsgenie) MUST be nonempty `http://` or `https://` with a host and no `user:pass@` userinfo segment (Opsgenie `api_url` is a base URL and additionally rejects query strings and fragments). Empty strings, `ftp://`, and other schemes are rejected. The `email` channel takes a bare nonempty `smtp_host` instead — no scheme, port, path, or credentials in that field.
+- For credential and URL fields there is a sibling `*_env` form (`webhook_url_env: "FERRUM_PLUGIN_SECRET_SLACK_WEBHOOK"`, `routing_key_env`, `api_key_env`, `api_url_env`) that resolves via `std::env::var()` at construction. The env-var **name** must be a `FERRUM_PLUGIN_SECRET_<NAME>` variable (`<NAME>` uppercase `[A-Z_][A-Z0-9_]*`): channel configs are plugin configs, so any other process variable — including every other `FERRUM_*` setting — is refused before it is read. The named variable must be set and nonempty at construction. Combine with the gateway's secret resolver (`_FILE`, `_VAULT`, `_AWS`, `_AZURE`, `_GCP` env-var suffixes) to keep credentials out of config files.
 - OpenAPI `ProxyAlertsConfig` encodes those nonempty / HTTP(S) / no-userinfo constraints with `minLength` and a URL pattern. `format: uri` / `format: email` are Draft 2020-12 annotations and are not by themselves the constructor grammar.
 - Dispatch slow-call/error logs redact endpoint paths, query strings, and userinfo because incoming webhook credentials commonly live inside the URL.
 - Response bodies are discarded after successful dispatches with a 1 MiB cap: responses advertising `Content-Length > 1 MiB` are rejected before any bytes are read, and otherwise the body is streamed and aborted once the running total crosses 1 MiB. Either path fails the send without buffering the whole body.
@@ -62,6 +62,46 @@ Posts a `MessageCard` payload. `Notification.fields` become `sections[0].facts` 
 ```
 
 Posts an `embeds` payload. `Notification.fields` become `embeds[0].fields` (`{name, value, inline}`); `inline` mirrors `short`.
+
+### PagerDuty (Events API v2)
+
+```json
+{
+  "type": "pagerduty",
+  "routing_key_env": "FERRUM_PLUGIN_SECRET_PAGERDUTY_ROUTING_KEY",
+  "region": "us",                     // optional; "us" (default) | "eu"
+  "source": "edge-gateway",           // optional; defaults to subject_id -> source -> "ferrum-edge"
+  "component": "api-proxy",           // optional
+  "group": "edge",                    // optional
+  "class": "availability"             // optional
+}
+```
+
+Posts PagerDuty Events API v2 JSON to `https://events.pagerduty.com/v2/enqueue` (`region: "us"`) or `https://events.eu.pagerduty.com/v2/enqueue` (`region: "eu"`), or to a custom `api_url` / `api_url_env` override. Exactly one of `routing_key` or `routing_key_env` is required, and `api_url` / `api_url_env` are mutually exclusive.
+
+- `EventAction::Trigger` and `EventAction::Info` emit `event_action: "trigger"` with `payload.summary` (truncated safely to 1024 characters), `payload.source`, `payload.severity` (`Critical -> "critical"`, `High -> "error"`, `Medium | Low -> "warning"`, `Info -> "info"`), `payload.timestamp`, optional `component`/`group`/`class`, and `payload.custom_details` (including `body`, `ferrum_severity`, `event_action`, metadata, and `fields`).
+- `EventAction::Resolve` emits `event_action: "resolve"` with `dedup_key` (required by PagerDuty; fails permanently if `Notification.dedup_key` is absent or empty). `proxy_alerts` populates `Notification.dedup_key` from its stable per-policy `incident_key`, so Trigger, reminders, and Resolve correlate on the same incident. Keys longer than PagerDuty's 255-character limit are deterministically hashed (`pd1-<sha256>`) across both Trigger and Resolve.
+- `routing_key` is redacted in `Debug` output and Admin API config projection (`[REDACTED]`), and `api_url` is structurally projected.
+
+### Opsgenie (Alert API v2)
+
+```json
+{
+  "type": "opsgenie",
+  "api_key_env": "FERRUM_PLUGIN_SECRET_OPSGENIE_API_KEY",
+  "region": "us",                     // optional; "us" (default) | "eu"
+  "source": "edge-gateway",           // optional; defaults to notification source -> "ferrum-edge"
+  "entity": "api-proxy",              // optional; defaults to subject_id
+  "tags": ["edge", "prod"],           // optional; up to 20 nonempty tags, <= 50 chars each
+  "priority": "P2"                    // optional; P1..P5 override (defaults to severity -> P1..P5)
+}
+```
+
+Authenticates with `Authorization: GenieKey <api_key>` (marked sensitive; `api_key` must be printable non-whitespace ASCII). Defaults to `https://api.opsgenie.com` (`region: "us"`) or `https://api.eu.opsgenie.com` (`region: "eu"`), or a custom `api_url` / `api_url_env` base URL (query strings and fragments are rejected). Exactly one of `api_key` or `api_key_env` is required, and `api_url` / `api_url_env` are mutually exclusive.
+
+- `EventAction::Trigger` and `EventAction::Info` send `POST <base>/v2/alerts` with `message` (truncated safely to 130 characters), optional `alias` (`Notification.dedup_key`, hashed as `og1-<sha256>` if > 512 characters), `description` (<= 15000 chars), `priority` (`Critical -> P1` .. `Info -> P5`, or static `priority` override), `source` (<= 100 chars), optional `entity` (<= 512 chars), optional `tags`, and a bounded string-valued `details` map.
+- `EventAction::Resolve` sends `POST <base>/v2/alerts/{percent_encoded_alias}/close?identifierType=alias` with `source` and optional `note` (<= 25000 chars). Requires a non-empty `Notification.dedup_key` (fails permanently if missing).
+- `api_key` is redacted in `Debug` output and Admin API config projection (`[REDACTED]`), and `api_url` is structurally projected.
 
 ### Generic webhook
 
@@ -150,7 +190,7 @@ These are always available to the operator-templated channels (generic `webhook`
 
 The `email` channel adds one more: `${fields}` — the notification's key/value rows rendered as `Name: value` lines.
 
-Callers can supply additional variables via `dispatch_with_vars`. The [`proxy_alerts` plugin](proxy_alerts.md#webhook-template-variables) adds `${rule_name}`, `${proxy_id}`, `${incident_key}`, `${observed}`, `${threshold}`, etc. Extra variables are consumed only by the `webhook` and `email` channels because Slack, Teams, and Discord use fixed native payload shapes. Generic notification variables win on key collisions, so a caller cannot shadow `${title}` or `${severity}`.
+Callers can supply additional variables via `dispatch_with_vars`. The [`proxy_alerts` plugin](proxy_alerts.md#webhook-template-variables) adds `${rule_name}`, `${proxy_id}`, `${incident_key}`, `${observed}`, `${threshold}`, etc. Extra variables are consumed only by the `webhook` and `email` channels because Slack, Teams, Discord, PagerDuty, and Opsgenie use fixed native payload shapes. Generic notification variables win on key collisions, so a caller cannot shadow `${title}` or `${severity}`.
 
 Special characters:
 - `${name}` — variable substitution.
@@ -184,7 +224,7 @@ Retiring a generation (reload / `Drop`) cancels its sends promptly: both the in-
 
 ### Delivery metrics (bounded cardinality)
 
-Authenticated `/metrics` exports these families, labeled only by the fixed `channel_type` set (`slack` / `teams` / `discord` / `webhook` / `email`) — never by operator channel name:
+Authenticated `/metrics` exports these families, labeled only by the fixed `channel_type` set (`slack` / `teams` / `discord` / `webhook` / `email` / `pagerduty` / `opsgenie`) — never by operator channel name:
 
 | Metric | Type | Meaning |
 |--------|------|---------|
@@ -198,7 +238,7 @@ Authenticated `/metrics` exports these families, labeled only by the fixed `chan
 | `ferrum_notification_delivery_abandoned_at_deadline_total` | counter | Hard-aborted at the global shutdown drain deadline |
 | `ferrum_notification_delivery_in_flight` | gauge | Currently executing sends (including backoff) |
 
-Two families carry a second label, `reason`. Its values are compiled-in discriminants — never a channel name, endpoint URL, or peer-supplied string — so total cardinality stays at 5 × 2 and 5 × 3 series respectively:
+Two families carry a second label, `reason`. Its values are compiled-in discriminants — never a channel name, endpoint URL, or peer-supplied string — so total cardinality stays at 7 × 2 and 7 × 3 series respectively:
 
 | Family | `reason` | Meaning |
 |--------|----------|---------|
@@ -285,4 +325,4 @@ Add a new channel under `src/notifications/channels/<name>.rs` with:
 - A `<NAME>_CHANNEL_KEYS` allowlist enforced with `reject_unknown_keys` in that `build_channel()` arm; any nested channel configuration must be closed the same way.
 - Snapshot / parse tests in `tests/unit/notifications/channels_tests.rs`.
 
-Email / SMTP ships natively (see [Email (SMTP)](#email-smtp)). There are no native PagerDuty or Opsgenie channels; the generic webhook covers both via `body_template` and `headers` (see [Known limitations](known_limitations.md#plugins-and-notifications)).
+Email / SMTP, PagerDuty Events API v2, and Opsgenie Alert API v2 all ship natively (see [Email (SMTP)](#email-smtp), [PagerDuty (Events API v2)](#pagerduty-events-api-v2), and [Opsgenie (Alert API v2)](#opsgenie-alert-api-v2)).

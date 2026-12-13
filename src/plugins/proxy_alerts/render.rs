@@ -64,11 +64,13 @@ pub fn build_notification(
     rule: &Rule,
     observation: &RuleObservation,
     subject: AlertSubject<'_>,
+    policy_id: &str,
     event_action: EventAction,
     now: UtcTimestamp,
 ) -> Notification {
     let common = rule.common();
     let rendered = observation.render(rule);
+    let proxy_id = subject.proxy_id.unwrap_or("");
     let proxy_label = subject
         .proxy_name
         .or(subject.proxy_id)
@@ -103,11 +105,13 @@ pub fn build_notification(
         _ => rendered.reason,
     };
     let source: Arc<str> = Arc::from(format!("proxy_alerts:{}", common.name).as_str());
+    let key = incident_key(policy_id, subject.namespace, proxy_id, &common.name);
     let mut builder = Notification::builder(title)
         .body(body)
         .severity(common.severity)
         .event_action(event_action)
         .source(source)
+        .dedup_key(Arc::from(key.as_str()))
         .fired_at(now)
         .fields(fields);
     if let Some(name) = subject.proxy_name {

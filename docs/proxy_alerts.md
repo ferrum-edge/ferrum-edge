@@ -2,7 +2,7 @@
 
 Watches primary proxy traffic and dispatches notifications when configured rules breach their thresholds. Hooks into the `log()`, `on_stream_disconnect()`, and selected WebSocket disconnect lifecycle phases (priority `9250`, after every logging sink). Works across all protocols (HTTP/1.1, HTTP/2, HTTP/3, gRPC, WebSocket, TCP, UDP/DTLS). Shadow summaries emitted by `request_mirror` are ignored so mirror-target failures do not page the live proxy owner.
 
-The channel layer (Slack, Microsoft Teams, Discord, generic Webhook, SMTP email) lives in [`docs/notifications.md`](notifications.md) and is reusable from any subsystem.
+The channel layer (Slack, Microsoft Teams, Discord, PagerDuty, Opsgenie, generic Webhook, SMTP email) lives in [`docs/notifications.md`](notifications.md) and is reusable from any subsystem.
 
 ## When to use it
 
@@ -36,6 +36,17 @@ This plugin is a lightweight in-gateway alerting surface — useful when you wan
     },
     "ops_teams":   { "type": "teams",   "webhook_url": "https://outlook.office.com/webhook/..." },
     "ops_discord": { "type": "discord", "webhook_url": "https://discord.com/api/webhooks/..." },
+    "ops_pagerduty": {
+      "type": "pagerduty",
+      "routing_key_env": "FERRUM_PLUGIN_SECRET_PAGERDUTY_ROUTING_KEY",
+      "region": "us"
+    },
+    "ops_opsgenie": {
+      "type": "opsgenie",
+      "api_key_env": "FERRUM_PLUGIN_SECRET_OPSGENIE_API_KEY",
+      "region": "us",
+      "tags": ["edge", "prod"]
+    },
     "pagerduty_v2": {
       "type": "webhook",
       "url": "https://events.pagerduty.com/v2/enqueue",
@@ -65,7 +76,7 @@ This plugin is a lightweight in-gateway alerting surface — useful when you wan
 
 See [docs/notifications.md](notifications.md#channel-json-schema) for the full per-channel field reference (including `*_env` secret-resolver forms).
 
-The PagerDuty Events v2 example sets `dedup_key` to `${incident_key}`. PagerDuty only closes the incident whose `dedup_key` a `resolve` event carries; without it the Trigger opens an incident under a PagerDuty-generated key the gateway never learns, and the later Resolve cannot close it. Use the same variable for any receiver that correlates Trigger and Resolve (for example the Opsgenie `alias`).
+Native `pagerduty` and `opsgenie` channels automatically correlate Trigger, reminders, and Resolve using the plugin's per-policy `incident_key` (sent as PagerDuty `dedup_key` and Opsgenie `alias`). The generic `webhook` PagerDuty Events v2 example above sets `dedup_key` to `${incident_key}` explicitly. PagerDuty only closes the incident whose `dedup_key` a `resolve` event carries; without it the Trigger opens an incident under a PagerDuty-generated key the gateway never learns, and the later Resolve cannot close it. Use the same variable for any custom webhook receiver that correlates Trigger and Resolve (for example an Opsgenie webhook `alias`).
 
 Unknown properties are rejected at the top level and within quiet-hours, recovery, each selected rule variant, and each selected notification channel. The `channels` map stays open for arbitrary channel names, and generic webhook `headers` stay open for arbitrary header names.
 

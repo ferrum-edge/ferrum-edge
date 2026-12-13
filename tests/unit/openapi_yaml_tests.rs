@@ -12334,6 +12334,8 @@ fn proxy_alerts_schema_rejects_unknown_keys_and_keeps_open_maps() {
         "ProxyAlertsDiscordChannel",
         "ProxyAlertsWebhookChannel",
         "ProxyAlertsEmailChannel",
+        "ProxyAlertsPagerDutyChannel",
+        "ProxyAlertsOpsgenieChannel",
     ] {
         assert_eq!(
             spec["components"]["schemas"][channel]["additionalProperties"],
@@ -12953,7 +12955,7 @@ fn proxy_alerts_schema_matches_constructor_admission() {
     retry_inversion["delivery_retry_base_ms"] = json!(2000);
     retry_inversion["delivery_retry_max_ms"] = json!(100);
 
-    let cases: [(&str, serde_json::Value, bool, bool); 25] = [
+    let cases: [(&str, serde_json::Value, bool, bool); 35] = [
         (
             "minimal webhook",
             proxy_alerts_channel_config(webhook.clone()),
@@ -13004,6 +13006,111 @@ fn proxy_alerts_schema_matches_constructor_admission() {
             proxy_alerts_channel_config(email.clone()),
             true,
             true,
+        ),
+        (
+            "pagerduty us minimal",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "pd-routing-key-123"
+            })),
+            true,
+            true,
+        ),
+        (
+            "pagerduty eu with metadata",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "pd-routing-key-123",
+                "region": "eu",
+                "source": "edge-gw",
+                "component": "api",
+                "group": "edge",
+                "class": "availability"
+            })),
+            true,
+            true,
+        ),
+        (
+            "pagerduty invalid region",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "pd-routing-key-123",
+                "region": "ap"
+            })),
+            false,
+            false,
+        ),
+        (
+            "pagerduty mutually exclusive routing_key and routing_key_env",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "pd-routing-key-123",
+                "routing_key_env": "FERRUM_PLUGIN_SECRET_PD_KEY"
+            })),
+            false,
+            false,
+        ),
+        (
+            "pagerduty empty source",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "pd-routing-key-123",
+                "source": ""
+            })),
+            false,
+            false,
+        ),
+        (
+            "opsgenie us minimal",
+            proxy_alerts_channel_config(json!({
+                "type": "opsgenie",
+                "api_key": "og-api-key-123"
+            })),
+            true,
+            true,
+        ),
+        (
+            "opsgenie eu with tags and priority",
+            proxy_alerts_channel_config(json!({
+                "type": "opsgenie",
+                "api_key": "og-api-key-123",
+                "region": "eu",
+                "source": "edge-gw",
+                "entity": "api-proxy",
+                "tags": ["edge", "prod"],
+                "priority": "P1"
+            })),
+            true,
+            true,
+        ),
+        (
+            "opsgenie api_url with query rejected",
+            proxy_alerts_channel_config(json!({
+                "type": "opsgenie",
+                "api_key": "og-api-key-123",
+                "api_url": "https://relay.example.com/og?bad=1"
+            })),
+            false,
+            false,
+        ),
+        (
+            "opsgenie api_key with space rejected",
+            proxy_alerts_channel_config(json!({
+                "type": "opsgenie",
+                "api_key": "bad key"
+            })),
+            false,
+            false,
+        ),
+        (
+            "opsgenie invalid priority rejected",
+            proxy_alerts_channel_config(json!({
+                "type": "opsgenie",
+                "api_key": "og-api-key-123",
+                "priority": "P9"
+            })),
+            false,
+            false,
         ),
         (
             "error_rate",

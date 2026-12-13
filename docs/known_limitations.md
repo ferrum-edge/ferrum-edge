@@ -22,7 +22,6 @@ The mesh product contract, including every open mesh deferral, is
 | Limitation | What happens | What to do | Detail |
 |---|---|---|---|
 | `ai_stream_router` provider fallback | Not implemented: the plugin commits one provider per request, and a `fallback` block is refused at admission (`400`, validation error, or refused publication). | Use health checks, circuit breaking, and one proxy per provider for redundancy. | [ai_stream_router.md](plugins/ai_stream_router.md) |
-| Native PagerDuty and Opsgenie notification channels | Not provided. Native channels are Slack, Microsoft Teams, Discord, the generic webhook, and email (SMTP). | Use the generic webhook channel with `body_template` and `headers`. | [notifications.md → Generic webhook](notifications.md#generic-webhook) |
 
 ## Kubernetes Gateway API
 
