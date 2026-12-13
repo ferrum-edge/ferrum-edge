@@ -1288,7 +1288,9 @@ fn service_entry_workload_selector_validation_rules() {
         "non-STATIC workload_selector must remain accepted for 1.1.1/Istio compatibility: {errors:?}"
     );
 
-    // Invalid: mutually exclusive with explicit endpoints
+    // Backward-compatible deprecation window: combining workload_selector with
+    // explicit endpoints remains accepted (explicit endpoints stay
+    // authoritative with a deprecation warning during projection).
     let mut both = minimal_valid_service_entry();
     both.resolution = Resolution::Static;
     both.endpoints = vec![MeshEndpoint {
@@ -1305,8 +1307,8 @@ fn service_entry_workload_selector_validation_rules() {
     });
     let errors = validate_mesh_config(&[], &[], &[], &[], &[both], &[], None);
     assert!(
-        errors.iter().any(|e| e.contains("mutually exclusive")),
-        "{errors:?}"
+        errors.is_empty(),
+        "legacy combined workload_selector + endpoints must remain accepted during deprecation window: {errors:?}"
     );
 
     // Invalid: cross-namespace selector
@@ -1339,6 +1341,22 @@ fn service_entry_workload_selector_validation_rules() {
     assert!(
         errors.iter().any(|e| e.contains("weight")),
         "expected endpoint weight validation error: {errors:?}"
+    );
+
+    // Invalid: native Workload.weight above MAX_TARGET_WEIGHT (while 0 remains valid as drained).
+    let mut over_weight_wl = fresh_workload();
+    over_weight_wl.weight = Some(ferrum_edge::config::types::MAX_TARGET_WEIGHT + 1);
+    let errors = validate_mesh_config(&[over_weight_wl], &[], &[], &[], &[], &[], None);
+    assert!(
+        errors.iter().any(|e| e.contains("weight")),
+        "expected native workload weight validation error: {errors:?}"
+    );
+    let mut drained_wl = fresh_workload();
+    drained_wl.weight = Some(0);
+    let errors = validate_mesh_config(&[drained_wl], &[], &[], &[], &[], &[], None);
+    assert!(
+        errors.is_empty(),
+        "weight=0 must remain valid as drained: {errors:?}"
     );
 }
 

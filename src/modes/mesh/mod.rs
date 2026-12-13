@@ -18617,10 +18617,15 @@ fn build_udp_egress_destinations_for_entry(
         // CONNECT authority can ever name — dead config rather than a working
         // route. The shared predicate is still called so the two branches cannot
         // drift about the case they agree on.
+        let active_endpoint_count = entry
+            .endpoints
+            .iter()
+            .filter(|ep| ep.weight != Some(0))
+            .count();
         if crate::modes::mesh::config::egress_host_is_unresolvable_wildcard(
             host,
             entry.resolution,
-            entry.endpoints.len(),
+            active_endpoint_count,
         ) || host.contains('*')
         {
             warn!(
@@ -18728,6 +18733,12 @@ fn resolve_static_udp_dial_endpoints(
 ) -> Vec<MeshEgressUdpDialEndpoint> {
     let mut endpoints: Vec<MeshEgressUdpDialEndpoint> = Vec::new();
     for endpoint in &entry.endpoints {
+        // Respect Ferrum's explicit `weight: 0` drain convention so drained
+        // endpoints never enter UDP dial sets, endpoint-IP admissions, or
+        // source-side UDP capture routes.
+        if endpoint.weight == Some(0) {
+            continue;
+        }
         let address = endpoint.address.trim();
         let Ok(ip) = address.parse::<std::net::IpAddr>() else {
             warn!(
@@ -18740,10 +18751,9 @@ fn resolve_static_udp_dial_endpoints(
             );
             continue;
         };
-        let port = match (port_spec.name.as_deref(), numeric_target_port) {
-            (Some(name), Some(numeric)) => endpoint.ports.get(name).copied().unwrap_or(numeric),
-            (Some(name), None) => endpoint.ports.get(name).copied().unwrap_or(port_spec.port),
-            (None, Some(numeric)) => numeric,
+        let port = match (numeric_target_port, port_spec.name.as_deref()) {
+            (Some(numeric), _) => numeric,
+            (None, Some(name)) => endpoint.ports.get(name).copied().unwrap_or(port_spec.port),
             (None, None) => port_spec.port,
         };
         if port == 0 {
@@ -18863,10 +18873,10 @@ fn build_http_egress_for_entry(
         return;
     }
 
-    // Per-endpoint named port maps (`ep.ports[name]`) take precedence over a
-    // numeric `targetPort` (Istio `WorkloadEntry` / `ServiceEntry` semantics),
-    // with `numeric_target_port` as the fallback when an endpoint omits the
-    // named port override.
+    // Preserve legacy precedence for explicit `endpoints[]` ServiceEntries:
+    // a numeric `targetPort` wins over `ep.ports[name]` (workload-selected
+    // ServiceEntries already resolve workload overrides and clear named
+    // `target_port` via `apply_resolved_service_entry_endpoints`).
     let numeric_target_port = resolve_target_port(port_spec.target_port.as_ref(), &[]);
     let backend_port = numeric_target_port.unwrap_or(port_spec.port);
     for host in proxy_hosts {
@@ -18996,10 +19006,15 @@ fn build_stream_egress_for_entry(
     // target and cannot be resolved. Return BEFORE the port is claimed below so
     // a refused entry does not consume `listen_port` and block a valid exact-host
     // ServiceEntry on the same port.
+    let active_endpoint_count = entry
+        .endpoints
+        .iter()
+        .filter(|ep| ep.weight != Some(0))
+        .count();
     if crate::modes::mesh::config::egress_host_is_unresolvable_wildcard(
         representative_host,
         entry.resolution,
-        entry.endpoints.len(),
+        active_endpoint_count,
     ) {
         warn!(
             service_entry = %sanitize_startup_scalar(entry.name.to_string()),
@@ -19015,9 +19030,10 @@ fn build_stream_egress_for_entry(
         return;
     }
 
-    // Per-endpoint named port maps (`ep.ports[name]`) take precedence over a
-    // numeric `targetPort`, falling back to `numeric_target_port` when an
-    // endpoint omits the named port override.
+    // Preserve legacy precedence for explicit `endpoints[]` ServiceEntries:
+    // a numeric `targetPort` wins over `ep.ports[name]` (workload-selected
+    // ServiceEntries already resolve workload overrides and clear named
+    // `target_port` via `apply_resolved_service_entry_endpoints`).
     let numeric_target_port = resolve_target_port(port_spec.target_port.as_ref(), &[]);
     let backend_port = numeric_target_port.unwrap_or(port_spec.port);
     let targets = build_egress_upstream_targets(
@@ -19172,17 +19188,17 @@ fn build_egress_upstream_targets(
                 if ep.weight == Some(0) {
                     return None;
                 }
-                // Per-endpoint named port maps (`ep.ports[name]`) take
-                // precedence over `numeric_target_port`. When no numeric
-                // `targetPort` is declared, named endpoint ports must be
-                // present on each endpoint so partial maps never route to an
-                // unrelated port.
-                let target_port = match (port_name.as_ref(), numeric_target_port) {
-                    (Some(name), Some(numeric)) => {
-                        Some(ep.ports.get(name).copied().unwrap_or(numeric))
-                    }
-                    (Some(name), None) => ep.ports.get(name).copied(),
-                    (None, _) => Some(backend_port),
+                // A numeric `targetPort` wins over per-endpoint named port maps
+                // for explicit `endpoints[]` ServiceEntries (1.1.1 behavior).
+                // Workload-selected ServiceEntries already resolved per-workload
+                // overrides into `ep.ports[name]` and cleared `target_port`.
+                // When no numeric `targetPort` is declared, named endpoint ports
+                // must be present on each endpoint so partial maps never route
+                // to an unrelated port.
+                let target_port = match (numeric_target_port, port_name.as_ref()) {
+                    (Some(numeric), _) => Some(numeric),
+                    (None, Some(name)) => ep.ports.get(name).copied(),
+                    (None, None) => Some(backend_port),
                 }?;
 
                 // Copy the ServiceEntry endpoint's operator-authored labels as

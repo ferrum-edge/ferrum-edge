@@ -3439,15 +3439,23 @@ pub struct MeshEndpoint {
 }
 
 /// True when a `WorkloadPort`'s L4 transport is compatible with a
-/// `ServicePort`'s protocol. `WorkloadEntry` ports carry `AppProtocol::Unknown`
-/// (no L4 tag in Istio's schema) and match any service transport; Kubernetes
-/// Pod container ports carry `Tcp` or `Udp` and must match the ServiceEntry
-/// port's transport family so an HTTP/TCP port never binds an unrelated UDP
-/// container port sharing the same name (or vice versa).
+/// `ServicePort`'s protocol.
+///
+/// `WorkloadEntry` ports carry `AppProtocol::Unknown` (Istio's schema omits an
+/// L4 protocol tag on `WorkloadEntry.spec.ports`) and match when
+/// `allow_unknown_wp_proto` is true. Kubernetes Pod container ports have an
+/// explicit K8s transport (`Tcp` default, `Udp`, or unsupported protocols such
+/// as `SCTP` mapped to `Unknown`), so callers pass `allow_unknown_wp_proto = false`
+/// for Pods to ensure an `SCTP` container port never binds a TCP/HTTP/UDP
+/// `ServiceEntry` port.
 #[inline]
-fn workload_port_matches_service_transport(se_proto: AppProtocol, wp_proto: AppProtocol) -> bool {
+fn workload_port_matches_service_transport(
+    se_proto: AppProtocol,
+    wp_proto: AppProtocol,
+    allow_unknown_wp_proto: bool,
+) -> bool {
     if wp_proto == AppProtocol::Unknown {
-        return true;
+        return allow_unknown_wp_proto;
     }
     let se_is_udp = matches!(se_proto, AppProtocol::Udp | AppProtocol::Dtls);
     let wp_is_udp = matches!(wp_proto, AppProtocol::Udp | AppProtocol::Dtls);
@@ -3463,6 +3471,10 @@ pub(crate) struct SelectedWorkloadEndpointInput<'a> {
     pub network: Option<&'a str>,
     pub weight: Option<u32>,
     pub locality: Option<&'a str>,
+    /// True for `WorkloadEntry` / native workloads whose port map may omit an
+    /// L4 transport (`AppProtocol::Unknown`); false for Kubernetes Pods where
+    /// `AppProtocol::Unknown` represents an unsupported transport like `SCTP`.
+    pub allow_unknown_port_protocol: bool,
 }
 
 /// Build `MeshEndpoint` records for one matching workload (`Pod` or
@@ -3479,6 +3491,10 @@ pub(crate) struct SelectedWorkloadEndpointInput<'a> {
 /// 2. `ServiceEntry` `target_port` (numeric `targetPort`, or named `targetPort`
 ///    matching a transport-compatible `workload_ports` entry).
 /// 3. `se_port.port`.
+///
+/// Only declared `ServiceEntry.ports[]` mappings that resolved cleanly are
+/// emitted into `MeshEndpoint.ports`, so transport-incompatible workload ports
+/// can never re-enter the endpoint map.
 pub(crate) fn build_service_entry_endpoints_for_workload(
     se_ports: &[ServicePort],
     workload: &SelectedWorkloadEndpointInput<'_>,
@@ -3494,7 +3510,11 @@ pub(crate) fn build_service_entry_endpoints_for_workload(
             .find(|wp| {
                 wp.name.as_deref() == Some(port_name)
                     && wp.port != 0
-                    && workload_port_matches_service_transport(se_port.protocol, wp.protocol)
+                    && workload_port_matches_service_transport(
+                        se_port.protocol,
+                        wp.protocol,
+                        workload.allow_unknown_port_protocol,
+                    )
             })
             .map(|wp| wp.port);
         let resolved = matching_workload_port.or_else(|| match se_port.target_port.as_ref() {
@@ -3506,21 +3526,17 @@ pub(crate) fn build_service_entry_endpoints_for_workload(
                 .find(|wp| {
                     wp.name.as_deref() == Some(target_name.as_str())
                         && wp.port != 0
-                        && workload_port_matches_service_transport(se_port.protocol, wp.protocol)
+                        && workload_port_matches_service_transport(
+                            se_port.protocol,
+                            wp.protocol,
+                            workload.allow_unknown_port_protocol,
+                        )
                 })
                 .map(|wp| wp.port),
             None => (se_port.port != 0).then_some(se_port.port),
         });
         if let Some(target_port) = resolved {
             ports.insert(port_name.to_string(), target_port);
-        }
-    }
-    for wp in workload.ports {
-        if wp.port == 0 {
-            continue;
-        }
-        if let Some(name) = wp.name.as_deref().filter(|name| !name.is_empty()) {
-            ports.entry(name.to_string()).or_insert(wp.port);
         }
     }
 
@@ -3545,6 +3561,31 @@ pub(crate) fn build_service_entry_endpoints_for_workload(
         });
     }
     (endpoints, skipped_non_ip)
+}
+
+/// Apply endpoints selected via `ServiceEntry.workload_selector` onto `entry`.
+///
+/// Sorts and deduplicates deterministically, writes `entry.endpoints`, and —
+/// when at least one endpoint was selected — clears `target_port` on named
+/// `ServiceEntry.ports[]` whose per-endpoint dial ports (workload override >
+/// `target_port` > service port) are already materialized into every selected
+/// `MeshEndpoint.ports`. This preserves Istio per-workload port override
+/// precedence across HTTP, TCP stream, and UDP egress without altering legacy
+/// `numeric_target_port > endpoints[].ports` precedence for explicit
+/// `endpoints[]` ServiceEntries.
+pub(crate) fn apply_resolved_service_entry_endpoints(
+    entry: &mut ServiceEntry,
+    mut selected: Vec<MeshEndpoint>,
+) {
+    sort_and_dedup_service_entry_endpoints(&mut selected);
+    entry.endpoints = selected;
+    if !entry.endpoints.is_empty() {
+        for se_port in &mut entry.ports {
+            if se_port.name.as_deref().is_some_and(|name| !name.is_empty()) {
+                se_port.target_port = None;
+            }
+        }
+    }
 }
 
 /// Deterministically sort and deduplicate `ServiceEntry.endpoints` so slice
@@ -3594,6 +3635,16 @@ pub(crate) fn resolve_service_entry_workload_selector_from_workloads(
     let Some(selector) = entry.workload_selector.take() else {
         return;
     };
+    if !entry.endpoints.is_empty() {
+        tracing::warn!(
+            service_entry = %entry.name,
+            namespace = %entry.namespace,
+            "Deprecated: ServiceEntry declares both workload_selector and explicit endpoints[]; \
+             keeping explicit endpoints[] as authoritative and ignoring workload_selector \
+             (remove one before the next major release)"
+        );
+        return;
+    }
     if entry.resolution != Resolution::Static || selector.labels.is_empty() {
         return;
     }
@@ -3628,12 +3679,12 @@ pub(crate) fn resolve_service_entry_workload_selector_from_workloads(
                 network: workload.network.as_deref(),
                 weight: workload.weight,
                 locality: workload.locality.as_deref(),
+                allow_unknown_port_protocol: true,
             },
         );
         selected.extend(eps);
     }
-    sort_and_dedup_service_entry_endpoints(&mut selected);
-    entry.endpoints = selected;
+    apply_resolved_service_entry_endpoints(entry, selected);
 }
 
 // ── Trust bundles ─────────────────────────────────────────────────────────
@@ -8058,6 +8109,15 @@ fn validate_mesh_config_internal(
                 &mut errors,
             );
         }
+        if let Some(weight) = wl.weight
+            && weight > crate::config::types::MAX_TARGET_WEIGHT
+        {
+            errors.push(format!(
+                "Workload {:?}.weight ({weight}) exceeds maximum {}",
+                wl.spiffe_id,
+                crate::config::types::MAX_TARGET_WEIGHT
+            ));
+        }
         if wl
             .network
             .as_deref()
@@ -8369,21 +8429,14 @@ fn validate_mesh_config_internal(
                 se.name
             ));
         }
-        if let Some(selector) = se.workload_selector.as_ref() {
-            if !se.endpoints.is_empty() {
-                errors.push(format!(
-                    "ServiceEntry {:?}: workload_selector and endpoints are mutually exclusive",
-                    se.name
-                ));
-            }
-            if let Some(selector_ns) = selector.namespace.as_deref()
-                && selector_ns != se.namespace
-            {
-                errors.push(format!(
-                    "ServiceEntry {:?}: workload_selector.namespace ({selector_ns:?}) must match ServiceEntry namespace ({:?})",
-                    se.name, se.namespace
-                ));
-            }
+        if let Some(selector) = se.workload_selector.as_ref()
+            && let Some(selector_ns) = selector.namespace.as_deref()
+            && selector_ns != se.namespace
+        {
+            errors.push(format!(
+                "ServiceEntry {:?}: workload_selector.namespace ({selector_ns:?}) must match ServiceEntry namespace ({:?})",
+                se.name, se.namespace
+            ));
         }
         // Export visibility is security-relevant (issue #2465): an
         // unsupported or self-conflicting list must reject the config rather

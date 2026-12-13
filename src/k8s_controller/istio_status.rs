@@ -1857,22 +1857,40 @@ fn service_entry_status(
         .and_then(Value::as_array)
         .map(|v| v.len())
         .unwrap_or(0);
+    let declared_active_endpoint_count = object
+        .spec
+        .get("endpoints")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|ep| ep.get("weight").and_then(Value::as_u64) != Some(0))
+                .count()
+        })
+        .unwrap_or(0);
     // When `spec.workloadSelector` is present and translation succeeded, report
     // the resolved endpoint count selected from matching Pods/WorkloadEntries
-    // rather than raw `spec.endpoints` (which is empty by mutual exclusion).
-    let endpoint_count = result
+    // rather than raw `spec.endpoints`. Wildcard stream admission checks count
+    // only non-drained (`weight != Some(0)`) endpoints.
+    let translated_entry = result
         .ok()
         .and_then(|translation| translation.config.mesh.as_deref())
         .and_then(|mesh| {
-            mesh.service_entries
-                .iter()
-                .find(|entry| {
-                    entry.namespace == object.metadata.namespace
-                        && entry.name == object.metadata.name
-                })
-                .map(|entry| entry.endpoints.len())
-        })
+            mesh.service_entries.iter().find(|entry| {
+                entry.namespace == object.metadata.namespace && entry.name == object.metadata.name
+            })
+        });
+    let endpoint_count = translated_entry
+        .map(|entry| entry.endpoints.len())
         .unwrap_or(declared_endpoint_count);
+    let active_endpoint_count = translated_entry
+        .map(|entry| {
+            entry
+                .endpoints
+                .iter()
+                .filter(|ep| ep.weight != Some(0))
+                .count()
+        })
+        .unwrap_or(declared_active_endpoint_count);
     let port_count = object
         .spec
         .get("ports")
@@ -1916,7 +1934,7 @@ fn service_entry_status(
     // matching request authority before DNS, SNI, and pool selection.
     if service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count(
         &object.spec,
-        endpoint_count,
+        active_endpoint_count,
     ) {
         deferred.push(
             "spec.hosts[]: wildcard host on a stream-family port — egress materialization \
@@ -1944,27 +1962,38 @@ fn service_entry_status(
     }
 
     // `spec.workloadSelector` resolves matching same-namespace Pods and
-    // WorkloadEntries only when `resolution: STATIC` and `labels` is non-empty.
-    // Non-STATIC resolutions and empty label maps are still accepted for
-    // Istio / 1.1.1 compatibility, so surface the deferred endpoint resolution
-    // explicitly while keeping `FerrumAccepted=True`.
+    // WorkloadEntries only when `resolution: STATIC`, `labels` is non-empty,
+    // and no explicit `spec.endpoints[]` are declared. Non-STATIC resolutions,
+    // empty label maps, and legacy combined `workloadSelector` + `endpoints[]`
+    // declarations remain accepted for Istio / 1.1.1 compatibility, so surface
+    // the deferred/deprecated behavior explicitly while keeping
+    // `FerrumAccepted=True`.
     if let Some(ws) = object
         .spec
         .get("workloadSelector")
         .and_then(Value::as_object)
     {
-        if !resolution.eq_ignore_ascii_case("STATIC") {
+        if declared_endpoint_count > 0 {
             deferred.push(
-                "spec.workloadSelector — workload-selected endpoints are only materialized \
-                 for resolution: STATIC",
+                "spec.workloadSelector — deprecated when combined with explicit \
+                 spec.endpoints[] (explicit endpoints[] remain authoritative; remove one \
+                 before the next major release)",
             );
-        }
-        let has_labels = ws
-            .get("labels")
-            .and_then(Value::as_object)
-            .is_some_and(|labels| !labels.is_empty());
-        if !has_labels {
-            deferred.push("spec.workloadSelector.labels — empty label map selects no workloads");
+        } else {
+            if !resolution.eq_ignore_ascii_case("STATIC") {
+                deferred.push(
+                    "spec.workloadSelector — workload-selected endpoints are only materialized \
+                     for resolution: STATIC",
+                );
+            }
+            let has_labels = ws
+                .get("labels")
+                .and_then(Value::as_object)
+                .is_some_and(|labels| !labels.is_empty());
+            if !has_labels {
+                deferred
+                    .push("spec.workloadSelector.labels — empty label map selects no workloads");
+            }
         }
     }
 

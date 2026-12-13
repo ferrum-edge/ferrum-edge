@@ -1918,11 +1918,13 @@ fn service_entry_workload_selector_is_accepted_and_reports_resolved_endpoints() 
         );
     }
 
-    // Mutually exclusive workloadSelector + endpoints[] must be rejected.
+    // Legacy combined workloadSelector + endpoints[] remains accepted during
+    // the deprecation window, keeps explicit endpoints[] authoritative, and
+    // surfaces a deprecation entry in deferred_fields.
     let combined = object(
         "networking.istio.io/v1",
         "ServiceEntry",
-        "bad-se",
+        "legacy-combined-se",
         json!({
             "hosts": ["api.example.com"],
             "resolution": "STATIC",
@@ -1939,8 +1941,74 @@ fn service_entry_workload_selector_is_accepted_and_reports_resolved_endpoints() 
     );
     assert_eq!(
         condition["status"].as_str(),
+        Some("True"),
+        "legacy combined workloadSelector + endpoints[] must stay accepted during deprecation window"
+    );
+    let combined_deferred: Vec<&str> =
+        updates[0].ferrum_detail.as_ref().unwrap()["translation"]["deferred_fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+    assert!(
+        combined_deferred
+            .iter()
+            .any(|f| f.contains("deprecated") && f.contains("spec.endpoints[]")),
+        "legacy combined workloadSelector + endpoints[] must surface deprecation notice: {combined_deferred:?}"
+    );
+
+    // All-drained (weight: 0) wildcard stream ServiceEntry must report the
+    // wildcard host as deferred because it has zero usable endpoints.
+    let all_drained = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "drained-wildcard-se",
+        json!({
+            "hosts": ["*.drained.example.com"],
+            "resolution": "STATIC",
+            "location": "MESH_EXTERNAL",
+            "ports": [{"number": 443, "name": "https", "protocol": "TCP"}],
+            "endpoints": [{"address": "198.51.100.9", "weight": 0}]
+        }),
+    );
+    let updates = plan_istio_status_updates(&[all_drained], options());
+    let drained_deferred: Vec<&str> =
+        updates[0].ferrum_detail.as_ref().unwrap()["translation"]["deferred_fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+    assert!(
+        drained_deferred
+            .iter()
+            .any(|f| f.starts_with("spec.hosts[]:")),
+        "wildcard stream ServiceEntry with only weight: 0 endpoints must be deferred: {drained_deferred:?}"
+    );
+
+    // Malformed workloadSelector shape must still be rejected with FerrumAccepted=False.
+    let malformed = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "malformed-se",
+        json!({
+            "hosts": ["api.example.com"],
+            "resolution": "STATIC",
+            "location": "MESH_EXTERNAL",
+            "ports": [{"number": 443, "name": "https", "protocol": "TLS"}],
+            "workloadSelector": {"labels": {"app": 123}}
+        }),
+    );
+    let updates = plan_istio_status_updates(&[malformed], options());
+    let condition = find_condition(
+        updates[0].status["conditions"].as_array().unwrap(),
+        "FerrumAccepted",
+    );
+    assert_eq!(
+        condition["status"].as_str(),
         Some("False"),
-        "workloadSelector combined with endpoints[] must be rejected"
+        "malformed workloadSelector must be rejected"
     );
 }
 

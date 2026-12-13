@@ -285,11 +285,12 @@ impl DnsResolutionTable {
             }
         }
 
-        // From ServiceEntries: hosts -> endpoint IPs
+        // From ServiceEntries: hosts -> active (non-drained) endpoint IPs
         for entry in &slice.service_entries {
             let ips: Vec<IpAddr> = entry
                 .endpoints
                 .iter()
+                .filter(|ep| ep.weight != Some(0))
                 .filter_map(|ep| parse_routable_mesh_dns_ip(&ep.address))
                 .collect();
             if ips.is_empty() {

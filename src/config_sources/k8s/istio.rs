@@ -3595,16 +3595,22 @@ fn service_entry(object: &K8sObject) -> Result<ServiceEntry, K8sTranslateError> 
                     parsed
                 }
             };
-            if raw_endpoints_non_empty {
-                return Err(invalid_resource(
-                    object,
-                    "ServiceEntry spec.workloadSelector and spec.endpoints are mutually exclusive",
-                ));
+            // Legacy compatibility: 1.1.1 accepted a `ServiceEntry` declaring
+            // both `spec.workloadSelector` and `spec.endpoints[]`, keeping
+            // explicit `endpoints[]` authoritative. When all declared endpoints
+            // were skipped (e.g. network-gateway-only entries without
+            // addresses), drop `workload_selector` here so the entry does not
+            // unexpectedly switch to workload selection; when materialized
+            // `endpoints` is non-empty, `core::resolve_service_entry_workload_selectors`
+            // keeps them authoritative and emits the deprecation warning.
+            if raw_endpoints_non_empty && endpoints.is_empty() {
+                None
+            } else {
+                Some(WorkloadSelector {
+                    namespace: Some(object.metadata.namespace.clone()),
+                    labels,
+                })
             }
-            Some(WorkloadSelector {
-                namespace: Some(object.metadata.namespace.clone()),
-                labels,
-            })
         }
     };
 

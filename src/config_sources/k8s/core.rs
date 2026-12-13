@@ -640,8 +640,8 @@ pub(super) fn finalize(acc: &mut K8sAccumulator) -> Result<(), K8sTranslateError
 /// `acc.mesh.workloads`, scoped strictly to the `ServiceEntry`'s namespace.
 pub(super) fn resolve_service_entry_workload_selectors(acc: &mut K8sAccumulator) {
     use crate::modes::mesh::config::{
-        Resolution, SelectedWorkloadEndpointInput, build_service_entry_endpoints_for_workload,
-        sort_and_dedup_service_entry_endpoints,
+        Resolution, SelectedWorkloadEndpointInput, apply_resolved_service_entry_endpoints,
+        build_service_entry_endpoints_for_workload,
     };
 
     if !acc
@@ -661,6 +661,15 @@ pub(super) fn resolve_service_entry_workload_selectors(acc: &mut K8sAccumulator)
         let Some(selector) = entry.workload_selector.take() else {
             continue;
         };
+        if !entry.endpoints.is_empty() {
+            warnings.push(format!(
+                "Deprecated: ServiceEntry {:?}/{:?} specifies both spec.workloadSelector and \
+                 explicit spec.endpoints[]; keeping explicit endpoints[] as authoritative and \
+                 ignoring workloadSelector (remove one before the next major release)",
+                entry.namespace, entry.name
+            ));
+            continue;
+        }
         if entry.resolution != Resolution::Static {
             warnings.push(format!(
                 "ServiceEntry {:?}/{:?} declares spec.workloadSelector with resolution {:?}; \
@@ -721,6 +730,7 @@ pub(super) fn resolve_service_entry_workload_selectors(acc: &mut K8sAccumulator)
                         network: None,
                         weight: None,
                         locality,
+                        allow_unknown_port_protocol: false,
                     },
                 );
                 skipped_non_ip_workloads += non_ip;
@@ -753,14 +763,14 @@ pub(super) fn resolve_service_entry_workload_selectors(acc: &mut K8sAccumulator)
                     network: workload.network.as_deref(),
                     weight: workload.weight,
                     locality: workload.locality.as_deref(),
+                    allow_unknown_port_protocol: true,
                 },
             );
             skipped_non_ip_workloads += non_ip;
             selected.extend(eps);
         }
 
-        sort_and_dedup_service_entry_endpoints(&mut selected);
-        entry.endpoints = selected;
+        apply_resolved_service_entry_endpoints(entry, selected);
 
         if refused_pod_ips > 0 {
             warnings.push(format!(

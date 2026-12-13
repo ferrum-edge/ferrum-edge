@@ -1005,3 +1005,558 @@ fn xds_service_entries_carrier_serialization_is_deterministic_across_hashmap_ins
     let snap_b = translate_mesh_slice_to_snapshot(&slice_b);
     assert_eq!(snap_a.version, snap_b.version);
 }
+
+#[test]
+fn explicit_endpoints_preserve_numeric_target_port_precedence_while_selector_prefers_workload_override()
+ {
+    // H1 regression: existing explicit `endpoints[]` ServiceEntries with both
+    // numeric `targetPort` and `endpoints[].ports[name]` must keep dialing
+    // `numeric_target_port` across HTTP, TCP stream, and UDP egress (1.1.1
+    // compatibility), whereas `workloadSelector`-resolved endpoints prefer the
+    // workload's per-endpoint named port override.
+    let explicit_se = ServiceEntry {
+        name: "explicit-legacy".to_string(),
+        namespace: "payments".to_string(),
+        hosts: vec!["legacy.external.example".to_string()],
+        endpoints: vec![MeshEndpoint {
+            address: "198.51.100.80".to_string(),
+            ports: HashMap::from([
+                ("http".to_string(), 9080),
+                ("stream".to_string(), 9443),
+                ("syslog".to_string(), 9514),
+            ]),
+            labels: HashMap::new(),
+            network: None,
+            weight: None,
+            locality: None,
+        }],
+        resolution: Resolution::Static,
+        location: ServiceEntryLocation::MeshExternal,
+        ports: vec![
+            ServicePort {
+                port: 80,
+                protocol: AppProtocol::Http,
+                name: Some("http".to_string()),
+                target_port: Some(ServiceTargetPort::Number(8080)),
+            },
+            ServicePort {
+                port: 9000,
+                protocol: AppProtocol::Tcp,
+                name: Some("stream".to_string()),
+                target_port: Some(ServiceTargetPort::Number(8443)),
+            },
+            ServicePort {
+                port: 514,
+                protocol: AppProtocol::Udp,
+                name: Some("syslog".to_string()),
+                target_port: Some(ServiceTargetPort::Number(1514)),
+            },
+        ],
+        export_to: vec!["*".to_string()],
+        workload_selector: None,
+    };
+
+    let cfg = GatewayConfig {
+        mesh: Some(Box::new(MeshConfig {
+            service_entries: vec![explicit_se],
+            ..MeshConfig::default()
+        })),
+        ..GatewayConfig::default()
+    };
+
+    let mut egress_rt = default_mesh_runtime();
+    egress_rt.topology = MeshTopology::EgressGateway;
+    egress_rt.namespace = "payments".to_string();
+    egress_rt.egress_stream_enabled = true;
+    egress_rt.egress_stream_allow_plaintext = true;
+
+    let prepared = prepare_gateway_config_via_mesh_slice(cfg, &egress_rt)
+        .expect("explicit egress materialization succeeds");
+
+    let http_up = prepared
+        .upstreams
+        .iter()
+        .find(|u| u.name.as_deref() == Some("legacy.external.example") && u.id.ends_with("-80"))
+        .expect("http upstream present");
+    assert_eq!(http_up.targets.len(), 1);
+    assert_eq!(http_up.targets[0].port, 8080);
+
+    let tcp_up = prepared
+        .upstreams
+        .iter()
+        .find(|u| u.name.as_deref() == Some("legacy.external.example") && u.id.ends_with("-9000"))
+        .expect("tcp upstream present");
+    assert_eq!(tcp_up.targets.len(), 1);
+    assert_eq!(tcp_up.targets[0].port, 8443);
+
+    let udp_dest = prepared
+        .mesh
+        .as_ref()
+        .expect("mesh present")
+        .egress_udp_destinations
+        .iter()
+        .find(|d| d.host == "legacy.external.example" && d.port == 514)
+        .expect("udp destination present");
+    assert_eq!(udp_dest.dial_endpoints.len(), 1);
+    assert_eq!(udp_dest.dial_endpoints[0].port, 1514);
+}
+
+#[test]
+fn explicit_zero_weight_endpoints_are_drained_across_udp_egress_and_mesh_dns() {
+    // M1 regression: explicit `weight: 0` endpoints must be excluded from UDP
+    // dial sets, direct endpoint-IP UDP admissions, and Mesh DNS answers.
+    let make_se = |name: &str, host: &str, endpoints: Vec<MeshEndpoint>| ServiceEntry {
+        name: name.to_string(),
+        namespace: "payments".to_string(),
+        hosts: vec![host.to_string()],
+        endpoints,
+        resolution: Resolution::Static,
+        location: ServiceEntryLocation::MeshExternal,
+        ports: vec![ServicePort {
+            port: 514,
+            protocol: AppProtocol::Udp,
+            name: Some("syslog".to_string()),
+            target_port: None,
+        }],
+        export_to: vec!["*".to_string()],
+        workload_selector: None,
+    };
+
+    let mixed_se = make_se(
+        "mixed-udp",
+        "mixed.udp.example",
+        vec![
+            MeshEndpoint {
+                address: "198.51.100.90".to_string(),
+                ports: HashMap::from([("syslog".to_string(), 1514)]),
+                labels: HashMap::new(),
+                network: None,
+                weight: Some(0),
+                locality: None,
+            },
+            MeshEndpoint {
+                address: "198.51.100.91".to_string(),
+                ports: HashMap::from([("syslog".to_string(), 2514)]),
+                labels: HashMap::new(),
+                network: None,
+                weight: Some(10),
+                locality: None,
+            },
+        ],
+    );
+    let all_drained_se = make_se(
+        "all-drained-udp",
+        "drained.udp.example",
+        vec![MeshEndpoint {
+            address: "198.51.100.92".to_string(),
+            ports: HashMap::from([("syslog".to_string(), 3514)]),
+            labels: HashMap::new(),
+            network: None,
+            weight: Some(0),
+            locality: None,
+        }],
+    );
+
+    let cfg = GatewayConfig {
+        mesh: Some(Box::new(MeshConfig {
+            service_entries: vec![mixed_se, all_drained_se],
+            ..MeshConfig::default()
+        })),
+        ..GatewayConfig::default()
+    };
+
+    let slice = MeshSlice::from_gateway_config(
+        &cfg,
+        MeshSliceRequest {
+            node_id: "egress-1".to_string(),
+            namespace: "payments".to_string(),
+            ..MeshSliceRequest::default()
+        },
+    );
+
+    // Mesh DNS must index ONLY the active host (198.51.100.91) and omit the
+    // all-drained host entirely.
+    let dns = DnsResolutionTable::from_mesh_slice_with_cluster_domain_and_response_cache(
+        &slice,
+        "cluster.local",
+        128,
+        8,
+    );
+    assert_eq!(dns.exact_count(), 1);
+    let drained_only_slice = MeshSlice {
+        service_entries: vec![slice.service_entries[1].clone()],
+        ..MeshSlice::default()
+    };
+    let drained_dns = DnsResolutionTable::from_mesh_slice_with_cluster_domain_and_response_cache(
+        &drained_only_slice,
+        "cluster.local",
+        128,
+        8,
+    );
+    assert_eq!(
+        drained_dns.exact_count(),
+        0,
+        "all-drained ServiceEntry must produce zero Mesh DNS records"
+    );
+
+    let mut egress_rt = default_mesh_runtime();
+    egress_rt.topology = MeshTopology::EgressGateway;
+    egress_rt.namespace = "payments".to_string();
+    egress_rt.egress_stream_enabled = true;
+    egress_rt.egress_stream_allow_plaintext = true;
+
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &egress_rt)
+        .expect("egress materialization succeeds");
+    let udp_dests = &prepared
+        .mesh
+        .as_ref()
+        .expect("mesh present")
+        .egress_udp_destinations;
+
+    // `mixed.udp.example` dials only 198.51.100.91:2514; 198.51.100.90 is neither
+    // in its dial set nor admitted as a direct endpoint-IP authority.
+    let mixed = udp_dests
+        .iter()
+        .find(|d| d.host == "mixed.udp.example")
+        .expect("mixed UDP destination admitted");
+    assert_eq!(mixed.dial_endpoints.len(), 1);
+    assert_eq!(mixed.dial_endpoints[0].host, "198.51.100.91");
+    assert_eq!(mixed.dial_endpoints[0].port, 2514);
+    assert!(
+        !udp_dests.iter().any(|d| d.host == "198.51.100.90"),
+        "drained endpoint IP must not be admitted as a UDP authority"
+    );
+    assert!(
+        !udp_dests
+            .iter()
+            .any(|d| d.host == "drained.udp.example" || d.host == "198.51.100.92"),
+        "all-drained ServiceEntry must admit zero UDP destinations"
+    );
+}
+
+#[test]
+fn transport_incompatible_and_sctp_ports_never_leak_into_selected_endpoints() {
+    // M3 regression 1: native TCP ServiceEntry port named `api` with an
+    // unresolved named `target_port` must NOT acquire a workload's UDP port
+    // named `api:5353`.
+    let td = TrustDomain::new("cluster.local").unwrap();
+    let se = ServiceEntry {
+        name: "tcp-api".to_string(),
+        namespace: "default".to_string(),
+        hosts: vec!["api.internal.example".to_string()],
+        endpoints: Vec::new(),
+        resolution: Resolution::Static,
+        location: ServiceEntryLocation::MeshExternal,
+        ports: vec![ServicePort {
+            port: 8080,
+            protocol: AppProtocol::Tcp,
+            name: Some("api".to_string()),
+            target_port: Some(ServiceTargetPort::Name("missing-tcp-port".to_string())),
+        }],
+        export_to: Vec::new(),
+        workload_selector: Some(WorkloadSelector {
+            labels: HashMap::from([("app".to_string(), "udp-only".to_string())]),
+            namespace: None,
+        }),
+    };
+    let udp_workload = Workload {
+        spiffe_id: SpiffeId::from_parts(&td, "ns/default/sa/udp-only").unwrap(),
+        selector: WorkloadSelector {
+            labels: HashMap::from([("app".to_string(), "udp-only".to_string())]),
+            namespace: Some("default".to_string()),
+        },
+        service_name: "udp-only".to_string(),
+        service_namespace: None,
+        addresses: vec!["198.51.100.60".to_string()],
+        ports: vec![WorkloadPort {
+            port: 5353,
+            protocol: AppProtocol::Udp,
+            name: Some("api".to_string()),
+        }],
+        trust_domain: td,
+        namespace: "default".to_string(),
+        network: None,
+        cluster: None,
+        weight: None,
+        locality: None,
+        service_account: None,
+        pod_uid: None,
+        node_waypoint: None,
+        remote_provenance: false,
+        mesh_transport: None,
+    };
+    let cfg = GatewayConfig {
+        mesh: Some(Box::new(MeshConfig {
+            workloads: vec![udp_workload],
+            service_entries: vec![se],
+            ..MeshConfig::default()
+        })),
+        ..GatewayConfig::default()
+    };
+    let slice = MeshSlice::from_gateway_config(
+        &cfg,
+        MeshSliceRequest {
+            node_id: "egress-1".to_string(),
+            namespace: "default".to_string(),
+            ..MeshSliceRequest::default()
+        },
+    );
+    assert_eq!(slice.service_entries[0].endpoints.len(), 1);
+    assert!(
+        !slice.service_entries[0].endpoints[0]
+            .ports
+            .contains_key("api"),
+        "UDP workload port `api` must never leak into TCP ServiceEntry endpoint map: {:?}",
+        slice.service_entries[0].endpoints[0].ports
+    );
+
+    // M3 regression 2: Kubernetes Pod SCTP container port must NOT bind a TCP
+    // or UDP ServiceEntry port even when sharing the exact same port name.
+    let k8s_se = k8s_obj(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "default",
+        "sctp-guard",
+        HashMap::new(),
+        json!({
+            "hosts": ["sctp-guard.example"],
+            "location": "MESH_EXTERNAL",
+            "resolution": "STATIC",
+            "ports": [
+                {"number": 3868, "name": "diameter", "protocol": "TCP", "targetPort": 13868},
+                {"number": 53, "name": "sigtran-udp", "protocol": "UDP"}
+            ],
+            "workloadSelector": {"labels": {"app": "sctp-pod"}}
+        }),
+        Value::Null,
+    );
+    let sctp_pod = pod_obj(
+        "default",
+        "sctp-pod-1",
+        "10.244.2.10",
+        &[("app", "sctp-pod")],
+        json!([
+            {"name": "diameter", "containerPort": 23868, "protocol": "SCTP"},
+            {"name": "sigtran-udp", "containerPort": 25353, "protocol": "SCTP"}
+        ]),
+        true,
+        "Running",
+    );
+    let translation = translate_k8s_objects(
+        &[k8s_se, sctp_pod],
+        K8sTranslationOptions::new(
+            "default".to_string(),
+            TrustDomain::new("cluster.local").unwrap(),
+        )
+        .with_pod_discovery_enabled(true),
+    )
+    .expect("translation succeeds");
+    let ep = &translation
+        .config
+        .mesh
+        .as_ref()
+        .expect("mesh present")
+        .service_entries[0]
+        .endpoints[0];
+    // Must fall back to numeric targetPort (13868) and service port (53), NEVER the SCTP container ports.
+    assert_eq!(ep.ports.get("diameter"), Some(&13868));
+    assert_eq!(ep.ports.get("sigtran-udp"), Some(&53));
+}
+
+#[test]
+fn legacy_combined_workload_selector_and_explicit_endpoints_keeps_explicit_endpoints_with_warning()
+{
+    // M4 regression: 1.1.1 accepted a ServiceEntry specifying both
+    // `workloadSelector` and explicit `endpoints[]`, serving the explicit
+    // endpoints. Preserve that during the deprecation window in both K8s and
+    // native/file slice projection.
+    let se = k8s_obj(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "default",
+        "legacy-both",
+        HashMap::new(),
+        json!({
+            "hosts": ["legacy-both.example"],
+            "location": "MESH_EXTERNAL",
+            "resolution": "STATIC",
+            "ports": [{"number": 443, "name": "https", "protocol": "TLS"}],
+            "endpoints": [{"address": "203.0.113.10", "ports": {"https": 8443}}],
+            "workloadSelector": {"labels": {"app": "vm"}}
+        }),
+        Value::Null,
+    );
+    let we = k8s_obj(
+        "networking.istio.io/v1",
+        "WorkloadEntry",
+        "default",
+        "ignored-vm",
+        HashMap::new(),
+        json!({
+            "address": "198.51.100.77",
+            "labels": {"app": "vm"}
+        }),
+        Value::Null,
+    );
+
+    let translation = translate_k8s_objects(
+        &[se, we],
+        K8sTranslationOptions::new(
+            "default".to_string(),
+            TrustDomain::new("cluster.local").unwrap(),
+        ),
+    )
+    .expect("legacy combined ServiceEntry must remain accepted during deprecation window");
+    let entry = &translation
+        .config
+        .mesh
+        .as_ref()
+        .expect("mesh present")
+        .service_entries[0];
+    assert_eq!(entry.endpoints.len(), 1);
+    assert_eq!(entry.endpoints[0].address, "203.0.113.10");
+    assert!(
+        translation
+            .warnings
+            .iter()
+            .any(|w| w.contains("Deprecated") && w.contains("endpoints[]")),
+        "expected deprecation warning, got {:?}",
+        translation.warnings
+    );
+
+    // Native/file slice projection must behave identically.
+    let td = TrustDomain::new("cluster.local").unwrap();
+    let native_se = ServiceEntry {
+        name: "native-both".to_string(),
+        namespace: "default".to_string(),
+        hosts: vec!["native-both.example".to_string()],
+        endpoints: vec![MeshEndpoint {
+            address: "203.0.113.20".to_string(),
+            ports: HashMap::from([("https".to_string(), 8443)]),
+            labels: HashMap::new(),
+            network: None,
+            weight: None,
+            locality: None,
+        }],
+        resolution: Resolution::Static,
+        location: ServiceEntryLocation::MeshExternal,
+        ports: vec![ServicePort {
+            port: 443,
+            protocol: AppProtocol::Tls,
+            name: Some("https".to_string()),
+            target_port: None,
+        }],
+        export_to: Vec::new(),
+        workload_selector: Some(WorkloadSelector {
+            labels: HashMap::from([("app".to_string(), "vm".to_string())]),
+            namespace: None,
+        }),
+    };
+    let native_wl = Workload {
+        spiffe_id: SpiffeId::from_parts(&td, "ns/default/sa/vm").unwrap(),
+        selector: WorkloadSelector {
+            labels: HashMap::from([("app".to_string(), "vm".to_string())]),
+            namespace: Some("default".to_string()),
+        },
+        service_name: "vm".to_string(),
+        service_namespace: None,
+        addresses: vec!["198.51.100.78".to_string()],
+        ports: Vec::new(),
+        trust_domain: td,
+        namespace: "default".to_string(),
+        network: None,
+        cluster: None,
+        weight: None,
+        locality: None,
+        service_account: None,
+        pod_uid: None,
+        node_waypoint: None,
+        remote_provenance: false,
+        mesh_transport: None,
+    };
+    let native_cfg = GatewayConfig {
+        mesh: Some(Box::new(MeshConfig {
+            workloads: vec![native_wl],
+            service_entries: vec![native_se],
+            ..MeshConfig::default()
+        })),
+        ..GatewayConfig::default()
+    };
+    assert!(native_cfg.validate_mesh_fields().is_empty());
+    let native_slice = MeshSlice::from_gateway_config(
+        &native_cfg,
+        MeshSliceRequest {
+            node_id: "egress-1".to_string(),
+            namespace: "default".to_string(),
+            ..MeshSliceRequest::default()
+        },
+    );
+    assert_eq!(native_slice.service_entries[0].endpoints.len(), 1);
+    assert_eq!(
+        native_slice.service_entries[0].endpoints[0].address,
+        "203.0.113.20"
+    );
+}
+
+#[test]
+fn native_overweight_matching_workload_is_rejected_at_source_validation() {
+    // M2 regression: a native/file Workload with weight > MAX_TARGET_WEIGHT must
+    // fail source `validate_mesh_fields()` before slice projection so source
+    // validation never admits a config whose projected slice DP validation
+    // would subsequently reject.
+    let td = TrustDomain::new("cluster.local").unwrap();
+    let se = ServiceEntry {
+        name: "weighted-pool".to_string(),
+        namespace: "default".to_string(),
+        hosts: vec!["weighted.example".to_string()],
+        endpoints: Vec::new(),
+        resolution: Resolution::Static,
+        location: ServiceEntryLocation::MeshExternal,
+        ports: vec![ServicePort {
+            port: 443,
+            protocol: AppProtocol::Tls,
+            name: Some("https".to_string()),
+            target_port: None,
+        }],
+        export_to: Vec::new(),
+        workload_selector: Some(WorkloadSelector {
+            labels: HashMap::from([("app".to_string(), "overweight".to_string())]),
+            namespace: None,
+        }),
+    };
+    let wl = Workload {
+        spiffe_id: SpiffeId::from_parts(&td, "ns/default/sa/overweight").unwrap(),
+        selector: WorkloadSelector {
+            labels: HashMap::from([("app".to_string(), "overweight".to_string())]),
+            namespace: Some("default".to_string()),
+        },
+        service_name: "overweight".to_string(),
+        service_namespace: None,
+        addresses: vec!["198.51.100.99".to_string()],
+        ports: Vec::new(),
+        trust_domain: td,
+        namespace: "default".to_string(),
+        network: None,
+        cluster: None,
+        weight: Some(ferrum_edge::config::types::MAX_TARGET_WEIGHT + 1),
+        locality: None,
+        service_account: None,
+        pod_uid: None,
+        node_waypoint: None,
+        remote_provenance: false,
+        mesh_transport: None,
+    };
+    let cfg = GatewayConfig {
+        mesh: Some(Box::new(MeshConfig {
+            workloads: vec![wl],
+            service_entries: vec![se],
+            ..MeshConfig::default()
+        })),
+        ..GatewayConfig::default()
+    };
+    let source_errors = cfg.validate_mesh_fields();
+    assert!(
+        source_errors.iter().any(|e| e.contains("weight")),
+        "source validation must reject overweight Workload before projection: {source_errors:?}"
+    );
+}
