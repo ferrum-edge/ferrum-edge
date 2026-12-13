@@ -115,6 +115,11 @@ async fn spawn_api_server(cert_pem: &str, key_pem: &str) -> u16 {
 /// The gateway's shared plugin client with no operator CA bundle: platform
 /// roots only, as in the documented in-cluster deployment.
 fn shared_plugin_client(tls_no_verify: bool) -> PluginHttpClient {
+    plugin_client_with_ca_bundle(tls_no_verify, None)
+}
+
+/// The shared plugin client with an operator `FERRUM_TLS_CA_BUNDLE_PATH`.
+fn plugin_client_with_ca_bundle(tls_no_verify: bool, ca_bundle: Option<&str>) -> PluginHttpClient {
     PluginHttpClient::new(
         &PoolConfig::default(),
         DnsCache::new(DnsConfig::default()),
@@ -122,7 +127,7 @@ fn shared_plugin_client(tls_no_verify: bool) -> PluginHttpClient {
         0,
         100,
         tls_no_verify,
-        None,
+        ca_bundle,
         Arc::new(Vec::new()),
         "default",
         BackendEgressPolicy::unrestricted(),
@@ -330,4 +335,31 @@ async fn discoverers_share_one_cluster_ca_client_rebuilt_only_on_rotation() {
     assert_eq!(first.discover().await.expect("overlap").targets().len(), 2);
     assert_eq!(second.discover().await.expect("overlap").targets().len(), 2);
     assert_eq!(trust.client_builds_for_tests(), 2);
+}
+
+/// An operator `FERRUM_TLS_CA_BUNDLE_PATH` that already verified the API
+/// server keeps doing so once the cluster CA is honoured: the dedicated client
+/// trusts the cluster CA *and* the gateway bundle, never less than before.
+#[tokio::test]
+async fn gateway_ca_bundle_stays_trusted_alongside_the_cluster_ca() {
+    let enterprise = cluster_ca("enterprise-ca");
+    let (cert_pem, key_pem) = api_server_cert(&enterprise);
+    let port = spawn_api_server(&cert_pem, &key_pem).await;
+    let bundle = write_file(&enterprise.cert_pem);
+    let bundle_path = bundle.path().to_string_lossy().into_owned();
+    let http_client = plugin_client_with_ca_bundle(false, Some(&bundle_path));
+
+    // The mounted cluster CA did not issue this API server certificate; the
+    // operator's bundle did.
+    let unrelated = cluster_ca("cluster-ca");
+    let ca_file = write_file(&unrelated.cert_pem);
+    let snapshot = discoverer(&http_client, port)
+        .with_cluster_ca(KubernetesClusterCa::new(
+            http_client.clone(),
+            ca_file.path().to_string_lossy().into_owned(),
+        ))
+        .discover()
+        .await
+        .expect("the gateway CA bundle still verifies the API server");
+    assert_eq!(snapshot.targets().len(), 2);
 }

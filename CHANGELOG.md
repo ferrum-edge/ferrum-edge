@@ -17,8 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   upstream with `targets: []` never acquired endpoints. Discovery now verifies
   the API server against the mounted service-account CA
   (`/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`, re-read each poll)
-  on a dedicated client that keeps the shared DNS resolver / egress screen and
-  gateway CRLs; the shared outbound client is unchanged. When the file is
+  (plus `FERRUM_TLS_CA_BUNDLE_PATH` when configured) on one dedicated client
+  shared by all Kubernetes upstreams that keeps the shared DNS resolver /
+  egress screen and gateway CRLs; the shared outbound client is unchanged. When the file is
   absent the previous trust store is used. Poll failures now log the transport
   cause chain without the request URL.
 

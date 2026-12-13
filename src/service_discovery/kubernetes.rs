@@ -73,6 +73,13 @@ const K8S_SA_CA_FILE_MAX_BYTES: usize = 64 * 1024;
 const K8S_API_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const K8S_API_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Idle-connection bounds for the dedicated client. Discovery is a low-rate
+/// control-plane call shared by every Kubernetes upstream (and multiplexed
+/// when the API server negotiates HTTP/2), so a small idle set is enough and
+/// keeps an HTTP/1.1 API server from accumulating one socket per poller.
+const K8S_API_MAX_IDLE_PER_HOST: usize = 4;
+const K8S_API_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Same detached-reader fence as the token: a stalled CA mount read cannot
 /// accumulate blocked OS threads across polls.
 static K8S_SA_CA_FILE_READ_LIMIT: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -189,8 +196,16 @@ impl KubernetesClusterCa {
         if self.http_client.tls_no_verify() {
             return Ok(None);
         }
-        let Some(pem) = read_cluster_ca(&self.ca_path).await? else {
+        let Some(cluster_ca) = read_cluster_ca(&self.ca_path).await? else {
             return Ok(None);
+        };
+        // The operator's `FERRUM_TLS_CA_BUNDLE_PATH` stays trusted alongside
+        // the cluster CA: before the cluster CA was honoured it was the only
+        // trust discovery had, and an API endpoint it already verified must
+        // not stop verifying.
+        let pem = match self.http_client.tls_ca_bundle_path() {
+            Some(path) => format!("{cluster_ca}\n{}", read_gateway_ca_bundle(path).await?),
+            None => cluster_ca,
         };
 
         let mut current = self
@@ -489,7 +504,37 @@ async fn read_cluster_ca(path: &str) -> Result<Option<String>, anyhow::Error> {
     }
 }
 
-/// Build the dedicated API client that trusts exactly the cluster CA `pem`.
+/// Read the gateway's configured outbound CA bundle (`FERRUM_TLS_CA_BUNDLE_PATH`)
+/// for this poll. Every failure fails the poll closed; the path is never
+/// echoed.
+async fn read_gateway_ca_bundle(path: &str) -> Result<String, anyhow::Error> {
+    let read = async {
+        let metadata = tokio::fs::metadata(path).await.map_err(|error| {
+            anyhow::anyhow!("failed to read the gateway CA bundle: {:?}", error.kind())
+        })?;
+        if metadata.len() > crate::tls::MAX_PEM_MATERIAL_BYTES as u64 {
+            anyhow::bail!(
+                "gateway CA bundle exceeds the {} byte admission limit",
+                crate::tls::MAX_PEM_MATERIAL_BYTES
+            );
+        }
+        let bytes = tokio::fs::read(path).await.map_err(|error| {
+            anyhow::anyhow!("failed to read the gateway CA bundle: {:?}", error.kind())
+        })?;
+        String::from_utf8(bytes)
+            .map_err(|_| anyhow::anyhow!("gateway CA bundle is not valid PEM text"))
+    };
+    match tokio::time::timeout(K8S_SA_TOKEN_FILE_READ_TIMEOUT, read).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!(
+            "failed to read the gateway CA bundle: timed out after {}s",
+            K8S_SA_TOKEN_FILE_READ_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// Build the dedicated API client that trusts exactly the CA bundle `pem`
+/// (the cluster CA, plus the gateway CA bundle when one is configured).
 fn build_cluster_ca_client(
     http_client: &PluginHttpClient,
     pem: &str,
@@ -522,6 +567,8 @@ fn build_cluster_ca_client(
                     .no_proxy()
                     .connect_timeout(K8S_API_CONNECT_TIMEOUT)
                     .timeout(K8S_API_REQUEST_TIMEOUT)
+                    .pool_max_idle_per_host(K8S_API_MAX_IDLE_PER_HOST)
+                    .pool_idle_timeout(K8S_API_POOL_IDLE_TIMEOUT)
                     .redirect(reqwest::redirect::Policy::none());
                 if let Some(dns_cache) = dns_cache.clone() {
                     builder = builder.dns_resolver(Arc::new(DnsCacheResolver::new(dns_cache)));
