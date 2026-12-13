@@ -5196,23 +5196,9 @@ impl LoadBalancer {
     }
 
     /// Compute healthy indices for a pre-filtered target set. This keeps
-    /// passive max-ejection caps scoped to the actual candidate pool, such as a
-    /// DestinationRule port-level override, instead of diluting the cap across
-    /// unrelated targets on other ports.
-    #[inline]
-    fn compute_health_bitset_for_indices(
-        &self,
-        health: Option<&HealthContext<'_>>,
-        indices: &[usize],
-    ) -> HealthBitset {
-        self.compute_health_bitset_for_indices_with_locality(
-            health,
-            indices,
-            self.locality_lb.as_ref(),
-            self.failover_enabled,
-        )
-    }
-
+    /// passive max-ejection caps and priority-aware panic floors scoped to the
+    /// actual candidate pool, such as a DestinationRule port-level override,
+    /// instead of diluting them across unrelated targets on other ports.
     #[inline]
     fn compute_health_bitset_for_indices_with_locality(
         &self,
@@ -7055,21 +7041,44 @@ impl LoadBalancer {
     fn index_healthy_in_pool(
         &self,
         idx: usize,
+        port: Option<u16>,
+        subset_name: Option<&str>,
         subset_indices: Option<&[usize]>,
         port_indices: Option<&[usize]>,
         health: Option<&HealthContext<'_>>,
     ) -> bool {
+        let port_state = port.and_then(|p| self.port_overrides.get(&p));
+        let locality_lb = port_state
+            .and_then(|ps| ps.locality_lb.as_ref())
+            .or(self.locality_lb.as_ref());
+        let failover_enabled = match (port_state, subset_name) {
+            (Some(ps), Some(sub)) => self.failover_enabled_for_port_subset(ps, sub),
+            (Some(ps), None) => ps.failover_enabled,
+            (None, Some(sub)) => self.failover_enabled_for_subset(sub),
+            (None, None) => self.failover_enabled,
+        };
         if self.targets.len() > MAX_BITSET_TARGETS {
-            // >128 targets: cap against the candidate-pool index set.
+            // >128 targets: cap and priority-aware panic floor against the
+            // candidate-pool index set with the effective lane's locality.
             match (subset_indices, port_indices) {
                 (Some(s), Some(p)) => {
                     let intersection = self.subset_port_intersection_vec(s, p);
-                    self.healthy_targets_vec_for_indices(health, &intersection)
-                        .iter()
-                        .any(|(i, _)| *i == idx)
+                    self.healthy_targets_vec_for_indices_with_locality(
+                        health,
+                        &intersection,
+                        locality_lb,
+                        failover_enabled,
+                    )
+                    .iter()
+                    .any(|(i, _)| *i == idx)
                 }
                 (Some(indices), None) | (None, Some(indices)) => self
-                    .healthy_targets_vec_for_indices(health, indices)
+                    .healthy_targets_vec_for_indices_with_locality(
+                        health,
+                        indices,
+                        locality_lb,
+                        failover_enabled,
+                    )
                     .iter()
                     .any(|(i, _)| *i == idx),
                 (None, None) => self
@@ -7078,16 +7087,26 @@ impl LoadBalancer {
                     .any(|(i, _)| *i == idx),
             }
         } else {
-            // ≤128 targets: cap against the candidate-pool bitset/mask
-            // (alloc-free stack `u128`s, no per-request `Vec`).
+            // ≤128 targets: cap and priority-aware panic floor against the
+            // candidate-pool bitset/mask (alloc-free stack `u128`s).
             match (subset_indices, port_indices) {
                 (Some(s), Some(p)) => {
                     let intersection = self.subset_port_mask(s, p);
-                    self.compute_health_bitset_for_mask(health, &intersection)
-                        .contains(idx)
+                    self.compute_health_bitset_for_mask_with_locality(
+                        health,
+                        &intersection,
+                        locality_lb,
+                        failover_enabled,
+                    )
+                    .contains(idx)
                 }
                 (Some(indices), None) | (None, Some(indices)) => self
-                    .compute_health_bitset_for_indices(health, indices)
+                    .compute_health_bitset_for_indices_with_locality(
+                        health,
+                        indices,
+                        locality_lb,
+                        failover_enabled,
+                    )
                     .contains(idx),
                 (None, None) => self.compute_health_bitset(health).contains(idx),
             }
@@ -7146,7 +7165,8 @@ impl LoadBalancer {
         {
             return None;
         }
-        if !self.index_healthy_in_pool(idx, subset_indices, port_indices, health) {
+        if !self.index_healthy_in_pool(idx, port, subset_name, subset_indices, port_indices, health)
+        {
             return None;
         }
         Some(Arc::clone(&self.targets[idx]))
@@ -7294,7 +7314,14 @@ impl LoadBalancer {
         // Respect active + passive health: never dial an ejected orig-dst
         // target. See `index_healthy_in_pool` for why the cap is sized against
         // the candidate pool rather than the whole upstream.
-        if !self.index_healthy_in_pool(matched_idx, subset_indices, port_indices, health) {
+        if !self.index_healthy_in_pool(
+            matched_idx,
+            port,
+            subset_name,
+            subset_indices,
+            port_indices,
+            health,
+        ) {
             return None;
         }
 

@@ -4029,16 +4029,21 @@ fn min_health_percent_respects_healthy_locality_failover_priority_bitset_and_vec
         HealthCheckConfig, PassiveHealthCheck, UpstreamLocalityLbSetting,
     };
     use ferrum_edge::health_check::HealthChecker;
+    use ferrum_edge::load_balancer::sticky_session_token;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-    let make_loc_target = |host: &str, zone: &str| UpstreamTarget {
-        host: host.to_string(),
+    // Use label-based `failoverPriority` with NO geographic `source_locality`
+    // and populated `source_labels`, so `failover_priority_ranks` (not default
+    // region/zone locality) drives tiering.
+    let make_tier_target = |ip: &str, tier: &str| UpstreamTarget {
+        host: ip.to_string(),
         port: 8080,
         weight: 1,
         tags: std::collections::HashMap::from([(
-            "topology.istio.io/zone".to_string(),
-            zone.to_string(),
+            "app.kubernetes.io/tier".to_string(),
+            tier.to_string(),
         )]),
-        locality: Some(format!("us-west/{zone}")),
+        locality: None,
         service_port_policy_key: None,
         path: None,
     };
@@ -4049,26 +4054,36 @@ fn min_health_percent_respects_healthy_locality_failover_priority_bitset_and_vec
         min_health_percent: Some(50),
         ..Default::default()
     };
+    let source_labels = std::collections::HashMap::from([(
+        "app.kubernetes.io/tier".to_string(),
+        "primary".to_string(),
+    )]);
 
-    // Bitset path (4 targets): 3 rank-0 primaries ejected, 1 rank-1 secondary healthy.
+    // Bitset path (4 targets): port-only `failoverPriority` on 8080 (upstream has NO
+    // locality_lb_setting). 3 primary targets ejected, 1 secondary healthy.
     let targets4 = vec![
-        make_loc_target("fp0-a.internal", "zone-a"),
-        make_loc_target("fp0-b.internal", "zone-a"),
-        make_loc_target("fp0-c.internal", "zone-a"),
-        make_loc_target("fp1-healthy.internal", "zone-b"),
+        make_tier_target("10.10.0.1", "primary"),
+        make_tier_target("10.10.0.2", "primary"),
+        make_tier_target("10.10.0.3", "primary"),
+        make_tier_target("10.10.0.4", "secondary"),
     ];
     let mut up4 = make_upstream("u-fp4", targets4.clone());
-    up4.source_locality = Some("us-west/zone-a".to_string());
-    up4.health_checks = Some(HealthCheckConfig {
-        active: None,
-        passive: Some(passive_cfg.clone()),
-    });
-    up4.locality_lb_setting = Some(UpstreamLocalityLbSetting {
-        enabled: true,
-        distribute: Vec::new(),
-        failover: Vec::new(),
-        failover_priority: vec!["topology.istio.io/zone=zone-a".to_string()],
-    });
+    up4.algorithm = LoadBalancerAlgorithm::ConsistentHashing;
+    up4.hash_on = Some("cookie:session".to_string());
+    up4.source_labels = source_labels.clone();
+    up4.port_overrides.insert(
+        8080,
+        UpstreamPortOverride {
+            passive_health_check: Some(passive_cfg.clone()),
+            locality_lb_setting: Some(UpstreamLocalityLbSetting {
+                enabled: true,
+                distribute: Vec::new(),
+                failover: Vec::new(),
+                failover_priority: vec!["app.kubernetes.io/tier".to_string()],
+            }),
+            ..Default::default()
+        },
+    );
     let cache4 = LoadBalancerCache::new(&GatewayConfig {
         upstreams: vec![up4],
         ..GatewayConfig::default()
@@ -4086,31 +4101,107 @@ fn min_health_percent_respects_healthy_locality_failover_priority_bitset_and_vec
         min_health_percent: Some(50),
     };
     for _ in 0..16 {
-        let sel = LoadBalancerCache::select_target_from(&snap4, "ferrum", "u-fp4", "", Some(&ctx4))
-            .expect("failover target");
+        let sel = LoadBalancerCache::select_target_for_port_from(
+            &snap4,
+            "ferrum",
+            "u-fp4",
+            "",
+            8080,
+            Some(&ctx4),
+        )
+        .expect("failover target");
         assert_eq!(
-            sel.target.host, "fp1-healthy.internal",
-            "healthy failoverPriority secondary must receive traffic instead of panic-readmitting dead primaries"
+            sel.target.host, "10.10.0.4",
+            "port-only failoverPriority secondary must receive traffic instead of panic-readmitting dead primaries"
         );
     }
+    // Sticky and passthrough lookups on port 8080 must also honor port-only
+    // failoverPriority (refuse ejected primary, accept healthy secondary).
+    let primary_tok4 = sticky_session_token("ferrum|u-fp4", &targets4[0]).expect("primary token");
+    let secondary_tok4 =
+        sticky_session_token("ferrum|u-fp4", &targets4[3]).expect("secondary token");
+    assert!(
+        LoadBalancerCache::select_sticky_from(
+            &snap4,
+            "ferrum",
+            "u-fp4",
+            &primary_tok4,
+            Some(8080),
+            None,
+            Some(&ctx4),
+        )
+        .is_none(),
+        "sticky lookup must not panic-readmit ejected primary when port-only failoverPriority secondary is healthy (bitset)"
+    );
+    assert_eq!(
+        LoadBalancerCache::select_sticky_from(
+            &snap4,
+            "ferrum",
+            "u-fp4",
+            &secondary_tok4,
+            Some(8080),
+            None,
+            Some(&ctx4),
+        )
+        .expect("healthy secondary sticky")
+        .host,
+        "10.10.0.4"
+    );
+    assert!(
+        LoadBalancerCache::select_passthrough_from(
+            &snap4,
+            "ferrum",
+            "u-fp4",
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)), 8080),
+            Some(8080),
+            None,
+            Some(&ctx4),
+        )
+        .is_none(),
+        "passthrough lookup must not panic-readmit ejected primary when port-only failoverPriority secondary is healthy (bitset)"
+    );
+    assert_eq!(
+        LoadBalancerCache::select_passthrough_from(
+            &snap4,
+            "ferrum",
+            "u-fp4",
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 10, 0, 4)), 8080),
+            Some(8080),
+            None,
+            Some(&ctx4),
+        )
+        .expect("healthy secondary passthrough")
+        .host,
+        "10.10.0.4"
+    );
 
-    // Vec path (130 targets): 129 rank-0 primaries ejected, 1 rank-1 secondary healthy.
+    // Vec path (130 targets): 129 primary targets ejected, 1 secondary healthy,
+    // with port-only failoverPriority on 8080.
     let mut targets130: Vec<UpstreamTarget> = (0..129)
-        .map(|i| make_loc_target(&format!("vec-fp0-{i}.internal"), "zone-a"))
+        .map(|i| make_tier_target(&format!("10.20.{}.{}", i / 250, (i % 250) + 1), "primary"))
         .collect();
-    targets130.push(make_loc_target("vec-fp1-healthy.internal", "zone-b"));
+    targets130.push(make_tier_target("10.20.9.9", "secondary"));
     let mut up130 = make_upstream("u-fp130", targets130.clone());
-    up130.source_locality = Some("us-west/zone-a".to_string());
+    up130.algorithm = LoadBalancerAlgorithm::ConsistentHashing;
+    up130.hash_on = Some("cookie:session".to_string());
+    up130.source_labels = source_labels;
     up130.health_checks = Some(HealthCheckConfig {
         active: None,
         passive: Some(passive_cfg.clone()),
     });
-    up130.locality_lb_setting = Some(UpstreamLocalityLbSetting {
-        enabled: true,
-        distribute: Vec::new(),
-        failover: Vec::new(),
-        failover_priority: vec!["topology.istio.io/zone=zone-a".to_string()],
-    });
+    up130.port_overrides.insert(
+        8080,
+        UpstreamPortOverride {
+            passive_health_check: Some(passive_cfg.clone()),
+            locality_lb_setting: Some(UpstreamLocalityLbSetting {
+                enabled: true,
+                distribute: Vec::new(),
+                failover: Vec::new(),
+                failover_priority: vec!["app.kubernetes.io/tier".to_string()],
+            }),
+            ..Default::default()
+        },
+    );
     let cache130 = LoadBalancerCache::new(&GatewayConfig {
         upstreams: vec![up130],
         ..GatewayConfig::default()
@@ -4131,12 +4222,62 @@ fn min_health_percent_respects_healthy_locality_failover_priority_bitset_and_vec
         min_health_percent: Some(50),
     };
     for _ in 0..16 {
-        let sel =
-            LoadBalancerCache::select_target_from(&snap130, "ferrum", "u-fp130", "", Some(&ctx130))
-                .expect("failover target");
+        let sel = LoadBalancerCache::select_target_for_port_from(
+            &snap130,
+            "ferrum",
+            "u-fp130",
+            "",
+            8080,
+            Some(&ctx130),
+        )
+        .expect("failover target");
         assert_eq!(
-            sel.target.host, "vec-fp1-healthy.internal",
-            "Vec path must route to healthy failoverPriority secondary instead of panic-readmitting dead primaries"
+            sel.target.host, "10.20.9.9",
+            "Vec path must route to healthy port-only failoverPriority secondary instead of panic-readmitting dead primaries"
         );
     }
+    let primary_tok130 =
+        sticky_session_token("ferrum|u-fp130", &targets130[0]).expect("primary token");
+    let secondary_tok130 =
+        sticky_session_token("ferrum|u-fp130", &targets130[129]).expect("secondary token");
+    assert!(
+        LoadBalancerCache::select_sticky_from(
+            &snap130,
+            "ferrum",
+            "u-fp130",
+            &primary_tok130,
+            Some(8080),
+            None,
+            Some(&ctx130),
+        )
+        .is_none(),
+        "sticky lookup must refuse ejected primary on Vec path when port-only failoverPriority secondary is healthy"
+    );
+    assert_eq!(
+        LoadBalancerCache::select_sticky_from(
+            &snap130,
+            "ferrum",
+            "u-fp130",
+            &secondary_tok130,
+            Some(8080),
+            None,
+            Some(&ctx130),
+        )
+        .expect("healthy secondary sticky vec")
+        .host,
+        "10.20.9.9"
+    );
+    assert!(
+        LoadBalancerCache::select_passthrough_from(
+            &snap130,
+            "ferrum",
+            "u-fp130",
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)), 8080),
+            Some(8080),
+            None,
+            Some(&ctx130),
+        )
+        .is_none(),
+        "passthrough lookup must refuse ejected primary on Vec path when port-only failoverPriority secondary is healthy"
+    );
 }

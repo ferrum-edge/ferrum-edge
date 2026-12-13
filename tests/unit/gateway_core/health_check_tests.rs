@@ -4127,3 +4127,287 @@ fn disabling_gateway_or_local_origin_detector_across_reload_does_not_leak_stale_
         "intervening 200 while gateway detector was disabled must have cleared the stale gateway streak"
     );
 }
+
+#[test]
+fn partial_streak_reset_during_publish_race_cannot_suppress_earned_gateway_ejection() {
+    let checker = Arc::new(HealthChecker::new());
+    let target = make_target("backend-gw-race", 8080);
+    let config = PassiveHealthCheck {
+        unhealthy_threshold: 10,
+        consecutive_error_mode: true,
+        consecutive_gateway_errors: Some(1),
+        ..PassiveHealthCheck::default()
+    };
+
+    // Request A reports 502 (reaches gateway threshold 1) and pauses before
+    // publication while Request B reports 500 (resetting the gateway streak).
+    // In either serial ordering the 502 must eject because 500 cannot recover.
+    let checker_for_hook = Arc::clone(&checker);
+    let target_for_hook = target.clone();
+    let config_for_hook = config.clone();
+    let mut hook_ran = false;
+    let mut hook = || {
+        hook_ran = true;
+        checker_for_hook.report_response(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "test-upstream",
+            &target_for_hook,
+            500,
+            false,
+            Some(&config_for_hook),
+        );
+    };
+    checker.report_response_with_after_consecutive_failure_count_hook_for_test(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        502,
+        false,
+        Some(&config),
+        &mut hook,
+    );
+    assert!(hook_ran, "interleave hook must execute");
+    assert!(
+        is_passive_unhealthy(&checker, TEST_PROXY, "backend-gw-race:8080"),
+        "intervening 500 must not suppress an already-earned gateway ejection"
+    );
+}
+
+#[test]
+fn windowed_success_recovery_interleaved_with_single_failure_does_not_immediately_reeject() {
+    let checker = Arc::new(HealthChecker::new());
+    let target = make_target("backend-win-race", 8080);
+    let config = PassiveHealthCheck {
+        unhealthy_threshold: 2,
+        unhealthy_window_seconds: 60,
+        healthy_after_seconds: 60,
+        consecutive_error_mode: false,
+        ..PassiveHealthCheck::default()
+    };
+
+    // Two 500s eject the target in epoch 0.
+    for _ in 0..2 {
+        checker.report_response(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "test-upstream",
+            &target,
+            500,
+            false,
+            Some(&config),
+        );
+    }
+    assert!(is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-win-race:8080"
+    ));
+
+    // A 200 retires epoch 0 and clears the ring atomically before the hook runs;
+    // a single post-recovery 500 inside the hook must see count 1 (< 2) and must
+    // neither immediately re-eject nor be erased when the 200 finishes removing epoch 0.
+    let checker_for_hook = Arc::clone(&checker);
+    let target_for_hook = target.clone();
+    let config_for_hook = config.clone();
+    let mut hook_ran = false;
+    let mut hook = || {
+        hook_ran = true;
+        checker_for_hook.report_response(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "test-upstream",
+            &target_for_hook,
+            500,
+            false,
+            Some(&config_for_hook),
+        );
+    };
+    checker.report_response_with_after_consecutive_success_reset_hook_for_test(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        200,
+        false,
+        Some(&config),
+        &mut hook,
+    );
+    assert!(hook_ran, "success-reset hook must execute");
+    assert!(
+        !is_passive_unhealthy(&checker, TEST_PROXY, "backend-win-race:8080"),
+        "a single post-recovery 500 must not immediately re-eject using stale pre-recovery ring entries"
+    );
+    assert_eq!(
+        checker.passive_recent_failure_len_for_test(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "backend-win-race:8080"
+        ),
+        1,
+        "the post-recovery 500 must be preserved in the failure ring (not wiped by a delayed clear)"
+    );
+}
+
+#[test]
+fn disabling_all_detectors_still_clears_stale_gateway_streak_on_500() {
+    let checker = HealthChecker::new();
+    let target = make_target("backend-all-disabled", 8080);
+
+    let gw_only = PassiveHealthCheck {
+        consecutive_error_mode: true,
+        consecutive_5xx_ejection_disabled: true,
+        consecutive_gateway_errors: Some(2),
+        ..PassiveHealthCheck::default()
+    };
+    let all_disabled = PassiveHealthCheck {
+        consecutive_gateway_errors: None,
+        ..gw_only.clone()
+    };
+
+    // Seed gateway streak = 1.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        502,
+        false,
+        Some(&gw_only),
+    );
+    // Reload disables gateway detector; intervening 500 must still clear stale streak.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        500,
+        false,
+        Some(&all_disabled),
+    );
+    // Re-enable gateway detector; a single 502 must not eject from pre-reload streak.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        502,
+        false,
+        Some(&gw_only),
+    );
+    assert!(
+        !is_passive_unhealthy(&checker, TEST_PROXY, "backend-all-disabled:8080"),
+        "intervening 500 while all detectors were disabled must clear stale gateway streak"
+    );
+}
+
+#[test]
+fn retired_target_instance_cannot_publish_orphaned_ejection_after_prune() {
+    let checker = Arc::new(HealthChecker::new());
+    let target = make_target("backend-pruned", 8080);
+    let config = PassiveHealthCheck {
+        unhealthy_threshold: 1,
+        healthy_after_seconds: 0,
+        consecutive_error_mode: true,
+        ..PassiveHealthCheck::default()
+    };
+
+    // Advance target recovery epoch to 1 via one eject + recover cycle.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        500,
+        false,
+        Some(&config),
+    );
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        200,
+        false,
+        Some(&config),
+    );
+    assert!(!is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-pruned:8080"
+    ));
+
+    // In-flight failure counts in epoch 1 and pauses before publishing while
+    // discovery prunes the endpoint from this proxy.
+    let checker_for_hook = Arc::clone(&checker);
+    let mut hook_ran = false;
+    let mut hook = || {
+        hook_ran = true;
+        checker_for_hook.remove_stale_passive_targets_for_proxy(DEFAULT_NAMESPACE, TEST_PROXY, &[]);
+    };
+    checker.report_response_with_after_consecutive_failure_count_hook_for_test(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        500,
+        false,
+        Some(&config),
+        &mut hook,
+    );
+    assert!(hook_ran, "prune hook must execute");
+    assert!(
+        !is_passive_unhealthy(&checker, TEST_PROXY, "backend-pruned:8080"),
+        "a pruned/retired TargetHealth instance must abort publication instead of leaving an orphaned ejection"
+    );
+}
+
+#[test]
+fn healthy_sibling_target_stays_on_fast_path_when_another_target_is_ejected() {
+    let checker = HealthChecker::new();
+    let bad = make_target("backend-bad-sibling", 8080);
+    let good = make_target("backend-good-sibling", 8080);
+    let config = PassiveHealthCheck {
+        unhealthy_threshold: 1,
+        consecutive_error_mode: true,
+        ..PassiveHealthCheck::default()
+    };
+
+    // Eject bad sibling.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &bad,
+        500,
+        false,
+        Some(&config),
+    );
+    assert!(is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-bad-sibling:8080"
+    ));
+
+    // Healthy sibling has zero passive activity and is not unhealthy: 200 must
+    // take the per-target fast path without advancing its recovery epoch.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &good,
+        200,
+        false,
+        Some(&config),
+    );
+    assert_eq!(
+        checker.consecutive_packed_state_for_test(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "backend-good-sibling:8080"
+        ),
+        (0, 0),
+        "an unrelated ejected target in the same proxy must not push healthy siblings onto the synchronized recovery path"
+    );
+}

@@ -352,18 +352,21 @@ fn next_generation(generation: u64) -> u64 {
 ///   recovery timer) and is stamped onto every published [`PassiveEjection`].
 ///   Partial streak resets (e.g. a `500` breaking a `gateway` streak, or an
 ///   external error breaking a `local_origin` streak) NEVER bump
-///   `recovery_epoch`, so an already-published ejection stays owned by
-///   `recovery_epoch` and cannot be orphaned from subsequent success recovery.
-/// - Per-detector `*_gen` counters advance on BOTH partial streak resets and
-///   full recoveries. A failure that hits threshold captures `(recovery_epoch,
-///   bucket_gen)` and re-verifies both under the `unhealthy` shard lock before
-///   inserting, so a stale pre-reset publication aborts cleanly.
+///   `recovery_epoch`, so an already-published or already-earned ejection stays
+///   owned by `recovery_epoch` and cannot be orphaned or suppressed by partial
+///   streak resets.
+/// - `ejection_earned` records whether any detector crossed its threshold in
+///   the current `recovery_epoch`, allowing full-success recovery to atomically
+///   clear `recent_failures` in the same critical section that advances
+///   `recovery_epoch` while preserving sub-threshold windowed history across
+///   ordinary successes.
+/// - `retired` fences a pruned `TargetHealth` instance so a delayed in-flight
+///   failure cannot publish an orphaned ejection after discovery removes and
+///   re-adds the endpoint.
 struct TargetPassiveState {
     recovery_epoch: u64,
-    five_xx_gen: u64,
-    gateway_gen: u64,
-    local_origin_gen: u64,
-    windowed_gen: u64,
+    ejection_earned: bool,
+    retired: bool,
     five_xx_streak: u32,
     gateway_streak: u32,
     local_origin_streak: u32,
@@ -374,24 +377,12 @@ impl TargetPassiveState {
     fn new() -> Self {
         Self {
             recovery_epoch: 0,
-            five_xx_gen: 0,
-            gateway_gen: 0,
-            local_origin_gen: 0,
-            windowed_gen: 0,
+            ejection_earned: false,
+            retired: false,
             five_xx_streak: 0,
             gateway_streak: 0,
             local_origin_streak: 0,
             recent_failures: RecentFailureRing::new(),
-        }
-    }
-
-    #[inline]
-    fn bucket_gen(&self, bucket: Option<ConsecutiveBucket>) -> u64 {
-        match bucket {
-            Some(ConsecutiveBucket::FiveXx) => self.five_xx_gen,
-            Some(ConsecutiveBucket::Gateway) => self.gateway_gen,
-            Some(ConsecutiveBucket::LocalOrigin) => self.local_origin_gen,
-            None => self.windowed_gen,
         }
     }
 
@@ -406,12 +397,11 @@ impl TargetPassiveState {
 struct PendingPassivePublication {
     bucket: Option<ConsecutiveBucket>,
     recovery_epoch: u64,
-    bucket_gen: u64,
     observed: u32,
 }
 
 struct ExternalFailureOutcome {
-    five_xx_incremented: bool,
+    any_consecutive_incremented: bool,
     five_xx_pub: Option<PendingPassivePublication>,
     gateway_pub: Option<PendingPassivePublication>,
 }
@@ -428,14 +418,17 @@ struct TargetHealth {
     /// Lock-free mirror of `passive.recovery_epoch`, updated with `Release`
     /// inside `passive` before releasing the lock.
     recovery_epoch_atomic: AtomicU64,
-    /// Fast-path flag indicating whether any passive streak or windowed
-    /// failure counter is non-zero. When `false` and `unhealthy` is empty, a
-    /// healthy response skips locking `passive` completely.
+    /// Fast-path flag indicating whether any passive streak, windowed
+    /// failure counter, or earned ejection is active on THIS target. When
+    /// `false` and this target is not in `unhealthy`, a healthy response skips
+    /// locking `passive` completely even when another target in the same proxy
+    /// is ejected.
     has_passive_activity: AtomicBool,
     /// Target-wide passive streaks, recovery epoch, and windowed failure ring.
-    /// Lock ordering invariant: whenever both `ProxyHealthState.unhealthy`
-    /// shard lock and `TargetHealth.passive` are needed, ALWAYS acquire the
-    /// `unhealthy` shard lock FIRST and `passive` SECOND.
+    /// Lock ordering invariant: whenever a DashMap shard lock (`unhealthy` or
+    /// `states`) and `TargetHealth.passive` are both needed, ALWAYS acquire
+    /// the DashMap shard lock FIRST and `passive` SECOND, and never hold two
+    /// DashMap shard locks simultaneously.
     passive: Mutex<TargetPassiveState>,
 }
 
@@ -468,8 +461,9 @@ impl TargetHealth {
 
     #[inline]
     fn sync_activity_flag(&self, guard: &TargetPassiveState) {
-        let active =
-            guard.has_any_streak() || self.consecutive_failures.load(Ordering::Relaxed) > 0;
+        let active = guard.has_any_streak()
+            || guard.ejection_earned
+            || self.consecutive_failures.load(Ordering::Relaxed) > 0;
         self.has_passive_activity.store(active, Ordering::Release);
     }
 
@@ -477,16 +471,22 @@ impl TargetHealth {
     /// gateway streaks untouched.
     fn record_local_origin_failure(&self, threshold: u32) -> Option<PendingPassivePublication> {
         let mut guard = self.lock_passive();
+        if guard.retired {
+            return None;
+        }
         let new_streak = guard
             .local_origin_streak
             .saturating_add(1)
             .min(CONSECUTIVE_STREAK_MAX);
         guard.local_origin_streak = new_streak;
+        let earned = new_streak >= threshold;
+        if earned {
+            guard.ejection_earned = true;
+        }
         self.has_passive_activity.store(true, Ordering::Release);
-        (new_streak >= threshold).then_some(PendingPassivePublication {
+        earned.then_some(PendingPassivePublication {
             bucket: Some(ConsecutiveBucket::LocalOrigin),
             recovery_epoch: guard.recovery_epoch,
-            bucket_gen: guard.local_origin_gen,
             observed: new_streak,
         })
     }
@@ -506,16 +506,20 @@ impl TargetHealth {
         window_start: u64,
     ) -> ExternalFailureOutcome {
         let mut guard = self.lock_passive();
+        if guard.retired {
+            return ExternalFailureOutcome {
+                any_consecutive_incremented: false,
+                five_xx_pub: None,
+                gateway_pub: None,
+            };
+        }
 
         // Any external response (or non-split failure after split mode was
         // disabled) breaks any live local-origin streak without advancing
-        // `recovery_epoch`.
-        if guard.local_origin_streak > 0 {
-            guard.local_origin_streak = 0;
-            guard.local_origin_gen = next_generation(guard.local_origin_gen);
-        }
+        // `recovery_epoch` or cancelling an already-earned ejection.
+        guard.local_origin_streak = 0;
 
-        let mut five_xx_incremented = false;
+        let mut any_consecutive_incremented = false;
         let mut five_xx_pub = None;
         if is_5xx_failure {
             if consecutive_5xx_enabled {
@@ -524,12 +528,12 @@ impl TargetHealth {
                     .saturating_add(1)
                     .min(CONSECUTIVE_STREAK_MAX);
                 guard.five_xx_streak = new_streak;
-                five_xx_incremented = true;
+                any_consecutive_incremented = true;
                 if new_streak >= unhealthy_threshold {
+                    guard.ejection_earned = true;
                     five_xx_pub = Some(PendingPassivePublication {
                         bucket: Some(ConsecutiveBucket::FiveXx),
                         recovery_epoch: guard.recovery_epoch,
-                        bucket_gen: guard.five_xx_gen,
                         observed: new_streak,
                     });
                 }
@@ -538,19 +542,18 @@ impl TargetHealth {
                 let failures_observed =
                     guard.recent_failures.record(now_tick_ms, window_start) as u32;
                 if failures_observed >= unhealthy_threshold {
+                    guard.ejection_earned = true;
                     five_xx_pub = Some(PendingPassivePublication {
                         bucket: None,
                         recovery_epoch: guard.recovery_epoch,
-                        bucket_gen: guard.windowed_gen,
                         observed: failures_observed,
                     });
                 }
             }
-        } else if guard.five_xx_streak > 0 {
+        } else {
             // A gateway-only failure outside custom `unhealthy_status_codes`
             // breaks the 5xx streak without advancing `recovery_epoch`.
             guard.five_xx_streak = 0;
-            guard.five_xx_gen = next_generation(guard.five_xx_gen);
         }
 
         let mut gateway_pub = None;
@@ -561,43 +564,58 @@ impl TargetHealth {
                     .saturating_add(1)
                     .min(CONSECUTIVE_STREAK_MAX);
                 guard.gateway_streak = new_streak;
+                any_consecutive_incremented = true;
                 if new_streak >= gw_threshold {
+                    guard.ejection_earned = true;
                     gateway_pub = Some(PendingPassivePublication {
                         bucket: Some(ConsecutiveBucket::Gateway),
                         recovery_epoch: guard.recovery_epoch,
-                        bucket_gen: guard.gateway_gen,
                         observed: new_streak,
                     });
                 }
             }
-        } else if guard.gateway_streak > 0 {
+        } else {
             // Non-gateway 5xx (e.g. HTTP 500) or disabled gateway detector
             // breaks the gateway streak without advancing `recovery_epoch`.
             guard.gateway_streak = 0;
-            guard.gateway_gen = next_generation(guard.gateway_gen);
         }
 
         self.sync_activity_flag(&guard);
         ExternalFailureOutcome {
-            five_xx_incremented,
+            any_consecutive_incremented,
             five_xx_pub,
             gateway_pub,
         }
     }
 
+    /// Clear stale consecutive streaks on an already-allocated target when a
+    /// reload disables all passive detectors and a matching failure arrives,
+    /// without touching `recovery_epoch` or `ejection_earned`.
+    fn reset_stale_disabled_streaks(&self, clear_external: bool, clear_local: bool) {
+        let mut guard = self.lock_passive();
+        if clear_external {
+            guard.five_xx_streak = 0;
+            guard.gateway_streak = 0;
+        }
+        if clear_local {
+            guard.local_origin_streak = 0;
+        }
+        self.sync_activity_flag(&guard);
+    }
+
     /// Atomically zero all consecutive streaks, reset the windowed counter,
-    /// advance all bucket invalidation generations, and advance
-    /// `recovery_epoch`. Returns the retired `recovery_epoch` whose ejections
-    /// this full success is authorized to remove.
-    fn record_full_success(&self) -> u64 {
+    /// clear the windowed failure ring if an ejection was earned or live, and
+    /// advance `recovery_epoch`. Returns the retired `recovery_epoch` whose
+    /// ejections this full success is authorized to remove.
+    fn record_full_success(&self, has_live_ejection: bool) -> u64 {
         let mut guard = self.lock_passive();
         guard.five_xx_streak = 0;
         guard.gateway_streak = 0;
         guard.local_origin_streak = 0;
-        guard.five_xx_gen = next_generation(guard.five_xx_gen);
-        guard.gateway_gen = next_generation(guard.gateway_gen);
-        guard.local_origin_gen = next_generation(guard.local_origin_gen);
-        guard.windowed_gen = next_generation(guard.windowed_gen);
+        if guard.ejection_earned || has_live_ejection {
+            guard.recent_failures.clear();
+            guard.ejection_earned = false;
+        }
         let retired_epoch = guard.recovery_epoch;
         guard.recovery_epoch = next_generation(retired_epoch);
         self.recovery_epoch_atomic
@@ -609,17 +627,31 @@ impl TargetHealth {
         retired_epoch
     }
 
-    /// Verify under the `unhealthy` shard lock that both the target-wide
-    /// `recovery_epoch` and the triggering bucket's streak generation are
-    /// still live.
-    fn is_publication_live(
-        &self,
-        recovery_epoch: u64,
-        bucket: Option<ConsecutiveBucket>,
-        bucket_gen: u64,
-    ) -> bool {
+    /// Verify under the `unhealthy` shard lock that this target instance has
+    /// not been pruned/retired and its target-wide `recovery_epoch` is still
+    /// live. Partial streak resets never advance `recovery_epoch`, so an
+    /// already-earned ejection cannot be suppressed by an intervening failure.
+    fn is_publication_live(&self, recovery_epoch: u64) -> bool {
         let guard = self.lock_passive();
-        guard.recovery_epoch == recovery_epoch && guard.bucket_gen(bucket) == bucket_gen
+        !guard.retired && guard.recovery_epoch == recovery_epoch
+    }
+
+    /// Mark this target instance retired during stale-target pruning so a
+    /// delayed in-flight failure that captured its `Arc<TargetHealth>` cannot
+    /// publish an orphaned ejection after removal/re-addition.
+    fn retire(&self) {
+        let mut guard = self.lock_passive();
+        guard.retired = true;
+        guard.ejection_earned = false;
+        guard.five_xx_streak = 0;
+        guard.gateway_streak = 0;
+        guard.local_origin_streak = 0;
+        guard.recent_failures.clear();
+        guard.recovery_epoch = next_generation(guard.recovery_epoch);
+        self.recovery_epoch_atomic
+            .store(guard.recovery_epoch, Ordering::Release);
+        self.consecutive_failures.store(0, Ordering::Release);
+        self.has_passive_activity.store(false, Ordering::Release);
     }
 
     /// Timer recovery (called under the `unhealthy` shard lock before removing
@@ -636,10 +668,7 @@ impl TargetHealth {
         guard.five_xx_streak = 0;
         guard.gateway_streak = 0;
         guard.local_origin_streak = 0;
-        guard.five_xx_gen = next_generation(guard.five_xx_gen);
-        guard.gateway_gen = next_generation(guard.gateway_gen);
-        guard.local_origin_gen = next_generation(guard.local_origin_gen);
-        guard.windowed_gen = next_generation(guard.windowed_gen);
+        guard.ejection_earned = false;
         guard.recent_failures.clear();
         guard.recovery_epoch = next_generation(guard.recovery_epoch);
         self.recovery_epoch_atomic
@@ -1358,11 +1387,7 @@ fn try_publish_passive_ejection(
                     Some(_) => {}
                 }
             }
-            state.is_publication_live(
-                pub_info.recovery_epoch,
-                pub_info.bucket,
-                pub_info.bucket_gen,
-            )
+            state.is_publication_live(pub_info.recovery_epoch)
         })
 }
 
@@ -2506,6 +2531,21 @@ impl HealthChecker {
         // touching external streaks.
         if config.split_external_local_origin_errors && connection_error {
             let Some(local_threshold) = consecutive_local_threshold else {
+                // Keep allocation-free when no target state exists, while
+                // retiring any stale pre-reload local-origin streak on an
+                // already-allocated target.
+                if let Some(proxy_state) = self.passive_state(namespace, proxy_id) {
+                    HP_KEY_BUF.with(|cell| {
+                        let mut buf = cell.borrow_mut();
+                        buf.clear();
+                        write_target_host_port_key(&mut buf, target);
+                        if let Some(state) = proxy_state.states.get(buf.as_str())
+                            && state.has_passive_activity()
+                        {
+                            state.reset_stale_disabled_streaks(false, true);
+                        }
+                    });
+                }
                 return;
             };
             let proxy_state = self.get_proxy_state(namespace, proxy_id);
@@ -2595,11 +2635,25 @@ impl HealthChecker {
         // When the 5xx detector is explicitly disabled (`consecutive5xxErrors: 0`)
         // and no gateway-error or split local-origin detector is enabled, fail
         // closed for matching 5xx/connection failures without allocating state.
+        // If target state already exists from before a reload, retire stale
+        // gateway / local-origin streaks without touching any live ejection.
         if config.consecutive_5xx_ejection_disabled
             && consecutive_gw_threshold.is_none()
             && consecutive_local_threshold.is_none()
             && matches_5xx_status
         {
+            if let Some(proxy_state) = self.passive_state(namespace, proxy_id) {
+                HP_KEY_BUF.with(|cell| {
+                    let mut buf = cell.borrow_mut();
+                    buf.clear();
+                    write_target_host_port_key(&mut buf, target);
+                    if let Some(state) = proxy_state.states.get(buf.as_str())
+                        && state.has_passive_activity()
+                    {
+                        state.reset_stale_disabled_streaks(true, true);
+                    }
+                });
+            }
             return;
         }
 
@@ -2651,7 +2705,7 @@ impl HealthChecker {
                     window_start,
                 );
 
-                if outcome.five_xx_incremented
+                if outcome.any_consecutive_incremented
                     && let Some(hook) = hooks.after_failure_count.as_mut()
                 {
                     // Release the thread-local key buffer so a test hook that
@@ -2763,17 +2817,20 @@ impl HealthChecker {
                 }
             } else {
                 // Full success (neither connection error nor any active failure
-                // category). Fast path: when no passive streak/counter is
-                // active and this proxy has no unhealthy targets, return in two
-                // atomic loads with zero locks and zero writes.
+                // category). Per-target fast path: skip locking `passive` when
+                // THIS target has no passive activity and is not in
+                // `unhealthy`, so one ejected endpoint in a proxy never adds
+                // mutex contention to healthy sibling endpoints.
+                let this_target_unhealthy = !proxy_state.unhealthy.is_empty()
+                    && proxy_state.unhealthy.contains_key(buf.as_str());
                 if hooks.after_success_reset.is_none()
                     && !state.has_passive_activity()
-                    && proxy_state.unhealthy.is_empty()
+                    && !this_target_unhealthy
                 {
                     return;
                 }
 
-                let retired_epoch = state.record_full_success();
+                let retired_epoch = state.record_full_success(this_target_unhealthy);
                 if let Some(hook) = hooks.after_success_reset.as_mut() {
                     drop(buf);
                     hook();
@@ -2782,7 +2839,7 @@ impl HealthChecker {
                     write_target_host_port_key(&mut buf, target);
                 }
 
-                if proxy_state.unhealthy.contains_key(buf.as_str()) {
+                if this_target_unhealthy || proxy_state.unhealthy.contains_key(buf.as_str()) {
                     let removed = proxy_state.unhealthy.remove_if(buf.as_str(), |_, current| {
                         match current.consecutive_generation {
                             None => true,
@@ -2795,7 +2852,6 @@ impl HealthChecker {
                             buf.as_str(),
                             proxy_id
                         );
-                        state.lock_passive().recent_failures.clear();
                         self.reset_latency_after_passive_recovery(
                             namespace,
                             &ejection.upstream_id,
@@ -2875,11 +2931,20 @@ impl HealthChecker {
         };
         let current_keys: std::collections::HashSet<String> =
             current_targets.iter().map(target_host_port_key).collect();
+        // Retire removed `TargetHealth` instances BEFORE pruning `unhealthy`:
+        // any delayed in-flight failure holding an old `Arc<TargetHealth>`
+        // either already inserted (and is pruned below) or observes
+        // `retired == true` under the `unhealthy` shard lock and aborts.
+        proxy_state.states.retain(|key, state| {
+            if current_keys.contains(key) {
+                true
+            } else {
+                state.retire();
+                false
+            }
+        });
         proxy_state
             .unhealthy
-            .retain(|key, _| current_keys.contains(key));
-        proxy_state
-            .states
             .retain(|key, _| current_keys.contains(key));
     }
 
