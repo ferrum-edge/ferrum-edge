@@ -118,6 +118,13 @@ fn write_frontend_certs(scratch: &std::path::Path) -> (String, String) {
 }
 
 async fn spawn_h3_gateway(config: Value) -> (GatewayHarness, u16, tempfile::TempDir) {
+    spawn_h3_gateway_with_env(config, &[]).await
+}
+
+async fn spawn_h3_gateway_with_env(
+    config: Value,
+    extra_env: &[(&str, &str)],
+) -> (GatewayHarness, u16, tempfile::TempDir) {
     let yaml = serde_yaml::to_string(&config).expect("serialize H3 gRPC-Web config");
     let mut last_error = String::new();
     for _ in 0..5 {
@@ -126,7 +133,7 @@ async fn spawn_h3_gateway(config: Value) -> (GatewayHarness, u16, tempfile::Temp
 
         let scratch = tempfile::tempdir().expect("gateway scratch dir");
         let (cert_path, key_path) = write_frontend_certs(scratch.path());
-        match GatewayHarness::builder()
+        let mut builder = GatewayHarness::builder()
             .file_config(yaml.clone())
             .log_level("warn")
             .capture_output()
@@ -136,10 +143,11 @@ async fn spawn_h3_gateway(config: Value) -> (GatewayHarness, u16, tempfile::Temp
             .env("FERRUM_FRONTEND_TLS_CERT_PATH", cert_path)
             .env("FERRUM_FRONTEND_TLS_KEY_PATH", key_path)
             .env("FERRUM_TLS_NO_VERIFY", "true")
-            .env("FERRUM_POOL_WARMUP_ENABLED", "false")
-            .spawn()
-            .await
-        {
+            .env("FERRUM_POOL_WARMUP_ENABLED", "false");
+        for (key, value) in extra_env {
+            builder = builder.env(*key, *value);
+        }
+        match builder.spawn().await {
             Ok(harness) => return (harness, https_port, scratch),
             Err(error) => last_error = error.to_string(),
         }
@@ -1992,4 +2000,181 @@ async fn h3_grpc_web_passthrough_uploads_count_decoded_request_messages() {
         );
     }
     drop(backends);
+}
+
+/// On-the-wire proof that all three HTTP/3 plain-bridge request-side upload
+/// terminals run reject-path `after_proxy` decorators (CORS) for gRPC-Web
+/// clients while leaving plain HTTP clients undecorated:
+///
+/// 1. `413` oversized declared `Content-Length` on a streaming dispatch
+/// 1. `413` oversized declared `Content-Length` on a streaming dispatch
+///    (`grpc-status: 8` `RESOURCE_EXHAUSTED` + `Access-Control-Allow-Origin`).
+/// 2. `413` mid-body streaming upload overflow (`grpc-status: 8` + CORS).
+/// 3. Plain (non-gRPC-Web) client keeps the undecorated HTTP `413` response.
+///
+/// The third site (the force-buffered mesh upload `408` read timeout) only
+/// executes on mesh-tagged targets that file-mode config rejects; it is
+/// covered by `h3_plain_bridge_request_side_413_and_408_terminals_use_decorated_writer`
+/// and `grpc_web_request_side_408_and_413_terminals_decorate_and_strip_spoofed_token`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind streaming sink backend");
+    let backend_port = listener.local_addr().expect("backend addr").port();
+    let backend_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                // Drain incoming request bytes without replying so a mid-body
+                // streaming overflow triggers the gateway's 413 terminal rather
+                // than an early backend response.
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let config = json!({
+        "version": "1",
+        "upstreams": [],
+        "proxies": [
+            {
+                "id": "h3-grpc-web-stream-limit",
+                "listen_path": "/stream-limit",
+                "backend_scheme": "http",
+                "backend_host": "127.0.0.1",
+                "backend_port": backend_port,
+                "strip_listen_path": true,
+                "backend_connect_timeout_ms": 2000,
+                "backend_read_timeout_ms": 5000,
+                "backend_write_timeout_ms": 5000,
+                "plugins": []
+            }
+        ],
+        "consumers": [],
+        "plugin_configs": [
+            {
+                "id": "grpc-web-cors",
+                "plugin_name": "cors",
+                "scope": "global",
+                "enabled": true,
+                "config": {
+                    "allowed_origins": ["https://app.example"],
+                    "allowed_methods": ["POST", "OPTIONS"],
+                    "allowed_headers": ["content-type", "x-grpc-web"],
+                    "exposed_headers": ["grpc-status", "grpc-message"]
+                }
+            }
+        ]
+    });
+
+    let (_gateway, https_port, _scratch) =
+        spawn_h3_gateway_with_env(config, &[("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", "1024")]).await;
+    let client = Http3Client::insecure().expect("H3 client");
+
+    let read_stream_response = |mut stream: crate::scaffolding::clients::Http3GrpcStream| async move {
+        let (status, headers) =
+            tokio::time::timeout(Duration::from_secs(10), stream.recv_response())
+                .await
+                .expect("response headers timeout")
+                .expect("response headers");
+        let mut body = Vec::new();
+        while let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_secs(5), stream.recv_data())
+            .await
+            .expect("body chunk timeout")
+        {
+            body.extend_from_slice(&chunk);
+        }
+        Http3Response {
+            status,
+            headers,
+            body_bytes: Bytes::from(body),
+            trailers: None,
+            body_error: None,
+        }
+    };
+
+    // 1. Oversized declared Content-Length on streaming dispatch (413 -> gRPC 8 + CORS).
+    {
+        let mut stream = client
+            .open_request_stream_with_content_type(
+                &format!("https://127.0.0.1:{https_port}/stream-limit/echo.Echo/Upload"),
+                "application/grpc-web+proto",
+                &[
+                    ("origin", "https://app.example"),
+                    ("content-length", "4096"),
+                ],
+            )
+            .await
+            .expect("open declared-CL gRPC-Web stream");
+        let _ = stream.send_raw_data(Bytes::from(vec![0u8; 32])).await;
+        let response = read_stream_response(stream).await;
+        assert_grpc_web_error(&response, "8", "application/grpc-web+proto");
+        assert_eq!(
+            response
+                .headers
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example"),
+            "oversized declared Content-Length 413 must carry gateway CORS headers for gRPC-Web"
+        );
+    }
+
+    // 2. Streaming upload that overflows mid-body without Content-Length (413 -> gRPC 8 + CORS).
+    {
+        let mut stream = client
+            .open_request_stream_with_content_type(
+                &format!("https://127.0.0.1:{https_port}/stream-limit/echo.Echo/Upload"),
+                "application/grpc-web+proto",
+                &[("origin", "https://app.example")],
+            )
+            .await
+            .expect("open streaming-overflow gRPC-Web stream");
+        stream
+            .send_raw_data(Bytes::from(vec![b'a'; 256]))
+            .await
+            .expect("first chunk within limit");
+        let _ = stream.send_raw_data(Bytes::from(vec![b'b'; 2048])).await;
+        let response = read_stream_response(stream).await;
+        assert_grpc_web_error(&response, "8", "application/grpc-web+proto");
+        assert_eq!(
+            response
+                .headers
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example"),
+            "mid-body streaming overflow 413 must carry gateway CORS headers for gRPC-Web"
+        );
+    }
+
+    // 3. Plain (non-gRPC-Web) client keeps the undecorated HTTP 413 response.
+    {
+        let mut stream = client
+            .open_request_stream_with_content_type(
+                &format!("https://127.0.0.1:{https_port}/stream-limit/upload"),
+                "application/octet-stream",
+                &[
+                    ("origin", "https://app.example"),
+                    ("content-length", "4096"),
+                ],
+            )
+            .await
+            .expect("open plain oversized stream");
+        let _ = stream.send_raw_data(Bytes::from(vec![0u8; 32])).await;
+        let response = read_stream_response(stream).await;
+        assert_eq!(response.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            !response.headers.contains_key("access-control-allow-origin"),
+            "plain HTTP clients keep the undecorated gateway error terminal"
+        );
+    }
+
+    backend_task.abort();
 }

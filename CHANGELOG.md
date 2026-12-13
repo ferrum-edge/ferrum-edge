@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
+  The HTTP/3 cross-protocol plain bridge's three remaining direct request-side
+  error terminals — `413` for an oversized declared `Content-Length` on a
+  streaming dispatch, `413` for a streaming upload that overflows mid-body, and
+  `408` for an upload read timeout — now route through
+  `boxed_write_plain_gateway_error_terminal`, running reject-path `after_proxy`
+  decorators (such as CORS headers) for gRPC-Web clients and running
+  `response_committed` observers (releasing pre-wire `request_deduplication`
+  in-flight ownership on the two pre-wire refusals).
+
 ## [1.1.1] - 2026-12-12
 
 1.1.1 is a patch release of Ferrum Edge on the 1.1 line. It updates

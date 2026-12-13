@@ -3861,12 +3861,20 @@ where
             }
             Err(super::server::H3RequestBodyReadError::TimedOut) => {
                 cb_probe.release_neutral();
-                return write_plain_gateway_error(
+                // No backend I/O happened, so committed observers release any
+                // pre-wire request ownership (e.g. `request_deduplication`).
+                ctx.metadata.insert(
+                    crate::plugins::RELEASE_INFLIGHT_ON_COMMIT_METADATA_KEY.to_string(),
+                    "true".to_string(),
+                );
+                return boxed_write_plain_gateway_error_terminal(
                     stream,
+                    plugins,
                     ctx,
                     StatusCode::REQUEST_TIMEOUT,
-                    r#"{"error":"Request timeout"}"#,
-                    None,
+                    Bytes::from_static(br#"{"error":"Request timeout"}"#),
+                    false,
+                    true,
                     backend_start,
                     0,
                 )
@@ -5217,12 +5225,20 @@ where
                     effective_max_request_body_size_bytes,
                 ) {
                     cb_probe.release_neutral();
-                    return write_plain_gateway_error(
+                    // No backend I/O happened, so committed observers release any
+                    // pre-wire request ownership (e.g. `request_deduplication`).
+                    ctx.metadata.insert(
+                        crate::plugins::RELEASE_INFLIGHT_ON_COMMIT_METADATA_KEY.to_string(),
+                        "true".to_string(),
+                    );
+                    return boxed_write_plain_gateway_error_terminal(
                         stream,
+                        plugins,
                         ctx,
                         StatusCode::PAYLOAD_TOO_LARGE,
-                        r#"{"error":"Request body exceeds maximum size"}"#,
-                        None,
+                        Bytes::from_static(br#"{"error":"Request body exceeds maximum size"}"#),
+                        false,
+                        true,
                         backend_start,
                         0,
                     )
@@ -6219,7 +6235,8 @@ where
                         .await;
                     }
                     // The backend's result is discarded with the upload.
-                    PlainAttemptEnd::UploadTooLarge(_discarded) => {
+                    PlainAttemptEnd::UploadTooLarge(discarded) => {
+                        drop(discarded);
                         record_cross_protocol_backend_admission_outcome(
                             &mut backend_admission_permits,
                             413,
@@ -6241,12 +6258,14 @@ where
                             false,
                             backend_start.elapsed(),
                         );
-                        return write_plain_gateway_error(
+                        return boxed_write_plain_gateway_error_terminal(
                             stream,
+                            plugins,
                             ctx,
                             StatusCode::PAYLOAD_TOO_LARGE,
-                            r#"{"error":"Request body exceeds maximum size"}"#,
-                            None,
+                            Bytes::from_static(br#"{"error":"Request body exceeds maximum size"}"#),
+                            false,
+                            true,
                             backend_start,
                             bytes_sent,
                         )
@@ -13226,15 +13245,52 @@ where
     .await
 }
 
+/// Boxed trampoline for [`write_plain_gateway_error_terminal`] so cold
+/// request-side terminal arms in `dispatch_plain` do not widen its poll frame.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn boxed_write_plain_gateway_error_terminal<'a, S>(
+    stream: &'a mut RequestStream<S, Bytes>,
+    plugins: &'a [Arc<dyn Plugin>],
+    ctx: &'a mut RequestContext,
+    status: StatusCode,
+    body: Bytes,
+    connection_error: bool,
+    run_committed_observers: bool,
+    backend_start: Instant,
+    bytes_sent: u64,
+) -> BoxedPlainDispatchFuture<'a>
+where
+    S: RecvStream + SendStream<Bytes> + Send + 'a,
+{
+    Box::pin(async move {
+        write_plain_gateway_error_terminal(
+            stream,
+            plugins,
+            ctx,
+            status,
+            body,
+            connection_error,
+            run_committed_observers,
+            backend_start,
+            bytes_sent,
+        )
+        .await
+    })
+}
+
 /// A gateway-generated error terminal the plain bridge writes before
 /// `after_proxy` ran (#5747): a classified backend dispatch failure (backend
-/// unavailable, a backend timeout), the route's own deadline, or an oversized
-/// response. For a gRPC-Web client it is a final reject that the reject-path
-/// `after_proxy` decorators run over in the bounded charged-terminal mode, as
-/// over proxy core's native gRPC-Web terminals: a browser client needs the
-/// CORS headers to read its gRPC status, no replacer may rewrite the terminal,
-/// and a hook still pending after its one poll detaches alone under the
-/// credential's lifetime. Every other client keeps the undecorated terminal.
+/// unavailable, a backend timeout), the route's own deadline, an oversized
+/// response, or a request-side upload terminal (`413` oversized declared
+/// `Content-Length`, `413` mid-body streaming upload overflow, `408` upload
+/// read timeout). For a gRPC-Web client it is a final reject that the
+/// reject-path `after_proxy` decorators run over in the bounded
+/// charged-terminal mode, as over proxy core's native gRPC-Web terminals: a
+/// browser client needs the CORS headers to read its gRPC status, no replacer
+/// may rewrite the terminal, and a hook still pending after its one poll
+/// detaches alone under the credential's lifetime. Every other client keeps the
+/// undecorated terminal.
 ///
 /// An elapsed credential makes the hooks select the authorization terminal in
 /// place of the gateway's own. That terminal is written as every other
@@ -17276,6 +17332,149 @@ mod tests {
                 !outcome.body_completed,
                 "the withheld terminal must be reset, not completed"
             );
+        }
+
+        /// Request-side `408` upload timeout and `413` upload oversize
+        /// terminals written through `boxed_write_plain_gateway_error_terminal`
+        /// run reject-path `after_proxy` decorators (emitting CORS headers),
+        /// strip any spoofed `X-Gateway-Error` without synthesizing a 5xx
+        /// token, map to gRPC `DEADLINE_EXCEEDED` (4) and `RESOURCE_EXHAUSTED`
+        /// (8), and run committed observers.
+        #[tokio::test]
+        async fn grpc_web_request_side_408_and_413_terminals_decorate_and_strip_spoofed_token() {
+            struct CorsAndCommittedProbe {
+                committed_saw_release_flag: Arc<AtomicBool>,
+                committed_ran: Arc<AtomicBool>,
+            }
+
+            #[async_trait]
+            impl Plugin for CorsAndCommittedProbe {
+                fn name(&self) -> &str {
+                    "cors_and_committed_probe"
+                }
+
+                fn applies_after_proxy_on_reject(&self) -> bool {
+                    true
+                }
+
+                fn requires_response_committed_hook(&self) -> bool {
+                    true
+                }
+
+                async fn after_proxy(
+                    &self,
+                    _ctx: &mut RequestContext,
+                    _response_status: u16,
+                    response_headers: &mut HashMap<String, String>,
+                ) -> PluginResult {
+                    response_headers.insert(
+                        "access-control-allow-origin".to_string(),
+                        "https://app.example".to_string(),
+                    );
+                    response_headers.insert("x-gateway-error".to_string(), "spoofed".to_string());
+                    PluginResult::Continue
+                }
+
+                async fn on_response_committed(
+                    &self,
+                    ctx: &mut RequestContext,
+                    _response_status: u16,
+                    _response_headers: &HashMap<String, String>,
+                    _body: &[u8],
+                ) {
+                    self.committed_ran.store(true, Ordering::Release);
+                    if ctx
+                        .metadata
+                        .contains_key(crate::plugins::RELEASE_INFLIGHT_ON_COMMIT_METADATA_KEY)
+                    {
+                        self.committed_saw_release_flag
+                            .store(true, Ordering::Release);
+                    }
+                }
+            }
+
+            for (status, body, expected_grpc_status, pre_wire) in [
+                (
+                    StatusCode::REQUEST_TIMEOUT,
+                    Bytes::from_static(br#"{"error":"Request timeout"}"#),
+                    "grpc-status: 4",
+                    true,
+                ),
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Bytes::from_static(br#"{"error":"Request body exceeds maximum size"}"#),
+                    "grpc-status: 8",
+                    false,
+                ),
+            ] {
+                let committed_ran = Arc::new(AtomicBool::new(false));
+                let committed_saw_release_flag = Arc::new(AtomicBool::new(false));
+                let plugins: Vec<Arc<dyn Plugin>> = vec![Arc::new(CorsAndCommittedProbe {
+                    committed_saw_release_flag: Arc::clone(&committed_saw_release_flag),
+                    committed_ran: Arc::clone(&committed_ran),
+                })];
+                let mut ctx = RequestContext::new(
+                    "127.0.0.1".to_string(),
+                    "POST".to_string(),
+                    "/echo.Echo/Upload".to_string(),
+                );
+                crate::plugins::grpc_web::retain_negotiated_response_content_type(
+                    &mut ctx,
+                    "application/grpc-web+proto",
+                );
+                if pre_wire {
+                    ctx.metadata.insert(
+                        crate::plugins::RELEASE_INFLIGHT_ON_COMMIT_METADATA_KEY.to_string(),
+                        "true".to_string(),
+                    );
+                }
+                let mut exchange = h3_exchange("application/grpc-web+proto").await;
+
+                let outcome =
+                    crate::http3::cross_protocol::boxed_write_plain_gateway_error_terminal(
+                        &mut exchange.server_stream,
+                        &plugins,
+                        &mut ctx,
+                        status,
+                        body,
+                        false,
+                        true,
+                        Instant::now(),
+                        0,
+                    )
+                    .await
+                    .expect("terminal write succeeds");
+                let (response, wire_body) = read_response(&mut exchange.client_stream).await;
+
+                assert_eq!(outcome.response_status, StatusCode::OK.as_u16());
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    response
+                        .headers()
+                        .get("access-control-allow-origin")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("https://app.example"),
+                    "{status} gRPC-Web terminal must carry CORS decoration"
+                );
+                assert!(
+                    gateway_tokens(&response).is_empty(),
+                    "{status} must strip spoofed X-Gateway-Error and emit no 5xx token"
+                );
+                assert!(
+                    committed_ran.load(Ordering::Acquire),
+                    "{status} must run committed observers"
+                );
+                assert_eq!(
+                    committed_saw_release_flag.load(Ordering::Acquire),
+                    pre_wire,
+                    "{status} pre-wire release flag propagation mismatch"
+                );
+                let wire_body = String::from_utf8_lossy(&wire_body);
+                assert!(
+                    wire_body.contains(expected_grpc_status),
+                    "{status} must encode {expected_grpc_status} in trailer frame: {wire_body:?}"
+                );
+            }
         }
 
         /// A plain client's pool-failure terminal is the fixed `502` with the
