@@ -337,10 +337,7 @@ pub(crate) fn validate_permessage_deflate_answer_against_offers(
         // `client_max_window_bits` with any valid 8..=15 value whenever the
         // client offered the parameter; a client-supplied value is only a hint,
         // so a larger answer value is valid.
-        if answer.client_max_window_bits.is_some() && offer.client_max_window_bits.is_none() {
-            return false;
-        }
-        true
+        !(answer.client_max_window_bits.is_some() && offer.client_max_window_bits.is_none())
     });
     if !matches_any_offer {
         return Err("permessage-deflate answer incompatible with outbound offer");
