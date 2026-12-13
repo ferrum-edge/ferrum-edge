@@ -1,4 +1,4 @@
-//! The daily `performance-regression.yml` overhead gate starts a file-mode
+//! The scheduled `performance-regression.yml` overhead gate starts a file-mode
 //! gateway from `tests/fixtures/performance_regression_gateway.yaml` and drives
 //! `/health` and `/api/users` through it against `backend_server` on
 //! 127.0.0.1:3001.

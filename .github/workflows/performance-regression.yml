@@ -1,16 +1,17 @@
 name: Performance Regression
 
-# Out-of-band performance regression check. It runs once a day against the
-# tip of `main` (plus manual dispatch) instead of on every pull request and
+# Out-of-band performance regression check. It runs twice a week (Monday and
+# Thursday) against the tip of `main` (plus manual dispatch) instead of on every pull request and
 # every merge, so the ci-release build, the self-relative overhead benchmark,
 # and the Criterion microbenchmarks never sit on the PR or main critical path.
-# A regression turns this scheduled run red; the daily cadence bounds how far
+# A regression turns this scheduled run red; the twice-weekly cadence bounds how far
 # `main` can drift before it is noticed. `performance-regression` remains the
 # job id so the static contract verifiers keep binding to it by name.
 on:
   schedule:
-    # 06:17 UTC daily; the offset avoids the top-of-hour GitHub scheduler surge.
-    - cron: '17 6 * * *'
+    # 06:17 UTC Monday and Thursday; the offset avoids the top-of-hour GitHub
+    # scheduler surge.
+    - cron: '17 6 * * 1,4'
   workflow_dispatch:
 
 permissions:

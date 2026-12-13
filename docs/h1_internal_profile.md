@@ -141,7 +141,8 @@ coalescer and mixed-wire counters must not be relabeled H1 under mixed traffic.
 ## Hosted checks and manual dispatch
 
 `.github/workflows/h1-internal-profile.yml` registers a hosted lane (PRs that
-edit the H1 profiler itself, a daily run on the `main` tip, and
+edit the H1 profiler itself, a twice-weekly run (Monday, Thursday) on the
+`main` tip, and
 manual dispatch; see `docs/ci_cd.md` -> "Optional PR lanes and post-merge
 validation") for
 feature-enabled clippy/binary compilation, registered external observer tests,

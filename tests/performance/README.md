@@ -58,7 +58,7 @@ failed start cannot kill or remove an unrelated local service's resources.
 ## CI and Manual Workflows
 
 - `.github/workflows/performance-regression.yml` runs the short HTTP overhead
-  gate and selected mesh Criterion benches daily against `main` (and on demand).
+  gate and selected mesh Criterion benches twice a week against `main` (and on demand).
 - `.github/workflows/perf-benchmark.yml` runs the multi-protocol benchmark on
   demand.
 - `.github/workflows/payload-size-benchmark.yml` runs the payload-size matrix on
