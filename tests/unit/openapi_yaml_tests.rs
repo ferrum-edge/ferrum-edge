@@ -12955,7 +12955,7 @@ fn proxy_alerts_schema_matches_constructor_admission() {
     retry_inversion["delivery_retry_base_ms"] = json!(2000);
     retry_inversion["delivery_retry_max_ms"] = json!(100);
 
-    let cases: [(&str, serde_json::Value, bool, bool); 54] = [
+    let cases: [(&str, serde_json::Value, bool, bool); 56] = [
         (
             "minimal webhook",
             proxy_alerts_channel_config(webhook.clone()),
@@ -12967,6 +12967,16 @@ fn proxy_alerts_schema_matches_constructor_admission() {
             proxy_alerts_channel_config(json!({
                 "type": "webhook",
                 "url": "https://relay.example.com:000443/hooks",
+                "body_template": "{}"
+            })),
+            true,
+            true,
+        ),
+        (
+            "webhook legacy backslash URL preserved",
+            proxy_alerts_channel_config(json!({
+                "type": "webhook",
+                "url": r"https://relay.example.com\hooks/alert",
                 "body_template": "{}"
             })),
             true,
@@ -13066,6 +13076,16 @@ fn proxy_alerts_schema_matches_constructor_admission() {
                 "type": "pagerduty",
                 "routing_key": "short-key",
                 "api_url": "https://events.eu.pagerduty.com./v2/enqueue"
+            })),
+            false,
+            false,
+        ),
+        (
+            "pagerduty percent-encoded native hostname rejected by schema and constructor",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "short-key",
+                "api_url": "https://events%2Epagerduty.com/v2/enqueue"
             })),
             false,
             false,

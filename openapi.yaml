@@ -24928,27 +24928,38 @@ components:
       type: string
       minLength: 1
       format: uri
-      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\s\x00-\x1f\x7f-\x9f]+\]|[^/?#:\\\s\x00-\x1f\x7f-\x9f]+)(?::0*(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[0-9]{1,4}))?(?:[/?#][^\s\x00-\x1f\x7f-\x9f]*)?$'
+      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\s]+\]|[^/?#:\s]+)(?::[0-9]+)?(?:[/?#]\S*)?$'
       description: |
-        HTTP or HTTPS URL with a host, optional 0..=65535 port (leading zeros
-        permitted), no `user:pass@` userinfo, and no whitespace or C0/C1
-        control characters. Empty strings are rejected. `format: uri` is a
-        Draft 2020-12 annotation; this pattern enforces the lexical surface,
-        while the constructor additionally parses the URL to validate full
-        hostname and IPv6 literal syntax.
+        HTTP or HTTPS URL with a host and no `user:pass@` userinfo. Empty
+        strings are rejected. `format: uri` is a Draft 2020-12 annotation;
+        this pattern is the enforceable constructor approximation
+        (constructor also parses the URL and rejects a missing host).
+
+    ProxyAlertsNativeHttpUrl:
+      type: string
+      minLength: 1
+      format: uri
+      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]%\s\x00-\x1f\x7f-\x9f]+\]|[^/?#:\\%\s\x00-\x1f\x7f-\x9f]+)(?::0*(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[0-9]{1,4}))?(?:[/?#][^\s\x00-\x1f\x7f-\x9f]*)?$'
+      description: |
+        Strict HTTP or HTTPS URL for native channel overrides (such as
+        PagerDuty `api_url`). Requires a host without percent-encoding or
+        backslashes, optional 0..=65535 port (leading zeros permitted), no
+        `user:pass@` userinfo, and no whitespace or C0/C1 control characters.
+        `format: uri` is a Draft 2020-12 annotation; the constructor also
+        parses the URL to validate full hostname and IPv6 literal syntax.
 
     ProxyAlertsBaseHttpUrl:
       type: string
       minLength: 1
       format: uri
-      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\s\x00-\x1f\x7f-\x9f]+\]|[^/?#:\\\s\x00-\x1f\x7f-\x9f]+)(?::0*(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[0-9]{1,4}))?(?:/[^?#\s\x00-\x1f\x7f-\x9f]*)?$'
+      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]%\s\x00-\x1f\x7f-\x9f]+\]|[^/?#:\\%\s\x00-\x1f\x7f-\x9f]+)(?::0*(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[0-9]{1,4}))?(?:/[^?#\s\x00-\x1f\x7f-\x9f]*)?$'
       description: |
-        HTTP or HTTPS base URL with a host, optional 0..=65535 port (leading
-        zeros permitted), no `user:pass@` userinfo, no whitespace or C0/C1
-        control characters, and no query string or fragment. Used by native
-        channels that append API paths (such as Opsgenie `/v2/alerts`). The
-        constructor additionally parses the URL to validate full hostname and
-        IPv6 literal syntax.
+        HTTP or HTTPS base URL with a host (no percent-encoding or
+        backslashes), optional 0..=65535 port (leading zeros permitted), no
+        `user:pass@` userinfo, no whitespace or C0/C1 control characters, and
+        no query string or fragment. Used by native channels that append API
+        paths (such as Opsgenie `/v2/alerts`). The constructor additionally
+        parses the URL to validate full hostname and IPv6 literal syntax.
 
     ProxyAlertsEnvName:
       type: string
@@ -25273,7 +25284,7 @@ components:
           default: us
           description: PagerDuty service region (`us` -> `https://events.pagerduty.com/v2/enqueue`, `eu` -> `https://events.eu.pagerduty.com/v2/enqueue`). Ignored when `api_url` / `api_url_env` is set.
         api_url:
-          $ref: "#/components/schemas/ProxyAlertsHttpUrl"
+          $ref: "#/components/schemas/ProxyAlertsNativeHttpUrl"
           description: Optional custom Events API v2 enqueue endpoint URL (overrides `region`).
         api_url_env:
           $ref: "#/components/schemas/ProxyAlertsEnvName"

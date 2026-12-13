@@ -582,7 +582,7 @@ pub(super) fn validate_native_api_url(
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
-    if authority.is_empty() || authority.contains('\\') {
+    if authority.is_empty() || authority.contains('\\') || authority.contains('%') {
         return Err(format!(
             "channel {channel:?} ({kind}): `{field}` must include a valid hostname"
         ));
