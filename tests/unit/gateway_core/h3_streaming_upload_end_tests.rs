@@ -441,11 +441,17 @@ async fn the_plain_body_reports_a_write_timeout_as_a_timeout() {
 
 #[test]
 fn h3_plain_bridge_request_side_413_and_408_terminals_use_decorated_writer() {
-    let timed_out_arm = region(
+    let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+
+    let timed_out_arm = compact(region(
         CROSS_PROTOCOL,
         "Err(super::server::H3RequestBodyReadError::TimedOut) => {",
-        "\n        }",
-    );
+        "Err(super::server::H3RequestBodyReadError::",
+    ));
+    let timed_out_arm = timed_out_arm
+        .split("}else{")
+        .next()
+        .expect("bounded TimedOut arm");
     assert!(
         timed_out_arm.contains("boxed_write_plain_gateway_error_terminal(")
             && timed_out_arm.contains("StatusCode::REQUEST_TIMEOUT")
@@ -454,11 +460,11 @@ fn h3_plain_bridge_request_side_413_and_408_terminals_use_decorated_writer() {
         "408 upload read timeout must release pre-wire inflight state and route through boxed_write_plain_gateway_error_terminal"
     );
 
-    let declared_cl_arm = region(
+    let declared_cl_arm = compact(region(
         CROSS_PROTOCOL,
         "if crate::proxy::declared_request_content_length_over_limit(",
-        "\n                }",
-    );
+        "let attempt_effective_proxy =",
+    ));
     assert!(
         declared_cl_arm.contains("boxed_write_plain_gateway_error_terminal(")
             && declared_cl_arm.contains("StatusCode::PAYLOAD_TOO_LARGE")
@@ -467,17 +473,18 @@ fn h3_plain_bridge_request_side_413_and_408_terminals_use_decorated_writer() {
         "413 oversized declared Content-Length must release pre-wire inflight state and route through boxed_write_plain_gateway_error_terminal"
     );
 
-    let mid_body_arm = region(
+    let mid_body_arm = compact(region(
         CROSS_PROTOCOL,
         "PlainAttemptEnd::UploadTooLarge(discarded) => {",
-        "\n                    }",
-    );
+        "match send_result {",
+    ));
     assert!(
         mid_body_arm.contains("drop(discarded);")
+            && mid_body_arm.contains("drop(lb_connection_guard.take());")
             && mid_body_arm.contains("boxed_write_plain_gateway_error_terminal(")
             && mid_body_arm.contains("StatusCode::PAYLOAD_TOO_LARGE")
             && !mid_body_arm.contains("RELEASE_INFLIGHT_ON_COMMIT_METADATA_KEY")
             && !mid_body_arm.contains("write_plain_gateway_error("),
-        "413 mid-body streaming upload overflow must drop the discarded backend result, avoid pre-wire inflight release, and route through boxed_write_plain_gateway_error_terminal"
+        "413 mid-body streaming upload overflow must drop discarded response and LB guard, avoid pre-wire inflight release, and route through boxed_write_plain_gateway_error_terminal"
     );
 }

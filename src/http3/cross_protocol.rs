@@ -6258,6 +6258,9 @@ where
                             false,
                             backend_start.elapsed(),
                         );
+                        // Release the settled backend attempt's least-connections
+                        // guard before awaiting the client terminal write.
+                        drop(lb_connection_guard.take());
                         return boxed_write_plain_gateway_error_terminal(
                             stream,
                             plugins,
@@ -13355,6 +13358,18 @@ where
         }
     }
     let status = StatusCode::from_u16(status_code).unwrap_or(status);
+    // Strip decorator-authored gateway diagnostic headers (`X-Gateway-Error`,
+    // `X-Gateway-Upstream-Status`, `X-Ferrum-Diagnostic-Ref`), gRPC terminal
+    // metadata (`grpc-status`, `grpc-message`), and internal gRPC-Web bridge
+    // markers so a reject-path `after_proxy` hook cannot spoof upstream status,
+    // suppress gRPC-Web error framing, or rewrite a gateway refusal into
+    // `grpc-status: 0`.
+    crate::proxy::headers::strip_gateway_owned_diagnostic_response_headers(&mut headers);
+    headers.retain(|name, _| {
+        !name.eq_ignore_ascii_case("grpc-status")
+            && !name.eq_ignore_ascii_case("grpc-message")
+            && !crate::plugins::grpc_web::is_internal_grpc_web_bridge_header(name)
+    });
     // Context-aware so a route-deadline `504` no backend held reads
     // `request_timeout`, as proxy core's builder does.
     crate::proxy::apply_authoritative_gateway_error_header_for_response(
@@ -13365,8 +13380,8 @@ where
     );
     let (mut normalized, mut translated) =
         normalize_reject_for_client(ctx, status, body, &headers, false);
+    let write_deadline = ctx.precommit_response_phase_bound().deadline();
     if run_committed_observers {
-        let observer_deadline = ctx.precommit_response_phase_bound().deadline();
         run_cross_protocol_reject_committed_hooks_with(
             plugins,
             ctx,
@@ -13377,22 +13392,75 @@ where
             &mut translated,
         )
         .await;
-        // The RPC or authorization deadline passed while an observer was
-        // pending (it was detached, or dropped at an authorization expiry).
-        // The gateway's own terminal stands, as native H3 keeps it, and is
-        // written under the bounded post-deadline grace instead of the
-        // unbounded writer, so a client withholding flow-control credit cannot
-        // hold the request past that deadline.
-        if observer_deadline.is_some_and(|at| at <= tokio::time::Instant::now()) {
-            return write_normalized_plain_gateway_reject_after_deadline(
+        // If authorization expired while a committed observer was pending,
+        // replace the abandoned terminal with the fixed pre-commitment 401 so
+        // no credential-dependent headers reach the client.
+        if ctx.authorization_termination().is_some() {
+            return write_plain_authorization_expired_terminal(
                 stream,
-                normalized,
-                translated,
+                ctx,
                 backend_start,
                 bytes_sent,
             )
             .await;
         }
+    }
+    if let Some(termination) = ctx.precommit_response_phase_bound().expired_authorization() {
+        ctx.record_authorization_termination_once(
+            termination,
+            crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
+        );
+        return write_plain_authorization_expired_terminal(stream, ctx, backend_start, bytes_sent)
+            .await;
+    }
+    // Tokenless request-side upload refusals (`408` / `413`) carry no
+    // `X-Gateway-Error` token; record them in the diagnostic slot before the
+    // head is written so `FERRUM_DIAGNOSTIC_REFS=all` stamps the reference (and
+    // exposes it in CORS `Access-Control-Expose-Headers` for gRPC-Web).
+    if matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT | StatusCode::PAYLOAD_TOO_LARGE
+    ) {
+        let head_status = if translated.is_some() {
+            StatusCode::OK.as_u16()
+        } else {
+            normalized.http_status.as_u16()
+        };
+        crate::diagnostic_ref::record_rejection(
+            ctx,
+            "request_body_refused_before_dispatch",
+            head_status,
+        );
+    }
+    // The upload timeout already fired (`408`), or the RPC / authorization
+    // deadline already passed while an observer was pending. Write the
+    // gateway's terminal under the bounded post-deadline grace instead of the
+    // unbounded writer, so a client withholding flow-control credit cannot hold
+    // the request open.
+    if status == StatusCode::REQUEST_TIMEOUT
+        || write_deadline.is_some_and(|at| at <= tokio::time::Instant::now())
+    {
+        return write_normalized_plain_gateway_reject_after_deadline(
+            stream,
+            normalized,
+            translated,
+            backend_start,
+            bytes_sent,
+        )
+        .await;
+    }
+    // A still-active RPC or authorization deadline also bounds the wire write
+    // itself so a flow-control stall cannot outlive the deadline.
+    if let Some(deadline) = write_deadline {
+        return write_normalized_plain_gateway_reject_before_deadline(
+            stream,
+            normalized,
+            translated,
+            deadline,
+            backend_start,
+            bytes_sent,
+        )
+        .await;
     }
     write_normalized_plain_gateway_reject(
         stream,
@@ -13554,6 +13622,66 @@ where
                 ))
             }
         };
+    crate::http3::stream_util::halt_request_body(stream);
+    result
+}
+
+/// [`write_normalized_plain_gateway_reject`] raced against a still-active RPC
+/// or authorization deadline: if the client withholds QUIC flow-control credit
+/// past `deadline`, cancel the write, reset the response stream, and halt the
+/// receive half so the terminal cannot outlive the deadline.
+async fn write_normalized_plain_gateway_reject_before_deadline<S>(
+    stream: &mut RequestStream<S, Bytes>,
+    normalized: crate::proxy::NormalizedRejectResponse,
+    translated: Option<crate::plugins::grpc_web::GrpcWebErrorResponse>,
+    deadline: tokio::time::Instant,
+    backend_start: Instant,
+    bytes_sent: u64,
+) -> Result<CrossProtocolOutcome, anyhow::Error>
+where
+    S: RecvStream + SendStream<Bytes>,
+{
+    let status = if translated.is_some() {
+        StatusCode::OK.as_u16()
+    } else {
+        normalized.http_status.as_u16()
+    };
+    let write = write_normalized_plain_gateway_reject(
+        stream,
+        normalized,
+        translated,
+        backend_start,
+        bytes_sent,
+        false,
+    );
+    let result = match crate::http3::stream_util::await_terminal_response_write_before_deadline(
+        Some(deadline),
+        write,
+    )
+    .await
+    {
+        Ok(outcome) => Ok(outcome),
+        Err(crate::http3::stream_util::H3ResponseWriteError::Write(_)) => {
+            crate::http3::stream_util::abort_response_stream(stream);
+            Ok(terminal_deadline_write_aborted_outcome(
+                status,
+                0,
+                backend_start,
+                bytes_sent,
+                true,
+            ))
+        }
+        Err(crate::http3::stream_util::H3ResponseWriteError::DeadlineExceeded) => {
+            crate::http3::stream_util::abort_response_stream(stream);
+            Ok(terminal_deadline_write_aborted_outcome(
+                status,
+                0,
+                backend_start,
+                bytes_sent,
+                false,
+            ))
+        }
+    };
     crate::http3::stream_util::halt_request_body(stream);
     result
 }
@@ -16922,6 +17050,12 @@ mod tests {
 
         /// Open a loopback HTTP/3 connection and send one bodyless POST.
         async fn h3_exchange(content_type: &str) -> H3Exchange {
+            h3_exchange_with_fin(content_type, true).await
+        }
+
+        /// Open a loopback HTTP/3 connection and send one POST, optionally
+        /// leaving the request stream open (no FIN) for stalled-upload tests.
+        async fn h3_exchange_with_fin(content_type: &str, finish_request: bool) -> H3Exchange {
             let _ = crate::fips::base_crypto_provider().install_default();
             let key_pair =
                 rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key pair");
@@ -17035,7 +17169,9 @@ mod tests {
                 .send_request(request)
                 .await
                 .expect("send request");
-            client_stream.finish().await.expect("finish request");
+            if finish_request {
+                client_stream.finish().await.expect("finish request");
+            }
             let (server_connection, server_stream) = accept.await.expect("server task");
 
             H3Exchange {
@@ -17371,7 +17507,20 @@ mod tests {
                         "access-control-allow-origin".to_string(),
                         "https://app.example".to_string(),
                     );
-                    response_headers.insert("x-gateway-error".to_string(), "spoofed".to_string());
+                    // Attempt to forge all three gateway-owned diagnostic
+                    // headers (mixed case), override gRPC status to OK (0),
+                    // and inject an internal gRPC-Web bridge marker.
+                    response_headers.insert("X-Gateway-Error".to_string(), "spoofed".to_string());
+                    response_headers
+                        .insert("X-Gateway-Upstream-Status".to_string(), "503".to_string());
+                    response_headers
+                        .insert("X-Ferrum-Diagnostic-Ref".to_string(), "forged".to_string());
+                    response_headers.insert("Grpc-Status".to_string(), "0".to_string());
+                    response_headers.insert("Grpc-Message".to_string(), "fake ok".to_string());
+                    response_headers.insert(
+                        "X-Ferrum-Grpc-Web-Accept-Rejected".to_string(),
+                        "1".to_string(),
+                    );
                     PluginResult::Continue
                 }
 
@@ -17461,6 +17610,14 @@ mod tests {
                     "{status} must strip spoofed X-Gateway-Error and emit no 5xx token"
                 );
                 assert!(
+                    !response.headers().contains_key("x-gateway-upstream-status")
+                        && !response.headers().contains_key("x-ferrum-diagnostic-ref")
+                        && !response.headers().contains_key("grpc-status")
+                        && !response.headers().contains_key("grpc-message"),
+                    "{status} must strip forged gateway diagnostic and gRPC terminal headers: {:?}",
+                    response.headers()
+                );
+                assert!(
                     committed_ran.load(Ordering::Acquire),
                     "{status} must run committed observers"
                 );
@@ -17474,7 +17631,313 @@ mod tests {
                     wire_body.contains(expected_grpc_status),
                     "{status} must encode {expected_grpc_status} in trailer frame: {wire_body:?}"
                 );
+                assert!(
+                    !wire_body.contains("grpc-status: 0") && !wire_body.contains("fake ok"),
+                    "{status} decorator must never convert refusal into gRPC OK: {wire_body:?}"
+                );
             }
+        }
+
+        /// If the request's authorization credential expires while a committed
+        /// observer is pending, `write_plain_gateway_error_terminal` must
+        /// replace the decorated `413` with the fixed pre-commitment `401`
+        /// (gRPC `16` `UNAUTHENTICATED`), strip decorator CORS headers, and
+        /// record the termination exactly once.
+        #[tokio::test]
+        async fn committed_observer_authorization_expiry_replaces_terminal_with_401() {
+            struct CorsDecoratorAndPendingObserver;
+
+            #[async_trait]
+            impl Plugin for CorsDecoratorAndPendingObserver {
+                fn name(&self) -> &str {
+                    "cors_and_pending_observer"
+                }
+
+                fn applies_after_proxy_on_reject(&self) -> bool {
+                    true
+                }
+
+                fn requires_response_committed_hook(&self) -> bool {
+                    true
+                }
+
+                async fn after_proxy(
+                    &self,
+                    _ctx: &mut RequestContext,
+                    _response_status: u16,
+                    response_headers: &mut HashMap<String, String>,
+                ) -> PluginResult {
+                    response_headers.insert(
+                        "access-control-allow-origin".to_string(),
+                        "https://app.example".to_string(),
+                    );
+                    PluginResult::Continue
+                }
+
+                async fn on_response_committed(
+                    &self,
+                    _ctx: &mut RequestContext,
+                    _response_status: u16,
+                    _response_headers: &HashMap<String, String>,
+                    _body: &[u8],
+                ) {
+                    std::future::pending::<()>().await;
+                }
+            }
+
+            let plugins: Vec<Arc<dyn Plugin>> = vec![Arc::new(CorsDecoratorAndPendingObserver)];
+            let mut ctx = RequestContext::new(
+                "127.0.0.1".to_string(),
+                "POST".to_string(),
+                "/echo.Echo/Upload".to_string(),
+            );
+            ctx.authenticated_identity = Some("alice".to_string());
+            crate::plugins::grpc_web::retain_negotiated_response_content_type(
+                &mut ctx,
+                "application/grpc-web+proto",
+            );
+            let mut exchange = h3_exchange("application/grpc-web+proto").await;
+            ctx.credential_deadline_at =
+                Some(tokio::time::Instant::now() + Duration::from_millis(80));
+
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::http3::cross_protocol::boxed_write_plain_gateway_error_terminal(
+                    &mut exchange.server_stream,
+                    &plugins,
+                    &mut ctx,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Bytes::from_static(br#"{"error":"Request body exceeds maximum size"}"#),
+                    false,
+                    true,
+                    Instant::now(),
+                    0,
+                ),
+            )
+            .await
+            .expect("terminal must not wait past credential expiry")
+            .expect("authorization terminal settles");
+            let (response, wire_body) = read_response(&mut exchange.client_stream).await;
+
+            assert_eq!(outcome.response_status, StatusCode::OK.as_u16());
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("access-control-allow-origin"),
+                "authorization expiry must strip decorator headers from the abandoned 413"
+            );
+            assert!(
+                ctx.authorization_termination().is_some(),
+                "authorization termination must be recorded"
+            );
+            let wire_body = String::from_utf8_lossy(&wire_body);
+            assert!(
+                wire_body.contains("grpc-status: 16"),
+                "expired credential must emit gRPC UNAUTHENTICATED (16): {wire_body:?}"
+            );
+        }
+
+        /// When an active deadline has not yet passed before transmission
+        /// starts but expires while the client withholds QUIC flow-control
+        /// credit, `write_plain_gateway_error_terminal` must cancel and reset
+        /// the stream rather than hanging unboundedly.
+        #[tokio::test]
+        async fn terminal_write_bounded_when_deadline_expires_during_transmission() {
+            let mut ctx = RequestContext::new(
+                "127.0.0.1".to_string(),
+                "POST".to_string(),
+                "/operation".to_string(),
+            );
+            let mut exchange = h3_exchange("application/json").await;
+            ctx.grpc_deadline_at = Some(tokio::time::Instant::now() + Duration::from_millis(120));
+            let oversized = Bytes::from(vec![b'x'; 16 * 1024 * 1024]);
+
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::http3::cross_protocol::write_plain_gateway_error_terminal(
+                    &mut exchange.server_stream,
+                    &[],
+                    &mut ctx,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    oversized,
+                    false,
+                    false,
+                    Instant::now(),
+                    0,
+                ),
+            )
+            .await
+            .expect("a stalled client must not hold a deadline-bound terminal write")
+            .expect("bounded write settles");
+
+            assert!(
+                !outcome.body_completed,
+                "a flow-control-blocked write cancelled at the deadline must reset"
+            );
+        }
+
+        /// End-to-end behavioral test of `dispatch_plain`'s force-buffered mesh
+        /// upload `408` timeout arm: an open H3 gRPC-Web stream targeting a
+        /// mesh-tagged upstream times out after `backend_read_timeout_ms`,
+        /// receives CORS-decorated `grpc-status: 4` (`DEADLINE_EXCEEDED`), and
+        /// releases the real `request_deduplication` in-flight lease so a
+        /// retry with the same `Idempotency-Key` is immediately admitted.
+        #[tokio::test]
+        async fn dispatch_plain_mesh_upload_timeout_408_decorates_and_releases_dedup_lease() {
+            let state = minimal_proxy_state();
+            let epoch = state.request_epoch.load();
+            let mut proxy = minimal_proxy();
+            proxy.id = "h3-mesh-upload-timeout-408".to_string();
+            proxy.backend_read_timeout_ms = 80;
+
+            let cors = Arc::new(
+                crate::plugins::cors::CorsPlugin::new(&serde_json::json!({
+                    "allowed_origins": ["https://app.example"],
+                    "allowed_methods": ["POST", "OPTIONS"],
+                    "allowed_headers": ["content-type", "idempotency-key"],
+                    "exposed_headers": ["grpc-status", "grpc-message"]
+                }))
+                .expect("cors plugin"),
+            );
+            let dedup = Arc::new(
+                crate::plugins::request_deduplication::RequestDeduplication::new(
+                    &serde_json::json!({
+                        "header_name": "idempotency-key",
+                        "ttl_seconds": 60,
+                        "inflight_ttl_seconds": 60
+                    }),
+                    state.plugin_http_client.clone(),
+                )
+                .expect("dedup plugin"),
+            );
+            let plugins: Vec<Arc<dyn Plugin>> = vec![cors.clone(), dedup.clone()];
+            let response_committed_plugins: Vec<Arc<dyn Plugin>> = vec![dedup.clone()];
+
+            let mut proxy_headers = HashMap::from([
+                (
+                    "content-type".to_string(),
+                    "application/grpc-web+proto".to_string(),
+                ),
+                ("origin".to_string(), "https://app.example".to_string()),
+                (
+                    "idempotency-key".to_string(),
+                    "mesh-upload-timeout-key".to_string(),
+                ),
+            ]);
+            let mut ctx = RequestContext::new(
+                "127.0.0.1".to_string(),
+                "POST".to_string(),
+                "/echo.Echo/Upload".to_string(),
+            );
+            ctx.matched_proxy = Some(Arc::new(proxy.clone()));
+            ctx.headers = proxy_headers.clone();
+            crate::plugins::grpc_web::retain_negotiated_response_content_type(
+                &mut ctx,
+                "application/grpc-web+proto",
+            );
+
+            // Run pre-dispatch hooks so `cors` records the origin and
+            // `request_deduplication` acquires the real in-flight lease.
+            assert!(matches!(
+                cors.on_request_received(&mut ctx).await,
+                PluginResult::Continue
+            ));
+            assert!(matches!(
+                dedup.before_proxy(&mut ctx, &mut proxy_headers).await,
+                PluginResult::Continue
+            ));
+
+            let target = crate::http3::cross_protocol::UpstreamTarget {
+                host: "127.0.0.1".to_string(),
+                port: 18080,
+                service_port_policy_key: None,
+                weight: 1,
+                tags: HashMap::from([("mesh.hbone".to_string(), "true".to_string())]),
+                locality: None,
+                path: None,
+            };
+
+            // Open an H3 stream WITHOUT sending FIN so the mesh upload drain
+            // hits `H3RequestBodyReadError::TimedOut` after 80 ms.
+            let mut exchange = h3_exchange_with_fin("application/grpc-web+proto", false).await;
+
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::http3::cross_protocol::dispatch_plain(
+                    &state,
+                    &epoch,
+                    &proxy,
+                    &mut exchange.server_stream,
+                    "POST",
+                    &proxy_headers,
+                    "/echo.Echo/Upload",
+                    "",
+                    "http://127.0.0.1:18080/echo.Echo/Upload",
+                    0,
+                    false,
+                    None,
+                    Some(&target),
+                    None,
+                    None,
+                    &crate::proxy::HalfOpenProbeGuard::none(),
+                    None,
+                    None,
+                    0,
+                    "127.0.0.1",
+                    "127.0.0.1",
+                    Instant::now(),
+                    &mut ctx,
+                    &plugins,
+                    &[],
+                    &[],
+                    crate::proxy::PreacquiredBackendAdmission::default(),
+                    false,
+                    &response_committed_plugins,
+                    false,
+                    false,
+                    Some("localhost"),
+                ),
+            )
+            .await
+            .expect("408 mesh upload timeout must complete promptly")
+            .expect("408 terminal write succeeds");
+
+            let (response, wire_body) = read_response(&mut exchange.client_stream).await;
+            assert_eq!(outcome.response_status, StatusCode::OK.as_u16());
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some("https://app.example"),
+                "real dispatch_plain 408 timeout must carry CORS decoration"
+            );
+            let wire_body = String::from_utf8_lossy(&wire_body);
+            assert!(
+                wire_body.contains("grpc-status: 4"),
+                "real dispatch_plain 408 timeout must emit gRPC DEADLINE_EXCEEDED (4): {wire_body:?}"
+            );
+
+            // Verify the real `request_deduplication` in-flight lease was
+            // released: a fresh request with the same Idempotency-Key must be
+            // admitted (`Continue`) rather than rejected with 409 Conflict.
+            let mut retry_headers = proxy_headers.clone();
+            let mut retry_ctx = RequestContext::new(
+                "127.0.0.1".to_string(),
+                "POST".to_string(),
+                "/echo.Echo/Upload".to_string(),
+            );
+            retry_ctx.matched_proxy = Some(Arc::new(proxy.clone()));
+            retry_ctx.headers = retry_headers.clone();
+            assert!(
+                matches!(
+                    dedup.before_proxy(&mut retry_ctx, &mut retry_headers).await,
+                    PluginResult::Continue
+                ),
+                "pre-wire 408 upload timeout must release request_deduplication in-flight lease"
+            );
         }
 
         /// A plain client's pool-failure terminal is the fixed `502` with the

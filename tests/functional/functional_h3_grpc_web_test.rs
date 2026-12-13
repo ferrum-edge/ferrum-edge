@@ -2075,8 +2075,14 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
         ]
     });
 
-    let (_gateway, https_port, _scratch) =
-        spawn_h3_gateway_with_env(config, &[("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", "1024")]).await;
+    let (_gateway, https_port, _scratch) = spawn_h3_gateway_with_env(
+        config.clone(),
+        &[
+            ("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", "1024"),
+            ("FERRUM_DIAGNOSTIC_REFS", "all"),
+        ],
+    )
+    .await;
     let client = Http3Client::insecure().expect("H3 client");
 
     let read_stream_response = |mut stream: crate::scaffolding::clients::Http3GrpcStream| async move {
@@ -2086,22 +2092,38 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
                 .expect("response headers timeout")
                 .expect("response headers");
         let mut body = Vec::new();
-        while let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_secs(5), stream.recv_data())
-            .await
-            .expect("body chunk timeout")
-        {
-            body.extend_from_slice(&chunk);
+        let mut body_error = None;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), stream.recv_data())
+                .await
+                .expect("body chunk timeout")
+            {
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(err) => {
+                    body_error = Some(err.to_string());
+                    break;
+                }
+            }
         }
+        let trailers = if body_error.is_none() {
+            tokio::time::timeout(Duration::from_secs(5), stream.recv_trailers())
+                .await
+                .expect("trailers timeout")
+                .unwrap_or(None)
+        } else {
+            None
+        };
         Http3Response {
             status,
             headers,
             body_bytes: Bytes::from(body),
-            trailers: None,
-            body_error: None,
+            trailers,
+            body_error,
         }
     };
 
-    // 1. Oversized declared Content-Length on streaming dispatch (413 -> gRPC 8 + CORS).
+    // 1. Oversized declared Content-Length on streaming dispatch (413 -> gRPC 8 + CORS + diagnostic ref).
     {
         let mut stream = client
             .open_request_stream_with_content_type(
@@ -2125,9 +2147,24 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
             Some("https://app.example"),
             "oversized declared Content-Length 413 must carry gateway CORS headers for gRPC-Web"
         );
+        assert!(
+            response.headers.contains_key("x-ferrum-diagnostic-ref"),
+            "FERRUM_DIAGNOSTIC_REFS=all must stamp X-Ferrum-Diagnostic-Ref on gRPC-Web 413"
+        );
+        let exposed = response
+            .headers
+            .get("access-control-expose-headers")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            exposed
+                .to_ascii_lowercase()
+                .contains("x-ferrum-diagnostic-ref"),
+            "gRPC-Web 413 with diagnostic ref must expose x-ferrum-diagnostic-ref in CORS: {exposed:?}"
+        );
     }
 
-    // 2. Streaming upload that overflows mid-body without Content-Length (413 -> gRPC 8 + CORS).
+    // 2. Streaming upload that overflows mid-body without Content-Length (413 -> gRPC 8 + CORS + diagnostic ref).
     {
         let mut stream = client
             .open_request_stream_with_content_type(
@@ -2152,27 +2189,80 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
             Some("https://app.example"),
             "mid-body streaming overflow 413 must carry gateway CORS headers for gRPC-Web"
         );
+        assert!(
+            response.headers.contains_key("x-ferrum-diagnostic-ref"),
+            "FERRUM_DIAGNOSTIC_REFS=all must stamp X-Ferrum-Diagnostic-Ref on mid-body 413"
+        );
+        let exposed = response
+            .headers
+            .get("access-control-expose-headers")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            exposed
+                .to_ascii_lowercase()
+                .contains("x-ferrum-diagnostic-ref"),
+            "mid-body gRPC-Web 413 with diagnostic ref must expose x-ferrum-diagnostic-ref in CORS: {exposed:?}"
+        );
     }
 
-    // 3. Plain (non-gRPC-Web) client keeps the undecorated HTTP 413 response.
+    // 3. Plain (non-gRPC-Web) client streaming overflow hits `dispatch_plain`'s
+    //    `PlainAttemptEnd::UploadTooLarge` arm: keeps the undecorated HTTP 413
+    //    response (no CORS) while still receiving `X-Ferrum-Diagnostic-Ref` in
+    //    `all` mode.
     {
         let mut stream = client
             .open_request_stream_with_content_type(
                 &format!("https://127.0.0.1:{https_port}/stream-limit/upload"),
                 "application/octet-stream",
+                &[("origin", "https://app.example")],
+            )
+            .await
+            .expect("open plain oversized stream");
+        stream
+            .send_raw_data(Bytes::from(vec![b'a'; 256]))
+            .await
+            .expect("first plain chunk within limit");
+        let _ = stream.send_raw_data(Bytes::from(vec![b'b'; 2048])).await;
+        let response = read_stream_response(stream).await;
+        assert_eq!(response.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            !response.headers.contains_key("access-control-allow-origin"),
+            "plain HTTP clients keep the undecorated gateway error terminal"
+        );
+        assert!(
+            response.headers.contains_key("x-ferrum-diagnostic-ref"),
+            "FERRUM_DIAGNOSTIC_REFS=all must stamp plain HTTP 413 as well"
+        );
+    }
+
+    // 4. In `errors` mode, tokenless 413 carries NO X-Ferrum-Diagnostic-Ref.
+    {
+        let (_errors_gateway, errors_https_port, _errors_scratch) = spawn_h3_gateway_with_env(
+            config,
+            &[
+                ("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", "1024"),
+                ("FERRUM_DIAGNOSTIC_REFS", "errors"),
+            ],
+        )
+        .await;
+        let mut stream = client
+            .open_request_stream_with_content_type(
+                &format!("https://127.0.0.1:{errors_https_port}/stream-limit/echo.Echo/Upload"),
+                "application/grpc-web+proto",
                 &[
                     ("origin", "https://app.example"),
                     ("content-length", "4096"),
                 ],
             )
             .await
-            .expect("open plain oversized stream");
+            .expect("open errors-mode declared-CL stream");
         let _ = stream.send_raw_data(Bytes::from(vec![0u8; 32])).await;
         let response = read_stream_response(stream).await;
-        assert_eq!(response.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_grpc_web_error(&response, "8", "application/grpc-web+proto");
         assert!(
-            !response.headers.contains_key("access-control-allow-origin"),
-            "plain HTTP clients keep the undecorated gateway error terminal"
+            !response.headers.contains_key("x-ferrum-diagnostic-ref"),
+            "FERRUM_DIAGNOSTIC_REFS=errors must not stamp tokenless 413"
         );
     }
 
