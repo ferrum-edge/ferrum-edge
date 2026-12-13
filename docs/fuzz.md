@@ -201,10 +201,11 @@ double-count shared pages and root-cgroup counters may include other runner
 processes, so no sample alone proves a rustc OOM; compare the final samples and
 OOM counters with the runner's termination annotation.
 
-Both sanitizer lanes (`fuzz-smoke-main.yml` on main/manual and the scheduled `fuzz.yml`)
-add a bounded 12 GiB swap file under `/mnt` before building, because the
+Both sanitizer lanes add a bounded swap file under `/mnt` before building
+(12 GiB in `fuzz-smoke-main.yml`, 16 GiB in the scheduled `fuzz.yml`), because the
 AddressSanitizer release compile exceeds a 16 GiB RAM + 3 GiB swap runner (the
-2026-10-01 observer sample recorded a 14.6 GiB rustc RSS peak). Provisioning
+2026-10-01 observer sample recorded a 14.6 GiB rustc RSS peak; 2026-12-13 reached
+15.3 GiB RSS plus 7.7 GiB active swap). Provisioning
 fails visibly if allocation or activation fails; toolchain, profile, sanitizer,
 targets, and every libFuzzer bound are unchanged. Trial data and the scheduled
 lane's failure history are on issue
