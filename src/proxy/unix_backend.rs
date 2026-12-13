@@ -679,6 +679,41 @@ pub async fn handshake_unix_h2c_sender(
     ))
 }
 
+/// Maximum time a dedicated 1:1 raw `h2` WebSocket driver may spend flushing
+/// pending HTTP/2 teardown frames (e.g. `RST_STREAM`/`GOAWAY`) after its owning
+/// handshake or WebSocket session drops [`UnixWebSocketH2cDriverGuard`].
+///
+/// On a healthy Unix domain socket teardown finishes in microseconds; if the
+/// backend stops reading with a full socket write buffer, `h2`'s codec flush
+/// would otherwise stall the driver indefinitely and pin its
+/// `FERRUM_MESH_UNIX_INGRESS_MAX_CONNECTIONS` slot. Once this grace window
+/// elapses, the driver drops the `h2` connection (closing the socket) and exits.
+#[cfg(unix)]
+pub(crate) const UNIX_WS_H2C_DRIVER_TEARDOWN_GRACE: std::time::Duration =
+    std::time::Duration::from_millis(250);
+
+/// Ownership guard for a dedicated 1:1 raw `h2` Unix WebSocket driver.
+///
+/// Held across the Extended CONNECT handshake and then transferred to the
+/// established WebSocket session. Dropping the guard on handshake error,
+/// cancellation, or session termination signals the driver to finish flushing
+/// within [`UNIX_WS_H2C_DRIVER_TEARDOWN_GRACE`] and then drop the underlying
+/// connection so the driver task exits and releases its physical-connection
+/// slot.
+#[cfg(unix)]
+pub struct UnixWebSocketH2cDriverGuard {
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[cfg(unix)]
+impl Drop for UnixWebSocketH2cDriverGuard {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
+
 /// Complete a raw `h2` prior-knowledge HTTP/2 client handshake on an already
 /// admitted + connected Unix stream, waiting for the peer's initial `SETTINGS`
 /// preface inside `deadline`.
@@ -686,14 +721,22 @@ pub async fn handshake_unix_h2c_sender(
 /// Used by dedicated 1:1 RFC 8441 Extended CONNECT WebSocket sessions over
 /// `http2`/`grpc`-declared Unix sockets. Enforces the same `UNIX_H2C_*` frame
 /// and window ceilings as [`handshake_unix_h2c_sender`] plus
-/// `HBONE_DEFAULT_MAX_HEADER_LIST_SIZE`, and returns the driver for structured
-/// ownership by [`crate::proxy::unix_backend_pool::UnixBackendConnectionPool`].
+/// `HBONE_DEFAULT_MAX_HEADER_LIST_SIZE`, and returns the driver alongside a
+/// [`UnixWebSocketH2cDriverGuard`] for structured ownership by
+/// [`crate::proxy::unix_backend_pool::UnixBackendConnectionPool`].
 #[cfg(unix)]
 pub async fn handshake_unix_h2c_raw_sender(
     stream: tokio::net::UnixStream,
     deadline: tokio::time::Instant,
     timeout_ms: u64,
-) -> Result<(h2::client::SendRequest<bytes::Bytes>, UnixConnectionDriver), UnixBackendError> {
+) -> Result<
+    (
+        h2::client::SendRequest<bytes::Bytes>,
+        UnixConnectionDriver,
+        UnixWebSocketH2cDriverGuard,
+    ),
+    UnixBackendError,
+> {
     let settings_received = Arc::new(AtomicBool::new(false));
     let io = H2cPrefaceIo::new(stream, Arc::clone(&settings_received));
 
@@ -731,10 +774,35 @@ pub async fn handshake_unix_h2c_raw_sender(
         });
     }
 
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let driver_guard = UnixWebSocketH2cDriverGuard {
+        cancel: Some(cancel_tx),
+    };
     let driver: UnixConnectionDriver = Box::pin(async move {
-        if let Err(e) = connection.await {
-            tracing::debug!("unix_backend: raw h2c websocket connection closed: {}", e);
+        tokio::select! {
+            result = &mut connection => {
+                if let Err(e) = result {
+                    tracing::debug!("unix_backend: raw h2c websocket connection closed: {}", e);
+                }
+            }
+            _ = cancel_rx => {
+                match tokio::time::timeout(UNIX_WS_H2C_DRIVER_TEARDOWN_GRACE, connection).await {
+                    Ok(Err(e)) => {
+                        tracing::debug!(
+                            "unix_backend: raw h2c websocket connection closed during teardown: {}",
+                            e
+                        );
+                    }
+                    Ok(Ok(())) => {}
+                    Err(_) => {
+                        tracing::debug!(
+                            grace_ms = UNIX_WS_H2C_DRIVER_TEARDOWN_GRACE.as_millis() as u64,
+                            "unix_backend: raw h2c websocket driver teardown grace expired; dropping connection"
+                        );
+                    }
+                }
+            }
         }
     });
-    Ok((sender, driver))
+    Ok((sender, driver, driver_guard))
 }

@@ -19221,13 +19221,17 @@ async fn handle_websocket_request_authenticated(
                                 drop(conn_lease);
                                 relay_result
                             }
-                            UnixBackendWsTransport::H2c { stream } => {
+                            UnixBackendWsTransport::H2c {
+                                stream,
+                                driver_guard,
+                                ..
+                            } => {
                                 // Dedicated 1:1 h2c Extended CONNECT stream:
-                                // the Unix pool's tracked `h2` driver owns the
-                                // physical-connection slot and exits cleanly
-                                // once `stream` (and its `H2ConnectTunnel`) is
-                                // dropped at session end.
-                                Box::pin(run_websocket_session(
+                                // hold `driver_guard` until the relay ends so
+                                // dropping it triggers the driver's bounded
+                                // teardown window and releases the slot even if
+                                // the peer stopped reading.
+                                let relay_result = Box::pin(run_websocket_session(
                                     client_io,
                                     stream,
                                     &proxy_id,
@@ -19251,7 +19255,9 @@ async fn handle_websocket_request_authenticated(
                                     ws_deflate_session,
                                     None,
                                 ))
-                                .await
+                                .await;
+                                drop(driver_guard);
+                                relay_result
                             }
                         }
                     }
@@ -20426,8 +20432,14 @@ pub(crate) enum UnixBackendWsTransport {
     },
     /// RFC 8441 Extended CONNECT (`:protocol=websocket`) over a dedicated 1:1
     /// h2c carrier on an admitted `UnixStream`. The `UnixBackendConnectionPool`
-    /// driver holds the target's physical-connection slot until `stream` drops.
-    H2c { stream: MeshBackendWsStream },
+    /// driver holds the target's physical-connection slot; dropping
+    /// `driver_guard` on session end or error bounds driver teardown even if
+    /// the peer stops reading.
+    H2c {
+        stream: MeshBackendWsStream,
+        driver_guard: unix_backend::UnixWebSocketH2cDriverGuard,
+        upgrade_status: u16,
+    },
 }
 
 #[cfg(unix)]
@@ -20464,7 +20476,7 @@ impl WsBackendHandshake {
             #[cfg(unix)]
             Self::Unix(handshake) => match &handshake.transport {
                 UnixBackendWsTransport::Http1 { .. } => Some(101),
-                UnixBackendWsTransport::H2c { .. } => Some(200),
+                UnixBackendWsTransport::H2c { upgrade_status, .. } => Some(*upgrade_status),
             },
         }
     }
@@ -21012,6 +21024,7 @@ async fn connect_unix_h2c_websocket_backend(
         sender,
         deadline,
         timeout_ms,
+        driver_guard,
     } = unix_pool
         .dial_websocket_h2c(
             proxy,
@@ -21041,7 +21054,11 @@ async fn connect_unix_h2c_websocket_backend(
     .await;
 
     Ok(UnixBackendWsHandshake {
-        transport: UnixBackendWsTransport::H2c { stream },
+        transport: UnixBackendWsTransport::H2c {
+            stream,
+            driver_guard,
+            upgrade_status: ws_tunnel.status_code,
+        },
         negotiated_subprotocol: ws_tunnel.negotiated_subprotocol,
         backend_extensions: ws_tunnel.backend_extensions,
         backend_response_headers: ws_tunnel.backend_response_headers,

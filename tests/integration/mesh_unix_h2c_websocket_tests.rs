@@ -131,6 +131,7 @@ struct ObservedConnectRequest {
 
 enum H2cServerBehavior {
     EchoWebSocket {
+        status: StatusCode,
         response_headers: Vec<(String, String)>,
     },
     Refuse {
@@ -215,8 +216,11 @@ fn spawn_h2c_uds_server(
                     let behavior = Arc::clone(&behavior);
                     tokio::spawn(async move {
                         match behavior.as_ref() {
-                            H2cServerBehavior::EchoWebSocket { response_headers } => {
-                                let mut resp = Response::builder().status(StatusCode::OK);
+                            H2cServerBehavior::EchoWebSocket {
+                                status,
+                                response_headers,
+                            } => {
+                                let mut resp = Response::builder().status(*status);
                                 for (k, v) in response_headers {
                                     resp = resp.header(k.as_str(), v.as_str());
                                 }
@@ -306,6 +310,30 @@ impl TestProxyHarness {
         connect_timeout_ms: u64,
         retry_on_connect_failure: bool,
     ) -> Self {
+        Self::start_with_options(
+            socket_path,
+            root,
+            uid,
+            placeholder_port,
+            preserve_host_header,
+            connect_timeout_ms,
+            retry_on_connect_failure,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_options(
+        socket_path: &Path,
+        root: &Path,
+        uid: u32,
+        placeholder_port: u16,
+        preserve_host_header: bool,
+        connect_timeout_ms: u64,
+        retry_on_connect_failure: bool,
+        max_unix_connections: Option<u32>,
+    ) -> Self {
         let listen_port = reserve_future_tcp_port()
             .expect("reserve proxy listen port")
             .drop_and_take_port();
@@ -356,7 +384,7 @@ impl TestProxyHarness {
         };
         cfg.resolve_dispatch_kind();
 
-        let env_config = EnvConfig {
+        let mut env_config = EnvConfig {
             proxy_bind_address: "127.0.0.1".to_string(),
             proxy_http_port: listen_port,
             proxy_https_port: 0,
@@ -365,6 +393,10 @@ impl TestProxyHarness {
             mesh_unix_socket_allowed_uids: vec![uid],
             ..Default::default()
         };
+        if let Some(limit) = max_unix_connections {
+            env_config.mesh_unix_ingress_max_connections = limit;
+            env_config.websocket_idle_timeout_seconds = 1;
+        }
         let dns_cache = DnsCache::new(DnsConfig::default());
         let (state, _hc) =
             ProxyState::new(cfg, dns_cache, env_config, None, None).expect("create proxy state");
@@ -406,7 +438,19 @@ async fn send_raw_h1_ws_upgrade(
     addr: SocketAddr,
     path: &str,
 ) -> (u16, HashMap<String, String>, String) {
+    send_raw_h1_ws_upgrade_with_headers(addr, path, &[]).await
+}
+
+async fn send_raw_h1_ws_upgrade_with_headers(
+    addr: SocketAddr,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> (u16, HashMap<String, String>, String) {
     let mut tcp = TcpStream::connect(addr).await.expect("connect proxy");
+    let mut extra = String::new();
+    for (k, v) in extra_headers {
+        extra.push_str(&format!("{k}: {v}\r\n"));
+    }
     let req = format!(
         "GET {path} HTTP/1.1\r\n\
          Host: 127.0.0.1:{port}\r\n\
@@ -414,6 +458,7 @@ async fn send_raw_h1_ws_upgrade(
          Upgrade: websocket\r\n\
          Sec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         {extra}\
          \r\n",
         port = addr.port()
     );
@@ -473,6 +518,7 @@ async fn h1_client_to_unix_h2c_extended_connect_websocket_roundtrip_and_slot_rel
         listener,
         true,
         Arc::new(H2cServerBehavior::EchoWebSocket {
+            status: StatusCode::OK,
             response_headers: vec![
                 ("sec-websocket-protocol".to_string(), "chat.v1".to_string()),
                 ("x-backend-trace".to_string(), "ok-h2c".to_string()),
@@ -599,6 +645,7 @@ async fn h2_extended_connect_client_to_unix_h2c_backend_with_preserve_host() {
         listener,
         true,
         Arc::new(H2cServerBehavior::EchoWebSocket {
+            status: StatusCode::OK,
             response_headers: vec![("sec-websocket-protocol".to_string(), "v2".to_string())],
         }),
     );
@@ -680,6 +727,7 @@ async fn unix_h2c_backend_without_extended_connect_setting_fails_closed_502() {
         listener,
         false, // Peer does NOT advertise SETTINGS_ENABLE_CONNECT_PROTOCOL!
         Arc::new(H2cServerBehavior::EchoWebSocket {
+            status: StatusCode::OK,
             response_headers: Vec::new(),
         }),
     );
@@ -831,6 +879,7 @@ async fn unix_h2c_websocket_driver_is_drained_by_pool_shutdown() {
         listener,
         true,
         Arc::new(H2cServerBehavior::EchoWebSocket {
+            status: StatusCode::OK,
             response_headers: Vec::new(),
         }),
     );
@@ -878,5 +927,434 @@ async fn unix_h2c_websocket_driver_is_drained_by_pool_shutdown() {
 
     drop(ws);
     let _ = tokio::time::timeout(Duration::from_secs(5), harness.server_handle).await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn unix_h2c_websocket_stalled_reader_releases_driver_and_single_slot_without_shutdown() {
+    let (_dir, root, uid) = prepare_admitted_socket_dir();
+    let (sock_path, listener) = bind_admitted_unix_socket(&root, "stalled-reader.sock");
+
+    let conn_seq = Arc::new(AtomicUsize::new(0));
+    let conn_seq_bg = Arc::clone(&conn_seq);
+    let server_handle = tokio::spawn(async move {
+        let mut parked_streams = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            let seq = conn_seq_bg.fetch_add(1, Ordering::SeqCst);
+            if seq == 0 {
+                // Connection 0: advertise a large H2 flow-control window so
+                // outbound WebSocket writes reach and fill the kernel UDS send
+                // buffer, accept Extended CONNECT with 200 OK, then stop
+                // polling the `h2` connection completely so the client's driver
+                // is stuck on pending writes / codec flush without its bounded
+                // cancellation guard.
+                let mut builder = h2::server::Builder::new();
+                builder
+                    .initial_window_size(4 * 1024 * 1024)
+                    .initial_connection_window_size(4 * 1024 * 1024)
+                    .enable_connect_protocol();
+                let Ok(mut conn) = builder.handshake::<_, Bytes>(stream).await else {
+                    continue;
+                };
+                if let Some(Ok((req, mut respond))) = conn.accept().await {
+                    let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                    let send = respond.send_response(resp, false).expect("send 200");
+                    // Pump briefly so the 200 HEADERS frame reaches the proxy,
+                    // then stop polling `conn` while keeping it alive.
+                    let _ = tokio::time::timeout(Duration::from_millis(50), conn.accept()).await;
+                    parked_streams.push((conn, req, send));
+                }
+            } else {
+                // Connection 1+: normal WebSocket echo server proving the single
+                // physical-connection slot was released and is reusable.
+                tokio::spawn(async move {
+                    let mut builder = h2::server::Builder::new();
+                    builder.enable_connect_protocol();
+                    let Ok(mut conn) = builder.handshake::<_, Bytes>(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        tokio::spawn(async move {
+                            let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                            let Ok(send) = respond.send_response(resp, false) else {
+                                return;
+                            };
+                            let io = H2StreamIo::new(req.into_body(), send);
+                            let mut ws =
+                                WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+                            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                                let _ = ws
+                                    .send(Message::Text(format!("RECOVERED:{text}").into()))
+                                    .await;
+                            }
+                        });
+                    }
+                });
+            }
+        }
+        // Keep stalled connections alive until the test aborts this task.
+        let _keep = parked_streams;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    // Enforce a strict per-target cap of 1 physical Unix connection.
+    let harness = TestProxyHarness::start_with_options(
+        &sock_path,
+        &root,
+        uid,
+        15006,
+        false,
+        2_000,
+        false,
+        Some(1),
+    )
+    .await;
+
+    let req1 = format!("ws://{}/ws/stall", harness.addr)
+        .into_client_request()
+        .expect("ws req 1");
+    let (mut ws1, _resp1) = connect_async(req1).await.expect("connect ws 1");
+    // Pump outbound WebSocket frames while the backend is not reading so the
+    // dedicated h2c driver fills the kernel UDS socket buffer and accumulates
+    // pending outbound writes.
+    let big_payload = vec![b'x'; 64 * 1024];
+    for _ in 0..32 {
+        if tokio::time::timeout(
+            Duration::from_millis(50),
+            ws1.send(Message::Binary(big_payload.clone().into())),
+        )
+        .await
+        .is_err()
+        {
+            break;
+        }
+    }
+    assert_eq!(harness.state.unix_backend_pool.tracked_drivers(), 1);
+    // Abruptly terminate the client session without calling `shutdown_drain()`.
+    drop(ws1);
+
+    // Wait for the relay idle timeout (1s) + dedicated driver teardown grace
+    // (250ms) to release both the driver task and the single physical-connection
+    // slot without invoking `shutdown_drain()`.
+    let release_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let stats = harness.state.unix_backend_pool.stats();
+        if harness.state.unix_backend_pool.tracked_drivers() == 0
+            && stats.open_physical_connections == 0
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < release_deadline,
+            "stalled backend must not pin dedicated h2c driver or slot; drivers={}, open={}",
+            harness.state.unix_backend_pool.tracked_drivers(),
+            stats.open_physical_connections
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // With cap=1, a second session MUST now succeed cleanly.
+    let req2 = format!("ws://{}/ws/recovered", harness.addr)
+        .into_client_request()
+        .expect("ws req 2");
+    let (mut ws2, _resp2) = connect_async(req2).await.expect("connect ws 2");
+    ws2.send(Message::Text("ok".into()))
+        .await
+        .expect("send ws 2");
+    assert_eq!(
+        ws2.next().await.unwrap().unwrap(),
+        Message::Text("RECOVERED:ok".into())
+    );
+    drop(ws2);
+
+    harness.shutdown().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn unix_h2c_delayed_extended_connect_settings_past_deadline_returns_504_and_sends_zero_connect()
+ {
+    let (_dir, root, uid) = prepare_admitted_socket_dir();
+    let (sock_path, listener) = bind_admitted_unix_socket(&root, "delayed-settings.sock");
+    let connect_frames_seen = Arc::new(AtomicUsize::new(0));
+    let connect_frames_bg = Arc::clone(&connect_frames_seen);
+
+    // Raw h2c server: reads the client preface, sends an initial empty SETTINGS
+    // frame (without SETTINGS_ENABLE_CONNECT_PROTOCOL) so `await_peer_settings`
+    // completes, then sits silent past the proxy's tight 25ms establishment
+    // deadline and verifies no HEADERS/CONNECT frame is ever sent.
+    let server_handle = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let connect_frames_conn = Arc::clone(&connect_frames_bg);
+            tokio::spawn(async move {
+                // Read 24-byte HTTP/2 client connection preface.
+                let mut preface = [0u8; 24];
+                if stream.read_exact(&mut preface).await.is_err() {
+                    return;
+                }
+                // Send an empty server SETTINGS frame (9-byte header: len=0, type=0x04, flags=0, stream=0).
+                let empty_settings: [u8; 9] = [0, 0, 0, 0x04, 0x00, 0, 0, 0, 0];
+                if stream.write_all(&empty_settings).await.is_err() {
+                    return;
+                }
+                // Drain subsequent client frames (SETTINGS, SETTINGS ACK, WINDOW_UPDATE)
+                // and count any HEADERS frame (type 0x01) — there must be ZERO.
+                let mut header = [0u8; 9];
+                while tokio::time::timeout(
+                    Duration::from_millis(200),
+                    stream.read_exact(&mut header),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok())
+                {
+                    let len = ((header[0] as usize) << 16)
+                        | ((header[1] as usize) << 8)
+                        | (header[2] as usize);
+                    let frame_type = header[3];
+                    if frame_type == 0x01 {
+                        connect_frames_conn.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let mut payload = vec![0u8; len];
+                    if len > 0 && stream.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            held.push(());
+        }
+    });
+
+    // 25ms connect timeout is shorter than the ~50ms capability polling window,
+    // so the establishment deadline expires during capability negotiation.
+    let harness = TestProxyHarness::start(&sock_path, &root, uid, 15006, false, 25, false).await;
+
+    let (status, _, _) = send_raw_h1_ws_upgrade(harness.addr, "/ws/delayed").await;
+    assert_eq!(
+        status, 504,
+        "establishment deadline expiring during SETTINGS capability wait must return 504, not 502"
+    );
+    assert_eq!(
+        connect_frames_seen.load(Ordering::SeqCst),
+        0,
+        "expired establishment deadline must never dispatch an Extended CONNECT HEADERS frame"
+    );
+
+    harness.shutdown().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn unix_h2c_pre_wire_close_after_settings_is_classified_pre_wire_and_retried() {
+    let (_dir, root, uid) = prepare_admitted_socket_dir();
+    let (sock_path, listener) = bind_admitted_unix_socket(&root, "prewire-close.sock");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_bg = Arc::clone(&accepted);
+
+    let server_handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seq = accepted_bg.fetch_add(1, Ordering::SeqCst);
+            if seq == 0 {
+                // Connection 0: send valid initial SETTINGS (with
+                // SETTINGS_ENABLE_CONNECT_PROTOCOL=1) and immediately follow
+                // with GOAWAY(NO_ERROR) + EOF before any CONNECT stream can be
+                // dispatched.
+                tokio::spawn(async move {
+                    let mut preface = [0u8; 24];
+                    if stream.read_exact(&mut preface).await.is_err() {
+                        return;
+                    }
+                    // SETTINGS frame with ID=0x0008 (ENABLE_CONNECT_PROTOCOL), value=1 (6 bytes payload).
+                    let settings: [u8; 15] =
+                        [0, 0, 6, 0x04, 0x00, 0, 0, 0, 0, 0x00, 0x08, 0, 0, 0, 1];
+                    // GOAWAY frame: len=8, type=0x07, flags=0, stream=0, last_stream_id=0, error=NO_ERROR.
+                    let goaway: [u8; 17] =
+                        [0, 0, 8, 0x07, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                    let _ = stream.write_all(&settings).await;
+                    let _ = stream.write_all(&goaway).await;
+                    let _ = stream.shutdown().await;
+                });
+            } else {
+                // Connection 1: healthy RFC 8441 echo server.
+                tokio::spawn(async move {
+                    let mut builder = h2::server::Builder::new();
+                    builder.enable_connect_protocol();
+                    let Ok(mut conn) = builder.handshake::<_, Bytes>(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        tokio::spawn(async move {
+                            let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                            let Ok(send) = respond.send_response(resp, false) else {
+                                return;
+                            };
+                            let io = H2StreamIo::new(req.into_body(), send);
+                            let mut ws =
+                                WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+                            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                                let _ = ws
+                                    .send(Message::Text(format!("RETRIED:{text}").into()))
+                                    .await;
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    });
+
+    let harness = TestProxyHarness::start(&sock_path, &root, uid, 15006, false, 2_000, true).await;
+    let req = format!("ws://{}/ws/retry", harness.addr)
+        .into_client_request()
+        .expect("ws req");
+    let (mut ws, resp) = connect_async(req)
+        .await
+        .expect("pre-wire GOAWAY after SETTINGS must be retried to healthy connection");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    ws.send(Message::Text("ping".into())).await.expect("send");
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Text("RETRIED:ping".into())
+    );
+    assert!(
+        accepted.load(Ordering::SeqCst) >= 2,
+        "expected retry onto second UDS connection after pre-wire GOAWAY"
+    );
+
+    drop(ws);
+    harness.shutdown().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn unix_h2c_rejects_unoffered_or_multiple_subprotocols_and_unoffered_extensions() {
+    // Case A: Backend selects an unoffered Sec-WebSocket-Protocol -> 502, never retried.
+    let (_dir_a, root_a, uid_a) = prepare_admitted_socket_dir();
+    let (sock_a, listener_a) = bind_admitted_unix_socket(&root_a, "bad-proto.sock");
+    let (req_a, _obs_a, server_a) = spawn_h2c_uds_server(
+        listener_a,
+        true,
+        Arc::new(H2cServerBehavior::EchoWebSocket {
+            status: StatusCode::OK,
+            response_headers: vec![("sec-websocket-protocol".to_string(), "evil".to_string())],
+        }),
+    );
+    let harness_a =
+        TestProxyHarness::start(&sock_a, &root_a, uid_a, 15006, false, 2_000, true).await;
+    let (status_a, _, _) = send_raw_h1_ws_upgrade_with_headers(
+        harness_a.addr,
+        "/ws",
+        &[("Sec-WebSocket-Protocol", "chat.v1")],
+    )
+    .await;
+    assert_eq!(status_a, 502, "unoffered subprotocol must fail closed 502");
+    assert_eq!(
+        req_a.load(Ordering::SeqCst),
+        1,
+        "post-wire subprotocol mismatch must not be retried"
+    );
+    harness_a.shutdown().await;
+    server_a.abort();
+
+    // Case B: Backend returns multiple comma-separated subprotocols -> 502, never retried.
+    let (_dir_b, root_b, uid_b) = prepare_admitted_socket_dir();
+    let (sock_b, listener_b) = bind_admitted_unix_socket(&root_b, "multi-proto.sock");
+    let (req_b, _obs_b, server_b) = spawn_h2c_uds_server(
+        listener_b,
+        true,
+        Arc::new(H2cServerBehavior::EchoWebSocket {
+            status: StatusCode::OK,
+            response_headers: vec![(
+                "sec-websocket-protocol".to_string(),
+                "chat.v1, other".to_string(),
+            )],
+        }),
+    );
+    let harness_b =
+        TestProxyHarness::start(&sock_b, &root_b, uid_b, 15006, false, 2_000, true).await;
+    let (status_b, _, _) = send_raw_h1_ws_upgrade_with_headers(
+        harness_b.addr,
+        "/ws",
+        &[("Sec-WebSocket-Protocol", "chat.v1, other")],
+    )
+    .await;
+    assert_eq!(
+        status_b, 502,
+        "multiple selected subprotocols must fail closed 502"
+    );
+    assert_eq!(req_b.load(Ordering::SeqCst), 1);
+    harness_b.shutdown().await;
+    server_b.abort();
+
+    // Case C: Backend returns unsolicited Sec-WebSocket-Extensions (default strip mode) -> 502.
+    let (_dir_c, root_c, uid_c) = prepare_admitted_socket_dir();
+    let (sock_c, listener_c) = bind_admitted_unix_socket(&root_c, "bad-ext.sock");
+    let (req_c, _obs_c, server_c) = spawn_h2c_uds_server(
+        listener_c,
+        true,
+        Arc::new(H2cServerBehavior::EchoWebSocket {
+            status: StatusCode::OK,
+            response_headers: vec![(
+                "sec-websocket-extensions".to_string(),
+                "permessage-deflate".to_string(),
+            )],
+        }),
+    );
+    let harness_c =
+        TestProxyHarness::start(&sock_c, &root_c, uid_c, 15006, false, 2_000, true).await;
+    let (status_c, _, _) = send_raw_h1_ws_upgrade_with_headers(
+        harness_c.addr,
+        "/ws",
+        &[("Sec-WebSocket-Extensions", "permessage-deflate")],
+    )
+    .await;
+    assert_eq!(
+        status_c, 502,
+        "unsolicited backend Sec-WebSocket-Extensions must fail closed 502"
+    );
+    assert_eq!(req_c.load(Ordering::SeqCst), 1);
+    harness_c.shutdown().await;
+    server_c.abort();
+}
+
+#[tokio::test]
+async fn unix_h2c_accepts_non_200_2xx_extended_connect_response() {
+    let (_dir, root, uid) = prepare_admitted_socket_dir();
+    let (sock_path, listener) = bind_admitted_unix_socket(&root, "app-201.sock");
+    let (_requests, _observed, server_handle) = spawn_h2c_uds_server(
+        listener,
+        true,
+        Arc::new(H2cServerBehavior::EchoWebSocket {
+            status: StatusCode::CREATED,
+            response_headers: vec![("sec-websocket-protocol".to_string(), "chat.v1".to_string())],
+        }),
+    );
+
+    let harness = TestProxyHarness::start(&sock_path, &root, uid, 15006, false, 2_000, false).await;
+    let mut req = format!("ws://{}/ws/created", harness.addr)
+        .into_client_request()
+        .expect("ws req");
+    req.headers_mut()
+        .insert("sec-websocket-protocol", "chat.v1".parse().unwrap());
+    let (mut ws, resp) = connect_async(req)
+        .await
+        .expect("RFC 9113 §8.5 / RFC 8441 §4 201 Created CONNECT must succeed");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(
+        resp.headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some("chat.v1")
+    );
+    ws.send(Message::Text("two-oh-one".into()))
+        .await
+        .expect("send");
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Text("H2C-ECHO:two-oh-one".into())
+    );
+    drop(ws);
+
+    harness.shutdown().await;
     server_handle.abort();
 }

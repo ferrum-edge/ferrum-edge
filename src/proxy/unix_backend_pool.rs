@@ -407,8 +407,8 @@ mod imp {
     use crate::proxy::hbone_pool::{entry_idle_expired, unix_secs};
     use crate::proxy::mesh_mtls_pool::MeshMtlsSender;
     use crate::proxy::unix_backend::{
-        UnixBackendError, UnixConnectionDriver, connect_admitted, connect_deadline,
-        handshake_unix_h2c_raw_sender, handshake_unix_h2c_sender,
+        UnixBackendError, UnixConnectionDriver, UnixWebSocketH2cDriverGuard, connect_admitted,
+        connect_deadline, handshake_unix_h2c_raw_sender, handshake_unix_h2c_sender,
     };
     use crate::runtime_metrics::PoolKind;
     use crate::util::unix_socket::AdmittedUnixSocket;
@@ -1273,8 +1273,10 @@ mod imp {
     ///
     /// Its `h2` connection driver is already registered under
     /// [`UnixBackendConnectionPool`] (holding the target's physical-connection
-    /// slot and tracked by `shutdown_drain`) until the session drops its stream
-    /// handles and the driver exits.
+    /// slot and tracked by `shutdown_drain`). The caller MUST hold
+    /// `driver_guard` across the Extended CONNECT handshake and the WebSocket
+    /// session; dropping it signals bounded teardown so a stalled peer cannot
+    /// pin the connection slot indefinitely.
     pub struct UnixWebSocketH2cDial {
         #[allow(dead_code)]
         pub admitted: AdmittedUnixSocket,
@@ -1284,6 +1286,8 @@ mod imp {
         /// remains of this deadline.
         pub deadline: tokio::time::Instant,
         pub timeout_ms: u64,
+        /// Cancellation guard for the dedicated 1:1 `h2` driver.
+        pub driver_guard: UnixWebSocketH2cDriverGuard,
     }
 
     /// Lifetime guard for one dedicated Unix WebSocket carrier.
@@ -3187,9 +3191,10 @@ mod imp {
                     return Err(UnixBackendError::ConnectTimeout { timeout_ms });
                 }
             };
-            let (sender, driver) = handshake_unix_h2c_raw_sender(stream, deadline, timeout_ms)
-                .await
-                .inspect_err(|_| self.record_setup_failure())?;
+            let (sender, driver, driver_guard) =
+                handshake_unix_h2c_raw_sender(stream, deadline, timeout_ms)
+                    .await
+                    .inspect_err(|_| self.record_setup_failure())?;
             self.misses.fetch_add(1, Ordering::Relaxed);
             self.register_driver(driver, conn_slot)?;
             Ok(UnixWebSocketH2cDial {
@@ -3197,6 +3202,7 @@ mod imp {
                 sender,
                 deadline,
                 timeout_ms,
+                driver_guard,
             })
         }
     }
