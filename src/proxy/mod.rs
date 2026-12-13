@@ -11306,10 +11306,14 @@ impl ProxyState {
         }
 
         let alt_svc_header: Option<Arc<str>> = if env_config.enable_http3 {
-            Some(Arc::from(format!(
-                "h3=\":{}\"; ma=86400",
-                env_config.proxy_https_port
-            )))
+            // Advertise the port clients reach the QUIC listener on, which a
+            // Service or load balancer may map away from the bind port
+            // (issue #7611); `0` keeps the bind port.
+            let advertised_port = match env_config.http3_advertised_port {
+                0 => env_config.proxy_https_port,
+                port => port,
+            };
+            Some(Arc::from(format!("h3=\":{advertised_port}\"; ma=86400")))
         } else {
             None
         };

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
+  `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
+  named in the process-global `Alt-Svc: h3=":<port>"` header, for deployments
+  where clients reach the UDP listener through a different public port. The
+  `ferrum-gateway` chart now sets it to `service.httpsPort` whenever its Service
+  publishes the QUIC port, so the default install advertises UDP 443 instead of
+  the unreachable container port 8443; an `env`/`extraEnv` value overrides it.
+
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
   The HTTP/3 cross-protocol plain bridge's three remaining direct request-side
   error terminals — `413` for an oversized declared `Content-Length` on a
