@@ -237,7 +237,7 @@ fn collect_one_listenerset(
         if !listener_protocol_mode_is_supported(listener) {
             acc.warnings.push(format!(
                 "Gateway API ListenerSet {:?}/{:?} listener {:?} rejected: \
-                 spec.listeners[].tls.mode must be Passthrough for protocol TLS",
+                 spec.listeners[].tls.mode must be Terminate or Passthrough for protocol TLS",
                 object.metadata.namespace, object.metadata.name, listener_name
             ));
         }

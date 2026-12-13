@@ -373,15 +373,12 @@ pub(super) fn translate(
             Ok(true)
         }
         "TLSRoute" => {
-            // Gateway API TLSRoute is SNI-matched TLS passthrough on TLS
-            // listeners (typically `tls.mode: Passthrough`): peek ClientHello
-            // SNI against route hostnames and forward encrypted bytes with no
-            // termination — same stream+SNI machinery as VirtualService tls[]
-            // and east-west passthrough. BackendScheme::Tcp + passthrough is
-            // required; Tcps without passthrough would terminate or originate
-            // TLS and ignore hostname SNI selection.
-            for mut proxy in l4_route_proxies(object, acc, BackendScheme::Tcp)? {
-                proxy.passthrough = true;
+            // Gateway API TLSRoute supports both `tls.mode: Passthrough`
+            // (SNI-matched encrypted passthrough) and `tls.mode: Terminate`
+            // (SNI-matched frontend TLS termination forwarding decrypted TCP to
+            // the backend). `l4_route_proxies` sets `passthrough` and
+            // `frontend_tls` per attached listener binding.
+            for proxy in l4_route_proxies(object, acc, BackendScheme::Tcp)? {
                 acc.upsert_proxy(proxy, SourceKind::GatewayApi);
             }
             Ok(true)
@@ -1549,7 +1546,7 @@ pub(super) fn collect_gateway_listener_policy(
         if !listener_protocol_mode_is_supported(listener) {
             acc.warnings.push(format!(
                 "Gateway API Gateway {:?}/{:?} listener {:?} rejected: spec.listeners[].tls.mode \
-                 must be Passthrough for protocol TLS",
+                 must be Terminate or Passthrough for protocol TLS",
                 object.metadata.namespace, object.metadata.name, listener_name
             ));
         }
@@ -1731,6 +1728,12 @@ fn listener_is_effective_tls_serving_claim(
 /// status and warnings stay one decision per physical shape — never a second
 /// plaintext-vs-TLS message for claims already withdrawn as family conflicts.
 pub(super) fn refuse_incompatible_same_port_listeners(acc: &mut K8sAccumulator) {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum SamePortFamily {
+        Http,
+        TcpStream,
+    }
+
     #[derive(Default)]
     struct PortClaims {
         plaintext: Vec<GatewayApiListenerKey>,
@@ -1752,7 +1755,7 @@ pub(super) fn refuse_incompatible_same_port_listeners(acc: &mut K8sAccumulator) 
     // so this is bounded by the number of listener policies in the snapshot.
     loop {
         let plan = plan_gateway_frontend_tls_namespace_slots(acc);
-        let mut claims_by_port: BTreeMap<u16, PortClaims> = BTreeMap::new();
+        let mut claims_by_port: BTreeMap<(SamePortFamily, u16), PortClaims> = BTreeMap::new();
         // Family arbitration (HTTP-family vs raw TCP/TLS stream) already
         // withdrew these and recorded Gateway status conflicts; do not
         // re-claim them into plaintext-vs-TLS arbitration.
@@ -1762,22 +1765,24 @@ pub(super) fn refuse_incompatible_same_port_listeners(acc: &mut K8sAccumulator) 
             if already_conflicted.contains(key) {
                 continue;
             }
-            // Only the HTTP family shares the HTTP-route socket set — the same
-            // protocols `listener_route_kinds_for_protocol` admits HTTPRoute /
-            // GRPCRoute on. A TLS-passthrough or L4 listener on the same number
-            // is a different datapath entirely and must not be dragged in here.
-            if !policy.materializable
-                || !matches!(
-                    policy.protocol.as_str(),
-                    "HTTP" | "HTTPS" | "GRPC" | "GRPCS"
-                )
-            {
+            if !policy.materializable {
                 continue;
             }
+            // Arbitrate within each TCP listener family independently (HTTP vs
+            // TcpStream on the same port was already resolved by family
+            // arbitration in `listenerset::resolve_listenerset_listener_conflicts`):
+            // - Http: plaintext (HTTP/GRPC) vs terminating TLS (HTTPS/GRPCS)
+            // - TcpStream: non-terminating (TCP / TLS Passthrough) vs
+            //   terminating TLS (TLS Terminate)
+            let family = match policy.protocol.as_str() {
+                "HTTP" | "HTTPS" | "GRPC" | "GRPCS" => SamePortFamily::Http,
+                "TCP" | "TLS" => SamePortFamily::TcpStream,
+                _ => continue,
+            };
             let Some(port) = policy.port.and_then(|port| u16::try_from(port).ok()) else {
                 continue;
             };
-            let claims = claims_by_port.entry(port).or_default();
+            let claims = claims_by_port.entry((family, port)).or_default();
             if policy.requires_frontend_tls {
                 if listener_is_effective_tls_serving_claim(key, policy, &plan) {
                     claims.effective_tls.push((
@@ -1801,7 +1806,7 @@ pub(super) fn refuse_incompatible_same_port_listeners(acc: &mut K8sAccumulator) 
 
         let mut refused: Vec<(GatewayApiListenerKey, GatewayApiListenerConflict)> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
-        for (port, claims) in claims_by_port {
+        for ((_, port), claims) in claims_by_port {
             let protocol_conflict =
                 !claims.plaintext.is_empty() && !claims.effective_tls.is_empty();
             // Compare complete per-namespace serving sets. Multi-certificate SNI
@@ -2236,20 +2241,27 @@ fn listener_is_tls_protocol(listener: &Value) -> bool {
     string_field(listener, "protocol").is_some_and(|protocol| protocol.eq_ignore_ascii_case("TLS"))
 }
 
-/// Ferrum implements the Gateway API TLSRoute core behavior: encrypted SNI
-/// passthrough. The separate TLSRouteModeTerminate feature is not advertised
-/// and must not be materialized as passthrough or poison the HTTPS certificate
-/// slot until its decrypt-and-forward semantics are implemented end to end.
+/// Ferrum supports both Gateway API `protocol: TLS` modes: `Passthrough`
+/// (encrypted SNI passthrough) and `Terminate` (the Gateway API default when
+/// `tls.mode` is omitted: SNI-matched frontend TLS termination forwarding
+/// decrypted TCP to the backend). Any other `tls.mode` value is rejected.
 pub(crate) fn listener_protocol_mode_is_supported(listener: &Value) -> bool {
-    !listener_is_tls_protocol(listener)
-        || listener
-            .get("tls")
-            .and_then(|tls| string_field(tls, "mode"))
-            .is_some_and(|mode| mode.eq_ignore_ascii_case("Passthrough"))
+    if !listener_is_tls_protocol(listener) {
+        return true;
+    }
+    match listener
+        .get("tls")
+        .and_then(|tls| string_field(tls, "mode"))
+    {
+        None => true,
+        Some(mode) => {
+            mode.eq_ignore_ascii_case("Passthrough") || mode.eq_ignore_ascii_case("Terminate")
+        }
+    }
 }
 
 pub(crate) fn listener_requires_frontend_tls(listener: &Value) -> bool {
-    listener_is_terminating_tls(listener) && !listener_is_tls_protocol(listener)
+    listener_is_terminating_tls(listener)
 }
 
 /// Every `(cert_source, key_source)` pair a listener's `certificateRefs` name,
@@ -4752,17 +4764,24 @@ fn route_materialized_parent_ref_keys_for_namespace(
     refs
 }
 
+#[derive(Clone, Debug)]
+struct L4ListenerBinding {
+    port: u16,
+    hosts: Vec<String>,
+    terminate_tls: bool,
+}
+
 fn l4_route_listener_bindings_for_namespace(
     object: &K8sObject,
     acc: &K8sAccumulator,
     namespace_filter: Option<&str>,
-) -> Vec<(u16, Vec<String>)> {
+) -> Vec<L4ListenerBinding> {
     let requested_hostnames: Vec<String> = string_array(&object.spec, "hostnames")
         .into_iter()
         .map(|hostname| normalize_gateway_hostname(&hostname))
         .collect();
     let route_hostnames = hostnames_for_listener_intersection(&requested_hostnames);
-    let mut bindings: BTreeMap<u16, Vec<String>> = BTreeMap::new();
+    let mut bindings: BTreeMap<(u16, bool), Vec<String>> = BTreeMap::new();
     for parent_ref in object
         .spec
         .get("parentRefs")
@@ -4784,7 +4803,8 @@ fn l4_route_listener_bindings_for_namespace(
                 && route_listener_policy_materializes_route(acc, object, parent_namespace, policy)
                 && let Some(port) = policy.port.and_then(|port| u16::try_from(port).ok())
             {
-                let hosts = bindings.entry(port).or_default();
+                let terminate_tls = object.kind == "TLSRoute" && policy.requires_frontend_tls;
+                let hosts = bindings.entry((port, terminate_tls)).or_default();
                 if object.kind == "TLSRoute" {
                     let listener_hostname = policy.hostname.as_deref().unwrap_or("*");
                     hosts.extend(route_hostnames.iter().filter_map(|route_hostname| {
@@ -4796,10 +4816,25 @@ fn l4_route_listener_bindings_for_namespace(
     }
     bindings
         .into_iter()
-        .filter_map(|(port, mut hosts)| {
+        .filter_map(|((port, terminate_tls), mut hosts)| {
             hosts.sort();
             hosts.dedup();
-            (object.kind != "TLSRoute" || !hosts.is_empty()).then_some((port, hosts))
+            if object.kind == "TLSRoute" {
+                if hosts.is_empty() {
+                    return None;
+                }
+                // Bare `"*"` from intersecting an unconstrained listener with
+                // an unconstrained TLSRoute represents the stream SNI catch-all
+                // tier (`hosts: []`), not a literal `"*"` hostname.
+                if hosts.iter().any(|h| h == "*") {
+                    hosts.clear();
+                }
+            }
+            Some(L4ListenerBinding {
+                port,
+                hosts,
+                terminate_tls,
+            })
         })
         .collect()
 }
@@ -4882,7 +4917,7 @@ fn mesh_services_from_gateway(
             if !listener_protocol_mode_is_supported(listener) {
                 acc.warnings.push(format!(
                     "Gateway API Gateway {:?}/{:?} listener {:?} uses unsupported protocol TLS \
-                     with a non-Passthrough mode and will not be exposed",
+                     mode (must be Terminate or Passthrough) and will not be exposed",
                     object.metadata.namespace, object.metadata.name, listener_name
                 ));
                 return Ok(());
@@ -8567,8 +8602,12 @@ fn l4_route_proxies_for_namespace(
         (
             ports
                 .into_iter()
-                .map(|port| (port, Vec::new()))
-                .collect::<Vec<(u16, Vec<String>)>>(),
+                .map(|port| L4ListenerBinding {
+                    port,
+                    hosts: Vec::new(),
+                    terminate_tls: false,
+                })
+                .collect::<Vec<L4ListenerBinding>>(),
             parent_refs,
         )
     } else {
@@ -8648,7 +8687,11 @@ fn l4_route_proxies_for_namespace(
         }
 
         let listen_bindings = if materialized_listener_bindings.is_empty() {
-            vec![(resolved.fallback_listen_port, fallback_hosts.clone())]
+            vec![L4ListenerBinding {
+                port: resolved.fallback_listen_port,
+                hosts: fallback_hosts.clone(),
+                terminate_tls: false,
+            }]
         } else {
             materialized_listener_bindings.clone()
         };
@@ -8715,7 +8758,9 @@ fn l4_route_proxies_for_namespace(
             (String::new(), 0, Some(upstream_id))
         };
 
-        for (listen_port_index, (listen_port, hosts)) in listen_bindings.iter().enumerate() {
+        for (listen_port_index, binding) in listen_bindings.iter().enumerate() {
+            let listen_port = &binding.port;
+            let hosts = &binding.hosts;
             let base_suffix = if listen_bindings.len() == 1 {
                 rule_suffix.clone()
             } else {
@@ -8780,6 +8825,10 @@ fn l4_route_proxies_for_namespace(
                     retry: None,
                     backend_read_timeout_ms: None,
                 });
+                if object.kind == "TLSRoute" {
+                    proxy.frontend_tls = binding.terminate_tls;
+                    proxy.passthrough = !binding.terminate_tls;
+                }
                 if scheme.is_udp() {
                     super::udp_amplification_policy::apply_to_generated_proxy(
                         acc,
@@ -16594,7 +16643,8 @@ mod tests {
     }
 
     #[test]
-    fn tls_route_rejects_terminate_listener_without_backend_port_fallback() {
+    fn tls_route_rejects_terminate_listener_without_certificate_refs_and_without_backend_port_fallback()
+     {
         let gateway = object(
             "Gateway",
             serde_json::json!({
@@ -16619,8 +16669,50 @@ mod tests {
             }),
         );
 
+        let translation = translate_k8s_objects(&[gateway, route], options())
+            .expect("missing certificateRefs leaves the listener unmaterialized");
+
+        assert!(
+            translation.config.proxies.is_empty(),
+            "a Terminate listener without valid certificateRefs must not expose a proxy or fall back to backend port"
+        );
+        assert!(
+            translation
+                .config
+                .frontend_tls_certificate_sources
+                .is_empty(),
+            "missing certificateRefs must not materialize frontend TLS sources"
+        );
+    }
+
+    #[test]
+    fn tls_route_rejects_unknown_tls_mode_without_backend_port_fallback() {
+        let gateway = object(
+            "Gateway",
+            serde_json::json!({
+                "gatewayClassName": "ferrum",
+                "listeners": [{
+                    "name": "tls-bogus",
+                    "port": 15443,
+                    "protocol": "TLS",
+                    "tls": {"mode": "UnsupportedMode"},
+                    "allowedRoutes": {"kinds": [{"kind": "TLSRoute"}]}
+                }]
+            }),
+        );
+        let route = object(
+            "TLSRoute",
+            serde_json::json!({
+                "parentRefs": [{"name": "sample", "sectionName": "tls-bogus"}],
+                "hostnames": ["db.example.com"],
+                "rules": [{
+                    "backendRefs": [{"name": "db", "port": 5432}]
+                }]
+            }),
+        );
+
         let error = translate_k8s_objects(&[gateway, route], options())
-            .expect_err("TLSRouteModeTerminate must fail closed until implemented");
+            .expect_err("unknown TLS listener mode must fail closed");
 
         assert!(error.to_string().contains("not permitted"));
         assert!(error.to_string().contains("Gateway listener"));

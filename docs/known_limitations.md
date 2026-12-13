@@ -29,7 +29,6 @@ The mesh product contract, including every open mesh deferral, is
 |---|---|---|---|
 | HTTPRoute / GRPCRoute filters `RequestMirror`, `CORS`, `ExternalAuth`, `ExtensionRef`, and `backendRefs[].filters` | Not implemented. The route is refused with `Accepted=False` / `IncompatibleFilters` and `Programmed=False`; other valid routes stay programmed. | Remove the filter, or use the equivalent Ferrum plugin (`request_mirror`, `cors`, an auth plugin) on a natively configured proxy. | [gateway_api_conformance.md → Rule-filter admission](gateway_api_conformance.md#rule-filter-admission), [CONFORMANCE.md](../CONFORMANCE.md) |
 | GRPCRoute `timeouts` and `retry` | Refused with `Accepted=False` / `UnsupportedValue` (upstream does not define them for GRPCRoute). | Set timeouts and retries on the gRPC client, or on a natively configured proxy. | [CONFORMANCE.md](../CONFORMANCE.md) |
-| `TLSRoute` Terminate mode (`TLSRouteModeTerminate`) | Not implemented. A non-Passthrough TLS listener is refused with `Accepted=False` / `UnsupportedProtocol`; it never falls back to a backend-port listener. | Use TLS Passthrough, or terminate TLS on an `HTTPS` listener with HTTPRoute. | [gateway_api_conformance.md → Supported-Feature Matrix](gateway_api_conformance.md#supported-feature-matrix) |
 
 ## Service mesh
 

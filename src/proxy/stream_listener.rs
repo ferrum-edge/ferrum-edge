@@ -802,15 +802,36 @@ struct StreamListenerKeyCandidate {
     node_waypoint_udp_destination_member: bool,
 }
 
-/// Whether a stream proxy belongs to the **opaque-TLS SNI routing plane**: it
-/// never terminates or re-originates TLS, so a client's ClientHello reaches the
-/// backend verbatim and `server_name` is a usable route predicate.
+/// Whether a stream proxy belongs to a **TLS SNI routing plane** (opaque-TLS
+/// passthrough/plain TCP, or terminating frontend-TLS TCP/TCPS such as Gateway
+/// API `TLSRoute` Terminate mode).
 ///
-/// Mirrors `Proxy::joins_opaque_tls_sni_plane` on the config type; both must
-/// stay in step or a listener would be grouped one way and validated another.
+/// Mirrors `Proxy::joins_tls_sni_plane` on the config type; both must stay in
+/// step or a listener would be grouped one way and validated another.
 #[inline]
 fn joins_sni_plane(passthrough: bool, scheme: BackendScheme, frontend_tls: bool) -> bool {
-    passthrough || (!frontend_tls && matches!(scheme, BackendScheme::Tcp))
+    passthrough
+        || (!frontend_tls && matches!(scheme, BackendScheme::Tcp))
+        || (!passthrough
+            && frontend_tls
+            && matches!(scheme, BackendScheme::Tcp | BackendScheme::Tcps))
+}
+
+/// Build the stream-listener companion `rustls::ServerConfig` with
+/// `alpn_protocols` cleared so terminating raw-TCP/TLS listeners (such as
+/// Gateway API `TLSRoute` Terminate mode) accept arbitrary non-HTTP client ALPN
+/// proposals instead of failing with `NoApplicationProtocol` against HTTP's
+/// `["h2", "http/1.1"]` list.
+fn stream_server_config_without_alpn(
+    tls_config: Option<&Arc<rustls::ServerConfig>>,
+) -> Option<Arc<rustls::ServerConfig>> {
+    let cfg = tls_config?;
+    if cfg.alpn_protocols.is_empty() {
+        return Some(Arc::clone(cfg));
+    }
+    let mut cloned = (**cfg).clone();
+    cloned.alpn_protocols.clear();
+    Some(Arc::new(cloned))
 }
 
 /// Whether a candidate is a member of its port's `__sni_{port}` group.
@@ -1235,6 +1256,11 @@ pub struct StreamListenerManager {
     /// loaded after `ProxyState::new()` (e.g., file mode where TLS certs are
     /// validated after the proxy state is built).
     frontend_tls_config: Arc<arc_swap::ArcSwap<Option<Arc<rustls::ServerConfig>>>>,
+    /// Companion stream-listener `ServerConfig` with `alpn_protocols` cleared
+    /// (same `CertResolver`, client verifier, cipher suites, and TLS versions
+    /// as `frontend_tls_config`). Kept alongside `frontend_tls_config` so
+    /// `snapshot_frontend_tls_config()` preserves exact `Arc` pointer identity.
+    frontend_tls_stream_config: Arc<arc_swap::ArcSwap<Option<Arc<rustls::ServerConfig>>>>,
     /// DTLS frontend source identity for UDP stream proxies with
     /// `frontend_tls: true`. Stored as a single ArcSwap payload so cert/key
     /// and optional client-CA source strings are published atomically to
@@ -1613,6 +1639,9 @@ impl StreamListenerManager {
             request_epoch,
             circuit_breaker_cache,
             health_checker,
+            frontend_tls_stream_config: Arc::new(arc_swap::ArcSwap::new(Arc::new(
+                stream_server_config_without_alpn(frontend_tls_config.as_ref()),
+            ))),
             frontend_tls_config: Arc::new(arc_swap::ArcSwap::new(Arc::new(frontend_tls_config))),
             frontend_dtls_material: arc_swap::ArcSwap::new(Arc::new(None)),
             frontend_dtls_generation: Arc::new(arc_swap::ArcSwap::new(Arc::new(None))),
@@ -1969,6 +1998,9 @@ impl StreamListenerManager {
     /// a no-op when there are no stream proxies in the config yet.
     pub async fn set_frontend_tls_config(&self, tls_config: Option<Arc<rustls::ServerConfig>>) {
         let is_some = tls_config.is_some();
+        let stream_config = stream_server_config_without_alpn(tls_config.as_ref());
+        self.frontend_tls_stream_config
+            .store(Arc::new(stream_config));
         self.frontend_tls_config.store(Arc::new(tls_config));
         // Reconcile to start any listeners that were deferred due to missing TLS config.
         if is_some {
@@ -2054,6 +2086,9 @@ impl StreamListenerManager {
     /// (followed by a static lifetime — those modes do not call swap).
     /// Mesh reload never live-swaps dedicated `FERRUM_DTLS_*` servers.
     pub fn swap_frontend_tls_config(&self, tls_config: Option<Arc<rustls::ServerConfig>>) {
+        let stream_config = stream_server_config_without_alpn(tls_config.as_ref());
+        self.frontend_tls_stream_config
+            .store(Arc::new(stream_config));
         self.frontend_tls_config.store(Arc::new(tls_config));
     }
 
@@ -3789,7 +3824,7 @@ impl StreamListenerManager {
                 // hand them a fresh per-listener empty slot so the listener task
                 // is unconditionally typed and we don't fork the call path.
                 let tls_slot = if *frontend_tls && !*passthrough {
-                    Arc::clone(&self.frontend_tls_config)
+                    Arc::clone(&self.frontend_tls_stream_config)
                 } else {
                     Arc::new(arc_swap::ArcSwap::new(Arc::new(None)))
                 };

@@ -4145,7 +4145,11 @@ async fn handle_tcp_connection_inner(
         // ClientHello verbatim and TLS is never terminated here.
         let outcome = super::sni::peek_client_hello_sni(&client_stream, sni_peek_timeout).await;
         stream_ctx.sni_hostname = outcome.hostname().map(str::to_string);
-        match super::sni::admit_opaque_tls_sni(outcome, stream_sni_plaintext_fallback) {
+        // Never honor plaintext fallback on a TLS-terminating listener: a
+        // non-TLS client must fail closed before route resolution or handshake.
+        let effective_plaintext_fallback =
+            stream_sni_plaintext_fallback && frontend_tls_config.is_none();
+        match super::sni::admit_opaque_tls_sni(outcome, effective_plaintext_fallback) {
             super::sni::SniAdmission::Route(sni) => sni,
             super::sni::SniAdmission::Refuse(reason) => {
                 // Fail closed BEFORE route resolution, so no backend is
@@ -5134,7 +5138,26 @@ async fn handle_tcp_connection_inner(
                 });
                 stream_ctx.tls_client_cert_der = peer_cert_der;
                 stream_ctx.tls_client_cert_chain_der = peer_chain_tail_der;
-                stream_ctx.sni_hostname = accepted.sni_hostname.take();
+                let negotiated_sni = accepted
+                    .sni_hostname
+                    .take()
+                    .as_deref()
+                    .and_then(crate::proxy::sni::normalize_received_server_name);
+                if shared_port_uses_sni {
+                    let expected_sni = shared_port_sni
+                        .as_deref()
+                        .and_then(crate::proxy::sni::normalize_received_server_name);
+                    if negotiated_sni != expected_sni {
+                        return Err(StreamSetupError::new(
+                            StreamSetupKind::FrontendTlsHandshake,
+                            format!(
+                                "from {remote_addr}: kTLS handshake server_name disagreed with pre-handshake SNI route selection"
+                            ),
+                        )
+                        .into());
+                    }
+                }
+                stream_ctx.sni_hostname = negotiated_sni;
 
                 // Mark the connection as TLS-terminated for any first-bytes-aware
                 // plugin (see the buffered branch below for the rationale). The
@@ -5210,11 +5233,26 @@ async fn handle_tcp_connection_inner(
         });
         stream_ctx.tls_client_cert_der = peer_cert_der;
         stream_ctx.tls_client_cert_chain_der = peer_chain_tail_der;
-        stream_ctx.sni_hostname = tls_stream
+        let negotiated_sni = tls_stream
             .get_ref()
             .1
             .server_name()
             .and_then(crate::proxy::sni::normalize_received_server_name);
+        if shared_port_uses_sni {
+            let expected_sni = shared_port_sni
+                .as_deref()
+                .and_then(crate::proxy::sni::normalize_received_server_name);
+            if negotiated_sni != expected_sni {
+                return Err(StreamSetupError::new(
+                    StreamSetupKind::FrontendTlsHandshake,
+                    format!(
+                        "from {remote_addr}: TLS handshake server_name disagreed with pre-handshake SNI route selection"
+                    ),
+                )
+                .into());
+            }
+        }
+        stream_ctx.sni_hostname = negotiated_sni;
 
         // Register immediately after the handshake exposes its verified peer
         // certificate, before decrypted first-byte inspection or stream-connect

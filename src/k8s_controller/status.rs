@@ -2242,7 +2242,7 @@ fn gateway_listener_statuses(
             let accepted_message = if !gateway_accepted {
                 "Ferrum rejected this Gateway"
             } else if !listener_protocol_mode_is_supported(listener) {
-                "Ferrum supports protocol TLS only with spec.listeners[].tls.mode=Passthrough"
+                "Ferrum supports protocol TLS only with spec.listeners[].tls.mode=Terminate or Passthrough"
             } else if !route_kinds.protocol_supported {
                 "Ferrum does not support this listener protocol"
             } else if let Some(conflict) = physical_conflict {
@@ -2521,12 +2521,19 @@ fn listener_protocol_mode_is_supported(listener: &Value) -> bool {
         .get("protocol")
         .and_then(Value::as_str)
         .is_some_and(|protocol| protocol.eq_ignore_ascii_case("TLS"));
-    !is_tls
-        || listener
-            .get("tls")
-            .and_then(|tls| tls.get("mode"))
-            .and_then(Value::as_str)
-            .is_some_and(|mode| mode.eq_ignore_ascii_case("Passthrough"))
+    if !is_tls {
+        return true;
+    }
+    match listener
+        .get("tls")
+        .and_then(|tls| tls.get("mode"))
+        .and_then(Value::as_str)
+    {
+        None => true,
+        Some(mode) => {
+            mode.eq_ignore_ascii_case("Passthrough") || mode.eq_ignore_ascii_case("Terminate")
+        }
+    }
 }
 
 fn route_allowed_by_listener(
