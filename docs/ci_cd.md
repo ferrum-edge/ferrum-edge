@@ -2385,15 +2385,16 @@ shapes and nothing else:
   input-less `workflow_dispatch` only (no untrusted head can schedule it),
   read-only at workflow and job level, references no secret, pins every action
   to a full commit SHA, bounds every libFuzzer run in wall time / input length /
-  per-input timeout / RSS, re-checks the matrix target against a literal
+  per-input timeout / RSS, re-checks each scheduled target against a literal
   allowlist before it reaches a command line, rejects symlinks and other
   non-regular crash-artifact objects, and bounds regular artifacts by size and
   count **before** publication — with the upload gated on that bounding step
   having succeeded, from one fixed path, at short retention. Its environment
   carries the same empty wrapper and `RUSTFLAGS` overrides as the smoke job.
-  Each matrix job gives cold sanitizer compilation a 90-minute outer deadline
-  and uses 16 codegen units; the target itself remains independently capped at
-  300 seconds, so build variance cannot widen the actual fuzzing budget.
+  The single consolidated job compiles once with 16 codegen units and a
+  180-minute outer deadline across all ten targets; each target remains
+  independently capped at 300 seconds, so build variance cannot widen the
+  actual fuzzing budget.
 - `FUZZ_SANITIZER_SMOKE_WORKFLOW` — the whole of
   `.github/workflows/fuzz-smoke-main.yml`, the push-to-main bounded libFuzzer
   budget that the adopted `fuzz-smoke` generation no longer carries. Same
@@ -2547,8 +2548,9 @@ GHA backend, widening the cached directory, deleting the `datagram_client_addres
 the generic 4 KiB ceiling, and pointing it at a target the loop already covers.
 
 The scheduled lane's own contract carries the same target inventory: the
-`fuzz.yml` freeze includes `datagram_client_address` in both the matrix and the
-shell allowlist, and the self-test rejects a revision that drops it from either.
+`fuzz.yml` freeze includes `datagram_client_address` in both the target list and
+the shell allowlist, and the self-test rejects a revision that drops it from
+either.
 
 The aggregate wiring is unaffected: this is still one job named `fuzz-smoke`,
 so `CI_FUZZ_SMOKE_AGGREGATE_INSERTIONS` and the `require_planned_gate "Fuzz Smoke"`

@@ -5,7 +5,7 @@
 //! for a year before either libFuzzer lane ran it: registration and scheduling
 //! are separate facts, and nothing compared them. These tests compare them.
 //!
-//! The two libFuzzer lanes are the scheduled `fuzz.yml` matrix and the
+//! The two libFuzzer lanes are the scheduled `fuzz.yml` target loop and the
 //! push-to-main bounded budget in `fuzz-smoke-main.yml` (which left the
 //! required `ci.yml` `fuzz-smoke` job in the 2026-11-09 test sweep; that job is
 //! now the property gate alone). Both are byte-frozen by the trusted Cross
@@ -51,7 +51,7 @@ fn repo_path(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
 }
 
-/// The literal `case` alternation the scheduled lane re-checks its matrix value
+/// The literal `case` alternation the scheduled lane re-checks each target
 /// against before it can reach a command line.
 fn scheduled_shell_allowlist() -> Vec<&'static str> {
     let line = FUZZ_WORKFLOW
@@ -64,6 +64,20 @@ fn scheduled_shell_allowlist() -> Vec<&'static str> {
         .trim_end_matches(')')
         .split('|')
         .map(str::trim)
+        .collect()
+}
+
+/// Every literal target listed in the scheduled lane's `targets=(...)` array.
+fn scheduled_target_list() -> Vec<&'static str> {
+    let (_, after_open) = FUZZ_WORKFLOW
+        .split_once("          targets=(\n")
+        .expect("fuzz.yml carries the literal targets array");
+    let (body, _) = after_open
+        .split_once("          )\n")
+        .expect("fuzz.yml closes the literal targets array");
+    body.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
         .collect()
 }
 
@@ -96,15 +110,17 @@ fn every_registered_fuzz_target_has_a_target_source_and_seed_corpus() {
 
 #[test]
 fn every_registered_fuzz_target_is_scheduled_in_both_libfuzzer_lanes() {
+    let scheduled_targets = scheduled_target_list();
+    let allowlist = scheduled_shell_allowlist();
     for target in registered_targets() {
         assert!(
-            FUZZ_WORKFLOW.contains(&format!("          - {target}\n")),
-            "fuzz target {target} is missing from the fuzz.yml sanitizer matrix"
+            scheduled_targets.contains(&target.as_str()),
+            "fuzz target {target} is missing from the fuzz.yml scheduled target list"
         );
-        // The matrix value reaches the shell only through a literal allowlist,
-        // so a matrix entry that is not also allowlisted fails the lane closed.
+        // Each target reaches the shell only through a literal allowlist, so a
+        // target entry that is not also allowlisted fails the lane closed.
         assert!(
-            scheduled_shell_allowlist().contains(&target.as_str()),
+            allowlist.contains(&target.as_str()),
             "fuzz target {target} is missing from the fuzz.yml shell allowlist"
         );
         assert!(

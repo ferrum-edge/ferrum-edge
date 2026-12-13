@@ -21,8 +21,8 @@ only under `fuzz/` — the production `ferrum-edge` binary does not depend on th
 
 The `datagram_client_address` target parses attacker-controlled UDP bytes
 entirely **before** the MAC decision, so it is scheduled in **both** required
-lanes (issue #4442): the `.github/workflows/fuzz.yml` sanitizer matrix and its
-shell allowlist, and the byte-frozen push-to-main bounded budget in
+lanes (issue #4442): the `.github/workflows/fuzz.yml` scheduled sanitizer target
+list and its shell allowlist, and the byte-frozen push-to-main bounded budget in
 `.github/workflows/fuzz-smoke-main.yml`. Its entry point walks the header, both
 application-reserved TLVs (`0xE0` authentication tag, `0xE1` freshness record),
 and — when a freshness TLV is present — the fixed-length freshness value.
@@ -96,10 +96,12 @@ rejects crash artifacts larger than 64 KiB before upload.
   sanitizer build kept main's serialized `CI` run open for 25–55 minutes after
   every other job had finished, while every target reached `-runs=512` in 0–2
   seconds. Its cache holds only the Cargo registry (`cache-targets: "false"`).
-- **Scheduled sanitizer lane** (`.github/workflows/fuzz.yml`): AddressSanitizer
-  builds of all ten targets, 300 s per target at `-max_len=65536`, bounded
-  crash artifacts uploaded after size/count checks, a 2048 MiB RSS cap, 7-day
-  retention, and concurrency capped at two targets. Unchanged by #3902/#4238.
+- **Scheduled sanitizer lane** (`.github/workflows/fuzz.yml`): single-job
+  AddressSanitizer build of all ten targets (one shared compile with a bounded
+  16 GiB `/mnt` swapfile and `cache-targets: "false"`), 300 s per target at
+  `-max_len=65536`, bounded crash artifacts uploaded after size/count checks, a
+  2048 MiB RSS cap, and 7-day retention. Every target runs even if an earlier
+  target fails. Unchanged by #3902/#4238.
 
 `cargo fuzz run` defaults to AddressSanitizer, so the bounded budget is a
 sanitizer build in both libFuzzer lanes. That build, not the fuzzing, is the
@@ -117,8 +119,8 @@ uses no remote compiler-cache backend. Both smoke caches (`fuzz-property-smoke` 
 `${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}`: pull
 requests (including same-repository PR refs and forks), `merge_group`, and
 `workflow_dispatch` never publish one. The scheduled `fuzz.yml` lane keeps its
-own frozen `fuzz-sanitized` cache, which runs only on `schedule` and
-`workflow_dispatch` and has no such predicate.
+own frozen `fuzz-sanitized` registry-only cache (`cache-targets: "false"`),
+saving only on scheduled `main` runs (`github.event_name == 'schedule' && github.ref == 'refs/heads/main'`).
 The credential-bearing sccache GHA backend is never enabled. After a
 successful property-smoke command the run logs `Fuzz property smoke seconds`,
 and after a successful sanitizer budget `Fuzz sanitizer lane seconds`; both
@@ -199,10 +201,11 @@ double-count shared pages and root-cgroup counters may include other runner
 processes, so no sample alone proves a rustc OOM; compare the final samples and
 OOM counters with the runner's termination annotation.
 
-Both sanitizer lanes (`fuzz-smoke-main.yml` on main/manual and the scheduled `fuzz.yml`)
-add a bounded 12 GiB swap file under `/mnt` before building, because the
+Both sanitizer lanes add a bounded swap file under `/mnt` before building
+(12 GiB in `fuzz-smoke-main.yml`, 16 GiB in the scheduled `fuzz.yml`), because the
 AddressSanitizer release compile exceeds a 16 GiB RAM + 3 GiB swap runner (the
-2026-10-01 observer sample recorded a 14.6 GiB rustc RSS peak). Provisioning
+2026-10-01 observer sample recorded a 14.6 GiB rustc RSS peak; 2026-12-13 reached
+15.3 GiB RSS plus 7.7 GiB active swap). Provisioning
 fails visibly if allocation or activation fails; toolchain, profile, sanitizer,
 targets, and every libFuzzer bound are unchanged. Trial data and the scheduled
 lane's failure history are on issue
