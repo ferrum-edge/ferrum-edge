@@ -174,13 +174,14 @@ def validate_workflow_text(text: str, failures: list[str]) -> None:
         "matrix job must not receive actions: write",
         failures,
     )
+    live_matrix = _COMMENT_RE.sub("", matrix)
     swap_cmds = (
         "sudo fallocate -l 12G /mnt/ferrum-swapfile",
         "sudo chmod 600 /mnt/ferrum-swapfile",
         "sudo mkswap /mnt/ferrum-swapfile",
         "sudo swapon /mnt/ferrum-swapfile",
     )
-    swap_positions = [matrix.find(cmd) for cmd in swap_cmds]
+    swap_positions = [live_matrix.find(cmd) for cmd in swap_cmds]
     require(
         all(pos >= 0 for pos in swap_positions)
         and swap_positions == sorted(swap_positions),
@@ -190,8 +191,8 @@ def validate_workflow_text(text: str, failures: list[str]) -> None:
     )
     release_build_cmd = "cargo build --release --bin ferrum-edge"
     precompile_cmd = "cargo test --test functional_tests --no-run"
-    release_pos = matrix.find(release_build_cmd)
-    precompile_pos = matrix.find(precompile_cmd)
+    release_pos = live_matrix.find(release_build_cmd)
+    precompile_pos = live_matrix.find(precompile_cmd)
     require(
         release_pos >= 0,
         "matrix job must prebuild target/release/ferrum-edge before running the suite",
@@ -209,7 +210,7 @@ def validate_workflow_text(text: str, failures: list[str]) -> None:
             "matrix job must activate /mnt/ferrum-swapfile before release and functional_tests compiles",
             failures,
         )
-    docker_pos = matrix.find("docker run ")
+    docker_pos = live_matrix.find("docker run ")
     if docker_pos >= 0 and release_pos >= 0:
         require(
             release_pos < docker_pos,
@@ -223,9 +224,8 @@ def validate_workflow_text(text: str, failures: list[str]) -> None:
             failures,
         )
     # Scope FERRUM_SKIP_GATEWAY_BUILD: "1" to the actual execution step (or
-    # job-level env), not a neighbouring precompile step whose env does not
-    # carry forward in GitHub Actions.
-    job_preamble, _, steps_section = matrix.partition("\n    steps:\n")
+    # job-level env), not a neighbouring precompile step or comment.
+    job_preamble, _, steps_section = live_matrix.partition("\n    steps:\n")
     step_blocks = re.split(r"(?m)^      - ", steps_section)[1:] if steps_section else []
     run_steps = [
         block
@@ -246,13 +246,10 @@ def validate_workflow_text(text: str, failures: list[str]) -> None:
             "so the test skips nested cargo builds",
             failures,
         )
-    for line in matrix.splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith("#"):
-            continue
-        if "pg_isready" in stripped:
+    for line in live_matrix.splitlines():
+        if "pg_isready" in line:
             require(
-                "-h 127.0.0.1" in stripped,
+                "-h 127.0.0.1" in line,
                 "PostgreSQL pg_isready probes must use -h 127.0.0.1 to avoid the socket-only initdb race",
                 failures,
             )
@@ -728,6 +725,28 @@ jobs:
     )
     if not any("pg_isready" in item for item in socket_pg_ready_failures):
         failures.append("self-test expected socket-only pg_isready probe to fail")
+
+    commented_swap_failures: list[str] = []
+    validate_workflow_text(
+        good_workflow.replace(
+            "sudo swapon /mnt/ferrum-swapfile",
+            "# sudo swapon /mnt/ferrum-swapfile",
+        ),
+        commented_swap_failures,
+    )
+    if not any("ferrum-swapfile" in item for item in commented_swap_failures):
+        failures.append("self-test expected commented-out swapon to fail")
+
+    commented_skip_failures: list[str] = []
+    validate_workflow_text(
+        good_workflow.replace(
+            'FERRUM_SKIP_GATEWAY_BUILD: "1"',
+            'FERRUM_SKIP_GATEWAY_BUILD: "0" # FERRUM_SKIP_GATEWAY_BUILD: "1"',
+        ),
+        commented_skip_failures,
+    )
+    if not any("FERRUM_SKIP_GATEWAY_BUILD" in item for item in commented_skip_failures):
+        failures.append("self-test expected commented-out FERRUM_SKIP_GATEWAY_BUILD to fail")
 
     good_freshness = """
 name: Scheduled Scaling Gate Freshness

@@ -822,6 +822,14 @@ fn batch_pre_persist_lease_loss_is_the_documented_retryable_shape() {
 /// (`exit code 143` / runner shutdown signal).
 #[test]
 fn scaling_workflow_and_harnesses_avoid_nested_release_rebuilds_and_runner_oom() {
+    // Strip YAML/shell comments so commented-out safeguards can never satisfy
+    // the contract.
+    let live_workflow: String = WORKFLOW
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+
     let swap_cmds = [
         "sudo fallocate -l 12G /mnt/ferrum-swapfile",
         "sudo chmod 600 /mnt/ferrum-swapfile",
@@ -831,7 +839,7 @@ fn scaling_workflow_and_harnesses_avoid_nested_release_rebuilds_and_runner_oom()
     let swap_positions: Vec<usize> = swap_cmds
         .iter()
         .map(|cmd| {
-            WORKFLOW
+            live_workflow
                 .find(cmd)
                 .unwrap_or_else(|| panic!("scaling-regression.yml missing swap command: {cmd}"))
         })
@@ -841,13 +849,13 @@ fn scaling_workflow_and_harnesses_avoid_nested_release_rebuilds_and_runner_oom()
         "swap commands must execute in fallocate -> chmod -> mkswap -> swapon order"
     );
     let swapon_pos = *swap_positions.last().expect("swapon position");
-    let release_pos = WORKFLOW
+    let release_pos = live_workflow
         .find("cargo build --release --bin ferrum-edge")
         .expect("scaling-regression.yml must prebuild target/release/ferrum-edge");
-    let precompile_pos = WORKFLOW
+    let precompile_pos = live_workflow
         .find("cargo test --test functional_tests --no-run")
         .expect("scaling-regression.yml must precompile functional_tests");
-    let first_docker_pos = WORKFLOW
+    let first_docker_pos = live_workflow
         .find("docker run ")
         .expect("scaling-regression.yml starts Docker DB containers");
     assert!(
@@ -859,7 +867,7 @@ fn scaling_workflow_and_harnesses_avoid_nested_release_rebuilds_and_runner_oom()
         "release build and functional_tests precompile must run before Docker DB containers start"
     );
 
-    let run_step = WORKFLOW
+    let run_step = live_workflow
         .split("- name: Run scheduled scaling regression")
         .nth(1)
         .expect("Run scheduled scaling regression step")
@@ -870,10 +878,10 @@ fn scaling_workflow_and_harnesses_avoid_nested_release_rebuilds_and_runner_oom()
         run_step.contains("FERRUM_SKIP_GATEWAY_BUILD: \"1\""),
         "Run scheduled scaling regression step must set FERRUM_SKIP_GATEWAY_BUILD: \"1\""
     );
-    for line in WORKFLOW.lines().filter(|line| {
-        let trimmed = line.trim_start();
-        !trimmed.starts_with('#') && trimmed.contains("pg_isready")
-    }) {
+    for line in live_workflow
+        .lines()
+        .filter(|line| line.contains("pg_isready"))
+    {
         assert!(
             line.contains("-h 127.0.0.1"),
             "PostgreSQL pg_isready probe must target TCP 127.0.0.1, got: {line}"
