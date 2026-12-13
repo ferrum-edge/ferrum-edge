@@ -1289,8 +1289,8 @@ fn service_entry_workload_selector_validation_rules() {
     );
 
     // Backward-compatible deprecation window: combining workload_selector with
-    // explicit endpoints remains accepted (explicit endpoints stay
-    // authoritative with a deprecation warning during projection).
+    // explicit endpoints remains accepted — even if the ignored selector names
+    // another namespace — with explicit endpoints staying authoritative.
     let mut both = minimal_valid_service_entry();
     both.resolution = Resolution::Static;
     both.endpoints = vec![MeshEndpoint {
@@ -1303,13 +1303,58 @@ fn service_entry_workload_selector_validation_rules() {
     }];
     both.workload_selector = Some(WorkloadSelector {
         labels: HashMap::from([("app".to_string(), "vm".to_string())]),
-        namespace: None,
+        namespace: Some("other-ns".to_string()),
     });
     let errors = validate_mesh_config(&[], &[], &[], &[], &[both], &[], None);
     assert!(
         errors.is_empty(),
         "legacy combined workload_selector + endpoints must remain accepted during deprecation window: {errors:?}"
     );
+
+    // Invalid: duplicate nonempty port names across TCP/UDP when workload_selector is active (both orders).
+    for ports in [
+        vec![
+            ServicePort {
+                port: 8080,
+                protocol: AppProtocol::Tcp,
+                name: Some("shared".to_string()),
+                target_port: None,
+            },
+            ServicePort {
+                port: 5353,
+                protocol: AppProtocol::Udp,
+                name: Some("shared".to_string()),
+                target_port: None,
+            },
+        ],
+        vec![
+            ServicePort {
+                port: 5353,
+                protocol: AppProtocol::Udp,
+                name: Some("shared".to_string()),
+                target_port: None,
+            },
+            ServicePort {
+                port: 8080,
+                protocol: AppProtocol::Tcp,
+                name: Some("shared".to_string()),
+                target_port: None,
+            },
+        ],
+    ] {
+        let mut dup = minimal_valid_service_entry();
+        dup.resolution = Resolution::Static;
+        dup.ports = ports;
+        dup.workload_selector = Some(WorkloadSelector {
+            labels: HashMap::from([("app".to_string(), "vm".to_string())]),
+            namespace: None,
+        });
+        let errors = validate_mesh_config(&[], &[], &[], &[], &[dup], &[], None);
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate port key")),
+            "duplicate port name with active workload_selector must be rejected: {errors:?}"
+        );
+    }
 
     // Invalid: cross-namespace selector
     let mut cross_ns = minimal_valid_service_entry();

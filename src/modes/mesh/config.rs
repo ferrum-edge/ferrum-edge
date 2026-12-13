@@ -3477,6 +3477,23 @@ pub(crate) struct SelectedWorkloadEndpointInput<'a> {
     pub allow_unknown_port_protocol: bool,
 }
 
+/// Canonical `MeshEndpoint.ports` lookup key for a `ServicePort`:
+/// the port's own non-empty `name` if present, otherwise a non-empty named
+/// `target_port` (`ServiceTargetPort::Name`) so unnamed service ports with a
+/// named `target_port` still resolve per-workload port mappings.
+#[inline]
+pub(crate) fn service_port_endpoint_map_key(se_port: &ServicePort) -> Option<&str> {
+    if let Some(name) = se_port.name.as_deref().filter(|name| !name.is_empty()) {
+        return Some(name);
+    }
+    match se_port.target_port.as_ref() {
+        Some(ServiceTargetPort::Name(target_name)) if !target_name.is_empty() => {
+            Some(target_name.as_str())
+        }
+        _ => None,
+    }
+}
+
 /// Build `MeshEndpoint` records for one matching workload (`Pod` or
 /// `WorkloadEntry`) selected by a `Resolution::Static`
 /// `ServiceEntry.workload_selector`.
@@ -3490,33 +3507,52 @@ pub(crate) struct SelectedWorkloadEndpointInput<'a> {
 ///    transport (`workload_ports`).
 /// 2. `ServiceEntry` `target_port` (numeric `targetPort`, or named `targetPort`
 ///    matching a transport-compatible `workload_ports` entry).
-/// 3. `se_port.port`.
+/// 3. `se_port.port` (when `target_port` is omitted).
 ///
 /// Only declared `ServiceEntry.ports[]` mappings that resolved cleanly are
 /// emitted into `MeshEndpoint.ports`, so transport-incompatible workload ports
-/// can never re-enter the endpoint map.
+/// can never re-enter the endpoint map. Duplicate effective port keys are
+/// skipped defensively (and rejected by validation when `workload_selector` is
+/// active) so two transports sharing a port name can never overwrite one
+/// another.
 pub(crate) fn build_service_entry_endpoints_for_workload(
     se_ports: &[ServicePort],
     workload: &SelectedWorkloadEndpointInput<'_>,
 ) -> (Vec<MeshEndpoint>, usize) {
+    let mut key_counts: HashMap<&str, usize> = HashMap::new();
+    for se_port in se_ports {
+        if let Some(key) = service_port_endpoint_map_key(se_port) {
+            *key_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+
     let mut ports = HashMap::new();
     for se_port in se_ports {
-        let Some(port_name) = se_port.name.as_deref().filter(|name| !name.is_empty()) else {
+        let Some(map_key) = service_port_endpoint_map_key(se_port) else {
             continue;
         };
-        let matching_workload_port = workload
-            .ports
-            .iter()
-            .find(|wp| {
-                wp.name.as_deref() == Some(port_name)
-                    && wp.port != 0
-                    && workload_port_matches_service_transport(
-                        se_port.protocol,
-                        wp.protocol,
-                        workload.allow_unknown_port_protocol,
-                    )
-            })
-            .map(|wp| wp.port);
+        if key_counts.get(map_key).copied().unwrap_or(0) > 1 {
+            continue;
+        }
+        let matching_workload_port = se_port
+            .name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .and_then(|port_name| {
+                workload
+                    .ports
+                    .iter()
+                    .find(|wp| {
+                        wp.name.as_deref() == Some(port_name)
+                            && wp.port != 0
+                            && workload_port_matches_service_transport(
+                                se_port.protocol,
+                                wp.protocol,
+                                workload.allow_unknown_port_protocol,
+                            )
+                    })
+                    .map(|wp| wp.port)
+            });
         let resolved = matching_workload_port.or_else(|| match se_port.target_port.as_ref() {
             Some(ServiceTargetPort::Number(n)) if *n != 0 => Some(*n),
             Some(ServiceTargetPort::Number(_)) => None,
@@ -3536,7 +3572,7 @@ pub(crate) fn build_service_entry_endpoints_for_workload(
             None => (se_port.port != 0).then_some(se_port.port),
         });
         if let Some(target_port) = resolved {
-            ports.insert(port_name.to_string(), target_port);
+            ports.insert(map_key.to_string(), target_port);
         }
     }
 
@@ -3580,8 +3616,23 @@ pub(crate) fn apply_resolved_service_entry_endpoints(
     sort_and_dedup_service_entry_endpoints(&mut selected);
     entry.endpoints = selected;
     if !entry.endpoints.is_empty() {
+        let mut key_counts: HashMap<String, usize> = HashMap::new();
+        for se_port in &entry.ports {
+            if let Some(key) = service_port_endpoint_map_key(se_port) {
+                *key_counts.entry(key.to_string()).or_insert(0) += 1;
+            }
+        }
         for se_port in &mut entry.ports {
-            if se_port.name.as_deref().is_some_and(|name| !name.is_empty()) {
+            // Only clear numeric `target_port` on uniquely named ports whose
+            // per-endpoint dial ports (workload override > numeric targetPort)
+            // are already baked into every selected `MeshEndpoint.ports`. Keep
+            // `ServiceTargetPort::Name(_)` intact so egress materializers know
+            // a missing map entry means "unresolved named target" (fail-closed)
+            // rather than falling back to the service port.
+            if let Some(name) = se_port.name.as_deref().filter(|name| !name.is_empty())
+                && key_counts.get(name).copied().unwrap_or(0) == 1
+                && matches!(se_port.target_port, Some(ServiceTargetPort::Number(_)))
+            {
                 se_port.target_port = None;
             }
         }
@@ -8429,14 +8480,28 @@ fn validate_mesh_config_internal(
                 se.name
             ));
         }
-        if let Some(selector) = se.workload_selector.as_ref()
-            && let Some(selector_ns) = selector.namespace.as_deref()
-            && selector_ns != se.namespace
+        if se.endpoints.is_empty()
+            && let Some(selector) = se.workload_selector.as_ref()
         {
-            errors.push(format!(
-                "ServiceEntry {:?}: workload_selector.namespace ({selector_ns:?}) must match ServiceEntry namespace ({:?})",
-                se.name, se.namespace
-            ));
+            if let Some(selector_ns) = selector.namespace.as_deref()
+                && selector_ns != se.namespace
+            {
+                errors.push(format!(
+                    "ServiceEntry {:?}: workload_selector.namespace ({selector_ns:?}) must match ServiceEntry namespace ({:?})",
+                    se.name, se.namespace
+                ));
+            }
+            let mut seen_port_keys = std::collections::HashSet::new();
+            for se_port in &se.ports {
+                if let Some(key) = service_port_endpoint_map_key(se_port)
+                    && !seen_port_keys.insert(key)
+                {
+                    errors.push(format!(
+                        "ServiceEntry {:?}: duplicate port key {:?} is not allowed with workload_selector",
+                        se.name, key
+                    ));
+                }
+            }
         }
         // Export visibility is security-relevant (issue #2465): an
         // unsupported or self-conflicting list must reject the config rather

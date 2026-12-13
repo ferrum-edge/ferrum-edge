@@ -18751,10 +18751,24 @@ fn resolve_static_udp_dial_endpoints(
             );
             continue;
         };
-        let port = match (numeric_target_port, port_spec.name.as_deref()) {
-            (Some(numeric), _) => numeric,
-            (None, Some(name)) => endpoint.ports.get(name).copied().unwrap_or(port_spec.port),
-            (None, None) => port_spec.port,
+        let has_named_target_port = matches!(
+            port_spec.target_port.as_ref(),
+            Some(crate::modes::mesh::config::ServiceTargetPort::Name(name)) if !name.is_empty()
+        );
+        let lookup_key = crate::modes::mesh::config::service_port_endpoint_map_key(port_spec);
+        let Some(port) = (match (numeric_target_port, lookup_key, has_named_target_port) {
+            (Some(numeric), _, _) => Some(numeric),
+            // When a named `target_port` was declared, an absent endpoint port
+            // mapping means the target failed to resolve (or was transport-
+            // incompatible) — exclude this endpoint rather than silently
+            // dialing the service port.
+            (None, Some(key), true) => endpoint.ports.get(key).copied(),
+            (None, Some(key), false) => {
+                Some(endpoint.ports.get(key).copied().unwrap_or(port_spec.port))
+            }
+            (None, None, _) => Some(port_spec.port),
+        }) else {
+            continue;
         };
         if port == 0 {
             warn!(
@@ -18890,7 +18904,7 @@ fn build_http_egress_for_entry(
             port_spec.port,
             backend_port,
             numeric_target_port,
-            &port_spec.name,
+            crate::modes::mesh::config::service_port_endpoint_map_key(port_spec),
         );
 
         if targets.is_empty() {
@@ -19042,7 +19056,7 @@ fn build_stream_egress_for_entry(
         port_spec.port,
         backend_port,
         numeric_target_port,
-        &port_spec.name,
+        crate::modes::mesh::config::service_port_endpoint_map_key(port_spec),
     );
 
     if targets.is_empty() {
@@ -19177,7 +19191,7 @@ fn build_egress_upstream_targets(
     service_port: u16,
     backend_port: u16,
     numeric_target_port: Option<u16>,
-    port_name: &Option<String>,
+    port_lookup_key: Option<&str>,
 ) -> Vec<UpstreamTarget> {
     if entry.resolution == Resolution::Static {
         entry
@@ -19191,13 +19205,14 @@ fn build_egress_upstream_targets(
                 // A numeric `targetPort` wins over per-endpoint named port maps
                 // for explicit `endpoints[]` ServiceEntries (1.1.1 behavior).
                 // Workload-selected ServiceEntries already resolved per-workload
-                // overrides into `ep.ports[name]` and cleared `target_port`.
+                // overrides into `ep.ports[key]` and cleared numeric `target_port`.
                 // When no numeric `targetPort` is declared, named endpoint ports
-                // must be present on each endpoint so partial maps never route
-                // to an unrelated port.
-                let target_port = match (numeric_target_port, port_name.as_ref()) {
+                // (or unnamed ports carrying a named `target_port`) must be
+                // present on each endpoint so partial/unresolved maps never
+                // route to an unrelated port.
+                let target_port = match (numeric_target_port, port_lookup_key) {
                     (Some(numeric), _) => Some(numeric),
-                    (None, Some(name)) => ep.ports.get(name).copied(),
+                    (None, Some(key)) => ep.ports.get(key).copied(),
                     (None, None) => Some(backend_port),
                 }?;
 

@@ -1560,3 +1560,116 @@ fn native_overweight_matching_workload_is_rejected_at_source_validation() {
         "source validation must reject overweight Workload before projection: {source_errors:?}"
     );
 }
+
+#[test]
+fn unnamed_service_port_with_named_target_port_resolves_and_unresolved_udp_named_target_fails_closed()
+ {
+    // R3 M2 regression:
+    // 1. An unnamed ServicePort with `target_port: Name("app-http")` resolves
+    //    the matching workload port (18080) and dials 18080 on HTTP egress.
+    // 2. A named UDP ServicePort with an unresolved or transport-incompatible
+    //    `target_port: Name("udp-target")` admits ZERO UDP egress destinations
+    //    rather than silently dialing the service port (514).
+    let td = TrustDomain::new("cluster.local").unwrap();
+    let se = ServiceEntry {
+        name: "named-targets".to_string(),
+        namespace: "payments".to_string(),
+        hosts: vec!["named-targets.example".to_string()],
+        endpoints: Vec::new(),
+        resolution: Resolution::Static,
+        location: ServiceEntryLocation::MeshExternal,
+        ports: vec![
+            ServicePort {
+                port: 80,
+                protocol: AppProtocol::Http,
+                name: None,
+                target_port: Some(ServiceTargetPort::Name("app-http".to_string())),
+            },
+            ServicePort {
+                port: 514,
+                protocol: AppProtocol::Udp,
+                name: Some("syslog".to_string()),
+                target_port: Some(ServiceTargetPort::Name("missing-udp".to_string())),
+            },
+        ],
+        export_to: vec!["*".to_string()],
+        workload_selector: Some(WorkloadSelector {
+            labels: HashMap::from([("app".to_string(), "named-target-vm".to_string())]),
+            namespace: None,
+        }),
+    };
+    let wl = Workload {
+        spiffe_id: SpiffeId::from_parts(&td, "ns/payments/sa/vm").unwrap(),
+        selector: WorkloadSelector {
+            labels: HashMap::from([("app".to_string(), "named-target-vm".to_string())]),
+            namespace: Some("payments".to_string()),
+        },
+        service_name: "named-target-vm".to_string(),
+        service_namespace: None,
+        addresses: vec!["198.51.100.120".to_string()],
+        ports: vec![
+            WorkloadPort {
+                port: 18080,
+                protocol: AppProtocol::Http,
+                name: Some("app-http".to_string()),
+            },
+            // Transport-incompatible TCP port sharing the UDP target name must NOT match.
+            WorkloadPort {
+                port: 2514,
+                protocol: AppProtocol::Tcp,
+                name: Some("missing-udp".to_string()),
+            },
+        ],
+        trust_domain: td,
+        namespace: "payments".to_string(),
+        network: None,
+        cluster: None,
+        weight: None,
+        locality: None,
+        service_account: None,
+        pod_uid: None,
+        node_waypoint: None,
+        remote_provenance: false,
+        mesh_transport: None,
+    };
+
+    let cfg = GatewayConfig {
+        mesh: Some(Box::new(MeshConfig {
+            workloads: vec![wl],
+            service_entries: vec![se],
+            ..MeshConfig::default()
+        })),
+        ..GatewayConfig::default()
+    };
+    assert!(cfg.validate_mesh_fields().is_empty());
+
+    let mut egress_rt = default_mesh_runtime();
+    egress_rt.topology = MeshTopology::EgressGateway;
+    egress_rt.namespace = "payments".to_string();
+    egress_rt.egress_stream_enabled = true;
+    egress_rt.egress_stream_allow_plaintext = true;
+
+    let prepared = prepare_gateway_config_via_mesh_slice(cfg, &egress_rt)
+        .expect("egress materialization succeeds");
+
+    // 1. Unnamed HTTP port dialed 18080 (NOT service port 80).
+    let http_up = prepared
+        .upstreams
+        .iter()
+        .find(|u| u.name.as_deref() == Some("named-targets.example") && u.id.ends_with("-80"))
+        .expect("http upstream present");
+    assert_eq!(http_up.targets.len(), 1);
+    assert_eq!(http_up.targets[0].host, "198.51.100.120");
+    assert_eq!(http_up.targets[0].port, 18080);
+
+    // 2. UDP port with unresolved/incompatible named target admitted ZERO destinations.
+    let udp_dests = &prepared
+        .mesh
+        .as_ref()
+        .expect("mesh present")
+        .egress_udp_destinations;
+    assert!(
+        udp_dests.is_empty(),
+        "unresolved UDP named target must fail closed with zero destinations, got {udp_dests:?}"
+    );
+}
