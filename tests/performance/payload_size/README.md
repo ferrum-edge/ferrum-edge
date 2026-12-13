@@ -123,6 +123,17 @@ The table's arithmetic (winner, overhead and latency units) runs in
 RPS; any difference names a winner. A malformed value stops the run with an
 error instead of printing a zero.
 
+## Port conflicts and cleanup
+
+`run_payload_test.sh` requires `lsof` and refuses to start if any of its fixed
+ports (8000, 8443, 5010, 5003, the backend/admin ports, and the Envoy admin port)
+is already bound, printing the port and an `lsof` command to inspect the listener. Cleanup
+stops only the gateway/backend/Envoy PIDs this run started (graceful `SIGTERM`,
+bounded wait, then `SIGKILL`), never whatever else happens to be listening on
+those ports.
+
+## Missing measurements and HTTP/3
+
 A selected measurement that produced no samples at all (no report, or zero
 completed requests) still gets its row and JSON file, but the script then lists
 it and exits 1, so an automated caller cannot mistake it for success. Standard
@@ -133,15 +144,6 @@ HTTP/3 rows start the gateway with `FERRUM_ENABLE_HTTP3=true` (the listener is
 off by default) and wait for the gateway's QUIC socket on UDP 8443 before
 measuring; every other row pins it to `false`, so an inherited value never
 changes what a row measures.
-
-## Port conflicts and cleanup
-
-`run_payload_test.sh` requires `lsof` and refuses to start if any of its fixed
-ports (8000, 8443, 5010, 5003, the backend/admin ports, and the Envoy admin port)
-is already bound, printing the port and an `lsof` command to inspect the listener. Cleanup
-stops only the gateway/backend/Envoy PIDs this run started (graceful `SIGTERM`,
-bounded wait, then `SIGKILL`), never whatever else happens to be listening on
-those ports.
 
 ## Architecture
 
