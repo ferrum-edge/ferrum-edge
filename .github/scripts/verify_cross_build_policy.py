@@ -3387,7 +3387,7 @@ FUZZ_WORKFLOW = r"""name: Fuzz
 # byte-frozen by the trusted Cross build policy
 # (.github/scripts/verify_cross_build_policy.py, FUZZ_WORKFLOW): the filename,
 # triggers, permissions, action pins, toolchain and cargo-fuzz versions, target
-# matrix, libFuzzer budgets, and artifact bounds below are the whole contract.
+# list, libFuzzer budgets, and artifact bounds below are the whole contract.
 # A repository that has not adopted this file may omit it. Once the trusted
 # base carries it, a pull request may neither remove it nor change one byte.
 #
@@ -3398,14 +3398,20 @@ FUZZ_WORKFLOW = r"""name: Fuzz
 #     schedule this lane;
 #   * `workflow_dispatch` takes NO inputs, so there is no caller-chosen target,
 #     tool, command, or time budget;
-#   * the matrix target reaches the shell only through an environment variable
-#     that is re-checked against the literal target list, so no untrusted text
-#     is interpolated into a command;
+#   * every target reaches the shell only from the literal target list and is
+#     re-checked against the literal allowlist, so no untrusted text is
+#     interpolated into a command;
 #   * every libFuzzer run is bounded in wall time, input length, per-input
 #     timeout, and resident set size;
 #   * crash artifacts are rejected if any path is a symlink or other
 #     non-regular object, then size- and count-bounded BEFORE upload, uploaded
 #     from one fixed path, and expired quickly;
+#   * the rust-cache entry holds only the Cargo registry and git checkouts
+#     (`cache-targets: "false"`), matching `fuzz-smoke-main.yml`, so the
+#     multi-gigabyte sanitizer target directory is never cached;
+#   * all ten targets share one ASan compile inside a single job rather than
+#     ten cold compiles in a matrix, reducing weekly runner-loss exposure and
+#     wall time while still running every target even if an earlier one fails;
 #   * no Cross toolchain, aarch64 target, unpinned tool install, or release
 #     publication path is reachable from this file.
 
@@ -3425,7 +3431,7 @@ jobs:
   fuzz-sanitized:
     name: Fuzz sanitizer lane
     runs-on: ubuntu-26.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     permissions:
       contents: read
     # The repository-root Cargo config selects host linker flags (mold), and a
@@ -3436,40 +3442,22 @@ jobs:
       RUSTC_WRAPPER: ""
       CARGO_BUILD_RUSTC_WRAPPER: ""
       RUSTFLAGS: ""
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        fuzz_target:
-          - traceparent
-          - config_decode
-          - proxy_protocol
-          - mesh_udp_frame
-          - k8s_crd
-          - plugin_config
-          - datagram_client_address
-          - ocsp_response
-          - jwt_svid
-          - tls_material
     steps:
       - uses: actions/checkout@0000000000000000000000000000000000000000
         with:
           persist-credentials: false
 
       # The cold AddressSanitizer release compile of the ferrum-edge library is
-      # one rustc process. The byte-identical build in CI `fuzz-smoke` measured
-      # a 14.6 GiB RSS peak and about 22 GiB of RAM plus swap in use, beyond the
-      # hosted runner's 16 GiB RAM and 3 GiB swap. Without this the lane died
-      # with "The runner has received a shutdown signal" (exit 143) inside that
-      # compile on 2026-09-14, -21 and -28. Add the same bounded 12 GiB swap
-      # file `fuzz-smoke` provisions; compiler, profile, sanitizer, targets and
-      # every libFuzzer bound are unchanged.
+      # one rustc process. `fuzz-smoke-main` measured a 15.3 GiB RSS peak and
+      # ~23 GiB of RAM plus swap in use on the 16 GiB RAM hosted runner. Give
+      # the VM a bounded 16 GiB swap file (on top of the runner's 3 GiB swap)
+      # and compile the library once for all ten targets rather than ten times.
       - name: Extend runner swap for sanitizer compilation
         run: |
           set -euo pipefail
           free -h
           df -h /mnt
-          sudo fallocate -l 12G /mnt/ferrum-fuzz-swapfile
+          sudo fallocate -l 16G /mnt/ferrum-fuzz-swapfile
           sudo chmod 600 /mnt/ferrum-fuzz-swapfile
           sudo mkswap /mnt/ferrum-fuzz-swapfile
           sudo swapon /mnt/ferrum-fuzz-swapfile
@@ -3491,36 +3479,63 @@ jobs:
         with:
           workspaces: fuzz -> target
           shared-key: fuzz-sanitized
+          cache-targets: "false"
+          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
 
       - name: Install pinned cargo-fuzz
         run: cargo install cargo-fuzz --locked --version 0.13.1
 
-      - name: Run sanitizer-backed fuzz target
+      - name: Run sanitizer-backed fuzz targets
         working-directory: fuzz
         env:
-          FUZZ_TARGET: ${{ matrix.fuzz_target }}
           ASAN_OPTIONS: detect_odr_violation=0:allocator_may_return_null=1
         run: |
           set -euo pipefail
 
-          # The matrix is frozen above, so this can only fire if the workflow
-          # itself was tampered with; it costs nothing and keeps the command
-          # line free of any value this shell has not literally approved.
-          case "$FUZZ_TARGET" in
-            traceparent|config_decode|proxy_protocol|mesh_udp_frame|k8s_crd|plugin_config|datagram_client_address|ocsp_response|jwt_svid|tls_material) ;;
-            *)
-              echo "::error::unknown fuzz target" >&2
-              exit 1
-              ;;
-          esac
+          targets=(
+            traceparent
+            config_decode
+            proxy_protocol
+            mesh_udp_frame
+            k8s_crd
+            plugin_config
+            datagram_client_address
+            ocsp_response
+            jwt_svid
+            tls_material
+          )
 
-          mkdir -p "artifacts/$FUZZ_TARGET"
-          cargo fuzz run --codegen-units 16 -s address "$FUZZ_TARGET" -- \
-            -max_total_time=300 \
-            -max_len=65536 \
-            -timeout=5 \
-            -rss_limit_mb=2048 \
-            -artifact_prefix="artifacts/$FUZZ_TARGET/"
+          failed_targets=()
+          for FUZZ_TARGET in "${targets[@]}"; do
+            # The target list is frozen above, so this can only fire if the
+            # workflow itself was tampered with; it costs nothing and keeps the
+            # command line free of any value this shell has not approved.
+            case "$FUZZ_TARGET" in
+              traceparent|config_decode|proxy_protocol|mesh_udp_frame|k8s_crd|plugin_config|datagram_client_address|ocsp_response|jwt_svid|tls_material) ;;
+              *)
+                echo "::error::unknown fuzz target" >&2
+                exit 1
+                ;;
+            esac
+
+            mkdir -p "artifacts/$FUZZ_TARGET"
+            echo "::group::Fuzz target: $FUZZ_TARGET"
+            if ! cargo fuzz run --codegen-units 16 -s address "$FUZZ_TARGET" -- \
+              -max_total_time=300 \
+              -max_len=65536 \
+              -timeout=5 \
+              -rss_limit_mb=2048 \
+              -artifact_prefix="artifacts/$FUZZ_TARGET/"; then
+              failed_targets+=("$FUZZ_TARGET")
+              echo "::error::fuzz target $FUZZ_TARGET failed" >&2
+            fi
+            echo "::endgroup::"
+          done
+
+          if [ "${#failed_targets[@]}" -gt 0 ]; then
+            echo "::error::fuzz targets failed: ${failed_targets[*]}" >&2
+            exit 1
+          fi
 
       # Bound the crash corpus BEFORE it can be published: an unbounded
       # artifact path is an exfiltration surface, and a crash input large
@@ -3529,12 +3544,10 @@ jobs:
         id: bound
         if: failure()
         working-directory: fuzz
-        env:
-          FUZZ_TARGET: ${{ matrix.fuzz_target }}
         run: |
           set -euo pipefail
 
-          directory="artifacts/$FUZZ_TARGET"
+          directory="artifacts"
           if [ ! -d "$directory" ]; then
             exit 0
           fi
@@ -3553,10 +3566,21 @@ jobs:
             echo "::error::a crash artifact exceeds 64 KiB; triage and redact it locally" >&2
             exit 1
           fi
-          if [ "$(find "$directory" -type f | wc -l | tr -d ' ')" -gt 16 ]; then
-            echo "::error::more than 16 crash artifacts; triage locally before publishing" >&2
+          if find "$directory" -maxdepth 1 -type f -print -quit | grep -q .; then
+            echo "::error::unexpected top-level file in crash artifact directory" >&2
             exit 1
           fi
+          if [ "$(find "$directory" -type f | wc -l | tr -d ' ')" -gt 160 ]; then
+            echo "::error::more than 160 total crash artifacts; triage locally before publishing" >&2
+            exit 1
+          fi
+          for target_dir in "$directory"/*; do
+            [ -d "$target_dir" ] || continue
+            if [ "$(find "$target_dir" -type f | wc -l | tr -d ' ')" -gt 16 ]; then
+              echo "::error::more than 16 crash artifacts in $target_dir; triage locally before publishing" >&2
+              exit 1
+            fi
+          done
 
       # Publication is gated on the bounding step having SUCCEEDED, not merely
       # on job failure: a skipped or failed bound must never publish.
@@ -3564,8 +3588,8 @@ jobs:
         if: always() && steps.bound.outcome == 'success'
         uses: actions/upload-artifact@0000000000000000000000000000000000000000
         with:
-          name: fuzz-crash-${{ matrix.fuzz_target }}
-          path: fuzz/artifacts/${{ matrix.fuzz_target }}
+          name: fuzz-crashes
+          path: fuzz/artifacts
           if-no-files-found: ignore
           retention-days: 7
 """
@@ -28986,6 +29010,21 @@ pre_build = []
             "the scheduled fuzz lane no longer carries exactly the "
             "schedule/dispatch trigger and read-only permissions"
         )
+    if FUZZ_WORKFLOW.count('          cache-targets: "false"\n') != 1:
+        failures.append(
+            "the scheduled fuzz lane caches its sanitizer target directory"
+        )
+    if (
+        FUZZ_WORKFLOW.count(
+            "          save-if: ${{ github.event_name == 'schedule' && "
+            "github.ref == 'refs/heads/main' }}\n"
+        )
+        != 1
+    ):
+        failures.append(
+            "the scheduled fuzz lane lets an untrusted ref write the cache "
+            "its build restores"
+        )
 
     fuzz_generation_workflows = tuple(
         "name: Self-test CI\non:\n  pull_request:\njobs:\n" + admitted
@@ -29675,12 +29714,12 @@ pre_build = []
         failures.append("initial adoption of the scheduled fuzz lane was rejected")
     fuzz_workflow_tampering: dict[str, tuple[str, str]] = {
         "shortened cold-build deadline": (
-            "    timeout-minutes: 90\n",
+            "    timeout-minutes: 180\n",
             "    timeout-minutes: 45\n",
         ),
         "reduced compilation parallelism": (
-            'cargo fuzz run --codegen-units 16 -s address "$FUZZ_TARGET" -- \\',
-            'cargo fuzz run --codegen-units 1 -s address "$FUZZ_TARGET" -- \\',
+            'if ! cargo fuzz run --codegen-units 16 -s address "$FUZZ_TARGET" -- \\',
+            'if ! cargo fuzz run --codegen-units 1 -s address "$FUZZ_TARGET" -- \\',
         ),
         "untrusted trigger": (
             "  workflow_dispatch:\n",
@@ -29710,7 +29749,7 @@ pre_build = []
             "",
         ),
         "widened artifact path": (
-            "          path: fuzz/artifacts/${{ matrix.fuzz_target }}\n",
+            "          path: fuzz/artifacts\n",
             "          path: .\n",
         ),
         "ungated artifact publication": (
@@ -29730,20 +29769,20 @@ pre_build = []
             "actions/checkout@v6",
         ),
         "shell indirection": (
-            'cargo fuzz run --codegen-units 16 -s address "$FUZZ_TARGET" -- \\',
-            'bash -c "$FUZZ_TARGET" -- \\',
+            'if ! cargo fuzz run --codegen-units 16 -s address "$FUZZ_TARGET" -- \\',
+            'if ! bash -c "$FUZZ_TARGET" -- \\',
         ),
         "arbitrary target selection": (
-            "            traceparent|config_decode|proxy_protocol|mesh_udp_frame"
+            "              traceparent|config_decode|proxy_protocol|mesh_udp_frame"
             "|k8s_crd|plugin_config|datagram_client_address|ocsp_response"
             "|jwt_svid|tls_material) ;;\n",
-            "            *) ;;\n",
+            "              *) ;;\n",
         ),
         # Issue #4442: the scheduled sanitizer lane is one of the two
         # required lanes this target had to reach, so dropping it from
-        # either the matrix or the shell allowlist is tampering.
-        "datagram target dropped from the scheduled matrix": (
-            "          - datagram_client_address\n",
+        # either the target list or the shell allowlist is tampering.
+        "datagram target dropped from the scheduled target list": (
+            "            datagram_client_address\n",
             "",
         ),
         "datagram target dropped from the shell allowlist": (
@@ -29751,9 +29790,9 @@ pre_build = []
             "|plugin_config|ocsp_response|jwt_svid|tls_material) ;;\n",
         ),
         # Issue #6584: the parser targets must reach the scheduled sanitizer
-        # lane too, through both the matrix and the literal shell allowlist.
-        "parser target dropped from the scheduled matrix": (
-            "          - tls_material\n",
+        # lane too, through both the target list and the literal shell allowlist.
+        "parser target dropped from the scheduled target list": (
+            "            tls_material\n",
             "",
         ),
         "parser target dropped from the shell allowlist": (

@@ -299,13 +299,13 @@ shares.
   `-max_len`. A new fuzz target must be scheduled in that file and in
   `fuzz.yml` (`fuzz_target_schedule_parity_tests.rs`).
 - Fuzz caches: `fuzz-property-smoke` holds only the line-tables-only property
-  build; `fuzz-sanitizer-smoke` holds only the Cargo registry
-  (`cache-targets: "false"`). Do not cache the sanitizer target directory: the
-  retired combined `fuzz-smoke` entry was 7.2 GB and evicted
+  build; `fuzz-sanitizer-smoke` and `fuzz-sanitized` hold only the Cargo
+  registry (`cache-targets: "false"`). Do not cache the sanitizer target
+  directory: the retired combined `fuzz-smoke` entry was 7.2 GB and evicted
   `ci-standalone-cargo`. Both smoke caches' `save-if` is strictly a push to
-  `main`; pull_request, fork, merge_group, and workflow_dispatch never publish
-  them (the scheduled `fuzz.yml` `fuzz-sanitized` cache is a separate frozen
-  contract). `fuzz-smoke-main.yml` uses `queue: max` so every push to `main`
+  `main`, and `fuzz-sanitized` saves only on scheduled `main` runs;
+  pull_request, fork, merge_group, and workflow_dispatch never publish them.
+  `fuzz-smoke-main.yml` uses `queue: max` so every push to `main`
   gets its own sanitizer run; do not drop it.
 - Both smoke lanes compile the whole `ferrum-edge` library in one rustc process
   and need the bounded 12 GiB `/mnt` swap step on the 16 GB runner

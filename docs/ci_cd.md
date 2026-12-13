@@ -2547,8 +2547,9 @@ GHA backend, widening the cached directory, deleting the `datagram_client_addres
 the generic 4 KiB ceiling, and pointing it at a target the loop already covers.
 
 The scheduled lane's own contract carries the same target inventory: the
-`fuzz.yml` freeze includes `datagram_client_address` in both the matrix and the
-shell allowlist, and the self-test rejects a revision that drops it from either.
+`fuzz.yml` freeze includes `datagram_client_address` in both the target list and
+the shell allowlist, and the self-test rejects a revision that drops it from
+either.
 
 The aggregate wiring is unaffected: this is still one job named `fuzz-smoke`,
 so `CI_FUZZ_SMOKE_AGGREGATE_INSERTIONS` and the `require_planned_gate "Fuzz Smoke"`
