@@ -587,6 +587,17 @@ The [audit spool overlay](examples/audit-spool-values.yaml) can be combined with
 `fsGroup: 65532` or is pre-provisioned writable by UID/GID 65532. Use the same
 published image tag as your deployment. The chart does not create the claim.
 
+The overlay mounts the claim at `/var/lib/ferrum/audit-spool` and points
+`FERRUM_ADMIN_AUDIT_SPOOL_DIR` at the `state` child directory, not the mount
+root. The gateway hardens its spool root to owner-only (`0700`), and only the
+directory's owner may change its mode. Write access alone is not enough: many
+provisioners (for example kind's `local-path`, and `hostPath`) leave the volume
+root owned by `root` with mode `0777` even though UID 65532 can create files in
+it, and a spool at that root fails closed at startup with `spool_unavailable`.
+The gateway creates and owns the child directory on first start. If you point
+the spool at the mount root instead, the volume root itself must be owned by
+UID 65532.
+
 ```sh
 helm upgrade --install ferrum ./charts/ferrum-gateway -n ferrum \
   -f charts/ferrum-gateway/examples/database-values.yaml \
@@ -602,6 +613,15 @@ procedure for each replica; changing this example to multiple replicas is not
 that procedure. Keep the claim when replacing a pod so its pending records can
 be replayed. An `emptyDir` is writable but loses pending audit records when the
 pod is deleted and does not satisfy durable handoff requirements.
+
+Releases installed with an earlier version of this overlay spool at the mount
+root (`FERRUM_ADMIN_AUDIT_SPOOL_DIR=/var/lib/ferrum/audit-spool`). The gateway
+only replays records under its configured root, so do not move an existing,
+working spool by upgrading alone. Either keep the previous path by adding
+`--set env.FERRUM_ADMIN_AUDIT_SPOOL_DIR=/var/lib/ferrum/audit-spool`, or migrate
+while no gateway owns the claim: scale the release to zero, run a one-shot pod
+as UID/GID 65532 that mounts the claim, creates `state/` with mode `0700`, and
+moves `instances/` and `failed/` into it, then upgrade with the new overlay.
 
 The external `migrate-job-*.yaml` examples explicitly disable **admin request**
 audit: migrate mode has no Admin API listener or admin mutations, but currently

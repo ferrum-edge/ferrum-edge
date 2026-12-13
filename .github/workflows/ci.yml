@@ -4996,6 +4996,24 @@ jobs:
               -f "./charts/ferrum-gateway/examples/${audit_mode}-values.yaml" \
               -f ./charts/ferrum-gateway/examples/audit-spool-values.yaml \
               > "$RUNNER_TEMP/ferrum-gateway-helm-results/${audit_mode}-audit-spool.yaml"
+            # Issue #7610: the spool root must be a child of the claim mount,
+            # not the mount root. The gateway chmods its spool root to 0700,
+            # which needs ownership; provisioners such as local-path leave the
+            # mount root owned by root (0777), so a root-level spool fails
+            # closed at startup even though UID 65532 can write there.
+            rendered="$RUNNER_TEMP/ferrum-gateway-helm-results/${audit_mode}-audit-spool.yaml"
+            spool_dir="$({ grep -A1 'name: FERRUM_ADMIN_AUDIT_SPOOL_DIR$' "$rendered" || true; } \
+              | sed -n 's/^ *value: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p')"
+            spool_mount="$({ grep -B1 'name: admin-audit-spool$' "$rendered" || true; } \
+              | sed -n 's/^ *- mountPath: *\(.*\)$/\1/p')"
+            spool_mount="${spool_mount%/}"
+            case "$spool_dir" in
+              "$spool_mount"/?*) ;;
+              *)
+                echo "::error title=Audit spool at the volume mount root::${audit_mode}: FERRUM_ADMIN_AUDIT_SPOOL_DIR='${spool_dir}' must be a child of the claim mount '${spool_mount}'"
+                exit 1
+                ;;
+            esac
           done
           # Default (file mode) renders a runnable, Secret-free gateway.
           helm template ferrum ./charts/ferrum-gateway --namespace ferrum \
@@ -6570,6 +6588,86 @@ jobs:
             exit 1
           fi
           helm uninstall ferrum-gateway -n "$namespace" --wait
+
+      # Issue #7610: the durable audit overlay must start on a claim whose
+      # root the gateway does not own. kind's local-path provisioner hands out
+      # a root-owned 0777 volume root, which UID 65532 can write but cannot
+      # chmod; a spool at the mount root fails closed at startup. Start the
+      # overlay for real, replace the pod (Recreate re-adopts the same claim),
+      # and read /health after each start.
+      - name: Install ferrum-gateway audit-spool overlay on a root-owned claim
+        run: |
+          set -euo pipefail
+          namespace=ferrum-gw-audit
+          dump() {
+            kubectl -n "$namespace" get pods,pvc -o wide || true
+            kubectl -n "$namespace" describe deploy/ferrum-gateway || true
+            kubectl -n "$namespace" logs deploy/ferrum-gateway --tail=200 || true
+          }
+          on_exit() {
+            local rc=$?
+            if [ "$rc" -ne 0 ]; then
+              dump
+            fi
+          }
+          trap on_exit EXIT
+          kubectl create namespace "$namespace"
+          kubectl -n "$namespace" apply -f - <<'PVCEOF'
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: ferrum-admin-audit-spool
+          spec:
+            accessModes: [ReadWriteOnce]
+            resources:
+              requests:
+                storage: 128Mi
+          PVCEOF
+          check_health() {
+            kubectl -n "$namespace" port-forward deploy/ferrum-gateway 19001:9000 >/dev/null 2>&1 &
+            local port_forward=$!
+            local healthy=false
+            for _ in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:19001/health; then
+                healthy=true
+                break
+              fi
+              sleep 1
+            done
+            kill "$port_forward" || true
+            wait "$port_forward" 2>/dev/null || true
+            if [ "$healthy" != "true" ]; then
+              echo "::error title=ferrum-gateway audit spool::$1 never answered /health on the admin port"
+              exit 1
+            fi
+          }
+          helm install ferrum-gateway ./charts/ferrum-gateway -n "$namespace" \
+            -f charts/ferrum-gateway/examples/file-values.yaml \
+            -f charts/ferrum-gateway/examples/audit-spool-values.yaml \
+            --set image.repository="${FERRUM_IMAGE%:*}" --set image.tag="${FERRUM_IMAGE##*:}" \
+            --set image.pullPolicy=Never --set service.type=ClusterIP
+          kubectl -n "$namespace" rollout status deploy/ferrum-gateway --timeout=180s
+          check_health "first start"
+          selector=app.kubernetes.io/instance=ferrum-gateway
+          first_pod="$(kubectl -n "$namespace" get pods -l "$selector" \
+            -o jsonpath='{.items[0].metadata.name}')"
+          kubectl -n "$namespace" delete pod "$first_pod" --wait=true
+          replacement=""
+          for _ in $(seq 1 90); do
+            replacement="$(kubectl -n "$namespace" get pods -l "$selector" \
+              -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
+              | grep -vx "$first_pod" | head -n 1 || true)"
+            [ -n "$replacement" ] && break
+            sleep 2
+          done
+          if [ -z "$replacement" ]; then
+            echo "::error title=ferrum-gateway audit spool::no replacement pod was created"
+            exit 1
+          fi
+          kubectl -n "$namespace" wait --for=condition=Ready "pod/$replacement" --timeout=180s
+          check_health "replacement pod"
+          helm uninstall ferrum-gateway -n "$namespace" --wait
+          kubectl delete namespace "$namespace" --wait=false
 
       - name: Validate Ambient UDP placement upgrade contract
         run: |

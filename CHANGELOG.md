@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Helm audit-spool overlay no longer crash-loops on a root-owned claim
+  (#7610).** `examples/audit-spool-values.yaml` now spools to
+  `/var/lib/ferrum/audit-spool/state`, a child of the claim mount, because the
+  gateway hardens its spool root to `0700`, which needs ownership, and
+  provisioners such as kind's `local-path` leave the mount root owned by root.
+  Releases already spooling at the mount root should keep that path or migrate
+  while stopped, as documented in the chart README.
+
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
   The HTTP/3 cross-protocol plain bridge's three remaining direct request-side
   error terminals — `413` for an oversized declared `Content-Length` on a
