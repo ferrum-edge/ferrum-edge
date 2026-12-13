@@ -73,9 +73,36 @@ jobs:
           python3 -I .github/scripts/verify_scaling_regression_workflow.py
           python3 -I .github/scripts/publish_scaling_gate_signal.py --self-test
 
+      - name: Extend runner swap for release and functional-test compiles
+        run: |
+          set -euo pipefail
+          # A cold fat-LTO release build (`lto = "fat"`, `codegen-units = 1`)
+          # and the `functional_tests` harness compile can exceed hosted-runner
+          # RAM on ubuntu-26.04 (16 GiB RAM + 3 GiB default swap), killing the
+          # VM with "The runner has received a shutdown signal" / exit 143
+          # before any diagnostic prints (issue #4116; same mitigation as
+          # ci.yml and coverage.yml). Give the VM swap headroom so peak compile
+          # pressure degrades to paging instead of losing the runner agent.
+          sudo fallocate -l 12G /mnt/ferrum-swapfile
+          sudo chmod 600 /mnt/ferrum-swapfile
+          sudo mkswap /mnt/ferrum-swapfile
+          sudo swapon /mnt/ferrum-swapfile
+          free -h
+
       - uses: ./.github/actions/setup-rust-ci
         with:
           shared-key: "ci-scaling-regression"
+
+      # Prebuild both the release gateway binary and the functional test
+      # harness before starting Docker database containers so neither compile
+      # shares runner RAM with mongod or postgres. `FERRUM_SKIP_GATEWAY_BUILD=1`
+      # on the run step below then skips the harness's nested `cargo build`
+      # entirely (issue #4116).
+      - name: Build release gateway binary
+        run: cargo build --release --bin ferrum-edge
+
+      - name: Precompile functional test binary
+        run: cargo test --test functional_tests --no-run
 
       - name: Install PostgreSQL client
         if: matrix.backend == 'postgres-scale'
@@ -101,8 +128,11 @@ jobs:
             postgres:16
 
           echo "Waiting for PostgreSQL to be ready..."
+          # `-h 127.0.0.1`: the postgres entrypoint's init server runs with
+          # `listen_addresses=''`, so a socket-only pg_isready can succeed
+          # mid-init before Postgres restarts on TCP (same guard as ci.yml).
           for i in $(seq 1 30); do
-            if docker exec ferrum-scale-test-pg pg_isready -U ferrum 2>/dev/null; then
+            if docker exec ferrum-scale-test-pg pg_isready -h 127.0.0.1 -U ferrum -d ferrum_scale 2>/dev/null; then
               echo "PostgreSQL container ready"
               break
             fi
@@ -174,8 +204,9 @@ jobs:
             postgres:16
 
           echo "Waiting for PostgreSQL to be ready..."
+          # `-h 127.0.0.1`: avoid matching the socket-only initdb server.
           for i in $(seq 1 30); do
-            if docker exec ferrum-load-test-pg pg_isready -U ferrum 2>/dev/null; then
+            if docker exec ferrum-load-test-pg pg_isready -h 127.0.0.1 -U ferrum -d ferrum_load 2>/dev/null; then
               echo "PostgreSQL container ready"
               break
             fi
@@ -186,12 +217,6 @@ jobs:
             sleep 1
           done
 
-      # Both suites select target/release/ferrum-edge when it is present. The
-      # load-stress test also invokes this build internally; prebuilding makes
-      # that second invocation a fast fingerprint check.
-      - name: Build release gateway binary
-        run: cargo build --release --bin ferrum-edge
-
       - name: Run scheduled scaling regression
         run: |
           set -euo pipefail
@@ -201,6 +226,7 @@ jobs:
             --nocapture 2>&1 | tee scaling-regression.log
         env:
           RUST_BACKTRACE: 1
+          FERRUM_SKIP_GATEWAY_BUILD: "1"
 
       - name: Summarize scaling regression
         if: always()

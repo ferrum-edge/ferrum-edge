@@ -1516,7 +1516,12 @@ PostgreSQL load-stress test run weekly and on manual dispatch in the
 `Scheduled Scaling Regression` workflow. Its matrix jobs have independent
 failure signals and a five-hour timeout for the large provisioning and load
 phases (issue #4136: read-your-write live apply makes every batch pay a
-synchronous convergence cost). The 30k harness
+synchronous convergence cost). Each matrix job provisions the same 12 GiB
+`/mnt/ferrum-swapfile` headroom as `ci.yml`, prebuilds `target/release/ferrum-edge`
+and `functional_tests --no-run` before starting Docker database containers, and
+runs the suite with `FERRUM_SKIP_GATEWAY_BUILD=1` so the harnesses never trigger
+a nested fat-LTO rebuild or lose the hosted runner to compile-time memory
+pressure (issue #4116). The 30k harness
 does not count route-miss 404s from an in-flight config publication as routing
 failures: it discards that partial 30-second window, proves end-to-end
 convergence again, and permits one full-window restart. A second interrupted

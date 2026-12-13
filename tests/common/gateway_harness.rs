@@ -2434,6 +2434,74 @@ pub fn gateway_binary_path() -> PathBuf {
     locate_binary(false).unwrap_or_else(|_| PathBuf::from("./target/release/ferrum-edge"))
 }
 
+fn skip_gateway_build_enabled() -> bool {
+    std::env::var_os("FERRUM_SKIP_GATEWAY_BUILD").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Environment variables `cargo test` injects for the running test crate.
+///
+/// Forwarding them into a nested `cargo build` changes the parent environment
+/// that Cargo compares against build-script `cargo:rerun-if-env-changed`
+/// records (notably `ring`'s `build.rs`, which registers `OUT_DIR`,
+/// `CARGO_MANIFEST_DIR`, and `CARGO_PKG_*`). That invalidates a prebuilt
+/// release fingerprint and forces a full 30+ minute fat-LTO rebuild of `ring`
+/// and every TLS/HTTP/DB dependent inside the test process (issue #4116).
+fn is_nested_cargo_test_env_key(name: &str) -> bool {
+    matches!(
+        name,
+        "OUT_DIR"
+            | "CARGO"
+            | "CARGO_CRATE_NAME"
+            | "CARGO_MANIFEST_DIR"
+            | "CARGO_MANIFEST_PATH"
+            | "CARGO_MANIFEST_LINKS"
+            | "CARGO_PRIMARY_PACKAGE"
+            | "CARGO_TARGET_TMPDIR"
+    ) || name.starts_with("CARGO_PKG_")
+        || name.starts_with("CARGO_BIN_EXE_")
+}
+
+fn nested_cargo_command() -> Command {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
+    let mut cmd = Command::new(cargo);
+    for (key, _) in std::env::vars_os() {
+        if let Some(name) = key.to_str()
+            && is_nested_cargo_test_env_key(name)
+        {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReleaseBuildPlan {
+    Skip,
+    Build,
+}
+
+fn plan_release_gateway_build(
+    operator_bin: Option<&Path>,
+    skip_gateway_build: bool,
+    root: &Path,
+) -> Result<ReleaseBuildPlan, String> {
+    if operator_bin.is_some_and(Path::exists) {
+        return Ok(ReleaseBuildPlan::Skip);
+    }
+    if skip_gateway_build {
+        let release = root.join("target/release/ferrum-edge");
+        if !release.exists() {
+            return Err(
+                "FERRUM_SKIP_GATEWAY_BUILD set but release ferrum-edge binary not found at \
+                 ./target/release/ferrum-edge. Run `cargo build --release --bin ferrum-edge` first."
+                    .to_string(),
+            );
+        }
+        return Ok(ReleaseBuildPlan::Skip);
+    }
+    Ok(ReleaseBuildPlan::Build)
+}
+
 /// Build the gateway binary at most once per test-binary process. Parallel
 /// tests share the result via `OnceLock`.
 ///
@@ -2459,7 +2527,7 @@ pub fn ensure_gateway_built() -> Result<(), Box<dyn std::error::Error + Send + S
             return Ok(());
         }
 
-        if std::env::var_os("FERRUM_SKIP_GATEWAY_BUILD").is_some() {
+        if skip_gateway_build_enabled() {
             let debug = PathBuf::from("./target/debug/ferrum-edge");
             let release = PathBuf::from("./target/release/ferrum-edge");
             if !debug.exists() && !release.exists() {
@@ -2471,7 +2539,7 @@ pub fn ensure_gateway_built() -> Result<(), Box<dyn std::error::Error + Send + S
             }
             return Ok(());
         }
-        let status = Command::new("cargo")
+        let status = nested_cargo_command()
             .args(["build", "--bin", "ferrum-edge"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2479,6 +2547,47 @@ pub fn ensure_gateway_built() -> Result<(), Box<dyn std::error::Error + Send + S
             .map_err(|e| format!("cargo build spawn failed: {e}"))?;
         if !status.success() {
             return Err(format!("cargo build --bin ferrum-edge failed: {}", status));
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err(msg) => Err(msg.clone().into()),
+    }
+}
+
+/// Build the release gateway binary at most once per test-binary process.
+///
+/// Used by scale and load-stress harnesses that benchmark the release binary.
+/// Unlike [`ensure_gateway_built`], this never short-circuits on Cargo's
+/// runtime `CARGO_BIN_EXE_ferrum-edge` (which points at the debug test build,
+/// PR #7463), and when `FERRUM_SKIP_GATEWAY_BUILD=1` is set it requires
+/// `./target/release/ferrum-edge` specifically instead of accepting a debug
+/// build. When it does invoke `cargo build --release --bin ferrum-edge`, it
+/// strips `cargo test`'s injected package env vars via [`nested_cargo_command`]
+/// so a prebuilt release binary stays a fast fingerprint no-op instead of
+/// invalidating `ring`'s build script and triggering a full fat-LTO rebuild
+/// (issue #4116).
+pub fn ensure_release_gateway_built() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    static RESULT: OnceLock<Result<(), String>> = OnceLock::new();
+    let result = RESULT.get_or_init(|| -> Result<(), String> {
+        let operator_bin = std::env::var_os("FERRUM_EDGE_TEST_BIN").map(PathBuf::from);
+        let plan = plan_release_gateway_build(
+            operator_bin.as_deref(),
+            skip_gateway_build_enabled(),
+            Path::new("."),
+        )?;
+        if plan == ReleaseBuildPlan::Skip {
+            return Ok(());
+        }
+        let status = nested_cargo_command()
+            .args(["build", "--release", "--bin", "ferrum-edge"])
+            .status()
+            .map_err(|e| format!("cargo build spawn failed: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "cargo build --release --bin ferrum-edge failed: {status}"
+            ));
         }
         Ok(())
     });
@@ -3657,5 +3766,88 @@ mod binary_selection_tests {
             select_gateway_binary(&explicit, root.path(), true),
             Some(cargo_built)
         );
+    }
+
+    #[test]
+    fn release_build_plan_requires_release_binary_when_skip_is_set() {
+        let root = TempDir::new().expect("temp root");
+        let debug = root.path().join("target/debug/ferrum-edge");
+        write_stub(&debug);
+
+        // Debug binary alone must never satisfy a release skip.
+        let err = plan_release_gateway_build(None, true, root.path())
+            .expect_err("skip with only debug binary must fail");
+        assert!(err.contains("./target/release/ferrum-edge"));
+
+        // Without skip or operator binary, it requests a build.
+        assert_eq!(
+            plan_release_gateway_build(None, false, root.path()),
+            Ok(ReleaseBuildPlan::Build)
+        );
+
+        // Once the release binary exists, skip succeeds.
+        let release = root.path().join("target/release/ferrum-edge");
+        write_stub(&release);
+        assert_eq!(
+            plan_release_gateway_build(None, true, root.path()),
+            Ok(ReleaseBuildPlan::Skip)
+        );
+    }
+
+    #[test]
+    fn release_build_plan_honors_existing_operator_binary_only() {
+        let root = TempDir::new().expect("temp root");
+        let operator = root.path().join("custom/ferrum-edge");
+        let missing = root.path().join("missing/ferrum-edge");
+        write_stub(&operator);
+
+        assert_eq!(
+            plan_release_gateway_build(Some(&operator), false, root.path()),
+            Ok(ReleaseBuildPlan::Skip)
+        );
+        assert_eq!(
+            plan_release_gateway_build(Some(&missing), false, root.path()),
+            Ok(ReleaseBuildPlan::Build)
+        );
+    }
+
+    #[test]
+    fn nested_cargo_env_scrubs_cargo_test_package_vars_only() {
+        for scrubbed in [
+            "OUT_DIR",
+            "CARGO",
+            "CARGO_CRATE_NAME",
+            "CARGO_MANIFEST_DIR",
+            "CARGO_MANIFEST_PATH",
+            "CARGO_MANIFEST_LINKS",
+            "CARGO_PRIMARY_PACKAGE",
+            "CARGO_TARGET_TMPDIR",
+            "CARGO_PKG_NAME",
+            "CARGO_PKG_VERSION",
+            "CARGO_BIN_EXE_ferrum-edge",
+        ] {
+            assert!(
+                is_nested_cargo_test_env_key(scrubbed),
+                "{scrubbed} must be scrubbed from nested cargo invocations"
+            );
+        }
+        for preserved in [
+            "CARGO_HOME",
+            "CARGO_TARGET_DIR",
+            "CARGO_INCREMENTAL",
+            "CARGO_TERM_COLOR",
+            "CARGO_NET_RETRY",
+            "CARGO_HTTP_MULTIPLEXING",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "RUSTC_WRAPPER",
+            "FERRUM_CUSTOM_PLUGINS",
+            "PROTOC",
+            "PATH",
+        ] {
+            assert!(
+                !is_nested_cargo_test_env_key(preserved),
+                "{preserved} must be preserved for nested cargo invocations"
+            );
+        }
     }
 }

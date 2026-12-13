@@ -208,16 +208,12 @@ impl ScalePerfHarness {
         // Start echo backend
         start_echo_backend(backend_listener).await?;
 
-        // Build gateway (release mode for meaningful perf numbers). Build only
-        // the gateway binary, exactly as the documented prebuild does: a plain
-        // `cargo build --release` covers a different target set, so it redid
-        // the whole fat-LTO release build inside the measured test.
-        let build_status = Command::new("cargo")
-            .args(["build", "--release", "--bin", "ferrum-edge"])
-            .status()?;
-        if !build_status.success() {
-            return Err("Failed to build ferrum-edge".into());
-        }
+        // Ensure the release gateway binary is built (skipping nested cargo
+        // when FERRUM_SKIP_GATEWAY_BUILD=1 or FERRUM_EDGE_TEST_BIN is set, and
+        // scrubbing cargo-test package env vars otherwise so a prebuilt
+        // release binary stays a fast fingerprint no-op; issue #4116).
+        crate::common::ensure_release_gateway_built()
+            .map_err(|e| -> Box<dyn std::error::Error> { e })?;
 
         let binary_path =
             crate::common::locate_binary(true).map_err(|e| -> Box<dyn std::error::Error> { e })?;

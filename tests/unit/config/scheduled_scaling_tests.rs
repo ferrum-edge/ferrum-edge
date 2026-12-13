@@ -816,3 +816,92 @@ fn batch_pre_persist_lease_loss_is_the_documented_retryable_shape() {
         BatchProvisionDecision::Retry { .. }
     ));
 }
+
+/// Issue #4116: prevent nested 30+ minute fat-LTO release rebuilds inside
+/// `cargo test` and protect `ubuntu-26.04` runners from compile-time OOM
+/// (`exit code 143` / runner shutdown signal).
+#[test]
+fn scaling_workflow_and_harnesses_avoid_nested_release_rebuilds_and_runner_oom() {
+    // Strip YAML/shell comments so commented-out safeguards can never satisfy
+    // the contract.
+    let live_workflow: String = WORKFLOW
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let swap_cmds = [
+        "sudo fallocate -l 12G /mnt/ferrum-swapfile",
+        "sudo chmod 600 /mnt/ferrum-swapfile",
+        "sudo mkswap /mnt/ferrum-swapfile",
+        "sudo swapon /mnt/ferrum-swapfile",
+    ];
+    let swap_positions: Vec<usize> = swap_cmds
+        .iter()
+        .map(|cmd| {
+            live_workflow
+                .find(cmd)
+                .unwrap_or_else(|| panic!("scaling-regression.yml missing swap command: {cmd}"))
+        })
+        .collect();
+    assert!(
+        swap_positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "swap commands must execute in fallocate -> chmod -> mkswap -> swapon order"
+    );
+    let swapon_pos = *swap_positions.last().expect("swapon position");
+    let release_pos = live_workflow
+        .find("cargo build --release --bin ferrum-edge")
+        .expect("scaling-regression.yml must prebuild target/release/ferrum-edge");
+    let precompile_pos = live_workflow
+        .find("cargo test --test functional_tests --no-run")
+        .expect("scaling-regression.yml must precompile functional_tests");
+    let first_docker_pos = live_workflow
+        .find("docker run ")
+        .expect("scaling-regression.yml starts Docker DB containers");
+    assert!(
+        swapon_pos < release_pos && swapon_pos < precompile_pos,
+        "12 GiB swap must be active before release and functional_tests compiles"
+    );
+    assert!(
+        release_pos < first_docker_pos && precompile_pos < first_docker_pos,
+        "release build and functional_tests precompile must run before Docker DB containers start"
+    );
+
+    let run_step = live_workflow
+        .split("- name: Run scheduled scaling regression")
+        .nth(1)
+        .expect("Run scheduled scaling regression step")
+        .split("\n      - ")
+        .next()
+        .expect("Run scheduled scaling regression step body");
+    assert!(
+        run_step.contains("FERRUM_SKIP_GATEWAY_BUILD: \"1\""),
+        "Run scheduled scaling regression step must set FERRUM_SKIP_GATEWAY_BUILD: \"1\""
+    );
+    for line in live_workflow
+        .lines()
+        .filter(|line| line.contains("pg_isready"))
+    {
+        assert!(
+            line.contains("-h 127.0.0.1"),
+            "PostgreSQL pg_isready probe must target TCP 127.0.0.1, got: {line}"
+        );
+    }
+    for (name, source) in [("scale", SCALE), ("load", LOAD)] {
+        assert!(
+            source.contains("ensure_release_gateway_built("),
+            "{name} harness must call the shared ensure_release_gateway_built() helper"
+        );
+        assert!(
+            !source.contains("Command::new(\"cargo\")"),
+            "{name} harness must not spawn raw cargo builds that inherit cargo-test env vars"
+        );
+    }
+    assert!(
+        VERIFIER.contains("/mnt/ferrum-swapfile")
+            && VERIFIER.contains("FERRUM_SKIP_GATEWAY_BUILD")
+            && VERIFIER.contains("ensure_release_gateway_built(")
+            && VERIFIER.contains("-h 127.0.0.1"),
+        "verifier must pin swap headroom, FERRUM_SKIP_GATEWAY_BUILD, ensure_release_gateway_built, and TCP pg_isready"
+    );
+}
