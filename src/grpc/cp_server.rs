@@ -1684,6 +1684,24 @@ impl CpGrpcServer {
             mesh.node_waypoint_capture_inventory_state =
                 NodeWaypointCaptureInventoryState::NotResolved;
         }
+        // Resolve `ServiceEntry.workload_selector` against the complete,
+        // scope-admitted `mesh.workloads` BEFORE `mesh.workloads.retain`
+        // narrows workloads to this subscriber's `visible_namespaces`. Without
+        // this, an exported `ServiceEntry` in `backend` (visible to `frontend`)
+        // would lose all of its `backend`-namespace selected endpoints on both
+        // native MeshSubscribe and xDS distribution paths.
+        {
+            let workloads_snapshot = &mesh.workloads;
+            for entry in &mut mesh.service_entries {
+                if !Self::namespace_allowed_by_scope(&entry.namespace, scope) {
+                    continue;
+                }
+                crate::modes::mesh::config::resolve_service_entry_workload_selector_from_workloads(
+                    entry,
+                    workloads_snapshot,
+                );
+            }
+        }
         mesh.workloads.retain(|workload| {
             visible_namespaces.contains(&workload.namespace)
                 || (workload.pod_uid.is_some()

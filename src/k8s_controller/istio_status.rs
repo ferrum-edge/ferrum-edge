@@ -103,9 +103,9 @@ use crate::config_sources::k8s::{
     K8sObject, K8sTranslateError, K8sTranslation, K8sTranslationOptions, SidecarOutboundPolicy,
     classify_sidecar_outbound_traffic_policy, refused_sidecar, route_local_fault_delay_for_rule,
     service_entry_endpoint_is_network_gateway_only, service_entry_port_protocol_is_udp,
-    service_entry_spec_has_unresolvable_stream_wildcard_host, sidecar_selector_from_istio,
-    translate_k8s_objects_collecting_skips, workload_entry_service_key_from_host,
-    workload_selector_from_istio,
+    service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count,
+    sidecar_selector_from_istio, translate_k8s_objects_collecting_skips,
+    workload_entry_service_key_from_host, workload_selector_from_istio,
 };
 use crate::k8s_controller::metrics::ControllerMetrics;
 use crate::k8s_controller::status::StatusTranslationReuse;
@@ -1851,12 +1851,46 @@ fn service_entry_status(
         .and_then(Value::as_array)
         .map(|v| v.len())
         .unwrap_or(0);
-    let endpoint_count = object
+    let declared_endpoint_count = object
         .spec
         .get("endpoints")
         .and_then(Value::as_array)
         .map(|v| v.len())
         .unwrap_or(0);
+    let declared_active_endpoint_count = object
+        .spec
+        .get("endpoints")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|ep| ep.get("weight").and_then(Value::as_u64) != Some(0))
+                .count()
+        })
+        .unwrap_or(0);
+    // When `spec.workloadSelector` is present and translation succeeded, report
+    // the resolved endpoint count selected from matching Pods/WorkloadEntries
+    // rather than raw `spec.endpoints`. Wildcard stream admission checks count
+    // only non-drained (`weight != Some(0)`) endpoints.
+    let translated_entry = result
+        .ok()
+        .and_then(|translation| translation.config.mesh.as_deref())
+        .and_then(|mesh| {
+            mesh.service_entries.iter().find(|entry| {
+                entry.namespace == object.metadata.namespace && entry.name == object.metadata.name
+            })
+        });
+    let endpoint_count = translated_entry
+        .map(|entry| entry.endpoints.len())
+        .unwrap_or(declared_endpoint_count);
+    let active_endpoint_count = translated_entry
+        .map(|entry| {
+            entry
+                .endpoints
+                .iter()
+                .filter(|ep| ep.weight != Some(0))
+                .count()
+        })
+        .unwrap_or(declared_active_endpoint_count);
     let port_count = object
         .spec
         .get("ports")
@@ -1898,7 +1932,10 @@ fn service_entry_status(
     // host on its stream ports) exactly as the UDP lane does. HTTP-family
     // ports are exempt: dispatch replaces the wildcard target with the
     // matching request authority before DNS, SNI, and pool selection.
-    if service_entry_spec_has_unresolvable_stream_wildcard_host(&object.spec) {
+    if service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count(
+        &object.spec,
+        active_endpoint_count,
+    ) {
         deferred.push(
             "spec.hosts[]: wildcard host on a stream-family port — egress materialization \
              deferred (a stream-family wildcard host is only materializable with \
@@ -1924,15 +1961,40 @@ fn service_entry_status(
         );
     }
 
-    // `spec.workloadSelector` is translated onto `ServiceEntry.workload_selector`
-    // but nothing consumes it: Ferrum does not select the entry's endpoints from
-    // the matching Pods/WorkloadEntries (Istio's meaning), so the entry serves
-    // only its declared `endpoints[]` (issue #7243).
-    if object.spec.get("workloadSelector").is_some() {
-        deferred.push(
-            "spec.workloadSelector — endpoint selection from the selected workloads is \
-             not implemented; only the declared endpoints[] are used",
-        );
+    // `spec.workloadSelector` resolves matching same-namespace Pods and
+    // WorkloadEntries only when `resolution: STATIC`, `labels` is non-empty,
+    // and no explicit `spec.endpoints[]` are declared. Non-STATIC resolutions,
+    // empty label maps, and legacy combined `workloadSelector` + `endpoints[]`
+    // declarations remain accepted for Istio / 1.1.1 compatibility, so surface
+    // the deferred/deprecated behavior explicitly while keeping
+    // `FerrumAccepted=True`.
+    if let Some(ws) = object
+        .spec
+        .get("workloadSelector")
+        .and_then(Value::as_object)
+    {
+        if declared_endpoint_count > 0 {
+            deferred.push(
+                "spec.workloadSelector — deprecated when combined with explicit \
+                 spec.endpoints[] (explicit endpoints[] remain authoritative; remove one \
+                 before the next major release)",
+            );
+        } else {
+            if !resolution.eq_ignore_ascii_case("STATIC") {
+                deferred.push(
+                    "spec.workloadSelector — workload-selected endpoints are only materialized \
+                     for resolution: STATIC",
+                );
+            }
+            let has_labels = ws
+                .get("labels")
+                .and_then(Value::as_object)
+                .is_some_and(|labels| !labels.is_empty());
+            if !has_labels {
+                deferred
+                    .push("spec.workloadSelector.labels — empty label map selects no workloads");
+            }
+        }
     }
 
     match result {

@@ -1900,6 +1900,8 @@ fn dr_live_slice(
         ports: HashMap::from([("http".to_string(), port)]),
         labels: HashMap::new(),
         network: None,
+        weight: None,
+        locality: None,
     };
     MeshSlice {
         node_id: node_id.to_string(),

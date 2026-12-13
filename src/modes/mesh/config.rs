@@ -3390,16 +3390,352 @@ pub enum ServiceEntryLocation {
     MeshInternal,
 }
 
+fn serialize_sorted_hashmap<S, V>(
+    map: &HashMap<String, V>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+    V: Serialize,
+{
+    use serde::ser::SerializeMap;
+    let mut entries: Vec<(&String, &V)> = map.iter().collect();
+    entries.sort_unstable_by_key(|(left, _)| *left);
+    let mut state = serializer.serialize_map(Some(entries.len()))?;
+    for (k, v) in entries {
+        state.serialize_entry(k, v)?;
+    }
+    state.end()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeshEndpoint {
     pub address: String,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        serialize_with = "serialize_sorted_hashmap"
+    )]
     pub ports: HashMap<String, u16>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        serialize_with = "serialize_sorted_hashmap"
+    )]
     pub labels: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+    /// Optional load-balancing weight propagated from selected `WorkloadEntry`
+    /// or explicit `ServiceEntry.endpoints[].weight`. `None` defaults to `1`;
+    /// `Some(0)` follows Ferrum's explicit drain convention (excluded from
+    /// target selection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u32>,
+    /// Optional Istio-style `region/zone/subzone` locality propagated from the
+    /// selected Pod's Node or `WorkloadEntry.locality`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locality: Option<String>,
+}
+
+/// True when a `WorkloadPort`'s L4 transport is compatible with a
+/// `ServicePort`'s protocol.
+///
+/// `WorkloadEntry` ports carry `AppProtocol::Unknown` (Istio's schema omits an
+/// L4 protocol tag on `WorkloadEntry.spec.ports`) and match when
+/// `allow_unknown_wp_proto` is true. Kubernetes Pod container ports have an
+/// explicit K8s transport (`Tcp` default, `Udp`, or unsupported protocols such
+/// as `SCTP` mapped to `Unknown`), so callers pass `allow_unknown_wp_proto = false`
+/// for Pods to ensure an `SCTP` container port never binds a TCP/HTTP/UDP
+/// `ServiceEntry` port.
+#[inline]
+fn workload_port_matches_service_transport(
+    se_proto: AppProtocol,
+    wp_proto: AppProtocol,
+    allow_unknown_wp_proto: bool,
+) -> bool {
+    if wp_proto == AppProtocol::Unknown {
+        return allow_unknown_wp_proto;
+    }
+    let se_is_udp = matches!(se_proto, AppProtocol::Udp | AppProtocol::Dtls);
+    let wp_is_udp = matches!(wp_proto, AppProtocol::Udp | AppProtocol::Dtls);
+    se_is_udp == wp_is_udp
+}
+
+/// Parameters describing one workload (`Pod` or `WorkloadEntry`) selected by a
+/// `ServiceEntry.workload_selector`.
+pub(crate) struct SelectedWorkloadEndpointInput<'a> {
+    pub addresses: &'a [String],
+    pub ports: &'a [WorkloadPort],
+    pub labels: &'a HashMap<String, String>,
+    pub network: Option<&'a str>,
+    pub weight: Option<u32>,
+    pub locality: Option<&'a str>,
+    /// True for `WorkloadEntry` / native workloads whose port map may omit an
+    /// L4 transport (`AppProtocol::Unknown`); false for Kubernetes Pods where
+    /// `AppProtocol::Unknown` represents an unsupported transport like `SCTP`.
+    pub allow_unknown_port_protocol: bool,
+}
+
+/// Canonical `MeshEndpoint.ports` lookup key for a `ServicePort`:
+/// the port's own non-empty `name` if present, otherwise a non-empty named
+/// `target_port` (`ServiceTargetPort::Name`) so unnamed service ports with a
+/// named `target_port` still resolve per-workload port mappings.
+#[inline]
+pub(crate) fn service_port_endpoint_map_key(se_port: &ServicePort) -> Option<&str> {
+    if let Some(name) = se_port.name.as_deref().filter(|name| !name.is_empty()) {
+        return Some(name);
+    }
+    match se_port.target_port.as_ref() {
+        Some(ServiceTargetPort::Name(target_name)) if !target_name.is_empty() => {
+            Some(target_name.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Build `MeshEndpoint` records for one matching workload (`Pod` or
+/// `WorkloadEntry`) selected by a `Resolution::Static`
+/// `ServiceEntry.workload_selector`.
+///
+/// Address eligibility (Istio STATIC semantics): only valid IP-literal
+/// addresses are selected; hostname-only addresses are skipped (and counted in
+/// the returned `skipped_non_ip` count so callers can emit diagnostics).
+///
+/// Port precedence (Istio `WorkloadEntry` / `ServiceEntry` conversion order):
+/// 1. Workload-specific named port matching `se_port.name` AND compatible L4
+///    transport (`workload_ports`).
+/// 2. `ServiceEntry` `target_port` (numeric `targetPort`, or named `targetPort`
+///    matching a transport-compatible `workload_ports` entry).
+/// 3. `se_port.port` (when `target_port` is omitted).
+///
+/// Only declared `ServiceEntry.ports[]` mappings that resolved cleanly are
+/// emitted into `MeshEndpoint.ports`, so transport-incompatible workload ports
+/// can never re-enter the endpoint map. Duplicate effective port keys are
+/// skipped defensively (and rejected by validation when `workload_selector` is
+/// active) so two transports sharing a port name can never overwrite one
+/// another.
+pub(crate) fn build_service_entry_endpoints_for_workload(
+    se_ports: &[ServicePort],
+    workload: &SelectedWorkloadEndpointInput<'_>,
+) -> (Vec<MeshEndpoint>, usize) {
+    let mut key_counts: HashMap<&str, usize> = HashMap::new();
+    for se_port in se_ports {
+        if let Some(key) = service_port_endpoint_map_key(se_port) {
+            *key_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    let mut ports = HashMap::new();
+    for se_port in se_ports {
+        let Some(map_key) = service_port_endpoint_map_key(se_port) else {
+            continue;
+        };
+        if key_counts.get(map_key).copied().unwrap_or(0) > 1 {
+            continue;
+        }
+        let matching_workload_port = se_port
+            .name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .and_then(|port_name| {
+                workload
+                    .ports
+                    .iter()
+                    .find(|wp| {
+                        wp.name.as_deref() == Some(port_name)
+                            && wp.port != 0
+                            && workload_port_matches_service_transport(
+                                se_port.protocol,
+                                wp.protocol,
+                                workload.allow_unknown_port_protocol,
+                            )
+                    })
+                    .map(|wp| wp.port)
+            });
+        let resolved = matching_workload_port.or_else(|| match se_port.target_port.as_ref() {
+            Some(ServiceTargetPort::Number(n)) if *n != 0 => Some(*n),
+            Some(ServiceTargetPort::Number(_)) => None,
+            Some(ServiceTargetPort::Name(target_name)) => workload
+                .ports
+                .iter()
+                .find(|wp| {
+                    wp.name.as_deref() == Some(target_name.as_str())
+                        && wp.port != 0
+                        && workload_port_matches_service_transport(
+                            se_port.protocol,
+                            wp.protocol,
+                            workload.allow_unknown_port_protocol,
+                        )
+                })
+                .map(|wp| wp.port),
+            None => (se_port.port != 0).then_some(se_port.port),
+        });
+        if let Some(target_port) = resolved {
+            ports.insert(map_key.to_string(), target_port);
+        }
+    }
+
+    let mut endpoints = Vec::new();
+    let mut skipped_non_ip = 0usize;
+    for raw in workload.addresses {
+        let addr = raw.trim();
+        if addr.is_empty() {
+            continue;
+        }
+        let Ok(ip) = addr.parse::<std::net::IpAddr>() else {
+            skipped_non_ip += 1;
+            continue;
+        };
+        endpoints.push(MeshEndpoint {
+            address: ip.to_string(),
+            ports: ports.clone(),
+            labels: workload.labels.clone(),
+            network: workload.network.map(ToOwned::to_owned),
+            weight: workload.weight,
+            locality: workload.locality.map(ToOwned::to_owned),
+        });
+    }
+    (endpoints, skipped_non_ip)
+}
+
+/// Apply endpoints selected via `ServiceEntry.workload_selector` onto `entry`.
+///
+/// Sorts and deduplicates deterministically, writes `entry.endpoints`, and —
+/// when at least one endpoint was selected — clears `target_port` on named
+/// `ServiceEntry.ports[]` whose per-endpoint dial ports (workload override >
+/// `target_port` > service port) are already materialized into every selected
+/// `MeshEndpoint.ports`. This preserves Istio per-workload port override
+/// precedence across HTTP, TCP stream, and UDP egress without altering legacy
+/// `numeric_target_port > endpoints[].ports` precedence for explicit
+/// `endpoints[]` ServiceEntries.
+pub(crate) fn apply_resolved_service_entry_endpoints(
+    entry: &mut ServiceEntry,
+    mut selected: Vec<MeshEndpoint>,
+) {
+    sort_and_dedup_service_entry_endpoints(&mut selected);
+    entry.endpoints = selected;
+    if !entry.endpoints.is_empty() {
+        let mut key_counts: HashMap<String, usize> = HashMap::new();
+        for se_port in &entry.ports {
+            if let Some(key) = service_port_endpoint_map_key(se_port) {
+                *key_counts.entry(key.to_string()).or_insert(0) += 1;
+            }
+        }
+        for se_port in &mut entry.ports {
+            // Only clear numeric `target_port` on uniquely named ports whose
+            // per-endpoint dial ports (workload override > numeric targetPort)
+            // are already baked into every selected `MeshEndpoint.ports`. Keep
+            // `ServiceTargetPort::Name(_)` intact so egress materializers know
+            // a missing map entry means "unresolved named target" (fail-closed)
+            // rather than falling back to the service port.
+            if let Some(name) = se_port.name.as_deref().filter(|name| !name.is_empty())
+                && key_counts.get(name).copied().unwrap_or(0) == 1
+                && matches!(se_port.target_port, Some(ServiceTargetPort::Number(_)))
+            {
+                se_port.target_port = None;
+            }
+        }
+    }
+}
+
+/// Deterministically sort and deduplicate `ServiceEntry.endpoints` so slice
+/// content digests and equality checks remain stable across reconciles.
+pub(crate) fn sort_and_dedup_service_entry_endpoints(endpoints: &mut Vec<MeshEndpoint>) {
+    let sort_key = |ep: &MeshEndpoint| {
+        let mut ports: Vec<(&str, u16)> = ep.ports.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        ports.sort_unstable();
+        let mut labels: Vec<(&str, &str)> = ep
+            .labels
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        labels.sort_unstable();
+        (
+            ep.address.clone(),
+            ep.network.clone(),
+            ep.weight,
+            ep.locality.clone(),
+            ports
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect::<Vec<_>>(),
+            labels
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    endpoints.sort_by_cached_key(sort_key);
+    endpoints.dedup();
+}
+
+/// Resolve a `ServiceEntry.workload_selector` against `workloads` (for
+/// non-Kubernetes native/file/DB configs during CP filtering and slice
+/// projection) and clear `entry.workload_selector` once materialized into
+/// `entry.endpoints`.
+///
+/// Only `Resolution::Static` entries with non-empty selector labels select
+/// IP-literal endpoints from same-namespace workloads (`weight != Some(0)`).
+/// Non-STATIC or empty-label selectors remain accepted for backward
+/// compatibility and select no endpoints.
+pub(crate) fn resolve_service_entry_workload_selector_from_workloads(
+    entry: &mut ServiceEntry,
+    workloads: &[Workload],
+) {
+    let Some(selector) = entry.workload_selector.take() else {
+        return;
+    };
+    if !entry.endpoints.is_empty() {
+        tracing::warn!(
+            service_entry = %entry.name,
+            namespace = %entry.namespace,
+            "Deprecated: ServiceEntry declares both workload_selector and explicit endpoints[]; \
+             keeping explicit endpoints[] as authoritative and ignoring workload_selector \
+             (remove one before the next major release)"
+        );
+        return;
+    }
+    if entry.resolution != Resolution::Static || selector.labels.is_empty() {
+        return;
+    }
+    if selector
+        .namespace
+        .as_deref()
+        .is_some_and(|ns| ns != entry.namespace)
+    {
+        return;
+    }
+    let mut selected = Vec::new();
+    for workload in workloads {
+        if workload.namespace != entry.namespace
+            || workload.weight == Some(0)
+            || workload.addresses.is_empty()
+        {
+            continue;
+        }
+        if !selector
+            .labels
+            .iter()
+            .all(|(k, v)| workload.selector.labels.get(k) == Some(v))
+        {
+            continue;
+        }
+        let (eps, _) = build_service_entry_endpoints_for_workload(
+            &entry.ports,
+            &SelectedWorkloadEndpointInput {
+                addresses: &workload.addresses,
+                ports: &workload.ports,
+                labels: &workload.selector.labels,
+                network: workload.network.as_deref(),
+                weight: workload.weight,
+                locality: workload.locality.as_deref(),
+                allow_unknown_port_protocol: true,
+            },
+        );
+        selected.extend(eps);
+    }
+    apply_resolved_service_entry_endpoints(entry, selected);
 }
 
 // ── Trust bundles ─────────────────────────────────────────────────────────
@@ -7824,6 +8160,15 @@ fn validate_mesh_config_internal(
                 &mut errors,
             );
         }
+        if let Some(weight) = wl.weight
+            && weight > crate::config::types::MAX_TARGET_WEIGHT
+        {
+            errors.push(format!(
+                "Workload {:?}.weight ({weight}) exceeds maximum {}",
+                wl.spiffe_id,
+                crate::config::types::MAX_TARGET_WEIGHT
+            ));
+        }
         if wl
             .network
             .as_deref()
@@ -8118,12 +8463,45 @@ fn validate_mesh_config_internal(
                     &mut errors,
                 );
             }
+            if let Some(weight) = endpoint.weight
+                && weight > crate::config::types::MAX_TARGET_WEIGHT
+            {
+                errors.push(format!(
+                    "ServiceEntry {:?}.endpoints[{}].weight ({weight}) exceeds maximum {}",
+                    se.name,
+                    i,
+                    crate::config::types::MAX_TARGET_WEIGHT
+                ));
+            }
         }
         if se.resolution != Resolution::Static && !se.endpoints.is_empty() {
             errors.push(format!(
                 "ServiceEntry {:?}: endpoints are only valid when resolution=static",
                 se.name
             ));
+        }
+        if se.endpoints.is_empty()
+            && let Some(selector) = se.workload_selector.as_ref()
+        {
+            if let Some(selector_ns) = selector.namespace.as_deref()
+                && selector_ns != se.namespace
+            {
+                errors.push(format!(
+                    "ServiceEntry {:?}: workload_selector.namespace ({selector_ns:?}) must match ServiceEntry namespace ({:?})",
+                    se.name, se.namespace
+                ));
+            }
+            let mut seen_port_keys = std::collections::HashSet::new();
+            for se_port in &se.ports {
+                if let Some(key) = service_port_endpoint_map_key(se_port)
+                    && !seen_port_keys.insert(key)
+                {
+                    errors.push(format!(
+                        "ServiceEntry {:?}: duplicate port key {:?} is not allowed with workload_selector",
+                        se.name, key
+                    ));
+                }
+            }
         }
         // Export visibility is security-relevant (issue #2465): an
         // unsupported or self-conflicting list must reject the config rather

@@ -1449,6 +1449,7 @@ jobs:
               integration::mesh_destination_rule_route_rebuild_tests
               integration::mesh_destination_rule_visibility_tests
               integration::mesh_dr_service_entry_e2e_tests
+              integration::mesh_service_entry_workload_selector_tests
               integration::mesh_sidecar_e2e_tests
               integration::mesh_unix_h2c_websocket_tests
               integration::sidecar_connect_http_port_tests

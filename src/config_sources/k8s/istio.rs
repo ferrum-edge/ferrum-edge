@@ -3508,25 +3508,118 @@ fn service_entry(object: &K8sObject) -> Result<ServiceEntry, K8sTranslateError> 
                 port_from_u64(object, raw_port, "endpoints[].ports")?,
             );
         }
+        let weight = endpoint
+            .get("weight")
+            .map(|w| {
+                let raw = w.as_u64().ok_or_else(|| {
+                    invalid_resource(
+                        object,
+                        "ServiceEntry endpoints[].weight must be a non-negative integer",
+                    )
+                })?;
+                if raw > u64::from(MAX_TARGET_WEIGHT) {
+                    return Err(invalid_resource(
+                        object,
+                        format!("ServiceEntry endpoints[].weight must be 0..={MAX_TARGET_WEIGHT}"),
+                    ));
+                }
+                Ok(raw as u32)
+            })
+            .transpose()?;
+        let locality = string_field(endpoint, "locality")
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         endpoints.push(MeshEndpoint {
             address: address.to_string(),
             ports,
             labels: endpoint.get("labels").map(string_map).unwrap_or_default(),
             network: string_field(endpoint, "network").map(ToOwned::to_owned),
+            weight,
+            locality,
         });
     }
+
+    let resolution = service_entry_resolution(&object.spec).ok_or_else(|| {
+        invalid_resource(
+            object,
+            "ServiceEntry spec.resolution must be NONE, STATIC, DNS, or DNS_ROUND_ROBIN",
+        )
+    })?;
+
+    let raw_endpoints_non_empty = object
+        .spec
+        .get("endpoints")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+
+    let workload_selector = match object.spec.get("workloadSelector") {
+        None | Some(Value::Null) => None,
+        Some(selector) => {
+            let Some(selector_obj) = selector.as_object() else {
+                return Err(invalid_resource(
+                    object,
+                    "ServiceEntry spec.workloadSelector must be an object",
+                ));
+            };
+            for key in selector_obj.keys() {
+                if key != "labels" {
+                    return Err(invalid_resource(
+                        object,
+                        format!(
+                            "ServiceEntry spec.workloadSelector: unsupported field {key:?} (only `labels` is supported)"
+                        ),
+                    ));
+                }
+            }
+            let labels = match selector_obj.get("labels") {
+                None | Some(Value::Null) => HashMap::new(),
+                Some(labels_val) => {
+                    let Some(labels_obj) = labels_val.as_object() else {
+                        return Err(invalid_resource(
+                            object,
+                            "ServiceEntry spec.workloadSelector.labels must be an object",
+                        ));
+                    };
+                    let mut parsed = HashMap::with_capacity(labels_obj.len());
+                    for (k, v) in labels_obj {
+                        let Some(val) = v.as_str() else {
+                            return Err(invalid_resource(
+                                object,
+                                format!(
+                                    "ServiceEntry spec.workloadSelector.labels[{k:?}] must be a string"
+                                ),
+                            ));
+                        };
+                        parsed.insert(k.clone(), val.to_string());
+                    }
+                    parsed
+                }
+            };
+            // Legacy compatibility: 1.1.1 accepted a `ServiceEntry` declaring
+            // both `spec.workloadSelector` and `spec.endpoints[]`, keeping
+            // explicit `endpoints[]` authoritative. When all declared endpoints
+            // were skipped (e.g. network-gateway-only entries without
+            // addresses), drop `workload_selector` here so the entry does not
+            // unexpectedly switch to workload selection; when materialized
+            // `endpoints` is non-empty, `core::resolve_service_entry_workload_selectors`
+            // keeps them authoritative and emits the deprecation warning.
+            if raw_endpoints_non_empty && endpoints.is_empty() {
+                None
+            } else {
+                Some(WorkloadSelector {
+                    namespace: Some(object.metadata.namespace.clone()),
+                    labels,
+                })
+            }
+        }
+    };
 
     Ok(ServiceEntry {
         name: object.metadata.name.clone(),
         namespace: object.metadata.namespace.clone(),
         hosts,
         endpoints,
-        resolution: service_entry_resolution(&object.spec).ok_or_else(|| {
-            invalid_resource(
-                object,
-                "ServiceEntry spec.resolution must be NONE, STATIC, DNS, or DNS_ROUND_ROBIN",
-            )
-        })?,
+        resolution,
         location: match string_field(&object.spec, "location").unwrap_or("MESH_EXTERNAL") {
             "MESH_EXTERNAL" => ServiceEntryLocation::MeshExternal,
             "MESH_INTERNAL" => ServiceEntryLocation::MeshInternal,
@@ -3539,15 +3632,7 @@ fn service_entry(object: &K8sObject) -> Result<ServiceEntry, K8sTranslateError> 
         },
         ports: service_ports(object)?,
         export_to,
-        workload_selector: object
-            .spec
-            .get("workloadSelector")
-            .and_then(|selector| selector.get("labels"))
-            .map(string_map)
-            .map(|labels| WorkloadSelector {
-                namespace: Some(object.metadata.namespace.clone()),
-                labels,
-            }),
+        workload_selector,
     })
 }
 
@@ -7908,7 +7993,10 @@ pub(crate) fn service_entry_port_protocol_is_stream_family(protocol: Option<&str
 /// stream host is materialized that the materializer skips — the same
 /// lock-step contract [`service_entry_port_protocol_is_udp`] provides for the
 /// UDP lane.
-pub(crate) fn service_entry_spec_has_unresolvable_stream_wildcard_host(spec: &Value) -> bool {
+pub(crate) fn service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count(
+    spec: &Value,
+    endpoint_count: usize,
+) -> bool {
     let has_stream_port = spec
         .get("ports")
         .and_then(Value::as_array)
@@ -7927,11 +8015,6 @@ pub(crate) fn service_entry_spec_has_unresolvable_stream_wildcard_host(spec: &Va
         // materialized, so there is no inert stream host to report.
         return false;
     };
-    let endpoint_count = spec
-        .get("endpoints")
-        .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(0);
     spec.get("hosts")
         .and_then(Value::as_array)
         .into_iter()

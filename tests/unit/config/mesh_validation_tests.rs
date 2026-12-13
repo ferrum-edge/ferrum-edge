@@ -213,6 +213,8 @@ fn mesh_ports_reject_zero_on_core_resources() {
             ports: HashMap::from([("http".into(), 0)]),
             labels: HashMap::new(),
             network: None,
+            weight: None,
+            locality: None,
         }],
         resolution: Resolution::Static,
         location: ServiceEntryLocation::MeshExternal,
@@ -1147,6 +1149,8 @@ fn service_entry_endpoints_only_with_static_resolution() {
             ports: HashMap::new(),
             labels: HashMap::new(),
             network: None,
+            weight: None,
+            locality: None,
         }],
         // DNS resolution + endpoints = invalid.
         resolution: Resolution::Dns,
@@ -1235,6 +1239,170 @@ fn service_entry_accepts_supported_export_to_values() {
             "{export_to:?} must validate, got {errors:?}"
         );
     }
+}
+
+#[test]
+fn service_entry_workload_selector_validation_rules() {
+    use ferrum_edge::modes::mesh::config::WorkloadSelector;
+
+    // Valid: STATIC + empty endpoints + non-empty labels + omitted or matching namespace.
+    for selector_ns in [None, Some("default".to_string())] {
+        let mut se = minimal_valid_service_entry();
+        se.resolution = Resolution::Static;
+        se.endpoints.clear();
+        se.workload_selector = Some(WorkloadSelector {
+            labels: HashMap::from([("app".to_string(), "vm".to_string())]),
+            namespace: selector_ns,
+        });
+        let errors = validate_mesh_config(&[], &[], &[], &[], &[se], &[], None);
+        assert!(
+            errors.is_empty(),
+            "expected valid ServiceEntry, got {errors:?}"
+        );
+    }
+
+    // Backward-compatible: empty labels and non-STATIC resolution remain
+    // accepted (no endpoints materialized; translator emits a warning and
+    // controller status surfaces deferred_fields).
+    let mut empty_labels = minimal_valid_service_entry();
+    empty_labels.resolution = Resolution::Static;
+    empty_labels.workload_selector = Some(WorkloadSelector {
+        labels: HashMap::new(),
+        namespace: Some("default".to_string()),
+    });
+    let errors = validate_mesh_config(&[], &[], &[], &[], &[empty_labels], &[], None);
+    assert!(
+        errors.is_empty(),
+        "empty workload_selector.labels must remain accepted for 1.1.1 compatibility: {errors:?}"
+    );
+
+    let mut non_static = minimal_valid_service_entry();
+    non_static.resolution = Resolution::Dns;
+    non_static.workload_selector = Some(WorkloadSelector {
+        labels: HashMap::from([("app".to_string(), "vm".to_string())]),
+        namespace: None,
+    });
+    let errors = validate_mesh_config(&[], &[], &[], &[], &[non_static], &[], None);
+    assert!(
+        errors.is_empty(),
+        "non-STATIC workload_selector must remain accepted for 1.1.1/Istio compatibility: {errors:?}"
+    );
+
+    // Backward-compatible deprecation window: combining workload_selector with
+    // explicit endpoints remains accepted — even if the ignored selector names
+    // another namespace — with explicit endpoints staying authoritative.
+    let mut both = minimal_valid_service_entry();
+    both.resolution = Resolution::Static;
+    both.endpoints = vec![MeshEndpoint {
+        address: "10.0.0.1".to_string(),
+        ports: HashMap::new(),
+        labels: HashMap::new(),
+        network: None,
+        weight: None,
+        locality: None,
+    }];
+    both.workload_selector = Some(WorkloadSelector {
+        labels: HashMap::from([("app".to_string(), "vm".to_string())]),
+        namespace: Some("other-ns".to_string()),
+    });
+    let errors = validate_mesh_config(&[], &[], &[], &[], &[both], &[], None);
+    assert!(
+        errors.is_empty(),
+        "legacy combined workload_selector + endpoints must remain accepted during deprecation window: {errors:?}"
+    );
+
+    // Invalid: duplicate nonempty port names across TCP/UDP when workload_selector is active (both orders).
+    for ports in [
+        vec![
+            ServicePort {
+                port: 8080,
+                protocol: AppProtocol::Tcp,
+                name: Some("shared".to_string()),
+                target_port: None,
+            },
+            ServicePort {
+                port: 5353,
+                protocol: AppProtocol::Udp,
+                name: Some("shared".to_string()),
+                target_port: None,
+            },
+        ],
+        vec![
+            ServicePort {
+                port: 5353,
+                protocol: AppProtocol::Udp,
+                name: Some("shared".to_string()),
+                target_port: None,
+            },
+            ServicePort {
+                port: 8080,
+                protocol: AppProtocol::Tcp,
+                name: Some("shared".to_string()),
+                target_port: None,
+            },
+        ],
+    ] {
+        let mut dup = minimal_valid_service_entry();
+        dup.resolution = Resolution::Static;
+        dup.ports = ports;
+        dup.workload_selector = Some(WorkloadSelector {
+            labels: HashMap::from([("app".to_string(), "vm".to_string())]),
+            namespace: None,
+        });
+        let errors = validate_mesh_config(&[], &[], &[], &[], &[dup], &[], None);
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate port key")),
+            "duplicate port name with active workload_selector must be rejected: {errors:?}"
+        );
+    }
+
+    // Invalid: cross-namespace selector
+    let mut cross_ns = minimal_valid_service_entry();
+    cross_ns.resolution = Resolution::Static;
+    cross_ns.workload_selector = Some(WorkloadSelector {
+        labels: HashMap::from([("app".to_string(), "vm".to_string())]),
+        namespace: Some("other-ns".to_string()),
+    });
+    let errors = validate_mesh_config(&[], &[], &[], &[], &[cross_ns], &[], None);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("workload_selector.namespace")),
+        "{errors:?}"
+    );
+
+    // Invalid: endpoint weight above MAX_TARGET_WEIGHT
+    let mut over_weight = minimal_valid_service_entry();
+    over_weight.resolution = Resolution::Static;
+    over_weight.endpoints = vec![MeshEndpoint {
+        address: "10.0.0.1".to_string(),
+        ports: HashMap::new(),
+        labels: HashMap::new(),
+        network: None,
+        weight: Some(ferrum_edge::config::types::MAX_TARGET_WEIGHT + 1),
+        locality: None,
+    }];
+    let errors = validate_mesh_config(&[], &[], &[], &[], &[over_weight], &[], None);
+    assert!(
+        errors.iter().any(|e| e.contains("weight")),
+        "expected endpoint weight validation error: {errors:?}"
+    );
+
+    // Invalid: native Workload.weight above MAX_TARGET_WEIGHT (while 0 remains valid as drained).
+    let mut over_weight_wl = fresh_workload();
+    over_weight_wl.weight = Some(ferrum_edge::config::types::MAX_TARGET_WEIGHT + 1);
+    let errors = validate_mesh_config(&[over_weight_wl], &[], &[], &[], &[], &[], None);
+    assert!(
+        errors.iter().any(|e| e.contains("weight")),
+        "expected native workload weight validation error: {errors:?}"
+    );
+    let mut drained_wl = fresh_workload();
+    drained_wl.weight = Some(0);
+    let errors = validate_mesh_config(&[drained_wl], &[], &[], &[], &[], &[], None);
+    assert!(
+        errors.is_empty(),
+        "weight=0 must remain valid as drained: {errors:?}"
+    );
 }
 
 #[test]
