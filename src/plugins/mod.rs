@@ -2893,6 +2893,11 @@ pub struct RequestContext {
     /// Single monotonic absolute deadline shared by request phases, backend
     /// attempts, retry backoff, and streaming response bodies.
     pub(crate) grpc_deadline_at: Option<tokio::time::Instant>,
+    /// Explicit compiled-in diagnostic rejection phase staged by an H3
+    /// plain-bridge request-side upload terminal (e.g., `408` upload timeout or
+    /// `413` upload oversize) and consumed by `write_plain_gateway_error_terminal`
+    /// right before the wire write.
+    pub(crate) pending_h3_terminal_rejection_phase: Option<&'static str>,
     /// Route-scoped total request deadline for a NON-gRPC request, armed once
     /// by [`Self::arm_route_request_deadline`] from the matched rule's
     /// [`Self::route_override_request_timeout_ms`] and anchored to the same
@@ -5030,6 +5035,7 @@ impl RequestContext {
             grpc_deadline_ceiling_ms: None,
             grpc_deadline_headroom_ms: 0,
             grpc_deadline_at: None,
+            pending_h3_terminal_rejection_phase: None,
             route_request_deadline_at: None,
             route_attempt_timeout: None,
             grpc_route_attempt_timeout: None,
@@ -6744,6 +6750,7 @@ impl RequestContext {
             grpc_deadline_ceiling_ms: self.grpc_deadline_ceiling_ms,
             grpc_deadline_headroom_ms: self.grpc_deadline_headroom_ms,
             grpc_deadline_at: self.grpc_deadline_at,
+            pending_h3_terminal_rejection_phase: None,
             route_request_deadline_at: self.route_request_deadline_at,
             route_attempt_timeout: self.route_attempt_timeout,
             grpc_route_attempt_timeout: self.grpc_route_attempt_timeout,

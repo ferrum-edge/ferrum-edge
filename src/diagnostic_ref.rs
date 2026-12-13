@@ -215,6 +215,17 @@ pub const INVALID_BACKEND_PATH_PHASE: &str = "invalid_backend_path";
 /// carried no upgrade handle to complete (issue #7156).
 pub const WEBSOCKET_UPGRADE_UNAVAILABLE_PHASE: &str = "websocket_upgrade_unavailable";
 
+/// Rejection phase of a gateway-authored request-body refusal before any
+/// backend dispatch occurred (oversized declared `Content-Length`, pre-wire
+/// upload timeout, etc.).
+pub(crate) const REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE: &str =
+    "request_body_refused_before_dispatch";
+
+/// Rejection phase of a gateway-authored streaming upload refusal after a
+/// backend dispatch attempt had already begun (mid-body streaming overflow).
+pub(crate) const REQUEST_BODY_REFUSED_DURING_DISPATCH_PHASE: &str =
+    "request_body_refused_during_dispatch";
+
 /// Rejection phase of the native-H3 `502` for a backend target that requires
 /// mesh transport dispatch the native-H3 path cannot provide (issue #7157).
 pub const MESH_TRANSPORT_DISPATCH_REQUIRED_PHASE: &str = "mesh_transport_dispatch_required";
@@ -275,7 +286,8 @@ const GATEWAY_REJECTION_PHASES: &[&str] = &[
     "request_body_refused_before_authenticate",
     "request_body_refused_before_authorize",
     "request_body_refused_before_before_proxy",
-    "request_body_refused_before_dispatch",
+    REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE,
+    REQUEST_BODY_REFUSED_DURING_DISPATCH_PHASE,
     "client_disconnect_upload_before_authenticate",
     "client_disconnect_upload_before_authorize",
     "client_disconnect_upload_before_before_proxy",
