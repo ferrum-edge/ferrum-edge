@@ -77,7 +77,7 @@ pub(crate) fn collect_listenersets_from_snapshot(acc: &mut K8sAccumulator, objec
         }
         collect_one_listenerset(acc, object, &gateways);
     }
-    finalize_listenerset_conflicts(acc, objects);
+    finalize_listenerset_protocol_conflicts(acc, objects);
 }
 
 fn collect_one_listenerset(
@@ -318,11 +318,11 @@ fn collect_one_listenerset(
     );
 }
 
-/// Apply Gateway→ListenerSet precedence and mark conflicted listeners.
-pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: &[&K8sObject]) {
-    acc.gateway_api_listenerset_precedence = listenerset_precedence_index(objects);
+/// Collect per-Gateway conflict candidates from the current accumulator.
+fn collect_conflict_candidates_by_gateway(
+    acc: &K8sAccumulator,
+) -> HashMap<(String, String), Vec<ConflictCandidate>> {
     let mut by_gateway: HashMap<(String, String), Vec<ConflictCandidate>> = HashMap::new();
-
     for (key, policy) in &acc.gateway_api_listener_policies {
         let Some(port) = policy.port else {
             continue;
@@ -335,7 +335,7 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
                 None => continue,
             },
         };
-        let precedence = listener_claim_precedence(&*acc, key);
+        let precedence = listener_claim_precedence(acc, key);
         by_gateway
             .entry(gateway)
             .or_default()
@@ -349,6 +349,22 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
                 eligible: policy.materializable && policy.conflict_reason.is_none(),
             });
     }
+    by_gateway
+}
+
+/// Apply process-wide Gateway→ListenerSet `ProtocolConflict` arbitration
+/// (HTTP-family vs stream and TLS Terminate vs TCP/TLS Passthrough).
+///
+/// Runs before `refuse_incompatible_same_port_listeners` so protocol-family
+/// losers do not participate in credential arbitration; `HostnameConflict` runs
+/// afterward via [`finalize_listenerset_hostname_conflicts`] so listeners
+/// refused for incompatible credentials cannot suppress compatible successors.
+pub(crate) fn finalize_listenerset_protocol_conflicts(
+    acc: &mut K8sAccumulator,
+    objects: &[&K8sObject],
+) {
+    acc.gateway_api_listenerset_precedence = listenerset_precedence_index(objects);
+    let by_gateway = collect_conflict_candidates_by_gateway(acc);
 
     let mut conflicted: HashMap<GatewayApiListenerKey, &'static str> = HashMap::new();
     // ProtocolConflict losers refused by precedence (an earlier claim of the
@@ -448,14 +464,27 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
         }
     }
 
+    apply_listenerset_conflicts(
+        acc,
+        &conflicted,
+        &protocol_precedence_losers,
+        &protocol_conflict_is_stream_tls_mode,
+    );
+}
+
+/// Apply per-Gateway `HostnameConflict` arbitration over listeners that
+/// survived both protocol-family arbitration and same-port physical/credential
+/// refusal (`refuse_incompatible_same_port_listeners`).
+pub(crate) fn finalize_listenerset_hostname_conflicts(acc: &mut K8sAccumulator) {
+    let mut by_gateway = collect_conflict_candidates_by_gateway(acc);
+    let mut conflicted: HashMap<GatewayApiListenerKey, &'static str> = HashMap::new();
+
     // HostnameConflict keeps Gateway→ListenerSet precedence (only the later
     // claim loses) among otherwise compatible same-protocol claims that
-    // survived family arbitration, scoped to the parent Gateway exactly as
-    // before. Equal values conflict at every trust level; a later ListenerSet
-    // also loses when its coverage overlaps a Gateway or different ListenerSet
-    // owner. Distinct values within one owner still coexist. Plaintext-vs-TLS
-    // HTTP-family refusal stays in `refuse_incompatible_same_port_listeners` so
-    // messages stay one decision per physical shape.
+    // survived family and credential arbitration, scoped to the parent Gateway.
+    // Equal values conflict at every trust level; a later ListenerSet also
+    // loses when its coverage overlaps a Gateway or different ListenerSet
+    // owner. Distinct values within one owner still coexist.
     for candidates in by_gateway.values_mut() {
         candidates.sort_by(|left, right| {
             (
@@ -477,13 +506,6 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
             if !candidate.eligible || conflicted.contains_key(&candidate.key) {
                 continue;
             }
-            // Exact-duplicate same-protocol claims lose here at every trust
-            // level. Cross-trust Gateway→ListenerSet overlap is stricter so a
-            // tenant cannot materialize inside another owner's coverage, while
-            // compatible siblings within one owner remain materializable.
-            // Process-wide HTTP-family vs raw TCP/TLS ProtocolConflict was
-            // already decided above; this walk applies only same-protocol
-            // HostnameConflict.
             if let Some(reason) = conflict_against_accepted(candidate, &accepted) {
                 conflicted.insert(candidate.key.clone(), reason);
                 continue;
@@ -492,7 +514,17 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
         }
     }
 
-    for (key, reason) in &conflicted {
+    let empty_set: HashSet<GatewayApiListenerKey> = HashSet::new();
+    apply_listenerset_conflicts(acc, &conflicted, &empty_set, &empty_set);
+}
+
+fn apply_listenerset_conflicts(
+    acc: &mut K8sAccumulator,
+    conflicted: &HashMap<GatewayApiListenerKey, &'static str>,
+    protocol_precedence_losers: &HashSet<GatewayApiListenerKey>,
+    protocol_conflict_is_stream_tls_mode: &HashSet<GatewayApiListenerKey>,
+) {
+    for (key, reason) in conflicted {
         {
             let Some(policy) = acc.gateway_api_listener_policies.get_mut(key) else {
                 continue;

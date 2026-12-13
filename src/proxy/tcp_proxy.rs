@@ -4251,6 +4251,22 @@ async fn handle_tcp_connection_inner(
         )
         .into());
     }
+    // Fail closed during a live reload from a standalone catch-all listener
+    // (`shared_port_uses_sni == false`) to an SNI-constrained proxy
+    // (`!proxy.hosts.is_empty()`): before `StreamListenerManager::reconcile()`
+    // promotes the listener to `__sni_{port}`, this connection has neither SNI
+    // peeking nor post-handshake SNI verification, so forwarding would bypass
+    // the new hostname constraint.
+    if !shared_port_uses_sni && !proxy.hosts.is_empty() && (proxy.frontend_tls || proxy.passthrough)
+    {
+        return Err(StreamSetupError::new(
+            StreamSetupKind::FrontendTlsHandshake,
+            format!(
+                "from {remote_addr}: proxy {proxy_namespace}/{proxy_id} requires SNI hostname matching, refusing connection on stale non-SNI listener"
+            ),
+        )
+        .into());
+    }
 
     // Single-listener proxies still enforce stream_match before dialing.
     // A configured but uncompiled matcher fails closed (never match by

@@ -1691,6 +1691,90 @@ async fn live_passthrough_to_terminate_reload_and_legacy_alpn_preservation() {
     assert_eq!(gw_reply, b"GWTERM:hello-gw");
     assert_eq!(gw_accepts.load(Ordering::SeqCst), 1);
 
+    // 3b. Pre-reconcile catch-all -> SNI-constrained reload on `gwapi-l4-live`:
+    //     the running listener is currently standalone (`sni_proxy_ids=None`).
+    //     When the active epoch adds a hostname constraint (`hosts: ["svc.example.com"]`)
+    //     BEFORE `manager.reconcile()` promotes it to `__sni_{port}`, a client with a
+    //     mismatched SNI (`evil.example.com`) MUST fail closed with 0 backend accepts.
+    let mut constrained_gw_proxy = make_proxy(
+        "gwapi-l4-live",
+        gw_listen_port,
+        gw_backend_port,
+        true,
+        false,
+    );
+    constrained_gw_proxy.hosts = vec!["svc.example.com".to_string()];
+    let mut alpn_disabled_3 = BTreeSet::new();
+    alpn_disabled_3.insert((constrained_gw_proxy.namespace.clone(), gw_listen_port));
+    let mut constrained_cfg = GatewayConfig {
+        proxies: vec![
+            make_proxy(
+                "gwapi-l4-legacy",
+                legacy_listen_port,
+                legacy_backend_port,
+                true,
+                false,
+            ),
+            constrained_gw_proxy,
+        ],
+        stream_tls_alpn_disabled_ports: alpn_disabled_3,
+        ..Default::default()
+    };
+    constrained_cfg.resolve_dispatch_kind();
+    let lb_cache_3 = Arc::new(LoadBalancerCache::new(&constrained_cfg));
+    let consumer_index_3 = Arc::new(ConsumerIndex::new(&constrained_cfg.consumers));
+    let plugin_cache_3 = Arc::new(PluginCache::new(&constrained_cfg).expect("plugin cache 3"));
+    config_arc.store(Arc::new(constrained_cfg.clone()));
+    request_epoch
+        .republish_from_runtime_parts_for_test(
+            constrained_cfg,
+            &plugin_cache_3,
+            &consumer_index_3,
+            &lb_cache_3,
+        )
+        .expect("republish constrained epoch");
+
+    let pre_reconcile_sni = tls_roundtrip(
+        gw_listen_port,
+        Some("evil.example.com"),
+        Vec::new(),
+        b"sneaky-sni",
+    )
+    .await;
+    assert!(
+        pre_reconcile_sni.is_err(),
+        "pre-reconcile catch-all->SNI reload must fail closed on stale non-SNI listener: {pre_reconcile_sni:?}"
+    );
+    assert_eq!(gw_accepts.load(Ordering::SeqCst), 1);
+
+    // Reconcile promotes to `__sni_{port}`; matching SNI succeeds, mismatched SNI still fails.
+    assert!(manager.reconcile().await.is_empty());
+    manager
+        .wait_until_started(Duration::from_secs(5))
+        .await
+        .expect("sni promoted listener started");
+    let (_, _, reply_match) = tls_roundtrip(
+        gw_listen_port,
+        Some("svc.example.com"),
+        vec![b"custom-proto/1".to_vec()],
+        b"after-sni-promote",
+    )
+    .await
+    .expect("post-reconcile matching SNI must succeed");
+    assert_eq!(reply_match, b"GWTERM:after-sni-promote");
+    assert_eq!(gw_accepts.load(Ordering::SeqCst), 2);
+    assert!(
+        tls_roundtrip(
+            gw_listen_port,
+            Some("evil.example.com"),
+            Vec::new(),
+            b"mismatch",
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(gw_accepts.load(Ordering::SeqCst), 2);
+
     // 4. Withdrawing frontend TLS (stream-only DP cert withdrawal) fails closed immediately.
     manager.swap_frontend_tls_config(None);
     let withdrawn = tls_roundtrip(
@@ -1704,7 +1788,7 @@ async fn live_passthrough_to_terminate_reload_and_legacy_alpn_preservation() {
         withdrawn.is_err(),
         "withdrawn frontend TLS config must fail closed: {withdrawn:?}"
     );
-    assert_eq!(gw_accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(gw_accepts.load(Ordering::SeqCst), 2);
 
     manager.shutdown_all().await;
 }
@@ -2532,4 +2616,352 @@ async fn stream_only_dp_receives_rotates_and_withdraws_cp_tls_certificate_with_h
     proxy_state.stream_listener_manager.shutdown_all().await;
     let _ = tokio::time::timeout(Duration::from_secs(5), dp_handle).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), cp_handle).await;
+}
+
+#[test]
+fn exact_listener_specificity_beats_older_wildcard_listener_tlsroute_in_both_orders() {
+    let cert = generate_cert("spec", &["*.example.com", "api.example.com"]);
+    let secret = tls_secret("default", "spec-cert", &cert);
+    let gw = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "default",
+        "spec-gw",
+        json!({
+            "gatewayClassName": "ferrum",
+            "listeners": [
+                {
+                    "name": "wildcard",
+                    "port": 16980,
+                    "protocol": "TLS",
+                    "hostname": "*.example.com",
+                    "tls": { "mode": "Terminate", "certificateRefs": [{"name": "spec-cert"}] }
+                },
+                {
+                    "name": "exact",
+                    "port": 16980,
+                    "protocol": "TLS",
+                    "hostname": "api.example.com",
+                    "tls": { "mode": "Terminate", "certificateRefs": [{"name": "spec-cert"}] }
+                }
+            ]
+        }),
+    );
+
+    // Older route attaches to wildcard listener `*.example.com` and claims `api.example.com`.
+    let mut older_wild = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "TLSRoute",
+        "default",
+        "route-older-wild",
+        json!({
+            "parentRefs": [{"name": "spec-gw", "sectionName": "wildcard"}],
+            "hostnames": ["api.example.com"],
+            "rules": [{"backendRefs": [{"name": "svc-wild", "port": 9001}]}]
+        }),
+    );
+    older_wild.metadata.creation_timestamp = Some("2026-01-01T00:00:00Z".to_string());
+
+    // Newer route attaches to exact listener `api.example.com` and claims `api.example.com`.
+    // Gateway API v1.5.1 listener specificity requires the exact listener's route to win!
+    let mut newer_exact = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "TLSRoute",
+        "default",
+        "route-newer-exact",
+        json!({
+            "parentRefs": [{"name": "spec-gw", "sectionName": "exact"}],
+            "hostnames": ["api.example.com"],
+            "rules": [{"backendRefs": [{"name": "svc-exact", "port": 9002}]}]
+        }),
+    );
+    newer_exact.metadata.creation_timestamp = Some("2026-01-01T00:05:00Z".to_string());
+
+    let forward = vec![
+        gateway_class(),
+        secret.clone(),
+        gw.clone(),
+        older_wild.clone(),
+        newer_exact.clone(),
+    ];
+    let reversed = vec![newer_exact, older_wild, gw, secret, gateway_class()];
+
+    for (label, objects) in [("forward", forward), ("reversed", reversed)] {
+        let translation = translate_k8s_objects(&objects, options()).expect("translation succeeds");
+        assert!(translation.config.validate_stream_proxies().is_ok());
+        assert_eq!(
+            translation.config.proxies.len(),
+            1,
+            "{label}: exact listener route must win exclusively: {:?}",
+            translation.config.proxies
+        );
+        assert!(
+            translation.config.proxies[0]
+                .id
+                .contains("route-newer-exact"),
+            "{label}: exact listener route must beat older wildcard route, got {}",
+            translation.config.proxies[0].id
+        );
+        assert_eq!(
+            translation.config.proxies[0].backend_host,
+            "svc-exact.default.svc.cluster.local"
+        );
+        let updates =
+            plan_gateway_api_status_updates(&objects, options(), &translation.route_conflicts);
+        let exact_u = updates
+            .iter()
+            .find(|u| u.kind == "TLSRoute" && u.name == "route-newer-exact")
+            .unwrap();
+        let exact_conds = exact_u.status["parents"][0]["conditions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            find_condition(exact_conds, "Programmed")["status"].as_str(),
+            Some("True")
+        );
+
+        let wild_u = updates
+            .iter()
+            .find(|u| u.kind == "TLSRoute" && u.name == "route-older-wild")
+            .unwrap();
+        let wild_conds = wild_u.status["parents"][0]["conditions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            find_condition(wild_conds, "Programmed")["status"].as_str(),
+            Some("False")
+        );
+        assert_eq!(
+            find_condition(wild_conds, "Conflicted")["status"].as_str(),
+            Some("True")
+        );
+    }
+}
+
+#[test]
+fn credential_refused_older_listenerset_does_not_suppress_compatible_newer_listenerset_and_precedence_is_monotonic()
+ {
+    let cert_x = generate_cert(
+        "cred-x",
+        &["a.example.com", "b.example.com", "c.example.com"],
+    );
+    let cert_y = generate_cert("cred-y", &["c.example.com", "d.example.com"]);
+    let cert_z = generate_cert("cred-z", &["e.example.com"]);
+    let sec_x = tls_secret("ns-a", "cert-x", &cert_x);
+    let sec_y_a = tls_secret("ns-a", "cert-y", &cert_y);
+    let sec_y_b = tls_secret("ns-b", "cert-y", &cert_y);
+    let sec_z_a = tls_secret("ns-a", "cert-z", &cert_z);
+    let ref_grant = k8s_obj(
+        "gateway.networking.k8s.io/v1beta1",
+        "ReferenceGrant",
+        "ns-a",
+        "allow-ns-b-x",
+        json!({
+            "from": [
+                { "group": "gateway.networking.k8s.io", "kind": "Gateway", "namespace": "ns-b" },
+                { "group": "gateway.networking.k8s.io", "kind": "ListenerSet", "namespace": "ns-b" }
+            ],
+            "to": [{ "group": "", "kind": "Secret", "name": "cert-x" }]
+        }),
+    );
+
+    let mut gw_a = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "ns-a",
+        "gw-a",
+        json!({
+            "gatewayClassName": "ferrum",
+            "allowedListeners": { "namespaces": { "from": "Same" } },
+            "listeners": [{
+                "name": "tls-a",
+                "port": 16990,
+                "protocol": "TLS",
+                "hostname": "a.example.com",
+                "tls": { "mode": "Terminate", "certificateRefs": [{"name": "cert-x"}] }
+            }]
+        }),
+    );
+    gw_a.metadata.creation_timestamp = Some("2026-01-01T00:00:00Z".to_string());
+
+    let mut gw_b = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "ns-b",
+        "gw-b",
+        json!({
+            "gatewayClassName": "ferrum",
+            "allowedListeners": { "namespaces": { "from": "Same" } },
+            "listeners": [{
+                "name": "tls-b",
+                "port": 16990,
+                "protocol": "TLS",
+                "hostname": "b.example.com",
+                "tls": { "mode": "Terminate", "certificateRefs": [{"name": "cert-x", "namespace": "ns-a"}] }
+            }]
+        }),
+    );
+    gw_b.metadata.creation_timestamp = Some("2026-01-01T00:00:10Z".to_string());
+
+    // Older ListenerSet in ns-a claims c.example.com with incompatible cert-y.
+    let mut ls_bad_y_a = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "ListenerSet",
+        "ns-a",
+        "ls-bad-y-a",
+        json!({
+            "parentRef": { "name": "gw-a" },
+            "listeners": [{
+                "name": "tls-c-bad",
+                "port": 16990,
+                "protocol": "TLS",
+                "hostname": "c.example.com",
+                "tls": { "mode": "Terminate", "certificateRefs": [{"name": "cert-y"}] }
+            }]
+        }),
+    );
+    ls_bad_y_a.metadata.creation_timestamp = Some("2026-01-01T00:01:00Z".to_string());
+
+    // Second ListenerSet in ns-b also claims cert-y (even if aggregate sets would match {X,Y},
+    // incremental precedence must treat it identically with or without a later cert-z ListenerSet).
+    let mut ls_bad_y_b = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "ListenerSet",
+        "ns-b",
+        "ls-bad-y-b",
+        json!({
+            "parentRef": { "name": "gw-b" },
+            "listeners": [{
+                "name": "tls-d-bad",
+                "port": 16990,
+                "protocol": "TLS",
+                "hostname": "d.example.com",
+                "tls": { "mode": "Terminate", "certificateRefs": [{"name": "cert-y"}] }
+            }]
+        }),
+    );
+    ls_bad_y_b.metadata.creation_timestamp = Some("2026-01-01T00:02:00Z".to_string());
+
+    // Newer compatible ListenerSet in ns-a claims c.example.com with compatible cert-x.
+    // Because ls-bad-y-a is refused by credential arbitration, ls-good-x-a must SURVIVE!
+    let mut ls_good_x_a = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "ListenerSet",
+        "ns-a",
+        "ls-good-x-a",
+        json!({
+            "parentRef": { "name": "gw-a" },
+            "listeners": [{
+                "name": "tls-c-good",
+                "port": 16990,
+                "protocol": "TLS",
+                "hostname": "c.example.com",
+                "tls": { "mode": "Terminate", "certificateRefs": [{"name": "cert-x"}] }
+            }]
+        }),
+    );
+    ls_good_x_a.metadata.creation_timestamp = Some("2026-01-01T00:03:00Z".to_string());
+
+    let mut ls_extra_z = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "ListenerSet",
+        "ns-a",
+        "ls-extra-z",
+        json!({
+            "parentRef": { "name": "gw-a" },
+            "listeners": [{
+                "name": "tls-e-bad",
+                "port": 16990,
+                "protocol": "TLS",
+                "hostname": "e.example.com",
+                "tls": { "mode": "Terminate", "certificateRefs": [{"name": "cert-z"}] }
+            }]
+        }),
+    );
+    ls_extra_z.metadata.creation_timestamp = Some("2026-01-01T00:04:00Z".to_string());
+
+    let route_c_good = k8s_obj(
+        "gateway.networking.k8s.io/v1",
+        "TLSRoute",
+        "ns-a",
+        "route-c-good",
+        json!({
+            "parentRefs": [{
+                "group": "gateway.networking.k8s.io",
+                "kind": "ListenerSet",
+                "name": "ls-good-x-a",
+                "sectionName": "tls-c-good"
+            }],
+            "hostnames": ["c.example.com"],
+            "rules": [{"backendRefs": [{"name": "svc-c", "port": 9003}]}]
+        }),
+    );
+
+    let base_objects = vec![
+        gateway_class(),
+        sec_x,
+        sec_y_a,
+        sec_y_b,
+        sec_z_a,
+        ref_grant,
+        gw_a,
+        gw_b,
+        ls_bad_y_a,
+        ls_bad_y_b,
+        ls_good_x_a,
+        route_c_good,
+    ];
+    let mut with_z = base_objects.clone();
+    with_z.push(ls_extra_z);
+
+    for (label, objects) in [("without-z", base_objects), ("with-z", with_z)] {
+        let translation = translate_k8s_objects(&objects, options_for_namespace("ns-a"))
+            .expect("translation succeeds");
+        assert!(translation.config.validate_stream_proxies().is_ok());
+        assert_eq!(
+            translation.config.proxies.len(),
+            1,
+            "{label}: compatible newer ls-good-x-a must materialize route-c-good: {:?}",
+            translation.config.proxies
+        );
+        assert_eq!(translation.config.proxies[0].hosts, vec!["c.example.com"]);
+
+        let updates = plan_gateway_api_status_updates(
+            &objects,
+            options_for_namespace("ns-a"),
+            &translation.route_conflicts,
+        );
+        let good_u = updates
+            .iter()
+            .find(|u| u.kind == "ListenerSet" && u.name == "ls-good-x-a")
+            .unwrap();
+        let good_conds = good_u.status["listeners"][0]["conditions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            find_condition(good_conds, "Conflicted")["status"].as_str(),
+            Some("False"),
+            "{label}: ls-good-x-a must not be suppressed: {good_conds:?}"
+        );
+        assert_eq!(
+            find_condition(good_conds, "Programmed")["status"].as_str(),
+            Some("True"),
+            "{label}: ls-good-x-a must stay Programmed: {good_conds:?}"
+        );
+
+        for bad_name in ["ls-bad-y-a", "ls-bad-y-b"] {
+            let bad_u = updates
+                .iter()
+                .find(|u| u.kind == "ListenerSet" && u.name == bad_name)
+                .unwrap();
+            let bad_conds = bad_u.status["listeners"][0]["conditions"]
+                .as_array()
+                .unwrap();
+            assert_eq!(
+                find_condition(bad_conds, "Conflicted")["status"].as_str(),
+                Some("True"),
+                "{label}: {bad_name} must be monotonically refused regardless of later tiers: {bad_conds:?}"
+            );
+        }
+    }
 }

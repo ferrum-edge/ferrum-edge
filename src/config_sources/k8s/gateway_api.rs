@@ -1809,11 +1809,14 @@ pub(super) fn refuse_incompatible_same_port_listeners(acc: &mut K8sAccumulator) 
         for ((_, port), claims) in claims_by_port {
             let protocol_conflict =
                 !claims.plaintext.is_empty() && !claims.effective_tls.is_empty();
-            // Compare complete per-namespace serving sets. Multi-certificate SNI
-            // serving inside one namespace is valid and must not create a conflict.
-            let credential_conflict = claims.effective_tls_namespaces.len() > 1
-                && claims.effective_tls_credentials.len() > 1
-                && !protocol_conflict;
+            // Whenever multiple serving namespaces share a TLS port, always
+            // apply consistent incremental tier-by-tier credential arbitration
+            // (independent of final aggregate equality) so adding a lower-
+            // precedence ListenerSet can never retroactively flip what was
+            // admitted for earlier tiers. Multi-certificate SNI serving inside
+            // a single namespace never creates a conflict.
+            let credential_conflict =
+                claims.effective_tls_namespaces.len() > 1 && !protocol_conflict;
             if !protocol_conflict && !credential_conflict {
                 continue;
             }
@@ -3320,6 +3323,8 @@ struct TlsRouteConflictEntry {
     claims: Vec<(GatewayApiRouteConflictKey, TlsListenerClaim)>,
 }
 
+type ListenerHostnameSpecificity = (u8, std::cmp::Reverse<usize>);
+
 /// One concrete TLS listener + intersected SNI hostname a TLSRoute claims.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct TlsListenerClaim {
@@ -3330,6 +3335,19 @@ struct TlsListenerClaim {
     terminate_tls: bool,
     /// Normalized intersected SNI hostname (`"*"` for catch-all).
     hostname: String,
+    /// Listener hostname specificity rank per Gateway API v1.5.1 listener
+    /// precedence: exact (`0`) < wildcard (`1`, longer suffix first) < catch-all (`2`).
+    listener_specificity: ListenerHostnameSpecificity,
+}
+
+fn tls_listener_hostname_specificity(listener_hostname: &str) -> ListenerHostnameSpecificity {
+    if listener_hostname == "*" {
+        (2, std::cmp::Reverse(0))
+    } else if listener_hostname.starts_with("*.") {
+        (1, std::cmp::Reverse(listener_hostname.len()))
+    } else {
+        (0, std::cmp::Reverse(listener_hostname.len()))
+    }
 }
 
 /// Whether two SNI hostname claims on the same numeric stream port collide
@@ -3356,22 +3374,64 @@ fn tls_sni_hostnames_conflict(left: &str, right: &str) -> bool {
     }
 }
 
-/// Resolve competing `TLSRoute` SNI claims per numeric `listen_port` in
-/// Gateway API precedence order (oldest `creationTimestamp`, then
-/// `{namespace}/{name}`), mirroring `validate_stream_proxies()` uniqueness
-/// rules so two competing TLSRoutes never produce an overlapping DP snapshot.
+/// Resolve competing `TLSRoute` SNI claims per numeric `listen_port`:
+/// 1. Gateway API v1.5.1 listener hostname specificity (exact listener beats
+///    wildcard listener beats catch-all listener, longer wildcard suffix wins
+///    ties).
+/// 2. Gateway API route conflict precedence (oldest `creationTimestamp`, then
+///    `{namespace}/{name}`).
 ///
-/// Arbitration is per `(listen_port, hostname)` claim: a route that loses one
-/// hostname still preserves its unaffected hostnames and listener attachments.
+/// Mirrors `validate_stream_proxies()` uniqueness rules so two competing
+/// TLSRoutes never produce an overlapping DP snapshot, while preserving
+/// unaffected hostnames and listener attachments on partial overlap.
 fn tls_route_conflicts(entries: &[TlsRouteConflictEntry]) -> Vec<GatewayApiRouteConflict> {
-    let mut ordered_indices: Vec<usize> = (0..entries.len()).collect();
-    ordered_indices.sort_by(|left, right| {
-        compare_conflict_candidates(&entries[*left].candidate, &entries[*right].candidate)
+    struct TlsClaimGroup<'a> {
+        port: u16,
+        hostname: String,
+        best_listener_specificity: ListenerHostnameSpecificity,
+        candidate: &'a GatewayApiRouteConflictCandidate,
+        keys: Vec<GatewayApiRouteConflictKey>,
+    }
+
+    let mut groups: Vec<TlsClaimGroup<'_>> = Vec::new();
+    for entry in entries {
+        // Group one route's claims by `(port, hostname)` so multiple parentRef
+        // spellings reaching the same `(port, hostname)` win or lose together,
+        // taking the route's most specific listener for arbitration while
+        // reporting every losing parentRef key in status.
+        let mut by_port_host: BTreeMap<
+            (u16, String),
+            (ListenerHostnameSpecificity, Vec<GatewayApiRouteConflictKey>),
+        > = BTreeMap::new();
+        for (conflict_key, claim) in &entry.claims {
+            let slot = by_port_host
+                .entry((claim.port, claim.hostname.clone()))
+                .or_insert_with(|| (claim.listener_specificity, Vec::new()));
+            if claim.listener_specificity < slot.0 {
+                slot.0 = claim.listener_specificity;
+            }
+            slot.1.push(conflict_key.clone());
+        }
+        for ((port, hostname), (best_listener_specificity, mut keys)) in by_port_host {
+            keys.sort();
+            keys.dedup();
+            groups.push(TlsClaimGroup {
+                port,
+                hostname,
+                best_listener_specificity,
+                candidate: &entry.candidate,
+                keys,
+            });
+        }
+    }
+
+    groups.sort_by(|left, right| {
+        left.best_listener_specificity
+            .cmp(&right.best_listener_specificity)
+            .then_with(|| compare_conflict_candidates(left.candidate, right.candidate))
+            .then_with(|| left.candidate.resource.cmp(&right.candidate.resource))
             .then_with(|| {
-                entries[*left]
-                    .candidate
-                    .resource
-                    .cmp(&entries[*right].candidate.resource)
+                (left.port, left.hostname.as_str()).cmp(&(right.port, right.hostname.as_str()))
             })
     });
 
@@ -3379,37 +3439,21 @@ fn tls_route_conflicts(entries: &[TlsRouteConflictEntry]) -> Vec<GatewayApiRoute
     let mut accepted_by_port: BTreeMap<u16, Vec<(String, K8sResourceKey)>> = BTreeMap::new();
     let mut conflicts = Vec::new();
 
-    for index in ordered_indices {
-        let entry = &entries[index];
-        let route_key = &entry.candidate.resource;
-        // Group this route's claims by `(port, hostname)` so multiple
-        // parentRef spellings reaching the same `(port, hostname)` win or lose
-        // together while each losing parentRef key is reported in status.
-        let mut by_port_host: BTreeMap<(u16, String), Vec<GatewayApiRouteConflictKey>> =
-            BTreeMap::new();
-        for (conflict_key, claim) in &entry.claims {
-            by_port_host
-                .entry((claim.port, claim.hostname.clone()))
-                .or_default()
-                .push(conflict_key.clone());
-        }
-        for ((port, hostname), mut keys) in by_port_host {
-            keys.sort();
-            keys.dedup();
-            let port_claims = accepted_by_port.entry(port).or_default();
-            if let Some((_, winner)) = port_claims.iter().find(|(existing_host, owner)| {
-                owner != route_key && tls_sni_hostnames_conflict(existing_host, &hostname)
-            }) {
-                for key in keys {
-                    conflicts.push(GatewayApiRouteConflict {
-                        key,
-                        winner: winner.clone(),
-                        loser: route_key.clone(),
-                    });
-                }
-            } else {
-                port_claims.push((hostname, route_key.clone()));
+    for group in groups {
+        let route_key = &group.candidate.resource;
+        let port_claims = accepted_by_port.entry(group.port).or_default();
+        if let Some((_, winner)) = port_claims.iter().find(|(existing_host, owner)| {
+            owner != route_key && tls_sni_hostnames_conflict(existing_host, &group.hostname)
+        }) {
+            for key in group.keys {
+                conflicts.push(GatewayApiRouteConflict {
+                    key,
+                    winner: winner.clone(),
+                    loser: route_key.clone(),
+                });
             }
+        } else {
+            port_claims.push((group.hostname, route_key.clone()));
         }
     }
 
@@ -3470,6 +3514,7 @@ fn tls_route_listener_claims(object: &K8sObject, acc: &K8sAccumulator) -> Vec<Tl
                     route_effective_serving_namespace(object, key, policy, parent_namespace)
                         .to_string();
                 let listener_hostname = policy.hostname.as_deref().unwrap_or("*");
+                let listener_specificity = tls_listener_hostname_specificity(listener_hostname);
                 for route_hostname in &route_hostnames {
                     if let Some(intersected) =
                         intersect_hostnames(route_hostname, listener_hostname)
@@ -3481,6 +3526,7 @@ fn tls_route_listener_claims(object: &K8sObject, acc: &K8sAccumulator) -> Vec<Tl
                             port,
                             terminate_tls: policy.requires_frontend_tls,
                             hostname: intersected,
+                            listener_specificity,
                         });
                     }
                 }
