@@ -633,6 +633,11 @@ run_standard_test() {
                 local result_name="${ct}"
                 [ -n "$proto_override" ] && result_name="${ct}_${proto_override}"
                 echo "$gw_result" > "$RESULTS_DIR/${result_name}_${size}_gateway.json"
+                # Keep the baseline leg's report too, so a direct leg that fails
+                # the run still has its invalid_reasons on disk (#7617).
+                if [ "$SKIP_DIRECT" != true ]; then
+                    echo "$direct_result" > "$RESULTS_DIR/${result_name}_${size}_direct.json"
+                fi
             fi
 
             local gw_p50_fmt gw_p99_fmt

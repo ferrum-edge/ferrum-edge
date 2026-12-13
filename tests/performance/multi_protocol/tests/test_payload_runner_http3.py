@@ -121,6 +121,48 @@ class Http3ListenerEnablementTests(unittest.TestCase):
         self.assertIn("not listening on UDP port 8443", proc.stdout)
 
 
+class UdpReadinessTests(unittest.TestCase):
+    """The real lsof predicate, against a real UDP socket."""
+
+    def setUp(self):
+        if shutil.which("lsof") is None:
+            self.skipTest("lsof not installed")
+        self.holder = subprocess.Popen(
+            [sys.executable, "-c", "import socket, sys, time\n"
+             "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+             "s.bind(('127.0.0.1', 0)); print(s.getsockname()[1], flush=True)\n"
+             "time.sleep(60)\n"],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.port = int(self.holder.stdout.readline())
+
+    def tearDown(self):
+        self.holder.kill()
+        self.holder.wait()
+        self.holder.stdout.close()
+
+    def wait_for(self, pid):
+        script = functions("wait_for_udp_listener").replace("seq 1 20", "seq 1 2") + (
+            f'\nwait_for_udp_listener {pid} {self.port} "Gateway HTTP/3 (QUIC)"\n'
+        )
+        return run_bash(script)
+
+    def test_accepts_the_process_that_holds_the_socket(self):
+        proc = self.wait_for(self.holder.pid)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_rejects_a_socket_held_by_another_process(self):
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            proc = self.wait_for(other.pid)
+        finally:
+            other.kill()
+            other.wait()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(f"not listening on UDP port {self.port}", proc.stdout)
+
+
 class MissingSampleTests(unittest.TestCase):
     PLACEHOLDER = '{"rps":0,"p50_us":0,"p99_us":0,"throughput_mbps":0,"total_errors":0,"valid":false,"invalid_reasons":["payload_bench produced no report"]}'
     NO_REQUESTS = json.dumps({"total_requests": 0, "total_errors": 40, "valid": False, "invalid_reasons": ["no request completed"]})
@@ -163,6 +205,46 @@ class MissingSampleTests(unittest.TestCase):
         proc = self.main_with([self.MEASURED, self.MEASURED])
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("All tests complete", proc.stdout)
+
+    def test_standard_mode_saves_both_legs_and_flags_a_failed_direct_leg(self):
+        # A gateway leg with samples and a direct leg with none: the run fails
+        # and the direct leg's report, with its reasons, is on disk.
+        script = textwrap.dedent(
+            f"""
+            MISSING_MEASUREMENTS=()
+            SKIP_DIRECT=false
+            CONTENT_TYPES="json:http3"
+            SIZE_ARRAY=(10kb); TCP_SIZE_ARRAY=(10kb); UDP_SIZE_ARRAY=(64)
+            start_gateway() {{ :; }}
+            stop_gateway() {{ :; }}
+            get_ct_display() {{ echo "$1"; }}
+            get_tier() {{ echo "Tier 1"; }}
+            print_table_header() {{ :; }}
+            print_table_row() {{ :; }}
+            print_table_footer() {{ :; }}
+            format_rps() {{ echo "$1"; }}
+            format_latency_us() {{ echo "$1"; }}
+            format_throughput() {{ echo "$1"; }}
+            direct_overhead() {{ echo "N/A"; }}
+            run_bench() {{
+                case "$3" in
+                    *:8443/*) echo '{self.MEASURED}' ;;
+                    *) echo '{self.NO_REQUESTS}' ;;
+                esac
+            }}
+            """
+        ) + functions(
+            "get_config_and_flags", "get_sizes_for_ct", "extract_json_field", "bench_valid",
+            "bench_has_samples", "note_missing_samples", "run_standard_test",
+        ) + '\nrun_standard_test\nprintf "missing=%s\\n" "${MISSING_MEASUREMENTS[@]}"\n'
+        with tempfile.TemporaryDirectory() as results_dir:
+            proc = run_bash(f'RESULTS_DIR="{results_dir}"\n' + script)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(re.findall(r"^missing=(.*)$", proc.stdout, re.MULTILINE), ["json:http3 10kb direct"])
+            saved = sorted(os.listdir(results_dir))
+            self.assertEqual(saved, ["json_http3_10kb_direct.json", "json_http3_10kb_gateway.json"])
+            direct = json.loads(Path(results_dir, "json_http3_10kb_direct.json").read_text())
+            self.assertEqual(direct["invalid_reasons"], ["no request completed"])
 
     def test_every_measured_leg_is_checked(self):
         text = RUNNER.read_text()
