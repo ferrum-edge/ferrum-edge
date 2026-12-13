@@ -334,6 +334,32 @@ impl TestProxyHarness {
         retry_on_connect_failure: bool,
         max_unix_connections: Option<u32>,
     ) -> Self {
+        Self::start_with_deflate(
+            socket_path,
+            root,
+            uid,
+            placeholder_port,
+            preserve_host_header,
+            connect_timeout_ms,
+            retry_on_connect_failure,
+            max_unix_connections,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_deflate(
+        socket_path: &Path,
+        root: &Path,
+        uid: u32,
+        placeholder_port: u16,
+        preserve_host_header: bool,
+        connect_timeout_ms: u64,
+        retry_on_connect_failure: bool,
+        max_unix_connections: Option<u32>,
+        websocket_permessage_deflate: Option<&str>,
+    ) -> Self {
         let listen_port = reserve_future_tcp_port()
             .expect("reserve proxy listen port")
             .drop_and_take_port();
@@ -363,7 +389,7 @@ impl TestProxyHarness {
         }))
         .expect("valid upstream");
 
-        let proxy: Proxy = serde_json::from_value(json!({
+        let mut proxy_json = json!({
             "id": "uds-h2c-ws-proxy",
             "namespace": "ferrum",
             "listen_path": "/",
@@ -374,8 +400,11 @@ impl TestProxyHarness {
             "preserve_host_header": preserve_host_header,
             "backend_connect_timeout_ms": connect_timeout_ms,
             "retry": retry_val,
-        }))
-        .expect("valid proxy");
+        });
+        if let Some(mode) = websocket_permessage_deflate {
+            proxy_json["websocket_permessage_deflate"] = json!(mode);
+        }
+        let proxy: Proxy = serde_json::from_value(proxy_json).expect("valid proxy");
 
         let mut cfg = GatewayConfig {
             proxies: vec![proxy],
@@ -1355,6 +1384,251 @@ async fn unix_h2c_accepts_non_200_2xx_extended_connect_response() {
     );
     drop(ws);
 
+    harness.shutdown().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn unix_h2c_passthrough_rejects_malformed_and_duplicate_permessage_deflate_answers() {
+    for (label, bad_answer) in [
+        (
+            "window-bits-99",
+            "permessage-deflate; server_max_window_bits=99",
+        ),
+        ("malformed-eq", "permessage-deflate; =invalid"),
+        ("duplicate-ext", "permessage-deflate, permessage-deflate"),
+    ] {
+        let (_dir, root, uid) = prepare_admitted_socket_dir();
+        let (sock_path, listener) =
+            bind_admitted_unix_socket(&root, &format!("bad-deflate-{label}.sock"));
+        let (requests, _observed, server_handle) = spawn_h2c_uds_server(
+            listener,
+            true,
+            Arc::new(H2cServerBehavior::EchoWebSocket {
+                status: StatusCode::OK,
+                response_headers: vec![(
+                    "sec-websocket-extensions".to_string(),
+                    bad_answer.to_string(),
+                )],
+            }),
+        );
+        let harness = TestProxyHarness::start_with_deflate(
+            &sock_path,
+            &root,
+            uid,
+            15006,
+            false,
+            2_000,
+            true,
+            None,
+            Some("passthrough"),
+        )
+        .await;
+        let (status, _, _) = send_raw_h1_ws_upgrade_with_headers(
+            harness.addr,
+            "/ws/deflate",
+            &[("Sec-WebSocket-Extensions", "permessage-deflate")],
+        )
+        .await;
+        assert_eq!(
+            status, 502,
+            "passthrough mode must reject malformed/duplicate extension answer {bad_answer:?}"
+        );
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "post-wire malformed extension answer {bad_answer:?} must not be retried"
+        );
+        harness.shutdown().await;
+        server_handle.abort();
+    }
+}
+
+#[tokio::test]
+async fn unix_h2c_close_during_settings_polling_is_classified_pre_wire_and_retried() {
+    let (_dir, root, uid) = prepare_admitted_socket_dir();
+    let (sock_path, listener) = bind_admitted_unix_socket(&root, "poll-drop.sock");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_bg = Arc::clone(&accepted);
+
+    let server_handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seq = accepted_bg.fetch_add(1, Ordering::SeqCst);
+            if seq == 0 {
+                // Connection 0: send empty SETTINGS (NO ENABLE_CONNECT_PROTOCOL)
+                // so the proxy enters the capability polling loop, wait briefly,
+                // then send GOAWAY + EOF. The proxy must classify this as a
+                // pre-wire transport failure (`H2cRawHandshake`) and retry, not
+                // misreport `ExtendedConnectUnsupported`.
+                tokio::spawn(async move {
+                    let mut preface = [0u8; 24];
+                    if stream.read_exact(&mut preface).await.is_err() {
+                        return;
+                    }
+                    let empty_settings: [u8; 9] = [0, 0, 0, 0x04, 0x00, 0, 0, 0, 0];
+                    if stream.write_all(&empty_settings).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                    let goaway: [u8; 17] =
+                        [0, 0, 8, 0x07, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                    let _ = stream.write_all(&goaway).await;
+                    let _ = stream.shutdown().await;
+                });
+            } else {
+                tokio::spawn(async move {
+                    let mut builder = h2::server::Builder::new();
+                    builder.enable_connect_protocol();
+                    let Ok(mut conn) = builder.handshake::<_, Bytes>(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        tokio::spawn(async move {
+                            let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                            let Ok(send) = respond.send_response(resp, false) else {
+                                return;
+                            };
+                            let io = H2StreamIo::new(req.into_body(), send);
+                            let mut ws =
+                                WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+                            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                                let _ = ws
+                                    .send(Message::Text(format!("POLL-RETRIED:{text}").into()))
+                                    .await;
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    });
+
+    let harness = TestProxyHarness::start(&sock_path, &root, uid, 15006, false, 2_000, true).await;
+    let req = format!("ws://{}/ws/poll-retry", harness.addr)
+        .into_client_request()
+        .expect("ws req");
+    let (mut ws, resp) = connect_async(req)
+        .await
+        .expect("connection loss during SETTINGS polling must be retried pre-wire");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    ws.send(Message::Text("hi".into())).await.expect("send");
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Text("POLL-RETRIED:hi".into())
+    );
+    assert!(accepted.load(Ordering::SeqCst) >= 2);
+
+    drop(ws);
+    harness.shutdown().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn unix_h2c_zero_max_concurrent_streams_times_out_pre_wire_and_retries() {
+    let (_dir, root, uid) = prepare_admitted_socket_dir();
+    let (sock_path, listener) = bind_admitted_unix_socket(&root, "zero-streams.sock");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_bg = Arc::clone(&accepted);
+    let headers_on_zero_cap = Arc::new(AtomicUsize::new(0));
+    let headers_on_zero_cap_bg = Arc::clone(&headers_on_zero_cap);
+
+    let server_handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seq = accepted_bg.fetch_add(1, Ordering::SeqCst);
+            if seq == 0 {
+                // Connection 0: advertise ENABLE_CONNECT_PROTOCOL=1 AND
+                // MAX_CONCURRENT_STREAMS=0, then keep the socket open past the
+                // connect timeout without ever granting stream capacity.
+                let headers_counter = Arc::clone(&headers_on_zero_cap_bg);
+                tokio::spawn(async move {
+                    let mut preface = [0u8; 24];
+                    if stream.read_exact(&mut preface).await.is_err() {
+                        return;
+                    }
+                    // SETTINGS frame with 2 parameters (12 bytes payload):
+                    //   ID=0x0003 (MAX_CONCURRENT_STREAMS) = 0
+                    //   ID=0x0008 (ENABLE_CONNECT_PROTOCOL) = 1
+                    let settings: [u8; 21] = [
+                        0, 0, 12, 0x04, 0x00, 0, 0, 0, 0, // frame header
+                        0x00, 0x03, 0, 0, 0, 0, // MAX_CONCURRENT_STREAMS = 0
+                        0x00, 0x08, 0, 0, 0, 1, // ENABLE_CONNECT_PROTOCOL = 1
+                    ];
+                    if stream.write_all(&settings).await.is_err() {
+                        return;
+                    }
+                    let mut frame_hdr = [0u8; 9];
+                    while tokio::time::timeout(
+                        Duration::from_millis(400),
+                        stream.read_exact(&mut frame_hdr),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                    {
+                        let len = ((frame_hdr[0] as usize) << 16)
+                            | ((frame_hdr[1] as usize) << 8)
+                            | (frame_hdr[2] as usize);
+                        if frame_hdr[3] == 0x01 {
+                            headers_counter.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let mut payload = vec![0u8; len];
+                        if len > 0 && stream.read_exact(&mut payload).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            } else {
+                // Connection 1: healthy RFC 8441 echo server.
+                tokio::spawn(async move {
+                    let mut builder = h2::server::Builder::new();
+                    builder.enable_connect_protocol();
+                    let Ok(mut conn) = builder.handshake::<_, Bytes>(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        tokio::spawn(async move {
+                            let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                            let Ok(send) = respond.send_response(resp, false) else {
+                                return;
+                            };
+                            let io = H2StreamIo::new(req.into_body(), send);
+                            let mut ws =
+                                WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+                            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                                let _ = ws
+                                    .send(Message::Text(format!("CAP-RETRIED:{text}").into()))
+                                    .await;
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    });
+
+    // Tight 120ms establishment budget + retry enabled: Connection 0 hits pre-wire
+    // H2HandshakeTimeout waiting for positive MAX_CONCURRENT_STREAMS, dispatches
+    // zero HEADERS frames, and retries cleanly onto Connection 1.
+    let harness = TestProxyHarness::start(&sock_path, &root, uid, 15006, false, 120, true).await;
+    let req = format!("ws://{}/ws/zero-cap", harness.addr)
+        .into_client_request()
+        .expect("ws req");
+    let (mut ws, resp) = connect_async(req)
+        .await
+        .expect("zero MAX_CONCURRENT_STREAMS timeout must stay pre-wire and retry");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    ws.send(Message::Text("ok".into())).await.expect("send");
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Text("CAP-RETRIED:ok".into())
+    );
+    assert_eq!(
+        headers_on_zero_cap.load(Ordering::SeqCst),
+        0,
+        "zero MAX_CONCURRENT_STREAMS peer must never receive a CONNECT HEADERS frame"
+    );
+    assert!(accepted.load(Ordering::SeqCst) >= 2);
+
+    drop(ws);
     harness.shutdown().await;
     server_handle.abort();
 }
