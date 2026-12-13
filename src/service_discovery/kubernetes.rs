@@ -10,8 +10,21 @@
 //! `reqwest::Client`) so that Kubernetes API calls inherit the gateway's
 //! connection pool settings, DNS cache, trust store, and
 //! `FERRUM_TLS_NO_VERIFY` setting.
+//!
+//! In-cluster, the API server certificate is issued by the cluster CA, which
+//! no public root store contains. The gateway runtime therefore attaches the
+//! mounted service-account CA (`ca.crt`) through
+//! [`KubernetesDiscoverer::with_cluster_ca`]: discovery requests then verify
+//! the API server against exactly that CA (as Kubernetes client libraries do
+//! for in-cluster configuration), on a dedicated client that keeps the shared
+//! DNS resolver / egress screen and the gateway CRLs. The shared plugin client
+//! and its trust store are left unchanged for every other outbound call
+//! (issue #7612).
 
 use crate::config::types::{KubernetesAddressType, UpstreamTarget};
+use crate::dns::DnsCacheResolver;
+use crate::plugins::PluginHttpClient;
+use crate::plugins::utils::http_client::{DedicatedClientAlpn, DedicatedPluginClient};
 use crate::util::endpointslice::{
     EndpointSliceEndpointEligibility, endpoint_slice_endpoint_eligibility,
 };
@@ -44,6 +57,29 @@ pub const DEFAULT_SERVICE_ACCOUNT_TOKEN_PATH: &str =
 /// Bound for each discovery-poll SA-token admission attempt, including waiting
 /// for an earlier timed-out reader to leave the kernel. Matches DP/stock-xDS.
 pub const K8S_SA_TOKEN_FILE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Standard in-cluster service-account CA bundle path (the cluster CA that
+/// issued the API server certificate).
+pub const DEFAULT_SERVICE_ACCOUNT_CA_PATH: &str =
+    "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+
+/// Upper bound on the service-account CA bundle: the credential-file reader's
+/// maximum. `kube-root-ca.crt` is a few KiB even with a rotation overlap;
+/// anything larger is refused.
+const K8S_SA_CA_FILE_MAX_BYTES: usize = 64 * 1024;
+
+/// Connect / whole-request bounds for the dedicated cluster-CA client. Match
+/// the shared plugin client's defaults.
+const K8S_API_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const K8S_API_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Same detached-reader fence as the token: a stalled CA mount read cannot
+/// accumulate blocked OS threads across polls.
+static K8S_SA_CA_FILE_READ_LIMIT: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn k8s_sa_ca_file_read_limit() -> Arc<Semaphore> {
+    Arc::clone(K8S_SA_CA_FILE_READ_LIMIT.get_or_init(|| Arc::new(Semaphore::new(1))))
+}
 
 /// A timed-out mount read may keep its detached OS thread blocked. The permit
 /// moves into that thread, so repeated discovery polls cannot accumulate more
@@ -107,6 +143,21 @@ pub struct KubernetesDiscoverer {
     api_url_override: Option<String>,
     /// Override for the in-cluster SA token path (tests / fixtures).
     sa_token_path_override: Option<String>,
+    /// In-cluster API server trust (the service-account CA). `None` keeps
+    /// the shared plugin client and its trust store.
+    cluster_ca: Option<ClusterCaTrust>,
+}
+
+/// Dedicated API client trusting the mounted cluster CA.
+///
+/// The CA file is re-read on every poll; the client is rebuilt only when its
+/// bytes change, so a cluster CA rotation is picked up without a restart while
+/// steady-state polls reuse one connection pool.
+struct ClusterCaTrust {
+    http_client: PluginHttpClient,
+    ca_path: String,
+    /// The PEM the current client trusts, and that client.
+    current: std::sync::Mutex<Option<(String, DedicatedPluginClient)>>,
 }
 
 impl KubernetesDiscoverer {
@@ -128,7 +179,29 @@ impl KubernetesDiscoverer {
             address_type: None,
             api_url_override: None,
             sa_token_path_override: None,
+            cluster_ca: None,
         }
+    }
+
+    /// Verify the Kubernetes API server against the cluster CA at `ca_path`
+    /// (normally [`DEFAULT_SERVICE_ACCOUNT_CA_PATH`]).
+    ///
+    /// Requests then use a dedicated client that trusts exactly that CA bundle,
+    /// the way Kubernetes client libraries treat in-cluster configuration, while
+    /// keeping the shared client's DNS resolver (and with it the
+    /// `FERRUM_BACKEND_ALLOW_IPS` egress screen), no-proxy and no-redirect
+    /// policy, and the gateway CRLs when they are enforced. When the gateway
+    /// disables verification (`FERRUM_TLS_NO_VERIFY`) or the CA file is absent
+    /// (no service-account mount), the shared client is used as before. An
+    /// existing but unreadable or invalid CA file fails the poll closed and
+    /// keeps the last-known targets.
+    pub fn with_cluster_ca(mut self, http_client: PluginHttpClient, ca_path: String) -> Self {
+        self.cluster_ca = Some(ClusterCaTrust {
+            http_client,
+            ca_path,
+            current: std::sync::Mutex::new(None),
+        });
+        self
     }
 
     /// Select one family, or automatically prefer IPv4 over IPv6 per snapshot.
@@ -202,6 +275,42 @@ impl KubernetesDiscoverer {
         url.push_str(&format!("?labelSelector={}", encoded_selector));
 
         url
+    }
+
+    /// The client for this poll: the dedicated cluster-CA client when
+    /// [`Self::with_cluster_ca`] applies, otherwise the shared plugin client.
+    async fn api_client(&self) -> Result<reqwest::Client, anyhow::Error> {
+        let Some(trust) = self.cluster_ca.as_ref() else {
+            return Ok(self.client.clone());
+        };
+        if trust.http_client.tls_no_verify() {
+            return Ok(self.client.clone());
+        }
+        let Some(pem) = read_cluster_ca(&trust.ca_path).await? else {
+            return Ok(self.client.clone());
+        };
+
+        let cached = trust
+            .current
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Kubernetes API client state unavailable"))?
+            .as_ref()
+            .filter(|(trusted, _)| *trusted == pem)
+            .map(|(_, client)| client.clone());
+        let client =
+            match cached {
+                Some(client) => client,
+                None => {
+                    let client = build_cluster_ca_client(&trust.http_client, &pem)?;
+                    *trust.current.lock().map_err(|_| {
+                        anyhow::anyhow!("Kubernetes API client state unavailable")
+                    })? = Some((pem, client.clone()));
+                    client
+                }
+            };
+        client
+            .current()
+            .map_err(|_| anyhow::anyhow!("Kubernetes API client unavailable"))
     }
 
     /// Resolve the discovery bearer credential for this poll.
@@ -315,12 +424,108 @@ fn map_sa_token_error(
     anyhow::anyhow!("failed to read Kubernetes service-account token: {error}")
 }
 
+/// Read the cluster CA bundle for this poll. `Ok(None)` only when the
+/// pathname is genuinely absent; every other failure fails the poll closed.
+async fn read_cluster_ca(path: &str) -> Result<Option<String>, anyhow::Error> {
+    use crate::secrets::credential_file::{
+        CredentialFileError, CredentialTrim, read_credential_file_detached_guarded,
+    };
+
+    let read = async {
+        let permit = k8s_sa_ca_file_read_limit()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("failed to read Kubernetes service-account CA: reader unavailable")
+            })?;
+        match read_credential_file_detached_guarded(
+            path,
+            K8S_SA_CA_FILE_MAX_BYTES,
+            CredentialTrim::Ends,
+            "ferrum-k8s-sa-ca",
+            permit,
+        )
+        .await
+        {
+            Ok(pem) => Ok(Some(pem)),
+            Err(CredentialFileError::PathNotFound) => Ok(None),
+            // CredentialFileError display never includes the path or value.
+            Err(error) => Err(anyhow::anyhow!(
+                "failed to read Kubernetes service-account CA: {error}"
+            )),
+        }
+    };
+
+    match tokio::time::timeout(K8S_SA_TOKEN_FILE_READ_TIMEOUT, read).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!(
+            "failed to read Kubernetes service-account CA: timed out after {}s",
+            K8S_SA_TOKEN_FILE_READ_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// Build the dedicated API client that trusts exactly the cluster CA `pem`.
+fn build_cluster_ca_client(
+    http_client: &PluginHttpClient,
+    pem: &str,
+) -> Result<DedicatedPluginClient, anyhow::Error> {
+    let certificates = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
+        .map_err(|_| anyhow::anyhow!("Kubernetes service-account CA is not a valid PEM bundle"))?;
+    if certificates.is_empty() {
+        anyhow::bail!("Kubernetes service-account CA contains no certificates");
+    }
+    let dns_cache = http_client.dns_cache().cloned();
+    http_client
+        .dedicated_client(
+            true,
+            Some(pem.as_bytes()),
+            None,
+            DedicatedClientAlpn::Negotiated,
+            move |crl_tls| {
+                // Same no-proxy / no-redirect invariants and DNS resolver
+                // (egress screen) as the shared plugin client.
+                let mut builder = reqwest::Client::builder()
+                    .no_proxy()
+                    .connect_timeout(K8S_API_CONNECT_TIMEOUT)
+                    .timeout(K8S_API_REQUEST_TIMEOUT)
+                    .redirect(reqwest::redirect::Policy::none());
+                if let Some(dns_cache) = dns_cache.clone() {
+                    builder = builder.dns_resolver(Arc::new(DnsCacheResolver::new(dns_cache)));
+                }
+                builder = match crl_tls {
+                    Some(tls) => builder.use_preconfigured_tls(tls),
+                    None => builder.tls_certs_only(certificates.clone()),
+                };
+                builder
+                    .build()
+                    .map_err(|_| "failed to build Kubernetes API client".to_string())
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("Kubernetes service-account CA: {error}"))
+}
+
+/// Describe a failed API request with its full cause chain (for example the
+/// certificate verification failure) and without the request URL.
+fn describe_api_transport_error(error: reqwest::Error) -> anyhow::Error {
+    let error = error.without_url();
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    anyhow::anyhow!("Kubernetes API request failed: {message}")
+}
+
 #[async_trait::async_trait]
 impl super::ServiceDiscoverer for KubernetesDiscoverer {
     async fn discover(&self) -> Result<super::DiscoverySnapshot, anyhow::Error> {
         let url = self.api_url();
 
-        let mut request = self.client.get(&url);
+        let client = self.api_client().await?;
+        let mut request = client.get(&url);
 
         // Add bearer token auth (re-read each poll — projected tokens rotate).
         // Only genuine pathname absence (`CredentialFileError::PathNotFound`)
@@ -339,7 +544,7 @@ impl super::ServiceDiscoverer for KubernetesDiscoverer {
             }
         }
 
-        let response = request.send().await?;
+        let response = request.send().await.map_err(describe_api_transport_error)?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             // Bound and discard the error body. Never log or surface body

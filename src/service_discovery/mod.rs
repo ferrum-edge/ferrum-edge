@@ -677,7 +677,14 @@ impl ServiceDiscoveryManager {
                             k8s_config.label_selector.clone(),
                             sd_config.default_weight,
                         )
-                        .with_address_type(k8s_config.address_type),
+                        .with_address_type(k8s_config.address_type)
+                        // The in-cluster API server certificate is issued by
+                        // the cluster CA, which the shared client's trust
+                        // store does not contain (issue #7612).
+                        .with_cluster_ca(
+                            self.http_client.clone(),
+                            kubernetes::DEFAULT_SERVICE_ACCOUNT_CA_PATH.to_string(),
+                        ),
                     )
                 } else {
                     warn!(
