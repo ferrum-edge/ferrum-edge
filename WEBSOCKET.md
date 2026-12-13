@@ -76,17 +76,21 @@ plugins then govern them, and the gateway still owns the transport fields: `Upgr
 
 When the backend declines the upgrade with its own `3xx`, `4xx` or `5xx` (its own authentication,
 an Origin check, `404`, `429`, a redirect), the gateway relays that status on every backend
-transport: a direct or Unix-socket upgrade, the inner handshake through an Ambient HBONE tunnel, and
-a Sidecar mesh-mTLS peer's answer to the Extended CONNECT. A bare HBONE CONNECT rejection is the mesh
-transport's own admission decision and stays a gateway `502`, as on the HTTP HBONE path. It relays the backend's headers
-under the same strip and response policy (`WWW-Authenticate`, `Retry-After`, `Location`), and the
-backend's body when it arrived complete with the response head (up to 64 KiB; otherwise an empty
-body without `Content-Type`). The relayed answer carries no `X-Gateway-Error`, has no
-`error_class` in the transaction log, and is charged to the circuit breaker and backend admission
-exactly as the same status is on the HTTP path: a `4xx` refusal never counts as a backend failure,
-so unauthenticated upgrades cannot open a route's breaker (GHSA-7x2j-3389-2h35). A `2xx` answer
-other than `101`, a missing or invalid `Sec-WebSocket-Accept`, and a malformed response remain a
-gateway `502`.
+transport: a direct or Unix-socket upgrade (both HTTP/1.1 and h2c via RFC 8441 Extended CONNECT),
+the inner handshake through an Ambient HBONE tunnel, and a Sidecar mesh-mTLS peer's answer to the
+Extended CONNECT. A bare HBONE CONNECT rejection, or an h2c Unix-socket peer that does not advertise
+`SETTINGS_ENABLE_CONNECT_PROTOCOL`, is the transport's own admission decision and stays a gateway
+`502`. The gateway relays the backend's headers under the same strip and response policy
+(`WWW-Authenticate`, `Retry-After`, `Location`), and the backend's body when it arrived complete
+with the response head (up to 64 KiB; otherwise an empty body without `Content-Type`). The relayed
+answer carries no `X-Gateway-Error`, has no `error_class` in the transaction log, and is charged to
+the circuit breaker and backend admission exactly as the same status is on the HTTP path: a `4xx`
+refusal never counts as a backend failure, so unauthenticated upgrades cannot open a route's breaker
+(GHSA-7x2j-3389-2h35). On HTTP/1.1 backend upgrades, a `2xx` answer other than `101`, a missing or
+invalid `Sec-WebSocket-Accept`, and a malformed response remain a gateway `502`; on HTTP/2 Extended
+CONNECT transports (Sidecar mesh-mTLS and h2c Unix domain sockets), any `2xx` status code accepts
+the tunnel (RFC 9113 §8.5 / RFC 8441 §4), while unoffered `Sec-WebSocket-Protocol` or invalid
+`Sec-WebSocket-Extensions` responses fail closed with `502` (RFC 8441 §5 / RFC 7692 §7).
 
 ## Timeouts and Limits
 

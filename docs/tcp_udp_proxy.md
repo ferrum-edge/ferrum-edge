@@ -281,14 +281,17 @@ A port whose candidates declare no `hosts` at all is not SNI-routed and none of 
 | a named host and the catch-all | **allowed** — the catch-all is the last tier |
 | two catch-alls | rejected — one default route per port |
 | mixed `passthrough` on one port | rejected — the shared socket is built from one representative before any route is selected |
+| mixed `frontend_tls` on one port (plaintext and terminating TLS together) | rejected — a listener port either terminates TLS for every candidate or relays plaintext/passthrough for every candidate |
 
 Candidates that all carry `stream_match` are exempt from the tie rules: their declaration order makes first-match deterministic.
 
-`hosts` on a stream listener that *cannot* read a ClientHello — `frontend_tls: true`, `tcps` (backend TLS origination), or non-passthrough `udp`/`dtls` — is a validation error with a field-specific diagnostic, rather than silently inert config that looks like an admission restriction but is not.
+**Terminating-TLS SNI routing (`frontend_tls: true`, `passthrough: false`, `backend_scheme: tcp`).** `hosts` is also supported on homogeneous TLS-terminating TCP stream ports (the transport Gateway API `TLSRoute` Terminate mode uses). The listener performs the same bounded non-destructive ClientHello peek to select the matching route (exact → wildcard → catch-all), with `FERRUM_STREAM_SNI_PLAINTEXT_FALLBACK` always disabled (non-TLS bytes are closed unconditionally), then completes the frontend rustls handshake using the Gateway's multi-certificate `SniCertResolver` and a scoped ALPN-free `ServerConfig` (`GatewayConfig.stream_tls_alpn_disabled_ports`), verifies that rustls's post-handshake `server_name()` matches the peeked SNI before opening the backend connection, and declines kTLS handoff on SNI-routed terminating listeners so post-handshake checks stay intact.
+
+`hosts` on a stream listener that still cannot participate in SNI routing — `tcps` (backend TLS origination), non-passthrough `udp`/`dtls`, or a port mixing `passthrough: true` with `frontend_tls: true` — is a validation error with a field-specific diagnostic, rather than silently inert config that looks like an admission restriction but is not.
 
 ### Frontend TLS Termination (TCP)
 
-Set `frontend_tls: true` to accept TLS connections from clients. The gateway uses its configured TLS certificates (same as HTTPS) to terminate the connection, then forwards plaintext to the backend.
+Set `frontend_tls: true` to accept TLS connections from clients. The gateway uses its configured TLS certificates (same as HTTPS, or the Gateway API multi-certificate `SniCertResolver` when serving `TLSRoute` Terminate listeners) to terminate the connection, then forwards plaintext to the backend. Multiple `frontend_tls: true, passthrough: false` TCP proxies may share one listen port via `hosts` SNI routing as described above.
 
 For TLS-terminating TCP proxies, Ferrum completes the client-to-gateway TLS handshake before opening the backend connection. Stream lifecycle plugins then run with frontend TLS context, including client certificate material when mTLS is enabled, before any backend socket is consumed. Clients that fail the frontend TLS handshake, or are rejected by `on_stream_connect` plugins, are closed on the frontend side without dialing the backend. Frontend TLS failures remain frontend setup failures and are not recorded as backend circuit-breaker failures. Negotiated ClientHello/handshake SNI is available on `StreamConnectionContext.sni_hostname` and preserved on `StreamTransactionSummary.sni_hostname` for disconnect logging.
 
