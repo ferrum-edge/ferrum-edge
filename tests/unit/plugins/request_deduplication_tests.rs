@@ -1525,6 +1525,40 @@ async fn gateway_generated_custom_correlation_id_does_not_split_a_retried_operat
     }
 }
 
+/// A case-variant duplicate line beside a gateway-generated correlation value
+/// folds with it on egress (`march, <uuid>`), so the generated line must stay
+/// bound rather than let the other line stand in for the whole field.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
+async fn generated_correlation_id_with_a_case_variant_duplicate_stays_bound() {
+    use ferrum_edge::plugins::correlation_id::CorrelationId;
+
+    let _policy = pinned_policy_guard();
+    let correlation =
+        CorrelationId::new(&json!({"header_name": "x-billing-id", "echo_downstream": true}))
+            .expect("valid correlation config");
+    let plugin = make_plugin(json!({"ttl_seconds": 120}));
+
+    let (mut first, mut first_headers) = keyed_request_after_custom_correlation(
+        &correlation,
+        "x-billing-id",
+        "demo-dup",
+        Some("march"),
+    )
+    .await;
+    assert!(matches!(
+        plugin.before_proxy(&mut first, &mut first_headers).await,
+        PluginResult::Continue
+    ));
+    complete_response(&plugin, &mut first).await;
+
+    let (mut folded, mut folded_headers) =
+        keyed_request_after_custom_correlation(&correlation, "x-billing-id", "demo-dup", None)
+            .await;
+    folded_headers.insert("X-Billing-Id".to_string(), "march".to_string());
+    assert_fingerprint_conflict(plugin.before_proxy(&mut folded, &mut folded_headers).await);
+}
+
 #[tokio::test]
 #[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
 async fn caller_supplied_custom_correlation_id_still_distinguishes_operations() {

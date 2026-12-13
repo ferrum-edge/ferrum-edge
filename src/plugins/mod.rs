@@ -5352,13 +5352,24 @@ impl RequestContext {
     /// that a retained-result partition must not bind: a generated correlation
     /// id, published rate-limit telemetry, or the gateway trace owner's minted
     /// `traceparent`, each proven by private provenance.
+    ///
+    /// Each exemption also requires the field to be a single line in
+    /// `headers`: a case-variant duplicate folds into one combined value on
+    /// egress, so every line of that field — the minted one included — stays
+    /// bound (issue #7621 review: an added `X-Billing-Id` beside a generated
+    /// `x-billing-id` must not let the generated line drop out).
     pub(crate) fn is_gateway_minted_request_header(
         &self,
         headers: &HashMap<String, String>,
         name: &str,
         value: &str,
     ) -> bool {
-        self.is_gateway_generated_correlation_header(name, value)
+        (self.is_gateway_generated_correlation_header(name, value)
+            && headers
+                .keys()
+                .filter(|key| key.eq_ignore_ascii_case(name))
+                .count()
+                == 1)
             || self.is_gateway_published_rate_limit_header(headers, name, value)
             || self.is_gateway_minted_traceparent_header(headers, name, value)
     }
