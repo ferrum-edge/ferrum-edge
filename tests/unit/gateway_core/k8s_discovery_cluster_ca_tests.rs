@@ -17,7 +17,7 @@ use ferrum_edge::config::{BackendEgressPolicy, PoolConfig};
 use ferrum_edge::dns::{DnsCache, DnsConfig};
 use ferrum_edge::plugins::PluginHttpClient;
 use ferrum_edge::service_discovery::ServiceDiscoverer;
-use ferrum_edge::service_discovery::kubernetes::KubernetesDiscoverer;
+use ferrum_edge::service_discovery::kubernetes::{KubernetesClusterCa, KubernetesDiscoverer};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -187,10 +187,10 @@ async fn in_cluster_discovery_trusts_the_service_account_ca() {
     // With the mounted service-account CA, both ready peers are discovered.
     let ca_file = write_file(&ca.cert_pem);
     let snapshot = discoverer(&http_client, port)
-        .with_cluster_ca(
+        .with_cluster_ca(KubernetesClusterCa::new(
             http_client.clone(),
             ca_file.path().to_string_lossy().into_owned(),
-        )
+        ))
         .discover()
         .await
         .expect("cluster-CA-verified discovery succeeds");
@@ -207,10 +207,10 @@ async fn cluster_ca_is_reread_and_a_foreign_ca_is_refused() {
     let port = spawn_api_server(&cert_pem, &key_pem).await;
     let http_client = shared_plugin_client(false);
     let ca_file = write_file(&ca.cert_pem);
-    let discoverer = discoverer(&http_client, port).with_cluster_ca(
+    let discoverer = discoverer(&http_client, port).with_cluster_ca(KubernetesClusterCa::new(
         http_client.clone(),
         ca_file.path().to_string_lossy().into_owned(),
-    );
+    ));
     assert_eq!(
         discoverer
             .discover()
@@ -254,10 +254,10 @@ async fn unusable_cluster_ca_fails_closed_and_absent_ca_keeps_the_shared_client(
     // targets are kept by the caller) instead of widening trust.
     let garbage = write_file("not a certificate");
     let error = discoverer(&http_client, port)
-        .with_cluster_ca(
+        .with_cluster_ca(KubernetesClusterCa::new(
             http_client.clone(),
             garbage.path().to_string_lossy().into_owned(),
-        )
+        ))
         .discover()
         .await
         .expect_err("an invalid CA bundle must not be accepted");
@@ -272,7 +272,10 @@ async fn unusable_cluster_ca_fails_closed_and_absent_ca_keeps_the_shared_client(
     let absent = missing.path().join("ca.crt");
     assert!(
         discoverer(&http_client, port)
-            .with_cluster_ca(http_client.clone(), absent.to_string_lossy().into_owned())
+            .with_cluster_ca(KubernetesClusterCa::new(
+                http_client.clone(),
+                absent.to_string_lossy().into_owned()
+            ))
             .discover()
             .await
             .is_err()
@@ -282,7 +285,10 @@ async fn unusable_cluster_ca_fails_closed_and_absent_ca_keeps_the_shared_client(
     let no_verify = shared_plugin_client(true);
     assert_eq!(
         discoverer(&no_verify, port)
-            .with_cluster_ca(no_verify.clone(), absent.to_string_lossy().into_owned())
+            .with_cluster_ca(KubernetesClusterCa::new(
+                no_verify.clone(),
+                absent.to_string_lossy().into_owned()
+            ))
             .discover()
             .await
             .expect("verification disabled gateway-wide")
@@ -290,4 +296,38 @@ async fn unusable_cluster_ca_fails_closed_and_absent_ca_keeps_the_shared_client(
             .len(),
         2
     );
+}
+
+/// Every Kubernetes discoverer of a runtime shares one cluster-CA client (and
+/// so one API connection pool), and it is rebuilt only when the CA changes.
+#[tokio::test]
+async fn discoverers_share_one_cluster_ca_client_rebuilt_only_on_rotation() {
+    let ca = cluster_ca("cluster-ca");
+    let (cert_pem, key_pem) = api_server_cert(&ca);
+    let port = spawn_api_server(&cert_pem, &key_pem).await;
+    let http_client = shared_plugin_client(false);
+    let ca_file = write_file(&ca.cert_pem);
+    let trust = KubernetesClusterCa::new(
+        http_client.clone(),
+        ca_file.path().to_string_lossy().into_owned(),
+    );
+    let first = discoverer(&http_client, port).with_cluster_ca(Arc::clone(&trust));
+    let second = discoverer(&http_client, port).with_cluster_ca(Arc::clone(&trust));
+    for _ in 0..3 {
+        assert_eq!(first.discover().await.expect("first").targets().len(), 2);
+        assert_eq!(second.discover().await.expect("second").targets().len(), 2);
+    }
+    assert_eq!(trust.client_builds_for_tests(), 1);
+
+    // A rotation overlap bundle (new CA + current CA) is a change: one rebuild,
+    // and the API server issued by the current CA is still trusted.
+    let next = cluster_ca("next-cluster-ca");
+    std::fs::write(
+        ca_file.path(),
+        format!("{}{}", next.cert_pem, ca.cert_pem).as_bytes(),
+    )
+    .expect("rotate CA file");
+    assert_eq!(first.discover().await.expect("overlap").targets().len(), 2);
+    assert_eq!(second.discover().await.expect("overlap").targets().len(), 2);
+    assert_eq!(trust.client_builds_for_tests(), 2);
 }

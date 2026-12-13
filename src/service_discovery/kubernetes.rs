@@ -16,10 +16,10 @@
 //! mounted service-account CA (`ca.crt`) through
 //! [`KubernetesDiscoverer::with_cluster_ca`]: discovery requests then verify
 //! the API server against exactly that CA (as Kubernetes client libraries do
-//! for in-cluster configuration), on a dedicated client that keeps the shared
-//! DNS resolver / egress screen and the gateway CRLs. The shared plugin client
-//! and its trust store are left unchanged for every other outbound call
-//! (issue #7612).
+//! for in-cluster configuration), on one dedicated client shared by every
+//! Kubernetes discoverer of the runtime that keeps the shared DNS resolver /
+//! egress screen and the gateway CRLs. The shared plugin client and its trust
+//! store are left unchanged for every other outbound call (issue #7612).
 
 use crate::config::types::{KubernetesAddressType, UpstreamTarget};
 use crate::dns::DnsCacheResolver;
@@ -145,19 +145,74 @@ pub struct KubernetesDiscoverer {
     sa_token_path_override: Option<String>,
     /// In-cluster API server trust (the service-account CA). `None` keeps
     /// the shared plugin client and its trust store.
-    cluster_ca: Option<ClusterCaTrust>,
+    cluster_ca: Option<Arc<KubernetesClusterCa>>,
 }
 
-/// Dedicated API client trusting the mounted cluster CA.
+/// Dedicated Kubernetes API client trusting the mounted cluster CA.
 ///
-/// The CA file is re-read on every poll; the client is rebuilt only when its
-/// bytes change, so a cluster CA rotation is picked up without a restart while
-/// steady-state polls reuse one connection pool.
-struct ClusterCaTrust {
+/// One instance is shared by every Kubernetes discoverer of a runtime, so all
+/// pollers reuse one connection pool to the API server, as they did on the
+/// shared plugin client. The CA file is re-read on every poll; the client is
+/// rebuilt only when its bytes change, so a cluster CA rotation is picked up
+/// without a restart.
+pub struct KubernetesClusterCa {
     http_client: PluginHttpClient,
     ca_path: String,
     /// The PEM the current client trusts, and that client.
     current: std::sync::Mutex<Option<(String, DedicatedPluginClient)>>,
+    /// How many dedicated clients were built (tests).
+    builds: std::sync::atomic::AtomicU64,
+}
+
+impl KubernetesClusterCa {
+    /// Trust the cluster CA bundle at `ca_path` (normally
+    /// [`DEFAULT_SERVICE_ACCOUNT_CA_PATH`]) on top of `http_client`'s
+    /// resolver, egress screen, CRLs, and `FERRUM_TLS_NO_VERIFY` setting.
+    pub fn new(http_client: PluginHttpClient, ca_path: String) -> Arc<Self> {
+        Arc::new(Self {
+            http_client,
+            ca_path,
+            current: std::sync::Mutex::new(None),
+            builds: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// Number of dedicated API clients built so far.
+    #[doc(hidden)]
+    pub fn client_builds_for_tests(&self) -> u64 {
+        self.builds.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The client for this poll, or `None` to keep the shared plugin client
+    /// (verification disabled gateway-wide, or no CA file mounted).
+    async fn client(&self) -> Result<Option<reqwest::Client>, anyhow::Error> {
+        if self.http_client.tls_no_verify() {
+            return Ok(None);
+        }
+        let Some(pem) = read_cluster_ca(&self.ca_path).await? else {
+            return Ok(None);
+        };
+
+        let mut current = self
+            .current
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Kubernetes API client state unavailable"))?;
+        let client = match current.as_ref() {
+            Some((trusted, client)) if *trusted == pem => client.clone(),
+            _ => {
+                let client = build_cluster_ca_client(&self.http_client, &pem)?;
+                self.builds
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                *current = Some((pem, client.clone()));
+                client
+            }
+        };
+        drop(current);
+        client
+            .current()
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("Kubernetes API client unavailable"))
+    }
 }
 
 impl KubernetesDiscoverer {
@@ -183,8 +238,8 @@ impl KubernetesDiscoverer {
         }
     }
 
-    /// Verify the Kubernetes API server against the cluster CA at `ca_path`
-    /// (normally [`DEFAULT_SERVICE_ACCOUNT_CA_PATH`]).
+    /// Verify the Kubernetes API server against the cluster CA held by
+    /// `trust` (see [`KubernetesClusterCa`]).
     ///
     /// Requests then use a dedicated client that trusts exactly that CA bundle,
     /// the way Kubernetes client libraries treat in-cluster configuration, while
@@ -195,12 +250,8 @@ impl KubernetesDiscoverer {
     /// (no service-account mount), the shared client is used as before. An
     /// existing but unreadable or invalid CA file fails the poll closed and
     /// keeps the last-known targets.
-    pub fn with_cluster_ca(mut self, http_client: PluginHttpClient, ca_path: String) -> Self {
-        self.cluster_ca = Some(ClusterCaTrust {
-            http_client,
-            ca_path,
-            current: std::sync::Mutex::new(None),
-        });
+    pub fn with_cluster_ca(mut self, trust: Arc<KubernetesClusterCa>) -> Self {
+        self.cluster_ca = Some(trust);
         self
     }
 
@@ -280,37 +331,10 @@ impl KubernetesDiscoverer {
     /// The client for this poll: the dedicated cluster-CA client when
     /// [`Self::with_cluster_ca`] applies, otherwise the shared plugin client.
     async fn api_client(&self) -> Result<reqwest::Client, anyhow::Error> {
-        let Some(trust) = self.cluster_ca.as_ref() else {
-            return Ok(self.client.clone());
-        };
-        if trust.http_client.tls_no_verify() {
-            return Ok(self.client.clone());
+        match self.cluster_ca.as_ref() {
+            Some(trust) => Ok(trust.client().await?.unwrap_or_else(|| self.client.clone())),
+            None => Ok(self.client.clone()),
         }
-        let Some(pem) = read_cluster_ca(&trust.ca_path).await? else {
-            return Ok(self.client.clone());
-        };
-
-        let cached = trust
-            .current
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Kubernetes API client state unavailable"))?
-            .as_ref()
-            .filter(|(trusted, _)| *trusted == pem)
-            .map(|(_, client)| client.clone());
-        let client =
-            match cached {
-                Some(client) => client,
-                None => {
-                    let client = build_cluster_ca_client(&trust.http_client, &pem)?;
-                    *trust.current.lock().map_err(|_| {
-                        anyhow::anyhow!("Kubernetes API client state unavailable")
-                    })? = Some((pem, client.clone()));
-                    client
-                }
-            };
-        client
-            .current()
-            .map_err(|_| anyhow::anyhow!("Kubernetes API client unavailable"))
     }
 
     /// Resolve the discovery bearer credential for this poll.
@@ -470,11 +494,20 @@ fn build_cluster_ca_client(
     http_client: &PluginHttpClient,
     pem: &str,
 ) -> Result<DedicatedPluginClient, anyhow::Error> {
-    let certificates = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
-        .map_err(|_| anyhow::anyhow!("Kubernetes service-account CA is not a valid PEM bundle"))?;
-    if certificates.is_empty() {
-        anyhow::bail!("Kubernetes service-account CA contains no certificates");
-    }
+    // The gateway's one PEM certificate admission boundary: record and size
+    // limits, malformed records, and (when FIPS is enforced) the approved key
+    // strength of every certificate, trust anchors included. The display
+    // source is fixed, never the mount path.
+    let certificates = crate::tls::parse_pem_certificate_bundle(
+        pem.as_bytes(),
+        "Kubernetes service-account CA",
+        "service-account ca.crt",
+    )
+    .map_err(|error| anyhow::anyhow!("Kubernetes service-account CA rejected: {error}"))?
+    .iter()
+    .map(|certificate| reqwest::Certificate::from_der(certificate.as_ref()))
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|_| anyhow::anyhow!("Kubernetes service-account CA rejected"))?;
     let dns_cache = http_client.dns_cache().cloned();
     http_client
         .dedicated_client(
