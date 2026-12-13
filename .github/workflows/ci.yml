@@ -5007,6 +5007,10 @@ jobs:
             spool_mount="$({ grep -B1 'name: admin-audit-spool$' "$rendered" || true; } \
               | sed -n 's/^ *- mountPath: *\(.*\)$/\1/p')"
             spool_mount="${spool_mount%/}"
+            if [ -z "$spool_dir" ] || [ -z "$spool_mount" ]; then
+              echo "::error title=Audit spool overlay incomplete::${audit_mode}: expected FERRUM_ADMIN_AUDIT_SPOOL_DIR and an admin-audit-spool volumeMount, got dir='${spool_dir}' mount='${spool_mount}'"
+              exit 1
+            fi
             case "$spool_dir" in
               "$spool_mount"/?*) ;;
               *)
