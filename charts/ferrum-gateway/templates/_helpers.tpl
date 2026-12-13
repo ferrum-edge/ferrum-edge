@@ -187,11 +187,25 @@ app.kubernetes.io/managed-by: {{ $ctx.Release.Service }}
      UDP service.httpsPort, 443). When the chart publishes the QUIC Service port
      it advertises that Service port. An operator-supplied
      FERRUM_HTTP3_ADVERTISED_PORT in env/extraEnv (a load balancer or NodePort
-     exposing yet another port) wins, so the chart renders nothing then. */}}
+     exposing yet another port) wins, so the chart renders nothing then. That
+     includes an external-secret resolver suffix (_VAULT/_AWS/_AZURE/_GCP/_FILE)
+     or a secretFileMounts entry: those resolve into the base var before config
+     load, and a second, chart-rendered source would abort startup. */}}
 {{- define "ferrum-gateway.http3AdvertisedPortEnv" -}}
-{{- $userSet := hasKey (.Values.env | default dict) "FERRUM_HTTP3_ADVERTISED_PORT" -}}
+{{- $base := "FERRUM_HTTP3_ADVERTISED_PORT" -}}
+{{- $names := list $base -}}
+{{- range $sfx := list "_VAULT" "_AWS" "_AZURE" "_GCP" "_FILE" -}}
+{{- $names = append $names (printf "%s%s" $base $sfx) -}}
+{{- end -}}
+{{- $userSet := false -}}
+{{- range $name, $_ := .Values.env | default dict -}}
+{{- if has $name $names -}}{{- $userSet = true -}}{{- end -}}
+{{- end -}}
 {{- range $entry := .Values.extraEnv | default list -}}
-{{- if eq (toString $entry.name) "FERRUM_HTTP3_ADVERTISED_PORT" -}}{{- $userSet = true -}}{{- end -}}
+{{- if has (toString $entry.name) $names -}}{{- $userSet = true -}}{{- end -}}
+{{- end -}}
+{{- range $mount := .Values.secretFileMounts | default list -}}
+{{- if eq (toString $mount.name) $base -}}{{- $userSet = true -}}{{- end -}}
 {{- end -}}
 {{- if and (eq (include "ferrum-gateway.http3ServicePublished" .) "true") (not $userSet) }}
 - name: FERRUM_HTTP3_ADVERTISED_PORT

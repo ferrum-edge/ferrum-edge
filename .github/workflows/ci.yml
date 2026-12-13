@@ -6271,6 +6271,18 @@ jobs:
               fi
             fi
           done
+          # A resolver-suffixed override resolves into the base var before
+          # config load; a second, chart-rendered source would abort startup.
+          helm template ferrum ./charts/ferrum-gateway --namespace ferrum \
+            --set mode=file \
+            --set tls.frontend.enabled=true --set tls.frontend.secretName=ferrum-frontend-tls \
+            --set-string env.FERRUM_ENABLE_HTTP3=true \
+            --set-string env.FERRUM_HTTP3_ADVERTISED_PORT_FILE=/etc/ferrum/h3-port \
+            > "$RUNNER_TEMP/ferrum-gateway-helm-results/http3-advertised-suffix.yaml"
+          if grep -q -- '- name: FERRUM_HTTP3_ADVERTISED_PORT$' "$RUNNER_TEMP/ferrum-gateway-helm-results/http3-advertised-suffix.yaml"; then
+            echo "::error title=HTTP/3 Alt-Svc port::a FERRUM_HTTP3_ADVERTISED_PORT_FILE override must suppress the chart-rendered base var"
+            exit 1
+          fi
           # No published QUIC Service port: keep the binary default (bind port).
           if grep -Fq 'FERRUM_HTTP3_ADVERTISED_PORT' "$RUNNER_TEMP/ferrum-gateway-helm-results/frontend-tls-rendered.yaml"; then
             echo "::error title=HTTP/3 Alt-Svc port without HTTP/3::FERRUM_HTTP3_ADVERTISED_PORT must only render with a published QUIC port"
