@@ -2761,6 +2761,7 @@ fn mesh_config_validate_rejects_destination_rule_outlier_range_gaps() {
                     interval_seconds: Some(0),
                     base_ejection_seconds: Some(0),
                     max_ejection_percent: Some(200),
+                    ..Default::default()
                 }),
                 ..MeshTrafficPolicy::default()
             }),
@@ -2860,6 +2861,7 @@ fn mesh_config_validate_accepts_zero_consecutive_errors_as_disabled() {
                     interval_seconds: Some(30),
                     base_ejection_seconds: Some(30),
                     max_ejection_percent: Some(50),
+                    ..Default::default()
                 }),
                 ..MeshTrafficPolicy::default()
             }),

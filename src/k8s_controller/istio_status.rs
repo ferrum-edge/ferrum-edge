@@ -1098,10 +1098,10 @@ fn destination_rule_status(
             // connectionPool.tcp.connectTimeout (overrides backend_connect_timeout_ms
             // for subset-bound proxies), portLevelSettings[].tls (per-port backend
             // TLS projected onto the effective proxy's resolved_tls), and the full
-            // per-subset outlierDetection — both the *thresholds* (consecutive
-            // errors / interval / base-ejection / min-health) and the
-            // *maxEjectionPercent cap*, the latter resolved by
-            // `LoadBalancerCache::max_ejection_percent_resolved_from` with the
+            // per-subset outlierDetection — thresholds (consecutive 5xx / gateway /
+            // local-origin / splitExternalLocalOriginErrors / interval / base-ejection)
+            // plus both `maxEjectionPercent` and `minHealthPercent` bounds resolved by
+            // `LoadBalancerCache::passive_ejection_bounds_resolved_from` with the
             // same per-port > per-subset > upstream precedence as the thresholds.
             // `subsets[].trafficPolicy.portLevelSettings` remains deferred (not
             // applied; Istio's highest-precedence tier) — keep in sync with
@@ -1113,7 +1113,6 @@ fn destination_rule_status(
                 deferred.push(DEFERRED_SUBSET_PORT_LEVEL_SETTINGS);
             }
             deferred.extend(deferred_locality_lb_fields(&object.spec));
-            deferred.extend(deferred_outlier_detection_fields(&object.spec));
             let message = if deferred.is_empty() {
                 format!("Ferrum accepted this DestinationRule (host: {host})")
             } else {
@@ -1257,121 +1256,6 @@ fn has_failover_priority(locality: &Value) -> bool {
         .get("failoverPriority")
         .and_then(Value::as_array)
         .is_some_and(|entries| !entries.is_empty())
-}
-
-/// `outlierDetection` fields the translator parses past but never applies
-/// (issue #4292), across top-level, `portLevelSettings`, and subset policies.
-///
-/// Kept in sync with `DEFERRED_OUTLIER_DETECTION_FIELDS` and
-/// `SPLIT_EXTERNAL_LOCAL_ORIGIN_ERRORS_FIELD` in
-/// `src/config_sources/k8s/istio.rs`. Labels name the FIELD only, never the
-/// operator's configured value.
-fn deferred_outlier_detection_fields(spec: &Value) -> Vec<&'static str> {
-    let has_field = |field: &str| {
-        outlier_detection_blocks(spec)
-            .into_iter()
-            .any(|block| block.get(field).is_some())
-    };
-    let mut deferred = Vec::new();
-    if has_field("consecutiveGatewayErrors") {
-        deferred.push(
-            "trafficPolicy.outlierDetection.consecutiveGatewayErrors (not applied: gateway-error \
-             ejection is not tracked separately from consecutive5xxErrors)",
-        );
-    }
-    if has_field("consecutiveLocalOriginFailures") {
-        deferred.push(
-            "trafficPolicy.outlierDetection.consecutiveLocalOriginFailures (not applied: \
-             local-origin failures are not counted in a separate bucket)",
-        );
-    }
-    if has_field("minHealthPercent") {
-        deferred.push(
-            "trafficPolicy.outlierDetection.minHealthPercent (not applied: ejection is bounded by \
-             maxEjectionPercent only)",
-        );
-    }
-    deferred.extend(deferred_split_local_origin_fields(spec));
-    deferred
-}
-
-/// `outlierDetection.splitExternalLocalOriginErrors: true`, labelled with the
-/// policy tier that carries it. Only `true` is a gap: `false` (Istio's
-/// default) is the single shared bucket Ferrum always uses.
-///
-/// Covers exactly the tiers the translator inspects: top-level,
-/// top-level `portLevelSettings[]`, and `subsets[].trafficPolicy`. A subset's
-/// own `portLevelSettings` are never parsed and are reported as a whole by
-/// [`DEFERRED_SUBSET_PORT_LEVEL_SETTINGS`].
-fn deferred_split_local_origin_fields(spec: &Value) -> Vec<&'static str> {
-    fn split_enabled(policy: Option<&Value>) -> bool {
-        policy
-            .and_then(|policy| policy.get("outlierDetection"))
-            .and_then(|outlier| outlier.get("splitExternalLocalOriginErrors"))
-            .and_then(Value::as_bool)
-            == Some(true)
-    }
-
-    let mut deferred = Vec::new();
-    let top_level = spec.get("trafficPolicy");
-    if split_enabled(top_level) {
-        deferred.push(DEFERRED_SPLIT_LOCAL_ORIGIN_TOP_LEVEL);
-    }
-    if top_level
-        .and_then(|policy| policy.get("portLevelSettings"))
-        .and_then(Value::as_array)
-        .is_some_and(|ports| ports.iter().any(|port| split_enabled(Some(port))))
-    {
-        deferred.push(DEFERRED_SPLIT_LOCAL_ORIGIN_PORT_LEVEL);
-    }
-    if spec
-        .get("subsets")
-        .and_then(Value::as_array)
-        .is_some_and(|subsets| {
-            subsets
-                .iter()
-                .any(|subset| split_enabled(subset.get("trafficPolicy")))
-        })
-    {
-        deferred.push(DEFERRED_SPLIT_LOCAL_ORIGIN_SUBSET);
-    }
-    deferred
-}
-
-const DEFERRED_SPLIT_LOCAL_ORIGIN_TOP_LEVEL: &str = "trafficPolicy.outlierDetection.splitExternalLocalOriginErrors (not applied: local-origin \
-     failures share the consecutive5xxErrors bucket)";
-const DEFERRED_SPLIT_LOCAL_ORIGIN_PORT_LEVEL: &str = "trafficPolicy.portLevelSettings[].outlierDetection.splitExternalLocalOriginErrors (not \
-     applied: local-origin failures share the consecutive5xxErrors bucket)";
-const DEFERRED_SPLIT_LOCAL_ORIGIN_SUBSET: &str = "subsets[].trafficPolicy.outlierDetection.splitExternalLocalOriginErrors (not applied: \
-     local-origin failures share the consecutive5xxErrors bucket)";
-
-/// Every `outlierDetection` block in a DestinationRule spec: top-level,
-/// per-port, per-subset, and per-subset-per-port.
-fn outlier_detection_blocks(spec: &Value) -> Vec<&Value> {
-    fn push_policy<'a>(policy: Option<&'a Value>, policies: &mut Vec<&'a Value>) {
-        let Some(policy) = policy else {
-            return;
-        };
-        policies.push(policy);
-        if let Some(ports) = policy.get("portLevelSettings").and_then(Value::as_array) {
-            policies.extend(ports.iter());
-        }
-    }
-
-    let mut policies: Vec<&Value> = Vec::new();
-    push_policy(spec.get("trafficPolicy"), &mut policies);
-    for subset in spec
-        .get("subsets")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        push_policy(subset.get("trafficPolicy"), &mut policies);
-    }
-    policies
-        .into_iter()
-        .filter_map(|policy| policy.get("outlierDetection"))
-        .collect()
 }
 
 /// Collect the deferred `connectionPool.http.*` field labels.

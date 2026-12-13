@@ -104,6 +104,7 @@ fn test_passive_health_marks_unhealthy() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     for _ in 0..3 {
@@ -133,6 +134,7 @@ fn test_passive_health_recovers() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     for _ in 0..2 {
@@ -172,6 +174,7 @@ fn test_success_does_not_mark_unhealthy() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     for _ in 0..100 {
@@ -201,6 +204,7 @@ fn test_connection_error_counts_as_failure_regardless_of_status_codes() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     for _ in 0..2 {
@@ -233,6 +237,7 @@ fn test_connection_error_recovery_on_success() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     for _ in 0..2 {
@@ -273,6 +278,7 @@ fn test_remove_stale_passive_targets_for_proxy_cleans_unhealthy() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     for _ in 0..2 {
@@ -321,6 +327,7 @@ fn test_remove_stale_passive_targets_for_proxy_empty_list_clears_all() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     for _ in 0..2 {
@@ -353,6 +360,7 @@ fn test_remove_stale_targets_no_op_when_all_present() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     for _ in 0..2 {
@@ -398,6 +406,7 @@ fn test_passive_health_isolated_across_proxies_sharing_upstream() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     // Proxy-A sends large payloads → backend returns 500s
@@ -456,6 +465,7 @@ fn test_active_and_passive_health_are_independent() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     for _ in 0..2 {
@@ -523,6 +533,7 @@ fn test_prune_removed_proxies() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     // Insert passive health state for 3 proxies by reporting responses
@@ -600,6 +611,7 @@ fn test_passive_window_only_counts_recent_failures() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     // Record 2 failures (under threshold)
@@ -657,6 +669,7 @@ fn test_passive_window_failures_within_window_accumulate() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     // All 3 failures within the 60s window
@@ -707,6 +720,7 @@ fn test_passive_failure_ring_matches_threshold_sequences() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     report_failures(&checker, TEST_PROXY, &target, &config, 1);
@@ -739,6 +753,7 @@ fn test_passive_failure_ring_stays_capped_past_max() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     report_failures(
@@ -780,6 +795,7 @@ fn test_passive_failure_ring_is_isolated_per_proxy() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     report_failures(
@@ -819,6 +835,7 @@ fn test_passive_failure_ring_clears_on_success_recovery() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     report_failures(&checker, TEST_PROXY, &target, &config, 5);
@@ -855,6 +872,7 @@ fn test_remove_stale_passive_targets_drops_failure_ring() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     report_failures(&checker, TEST_PROXY, &target, &config, 4);
@@ -883,6 +901,7 @@ fn test_passive_failure_ring_clears_on_timer_recovery() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     report_failures(&checker, TEST_PROXY, &target, &config, 4);
@@ -915,6 +934,7 @@ fn test_passive_health_threshold_1_immediate_unhealthy() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     checker.report_response(
@@ -944,6 +964,7 @@ fn wall_clock_jumps_do_not_change_passive_window_or_recovery_deadline() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     let report_at = |tick_ms, wall_ms| {
@@ -1012,6 +1033,7 @@ fn overflowing_passive_deadline_disables_timer_recovery() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     checker.report_response_at_for_test(
@@ -1051,6 +1073,7 @@ fn test_connection_error_ignores_status_code_list() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     // Status code 200 with connection_error=true should still count as failure
@@ -1084,6 +1107,7 @@ fn test_passive_health_per_target_isolation() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     // Fail target_a only
@@ -1127,6 +1151,7 @@ fn test_recovery_clears_failures_then_re_threshold() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     // Mark unhealthy
@@ -2372,6 +2397,7 @@ fn consecutive_policy(threshold: u32) -> PassiveHealthCheck {
         max_ejection_percent: None,
         consecutive_error_mode: true,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     }
 }
 
@@ -3346,5 +3372,288 @@ async fn http_probe_endless_body_keeps_status_verdict_and_is_byte_bounded() {
     assert!(
         elapsed < Duration::from_secs(5),
         "body drain must stop at its byte limit, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn consecutive_gateway_errors_ejects_on_502_503_504_and_resets_on_500() {
+    let checker = HealthChecker::new();
+    let target = make_target("backend-gw", 8080);
+    let config = PassiveHealthCheck {
+        unhealthy_threshold: 5,
+        consecutive_error_mode: true,
+        consecutive_gateway_errors: Some(2),
+        ..PassiveHealthCheck::default()
+    };
+
+    // 502 increments both 5xx (1) and gateway (1).
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        502,
+        false,
+        Some(&config),
+    );
+    assert!(!is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-gw:8080"
+    ));
+
+    // 500 increments 5xx (2) and resets gateway back to 0.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        500,
+        false,
+        Some(&config),
+    );
+    assert!(!is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-gw:8080"
+    ));
+
+    // 503 increments 5xx (3) and gateway (1).
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        503,
+        false,
+        Some(&config),
+    );
+    assert!(!is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-gw:8080"
+    ));
+
+    // 504 increments 5xx (4 < 5) and gateway (2 == threshold) -> ejects via gateway bucket!
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        504,
+        false,
+        Some(&config),
+    );
+    assert!(
+        is_passive_unhealthy(&checker, TEST_PROXY, "backend-gw:8080"),
+        "two consecutive gateway errors (503, 504) must eject even when 5xx streak is below threshold"
+    );
+
+    // A 200 success recovers the target and clears streaks.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        200,
+        false,
+        Some(&config),
+    );
+    assert!(!is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-gw:8080"
+    ));
+}
+
+#[test]
+fn consecutive_gateway_errors_works_when_5xx_disabled_and_counts_connection_errors_unless_split() {
+    let checker = HealthChecker::new();
+    let target = make_target("backend-gw-only", 8080);
+    let config = PassiveHealthCheck {
+        unhealthy_threshold: 5,
+        consecutive_error_mode: true,
+        consecutive_5xx_ejection_disabled: true,
+        consecutive_gateway_errors: Some(2),
+        split_external_local_origin_errors: false,
+        ..PassiveHealthCheck::default()
+    };
+
+    // 500 is not a gateway error and 5xx detector is disabled -> never ejects.
+    for _ in 0..10 {
+        checker.report_response(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "test-upstream",
+            &target,
+            500,
+            false,
+            Some(&config),
+        );
+    }
+    assert!(!is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-gw-only:8080"
+    ));
+
+    // With split=false, locally originated connection errors count as gateway errors.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        0,
+        true,
+        Some(&config),
+    );
+    assert!(!is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-gw-only:8080"
+    ));
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        502,
+        false,
+        Some(&config),
+    );
+    assert!(
+        is_passive_unhealthy(&checker, TEST_PROXY, "backend-gw-only:8080"),
+        "connection_error + 502 must hit consecutiveGatewayErrors=2 when split=false"
+    );
+}
+
+#[test]
+fn split_external_local_origin_errors_isolates_connection_errors_from_5xx_and_gateway() {
+    let checker = HealthChecker::new();
+    let target = make_target("backend-split", 8080);
+    let config = PassiveHealthCheck {
+        unhealthy_threshold: 2,
+        consecutive_error_mode: true,
+        consecutive_gateway_errors: Some(2),
+        consecutive_local_origin_failures: Some(3),
+        split_external_local_origin_errors: true,
+        ..PassiveHealthCheck::default()
+    };
+
+    // External 502: 5xx=1, gateway=1, local=0.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        502,
+        false,
+        Some(&config),
+    );
+    assert!(!is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-split:8080"
+    ));
+
+    // Two local-origin connection errors: local=2 (<3), external 5xx and gateway untouched.
+    for _ in 0..2 {
+        checker.report_response(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "test-upstream",
+            &target,
+            0,
+            true,
+            Some(&config),
+        );
+        assert!(
+            !is_passive_unhealthy(&checker, TEST_PROXY, "backend-split:8080"),
+            "local-origin errors must not spill into 5xx or gateway buckets when split=true"
+        );
+    }
+
+    // External 500 resets local-origin streak to 0 and advances 5xx from 1 -> 2 -> ejects!
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        500,
+        false,
+        Some(&config),
+    );
+    assert!(
+        is_passive_unhealthy(&checker, TEST_PROXY, "backend-split:8080"),
+        "external 5xx streak must survive interleaved local-origin failures and eject at 2"
+    );
+
+    // Recover via 200.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        200,
+        false,
+        Some(&config),
+    );
+    assert!(!is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-split:8080"
+    ));
+
+    // Now 3 consecutive local-origin failures eject via local-origin bucket.
+    for _ in 0..2 {
+        checker.report_response(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "test-upstream",
+            &target,
+            0,
+            true,
+            Some(&config),
+        );
+        assert!(!is_passive_unhealthy(
+            &checker,
+            TEST_PROXY,
+            "backend-split:8080"
+        ));
+    }
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        0,
+        true,
+        Some(&config),
+    );
+    assert!(
+        is_passive_unhealthy(&checker, TEST_PROXY, "backend-split:8080"),
+        "three consecutive local-origin failures must eject when split=true"
+    );
+
+    // Disabling local-origin bucket (Some(0)) with split=true ignores connection errors.
+    let disabled_local = PassiveHealthCheck {
+        consecutive_local_origin_failures: Some(0),
+        ..config
+    };
+    let target2 = make_target("backend-split-disabled", 8080);
+    for _ in 0..10 {
+        checker.report_response(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "test-upstream",
+            &target2,
+            0,
+            true,
+            Some(&disabled_local),
+        );
+    }
+    assert!(
+        !is_passive_unhealthy(&checker, TEST_PROXY, "backend-split-disabled:8080"),
+        "consecutiveLocalOriginFailures=0 with split=true must not eject on connection errors"
     );
 }

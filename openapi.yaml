@@ -17244,6 +17244,19 @@ components:
             Maximum percentage of targets that may be passively ejected at the
             same time. When passive ejections exceed this cap, the earliest
             passive ejections are re-admitted first. Null means no cap.
+        min_health_percent:
+          type: [integer, "null"]
+          format: uint8
+          minimum: 0
+          maximum: 100
+          description: |
+            Minimum percentage of targets (0-100) that must remain healthy for
+            passive outlier detection to stay active (Istio
+            `outlierDetection.minHealthPercent`). When applying passive
+            ejections would leave the pool's healthy percentage strictly below
+            this floor, passive outlier ejections are disabled for that
+            selection and all passive-only ejections are re-admitted. Null or 0
+            disables the floor.
         consecutive_error_mode:
           type: boolean
           default: false
@@ -17260,13 +17273,43 @@ components:
           default: false
           description: |
             When true, the Istio consecutive-5xx detector is disabled
-            (`consecutive5xxErrors: 0`). Matching `unhealthy_status_codes` and
-            locally originated connection failures are ignored — Envoy's
-            default `splitExternalLocalOriginErrors=false` puts those
-            connection failures in the same 5xx bucket, and Ferrum has no
-            split local-origin bucket. Set automatically for translated
+            (`consecutive5xxErrors: 0`). Matching `unhealthy_status_codes` (and
+            locally originated connection failures when
+            `split_external_local_origin_errors` is false) do not increment the
+            5xx bucket. Gateway-error and split local-origin detectors, if
+            configured, remain independent. Set automatically for translated
             Istio DestinationRules that explicitly disable the 5xx detector.
             Direct native configuration may opt into the same sentinel.
+        consecutive_gateway_errors:
+          type: [integer, "null"]
+          format: uint32
+          minimum: 0
+          maximum: 16777215
+          description: |
+            Number of consecutive gateway errors (`502`, `503`, `504`, plus
+            locally originated connection errors when
+            `split_external_local_origin_errors` is false) before ejecting a
+            target (Istio `outlierDetection.consecutiveGatewayErrors`). Null or
+            0 disables the gateway-error bucket.
+        consecutive_local_origin_failures:
+          type: [integer, "null"]
+          format: uint32
+          minimum: 0
+          maximum: 16777215
+          description: |
+            Number of consecutive locally originated connection errors before
+            ejecting a target when `split_external_local_origin_errors` is true
+            (Istio `outlierDetection.consecutiveLocalOriginFailures`). Null or 0
+            disables the local-origin bucket; ignored when
+            `split_external_local_origin_errors` is false.
+        split_external_local_origin_errors:
+          type: boolean
+          default: false
+          description: |
+            When true, locally originated connection errors are tracked in the
+            dedicated `consecutive_local_origin_failures` bucket and excluded
+            from the external 5xx and gateway buckets (Istio
+            `outlierDetection.splitExternalLocalOriginErrors`).
 
     # ── Service Discovery ──────────────────────────────────────────
     ServiceDiscoveryConfig:

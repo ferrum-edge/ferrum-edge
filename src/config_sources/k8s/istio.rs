@@ -3166,40 +3166,59 @@ fn translate_client_tls_settings(
     })
 }
 
-/// `outlierDetection` fields Ferrum parses past but does not enforce
-/// (issue #4292). Kept in sync with `deferred_outlier_detection_fields` in
-/// `src/k8s_controller/istio_status.rs`.
-pub(crate) const DEFERRED_OUTLIER_DETECTION_FIELDS: &[&str] = &[
-    "consecutiveGatewayErrors",
-    "consecutiveLocalOriginFailures",
-    "minHealthPercent",
-];
-
-/// `outlierDetection.splitExternalLocalOriginErrors`. Ferrum always counts
-/// locally originated failures in the consecutive-5xx bucket, which is Istio's
-/// `false` default, so only an explicit `true` is a deferred gap. Kept in sync
-/// with `deferred_outlier_detection_fields` in
-/// `src/k8s_controller/istio_status.rs`.
-pub(crate) const SPLIT_EXTERNAL_LOCAL_ORIGIN_ERRORS_FIELD: &str = "splitExternalLocalOriginErrors";
-
 fn translate_outlier_detection(
     object: &K8sObject,
     value: &Value,
 ) -> Result<MeshOutlierDetection, K8sTranslateError> {
+    use crate::config::types::MAX_CONSECUTIVE_OUTLIER_THRESHOLD;
+
+    let parse_consecutive_threshold = |raw: &Value,
+                                       field: &str|
+     -> Result<u32, K8sTranslateError> {
+        raw.as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|value| *value <= MAX_CONSECUTIVE_OUTLIER_THRESHOLD)
+            .ok_or_else(|| {
+                invalid_resource(
+                    object,
+                    format!(
+                        "outlierDetection.{field} must be an integer from 0 through {MAX_CONSECUTIVE_OUTLIER_THRESHOLD}"
+                    ),
+                )
+            })
+    };
+
     let consecutive_errors = match value
         .get("consecutive5xxErrors")
         .or_else(|| value.get("consecutiveErrors"))
     {
-        Some(raw) => Some(
-            raw.as_u64()
-                .and_then(|value| u32::try_from(value).ok())
-                .ok_or_else(|| {
-                    invalid_resource(
-                        object,
-                        "outlierDetection.consecutive5xxErrors must be a non-negative integer",
-                    )
-                })?,
-        ),
+        Some(raw) => Some(parse_consecutive_threshold(raw, "consecutive5xxErrors")?),
+        None => None,
+    };
+
+    let consecutive_gateway_errors = match value.get("consecutiveGatewayErrors") {
+        Some(raw) => Some(parse_consecutive_threshold(
+            raw,
+            "consecutiveGatewayErrors",
+        )?),
+        None => None,
+    };
+
+    let consecutive_local_origin_failures = match value.get("consecutiveLocalOriginFailures") {
+        Some(raw) => Some(parse_consecutive_threshold(
+            raw,
+            "consecutiveLocalOriginFailures",
+        )?),
+        None => None,
+    };
+
+    let split_external_local_origin_errors = match value.get("splitExternalLocalOriginErrors") {
+        Some(raw) => Some(raw.as_bool().ok_or_else(|| {
+            invalid_resource(
+                object,
+                "outlierDetection.splitExternalLocalOriginErrors must be a boolean",
+            )
+        })?),
         None => None,
     };
 
@@ -3255,39 +3274,28 @@ fn translate_outlier_detection(
         None => None,
     };
 
-    // Recognized-but-unenforced fields. Warn by FIELD NAME only (a threshold
-    // value is operator configuration, not a secret, but the status projection
-    // is value-redacted and these two surfaces must agree).
-    let split_local_origin = value
-        .get(SPLIT_EXTERNAL_LOCAL_ORIGIN_ERRORS_FIELD)
-        .and_then(Value::as_bool)
-        == Some(true);
-    let deferred_fields = DEFERRED_OUTLIER_DETECTION_FIELDS
-        .iter()
-        .copied()
-        .filter(|field| value.get(field).is_some())
-        .chain(split_local_origin.then_some(SPLIT_EXTERNAL_LOCAL_ORIGIN_ERRORS_FIELD));
-    for field in deferred_fields {
-        tracing::warn!(
-            namespace = %sanitize_startup_cause(
-                format!("{:?}", object.metadata.namespace.to_string()),
-                &[]
-            ),
-            resource = %sanitize_startup_cause(
-                format!("{:?}", object.metadata.name.to_string()),
-                &[]
-            ),
-            field = field,
-            "DestinationRule outlierDetection field is parsed but not applied; surfaced in \
-             status deferred_fields",
-        );
-    }
+    let min_health_percent = match value.get("minHealthPercent") {
+        Some(raw) => {
+            let percent = raw.as_u64().filter(|value| *value <= 100).ok_or_else(|| {
+                invalid_resource(
+                    object,
+                    "outlierDetection.minHealthPercent must be an integer from 0 through 100",
+                )
+            })?;
+            Some(percent as u8)
+        }
+        None => None,
+    };
 
     Ok(MeshOutlierDetection {
         consecutive_errors,
+        consecutive_gateway_errors,
+        consecutive_local_origin_failures,
+        split_external_local_origin_errors,
         interval_seconds,
         base_ejection_seconds,
         max_ejection_percent,
+        min_health_percent,
     })
 }
 

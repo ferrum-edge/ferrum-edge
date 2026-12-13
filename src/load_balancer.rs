@@ -853,38 +853,71 @@ pub struct HealthContext<'a> {
     /// includes allowing zero ejections for small pools. `None` = no cap
     /// (default behavior).
     pub max_ejection_percent: Option<u8>,
+    /// Minimum percentage of targets (0-100) that must remain healthy for
+    /// passive outlier detection to remain active (Envoy / Istio
+    /// `outlierDetection.minHealthPercent`). When applying passive ejections
+    /// (after any `max_ejection_percent` cap) would leave the pool's healthy
+    /// percentage strictly below this floor, passive outlier detection is
+    /// disabled for this selection and all passive-only ejections are
+    /// re-admitted. `None` or `Some(0)` disables the floor (default).
+    pub min_health_percent: Option<u8>,
 }
 
 /// How many of `ejected_in_scope` passive-only ejections the max-ejection cap
-/// forces back into rotation for a candidate pool of `total_targets`.
+/// and `min_health_percent` panic floor force back into rotation for a
+/// candidate pool of `total_targets` (`active_healthy_count` of which are
+/// active-healthy).
 ///
 /// Callers re-admit that many ejections in ascending `(ejected_at_tick_ms,
 /// index)` order — earliest first, matching outlier-detection recovery
 /// intuition (targets that have waited longest get the first chance), with
-/// the index tie-break making the readmitted set deterministic.
+/// the index tie-break making the readmitted set deterministic. When
+/// `min_health_percent` triggers, returns `ejected_in_scope` (disabling
+/// passive outlier detection for the pool).
 fn passive_readmit_count(
     ejected_in_scope: usize,
+    active_healthy_count: usize,
     total_targets: usize,
     max_ejection_percent: Option<u8>,
+    min_health_percent: Option<u8>,
 ) -> usize {
-    let Some(max_pct) = max_ejection_percent else {
-        return 0;
-    };
     if ejected_in_scope == 0 || total_targets == 0 {
         return 0;
     }
 
-    // Envoy admits a prospective ejection when
-    // `(currently_ejected + 1) * 100 / host_count <= max_ejection_percent`.
-    // The largest retained count satisfying that integer gate is
-    // `floor((n * (pct + 1) - 1) / 100)`; unlike `floor(n * pct / 100)`, this
-    // also preserves boundary cases such as one of three hosts at 33%.
-    let max_ejected = ((total_targets as u64)
-        .saturating_mul(u64::from(max_pct).saturating_add(1))
-        .saturating_sub(1)
-        / 100) as usize;
-    let max_ejected = max_ejected.min(total_targets);
-    ejected_in_scope.saturating_sub(max_ejected)
+    let readmit_by_max = match max_ejection_percent {
+        None => 0,
+        Some(max_pct) => {
+            // Envoy admits a prospective ejection when
+            // `(currently_ejected + 1) * 100 / host_count <= max_ejection_percent`.
+            // The largest retained count satisfying that integer gate is
+            // `floor((n * (pct + 1) - 1) / 100)`; unlike `floor(n * pct / 100)`,
+            // this also preserves boundary cases such as one of three hosts at 33%.
+            let max_ejected = ((total_targets as u64)
+                .saturating_mul(u64::from(max_pct).saturating_add(1))
+                .saturating_sub(1)
+                / 100) as usize;
+            let max_ejected = max_ejected.min(total_targets);
+            ejected_in_scope.saturating_sub(max_ejected)
+        }
+    };
+
+    if let Some(min_pct) = min_health_percent
+        && min_pct > 0
+    {
+        let retained_ejected = ejected_in_scope.saturating_sub(readmit_by_max);
+        let healthy_after_max = active_healthy_count.saturating_sub(retained_ejected);
+        // Envoy outlier-detection disable floor:
+        // `floor(healthy * 100 / total) < min_health_percent`
+        // is exact integer-equivalent to `healthy * 100 < total * min_health_percent`.
+        if (healthy_after_max as u64).saturating_mul(100)
+            < (total_targets as u64).saturating_mul(u64::from(min_pct))
+        {
+            return ejected_in_scope;
+        }
+    }
+
+    readmit_by_max
 }
 
 /// Sentinel generation that never matches a live [`ActiveUnhealthyTargets`]
@@ -2105,11 +2138,64 @@ impl LoadBalancerCache {
         namespace: &str,
         upstream_id: &str,
     ) -> Option<u8> {
+        Self::passive_ejection_bounds_from(snapshot, namespace, upstream_id).0
+    }
+
+    #[inline]
+    pub fn passive_ejection_bounds_from(
+        snapshot: &LoadBalancerCacheInner,
+        namespace: &str,
+        upstream_id: &str,
+    ) -> (Option<u8>, Option<u8>) {
         snapshot
             .upstream(namespace, upstream_id)
             .and_then(|u| u.health_checks.as_ref())
             .and_then(|hc| hc.passive.as_ref())
-            .and_then(|p| p.max_ejection_percent)
+            .map(|p| (p.max_ejection_percent, p.min_health_percent))
+            .unwrap_or((None, None))
+    }
+
+    /// Resolve both passive-health pool bounds (`(max_ejection_percent,
+    /// min_health_percent)`) for a dispatch using the SAME wholesale tier
+    /// precedence as `backend_dispatch::passive_health_for_target`:
+    ///
+    /// per-port override (`portLevelSettings[].outlierDetection`) > per-subset
+    /// (`subsets[].trafficPolicy.outlierDetection`) > upstream-level.
+    #[inline]
+    pub fn passive_ejection_bounds_resolved_from(
+        snapshot: &LoadBalancerCacheInner,
+        namespace: &str,
+        upstream_id: &str,
+        proxy: &Proxy,
+        port: Option<u16>,
+    ) -> (Option<u8>, Option<u8>) {
+        if let Some(port) = port
+            && Self::has_port_override_state_from(snapshot, namespace, upstream_id, port)
+            && let Some(port_passive) = proxy
+                .dispatch_port_overrides
+                .as_ref()
+                .and_then(|overrides| overrides.get(&port))
+                .and_then(|override_config| override_config.passive_health_check.as_ref())
+        {
+            return (
+                port_passive.max_ejection_percent,
+                port_passive.min_health_percent,
+            );
+        }
+
+        if let Some(subset) = proxy.upstream_subset.as_deref()
+            && let Some(subset_passive) = snapshot
+                .upstream(namespace, upstream_id)
+                .and_then(|u| u.resolved_subset_tls.get(subset))
+                .and_then(|resolved| resolved.passive_health_check.as_ref())
+        {
+            return (
+                subset_passive.max_ejection_percent,
+                subset_passive.min_health_percent,
+            );
+        }
+
+        Self::passive_ejection_bounds_from(snapshot, namespace, upstream_id)
     }
 
     /// Resolve the passive-health `maxEjectionPercent` cap for a dispatch using
@@ -2160,34 +2246,7 @@ impl LoadBalancerCache {
         proxy: &Proxy,
         port: Option<u16>,
     ) -> Option<u8> {
-        // Per-port tier: a live override lane whose `passive_health_check` is
-        // present wins wholesale (its cap may be `None`).
-        if let Some(port) = port
-            && Self::has_port_override_state_from(snapshot, namespace, upstream_id, port)
-            && let Some(port_passive) = proxy
-                .dispatch_port_overrides
-                .as_ref()
-                .and_then(|overrides| overrides.get(&port))
-                .and_then(|override_config| override_config.passive_health_check.as_ref())
-        {
-            return port_passive.max_ejection_percent;
-        }
-
-        // Per-subset tier: a subset-bound proxy whose subset resolved an
-        // `outlierDetection` overlay wins wholesale over the upstream level
-        // (mirrors how `passive_health_for_target` reaches the subset overlay
-        // via `resolved_subset_tls`).
-        if let Some(subset) = proxy.upstream_subset.as_deref()
-            && let Some(subset_passive) = snapshot
-                .upstream(namespace, upstream_id)
-                .and_then(|u| u.resolved_subset_tls.get(subset))
-                .and_then(|resolved| resolved.passive_health_check.as_ref())
-        {
-            return subset_passive.max_ejection_percent;
-        }
-
-        // Upstream tier.
-        Self::max_ejection_percent_from(snapshot, namespace, upstream_id)
+        Self::passive_ejection_bounds_resolved_from(snapshot, namespace, upstream_id, proxy, port).0
     }
 
     /// Snapshot of active connection counts per upstream for metrics. Only
@@ -4512,13 +4571,20 @@ impl LoadBalancer {
         if passive_only == 0 {
             return bitset;
         }
+        let ejected_in_scope = passive_only.count_ones() as usize;
+        let active_healthy_count = eligible.count_ones() as usize;
         let to_readmit = passive_readmit_count(
-            passive_only.count_ones() as usize,
+            ejected_in_scope,
+            active_healthy_count,
             candidate_count,
             h.max_ejection_percent,
+            h.min_health_percent,
         );
         if to_readmit == 0 {
             return bitset;
+        }
+        if to_readmit >= ejected_in_scope {
+            return HealthBitset::from_bits(eligible);
         }
         let mut readmitted = 0usize;
         for &(idx, _) in passive.ejected_by_age.iter() {
@@ -4548,24 +4614,35 @@ impl LoadBalancer {
         if passive.ejected_by_age.is_empty() {
             return;
         }
+        if h.max_ejection_percent.is_none()
+            && !h.min_health_percent.is_some_and(|min_pct| min_pct > 0)
+        {
+            healthy.retain(|(idx, _)| !passive.is_ejected(*idx));
+            return;
+        }
         let in_scope = |idx: usize| {
             healthy
                 .binary_search_by_key(&idx, |(candidate, _)| *candidate)
                 .is_ok()
         };
-        let to_readmit = match h.max_ejection_percent {
-            None => 0,
-            Some(_) => {
-                let ejected_in_scope = passive
-                    .ejected_by_age
-                    .iter()
-                    .filter(|(idx, _)| in_scope(*idx))
-                    .count();
-                passive_readmit_count(ejected_in_scope, candidate_count, h.max_ejection_percent)
-            }
-        };
+        let ejected_in_scope = passive
+            .ejected_by_age
+            .iter()
+            .filter(|(idx, _)| in_scope(*idx))
+            .count();
+        let active_healthy_count = healthy.len();
+        let to_readmit = passive_readmit_count(
+            ejected_in_scope,
+            active_healthy_count,
+            candidate_count,
+            h.max_ejection_percent,
+            h.min_health_percent,
+        );
         if to_readmit == 0 {
             healthy.retain(|(idx, _)| !passive.is_ejected(*idx));
+            return;
+        }
+        if to_readmit >= ejected_in_scope {
             return;
         }
         // Keep the `to_readmit` earliest in-scope ejections; drop the rest.
@@ -8485,6 +8562,7 @@ mod tests {
             active_unhealthy: &active_unhealthy,
             proxy_passive: None,
             max_ejection_percent: None,
+            min_health_percent: None,
         };
 
         let result = lb.select("some-key", Some(&health));
@@ -8530,6 +8608,7 @@ mod tests {
             active_unhealthy: &active_unhealthy,
             proxy_passive: None,
             max_ejection_percent: None,
+            min_health_percent: None,
         };
 
         let result = lb.select("vec-key", Some(&health));
@@ -8650,6 +8729,7 @@ mod tests {
             active_unhealthy: &active_unhealthy,
             proxy_passive: None,
             max_ejection_percent: None,
+            min_health_percent: None,
         };
         let orig: std::net::SocketAddr = "10.0.0.2:8080".parse().unwrap();
         assert!(

@@ -20,6 +20,7 @@ fn active_health_ctx(active: &ActiveUnhealthyTargets) -> HealthContext<'_> {
         active_unhealthy: active,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     }
 }
 
@@ -2079,6 +2080,7 @@ fn test_passive_health_filters_targets() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     // Mark host1 as passively unhealthy
@@ -2101,6 +2103,7 @@ fn test_passive_health_filters_targets() {
         active_unhealthy: &active,
         proxy_passive,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     let mut seen = std::collections::HashSet::new();
@@ -2142,6 +2145,7 @@ fn ejection_cap_readmits_when_too_many_passively_ejected() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     // Eject 3 targets (host0, host1, host2) — exceeds 50% cap (max 2)
@@ -2187,6 +2191,7 @@ fn ejection_cap_readmits_when_too_many_passively_ejected() {
             host: targets[0].host.clone(),
             port: targets[0].port,
             consecutive_generation: None,
+            consecutive_bucket: None,
         },
     );
     proxy_passive.unhealthy.insert(
@@ -2200,6 +2205,7 @@ fn ejection_cap_readmits_when_too_many_passively_ejected() {
             host: targets[1].host.clone(),
             port: targets[1].port,
             consecutive_generation: None,
+            consecutive_bucket: None,
         },
     );
     proxy_passive.unhealthy.insert(
@@ -2213,6 +2219,7 @@ fn ejection_cap_readmits_when_too_many_passively_ejected() {
             host: targets[2].host.clone(),
             port: targets[2].port,
             consecutive_generation: None,
+            consecutive_bucket: None,
         },
     );
 
@@ -2222,6 +2229,7 @@ fn ejection_cap_readmits_when_too_many_passively_ejected() {
         active_unhealthy: &active,
         proxy_passive: Some(proxy_passive),
         max_ejection_percent: Some(50),
+        min_health_percent: None,
     };
 
     // With cap=50%, only 2 of 4 targets can be ejected.
@@ -2265,6 +2273,7 @@ fn ejection_cap_zero_percent_readmits_all() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     // Eject all 3 targets
@@ -2288,7 +2297,8 @@ fn ejection_cap_zero_percent_readmits_all() {
     let ctx = HealthContext {
         active_unhealthy: &active,
         proxy_passive,
-        max_ejection_percent: Some(0), // 0% cap → no ejections allowed
+        max_ejection_percent: Some(0), // 0% cap → no ejections allowed,
+        min_health_percent: None,
     };
 
     // All targets should be re-admitted
@@ -2330,6 +2340,7 @@ fn ejection_cap_rounds_down_like_envoy_for_small_pools() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
     checker.report_response(
         "ferrum",
@@ -2350,6 +2361,7 @@ fn ejection_cap_rounds_down_like_envoy_for_small_pools() {
         active_unhealthy: &active,
         proxy_passive,
         max_ejection_percent: Some(10),
+        min_health_percent: None,
     };
 
     let mut seen = std::collections::HashSet::new();
@@ -2384,6 +2396,7 @@ fn ejection_cap_matches_envoy_integer_boundary() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
     checker.report_response(
         "ferrum",
@@ -2404,6 +2417,7 @@ fn ejection_cap_matches_envoy_integer_boundary() {
         active_unhealthy: &active,
         proxy_passive,
         max_ejection_percent: Some(33),
+        min_health_percent: None,
     };
 
     let mut seen = std::collections::HashSet::new();
@@ -2445,6 +2459,7 @@ fn ejection_cap_does_not_affect_active_health_ejections() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
     checker.report_response(
         "ferrum",
@@ -2463,7 +2478,8 @@ fn ejection_cap_does_not_affect_active_health_ejections() {
     let ctx = HealthContext {
         active_unhealthy: &active,
         proxy_passive,
-        max_ejection_percent: Some(100), // 100% cap for passive → host1 stays ejected
+        max_ejection_percent: Some(100), // 100% cap for passive → host1 stays ejected,
+        min_health_percent: None,
     };
 
     let mut seen = std::collections::HashSet::new();
@@ -2560,6 +2576,7 @@ fn passthrough_ejection_cap_scoped_to_candidate_pool_not_whole_upstream() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
     let active: ActiveUnhealthyTargets = ActiveUnhealthyTargets::new();
     let in_pool: std::net::SocketAddr = "10.0.0.1:8080".parse().unwrap();
@@ -2597,6 +2614,7 @@ fn passthrough_ejection_cap_scoped_to_candidate_pool_not_whole_upstream() {
                     host: t.host.clone(),
                     port: t.port,
                     consecutive_generation: None,
+                    consecutive_bucket: None,
                 },
             );
         }
@@ -2604,6 +2622,7 @@ fn passthrough_ejection_cap_scoped_to_candidate_pool_not_whole_upstream() {
             active_unhealthy: &active,
             proxy_passive: Some(proxy_passive),
             max_ejection_percent: Some(25),
+            min_health_percent: None,
         };
         lb.select_passthrough(in_pool, None, Some("v1"), Some(&ctx))
             .is_some()
@@ -2856,6 +2875,7 @@ fn subset_routing_intersects_with_health() {
         active_unhealthy: &active,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     // "stable" subset has v1-a and v1-b, but v1-a is unhealthy
@@ -2901,6 +2921,7 @@ fn subset_routing_all_unhealthy_returns_none() {
         active_unhealthy: &active,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     assert!(
@@ -3331,6 +3352,7 @@ fn family_eligibility_skips_passively_ejected_same_family_target() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
     checker.report_response(
         "ferrum",
@@ -3350,6 +3372,7 @@ fn family_eligibility_skips_passively_ejected_same_family_target() {
         active_unhealthy: &active,
         proxy_passive,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
     for _ in 0..12 {
         let sel = lb
@@ -3540,4 +3563,357 @@ fn family_eligibility_port_lane_vec_fallback_stays_in_family() {
     }
     assert!(seen.contains("10.244.2.9") && seen.contains("10.244.2.10"));
     assert_eq!(seen.len(), 2);
+}
+
+#[test]
+fn min_health_percent_disables_passive_ejections_when_pool_drops_below_floor_bitset() {
+    use ferrum_edge::config::types::PassiveHealthCheck;
+    use ferrum_edge::health_check::HealthChecker;
+
+    let targets = make_targets(4);
+    let lb = LoadBalancer::new(
+        TEST_UPSTREAM,
+        LoadBalancerAlgorithm::RoundRobin,
+        &targets,
+        None,
+    );
+    let checker = HealthChecker::new();
+    let passive_cfg = PassiveHealthCheck {
+        unhealthy_threshold: 1,
+        healthy_after_seconds: 60,
+        ..Default::default()
+    };
+    let active = ActiveUnhealthyTargets::new();
+
+    // Eject 2 of 4 targets -> 2/4 = 50% healthy, which satisfies minHealthPercent=50.
+    for t in &targets[0..2] {
+        checker.report_response(
+            "ferrum",
+            "p1",
+            TEST_UPSTREAM,
+            t,
+            500,
+            false,
+            Some(&passive_cfg),
+        );
+    }
+    let proxy_passive = checker.passive_health.get("ferrum|p1").map(|e| e.clone());
+    let ctx = HealthContext {
+        active_unhealthy: &active,
+        proxy_passive: proxy_passive.clone(),
+        max_ejection_percent: None,
+        min_health_percent: Some(50),
+    };
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..16 {
+        let sel = lb.select("", Some(&ctx)).expect("target");
+        seen.insert(sel.target.host.clone());
+    }
+    assert_eq!(
+        seen.len(),
+        2,
+        "at exact 50% floor, 2 ejected targets stay excluded: {seen:?}"
+    );
+    assert!(seen.contains(&targets[2].host) && seen.contains(&targets[3].host));
+
+    // Eject 3rd target -> 1/4 = 25% healthy < 50% floor -> panic mode disables passive ejections.
+    checker.report_response(
+        "ferrum",
+        "p1",
+        TEST_UPSTREAM,
+        &targets[2],
+        500,
+        false,
+        Some(&passive_cfg),
+    );
+    let mut seen_panic = std::collections::HashSet::new();
+    for _ in 0..32 {
+        let sel = lb.select("", Some(&ctx)).expect("target");
+        seen_panic.insert(sel.target.host.clone());
+    }
+    assert_eq!(
+        seen_panic.len(),
+        4,
+        "dropping below minHealthPercent=50 must re-admit all passively ejected targets: {seen_panic:?}"
+    );
+}
+
+#[test]
+fn min_health_percent_interacts_with_active_unhealthy_and_max_ejection_percent() {
+    use ferrum_edge::config::types::PassiveHealthCheck;
+    use ferrum_edge::health_check::HealthChecker;
+
+    // Case A: Active-unhealthy reduces healthy count toward min_health_percent,
+    // but panic re-admission only restores passive-only ejections (never active-unhealthy).
+    let targets4 = make_targets(4);
+    let lb4 = LoadBalancer::new(
+        TEST_UPSTREAM,
+        LoadBalancerAlgorithm::RoundRobin,
+        &targets4,
+        None,
+    );
+    let active4 = ActiveUnhealthyTargets::new();
+    active4.insert(target_key(TEST_UPSTREAM, &targets4[0]), 1);
+    let checker4 = HealthChecker::new();
+    let passive_cfg = PassiveHealthCheck {
+        unhealthy_threshold: 1,
+        healthy_after_seconds: 60,
+        ..Default::default()
+    };
+    checker4.report_response(
+        "ferrum",
+        "p1",
+        TEST_UPSTREAM,
+        &targets4[1],
+        500,
+        false,
+        Some(&passive_cfg),
+    );
+    let proxy_passive4 = checker4.passive_health.get("ferrum|p1").map(|e| e.clone());
+
+    // 2/4 = 50% healthy < 60% floor -> passive target 1 re-admitted, active target 0 stays out.
+    let ctx60 = HealthContext {
+        active_unhealthy: &active4,
+        proxy_passive: proxy_passive4,
+        max_ejection_percent: None,
+        min_health_percent: Some(60),
+    };
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..24 {
+        let sel = lb4.select("", Some(&ctx60)).expect("target");
+        seen.insert(sel.target.host.clone());
+    }
+    assert!(
+        !seen.contains(&targets4[0].host),
+        "active-unhealthy host must stay excluded"
+    );
+    assert_eq!(
+        seen.len(),
+        3,
+        "passive host 1 must be re-admitted: {seen:?}"
+    );
+
+    // Case B: 10 targets, maxEjectionPercent=20 caps passive ejections at 2 (leaving 80% healthy),
+    // so minHealthPercent=70 is satisfied even if 5 targets recorded passive ejections.
+    let targets10 = make_targets(10);
+    let lb10 = LoadBalancer::new(
+        TEST_UPSTREAM,
+        LoadBalancerAlgorithm::RoundRobin,
+        &targets10,
+        None,
+    );
+    let active10 = ActiveUnhealthyTargets::new();
+    let checker10 = HealthChecker::new();
+    for t in &targets10[0..5] {
+        checker10.report_response(
+            "ferrum",
+            "p1",
+            TEST_UPSTREAM,
+            t,
+            500,
+            false,
+            Some(&passive_cfg),
+        );
+    }
+    let proxy_passive10 = checker10.passive_health.get("ferrum|p1").map(|e| e.clone());
+    let ctx_combo = HealthContext {
+        active_unhealthy: &active10,
+        proxy_passive: proxy_passive10,
+        max_ejection_percent: Some(20),
+        min_health_percent: Some(70),
+    };
+    let mut seen10 = std::collections::HashSet::new();
+    for _ in 0..40 {
+        let sel = lb10.select("", Some(&ctx_combo)).expect("target");
+        seen10.insert(sel.target.host.clone());
+    }
+    assert_eq!(
+        seen10.len(),
+        8,
+        "maxEjectionPercent=20 caps ejections at 2 (80% healthy >= 70% floor): {seen10:?}"
+    );
+}
+
+#[test]
+fn min_health_percent_disables_passive_ejections_on_vec_path_above_128_targets() {
+    use ferrum_edge::config::types::PassiveHealthCheck;
+    use ferrum_edge::health_check::HealthChecker;
+
+    let targets = make_targets(130);
+    let lb = LoadBalancer::new(
+        TEST_UPSTREAM,
+        LoadBalancerAlgorithm::RoundRobin,
+        &targets,
+        None,
+    );
+    let active = ActiveUnhealthyTargets::new();
+    let checker = HealthChecker::new();
+    let passive_cfg = PassiveHealthCheck {
+        unhealthy_threshold: 1,
+        healthy_after_seconds: 60,
+        ..Default::default()
+    };
+
+    // Eject 26 of 130 targets -> 104/130 = 80% healthy >= 80% floor -> 26 remain excluded.
+    for t in &targets[0..26] {
+        checker.report_response(
+            "ferrum",
+            "p1",
+            TEST_UPSTREAM,
+            t,
+            500,
+            false,
+            Some(&passive_cfg),
+        );
+    }
+    let proxy_passive = checker.passive_health.get("ferrum|p1").map(|e| e.clone());
+    let ctx = HealthContext {
+        active_unhealthy: &active,
+        proxy_passive,
+        max_ejection_percent: None,
+        min_health_percent: Some(80),
+    };
+    let mut seen_ok = std::collections::HashSet::new();
+    for _ in 0..260 {
+        let sel = lb.select("", Some(&ctx)).expect("target");
+        seen_ok.insert(sel.target.host.clone());
+    }
+    assert_eq!(
+        seen_ok.len(),
+        104,
+        "104/130 meets 80% floor on >128 Vec path"
+    );
+
+    // Eject 27th target -> 103/130 = 79.23% < 80% -> panic mode restores all 130 targets.
+    checker.report_response(
+        "ferrum",
+        "p1",
+        TEST_UPSTREAM,
+        &targets[26],
+        500,
+        false,
+        Some(&passive_cfg),
+    );
+    let mut seen_panic = std::collections::HashSet::new();
+    for _ in 0..260 {
+        let sel = lb.select("", Some(&ctx)).expect("target");
+        seen_panic.insert(sel.target.host.clone());
+    }
+    assert_eq!(
+        seen_panic.len(),
+        130,
+        "103/130 drops below 80% floor and must re-admit all 130 targets on Vec path"
+    );
+}
+
+#[test]
+fn passive_ejection_bounds_resolved_from_follows_port_subset_upstream_precedence() {
+    use ferrum_edge::config::types::{
+        HealthCheckConfig, PassiveHealthCheck, Proxy, ResolvedSubsetTrafficPolicy,
+    };
+
+    let targets = vec![UpstreamTarget {
+        host: "10.0.0.1".to_string(),
+        port: 8080,
+        weight: 1,
+        tags: std::collections::HashMap::new(),
+        locality: None,
+        service_port_policy_key: None,
+        path: None,
+    }];
+    let mut upstream = make_upstream("u-bounds", targets);
+    upstream.health_checks = Some(HealthCheckConfig {
+        active: None,
+        passive: Some(PassiveHealthCheck {
+            max_ejection_percent: Some(10),
+            min_health_percent: Some(25),
+            ..Default::default()
+        }),
+    });
+    upstream.resolved_subset_tls.insert(
+        "v1".to_string(),
+        ResolvedSubsetTrafficPolicy {
+            passive_health_check: Some(PassiveHealthCheck {
+                max_ejection_percent: Some(30),
+                min_health_percent: Some(40),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    upstream.port_overrides.insert(
+        8080,
+        UpstreamPortOverride {
+            passive_health_check: Some(PassiveHealthCheck {
+                max_ejection_percent: Some(50),
+                min_health_percent: Some(60),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+
+    let proxy_v1: Proxy = serde_json::from_value(serde_json::json!({
+        "id": "p-v1",
+        "listen_path": "/v1",
+        "backend_host": "10.0.0.1",
+        "backend_port": 8080,
+        "upstream_id": "u-bounds",
+        "upstream_subset": "v1"
+    }))
+    .expect("proxy_v1");
+    let proxy_plain: Proxy = serde_json::from_value(serde_json::json!({
+        "id": "p-plain",
+        "listen_path": "/plain",
+        "backend_host": "10.0.0.1",
+        "backend_port": 8080,
+        "upstream_id": "u-bounds"
+    }))
+    .expect("proxy_plain");
+
+    let mut config = GatewayConfig {
+        upstreams: vec![upstream],
+        proxies: vec![proxy_v1, proxy_plain],
+        ..GatewayConfig::default()
+    };
+    config.resolve_dispatch_port_overrides();
+    let proxy_v1 = &config.proxies[0];
+    let proxy_plain = &config.proxies[1];
+
+    let cache = LoadBalancerCache::new(&config);
+    let snapshot = cache.load();
+
+    // Per-port wins over subset and upstream.
+    assert_eq!(
+        LoadBalancerCache::passive_ejection_bounds_resolved_from(
+            &snapshot,
+            "ferrum",
+            "u-bounds",
+            proxy_v1,
+            Some(8080),
+        ),
+        (Some(50), Some(60))
+    );
+    // Subset wins over upstream when no port override matches.
+    assert_eq!(
+        LoadBalancerCache::passive_ejection_bounds_resolved_from(
+            &snapshot,
+            "ferrum",
+            "u-bounds",
+            proxy_v1,
+            Some(9090),
+        ),
+        (Some(30), Some(40))
+    );
+    // Upstream fallback when neither port nor subset matches.
+    assert_eq!(
+        LoadBalancerCache::passive_ejection_bounds_resolved_from(
+            &snapshot,
+            "ferrum",
+            "u-bounds",
+            proxy_plain,
+            None,
+        ),
+        (Some(10), Some(25))
+    );
 }

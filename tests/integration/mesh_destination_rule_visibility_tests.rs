@@ -1873,6 +1873,7 @@ fn external_owner_policy_rule(namespace: &str) -> MeshDestinationRule {
             interval_seconds: Some(11),
             base_ejection_seconds: Some(13),
             max_ejection_percent: Some(42),
+            ..Default::default()
         }),
         tls: Some(MeshTrafficPolicyTls {
             mode: MtlsMode::Simple,

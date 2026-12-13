@@ -310,8 +310,30 @@ impl RecentFailureRing {
 /// cannot collide with the initial packed value.
 const CONSECUTIVE_STREAK_BITS: u32 = 24;
 const CONSECUTIVE_STREAK_MASK: u64 = (1 << CONSECUTIVE_STREAK_BITS) - 1;
-const CONSECUTIVE_STREAK_MAX: u32 = CONSECUTIVE_STREAK_MASK as u32;
+const CONSECUTIVE_STREAK_MAX: u32 = crate::config::types::MAX_CONSECUTIVE_OUTLIER_THRESHOLD;
 const CONSECUTIVE_GEN_MAX: u64 = (1u64 << (64 - CONSECUTIVE_STREAK_BITS)) - 1;
+
+/// Which Envoy/Istio outlier-detection consecutive failure bucket triggered a
+/// passive ejection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsecutiveBucket {
+    /// `consecutive5xxErrors` (`unhealthy_status_codes`, plus locally
+    /// originated `connection_error` when `splitExternalLocalOriginErrors` is
+    /// false).
+    FiveXx,
+    /// `consecutiveGatewayErrors` (`502`, `503`, `504`, plus locally
+    /// originated `connection_error` when `splitExternalLocalOriginErrors` is
+    /// false).
+    Gateway,
+    /// `consecutiveLocalOriginFailures` (`connection_error == true` when
+    /// `splitExternalLocalOriginErrors` is true).
+    LocalOrigin,
+}
+
+#[inline]
+fn is_gateway_error_status(status_code: u16) -> bool {
+    matches!(status_code, 502..=504)
+}
 
 fn pack_consecutive_state(generation: u64, streak: u32) -> u64 {
     (generation << CONSECUTIVE_STREAK_BITS) | (u64::from(streak) & CONSECUTIVE_STREAK_MASK)
@@ -342,9 +364,17 @@ struct TargetHealth {
     /// decision in that mode (the failure ring is); kept so a success can
     /// skip the no-write common path when the counter is already zero.
     consecutive_failures: AtomicU32,
-    /// Consecutive-mode packed generation + streak. Unused (stays 0) under
-    /// native windowed policy.
+    /// Consecutive-mode packed generation + streak for the 5xx bucket. Unused
+    /// (stays 0) under native windowed policy.
     consecutive_state: AtomicU64,
+    /// Consecutive-mode packed generation + streak for the gateway-error
+    /// (`502`/`503`/`504`) bucket. Stays 0 unless `consecutive_gateway_errors`
+    /// is enabled.
+    consecutive_gateway_state: AtomicU64,
+    /// Consecutive-mode packed generation + streak for the split local-origin
+    /// (`connection_error`) bucket. Stays 0 unless
+    /// `split_external_local_origin_errors` is enabled.
+    consecutive_local_origin_state: AtomicU64,
     /// Recent process-relative monotonic ticks for passive windowed counting.
     /// Bounded to MAX_RECENT_FAILURES_PER_TARGET entries.
     recent_failures: Mutex<RecentFailureRing>,
@@ -356,6 +386,8 @@ impl TargetHealth {
             consecutive_successes: AtomicU32::new(0),
             consecutive_failures: AtomicU32::new(0),
             consecutive_state: AtomicU64::new(0),
+            consecutive_gateway_state: AtomicU64::new(0),
+            consecutive_local_origin_state: AtomicU64::new(0),
             recent_failures: Mutex::new(RecentFailureRing::new()),
         }
     }
@@ -366,20 +398,34 @@ impl TargetHealth {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn consecutive_generation(&self) -> u64 {
-        unpack_consecutive_state(self.consecutive_state.load(Ordering::Acquire)).0
+    #[inline]
+    fn consecutive_atomic(&self, bucket: ConsecutiveBucket) -> &AtomicU64 {
+        match bucket {
+            ConsecutiveBucket::FiveXx => &self.consecutive_state,
+            ConsecutiveBucket::Gateway => &self.consecutive_gateway_state,
+            ConsecutiveBucket::LocalOrigin => &self.consecutive_local_origin_state,
+        }
+    }
+
+    #[inline]
+    fn has_consecutive_activity(&self, bucket: ConsecutiveBucket) -> bool {
+        self.consecutive_atomic(bucket).load(Ordering::Acquire) != 0
+    }
+
+    fn consecutive_generation_for(&self, bucket: ConsecutiveBucket) -> u64 {
+        unpack_consecutive_state(self.consecutive_atomic(bucket).load(Ordering::Acquire)).0
     }
 
     /// Atomically increment the consecutive-mode streak in the live
-    /// generation. Returns `(generation, streak_after_increment)`.
-    fn record_consecutive_failure(&self) -> (u64, u32) {
+    /// generation for `bucket`. Returns `(generation, streak_after_increment)`.
+    fn record_consecutive_failure_for(&self, bucket: ConsecutiveBucket) -> (u64, u32) {
+        let atomic = self.consecutive_atomic(bucket);
         loop {
-            let current = self.consecutive_state.load(Ordering::Acquire);
+            let current = atomic.load(Ordering::Acquire);
             let (generation, streak) = unpack_consecutive_state(current);
             let new_streak = streak.saturating_add(1).min(CONSECUTIVE_STREAK_MAX);
             let next = pack_consecutive_state(generation, new_streak);
-            if self
-                .consecutive_state
+            if atomic
                 .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
@@ -388,16 +434,16 @@ impl TargetHealth {
         }
     }
 
-    /// Atomically zero the streak and advance generation. Returns the
-    /// generation this success retired, which is the only publication
-    /// token success cleanup may remove.
-    fn record_consecutive_success(&self) -> u64 {
+    /// Atomically zero the streak and advance generation for `bucket`. Returns
+    /// the generation this success retired, which is the only publication
+    /// token success cleanup may remove for that bucket.
+    fn record_consecutive_success_for(&self, bucket: ConsecutiveBucket) -> u64 {
+        let atomic = self.consecutive_atomic(bucket);
         loop {
-            let current = self.consecutive_state.load(Ordering::Acquire);
+            let current = atomic.load(Ordering::Acquire);
             let (generation, _) = unpack_consecutive_state(current);
             let next = pack_consecutive_state(next_consecutive_generation(generation), 0);
-            if self
-                .consecutive_state
+            if atomic
                 .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
@@ -406,18 +452,41 @@ impl TargetHealth {
         }
     }
 
-    /// Timer recovery: retire `generation` only if it is still live. A
-    /// newer success or re-ejection leaves the packed word untouched.
-    fn retire_consecutive_generation(&self, generation: u64) -> bool {
+    /// Reset a non-zero streak on `bucket` without writing when already zero.
+    fn reset_consecutive_streak_if_nonzero(&self, bucket: ConsecutiveBucket) {
+        let atomic = self.consecutive_atomic(bucket);
         loop {
-            let current = self.consecutive_state.load(Ordering::Acquire);
+            let current = atomic.load(Ordering::Acquire);
+            let (generation, streak) = unpack_consecutive_state(current);
+            if streak == 0 {
+                return;
+            }
+            let next = pack_consecutive_state(next_consecutive_generation(generation), 0);
+            if atomic
+                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Timer recovery: retire `generation` on `bucket` only if it is still
+    /// live. A newer success or re-ejection leaves the packed word untouched.
+    fn retire_consecutive_generation_for(
+        &self,
+        bucket: ConsecutiveBucket,
+        generation: u64,
+    ) -> bool {
+        let atomic = self.consecutive_atomic(bucket);
+        loop {
+            let current = atomic.load(Ordering::Acquire);
             let (live, _) = unpack_consecutive_state(current);
             if live != generation {
                 return false;
             }
             let next = pack_consecutive_state(next_consecutive_generation(generation), 0);
-            if self
-                .consecutive_state
+            if atomic
                 .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
@@ -568,8 +637,12 @@ pub struct PassiveEjection {
     /// Consecutive-mode publication generation this record owns. `None` for
     /// native windowed ejections. Stale insert cleanup, success cleanup, and
     /// timer recovery may remove this entry only when the live operation still
-    /// owns this generation — never a later publication.
+    /// owns this `(consecutive_bucket, consecutive_generation)` token — never
+    /// a later publication.
     pub consecutive_generation: Option<u64>,
+    /// Which consecutive-mode detector bucket produced this ejection (`None`
+    /// for native windowed ejections).
+    pub consecutive_bucket: Option<ConsecutiveBucket>,
 }
 
 impl PassiveEjection {
@@ -581,6 +654,26 @@ impl PassiveEjection {
         ejected_at_tick_ms: u64,
         ejected_at_ms: u64,
         consecutive_generation: Option<u64>,
+    ) -> Self {
+        Self::from_policy_with_bucket(
+            upstream_id,
+            target,
+            healthy_after_seconds,
+            ejected_at_tick_ms,
+            ejected_at_ms,
+            consecutive_generation.map(|generation| (ConsecutiveBucket::FiveXx, generation)),
+        )
+    }
+
+    /// Build an ejection record carrying an explicit consecutive bucket and
+    /// publication generation.
+    pub fn from_policy_with_bucket(
+        upstream_id: &str,
+        target: &UpstreamTarget,
+        healthy_after_seconds: u64,
+        ejected_at_tick_ms: u64,
+        ejected_at_ms: u64,
+        consecutive: Option<(ConsecutiveBucket, u64)>,
     ) -> Self {
         let recovery_delay_ms = healthy_after_seconds.saturating_mul(1000);
         let (auto_recover, recover_at_tick_ms) = if healthy_after_seconds > 0 {
@@ -595,6 +688,10 @@ impl PassiveEjection {
         } else {
             (false, ejected_at_tick_ms)
         };
+        let (consecutive_bucket, consecutive_generation) = match consecutive {
+            Some((bucket, generation)) => (Some(bucket), Some(generation)),
+            None => (None, None),
+        };
         Self {
             ejected_at_ms,
             ejected_at_tick_ms,
@@ -604,6 +701,7 @@ impl PassiveEjection {
             host: target.host.clone(),
             port: target.port,
             consecutive_generation,
+            consecutive_bucket,
         }
     }
 }
@@ -1068,18 +1166,31 @@ fn try_publish_consecutive_ejection(
     state: &TargetHealth,
     key: &str,
     ejection: PassiveEjection,
+    bucket: ConsecutiveBucket,
     my_generation: u64,
 ) -> bool {
     proxy_state
         .unhealthy
         .insert_if(key.to_owned(), ejection, |existing| {
-            if let Some(existing_generation) =
-                existing.and_then(|current| current.consecutive_generation)
-                && existing_generation >= my_generation
+            if let Some(current) = existing
+                && let Some(existing_generation) = current.consecutive_generation
             {
-                return false;
+                let existing_bucket = current
+                    .consecutive_bucket
+                    .unwrap_or(ConsecutiveBucket::FiveXx);
+                if existing_bucket == bucket && existing_generation >= my_generation {
+                    return false;
+                }
+                if existing_bucket != bucket
+                    && state.consecutive_generation_for(existing_bucket) == existing_generation
+                {
+                    // Another still-live consecutive bucket already ejected
+                    // this target; preserve its original ejection timestamp and
+                    // recovery deadline.
+                    return false;
+                }
             }
-            state.consecutive_generation() == my_generation
+            state.consecutive_generation_for(bucket) == my_generation
         })
 }
 
@@ -2204,14 +2315,24 @@ impl HealthChecker {
             None => return,
         };
 
-        // Istio `consecutive5xxErrors: 0` disables the consecutive-5xx
-        // detector. With default `splitExternalLocalOriginErrors=false`
-        // (Ferrum has no split local-origin bucket), Envoy counts locally
-        // originated connection failures in that same bucket, so this
-        // sentinel must fail closed for both matching HTTP status codes
-        // and `connection_error`. Translated DestinationRules normally set it;
-        // direct native configuration may opt in explicitly.
+        let consecutive_5xx_enabled =
+            config.consecutive_error_mode && !config.consecutive_5xx_ejection_disabled;
+        let consecutive_gw_threshold = config.consecutive_gateway_errors.filter(|&t| t > 0);
+        let consecutive_local_threshold = if config.split_external_local_origin_errors {
+            config.consecutive_local_origin_failures.filter(|&t| t > 0)
+        } else {
+            None
+        };
+        let any_consecutive_detector = config.consecutive_error_mode
+            || consecutive_gw_threshold.is_some()
+            || consecutive_local_threshold.is_some();
+
+        // When the 5xx detector is explicitly disabled (`consecutive5xxErrors: 0`)
+        // and no gateway-error or split local-origin detector is enabled, fail
+        // closed for matching 5xx/connection failures without allocating state.
         if config.consecutive_5xx_ejection_disabled
+            && consecutive_gw_threshold.is_none()
+            && consecutive_local_threshold.is_none()
             && (connection_error || config.unhealthy_status_codes.contains(&status_code))
         {
             return;
@@ -2240,137 +2361,293 @@ impl HealthChecker {
                     .clone()
             };
 
-            if connection_error || config.unhealthy_status_codes.contains(&status_code) {
-                if config.consecutive_error_mode {
-                    let (my_generation, my_streak) = state.record_consecutive_failure();
-                    if let Some(hook) = hooks.after_failure_count.as_mut() {
-                        // Release the thread-local key buffer so a test hook that
-                        // re-enters `report_response` cannot panic on RefCell borrow.
-                        drop(buf);
-                        hook();
-                        buf = cell.borrow_mut();
-                        buf.clear();
-                        write_target_host_port_key(&mut buf, target);
+            let publish_bucket_ejection = |buf: &mut std::cell::RefMut<'_, String>,
+                                           hooks: &mut ConsecutiveInterleaveHooks<'_>,
+                                           bucket: ConsecutiveBucket,
+                                           threshold: u32,
+                                           my_generation: u64,
+                                           my_streak: u32,
+                                           label: &str| {
+                if my_streak < threshold {
+                    return;
+                }
+                let already_published = proxy_state.unhealthy.get(buf.as_str()).is_some_and(|entry| {
+                    if let Some(existing_generation) = entry.consecutive_generation {
+                        let existing_bucket = entry
+                            .consecutive_bucket
+                            .unwrap_or(ConsecutiveBucket::FiveXx);
+                        (existing_bucket == bucket && existing_generation >= my_generation)
+                            || (existing_bucket != bucket
+                                && state.consecutive_generation_for(existing_bucket)
+                                    == existing_generation)
+                    } else {
+                        false
                     }
+                });
+                let published = if already_published {
+                    false
+                } else {
+                    let (ejected_at_tick_ms, ejected_at_ms) = injected_time.unwrap_or_else(|| {
+                        (crate::socket_opts::monotonic_now_ms(), wall_now_epoch_ms())
+                    });
+                    try_publish_consecutive_ejection(
+                        &proxy_state,
+                        &state,
+                        buf.as_str(),
+                        PassiveEjection::from_policy_with_bucket(
+                            upstream_id,
+                            target,
+                            config.healthy_after_seconds,
+                            ejected_at_tick_ms,
+                            ejected_at_ms,
+                            Some((bucket, my_generation)),
+                        ),
+                        bucket,
+                        my_generation,
+                    )
+                };
+                if published {
+                    if bucket == ConsecutiveBucket::FiveXx
+                        && let Some(hook) = hooks.after_ejection_insert.as_mut()
+                    {
+                        let _ = buf.len();
+                        hook();
+                    }
+                    if state.consecutive_generation_for(bucket) != my_generation {
+                        // Retract only the publication this failure owns. A
+                        // later generation already in the map is left in place.
+                        if let Some((_, ejection)) =
+                            proxy_state.unhealthy.remove_if(buf.as_str(), |_, current| {
+                                current.consecutive_generation == Some(my_generation)
+                                    && current
+                                        .consecutive_bucket
+                                        .unwrap_or(ConsecutiveBucket::FiveXx)
+                                        == bucket
+                            })
+                        {
+                            self.reset_latency_after_passive_recovery(
+                                namespace,
+                                &ejection.upstream_id,
+                                target,
+                            );
+                        }
+                    } else {
+                        warn!(
+                            "Passive health check: marking target {} as unhealthy for proxy {} ({} consecutive {} failures)",
+                            buf.as_str(),
+                            proxy_id,
+                            my_streak,
+                            label
+                        );
+                    }
+                }
+            };
 
-                    // Istio `consecutive5xxErrors` semantics (issue #4292): the
-                    // threshold is a STREAK. The packed CAS above is the
-                    // linearizable increment; publication still re-checks the
-                    // live generation so a success that retired `my_generation`
-                    // cannot eject from this failure's cached streak.
-                    if my_streak >= config.unhealthy_threshold {
-                        // Once this generation is already published, the common
-                        // outage path must remain a zero-allocation read lookup.
-                        // `try_publish_consecutive_ejection` keeps its entry-lock
-                        // re-check for linearization when this pre-check misses.
-                        let already_published = proxy_state
-                            .unhealthy
-                            .get(buf.as_str())
-                            .is_some_and(|entry| {
-                                entry
-                                    .consecutive_generation
-                                    .is_some_and(|generation| generation >= my_generation)
-                            });
-                        let published = if already_published {
-                            false
-                        } else {
-                            let (ejected_at_tick_ms, ejected_at_ms) =
-                                injected_time.unwrap_or_else(|| {
-                                    (
-                                        crate::socket_opts::monotonic_now_ms(),
-                                        wall_now_epoch_ms(),
-                                    )
-                                });
-                            try_publish_consecutive_ejection(
-                                &proxy_state,
-                                &state,
-                                buf.as_str(),
-                                PassiveEjection::from_policy(
-                                    upstream_id,
-                                    target,
-                                    config.healthy_after_seconds,
-                                    ejected_at_tick_ms,
-                                    ejected_at_ms,
-                                    Some(my_generation),
-                                ),
-                                my_generation,
-                            )
-                        };
-                        if published {
-                            if let Some(hook) = hooks.after_ejection_insert.as_mut() {
+            if any_consecutive_detector {
+                // Split mode separates locally originated transport failures
+                // (`connection_error == true`) from external HTTP status codes.
+                if config.split_external_local_origin_errors && connection_error {
+                    if let Some(local_threshold) = consecutive_local_threshold {
+                        let (my_generation, my_streak) =
+                            state.record_consecutive_failure_for(ConsecutiveBucket::LocalOrigin);
+                        publish_bucket_ejection(
+                            &mut buf,
+                            &mut hooks,
+                            ConsecutiveBucket::LocalOrigin,
+                            local_threshold,
+                            my_generation,
+                            my_streak,
+                            "local-origin",
+                        );
+                    }
+                    return;
+                }
+
+                // In split mode, receiving any external response proves local
+                // transport succeeded: reset the local-origin streak.
+                let retired_local_on_external = if config.split_external_local_origin_errors
+                    && (consecutive_local_threshold.is_some()
+                        || state.has_consecutive_activity(ConsecutiveBucket::LocalOrigin))
+                {
+                    Some(state.record_consecutive_success_for(ConsecutiveBucket::LocalOrigin))
+                } else {
+                    None
+                };
+
+                let is_5xx = (!config.split_external_local_origin_errors && connection_error)
+                    || (!connection_error && config.unhealthy_status_codes.contains(&status_code));
+                let is_gateway = (!config.split_external_local_origin_errors && connection_error)
+                    || (!connection_error && is_gateway_error_status(status_code));
+
+                if is_5xx || is_gateway {
+                    if is_5xx {
+                        if consecutive_5xx_enabled {
+                            let (my_generation, my_streak) =
+                                state.record_consecutive_failure_for(ConsecutiveBucket::FiveXx);
+                            if let Some(hook) = hooks.after_failure_count.as_mut() {
+                                // Release the thread-local key buffer so a test
+                                // hook that re-enters `report_response` cannot
+                                // panic on RefCell borrow.
                                 drop(buf);
                                 hook();
                                 buf = cell.borrow_mut();
                                 buf.clear();
                                 write_target_host_port_key(&mut buf, target);
                             }
-                            if state.consecutive_generation() != my_generation {
-                                // Retract only the publication this failure
-                                // owns. A later generation already in the map
-                                // is left in place.
-                                if let Some((_, ejection)) =
-                                    proxy_state.unhealthy.remove_if(buf.as_str(), |_, current| {
-                                        current.consecutive_generation == Some(my_generation)
-                                    })
-                                {
-                                    self.reset_latency_after_passive_recovery(
-                                        namespace,
-                                        &ejection.upstream_id,
-                                        target,
-                                    );
+                            if my_streak >= config.unhealthy_threshold {
+                                // Handle `after_ejection_insert` with `buf`
+                                // released around the hook to avoid RefCell
+                                // re-entrancy panics.
+                                let already_published =
+                                    proxy_state.unhealthy.get(buf.as_str()).is_some_and(|entry| {
+                                        if let Some(existing_generation) =
+                                            entry.consecutive_generation
+                                        {
+                                            let existing_bucket = entry
+                                                .consecutive_bucket
+                                                .unwrap_or(ConsecutiveBucket::FiveXx);
+                                            (existing_bucket == ConsecutiveBucket::FiveXx
+                                                && existing_generation >= my_generation)
+                                                || (existing_bucket != ConsecutiveBucket::FiveXx
+                                                    && state.consecutive_generation_for(
+                                                        existing_bucket,
+                                                    ) == existing_generation)
+                                        } else {
+                                            false
+                                        }
+                                    });
+                                let published = if already_published {
+                                    false
+                                } else {
+                                    let (ejected_at_tick_ms, ejected_at_ms) =
+                                        injected_time.unwrap_or_else(|| {
+                                            (
+                                                crate::socket_opts::monotonic_now_ms(),
+                                                wall_now_epoch_ms(),
+                                            )
+                                        });
+                                    try_publish_consecutive_ejection(
+                                        &proxy_state,
+                                        &state,
+                                        buf.as_str(),
+                                        PassiveEjection::from_policy_with_bucket(
+                                            upstream_id,
+                                            target,
+                                            config.healthy_after_seconds,
+                                            ejected_at_tick_ms,
+                                            ejected_at_ms,
+                                            Some((ConsecutiveBucket::FiveXx, my_generation)),
+                                        ),
+                                        ConsecutiveBucket::FiveXx,
+                                        my_generation,
+                                    )
+                                };
+                                if published {
+                                    if let Some(hook) = hooks.after_ejection_insert.as_mut() {
+                                        drop(buf);
+                                        hook();
+                                        buf = cell.borrow_mut();
+                                        buf.clear();
+                                        write_target_host_port_key(&mut buf, target);
+                                    }
+                                    if state.consecutive_generation_for(ConsecutiveBucket::FiveXx)
+                                        != my_generation
+                                    {
+                                        if let Some((_, ejection)) = proxy_state
+                                            .unhealthy
+                                            .remove_if(buf.as_str(), |_, current| {
+                                                current.consecutive_generation
+                                                    == Some(my_generation)
+                                                    && current
+                                                        .consecutive_bucket
+                                                        .unwrap_or(ConsecutiveBucket::FiveXx)
+                                                        == ConsecutiveBucket::FiveXx
+                                            })
+                                        {
+                                            self.reset_latency_after_passive_recovery(
+                                                namespace,
+                                                &ejection.upstream_id,
+                                                target,
+                                            );
+                                        }
+                                    } else {
+                                        warn!(
+                                            "Passive health check: marking target {} as unhealthy for proxy {} ({} consecutive failures)",
+                                            buf.as_str(),
+                                            proxy_id,
+                                            my_streak
+                                        );
+                                    }
                                 }
-                            } else {
-                                warn!(
-                                    "Passive health check: marking target {} as unhealthy for proxy {} ({} consecutive failures)",
-                                    buf.as_str(), proxy_id, my_streak
+                            }
+                        } else if !config.consecutive_error_mode
+                            && !config.consecutive_5xx_ejection_disabled
+                        {
+                            // Native windowed 5xx detector alongside a
+                            // consecutive gateway/local-origin bucket.
+                            state.consecutive_failures.fetch_add(1, Ordering::Relaxed);
+                            let now_tick_ms = injected_time.map_or_else(
+                                crate::socket_opts::monotonic_now_ms,
+                                |(tick_ms, _)| tick_ms,
+                            );
+                            let window_ms = config.unhealthy_window_seconds.saturating_mul(1000);
+                            let window_start = now_tick_ms.saturating_sub(window_ms);
+                            let failures_observed = {
+                                let mut ring = state.lock_recent_failures();
+                                ring.record(now_tick_ms, window_start) as u32
+                            };
+                            if failures_observed >= config.unhealthy_threshold
+                                && !proxy_state.unhealthy.contains_key(buf.as_str())
+                            {
+                                proxy_state.unhealthy.insert(
+                                    buf.clone(),
+                                    PassiveEjection::from_policy(
+                                        upstream_id,
+                                        target,
+                                        config.healthy_after_seconds,
+                                        now_tick_ms,
+                                        injected_time.map_or_else(
+                                            wall_now_epoch_ms,
+                                            |(_, wall_ms)| wall_ms,
+                                        ),
+                                        None,
+                                    ),
                                 );
                             }
                         }
+                    } else if consecutive_5xx_enabled {
+                        // A gateway-only status outside custom
+                        // `unhealthy_status_codes` breaks a 5xx streak.
+                        state.record_consecutive_success_for(ConsecutiveBucket::FiveXx);
+                    }
+
+                    if is_gateway {
+                        if let Some(gw_threshold) = consecutive_gw_threshold {
+                            let (my_generation, my_streak) =
+                                state.record_consecutive_failure_for(ConsecutiveBucket::Gateway);
+                            publish_bucket_ejection(
+                                &mut buf,
+                                &mut hooks,
+                                ConsecutiveBucket::Gateway,
+                                gw_threshold,
+                                my_generation,
+                                my_streak,
+                                "gateway",
+                            );
+                        }
+                    } else if consecutive_gw_threshold.is_some()
+                        || state.has_consecutive_activity(ConsecutiveBucket::Gateway)
+                    {
+                        // Non-gateway 5xx (e.g. HTTP 500) breaks a consecutive
+                        // gateway-error streak without recovering a host.
+                        state.record_consecutive_success_for(ConsecutiveBucket::Gateway);
                     }
                 } else {
-                    state.consecutive_failures.fetch_add(1, Ordering::Relaxed);
-                    let now_tick_ms = injected_time.map_or_else(
-                        crate::socket_opts::monotonic_now_ms,
-                        |(tick_ms, _)| tick_ms,
-                    );
-                    let window_ms = config.unhealthy_window_seconds.saturating_mul(1000);
-                    let window_start = now_tick_ms.saturating_sub(window_ms);
-                    // Per-target mutex: a handful of integer ops. Replaces the
-                    // previous DashMap insert + full-window retain + cap-eviction
-                    // sort on this path. Concurrent reporters for this same
-                    // target serialize here so the in-window count is exact.
-                    let failures_observed = {
-                        let mut ring = state.lock_recent_failures();
-                        ring.record(now_tick_ms, window_start) as u32
-                    };
-
-                    if failures_observed >= config.unhealthy_threshold
-                        && !proxy_state.unhealthy.contains_key(buf.as_str())
-                    {
-                        // Cold path: threshold breach — allocate key for insert.
-                        // Capture the effective policy's recovery deadline on the
-                        // entry itself so reloads / other proxies cannot change it.
-                        proxy_state.unhealthy.insert(
-                            buf.clone(),
-                            PassiveEjection::from_policy(
-                                upstream_id,
-                                target,
-                                config.healthy_after_seconds,
-                                now_tick_ms,
-                                injected_time
-                                    .map_or_else(wall_now_epoch_ms, |(_, wall_ms)| wall_ms),
-                                None,
-                            ),
-                        );
-                        warn!(
-                            "Passive health check: marking target {} as unhealthy for proxy {} ({} failures in {}s window)",
-                            buf.as_str(), proxy_id, failures_observed, config.unhealthy_window_seconds
-                        );
-                    }
-                }
-            } else {
-                if config.consecutive_error_mode {
-                    let retired_generation = state.record_consecutive_success();
+                    // Full success (neither connection error, nor 5xx, nor
+                    // gateway error): retire active consecutive streaks and
+                    // recover only matching retired generations.
+                    let retired_5xx =
+                        state.record_consecutive_success_for(ConsecutiveBucket::FiveXx);
                     if let Some(hook) = hooks.after_success_reset.as_mut() {
                         drop(buf);
                         hook();
@@ -2378,18 +2655,48 @@ impl HealthChecker {
                         buf.clear();
                         write_target_host_port_key(&mut buf, target);
                     }
+                    let retired_gw = if consecutive_gw_threshold.is_some()
+                        || state.has_consecutive_activity(ConsecutiveBucket::Gateway)
+                    {
+                        Some(state.record_consecutive_success_for(ConsecutiveBucket::Gateway))
+                    } else {
+                        None
+                    };
+                    let retired_local = retired_local_on_external.or_else(|| {
+                        state
+                            .has_consecutive_activity(ConsecutiveBucket::LocalOrigin)
+                            .then(|| {
+                                state.record_consecutive_success_for(ConsecutiveBucket::LocalOrigin)
+                            })
+                    });
+
+                    if !config.consecutive_error_mode
+                        && state.consecutive_failures.load(Ordering::Relaxed) > 0
+                    {
+                        state.consecutive_failures.store(0, Ordering::Relaxed);
+                    }
 
                     if proxy_state.unhealthy.contains_key(buf.as_str()) {
-                        // Remove only the generation this success retired. A
-                        // fresh post-success ejection stores a newer token
-                        // and is kept.
                         let removed = proxy_state.unhealthy.remove_if(buf.as_str(), |_, current| {
-                            current.consecutive_generation == Some(retired_generation)
+                            match (current.consecutive_bucket, current.consecutive_generation) {
+                                (None, None) => true,
+                                (Some(ConsecutiveBucket::FiveXx), Some(g)) | (None, Some(g)) => {
+                                    g == retired_5xx
+                                }
+                                (Some(ConsecutiveBucket::Gateway), Some(g)) => {
+                                    retired_gw == Some(g)
+                                }
+                                (Some(ConsecutiveBucket::LocalOrigin), Some(g)) => {
+                                    retired_local == Some(g)
+                                }
+                                _ => false,
+                            }
                         });
                         if let Some((_, ejection)) = removed {
                             info!(
                                 "Passive health check: marking target {} as healthy again for proxy {}",
-                                buf.as_str(), proxy_id
+                                buf.as_str(),
+                                proxy_id
                             );
                             state.lock_recent_failures().clear();
                             self.reset_latency_after_passive_recovery(
@@ -2399,29 +2706,69 @@ impl HealthChecker {
                             );
                         }
                     }
-                } else {
-                    if state.consecutive_failures.load(Ordering::Relaxed) > 0 {
-                        // Preserve the no-write common success path for native
-                        // windowed policy, where this counter is not the ejection
-                        // decision and the failure ring remains authoritative.
-                        state.consecutive_failures.store(0, Ordering::Relaxed);
-                    }
+                }
+            } else if connection_error || config.unhealthy_status_codes.contains(&status_code) {
+                state.consecutive_failures.fetch_add(1, Ordering::Relaxed);
+                let now_tick_ms = injected_time.map_or_else(
+                    crate::socket_opts::monotonic_now_ms,
+                    |(tick_ms, _)| tick_ms,
+                );
+                let window_ms = config.unhealthy_window_seconds.saturating_mul(1000);
+                let window_start = now_tick_ms.saturating_sub(window_ms);
+                // Per-target mutex: a handful of integer ops. Replaces the
+                // previous DashMap insert + full-window retain + cap-eviction
+                // sort on this path. Concurrent reporters for this same
+                // target serialize here so the in-window count is exact.
+                let failures_observed = {
+                    let mut ring = state.lock_recent_failures();
+                    ring.record(now_tick_ms, window_start) as u32
+                };
 
-                    // One success restores a windowed-mode ejection.
-                    if proxy_state.unhealthy.contains_key(buf.as_str()) {
-                        info!(
-                            "Passive health check: marking target {} as healthy again for proxy {}",
-                            buf.as_str(),
-                            proxy_id
+                if failures_observed >= config.unhealthy_threshold
+                    && !proxy_state.unhealthy.contains_key(buf.as_str())
+                {
+                    // Cold path: threshold breach — allocate key for insert.
+                    // Capture the effective policy's recovery deadline on the
+                    // entry itself so reloads / other proxies cannot change it.
+                    proxy_state.unhealthy.insert(
+                        buf.clone(),
+                        PassiveEjection::from_policy(
+                            upstream_id,
+                            target,
+                            config.healthy_after_seconds,
+                            now_tick_ms,
+                            injected_time
+                                .map_or_else(wall_now_epoch_ms, |(_, wall_ms)| wall_ms),
+                            None,
+                        ),
+                    );
+                    warn!(
+                        "Passive health check: marking target {} as unhealthy for proxy {} ({} failures in {}s window)",
+                        buf.as_str(), proxy_id, failures_observed, config.unhealthy_window_seconds
+                    );
+                }
+            } else {
+                if state.consecutive_failures.load(Ordering::Relaxed) > 0 {
+                    // Preserve the no-write common success path for native
+                    // windowed policy, where this counter is not the ejection
+                    // decision and the failure ring remains authoritative.
+                    state.consecutive_failures.store(0, Ordering::Relaxed);
+                }
+
+                // One success restores a windowed-mode ejection.
+                if proxy_state.unhealthy.contains_key(buf.as_str()) {
+                    info!(
+                        "Passive health check: marking target {} as healthy again for proxy {}",
+                        buf.as_str(),
+                        proxy_id
+                    );
+                    if let Some((_, ejection)) = proxy_state.unhealthy.remove(buf.as_str()) {
+                        state.lock_recent_failures().clear();
+                        self.reset_latency_after_passive_recovery(
+                            namespace,
+                            &ejection.upstream_id,
+                            target,
                         );
-                        if let Some((_, ejection)) = proxy_state.unhealthy.remove(buf.as_str()) {
-                            state.lock_recent_failures().clear();
-                            self.reset_latency_after_passive_recovery(
-                                namespace,
-                                &ejection.upstream_id,
-                                target,
-                            );
-                        }
                     }
                 }
             }
@@ -4726,12 +5073,25 @@ fn remove_due_consecutive_ejection(
             if !(current.auto_recover
                 && now >= current.recover_at_tick_ms
                 && current.recover_at_tick_ms == snapshotted.recover_at_tick_ms
-                && current.consecutive_generation == Some(generation))
+                && current.consecutive_generation == Some(generation)
+                && current.consecutive_bucket == snapshotted.consecutive_bucket)
             {
                 return false;
             }
             if let Some(state) = proxy_state.states.get(hp) {
-                state.retire_consecutive_generation(generation);
+                let bucket = current
+                    .consecutive_bucket
+                    .unwrap_or(ConsecutiveBucket::FiveXx);
+                state.retire_consecutive_generation_for(bucket, generation);
+                for other in [
+                    ConsecutiveBucket::FiveXx,
+                    ConsecutiveBucket::Gateway,
+                    ConsecutiveBucket::LocalOrigin,
+                ] {
+                    if other != bucket {
+                        state.reset_consecutive_streak_if_nonzero(other);
+                    }
+                }
             }
             true
         })
