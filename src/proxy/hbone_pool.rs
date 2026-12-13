@@ -6857,5 +6857,28 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("chat")
         );
+
+        // RFC 7692 §7.2.1: client_max_window_bits in the client offer is a hint,
+        // so a larger valid 8..=15 server answer (10 -> 12) must succeed.
+        let tunnel = run_case(
+            StatusCode::OK,
+            vec![(
+                "sec-websocket-extensions",
+                "permessage-deflate; client_max_window_bits=12",
+            )],
+            vec![(
+                "Sec-WebSocket-Extensions".to_string(),
+                "permessage-deflate; client_max_window_bits=10".to_string(),
+            )],
+        )
+        .await
+        .expect("RFC 7692 §7.2.1 larger client_max_window_bits answer must succeed");
+        assert_eq!(
+            tunnel
+                .backend_extensions
+                .as_ref()
+                .and_then(|v| v.to_str().ok()),
+            Some("permessage-deflate; client_max_window_bits=12")
+        );
     }
 }

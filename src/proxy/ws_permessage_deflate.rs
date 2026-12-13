@@ -333,14 +333,12 @@ pub(crate) fn validate_permessage_deflate_answer_against_offers(
                 return false;
             }
         }
-        if let Some(Some(answer_client_bits)) = answer.client_max_window_bits {
-            match offer.client_max_window_bits {
-                None => return false,
-                Some(Some(offer_client_bits)) if answer_client_bits > offer_client_bits => {
-                    return false;
-                }
-                Some(_) => {}
-            }
+        // RFC 7692 §7.1.2.2 & §7.2.1: the server may include
+        // `client_max_window_bits` with any valid 8..=15 value whenever the
+        // client offered the parameter; a client-supplied value is only a hint,
+        // so a larger answer value is valid.
+        if answer.client_max_window_bits.is_some() && offer.client_max_window_bits.is_none() {
+            return false;
         }
         true
     });

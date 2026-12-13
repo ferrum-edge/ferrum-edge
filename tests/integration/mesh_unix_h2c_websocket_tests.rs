@@ -1442,6 +1442,64 @@ async fn unix_h2c_passthrough_rejects_malformed_and_duplicate_permessage_deflate
         harness.shutdown().await;
         server_handle.abort();
     }
+
+    // RFC 7692 §7.2.1 positive case: client_max_window_bits in the offer is a
+    // hint, so a backend answering with a larger valid 8..=15 value (10 -> 12)
+    // must succeed in passthrough mode.
+    let (_dir, root, uid) = prepare_admitted_socket_dir();
+    let (sock_path, listener) = bind_admitted_unix_socket(&root, "valid-deflate-hint.sock");
+    let (_requests, _observed, server_handle) = spawn_h2c_uds_server(
+        listener,
+        true,
+        Arc::new(H2cServerBehavior::EchoWebSocket {
+            status: StatusCode::OK,
+            response_headers: vec![(
+                "sec-websocket-extensions".to_string(),
+                "permessage-deflate; client_max_window_bits=12".to_string(),
+            )],
+        }),
+    );
+    let harness = TestProxyHarness::start_with_deflate(
+        &sock_path,
+        &root,
+        uid,
+        15006,
+        false,
+        2_000,
+        false,
+        None,
+        Some("passthrough"),
+    )
+    .await;
+    let mut req = format!("ws://{}/ws/deflate-ok", harness.addr)
+        .into_client_request()
+        .expect("ws req");
+    req.headers_mut().insert(
+        "sec-websocket-extensions",
+        "permessage-deflate; client_max_window_bits=10"
+            .parse()
+            .unwrap(),
+    );
+    let (mut ws, resp) = connect_async(req)
+        .await
+        .expect("RFC 7692 §7.2.1 larger client_max_window_bits answer must succeed");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(
+        resp.headers()
+            .get("sec-websocket-extensions")
+            .and_then(|v| v.to_str().ok()),
+        Some("permessage-deflate; client_max_window_bits=12")
+    );
+    ws.send(Message::Text("hint-ok".into()))
+        .await
+        .expect("send");
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Text("H2C-ECHO:hint-ok".into())
+    );
+    drop(ws);
+    harness.shutdown().await;
+    server_handle.abort();
 }
 
 #[tokio::test]
