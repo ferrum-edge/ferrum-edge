@@ -411,16 +411,19 @@ streamPorts:
 
 Gateway API `TCPRoute` / `TLSRoute` / `UDPRoute` listeners materialize Ferrum
 stream proxies on the Gateway listener port itself (`TLSRoute` as SNI
-passthrough on `protocol: TLS` / `tls.mode: Passthrough`; a `UDPRoute` on a
-`protocol: UDP` listener as a UDP datagram relay). `TLSRouteModeTerminate` is
-not implemented; non-Passthrough TLS listeners are rejected fail closed. Chart
-installs that expose north-south TCP, TLS passthrough, or UDP must publish
-matching `streamPorts` with the matching `protocol` (and `service: true` when
-the Service should expose them). The Gateway API conformance lab exercises the
-TCPRoute and TLSRoute paths with dedicated NodePorts; `UDPRoute` is covered by
-CI Unit Tests plus a live UDP data-path integration suite, including the finite
-response-amplification default and Ferrum `UDPResponseAmplificationPolicy` —
-see [`docs/gateway_api_conformance.md`](../../docs/gateway_api_conformance.md).
+passthrough on `protocol: TLS` / `tls.mode: Passthrough`, or as SNI-routed
+TLS termination on `protocol: TLS` / `tls.mode: Terminate` — the Gateway API
+default when `tls.mode` is omitted — backed by the Gateway's `tls.certificateRefs`;
+a `UDPRoute` on a `protocol: UDP` listener as a UDP datagram relay). Unknown
+`tls.mode` values and Terminate listeners without valid authorized certificates
+are rejected fail closed. Chart installs that expose north-south TCP, TLS
+passthrough/termination, or UDP must publish matching `streamPorts` with the
+matching `protocol` (and `service: true` when the Service should expose them).
+The Gateway API conformance lab exercises the TCPRoute and TLSRoute Passthrough
+paths with dedicated NodePorts, while TLSRoute Terminate mode and `UDPRoute` are
+covered by CI Unit Tests plus live data-path integration suites (including the
+finite response-amplification default and Ferrum `UDPResponseAmplificationPolicy`)
+— see [`docs/gateway_api_conformance.md`](../../docs/gateway_api_conformance.md).
 
 Gateway API CRDs are a **cluster prerequisite** for any install that attaches
 routes to a `Gateway` (including paired `ferrum-mesh` control-plane +
