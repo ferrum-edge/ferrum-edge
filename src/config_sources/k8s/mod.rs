@@ -19,10 +19,11 @@ pub mod udp_amplification_policy;
 pub(crate) use core::secret_object_is_valid_tls_certificate;
 pub use core::{NodeWaypointInventory, POD_CLAIM_GRACE_WINDOW, PodClaimInventory};
 pub(crate) use gateway_api::{
-    allowed_route_namespaces as parse_gateway_listener_allowed_route_namespaces,
+    TlsListenerMode, allowed_route_namespaces as parse_gateway_listener_allowed_route_namespaces,
     backend_lb_policy_conflict_losers, backend_lb_policy_status, gateway_api_section_name_is_valid,
-    merge_backend_lb_policy_status, namespace_selector_matches, parse_gateway_api_duration_ms,
-    parse_reference_grant_permissions,
+    listener_protocol_mode_is_supported, merge_backend_lb_policy_status,
+    namespace_selector_matches, parse_gateway_api_duration_ms, parse_reference_grant_permissions,
+    parse_tls_listener_mode,
 };
 pub use gateway_class::{
     FERRUM_GATEWAY_CONTROLLER_NAME, FERRUM_MESH_CONTROLLER_NAME, GatewayClassAuthority,
@@ -2127,6 +2128,7 @@ fn collect_gateway_api_status_context(objects: &[K8sObject], acc: &mut K8sAccumu
     // pass (ListenerSet precedence + same-port physical refusal), or a
     // route's status would arbitrate against a listener the data plane refused.
     gateway_api::refuse_incompatible_same_port_listeners(acc);
+    listenerset::finalize_listenerset_hostname_conflicts(acc);
     // Certificate ownership is decided only after every listener admission
     // gate above has become authoritative.
     gateway_api::finalize_frontend_tls_certificates(acc);
@@ -2351,9 +2353,11 @@ where
     // resolution can prefer parent Gateway listeners.
     listenerset::collect_listenersets_from_snapshot(&mut acc, &included_objects);
     // Every listener policy is now known, so same-port physical compatibility
-    // can be decided before any route arbitrates or materializes against a
-    // listener that could never have been bound.
+    // can be decided before hostname arbitration and before any route
+    // arbitrates or materializes against a listener that could never have been
+    // bound.
     gateway_api::refuse_incompatible_same_port_listeners(&mut acc);
+    listenerset::finalize_listenerset_hostname_conflicts(&mut acc);
     // Resolve frontend TLS over the WHOLE admitted listener snapshot before
     // any route is translated. Hostname collisions and the resident-source
     // cap withdraw listener traffic atomically and cannot depend on object

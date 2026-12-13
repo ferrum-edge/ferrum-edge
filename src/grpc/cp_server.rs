@@ -984,6 +984,7 @@ impl CpGrpcServer {
             quarantined_jwt_shared_secrets,
             mesh,
             http_tls_listen_ports,
+            stream_tls_alpn_disabled_ports,
             mesh_revision,
             node_waypoint_udp_steer_destinations,
             node_waypoint_udp_destination_routes,
@@ -1039,6 +1040,11 @@ impl CpGrpcServer {
             // DP-side filter is defense in depth, not the place a tenant's port
             // map stops being serialized to another tenant's subscriber.
             http_tls_listen_ports: http_tls_listen_ports
+                .iter()
+                .filter(|(entry_namespace, _)| entry_namespace == namespace)
+                .cloned()
+                .collect(),
+            stream_tls_alpn_disabled_ports: stream_tls_alpn_disabled_ports
                 .iter()
                 .filter(|(entry_namespace, _)| entry_namespace == namespace)
                 .cloned()

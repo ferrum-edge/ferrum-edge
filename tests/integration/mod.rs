@@ -74,6 +74,7 @@ mod gateway_api_listenerset_tests;
 mod gateway_api_mixed_transport_dispatch_tests;
 mod gateway_api_route_isolation_tests;
 mod gateway_api_selectorless_endpoint_tests;
+mod gateway_api_tlsroute_terminate_tests;
 mod gateway_api_udproute_datapath_tests;
 mod gateway_error_class_observability_tests;
 mod gateway_hbone_pool_tests;

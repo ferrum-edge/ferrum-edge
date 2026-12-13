@@ -3844,6 +3844,15 @@ pub struct GatewayConfig {
     /// set is never consulted on the request path.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub http_tls_listen_ports: BTreeSet<(String, u16)>,
+    /// `(namespace, listen_port)` pairs whose terminating TCP/TLS stream
+    /// listener disables HTTP ALPN advertisement (populated for Gateway API
+    /// `TLSRoute` Terminate listeners so arbitrary non-HTTP protocols over TLS
+    /// succeed without depending on proxy ID naming conventions).
+    ///
+    /// Empty for non-Kubernetes / manually authored configs so pre-existing
+    /// native/mesh terminating TCP listeners preserve their exact ALPN list.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub stream_tls_alpn_disabled_ports: BTreeSet<(String, u16)>,
     /// Authoritative mesh config revision for this snapshot (issue #2473).
     ///
     /// DERIVED, CP-in-memory only: `#[serde(skip)]`, so it never rides the
@@ -6451,11 +6460,12 @@ impl GatewayConfig {
                 // silently inert — the operator believed the listener admitted
                 // one hostname while it actually admitted every connection on
                 // the port. Reject with a field-specific diagnostic instead.
-                if !proxy.hosts.is_empty() && !proxy.joins_opaque_tls_sni_plane() {
+                if !proxy.hosts.is_empty() && !proxy.joins_tls_sni_plane() {
                     errors.push(format!(
                         "Stream proxy {:?} (scheme {}) sets hosts but cannot route by SNI — \
-                         hosts is a TLS server_name predicate and requires an opaque listener \
-                         (passthrough: true, or backend_scheme tcp with frontend_tls: false)",
+                         hosts is a TLS server_name predicate and requires a TLS SNI listener \
+                         (passthrough: true, backend_scheme tcp with frontend_tls: false, or \
+                         backend_scheme tcp/tcps with frontend_tls: true)",
                         proxy.id,
                         proxy.scheme_display()
                     ));
@@ -6522,6 +6532,17 @@ impl GatewayConfig {
                     .iter()
                     .all(|p| !p.passthrough && p.joins_opaque_tls_sni_plane())
                 && proxies_on_port.iter().any(|p| !p.hosts.is_empty());
+            // Terminating-TLS SNI group (e.g. Gateway API TLSRoute Terminate):
+            // every candidate terminates frontend TLS (`frontend_tls: true`,
+            // `passthrough: false`) on `tcp`/`tcps` and at least one declares
+            // `hosts`. The listener peeks ClientHello SNI non-destructively to
+            // pick the route, terminates TLS via `TlsAcceptor`, verifies
+            // post-handshake `server_name()`, and relays to the backend.
+            let terminating_sni_group = !all_passthrough
+                && proxies_on_port
+                    .iter()
+                    .all(|p| p.joins_terminating_tls_sni_plane())
+                && proxies_on_port.iter().any(|p| !p.hosts.is_empty());
             let stream_match_group = proxies_on_port.iter().all(|p| {
                 !p.passthrough
                     && matches!(p.dispatch_kind, DispatchKind::TcpRaw | DispatchKind::TcpTls)
@@ -6548,7 +6569,11 @@ impl GatewayConfig {
                 continue;
             }
 
-            if !all_passthrough && !opaque_sni_group && !stream_match_group {
+            if !all_passthrough
+                && !opaque_sni_group
+                && !terminating_sni_group
+                && !stream_match_group
+            {
                 let mixed_passthrough = proxies_on_port.iter().any(|p| p.passthrough);
                 if mixed_passthrough {
                     errors.push(format!(
@@ -6560,16 +6585,28 @@ impl GatewayConfig {
                     ));
                     continue;
                 }
+                let mixed_frontend_tls = proxies_on_port.iter().any(|p| p.frontend_tls)
+                    && proxies_on_port.iter().any(|p| !p.frontend_tls);
+                if mixed_frontend_tls {
+                    errors.push(format!(
+                        "Duplicate listen_port \"{}\" mixes frontend_tls settings — every \
+                         candidate sharing a port must agree on frontend_tls before route \
+                         resolution",
+                        port
+                    ));
+                    continue;
+                }
                 let non_sni: Vec<&str> = proxies_on_port
                     .iter()
-                    .filter(|p| !p.joins_opaque_tls_sni_plane())
+                    .filter(|p| !p.joins_tls_sni_plane())
                     .map(|p| p.id.as_str())
                     .collect();
                 errors.push(format!(
                     "Duplicate listen_port \"{}\" — proxies sharing a port must form one shared \
                      listener: \
-                     all passthrough: true, all opaque tcp listeners with at least one declaring hosts \
-                     (SNI routing), or an L4 stream_match group. Offending: {}",
+                     all passthrough: true, all opaque tcp listeners with at least one declaring \
+                     hosts (SNI routing), all terminating tcp/tcps listeners (frontend_tls: true) \
+                     with at least one declaring hosts, or an L4 stream_match group. Offending: {}",
                     port,
                     if non_sni.is_empty() {
                         "no candidate declares hosts or stream_match".to_string()
@@ -6656,7 +6693,8 @@ impl GatewayConfig {
                 }
             }
 
-            if stream_match_group && !all_passthrough && !opaque_sni_group {
+            if stream_match_group && !all_passthrough && !opaque_sni_group && !terminating_sni_group
+            {
                 // Non-passthrough L4 match groups: at most one catch-all
                 // (empty / absent stream_match) so OR selection stays deterministic.
                 let catch_all = proxies_on_port
@@ -8853,6 +8891,29 @@ impl Proxy {
     #[inline]
     pub fn joins_opaque_tls_sni_plane(&self) -> bool {
         self.passthrough || (!self.frontend_tls && self.effective_scheme() == BackendScheme::Tcp)
+    }
+
+    /// Whether this stream proxy belongs to the **terminating-TLS SNI routing
+    /// plane** (e.g. Gateway API `TLSRoute` Terminate mode): it terminates
+    /// frontend TLS (`frontend_tls: true`, `passthrough: false`) on a TCP or
+    /// TCPS stream listener, peeks ClientHello SNI non-destructively to select
+    /// the route, verifies post-handshake `server_name()`, and relays decrypted
+    /// bytes to the backend.
+    #[inline]
+    pub fn joins_terminating_tls_sni_plane(&self) -> bool {
+        !self.passthrough
+            && self.frontend_tls
+            && matches!(
+                self.effective_scheme(),
+                BackendScheme::Tcp | BackendScheme::Tcps
+            )
+    }
+
+    /// Whether this stream proxy can route by TLS ClientHello SNI (`hosts`),
+    /// either on the opaque-TLS plane or the terminating-TLS plane.
+    #[inline]
+    pub fn joins_tls_sni_plane(&self) -> bool {
+        self.joins_opaque_tls_sni_plane() || self.joins_terminating_tls_sni_plane()
     }
 
     /// Whether this proxy belongs to the **NodeWaypoint UDP destination

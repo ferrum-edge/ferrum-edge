@@ -12048,17 +12048,18 @@ components:
 
 
             For stream-family proxies (`tcp`, `tcps`, `udp`, `dtls`), `hosts` is
-            the TLS/DTLS `server_name` (SNI) route predicate. It is accepted
-            only on an opaque listener that terminates nothing — `passthrough:
-            true`, or `backend_scheme: tcp` with `frontend_tls: false` — because
-            only such a listener can read a ClientHello. Setting it on a
-            terminating (`frontend_tls: true`), backend-TLS-originating
-            (`tcps`), or non-passthrough `udp`/`dtls` proxy is rejected with a
-            field-specific 400 rather than silently ignored. Proxies sharing one
-            `listen_port` resolve in a fixed tier order (exact host, wildcard,
-            then the single empty-`hosts` catch-all); admission rejects a tie
-            inside one tier, more than one catch-all, and mixed `passthrough`
-            on a port.
+            the TLS/DTLS `server_name` (SNI) route predicate. It is accepted on
+            opaque listeners (`passthrough: true`, or `backend_scheme: tcp` with
+            `frontend_tls: false`) and on terminating TCP/TCPS listeners
+            (`frontend_tls: true`, `passthrough: false`, such as Gateway API
+            `TLSRoute` Terminate mode). Setting it on a non-terminating
+            backend-TLS-originating (`tcps` with `frontend_tls: false`) or
+            non-passthrough `udp`/`dtls` proxy is rejected with a field-specific
+            400 rather than silently ignored. Proxies sharing one `listen_port`
+            resolve in a fixed tier order (exact host, wildcard, then the single
+            empty-`hosts` catch-all); admission rejects a tie inside one tier,
+            more than one catch-all, mixed `passthrough`, and mixed
+            `frontend_tls` on a port.
           examples:
             - ["api.example.com", "*.internal.example.com"]
         backend_scheme:
@@ -12379,11 +12380,14 @@ components:
             its own dedicated port; proxies may share one port only by forming a
             single shared listener — an opaque-TLS SNI group (all `passthrough:
             true`, or all opaque `tcp` listeners with at least one declaring
-            `hosts`) or an L4 `stream_match` group. Any other duplicate port is
-            rejected. In database mode, the Admin API also rejects ports that
-            conflict with gateway reserved ports (proxy/admin/gRPC listeners) or
-            are already bound on the host. In CP mode, local port checks are
-            skipped since stream proxies run on remote DP nodes.
+            `hosts`), a terminating-TLS SNI group (all `frontend_tls: true`,
+            `passthrough: false` `tcp`/`tcps` listeners with at least one
+            declaring `hosts`), or an L4 `stream_match` group. Any other
+            duplicate port is rejected. In database mode, the Admin API also
+            rejects ports that conflict with gateway reserved ports
+            (proxy/admin/gRPC listeners) or are already bound on the host. In
+            CP mode, local port checks are skipped since stream proxies run on
+            remote DP nodes.
 
             HTTP family: optional. When set, the proxy is port-scoped and only
             matches requests accepted on that frontend port (or the protocol-class
