@@ -3402,6 +3402,146 @@ pub struct MeshEndpoint {
     pub network: Option<String>,
 }
 
+/// Build `MeshEndpoint` records for one matching workload (`Pod` or
+/// `WorkloadEntry`) selected by a `ServiceEntry.workload_selector`.
+///
+/// Port resolution per declared `ServicePort`:
+/// - Numeric `target_port`: uses that container port (mirroring egress
+///   materializer precedence).
+/// - Named `target_port`: resolves against `workload_ports`; omitted when no
+///   matching workload port exists.
+/// - No `target_port`: uses a matching named port on `workload_ports` when
+///   present, falling back to `se_port.port`.
+pub(crate) fn build_service_entry_endpoints_for_workload(
+    se_ports: &[ServicePort],
+    addresses: &[String],
+    workload_ports: &[WorkloadPort],
+    labels: &HashMap<String, String>,
+    network: Option<&str>,
+) -> Vec<MeshEndpoint> {
+    let mut ports = HashMap::new();
+    for se_port in se_ports {
+        let Some(port_name) = se_port.name.as_deref().filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        let resolved = match se_port.target_port.as_ref() {
+            Some(ServiceTargetPort::Number(n)) if *n != 0 => Some(*n),
+            Some(ServiceTargetPort::Number(_)) => None,
+            Some(ServiceTargetPort::Name(target_name)) => workload_ports
+                .iter()
+                .find(|wp| wp.name.as_deref() == Some(target_name.as_str()) && wp.port != 0)
+                .map(|wp| wp.port),
+            None => workload_ports
+                .iter()
+                .find(|wp| wp.name.as_deref() == Some(port_name) && wp.port != 0)
+                .map(|wp| wp.port)
+                .or_else(|| (se_port.port != 0).then_some(se_port.port)),
+        };
+        if let Some(target_port) = resolved {
+            ports.insert(port_name.to_string(), target_port);
+        }
+    }
+    for wp in workload_ports {
+        if wp.port == 0 {
+            continue;
+        }
+        if let Some(name) = wp.name.as_deref().filter(|name| !name.is_empty()) {
+            ports.entry(name.to_string()).or_insert(wp.port);
+        }
+    }
+
+    addresses
+        .iter()
+        .map(|addr| addr.trim())
+        .filter(|addr| !addr.is_empty())
+        .map(|addr| MeshEndpoint {
+            address: addr.to_string(),
+            ports: ports.clone(),
+            labels: labels.clone(),
+            network: network.map(ToOwned::to_owned),
+        })
+        .collect()
+}
+
+/// Deterministically sort and deduplicate `ServiceEntry.endpoints` so slice
+/// content digests and equality checks remain stable across reconciles.
+pub(crate) fn sort_and_dedup_service_entry_endpoints(endpoints: &mut Vec<MeshEndpoint>) {
+    let sort_key = |ep: &MeshEndpoint| {
+        let mut ports: Vec<(&str, u16)> = ep.ports.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        ports.sort_unstable();
+        let mut labels: Vec<(&str, &str)> = ep
+            .labels
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        labels.sort_unstable();
+        (
+            ep.address.clone(),
+            ep.network.clone(),
+            ports
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect::<Vec<_>>(),
+            labels
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<Vec<_>>(),
+        )
+    };
+    endpoints.sort_by_cached_key(sort_key);
+    endpoints.dedup();
+}
+
+/// Resolve a `ServiceEntry.workload_selector` against `workloads` (for
+/// non-Kubernetes native/file/DB configs during slice projection) and clear
+/// `entry.workload_selector` once materialized into `entry.endpoints`.
+///
+/// Only selects workloads in `entry.namespace` with non-empty addresses,
+/// non-zero weight (`weight != Some(0)`), and matching selector labels.
+pub(crate) fn resolve_service_entry_workload_selector_from_workloads(
+    entry: &mut ServiceEntry,
+    workloads: &[Workload],
+) {
+    let Some(selector) = entry.workload_selector.take() else {
+        return;
+    };
+    if entry.resolution != Resolution::Static || selector.labels.is_empty() {
+        return;
+    }
+    if selector
+        .namespace
+        .as_deref()
+        .is_some_and(|ns| ns != entry.namespace)
+    {
+        return;
+    }
+    let mut selected = Vec::new();
+    for workload in workloads {
+        if workload.namespace != entry.namespace
+            || workload.weight == Some(0)
+            || workload.addresses.is_empty()
+        {
+            continue;
+        }
+        if !selector
+            .labels
+            .iter()
+            .all(|(k, v)| workload.selector.labels.get(k) == Some(v))
+        {
+            continue;
+        }
+        selected.extend(build_service_entry_endpoints_for_workload(
+            &entry.ports,
+            &workload.addresses,
+            &workload.ports,
+            &workload.selector.labels,
+            workload.network.as_deref(),
+        ));
+    }
+    sort_and_dedup_service_entry_endpoints(&mut selected);
+    entry.endpoints = selected;
+}
+
 // ── Trust bundles ─────────────────────────────────────────────────────────
 
 /// Full trust-bundle set carried in `GatewayConfig`. Mirrors
@@ -8124,6 +8264,34 @@ fn validate_mesh_config_internal(
                 "ServiceEntry {:?}: endpoints are only valid when resolution=static",
                 se.name
             ));
+        }
+        if let Some(selector) = se.workload_selector.as_ref() {
+            if selector.labels.is_empty() {
+                errors.push(format!(
+                    "ServiceEntry {:?}: workload_selector.labels must not be empty",
+                    se.name
+                ));
+            }
+            if se.resolution != Resolution::Static {
+                errors.push(format!(
+                    "ServiceEntry {:?}: workload_selector requires resolution=static",
+                    se.name
+                ));
+            }
+            if !se.endpoints.is_empty() {
+                errors.push(format!(
+                    "ServiceEntry {:?}: workload_selector and endpoints are mutually exclusive",
+                    se.name
+                ));
+            }
+            if let Some(selector_ns) = selector.namespace.as_deref()
+                && selector_ns != se.namespace
+            {
+                errors.push(format!(
+                    "ServiceEntry {:?}: workload_selector.namespace ({selector_ns:?}) must match ServiceEntry namespace ({:?})",
+                    se.name, se.namespace
+                ));
+            }
         }
         // Export visibility is security-relevant (issue #2465): an
         // unsupported or self-conflicting list must reject the config rather

@@ -103,9 +103,9 @@ use crate::config_sources::k8s::{
     K8sObject, K8sTranslateError, K8sTranslation, K8sTranslationOptions, SidecarOutboundPolicy,
     classify_sidecar_outbound_traffic_policy, refused_sidecar, route_local_fault_delay_for_rule,
     service_entry_endpoint_is_network_gateway_only, service_entry_port_protocol_is_udp,
-    service_entry_spec_has_unresolvable_stream_wildcard_host, sidecar_selector_from_istio,
-    translate_k8s_objects_collecting_skips, workload_entry_service_key_from_host,
-    workload_selector_from_istio,
+    service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count,
+    sidecar_selector_from_istio, translate_k8s_objects_collecting_skips,
+    workload_entry_service_key_from_host, workload_selector_from_istio,
 };
 use crate::k8s_controller::metrics::ControllerMetrics;
 use crate::k8s_controller::status::StatusTranslationReuse;
@@ -1851,12 +1851,28 @@ fn service_entry_status(
         .and_then(Value::as_array)
         .map(|v| v.len())
         .unwrap_or(0);
-    let endpoint_count = object
+    let declared_endpoint_count = object
         .spec
         .get("endpoints")
         .and_then(Value::as_array)
         .map(|v| v.len())
         .unwrap_or(0);
+    // When `spec.workloadSelector` is present and translation succeeded, report
+    // the resolved endpoint count selected from matching Pods/WorkloadEntries
+    // rather than raw `spec.endpoints` (which is empty by mutual exclusion).
+    let endpoint_count = result
+        .ok()
+        .and_then(|translation| translation.config.mesh.as_deref())
+        .and_then(|mesh| {
+            mesh.service_entries
+                .iter()
+                .find(|entry| {
+                    entry.namespace == object.metadata.namespace
+                        && entry.name == object.metadata.name
+                })
+                .map(|entry| entry.endpoints.len())
+        })
+        .unwrap_or(declared_endpoint_count);
     let port_count = object
         .spec
         .get("ports")
@@ -1898,7 +1914,10 @@ fn service_entry_status(
     // host on its stream ports) exactly as the UDP lane does. HTTP-family
     // ports are exempt: dispatch replaces the wildcard target with the
     // matching request authority before DNS, SNI, and pool selection.
-    if service_entry_spec_has_unresolvable_stream_wildcard_host(&object.spec) {
+    if service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count(
+        &object.spec,
+        endpoint_count,
+    ) {
         deferred.push(
             "spec.hosts[]: wildcard host on a stream-family port — egress materialization \
              deferred (a stream-family wildcard host is only materializable with \
@@ -1921,17 +1940,6 @@ fn service_entry_status(
         deferred.push(
             "spec.endpoints[] without address (network-gateway endpoints are not \
              materialized)",
-        );
-    }
-
-    // `spec.workloadSelector` is translated onto `ServiceEntry.workload_selector`
-    // but nothing consumes it: Ferrum does not select the entry's endpoints from
-    // the matching Pods/WorkloadEntries (Istio's meaning), so the entry serves
-    // only its declared `endpoints[]` (issue #7243).
-    if object.spec.get("workloadSelector").is_some() {
-        deferred.push(
-            "spec.workloadSelector — endpoint selection from the selected workloads is \
-             not implemented; only the declared endpoints[] are used",
         );
     }
 

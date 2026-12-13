@@ -2757,10 +2757,15 @@ impl MeshSlice {
             .iter()
             .filter(|entry| service_entry_applies_to_workload(entry, effective_namespace))
             .flat_map(|entry| {
+                let mut resolved = entry.clone();
+                crate::modes::mesh::config::resolve_service_entry_workload_selector_from_workloads(
+                    &mut resolved,
+                    &mesh.workloads,
+                );
                 let Some(sidecar) = applicable_sidecar else {
-                    return vec![entry.clone()];
+                    return vec![resolved];
                 };
-                sidecar.narrow_service_entry(entry)
+                sidecar.narrow_service_entry(&resolved)
             })
             .collect();
         // A waypoint (NodeWaypoint or ServiceWaypoint) terminates requests for
@@ -4370,7 +4375,14 @@ fn build_sidecar_egress_scope_snapshot(
                 .service_entries
                 .iter()
                 .filter(|entry| service_entry_applies_to_workload(entry, workload_namespace))
-                .flat_map(|entry| sidecar.narrow_service_entry(entry))
+                .flat_map(|entry| {
+                    let mut resolved = entry.clone();
+                    crate::modes::mesh::config::resolve_service_entry_workload_selector_from_workloads(
+                        &mut resolved,
+                        &mesh.workloads,
+                    );
+                    sidecar.narrow_service_entry(&resolved)
+                })
                 .collect();
             // The operator-facing egress-scope snapshot must report the SAME
             // admitted set the live slice serves, so it runs the one shared

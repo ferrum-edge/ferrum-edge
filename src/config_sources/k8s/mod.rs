@@ -88,7 +88,7 @@ pub(crate) use istio::service_entry_port_protocol_is_udp;
 // `endpoints[]` is skipped by the stream-family materialization branch (HTTP
 // dispatch concretizes the target per request instead), so the status writer
 // reports it as deferred through the SAME predicate rather than re-deriving it.
-pub(crate) use istio::service_entry_spec_has_unresolvable_stream_wildcard_host;
+pub(crate) use istio::service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count;
 // Same contract for address-less `endpoints[]` that name a `network`: skipped by
 // the translator and reported as deferred by the status writer.
 pub(crate) use istio::service_entry_endpoint_is_network_gateway_only;
@@ -2459,6 +2459,14 @@ where
     // GAMMA precedence (issue #7538) needs the complete snapshot: every
     // mesh-bound VirtualService binding and every Service-parent route.
     gateway_api::finalize_gamma_routes(&mut acc);
+
+    // Resolve `ServiceEntry.workloadSelector` unconditionally before
+    // `core::finalize` appends Service/identity-only Pod workloads into
+    // `acc.mesh.workloads`. When pod discovery is enabled this selects from
+    // both ready Pods (`acc.core.pods`) and Istio `WorkloadEntry`s
+    // (`acc.mesh.workloads`); when pod discovery is off it still selects from
+    // `WorkloadEntry`s.
+    core::resolve_service_entry_workload_selectors(&mut acc);
 
     if acc.options.pod_discovery_enabled {
         core::finalize(&mut acc)?;

@@ -1238,6 +1238,89 @@ fn service_entry_accepts_supported_export_to_values() {
 }
 
 #[test]
+fn service_entry_workload_selector_validation_rules() {
+    use ferrum_edge::modes::mesh::config::WorkloadSelector;
+
+    // Valid: STATIC + empty endpoints + non-empty labels + omitted or matching namespace.
+    for selector_ns in [None, Some("default".to_string())] {
+        let mut se = minimal_valid_service_entry();
+        se.resolution = Resolution::Static;
+        se.endpoints.clear();
+        se.workload_selector = Some(WorkloadSelector {
+            labels: HashMap::from([("app".to_string(), "vm".to_string())]),
+            namespace: selector_ns,
+        });
+        let errors = validate_mesh_config(&[], &[], &[], &[], &[se], &[], None);
+        assert!(
+            errors.is_empty(),
+            "expected valid ServiceEntry, got {errors:?}"
+        );
+    }
+
+    // Invalid: empty labels
+    let mut empty_labels = minimal_valid_service_entry();
+    empty_labels.resolution = Resolution::Static;
+    empty_labels.workload_selector = Some(WorkloadSelector {
+        labels: HashMap::new(),
+        namespace: Some("default".to_string()),
+    });
+    let errors = validate_mesh_config(&[], &[], &[], &[], &[empty_labels], &[], None);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("workload_selector.labels")),
+        "{errors:?}"
+    );
+
+    // Invalid: resolution != STATIC
+    let mut non_static = minimal_valid_service_entry();
+    non_static.resolution = Resolution::Dns;
+    non_static.workload_selector = Some(WorkloadSelector {
+        labels: HashMap::from([("app".to_string(), "vm".to_string())]),
+        namespace: None,
+    });
+    let errors = validate_mesh_config(&[], &[], &[], &[], &[non_static], &[], None);
+    assert!(
+        errors.iter().any(|e| e.contains("resolution=static")),
+        "{errors:?}"
+    );
+
+    // Invalid: mutually exclusive with explicit endpoints
+    let mut both = minimal_valid_service_entry();
+    both.resolution = Resolution::Static;
+    both.endpoints = vec![MeshEndpoint {
+        address: "10.0.0.1".to_string(),
+        ports: HashMap::new(),
+        labels: HashMap::new(),
+        network: None,
+    }];
+    both.workload_selector = Some(WorkloadSelector {
+        labels: HashMap::from([("app".to_string(), "vm".to_string())]),
+        namespace: None,
+    });
+    let errors = validate_mesh_config(&[], &[], &[], &[], &[both], &[], None);
+    assert!(
+        errors.iter().any(|e| e.contains("mutually exclusive")),
+        "{errors:?}"
+    );
+
+    // Invalid: cross-namespace selector
+    let mut cross_ns = minimal_valid_service_entry();
+    cross_ns.resolution = Resolution::Static;
+    cross_ns.workload_selector = Some(WorkloadSelector {
+        labels: HashMap::from([("app".to_string(), "vm".to_string())]),
+        namespace: Some("other-ns".to_string()),
+    });
+    let errors = validate_mesh_config(&[], &[], &[], &[], &[cross_ns], &[], None);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("workload_selector.namespace")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn trust_bundle_set_must_have_authorities() {
     let tbs = TrustBundleSet {
         local: TrustBundle {

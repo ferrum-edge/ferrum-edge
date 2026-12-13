@@ -1787,48 +1787,131 @@ fn service_entry_static_wildcard_host_with_endpoints_is_not_deferred() {
     );
 }
 
-/// Issue #7243: `spec.workloadSelector` is carried but not consumed (no
-/// endpoint selection from the selected workloads), so status must report it
-/// as deferred instead of presenting the entry as fully effective.
+/// `ServiceEntry.spec.workloadSelector` now selects endpoints from matching
+/// ready Pods and WorkloadEntries in the same namespace, so a valid
+/// `resolution: STATIC` entry is accepted with NO `spec.workloadSelector`
+/// deferral, reports its resolved endpoint count, and invalid shapes
+/// (`resolution != STATIC`, combined with `endpoints[]`, or empty labels) are
+/// rejected with `FerrumAccepted=False`.
 #[test]
-fn service_entry_workload_selector_is_reported_deferred() {
-    let deferred_for = |spec: Value| -> Vec<String> {
-        let obj = object("networking.istio.io/v1", "ServiceEntry", "selected", spec);
+fn service_entry_workload_selector_is_accepted_and_reports_resolved_endpoints() {
+    let pod = K8sObject {
+        api_version: "v1".to_string(),
+        kind: "Pod".to_string(),
+        metadata: K8sMetadata {
+            name: "vm-pod-1".to_string(),
+            namespace: "default".to_string(),
+            uid: "pod-uid-1".to_string(),
+            generation: Some(1),
+            labels: HashMap::from([("app".to_string(), "vm".to_string())]),
+            annotations: HashMap::new(),
+            creation_timestamp: None,
+            deletion_timestamp: None,
+        },
+        spec: json!({
+            "containers": [{
+                "name": "app",
+                "ports": [{"name": "https", "containerPort": 8443}]
+            }]
+        }),
+        status: json!({
+            "phase": "Running",
+            "podIP": "10.244.0.10",
+            "conditions": [{"type": "Ready", "status": "True"}]
+        }),
+    };
+
+    let selected = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "selected",
+        json!({
+            "hosts": ["*.vm.example.com"],
+            "resolution": "STATIC",
+            "location": "MESH_EXTERNAL",
+            "ports": [{"number": 443, "name": "https", "protocol": "TCP"}],
+            "workloadSelector": {"labels": {"app": "vm"}}
+        }),
+    );
+
+    let updates =
+        plan_istio_status_updates(&[pod, selected], options().with_pod_discovery_enabled(true));
+    let se_update = updates
+        .iter()
+        .find(|u| u.kind == "ServiceEntry" && u.name == "selected")
+        .expect("ServiceEntry status update present");
+    let condition = find_condition(
+        se_update.status["conditions"].as_array().unwrap(),
+        "FerrumAccepted",
+    );
+    assert_eq!(condition["status"].as_str(), Some("True"));
+    let translation = &se_update.ferrum_detail.as_ref().unwrap()["translation"];
+    assert_eq!(translation["endpoints"].as_u64(), Some(1));
+    let deferred: Vec<&str> = translation["deferred_fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !deferred
+            .iter()
+            .any(|field| field.starts_with("spec.workloadSelector")),
+        "spec.workloadSelector must no longer be deferred: {deferred:?}"
+    );
+    assert!(
+        !deferred
+            .iter()
+            .any(|field| field.starts_with("spec.hosts[]")),
+        "wildcard stream host backed by a selected workload endpoint must not be deferred: {deferred:?}"
+    );
+
+    // Invalid shapes must be rejected with FerrumAccepted=False.
+    for (desc, spec) in [
+        (
+            "DNS resolution with workloadSelector",
+            json!({
+                "hosts": ["api.example.com"],
+                "resolution": "DNS",
+                "location": "MESH_EXTERNAL",
+                "ports": [{"number": 443, "name": "https", "protocol": "TLS"}],
+                "workloadSelector": {"labels": {"app": "vm"}}
+            }),
+        ),
+        (
+            "workloadSelector combined with endpoints[]",
+            json!({
+                "hosts": ["api.example.com"],
+                "resolution": "STATIC",
+                "location": "MESH_EXTERNAL",
+                "ports": [{"number": 443, "name": "https", "protocol": "TLS"}],
+                "endpoints": [{"address": "10.0.0.1"}],
+                "workloadSelector": {"labels": {"app": "vm"}}
+            }),
+        ),
+        (
+            "empty workloadSelector.labels",
+            json!({
+                "hosts": ["api.example.com"],
+                "resolution": "STATIC",
+                "location": "MESH_EXTERNAL",
+                "ports": [{"number": 443, "name": "https", "protocol": "TLS"}],
+                "workloadSelector": {"labels": {}}
+            }),
+        ),
+    ] {
+        let obj = object("networking.istio.io/v1", "ServiceEntry", "bad-se", spec);
         let updates = plan_istio_status_updates(&[obj], options());
         let condition = find_condition(
             updates[0].status["conditions"].as_array().unwrap(),
             "FerrumAccepted",
         );
-        assert_eq!(condition["status"].as_str(), Some("True"));
-        updates[0].ferrum_detail.as_ref().unwrap()["translation"]["deferred_fields"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect()
-    };
-    let base = json!({
-        "hosts": ["api.example.com"],
-        "resolution": "DNS",
-        "location": "MESH_EXTERNAL",
-        "ports": [{"number": 443, "name": "https", "protocol": "TLS"}]
-    });
-    let mut selected = base.clone();
-    selected["workloadSelector"] = json!({"labels": {"app": "vm"}});
-
-    assert!(
-        deferred_for(selected)
-            .iter()
-            .any(|field| field.starts_with("spec.workloadSelector")),
-        "a ServiceEntry workloadSelector must be reported deferred"
-    );
-    assert!(
-        !deferred_for(base)
-            .iter()
-            .any(|field| field.starts_with("spec.workloadSelector")),
-        "an entry without workloadSelector must not report it"
-    );
+        assert_eq!(
+            condition["status"].as_str(),
+            Some("False"),
+            "{desc} must be rejected"
+        );
+    }
 }
 
 /// Issue #7390: a mesh-bound VirtualService's `http[]` routes are applied only

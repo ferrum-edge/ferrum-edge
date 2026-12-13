@@ -634,6 +634,118 @@ pub(super) fn finalize(acc: &mut K8sAccumulator) -> Result<(), K8sTranslateError
     Ok(())
 }
 
+/// Resolve every `ServiceEntry` carrying a `workload_selector` into concrete
+/// `endpoints[]` selected from matching ready, non-terminal Kubernetes Pods in
+/// `acc.core.pods` and matching Istio `WorkloadEntry` objects in
+/// `acc.mesh.workloads`, scoped strictly to the `ServiceEntry`'s namespace.
+pub(super) fn resolve_service_entry_workload_selectors(acc: &mut K8sAccumulator) {
+    use crate::modes::mesh::config::{
+        Resolution, build_service_entry_endpoints_for_workload,
+        sort_and_dedup_service_entry_endpoints,
+    };
+
+    if !acc
+        .mesh
+        .service_entries
+        .iter()
+        .any(|se| se.workload_selector.is_some())
+    {
+        return;
+    }
+
+    let mut pod_keys: Vec<PodKey> = acc.core.pods.keys().cloned().collect();
+    pod_keys.sort();
+
+    let mut warnings = Vec::new();
+    for entry in &mut acc.mesh.service_entries {
+        let Some(selector) = entry.workload_selector.take() else {
+            continue;
+        };
+        if entry.resolution != Resolution::Static || selector.labels.is_empty() {
+            continue;
+        }
+        let mut selected = Vec::new();
+        let mut refused_pod_ips = 0usize;
+
+        // 1. Matching ready, non-terminal Kubernetes Pods in the same namespace.
+        for pod_key in &pod_keys {
+            let Some(pod) = acc.core.pods.get(pod_key) else {
+                continue;
+            };
+            if pod.namespace != entry.namespace
+                || !pod.ready
+                || pod.terminal
+                || pod.node_waypoint_proxy
+                || pod.addresses.is_empty()
+            {
+                continue;
+            }
+            if !selector
+                .labels
+                .iter()
+                .all(|(k, v)| pod.labels.get(k) == Some(v))
+            {
+                continue;
+            }
+            let mut valid_addresses = Vec::with_capacity(pod.addresses.len());
+            for addr in &pod.addresses {
+                match attachable_workload_address(&acc.core, pod, addr) {
+                    Ok((_, own_addr)) => valid_addresses.push(own_addr.to_string()),
+                    Err(_) => refused_pod_ips += 1,
+                }
+            }
+            if !valid_addresses.is_empty() {
+                selected.extend(build_service_entry_endpoints_for_workload(
+                    &entry.ports,
+                    &valid_addresses,
+                    &pod.ports,
+                    &pod.labels,
+                    None,
+                ));
+            }
+        }
+
+        // 2. Matching Istio `WorkloadEntry` workloads in the same namespace.
+        for workload in &acc.mesh.workloads {
+            if workload.pod_uid.is_some()
+                || workload.namespace != entry.namespace
+                || workload.weight == Some(0)
+                || workload.addresses.is_empty()
+            {
+                continue;
+            }
+            if !selector
+                .labels
+                .iter()
+                .all(|(k, v)| workload.selector.labels.get(k) == Some(v))
+            {
+                continue;
+            }
+            selected.extend(build_service_entry_endpoints_for_workload(
+                &entry.ports,
+                &workload.addresses,
+                &workload.ports,
+                &workload.selector.labels,
+                workload.network.as_deref(),
+            ));
+        }
+
+        sort_and_dedup_service_entry_endpoints(&mut selected);
+        entry.endpoints = selected;
+
+        if refused_pod_ips > 0 {
+            warnings.push(format!(
+                "ServiceEntry {:?}/{:?} workloadSelector skipped {refused_pod_ips} pod address(es) refused by workload IP ownership/backend checks",
+                entry.namespace, entry.name
+            ));
+        }
+    }
+
+    for warning in warnings {
+        acc.push_warning_once(warning);
+    }
+}
+
 /// True when the Service declares the Kubernetes headless sentinel.
 fn service_spec_is_headless(spec: &Value) -> bool {
     let cluster_ips = spec.get("clusterIPs").and_then(Value::as_array);
