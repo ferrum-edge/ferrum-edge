@@ -24928,26 +24928,27 @@ components:
       type: string
       minLength: 1
       format: uri
-      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\s\x00-\x1f\x7f]+\]|[^/?#:\\\s\x00-\x1f\x7f]+)(?::(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[0-9]{1,4}))?(?:[/?#][^\s\x00-\x1f\x7f]*)?$'
+      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\s\x00-\x1f\x7f-\x9f]+\]|[^/?#:\\\s\x00-\x1f\x7f-\x9f]+)(?::0*(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[0-9]{1,4}))?(?:[/?#][^\s\x00-\x1f\x7f-\x9f]*)?$'
       description: |
-        HTTP or HTTPS URL with a host, optional 0..=65535 port, no
-        `user:pass@` userinfo, and no whitespace or ASCII control characters.
-        Empty strings are rejected. `format: uri` is a Draft 2020-12
-        annotation; this pattern enforces the lexical surface, while the
-        constructor additionally parses the URL to validate full hostname and
-        IPv6 literal syntax.
+        HTTP or HTTPS URL with a host, optional 0..=65535 port (leading zeros
+        permitted), no `user:pass@` userinfo, and no whitespace or C0/C1
+        control characters. Empty strings are rejected. `format: uri` is a
+        Draft 2020-12 annotation; this pattern enforces the lexical surface,
+        while the constructor additionally parses the URL to validate full
+        hostname and IPv6 literal syntax.
 
     ProxyAlertsBaseHttpUrl:
       type: string
       minLength: 1
       format: uri
-      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\x00-\x1f\x7f]+\]|[^/?#:\\\s\x00-\x1f\x7f]+)(?::(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[0-9]{1,4}))?(?:/[^?#\s\x00-\x1f\x7f]*)?$'
+      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\s\x00-\x1f\x7f-\x9f]+\]|[^/?#:\\\s\x00-\x1f\x7f-\x9f]+)(?::0*(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[0-9]{1,4}))?(?:/[^?#\s\x00-\x1f\x7f-\x9f]*)?$'
       description: |
-        HTTP or HTTPS base URL with a host, optional 0..=65535 port, no
-        `user:pass@` userinfo, no whitespace or ASCII control characters, and
-        no query string or fragment. Used by native channels that append API
-        paths (such as Opsgenie `/v2/alerts`). The constructor additionally
-        parses the URL to validate full hostname and IPv6 literal syntax.
+        HTTP or HTTPS base URL with a host, optional 0..=65535 port (leading
+        zeros permitted), no `user:pass@` userinfo, no whitespace or C0/C1
+        control characters, and no query string or fragment. Used by native
+        channels that append API paths (such as Opsgenie `/v2/alerts`). The
+        constructor additionally parses the URL to validate full hostname and
+        IPv6 literal syntax.
 
     ProxyAlertsEnvName:
       type: string
@@ -25240,10 +25241,15 @@ components:
         - not:
             required: [api_url, api_url_env]
         - if:
-            not:
-              anyOf:
-                - required: [api_url]
-                - required: [api_url_env]
+            anyOf:
+              - not:
+                  anyOf:
+                    - required: [api_url]
+                    - required: [api_url_env]
+              - required: [api_url]
+                properties:
+                  api_url:
+                    pattern: '^[hH][tT][tT][pP][sS]?://[eE][vV][eE][nN][tT][sS](?:\.[eE][uU])?\.[pP][aA][gG][eE][rR][dD][uU][tT][yY]\.[cC][oO][mM]\.?(?:[:/?#]|$)'
           then:
             properties:
               routing_key:
@@ -25255,8 +25261,9 @@ components:
         routing_key:
           type: string
           minLength: 1
+          maxLength: 256
           pattern: '^[!-~]+$'
-          description: PagerDuty Events API v2 integration/routing key. Must be a 32-character hexadecimal key for native US/EU endpoints (any printable non-whitespace ASCII token when `api_url` / `api_url_env` is configured). Prefer `routing_key_env` for secrets.
+          description: PagerDuty Events API v2 integration/routing key. Must be a 32-character hexadecimal key whenever the resolved endpoint targets native PagerDuty (`events.pagerduty.com` or `events.eu.pagerduty.com`, whether via `region`, `api_url`, or `api_url_env`); custom relay endpoints accept any printable non-whitespace ASCII token up to 256 characters. Prefer `routing_key_env` for secrets.
         routing_key_env:
           $ref: "#/components/schemas/ProxyAlertsEnvName"
           description: Environment variable containing the PagerDuty Events API v2 routing key.

@@ -22,7 +22,7 @@ use super::super::outcome::{DeliveryAttempt, FailureClass};
 use super::{
     EnvVarLookup, dispatch_json_request_classified, hash_correlation_key,
     normalize_correlation_key, redacted_endpoint_url, resolve_exclusive_string_with_lookup,
-    take_optional_nonempty_string, truncate_chars, validate_notification_url,
+    take_optional_nonempty_string, truncate_chars, validate_native_api_url,
 };
 
 pub const OPSGENIE_US_API_URL: &str = "https://api.opsgenie.com";
@@ -143,7 +143,7 @@ impl OpsgenieChannel {
             env_lookup,
         )? {
             Some(custom) => {
-                validate_notification_url(&custom, name, "opsgenie", "api_url")?;
+                validate_native_api_url(&custom, name, "opsgenie", "api_url")?;
                 let parsed = Url::parse(&custom).map_err(|_| {
                     format!("channel {name:?} (opsgenie): invalid `api_url`: invalid URL")
                 })?;

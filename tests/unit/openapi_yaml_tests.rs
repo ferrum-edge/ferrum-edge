@@ -12955,10 +12955,20 @@ fn proxy_alerts_schema_matches_constructor_admission() {
     retry_inversion["delivery_retry_base_ms"] = json!(2000);
     retry_inversion["delivery_retry_max_ms"] = json!(100);
 
-    let cases: [(&str, serde_json::Value, bool, bool); 46] = [
+    let cases: [(&str, serde_json::Value, bool, bool); 54] = [
         (
             "minimal webhook",
             proxy_alerts_channel_config(webhook.clone()),
+            true,
+            true,
+        ),
+        (
+            "webhook leading zero port preserved",
+            proxy_alerts_channel_config(json!({
+                "type": "webhook",
+                "url": "https://relay.example.com:000443/hooks",
+                "body_template": "{}"
+            })),
             true,
             true,
         ),
@@ -13039,6 +13049,56 @@ fn proxy_alerts_schema_matches_constructor_admission() {
             })),
             true,
             true,
+        ),
+        (
+            "pagerduty explicit native api_url enforces 32-hex key",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "short-key",
+                "api_url": "https://events.pagerduty.com/v2/enqueue"
+            })),
+            false,
+            false,
+        ),
+        (
+            "pagerduty explicit eu native api_url enforces 32-hex key",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "short-key",
+                "api_url": "https://events.eu.pagerduty.com./v2/enqueue"
+            })),
+            false,
+            false,
+        ),
+        (
+            "pagerduty overlong custom routing_key rejected",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "a".repeat(257),
+                "api_url": "https://relay.example.com/v2/enqueue"
+            })),
+            false,
+            false,
+        ),
+        (
+            "pagerduty leading zero port accepted",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "relay-key",
+                "api_url": "https://relay.example.com:00443/v2/enqueue"
+            })),
+            true,
+            true,
+        ),
+        (
+            "pagerduty api_url rejects C1 control char in path",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "relay-key",
+                "api_url": "https://relay.example.com/v2/\u{009f}enqueue"
+            })),
+            false,
+            false,
         ),
         (
             "pagerduty native endpoint rejects short routing_key",
@@ -13188,6 +13248,26 @@ fn proxy_alerts_schema_matches_constructor_admission() {
                 "type": "opsgenie",
                 "api_key": "og-api-key-123",
                 "api_url": "https://relay.example.com/\u{0007}og"
+            })),
+            false,
+            false,
+        ),
+        (
+            "opsgenie api_url rejects C1 control char in base path",
+            proxy_alerts_channel_config(json!({
+                "type": "opsgenie",
+                "api_key": "og-api-key-123",
+                "api_url": "https://relay.example.com/\u{009f}og"
+            })),
+            false,
+            false,
+        ),
+        (
+            "opsgenie api_url rejects whitespace inside bracketed IPv6 authority",
+            proxy_alerts_channel_config(json!({
+                "type": "opsgenie",
+                "api_key": "og-api-key-123",
+                "api_url": "https://[::1 ]:8443"
             })),
             false,
             false,

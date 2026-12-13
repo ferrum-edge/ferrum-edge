@@ -168,6 +168,27 @@ fn pagerduty_parse_regions_overrides_env_lookup_and_debug_redaction() {
         .is_err()
     );
 
+    // Native endpoint via api_url_env also requires 32-hex format
+    let native_url_bad_key_env = |k: &str| match k {
+        "FERRUM_PLUGIN_SECRET_PD_KEY" => Ok("short-key".to_string()),
+        "FERRUM_PLUGIN_SECRET_PD_URL" => {
+            Ok("https://events.eu.pagerduty.com/v2/enqueue".to_string())
+        }
+        _ => Err(std::env::VarError::NotPresent),
+    };
+    assert!(
+        PagerDutyChannel::new_with_env_lookup(
+            "pd_native_env_url",
+            &json!({
+                "type": "pagerduty",
+                "routing_key_env": "FERRUM_PLUGIN_SECRET_PD_KEY",
+                "api_url_env": "FERRUM_PLUGIN_SECRET_PD_URL"
+            }),
+            &native_url_bad_key_env,
+        )
+        .is_err()
+    );
+
     let good_native_env = |k: &str| match k {
         "FERRUM_PLUGIN_SECRET_PD_KEY" => Ok(VALID_PD_KEY.to_string()),
         _ => Err(std::env::VarError::NotPresent),
@@ -305,6 +326,46 @@ fn pagerduty_rejects_invalid_configs_and_disallowed_env_names() {
                 "type": "pagerduty",
                 "routing_key": VALID_PD_KEY,
                 "api_url": "https://relay.example.com:65536/v2/enqueue"
+            }),
+        ),
+        (
+            "multibyte unicode across scheme byte boundaries 7 and 8",
+            json!({
+                "type": "pagerduty",
+                "routing_key": VALID_PD_KEY,
+                "api_url": "éééé"
+            }),
+        ),
+        (
+            "4-byte emoji across scheme byte boundary 7",
+            json!({
+                "type": "pagerduty",
+                "routing_key": VALID_PD_KEY,
+                "api_url": "🔥🔥🔥"
+            }),
+        ),
+        (
+            "overlong custom routing_key (>256 chars)",
+            json!({
+                "type": "pagerduty",
+                "routing_key": "a".repeat(257),
+                "api_url": "https://relay.example.com/v2/enqueue"
+            }),
+        ),
+        (
+            "explicit native US api_url with short key",
+            json!({
+                "type": "pagerduty",
+                "routing_key": "short-key",
+                "api_url": "https://events.pagerduty.com/v2/enqueue"
+            }),
+        ),
+        (
+            "C1 control char in api_url",
+            json!({
+                "type": "pagerduty",
+                "routing_key": VALID_PD_KEY,
+                "api_url": "https://relay.example.com/v2/\u{009f}enqueue"
             }),
         ),
         (
@@ -563,6 +624,30 @@ fn opsgenie_rejects_invalid_configs_and_header_injection() {
                 "type": "opsgenie",
                 "api_key": "secret",
                 "api_url": "https://relay.example.com/og#frag"
+            }),
+        ),
+        (
+            "multibyte unicode api_url does not panic",
+            json!({
+                "type": "opsgenie",
+                "api_key": "secret",
+                "api_url": "éééé"
+            }),
+        ),
+        (
+            "whitespace inside bracketed ipv6 api_url",
+            json!({
+                "type": "opsgenie",
+                "api_key": "secret",
+                "api_url": "https://[::1 ]:8443"
+            }),
+        ),
+        (
+            "C1 control char in api_url",
+            json!({
+                "type": "opsgenie",
+                "api_key": "secret",
+                "api_url": "https://relay.example.com/\u{009f}og"
             }),
         ),
         (

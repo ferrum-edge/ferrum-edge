@@ -12,6 +12,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use url::Url;
 
 use crate::plugins::utils::http_client::PluginHttpClient;
 
@@ -20,7 +21,7 @@ use super::super::outcome::{DeliveryAttempt, FailureClass};
 use super::{
     EnvVarLookup, dispatch_json_request_classified, normalize_correlation_key,
     redacted_endpoint_url, resolve_exclusive_string_with_lookup, take_optional_nonempty_string,
-    truncate_chars, truncate_json_string_to_bytes, validate_notification_url,
+    truncate_chars, truncate_json_string_to_bytes, validate_native_api_url,
 };
 
 pub const PAGERDUTY_US_EVENTS_URL: &str = "https://events.pagerduty.com/v2/enqueue";
@@ -32,6 +33,9 @@ const PAGERDUTY_SUMMARY_MAX_CHARS: usize = 1024;
 const PAGERDUTY_DEDUP_KEY_MAX_CHARS: usize = 255;
 /// PagerDuty Events API v2 integration/routing key length for native endpoints.
 const PAGERDUTY_NATIVE_ROUTING_KEY_LEN: usize = 32;
+/// Maximum routing key length accepted even for custom relay endpoints so a
+/// configured key can never blow past PagerDuty's payload ceiling.
+const PAGERDUTY_MAX_ROUTING_KEY_LEN: usize = 256;
 /// Conservative ceiling on optional metadata strings (`source`, `component`,
 /// `group`, `class`) so a single field cannot starve `custom_details`.
 const PAGERDUTY_METADATA_MAX_CHARS: usize = 512;
@@ -122,7 +126,7 @@ impl PagerDutyChannel {
             None => PAGERDUTY_US_EVENTS_URL,
         };
 
-        let (endpoint_url, uses_custom_api_url) = match resolve_exclusive_string_with_lookup(
+        let endpoint_url = match resolve_exclusive_string_with_lookup(
             value,
             "api_url",
             "api_url_env",
@@ -130,23 +134,28 @@ impl PagerDutyChannel {
             env_lookup,
         )? {
             Some(custom) => {
-                validate_notification_url(&custom, name, "pagerduty", "api_url")?;
-                (custom, true)
+                validate_native_api_url(&custom, name, "pagerduty", "api_url")?;
+                custom
             }
-            None => (region_url.to_string(), false),
+            None => region_url.to_string(),
         };
 
+        if routing_key.len() > PAGERDUTY_MAX_ROUTING_KEY_LEN {
+            return Err(format!(
+                "channel {name:?} (pagerduty): `routing_key` must be at most {PAGERDUTY_MAX_ROUTING_KEY_LEN} characters"
+            ));
+        }
         if !routing_key.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
             return Err(format!(
                 "channel {name:?} (pagerduty): `routing_key` must contain only printable ASCII characters without whitespace or control characters"
             ));
         }
-        if !uses_custom_api_url
+        if is_native_pagerduty_endpoint(&endpoint_url)
             && (routing_key.len() != PAGERDUTY_NATIVE_ROUTING_KEY_LEN
                 || !routing_key.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             return Err(format!(
-                "channel {name:?} (pagerduty): `routing_key` must be a 32-character hexadecimal PagerDuty Events API v2 integration key unless `api_url` / `api_url_env` is set"
+                "channel {name:?} (pagerduty): `routing_key` must be a 32-character hexadecimal PagerDuty Events API v2 integration key for native PagerDuty endpoints"
             ));
         }
 
@@ -193,11 +202,12 @@ impl PagerDutyChannel {
                     self.name
                 ));
             };
-            return Ok(json!({
+            let resolve_payload = json!({
                 "routing_key": self.routing_key.as_ref(),
                 "event_action": "resolve",
                 "dedup_key": dedup_key,
-            }));
+            });
+            return self.enforce_payload_budget(resolve_payload);
         }
 
         let summary_raw = if !n.title.is_empty() {
@@ -264,16 +274,35 @@ impl PagerDutyChannel {
             payload_obj.insert("custom_details".to_string(), Value::Object(custom_details));
         }
 
-        // Final backstop: guarantee serialized payload <= PAGERDUTY_MAX_PAYLOAD_BYTES
-        // while preserving required fields and correlation keys.
-        if serde_json::to_vec(&Value::Object(envelope.clone()))
+        // Final backstop: drop optional `custom_details` if needed, then verify
+        // that even the required envelope fits within PagerDuty's ceiling.
+        let mut final_payload = Value::Object(envelope);
+        if serde_json::to_vec(&final_payload)
             .is_ok_and(|bytes| bytes.len() > PAGERDUTY_MAX_PAYLOAD_BYTES)
-            && let Some(Value::Object(payload_obj)) = envelope.get_mut("payload")
+            && let Some(Value::Object(payload_obj)) = final_payload.get_mut("payload")
         {
             payload_obj.remove("custom_details");
         }
 
-        Ok(Value::Object(envelope))
+        self.enforce_payload_budget(final_payload)
+    }
+
+    fn enforce_payload_budget(&self, payload: Value) -> Result<Value, String> {
+        let serialized_len = serde_json::to_vec(&payload)
+            .map_err(|_| {
+                format!(
+                    "pagerduty channel {:?}: failed to serialize Events API v2 payload",
+                    self.name
+                )
+            })?
+            .len();
+        if serialized_len > PAGERDUTY_MAX_PAYLOAD_BYTES {
+            return Err(format!(
+                "pagerduty channel {:?}: serialized Events API v2 payload ({serialized_len} bytes) exceeds {PAGERDUTY_MAX_PAYLOAD_BYTES}-byte limit",
+                self.name
+            ));
+        }
+        Ok(payload)
     }
 
     pub async fn dispatch_classified(
@@ -306,6 +335,21 @@ impl PagerDutyChannel {
             DeliveryAttempt::Failed { message, .. } => Err(message),
         }
     }
+}
+
+/// Return true when `raw_url` targets one of PagerDuty's official US/EU Events
+/// API v2 hosts (normalized via `Url::parse`, stripping any trailing DNS root
+/// dot).
+fn is_native_pagerduty_endpoint(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.');
+    host.eq_ignore_ascii_case("events.pagerduty.com")
+        || host.eq_ignore_ascii_case("events.eu.pagerduty.com")
 }
 
 /// Build PagerDuty `payload.custom_details` within `max_bytes` of serialized JSON.

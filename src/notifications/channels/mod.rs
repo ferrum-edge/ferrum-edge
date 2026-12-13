@@ -517,18 +517,55 @@ pub(super) fn validate_notification_url(
     kind: &str,
     field: &str,
 ) -> Result<(), String> {
+    let parsed = Url::parse(url)
+        .map_err(|_| format!("channel {channel:?} ({kind}): invalid `{field}`: invalid URL"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        s => {
+            return Err(format!(
+                "channel {channel:?} ({kind}): `{field}` must use http:// or https:// (got {s:?})"
+            ));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err(format!(
+            "channel {channel:?} ({kind}): `{field}` must include a hostname"
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "channel {channel:?} ({kind}): `{field}` must not include username or password credentials"
+        ));
+    }
+    Ok(())
+}
+
+/// Strict lexical + parser HTTP(S) URL validation for native channel `api_url`
+/// overrides (PagerDuty, Opsgenie), matching `ProxyAlertsHttpUrl` and
+/// `ProxyAlertsBaseHttpUrl` in `openapi.yaml` without changing acceptance rules
+/// for legacy Slack/Teams/Discord/Webhook channels.
+pub(super) fn validate_native_api_url(
+    url: &str,
+    channel: &str,
+    kind: &str,
+    field: &str,
+) -> Result<(), String> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(format!(
             "channel {channel:?} ({kind}): invalid `{field}`: URL must not contain whitespace or control characters"
         ));
     }
-    let after_scheme = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+    let after_scheme = if url
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
         &url[7..]
-    } else if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+    } else if url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         &url[8..]
     } else {
-        // Provide a scheme-specific error when a different scheme is parsed
-        // (e.g. `ftp://...`), otherwise reject malformed scheme syntax.
         if let Ok(parsed) = Url::parse(url)
             && !matches!(parsed.scheme(), "http" | "https")
         {
@@ -578,7 +615,6 @@ pub(super) fn validate_notification_url(
     };
     if let Some(port) = port_part
         && (port.is_empty()
-            || port.len() > 5
             || !port.bytes().all(|b| b.is_ascii_digit())
             || port.parse::<u16>().is_err())
     {
@@ -586,27 +622,7 @@ pub(super) fn validate_notification_url(
             "channel {channel:?} ({kind}): invalid `{field}`: invalid port"
         ));
     }
-    let parsed = Url::parse(url)
-        .map_err(|_| format!("channel {channel:?} ({kind}): invalid `{field}`: invalid URL"))?;
-    match parsed.scheme() {
-        "http" | "https" => {}
-        s => {
-            return Err(format!(
-                "channel {channel:?} ({kind}): `{field}` must use http:// or https:// (got {s:?})"
-            ));
-        }
-    }
-    if parsed.host_str().is_none() {
-        return Err(format!(
-            "channel {channel:?} ({kind}): `{field}` must include a hostname"
-        ));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(format!(
-            "channel {channel:?} ({kind}): `{field}` must not include username or password credentials"
-        ));
-    }
-    Ok(())
+    validate_notification_url(url, channel, kind, field)
 }
 
 /// Redact a webhook endpoint for logs/errors. Incoming webhook credentials
