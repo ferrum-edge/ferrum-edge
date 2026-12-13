@@ -816,3 +816,45 @@ fn batch_pre_persist_lease_loss_is_the_documented_retryable_shape() {
         BatchProvisionDecision::Retry { .. }
     ));
 }
+
+/// Issue #4116: prevent nested 30+ minute fat-LTO release rebuilds inside
+/// `cargo test` and protect `ubuntu-26.04` runners from compile-time OOM
+/// (`exit code 143` / runner shutdown signal).
+#[test]
+fn scaling_workflow_and_harnesses_avoid_nested_release_rebuilds_and_runner_oom() {
+    assert!(
+        WORKFLOW.contains("sudo fallocate -l 12G /mnt/ferrum-swapfile")
+            && WORKFLOW.contains("sudo swapon /mnt/ferrum-swapfile"),
+        "scaling-regression.yml must provision the 12 GiB /mnt/ferrum-swapfile swap step"
+    );
+    let precompile_pos = WORKFLOW
+        .find("cargo test --test functional_tests --no-run")
+        .expect("scaling-regression.yml must precompile functional_tests");
+    let first_docker_pos = WORKFLOW
+        .find("docker run ")
+        .expect("scaling-regression.yml starts Docker DB containers");
+    assert!(
+        precompile_pos < first_docker_pos,
+        "functional_tests precompile must run before Docker DB containers start"
+    );
+    assert!(
+        WORKFLOW.contains("FERRUM_SKIP_GATEWAY_BUILD: \"1\""),
+        "scaling-regression.yml must skip nested gateway builds after prebuilding target/release/ferrum-edge"
+    );
+    for (name, source) in [("scale", SCALE), ("load", LOAD)] {
+        assert!(
+            source.contains("ensure_release_gateway_built("),
+            "{name} harness must call the shared ensure_release_gateway_built() helper"
+        );
+        assert!(
+            !source.contains("Command::new(\"cargo\")"),
+            "{name} harness must not spawn raw cargo builds that inherit cargo-test env vars"
+        );
+    }
+    assert!(
+        VERIFIER.contains("/mnt/ferrum-swapfile")
+            && VERIFIER.contains("FERRUM_SKIP_GATEWAY_BUILD")
+            && VERIFIER.contains("ensure_release_gateway_built("),
+        "verifier must pin swap headroom, FERRUM_SKIP_GATEWAY_BUILD, and ensure_release_gateway_built"
+    );
+}

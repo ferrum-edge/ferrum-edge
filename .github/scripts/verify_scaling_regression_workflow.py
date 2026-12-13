@@ -174,6 +174,29 @@ def validate_workflow_text(text: str, failures: list[str]) -> None:
         "matrix job must not receive actions: write",
         failures,
     )
+    require(
+        "sudo fallocate -l 12G /mnt/ferrum-swapfile" in matrix
+        and "sudo swapon /mnt/ferrum-swapfile" in matrix,
+        "matrix job must provision the 12 GiB /mnt/ferrum-swapfile swap step (issue #4116)",
+        failures,
+    )
+    require(
+        "cargo test --test functional_tests --no-run" in matrix,
+        "matrix job must precompile functional_tests before running the suite",
+        failures,
+    )
+    if "docker run " in matrix and "cargo test --test functional_tests --no-run" in matrix:
+        require(
+            matrix.index("cargo test --test functional_tests --no-run")
+            < matrix.index("docker run "),
+            "matrix job must precompile functional_tests before starting Docker DB containers",
+            failures,
+        )
+    require(
+        'FERRUM_SKIP_GATEWAY_BUILD: "1"' in matrix,
+        "matrix job must set FERRUM_SKIP_GATEWAY_BUILD: \"1\" so the test skips nested cargo builds",
+        failures,
+    )
     require("issues: write" in signal, "signal job must request issues: write", failures)
     require("actions: read" in signal, "signal job must request actions: read", failures)
     require("contents: write" not in signal, "signal job must not request contents: write", failures)
@@ -407,6 +430,16 @@ def validate_harness_text(name: str, text: str, failures: list[str]) -> None:
         f"{name} must not call POST /batch outside the shared helper",
         failures,
     )
+    require(
+        "ensure_release_gateway_built(" in text,
+        f"{name} must use the shared ensure_release_gateway_built() helper (issue #4116)",
+        failures,
+    )
+    require(
+        'Command::new("cargo")' not in text,
+        f"{name} must not spawn raw cargo builds that inherit cargo-test env vars",
+        failures,
+    )
 
 
 def validate_load_consumer_separation(text: str, failures: list[str]) -> None:
@@ -481,6 +514,18 @@ jobs:
     steps:
       - name: Verify workflow contract (static)
         run: python3 -I .github/scripts/verify_scaling_regression_workflow.py --self-test
+      - name: Extend runner swap for release and functional-test compiles
+        run: |
+          sudo fallocate -l 12G /mnt/ferrum-swapfile
+          sudo swapon /mnt/ferrum-swapfile
+      - name: Precompile functional test binary
+        run: cargo test --test functional_tests --no-run
+      - name: Start DB
+        run: docker run -d mongo:9
+      - name: Run scheduled scaling regression
+        env:
+          FERRUM_SKIP_GATEWAY_BUILD: "1"
+        run: cargo test --test functional_tests -- --ignored
   scaling-gate-signal:
     if: always()
     concurrency:
@@ -524,6 +569,39 @@ jobs:
     )
     if not any("queue: max" in item for item in missing_queue_failures):
         failures.append("self-test expected missing publisher queue: max to fail")
+
+    missing_swap_failures: list[str] = []
+    validate_workflow_text(
+        good_workflow.replace("          sudo swapon /mnt/ferrum-swapfile\n", ""),
+        missing_swap_failures,
+    )
+    if not any("ferrum-swapfile" in item for item in missing_swap_failures):
+        failures.append("self-test expected missing swap step to fail")
+
+    missing_skip_build_failures: list[str] = []
+    validate_workflow_text(
+        good_workflow.replace('          FERRUM_SKIP_GATEWAY_BUILD: "1"\n', ""),
+        missing_skip_build_failures,
+    )
+    if not any("FERRUM_SKIP_GATEWAY_BUILD" in item for item in missing_skip_build_failures):
+        failures.append("self-test expected missing FERRUM_SKIP_GATEWAY_BUILD to fail")
+
+    reordered_compile_failures: list[str] = []
+    validate_workflow_text(
+        good_workflow.replace(
+            "      - name: Precompile functional test binary\n"
+            "        run: cargo test --test functional_tests --no-run\n"
+            "      - name: Start DB\n"
+            "        run: docker run -d mongo:9\n",
+            "      - name: Start DB\n"
+            "        run: docker run -d mongo:9\n"
+            "      - name: Precompile functional test binary\n"
+            "        run: cargo test --test functional_tests --no-run\n",
+        ),
+        reordered_compile_failures,
+    )
+    if not any("before starting Docker DB containers" in item for item in reordered_compile_failures):
+        failures.append("self-test expected precompile after Docker DB start to fail")
 
     good_freshness = """
 name: Scheduled Scaling Gate Freshness

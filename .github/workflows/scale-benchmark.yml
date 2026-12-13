@@ -57,6 +57,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Extend runner swap for release and functional-test compiles
+        run: |
+          set -euo pipefail
+          # Same hosted-runner memory mitigation as scaling-regression.yml and
+          # ci.yml (issue #4116): keep fat-LTO release and functional_tests
+          # compiles from hitting runner shutdown / exit 143 on ubuntu-26.04.
+          sudo fallocate -l 12G /mnt/ferrum-swapfile
+          sudo chmod 600 /mnt/ferrum-swapfile
+          sudo mkswap /mnt/ferrum-swapfile
+          sudo swapon /mnt/ferrum-swapfile
+          free -h
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
@@ -116,14 +128,20 @@ jobs:
           echo "  HEALTH CHECK COMPLETE"
           echo "=========================================="
 
-      # Pre-build the gateway binary so the test harness's internal
-      # `cargo build --release` is a fast no-op.
+      # Prebuild both the release gateway binary and the functional test
+      # harness before starting Docker DB containers; FERRUM_SKIP_GATEWAY_BUILD=1
+      # below skips any nested cargo build inside the test (issue #4116).
       - name: Build gateway binary
         run: cargo build --release --bin ferrum-edge
+
+      - name: Precompile functional test binary
+        run: cargo test --test functional_tests --no-run
 
       - name: Run scale benchmark (SQLite)
         if: inputs.db_type == 'sqlite'
         timeout-minutes: 90
+        env:
+          FERRUM_SKIP_GATEWAY_BUILD: "1"
         run: |
           cargo test --test functional_tests \
             test_scale_perf_30k_proxies \
@@ -157,6 +175,8 @@ jobs:
       - name: Run scale benchmark (PostgreSQL)
         if: inputs.db_type == 'postgres'
         timeout-minutes: 90
+        env:
+          FERRUM_SKIP_GATEWAY_BUILD: "1"
         run: |
           cargo test --test functional_tests \
             test_scale_perf_30k_proxies_postgres \
@@ -217,6 +237,8 @@ jobs:
       - name: Run scale benchmark (MongoDB)
         if: inputs.db_type == 'mongodb'
         timeout-minutes: 90
+        env:
+          FERRUM_SKIP_GATEWAY_BUILD: "1"
         run: |
           cargo test --test functional_tests \
             test_scale_perf_30k_proxies_mongodb \
