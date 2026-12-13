@@ -1895,22 +1895,45 @@ pub(super) fn refuse_incompatible_same_port_listeners(acc: &mut K8sAccumulator) 
                     }
                 }
             } else {
-                let credentials_for = |namespace: &str| {
-                    plan.serving_by_namespace_port
-                        .get(&(namespace.to_string(), port))
-                };
+                // Build credential sets incrementally by precedence tier so a
+                // lower-precedence ListenerSet adding a distinct certificate in
+                // one namespace can never retroactively taint higher-precedence
+                // compatible Gateways and withdraw them (GEP-1713).
+                let listener_certs_by_key: BTreeMap<
+                    &GatewayApiListenerKey,
+                    BTreeSet<(String, String)>,
+                > = acc
+                    .gateway_api_frontend_tls_listeners
+                    .iter()
+                    .filter(|listener| plan.admitted_listeners.contains(&listener.key))
+                    .map(|listener| {
+                        (
+                            &listener.key,
+                            listener.certificates.iter().cloned().collect(),
+                        )
+                    })
+                    .collect();
                 let first_tier = claims
                     .effective_tls
                     .iter()
                     .map(|(key, _)| precedence(key))
                     .min()
                     .unwrap_or(0);
-                let first_tier_credentials: BTreeSet<Option<&BTreeSet<(String, String)>>> = claims
-                    .effective_tls
-                    .iter()
-                    .filter(|(key, _)| precedence(key) == first_tier)
-                    .map(|(_, namespace)| credentials_for(namespace.as_str()))
-                    .collect();
+                let mut first_tier_by_namespace: BTreeMap<&str, BTreeSet<(String, String)>> =
+                    BTreeMap::new();
+                for (key, namespace) in &claims.effective_tls {
+                    if precedence(key) != first_tier {
+                        continue;
+                    }
+                    if let Some(certs) = listener_certs_by_key.get(key) {
+                        first_tier_by_namespace
+                            .entry(namespace.as_str())
+                            .or_default()
+                            .extend(certs.iter().cloned());
+                    }
+                }
+                let first_tier_credentials: BTreeSet<&BTreeSet<(String, String)>> =
+                    first_tier_by_namespace.values().collect();
                 if first_tier_credentials.len() == 1
                     && let Some(winner) = first_tier_credentials.into_iter().next()
                 {
@@ -1919,11 +1942,37 @@ pub(super) fn refuse_incompatible_same_port_listeners(acc: &mut K8sAccumulator) 
                          different effective TLS credential set, so this claim is refused \
                          (Conflicted)."
                     );
-                    warnings.push(message.clone());
-                    for (key, namespace) in &claims.effective_tls {
-                        if credentials_for(namespace.as_str()) != winner {
+                    let mut refused_any = false;
+                    // Walk later tiers in ascending precedence order: only a
+                    // lower-precedence claim introducing credentials outside the
+                    // winning first-tier set is refused, keeping compatible
+                    // higher-precedence Gateways intact.
+                    let mut later_claims: Vec<(&GatewayApiListenerKey, &str, u64)> = claims
+                        .effective_tls
+                        .iter()
+                        .filter_map(|(key, ns)| {
+                            let tier = precedence(key);
+                            (tier > first_tier).then_some((key, ns.as_str(), tier))
+                        })
+                        .collect();
+                    later_claims.sort_by_key(|(_, _, tier)| *tier);
+                    for (key, namespace, _) in later_claims {
+                        let certs_compatible =
+                            listener_certs_by_key.get(key).is_some_and(|certs| {
+                                !certs.is_empty()
+                                    && if first_tier_by_namespace.contains_key(namespace) {
+                                        certs.is_subset(winner)
+                                    } else {
+                                        certs == winner
+                                    }
+                            });
+                        if !certs_compatible {
                             refuse(key, "HostnameConflict", message.as_str());
+                            refused_any = true;
                         }
+                    }
+                    if refused_any {
+                        warnings.push(message);
                     }
                 } else {
                     let message = format!(
@@ -2219,6 +2268,40 @@ pub(crate) fn finalize_frontend_tls_certificates(acc: &mut K8sAccumulator) {
     acc.config.frontend_tls_certificate_sources = sources;
 }
 
+/// Parsed Gateway API `spec.listeners[].tls.mode` value.
+///
+/// Centralized and shared across Gateway translation, ListenerSet validation,
+/// and controller status so omitted, valid, and malformed/non-string modes are
+/// classified identically everywhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TlsListenerMode {
+    Terminate,
+    Passthrough,
+    Unsupported,
+}
+
+pub(crate) fn parse_tls_listener_mode(listener: &Value) -> TlsListenerMode {
+    let Some(tls) = listener.get("tls") else {
+        return TlsListenerMode::Terminate;
+    };
+    let Some(mode_val) = tls.get("mode") else {
+        return TlsListenerMode::Terminate;
+    };
+    if mode_val.is_null() {
+        return TlsListenerMode::Terminate;
+    }
+    let Some(mode) = mode_val.as_str() else {
+        return TlsListenerMode::Unsupported;
+    };
+    if mode.eq_ignore_ascii_case("Terminate") {
+        TlsListenerMode::Terminate
+    } else if mode.eq_ignore_ascii_case("Passthrough") {
+        TlsListenerMode::Passthrough
+    } else {
+        TlsListenerMode::Unsupported
+    }
+}
+
 fn listener_is_terminating_tls(listener: &Value) -> bool {
     let Some(protocol) = string_field(listener, "protocol") else {
         return false;
@@ -2229,12 +2312,7 @@ fn listener_is_terminating_tls(listener: &Value) -> bool {
     {
         return false;
     }
-    let Some(tls) = listener.get("tls") else {
-        return true;
-    };
-    string_field(tls, "mode")
-        .unwrap_or("Terminate")
-        .eq_ignore_ascii_case("Terminate")
+    parse_tls_listener_mode(listener) == TlsListenerMode::Terminate
 }
 
 fn listener_is_tls_protocol(listener: &Value) -> bool {
@@ -2244,20 +2322,14 @@ fn listener_is_tls_protocol(listener: &Value) -> bool {
 /// Ferrum supports both Gateway API `protocol: TLS` modes: `Passthrough`
 /// (encrypted SNI passthrough) and `Terminate` (the Gateway API default when
 /// `tls.mode` is omitted: SNI-matched frontend TLS termination forwarding
-/// decrypted TCP to the backend). Any other `tls.mode` value is rejected.
+/// decrypted TCP to the backend). Any other `tls.mode` value (including empty
+/// or non-string values) is rejected.
 pub(crate) fn listener_protocol_mode_is_supported(listener: &Value) -> bool {
-    if !listener_is_tls_protocol(listener) {
-        return true;
-    }
-    match listener
-        .get("tls")
-        .and_then(|tls| string_field(tls, "mode"))
-    {
-        None => true,
-        Some(mode) => {
-            mode.eq_ignore_ascii_case("Passthrough") || mode.eq_ignore_ascii_case("Terminate")
-        }
-    }
+    !listener_is_tls_protocol(listener)
+        || matches!(
+            parse_tls_listener_mode(listener),
+            TlsListenerMode::Terminate | TlsListenerMode::Passthrough
+        )
 }
 
 pub(crate) fn listener_requires_frontend_tls(listener: &Value) -> bool {
@@ -4588,13 +4660,36 @@ fn route_allowed_parent_ref_keys_for_namespace(
             if !parent_ref_is_attachable_parent(parent) {
                 return None;
             }
-            let namespace = string_field(parent, "namespace").unwrap_or(&object.metadata.namespace);
-            if namespace_filter.is_some_and(|filter| namespace != filter) {
+            if route_parent_ref_disallow_error(acc, object, parent).is_some() {
                 return None;
             }
-            route_parent_ref_disallow_error(acc, object, parent)
-                .is_none()
-                .then(|| route_parent_ref_key_for_parent(object, parent))
+            let namespace = string_field(parent, "namespace").unwrap_or(&object.metadata.namespace);
+            if let Some(filter) = namespace_filter {
+                let mut saw_matching_listener = false;
+                let mut matched_serving_namespace = false;
+                for (key, policy) in &acc.gateway_api_listener_policies {
+                    if listener_key_matches_parent_ref(key, namespace, parent)
+                        && parent_ref_matches_listener_policy(parent, key, policy)
+                    {
+                        saw_matching_listener = true;
+                        if route_effective_serving_namespace(object, key, policy, namespace)
+                            == filter
+                        {
+                            matched_serving_namespace = true;
+                            break;
+                        }
+                    }
+                }
+                let namespace_matches = if saw_matching_listener {
+                    matched_serving_namespace
+                } else {
+                    namespace == filter
+                };
+                if !namespace_matches {
+                    return None;
+                }
+            }
+            Some(route_parent_ref_key_for_parent(object, parent))
         })
         .collect();
     refs.sort();
@@ -4721,6 +4816,30 @@ fn route_parent_ref_key_for_parent(object: &K8sObject, parent_ref: &Value) -> St
     format!("{group}/{kind}/{namespace}/{name}/{section}/{port}")
 }
 
+/// Effective namespace where a route's materialized proxy/upstream must live
+/// so they ride alongside the listener's serving TLS certificate set on CP
+/// namespace filtering.
+///
+/// For a terminating `TLSRoute` attached to a cross-namespace `ListenerSet`,
+/// the certificate is published in the parent Gateway's serving namespace
+/// (`gateway_frontend_tls_slot_namespace`), so the terminating stream proxy
+/// must materialize in that same serving namespace while keeping the
+/// ListenerSet's own namespace for attachment authorization, Secret resolution,
+/// and status.
+#[inline]
+fn route_effective_serving_namespace<'a>(
+    object: &K8sObject,
+    key: &'a GatewayApiListenerKey,
+    policy: &'a GatewayApiListenerPolicy,
+    parent_namespace: &'a str,
+) -> &'a str {
+    if object.kind == "TLSRoute" && policy.requires_frontend_tls {
+        gateway_frontend_tls_slot_namespace(key, policy)
+    } else {
+        parent_namespace
+    }
+}
+
 fn route_materialized_parent_ref_keys_for_namespace(
     object: &K8sObject,
     acc: &K8sAccumulator,
@@ -4739,9 +4858,6 @@ fn route_materialized_parent_ref_keys_for_namespace(
         }
         let parent_namespace =
             string_field(parent_ref, "namespace").unwrap_or(&object.metadata.namespace);
-        if namespace_filter.is_some_and(|filter| parent_namespace != filter) {
-            continue;
-        }
         if acc
             .gateway_api_listener_policies
             .iter()
@@ -4754,6 +4870,10 @@ fn route_materialized_parent_ref_keys_for_namespace(
                         parent_namespace,
                         policy,
                     )
+                    && namespace_filter.is_none_or(|filter| {
+                        route_effective_serving_namespace(object, key, policy, parent_namespace)
+                            == filter
+                    })
             })
         {
             refs.push(route_parent_ref_key_for_parent(object, parent_ref));
@@ -4794,13 +4914,14 @@ fn l4_route_listener_bindings_for_namespace(
         }
         let parent_namespace =
             string_field(parent_ref, "namespace").unwrap_or(&object.metadata.namespace);
-        if namespace_filter.is_some_and(|filter| parent_namespace != filter) {
-            continue;
-        }
         for (key, policy) in &acc.gateway_api_listener_policies {
             if listener_key_matches_parent_ref(key, parent_namespace, parent_ref)
                 && parent_ref_matches_listener_policy(parent_ref, key, policy)
                 && route_listener_policy_materializes_route(acc, object, parent_namespace, policy)
+                && namespace_filter.is_none_or(|filter| {
+                    route_effective_serving_namespace(object, key, policy, parent_namespace)
+                        == filter
+                })
                 && let Some(port) = policy.port.and_then(|port| u16::try_from(port).ok())
             {
                 let terminate_tls = object.kind == "TLSRoute" && policy.requires_frontend_tls;
@@ -5241,7 +5362,10 @@ fn route_materialization_namespaces(object: &K8sObject, acc: &K8sAccumulator) ->
             {
                 saw_known_parent_listener = true;
                 if route_listener_policy_materializes_route(acc, object, parent_namespace, policy) {
-                    namespaces.push(parent_namespace.to_string());
+                    namespaces.push(
+                        route_effective_serving_namespace(object, key, policy, parent_namespace)
+                            .to_string(),
+                    );
                 }
             }
         }
@@ -5546,20 +5670,22 @@ pub(crate) fn validate_listenerset_listener_entry(
             }
         }
         "TLS" => {
-            let Some(tls) = tls else {
+            if tls.is_none() {
                 return Err(listener_validation_error(
                     "spec.listeners[].tls",
                     "is required for protocol TLS",
                 ));
-            };
-            match string_field(tls, "mode") {
-                None | Some("") => {
-                    return Err(listener_validation_error(
-                        "spec.listeners[].tls.mode",
-                        "must be set for protocol TLS",
-                    ));
-                }
-                Some(_) => {}
+            }
+            // Match Gateway `protocol: TLS` semantics: omitted/null `tls.mode`
+            // defaults to `Terminate`; reject empty or non-string mode values.
+            if let Some(mode_val) = tls.and_then(|t| t.get("mode"))
+                && !mode_val.is_null()
+                && mode_val.as_str().is_none_or(str::is_empty)
+            {
+                return Err(listener_validation_error(
+                    "spec.listeners[].tls.mode",
+                    "must be a non-empty string when set for protocol TLS",
+                ));
             }
         }
         _ => {}

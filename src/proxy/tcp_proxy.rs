@@ -4145,10 +4145,23 @@ async fn handle_tcp_connection_inner(
         // ClientHello verbatim and TLS is never terminated here.
         let outcome = super::sni::peek_client_hello_sni(&client_stream, sni_peek_timeout).await;
         stream_ctx.sni_hostname = outcome.hostname().map(str::to_string);
-        // Never honor plaintext fallback on a TLS-terminating listener: a
-        // non-TLS client must fail closed before route resolution or handshake.
+        // Never honor plaintext fallback on a TLS-terminating listener — check
+        // BOTH the listener's TLS slot AND the candidate proxies' required
+        // `frontend_tls` posture so a live Passthrough->Terminate transition
+        // never admits plaintext before reconcile restarts the listener.
+        let any_candidate_terminates_tls = frontend_tls_config.is_some()
+            || epoch
+                .proxy_by_namespaced_id(listener_namespace, proxy_id)
+                .is_some_and(|p| p.frontend_tls && !p.passthrough)
+            || sni_proxy_ids.is_some_and(|candidate_ids| {
+                candidate_ids.iter().any(|id| {
+                    epoch
+                        .proxy_by_namespaced_id(&id.namespace, &id.id)
+                        .is_some_and(|p| p.frontend_tls && !p.passthrough)
+                })
+            });
         let effective_plaintext_fallback =
-            stream_sni_plaintext_fallback && frontend_tls_config.is_none();
+            stream_sni_plaintext_fallback && !any_candidate_terminates_tls;
         match super::sni::admit_opaque_tls_sni(outcome, effective_plaintext_fallback) {
             super::sni::SniAdmission::Route(sni) => sni,
             super::sni::SniAdmission::Refuse(reason) => {
@@ -4212,6 +4225,32 @@ async fn handle_tcp_connection_inner(
     let proxy = epoch
         .proxy_by_namespaced_id(proxy_namespace, proxy_id)
         .ok_or_else(|| anyhow::anyhow!("Proxy {proxy_namespace}/{proxy_id} not found in config"))?;
+
+    // Fail closed if the running listener's TLS posture disagrees with the
+    // newly published proxy's required transport (e.g. during the window
+    // between config publication and asynchronous StreamListenerManager
+    // restart across a Passthrough <-> Terminate reload or certificate
+    // withdrawal). A proxy requiring frontend TLS must NEVER fall back to
+    // plaintext when the listener holds an empty TLS slot, and a non-TLS /
+    // passthrough proxy must NEVER terminate TLS on a stale terminating slot.
+    if !proxy.passthrough && proxy.frontend_tls && frontend_tls_config.is_none() {
+        return Err(StreamSetupError::new(
+            StreamSetupKind::FrontendTlsHandshake,
+            format!(
+                "from {remote_addr}: proxy {proxy_namespace}/{proxy_id} requires frontend TLS termination, but listener has no TLS config"
+            ),
+        )
+        .into());
+    }
+    if (!proxy.frontend_tls || proxy.passthrough) && frontend_tls_config.is_some() {
+        return Err(StreamSetupError::new(
+            StreamSetupKind::FrontendTlsHandshake,
+            format!(
+                "from {remote_addr}: proxy {proxy_namespace}/{proxy_id} does not terminate frontend TLS, refusing connection on stale terminating listener"
+            ),
+        )
+        .into());
+    }
 
     // Single-listener proxies still enforce stream_match before dialing.
     // A configured but uncompiled matcher fails closed (never match by
@@ -5083,12 +5122,19 @@ async fn handle_tcp_connection_inner(
         // `ktls_handoff_eligible` also refuses when a configured stream plugin
         // can admit an authenticated principal (issue #3816): splice cannot
         // carry the authorization deadline.
+        // Decline kTLS handoff for SNI-routed terminating listeners
+        // (`shared_port_uses_sni`): `UnbufferedServerConnection` in
+        // `ktls_accept.rs` does not expose a post-handshake `server_name()`
+        // accessor, so SNI-routed terminating listeners stay on the buffered
+        // rustls path where post-handshake `server_name()` verification is
+        // enforced. Non-SNI terminating listeners keep full kTLS eligibility.
         let ktls_eligible = ktls_handoff_eligible(
             ktls_enabled,
             is_backend_tls,
             scan_first_bytes_decrypted,
             plugins.as_ref(),
-        ) && client_trust_admission.is_none();
+        ) && client_trust_admission.is_none()
+            && !shared_port_uses_sni;
 
         // Frontend TLS failures return before any backend dispatch — no backend
         // circuit-breaker, pool, or socket interaction.
@@ -5138,26 +5184,7 @@ async fn handle_tcp_connection_inner(
                 });
                 stream_ctx.tls_client_cert_der = peer_cert_der;
                 stream_ctx.tls_client_cert_chain_der = peer_chain_tail_der;
-                let negotiated_sni = accepted
-                    .sni_hostname
-                    .take()
-                    .as_deref()
-                    .and_then(crate::proxy::sni::normalize_received_server_name);
-                if shared_port_uses_sni {
-                    let expected_sni = shared_port_sni
-                        .as_deref()
-                        .and_then(crate::proxy::sni::normalize_received_server_name);
-                    if negotiated_sni != expected_sni {
-                        return Err(StreamSetupError::new(
-                            StreamSetupKind::FrontendTlsHandshake,
-                            format!(
-                                "from {remote_addr}: kTLS handshake server_name disagreed with pre-handshake SNI route selection"
-                            ),
-                        )
-                        .into());
-                    }
-                }
-                stream_ctx.sni_hostname = negotiated_sni;
+                stream_ctx.sni_hostname = accepted.sni_hostname.take();
 
                 // Mark the connection as TLS-terminated for any first-bytes-aware
                 // plugin (see the buffered branch below for the rationale). The
