@@ -840,6 +840,7 @@ mod tests {
             address_type: None,
             api_url_override: Some("https://k8s-api:6443".to_string()),
             sa_token_path_override: None,
+            cluster_ca: None,
         }
     }
 
@@ -886,6 +887,7 @@ mod tests {
             address_type: None,
             api_url_override: None, // No override
             sa_token_path_override: None,
+            cluster_ca: None,
         };
         let url = d.api_url();
         // May use env vars if set in the test environment, or fallback
