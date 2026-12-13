@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`request_deduplication` no longer refuses a byte-identical retry when a
+  `correlation_id` instance generated a custom correlation header (#7621).**
+  A `correlation_id` instance with a custom `header_name` (for example
+  `x-billing-id`) mints a fresh value per request when the client sends none.
+  The request fingerprint excluded only the standard trace/correlation names
+  and the rate limiter's own telemetry, so the generated value made every
+  retry with the same idempotency key a "different request" (`409`), and the
+  client lost the completed response. The fingerprint now also excludes the
+  exact value this request's `correlation_id` instance generated, proven by
+  private provenance; a caller-supplied or rewritten value stays bound.
+
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
   The HTTP/3 cross-protocol plain bridge's three remaining direct request-side
   error terminals — `413` for an oversized declared `Content-Length` on a

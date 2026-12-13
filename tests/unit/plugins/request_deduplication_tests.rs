@@ -1427,6 +1427,168 @@ async fn rewritten_rate_limit_header_still_distinguishes_operations() {
     assert_fingerprint_conflict(plugin.before_proxy(&mut folded, &mut folded_headers).await);
 }
 
+/// Run `correlation_id` ahead of deduplication as the chain does, on a keyed
+/// body-bearing POST, optionally carrying a caller-supplied correlation value.
+async fn keyed_request_after_custom_correlation(
+    correlation: &ferrum_edge::plugins::correlation_id::CorrelationId,
+    header_name: &str,
+    key: &str,
+    client_value: Option<&str>,
+) -> (RequestContext, HashMap<String, String>) {
+    let mut ctx = body_ctx("POST", "/billing/invoices", br#"{"id":1}"#);
+    if let Some(value) = client_value {
+        ctx.headers
+            .insert(header_name.to_string(), value.to_string());
+    }
+    assert!(matches!(
+        correlation.on_request_received(&mut ctx).await,
+        PluginResult::Continue
+    ));
+    let mut headers = keyed_headers(key, "api.example.test", 8);
+    if let Some(value) = client_value {
+        headers.insert(header_name.to_string(), value.to_string());
+    }
+    assert!(matches!(
+        correlation.before_proxy(&mut ctx, &mut headers).await,
+        PluginResult::Continue
+    ));
+    (ctx, headers)
+}
+
+fn assert_replayed(result: PluginResult) {
+    match result {
+        PluginResult::RejectBinary {
+            status_code,
+            headers,
+            body,
+        } => {
+            assert_eq!(status_code, 201);
+            assert_eq!(
+                headers.get("x-idempotent-replayed").map(String::as_str),
+                Some("true")
+            );
+            assert_eq!(&body[..], b"{\"ok\":true}");
+        }
+        other => panic!("expected a replay of the completed operation, got {other:?}"),
+    }
+}
+
+/// A `correlation_id` instance with a custom `header_name` mints a fresh value
+/// per request when the client sends none. That gateway-minted value is
+/// per-request state, not caller intent, so a byte-identical retry must
+/// replay instead of returning a false 409 (issue #7621). A caller-supplied
+/// value in the same field stays bound.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
+async fn gateway_generated_custom_correlation_id_does_not_split_a_retried_operation() {
+    use ferrum_edge::plugins::correlation_id::CorrelationId;
+
+    let _policy = pinned_policy_guard();
+    for header_name in ["x-billing-id", "x-order-reference"] {
+        let correlation =
+            CorrelationId::new(&json!({"header_name": header_name, "echo_downstream": true}))
+                .expect("valid correlation config");
+        let plugin = make_plugin(json!({"ttl_seconds": 120}));
+        let key = format!("demo-{header_name}");
+
+        let (mut first, mut first_headers) =
+            keyed_request_after_custom_correlation(&correlation, header_name, &key, None).await;
+        let first_id = first_headers
+            .get(header_name)
+            .cloned()
+            .expect("the gateway forwards a generated id");
+        assert!(matches!(
+            plugin.before_proxy(&mut first, &mut first_headers).await,
+            PluginResult::Continue
+        ));
+        complete_response(&plugin, &mut first).await;
+
+        let (mut retry, mut retry_headers) =
+            keyed_request_after_custom_correlation(&correlation, header_name, &key, None).await;
+        assert_ne!(
+            retry_headers.get(header_name),
+            Some(&first_id),
+            "each request mints a unique id"
+        );
+        assert_replayed(plugin.before_proxy(&mut retry, &mut retry_headers).await);
+
+        // A later plugin rewriting the field to a value the gateway did not
+        // mint is backend-visible request content and stays bound.
+        let (mut rewritten, mut rewritten_headers) =
+            keyed_request_after_custom_correlation(&correlation, header_name, &key, None).await;
+        rewritten_headers.insert(header_name.to_string(), "rewritten".to_string());
+        assert_fingerprint_conflict(
+            plugin
+                .before_proxy(&mut rewritten, &mut rewritten_headers)
+                .await,
+        );
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
+async fn caller_supplied_custom_correlation_id_still_distinguishes_operations() {
+    use ferrum_edge::plugins::correlation_id::CorrelationId;
+
+    let _policy = pinned_policy_guard();
+    let correlation =
+        CorrelationId::new(&json!({"header_name": "x-billing-id", "echo_downstream": true}))
+            .expect("valid correlation config");
+    let plugin = make_plugin(json!({"ttl_seconds": 120}));
+
+    let (mut first, mut first_headers) = keyed_request_after_custom_correlation(
+        &correlation,
+        "x-billing-id",
+        "demo-2",
+        Some("march"),
+    )
+    .await;
+    assert!(matches!(
+        plugin.before_proxy(&mut first, &mut first_headers).await,
+        PluginResult::Continue
+    ));
+    complete_response(&plugin, &mut first).await;
+
+    let (mut same, mut same_headers) = keyed_request_after_custom_correlation(
+        &correlation,
+        "x-billing-id",
+        "demo-2",
+        Some("march"),
+    )
+    .await;
+    assert_replayed(plugin.before_proxy(&mut same, &mut same_headers).await);
+
+    let (mut changed, mut changed_headers) = keyed_request_after_custom_correlation(
+        &correlation,
+        "x-billing-id",
+        "demo-2",
+        Some("april"),
+    )
+    .await;
+    assert_fingerprint_conflict(
+        plugin
+            .before_proxy(&mut changed, &mut changed_headers)
+            .await,
+    );
+
+    // The gateway-minted exemption must not swallow a changed body.
+    let (mut minted, mut minted_headers) =
+        keyed_request_after_custom_correlation(&correlation, "x-billing-id", "demo-3", None).await;
+    assert!(matches!(
+        plugin.before_proxy(&mut minted, &mut minted_headers).await,
+        PluginResult::Continue
+    ));
+    complete_response(&plugin, &mut minted).await;
+    let (mut other_body, mut other_body_headers) =
+        keyed_request_after_custom_correlation(&correlation, "x-billing-id", "demo-3", None).await;
+    other_body.request_body_bytes = Some(Bytes::from_static(br#"{"id":2}"#));
+    assert_fingerprint_conflict(
+        plugin
+            .before_proxy(&mut other_body, &mut other_body_headers)
+            .await,
+    );
+}
+
 /// A dedup context as the protocol entry paths build it: bound to the effective
 /// static response-presentation policy of the plugin-cache generation that will
 /// run on its response path.
