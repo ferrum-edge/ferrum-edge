@@ -15,7 +15,6 @@ The mesh product contract, including every open mesh deferral, is
 
 | Limitation | What happens | What to do | Detail |
 |---|---|---|---|
-| WebSocket upgrade to a Unix-socket backend declared `http2` or `grpc` (h2c) | Refused with `502`: RFC 8441 Extended CONNECT over h2c is not implemented. The request is never downgraded or sent to the placeholder port. | Declare the socket `http` (HTTP/1.1) for WebSocket traffic, or serve WebSocket on a separate HTTP/1.1 socket. | [mesh.md → Unix-socket backends](mesh.md#unix-socket-backends) |
 | DTLS passthrough: a later ClientHello on an already established 5-tuple | Not reclassified. The session stays on the proxy its first ClientHello selected. | Route by SNI on the first ClientHello only; clients that need a different backend open a new 5-tuple. | [tcp_udp_proxy.md → TLS/DTLS Passthrough Mode](tcp_udp_proxy.md#tlsdtls-passthrough-mode) |
 
 ## Plugins and notifications

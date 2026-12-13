@@ -122,6 +122,10 @@ pub enum UnixBackendError {
     /// a reason to silently retry as HTTP/1.1 (that would deliver a request the
     /// declared protocol says the app cannot parse).
     H2Handshake(hyper::Error),
+    /// The raw `h2` prior-knowledge HTTP/2 client handshake failed on an
+    /// `http2`/`grpc`-declared Unix WebSocket listener before any Extended
+    /// CONNECT request was written. Pre-wire.
+    H2cRawHandshake(h2::Error),
     /// The h2c connection ended before it became usable: the peer closed it
     /// without ever completing its own HTTP/2 connection preface, or hyper
     /// ended it on the very poll that validated that preface. Either way no
@@ -219,6 +223,9 @@ impl std::fmt::Display for UnixBackendError {
             Self::H2Handshake(err) => {
                 write!(f, "unix backend h2c handshake failed: {err}")
             }
+            Self::H2cRawHandshake(err) => {
+                write!(f, "unix backend h2c handshake failed: {err}")
+            }
             Self::H2ConnectionClosed => write!(
                 f,
                 "unix backend h2c connection closed before it became usable"
@@ -250,6 +257,7 @@ impl std::error::Error for UnixBackendError {
         match self {
             Self::Connect(err) | Self::PeerCredentialsUnavailable(err) => Some(err),
             Self::Http1Handshake(err) | Self::H2Handshake(err) => Some(err),
+            Self::H2cRawHandshake(err) => Some(err),
             // Keep the typed over-cap marker reachable through the source chain
             // so `is_backend_connection_limit_error` recognizes it structurally
             // wherever this error is boxed.
@@ -315,9 +323,10 @@ impl UnixBackendError {
             // the app (it is not speaking the protocol its listener declared, or
             // it hung up before it could) — the same posture the pooled
             // transports give a failed connection setup.
-            Self::Http1Handshake(_) | Self::H2Handshake(_) | Self::H2ConnectionClosed => {
-                crate::retry::ErrorClass::ConnectionPoolError
-            }
+            Self::Http1Handshake(_)
+            | Self::H2Handshake(_)
+            | Self::H2cRawHandshake(_)
+            | Self::H2ConnectionClosed => crate::retry::ErrorClass::ConnectionPoolError,
             Self::H2HandshakeTimeout { .. } => crate::retry::ErrorClass::ConnectionTimeout,
             // Upgrade request already flushed — reached-wire; not connect-retryable.
             Self::WebSocketHandshakeTimeout { .. } => crate::retry::ErrorClass::ReadWriteTimeout,
@@ -668,4 +677,64 @@ pub async fn handshake_unix_h2c_sender(
         crate::proxy::mesh_mtls_pool::MeshMtlsSender::ungoverned(sender),
         driver,
     ))
+}
+
+/// Complete a raw `h2` prior-knowledge HTTP/2 client handshake on an already
+/// admitted + connected Unix stream, waiting for the peer's initial `SETTINGS`
+/// preface inside `deadline`.
+///
+/// Used by dedicated 1:1 RFC 8441 Extended CONNECT WebSocket sessions over
+/// `http2`/`grpc`-declared Unix sockets. Enforces the same `UNIX_H2C_*` frame
+/// and window ceilings as [`handshake_unix_h2c_sender`] plus
+/// `HBONE_DEFAULT_MAX_HEADER_LIST_SIZE`, and returns the driver for structured
+/// ownership by [`crate::proxy::unix_backend_pool::UnixBackendConnectionPool`].
+#[cfg(unix)]
+pub async fn handshake_unix_h2c_raw_sender(
+    stream: tokio::net::UnixStream,
+    deadline: tokio::time::Instant,
+    timeout_ms: u64,
+) -> Result<(h2::client::SendRequest<bytes::Bytes>, UnixConnectionDriver), UnixBackendError> {
+    let settings_received = Arc::new(AtomicBool::new(false));
+    let io = H2cPrefaceIo::new(stream, Arc::clone(&settings_received));
+
+    let mut builder = h2::client::Builder::new();
+    builder
+        .initial_window_size(UNIX_H2C_INITIAL_STREAM_WINDOW)
+        .initial_connection_window_size(UNIX_H2C_INITIAL_CONNECTION_WINDOW)
+        .max_frame_size(UNIX_H2C_MAX_FRAME_SIZE)
+        .max_header_list_size(crate::proxy::hbone_pool::HBONE_DEFAULT_MAX_HEADER_LIST_SIZE)
+        .max_concurrent_reset_streams(UNIX_H2C_MAX_CONCURRENT_RESET_STREAMS)
+        .enable_push(false);
+
+    let handshake_result =
+        match crate::proxy::await_deadline_first(deadline, builder.handshake(io)).await {
+            Ok(result) => result,
+            Err(()) => return Err(UnixBackendError::H2HandshakeTimeout { timeout_ms }),
+        };
+    let (sender, mut connection) = handshake_result.map_err(UnixBackendError::H2cRawHandshake)?;
+
+    let established = match crate::proxy::await_deadline_first(
+        deadline,
+        await_peer_settings(&mut connection, &settings_received),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(()) => return Err(UnixBackendError::H2HandshakeTimeout { timeout_ms }),
+    };
+    if let Err(failure) = established {
+        return Err(match failure {
+            H2cPrefaceFailure::Connection(err) => UnixBackendError::H2cRawHandshake(err),
+            H2cPrefaceFailure::ClosedBeforeSettings | H2cPrefaceFailure::ClosedAfterSettings => {
+                UnixBackendError::H2ConnectionClosed
+            }
+        });
+    }
+
+    let driver: UnixConnectionDriver = Box::pin(async move {
+        if let Err(e) = connection.await {
+            tracing::debug!("unix_backend: raw h2c websocket connection closed: {}", e);
+        }
+    });
+    Ok((sender, driver))
 }

@@ -408,7 +408,7 @@ mod imp {
     use crate::proxy::mesh_mtls_pool::MeshMtlsSender;
     use crate::proxy::unix_backend::{
         UnixBackendError, UnixConnectionDriver, connect_admitted, connect_deadline,
-        handshake_unix_h2c_sender,
+        handshake_unix_h2c_raw_sender, handshake_unix_h2c_sender,
     };
     use crate::runtime_metrics::PoolKind;
     use crate::util::unix_socket::AdmittedUnixSocket;
@@ -1265,6 +1265,25 @@ mod imp {
         /// accounting for this dedicated carrier. The caller must retain this
         /// for the complete WebSocket session; dropping it releases the lane.
         pub(crate) conn_lease: UnixWebSocketConnLease,
+    }
+
+    /// An admitted, connected, h2c-prefaced raw `h2` carrier for a dedicated
+    /// 1:1 RFC 8441 Extended CONNECT WebSocket session over an `http2`/`grpc`-
+    /// declared Unix socket.
+    ///
+    /// Its `h2` connection driver is already registered under
+    /// [`UnixBackendConnectionPool`] (holding the target's physical-connection
+    /// slot and tracked by `shutdown_drain`) until the session drops its stream
+    /// handles and the driver exits.
+    pub struct UnixWebSocketH2cDial {
+        #[allow(dead_code)]
+        pub admitted: AdmittedUnixSocket,
+        pub sender: h2::client::SendRequest<bytes::Bytes>,
+        /// Absolute end of the ONE `backend_connect_timeout_ms` establishment
+        /// budget. The Extended CONNECT exchange must complete inside what
+        /// remains of this deadline.
+        pub deadline: tokio::time::Instant,
+        pub timeout_ms: u64,
     }
 
     /// Lifetime guard for one dedicated Unix WebSocket carrier.
@@ -3132,6 +3151,52 @@ mod imp {
                 deadline,
                 timeout_ms,
                 conn_lease,
+            })
+        }
+
+        /// Dial a dedicated, admitted, h2c-prefaced raw `h2` carrier for a
+        /// single RFC 8441 Extended CONNECT WebSocket session over an
+        /// `http2`/`grpc`-declared Unix socket.
+        ///
+        /// NEVER pooled and never returned to the shared h2c carrier map: the
+        /// dedicated 1:1 `h2` connection driver is registered under this pool's
+        /// shutdown tracker and holds the target's physical-connection slot for
+        /// the entire WebSocket session lifetime. Admission, connect, and the
+        /// peer's initial `SETTINGS` preface all complete inside ONE
+        /// `backend_connect_timeout_ms` establishment deadline, whose remainder
+        /// is returned to bound the RFC 8441 Extended CONNECT exchange.
+        pub async fn dial_websocket_h2c(
+            &self,
+            proxy: &Proxy,
+            socket_path: &str,
+            connect_timeout_ms: u64,
+            allowed_roots: &[String],
+            allowed_uids: &[u32],
+        ) -> Result<UnixWebSocketH2cDial, UnixBackendError> {
+            self.refuse_if_shutting_down()?;
+            let (timeout_ms, deadline) = connect_deadline(connect_timeout_ms)?;
+            self.maybe_prune_idle();
+            let admitted = self.admit_and_reconcile(socket_path, allowed_roots, allowed_uids)?;
+            let key = UnixPoolKey::new(proxy, socket_path, &admitted, UnixWireProtocol::H2c);
+            let conn_slot = self.acquire_conn_slot(&key)?;
+            let connect = connect_admitted(&admitted, deadline, timeout_ms);
+            let stream = match crate::proxy::await_deadline_first(deadline, connect).await {
+                Ok(result) => result.inspect_err(|_| self.record_setup_failure())?,
+                Err(()) => {
+                    self.record_setup_failure();
+                    return Err(UnixBackendError::ConnectTimeout { timeout_ms });
+                }
+            };
+            let (sender, driver) = handshake_unix_h2c_raw_sender(stream, deadline, timeout_ms)
+                .await
+                .inspect_err(|_| self.record_setup_failure())?;
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            self.register_driver(driver, conn_slot)?;
+            Ok(UnixWebSocketH2cDial {
+                admitted,
+                sender,
+                deadline,
+                timeout_ms,
             })
         }
     }

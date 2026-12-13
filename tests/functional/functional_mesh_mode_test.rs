@@ -18652,10 +18652,11 @@ async fn functional_mesh_sidecar_ingress_unix_socket_serves_live_traffic() {
         }
     }
 
-    // ── (e2) WebSocket over an `http2`/`grpc`-declared socket stays REFUSED ──
-    // RFC 8441 Extended CONNECT over the h2c unix carrier is unimplemented, and
-    // it must NOT be silently downgraded to an HTTP/1.1 upgrade the h2c-only app
-    // cannot answer.
+    // ── (e2) WebSocket over an `http2`/`grpc`-declared socket whose peer does
+    //    NOT advertise RFC 8441 `SETTINGS_ENABLE_CONNECT_PROTOCOL` stays REFUSED ──
+    // The h2c gRPC backend here does not enable Extended CONNECT, so Ferrum
+    // must fail closed with 502 rather than downgrading to HTTP/1.1 or dialing
+    // the loopback placeholder.
     let (ws_status, ws_body) = match plaintext_inbound_http1(
         inbound_port,
         authority_9443,
@@ -18676,12 +18677,13 @@ async fn functional_mesh_sidecar_ingress_unix_socket_serves_live_traffic() {
             panic!("WebSocket upgrade attempt failed to complete: {e}\n{output}");
         }
     };
-    if ws_status != 502 || !ws_body.contains("does not support WebSocket") {
+    if ws_status != 502 {
         let output = captured_output(&temp);
         kill_child(&mut child);
         panic!(
-            "a WebSocket upgrade to an h2c unix-socket backend must be refused 502 with the \
-             documented message; got status {ws_status} body {ws_body:?}\n{output}"
+            "a WebSocket upgrade to an h2c unix-socket backend without \
+             SETTINGS_ENABLE_CONNECT_PROTOCOL must fail closed 502; got status {ws_status} \
+             body {ws_body:?}\n{output}"
         );
     }
 
