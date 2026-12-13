@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Diagnostic reference records keep sub-millisecond timestamps (#7619).**
+  `GET` diagnostic-reference lookups now serialize `created_at` and
+  `expires_at` with full RFC 3339 precision (`AutoSi`: 3, 6 or 9 fractional
+  digits as needed) instead of truncating to milliseconds, which could place
+  `created_at` before the client's own request start and make Alloy reject a
+  matching 404/502 record. The `ferrum.diagnostic_ref.v1` schema already types
+  both fields as `date-time`, so the shape is unchanged.
+
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
   The HTTP/3 cross-protocol plain bridge's three remaining direct request-side
   error terminals — `413` for an oversized declared `Content-Length` on a

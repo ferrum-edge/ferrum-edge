@@ -45964,10 +45964,16 @@ components:
         created_at:
           type: string
           format: date-time
+          description: |
+            When the reference was minted, as an RFC 3339 UTC instant at the
+            recorded precision (3, 6 or 9 fractional digits, whichever is
+            exact; none on a whole second). Never rounded or truncated.
         expires_at:
           type: string
           format: date-time
-          description: When the reference stops resolving (earlier if evicted).
+          description: |
+            When the reference stops resolving (earlier if evicted), at the
+            same precision as `created_at`.
         protocol:
           type: string
           enum: [http1, http2, http3]
