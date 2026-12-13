@@ -24872,13 +24872,22 @@ components:
             type: slack
             webhook_url_env: FERRUM_PLUGIN_SECRET_ALERTS_SLACK_WEBHOOK
             channel_override: "#alerts-prod"
-          pagerduty_v2:
+          ops_pagerduty:
+            type: pagerduty
+            routing_key_env: FERRUM_PLUGIN_SECRET_PAGERDUTY_ROUTING_KEY
+            region: us
+          ops_opsgenie:
+            type: opsgenie
+            api_key_env: FERRUM_PLUGIN_SECRET_OPSGENIE_API_KEY
+            region: us
+            tags: [edge, prod]
+          custom_webhook:
             type: webhook
-            url_env: FERRUM_PLUGIN_SECRET_PAGERDUTY_EVENTS_URL
+            url_env: FERRUM_PLUGIN_SECRET_ALERTS_CUSTOM_WEBHOOK_URL
             method: POST
             headers:
               Content-Type: application/json
-            body_template: '{"routing_key":"$ROUTING_KEY","event_action":"${event_action}","dedup_key":"${incident_key}","payload":{"summary":"${rule_name}: ${reason}","source":"${proxy_name}","severity":"${severity}"}}'
+            body_template: '{"event_action":"${event_action}","dedup_key":"${incident_key}","summary":"${rule_name}: ${reason}","source":"${proxy_name}","severity":"error"}'
         rules:
           - name: proxy_5xx_spike
             enabled: true
@@ -24887,7 +24896,7 @@ components:
             threshold_percent: 5.0
             min_request_count: 100
             window_seconds: 60
-            channels: [ops_slack, pagerduty_v2]
+            channels: [ops_slack, ops_pagerduty, ops_opsgenie]
             cooldown_seconds: 300
             recovery:
               resolved_window_seconds: 300
@@ -24919,22 +24928,26 @@ components:
       type: string
       minLength: 1
       format: uri
-      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\s]+\]|[^/?#:\s]+)(?::[0-9]+)?(?:[/?#]\S*)?$'
+      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\s\x00-\x1f\x7f]+\]|[^/?#:\\\s\x00-\x1f\x7f]+)(?::(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[0-9]{1,4}))?(?:[/?#][^\s\x00-\x1f\x7f]*)?$'
       description: |
-        HTTP or HTTPS URL with a host and no `user:pass@` userinfo. Empty
-        strings are rejected. `format: uri` is a Draft 2020-12 annotation;
-        this pattern is the enforceable constructor approximation
-        (constructor also parses the URL and rejects a missing host).
+        HTTP or HTTPS URL with a host, optional 0..=65535 port, no
+        `user:pass@` userinfo, and no whitespace or ASCII control characters.
+        Empty strings are rejected. `format: uri` is a Draft 2020-12
+        annotation; this pattern enforces the lexical surface, while the
+        constructor additionally parses the URL to validate full hostname and
+        IPv6 literal syntax.
 
     ProxyAlertsBaseHttpUrl:
       type: string
       minLength: 1
       format: uri
-      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\s]+\]|[^/?#:\s]+)(?::[0-9]+)?(?:/[^?#\s]*)?$'
+      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\x00-\x1f\x7f]+\]|[^/?#:\\\s\x00-\x1f\x7f]+)(?::(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[0-9]{1,4}))?(?:/[^?#\s\x00-\x1f\x7f]*)?$'
       description: |
-        HTTP or HTTPS base URL with a host, no `user:pass@` userinfo, and no
-        query string or fragment. Used by native channels that append API paths
-        (such as Opsgenie `/v2/alerts`).
+        HTTP or HTTPS base URL with a host, optional 0..=65535 port, no
+        `user:pass@` userinfo, no whitespace or ASCII control characters, and
+        no query string or fragment. Used by native channels that append API
+        paths (such as Opsgenie `/v2/alerts`). The constructor additionally
+        parses the URL to validate full hostname and IPv6 literal syntax.
 
     ProxyAlertsEnvName:
       type: string
@@ -25226,6 +25239,15 @@ components:
             - required: [routing_key_env]
         - not:
             required: [api_url, api_url_env]
+        - if:
+            not:
+              anyOf:
+                - required: [api_url]
+                - required: [api_url_env]
+          then:
+            properties:
+              routing_key:
+                pattern: '^[0-9a-fA-F]{32}$'
       properties:
         type:
           type: string
@@ -25233,7 +25255,8 @@ components:
         routing_key:
           type: string
           minLength: 1
-          description: PagerDuty Events API v2 integration/routing key. Prefer `routing_key_env` for secrets.
+          pattern: '^[!-~]+$'
+          description: PagerDuty Events API v2 integration/routing key. Must be a 32-character hexadecimal key for native US/EU endpoints (any printable non-whitespace ASCII token when `api_url` / `api_url_env` is configured). Prefer `routing_key_env` for secrets.
         routing_key_env:
           $ref: "#/components/schemas/ProxyAlertsEnvName"
           description: Environment variable containing the PagerDuty Events API v2 routing key.

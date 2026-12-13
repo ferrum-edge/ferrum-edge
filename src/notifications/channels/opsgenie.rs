@@ -20,9 +20,9 @@ use crate::plugins::utils::http_client::PluginHttpClient;
 use super::super::notification::{EventAction, Notification};
 use super::super::outcome::{DeliveryAttempt, FailureClass};
 use super::{
-    EnvVarLookup, dispatch_json_request_classified, normalize_correlation_key,
-    redacted_endpoint_url, resolve_exclusive_string_with_lookup, take_optional_nonempty_string,
-    truncate_chars, validate_notification_url,
+    EnvVarLookup, dispatch_json_request_classified, hash_correlation_key,
+    normalize_correlation_key, redacted_endpoint_url, resolve_exclusive_string_with_lookup,
+    take_optional_nonempty_string, truncate_chars, validate_notification_url,
 };
 
 pub const OPSGENIE_US_API_URL: &str = "https://api.opsgenie.com";
@@ -143,11 +143,6 @@ impl OpsgenieChannel {
             env_lookup,
         )? {
             Some(custom) => {
-                if custom.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                    return Err(format!(
-                        "channel {name:?} (opsgenie): invalid `api_url`: URL must not contain whitespace or control characters"
-                    ));
-                }
                 validate_notification_url(&custom, name, "opsgenie", "api_url")?;
                 let parsed = Url::parse(&custom).map_err(|_| {
                     format!("channel {name:?} (opsgenie): invalid `api_url`: invalid URL")
@@ -243,7 +238,7 @@ impl OpsgenieChannel {
             .dedup_key
             .as_deref()
             .filter(|s| !s.is_empty())
-            .map(|k| normalize_correlation_key(k, OPSGENIE_ALIAS_MAX_CHARS, "og1"));
+            .map(normalize_opsgenie_alias);
 
         let source_raw = self
             .source
@@ -401,6 +396,18 @@ fn build_bounded_details(n: &Notification) -> Map<String, Value> {
     }
 
     details
+}
+
+/// Normalize an Opsgenie alert alias identically for both Trigger and Resolve.
+///
+/// Standalone `.` and `..` segments are deterministically hashed so the URL
+/// parser used on Resolve (`POST /v2/alerts/{alias}/close?identifierType=alias`)
+/// cannot normalize them as dot-segments and rewrite the request path.
+fn normalize_opsgenie_alias(raw: &str) -> String {
+    if raw == "." || raw == ".." {
+        return hash_correlation_key(raw, "og1");
+    }
+    normalize_correlation_key(raw, OPSGENIE_ALIAS_MAX_CHARS, "og1")
 }
 
 /// Percent-encode a string for safe interpolation as a single RFC 3986 URL path

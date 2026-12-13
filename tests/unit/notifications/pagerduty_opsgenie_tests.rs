@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
+use ferrum_edge::config::{BackendAllowIps, BackendEgressPolicy};
 use ferrum_edge::notifications::channels::{
     OPSGENIE_EU_API_URL, OPSGENIE_US_API_URL, OpsgenieChannel, PAGERDUTY_EU_EVENTS_URL,
     PAGERDUTY_US_EVENTS_URL, PagerDutyChannel,
@@ -124,13 +125,15 @@ async fn spawn_capture_server(
     (addr, captured, handle)
 }
 
+const VALID_PD_KEY: &str = "0123456789abcdef0123456789abcdef";
+
 #[test]
 fn pagerduty_parse_regions_overrides_env_lookup_and_debug_redaction() {
     let us = PagerDutyChannel::new(
         "pd_us",
         &json!({
             "type": "pagerduty",
-            "routing_key": "super-secret-routing-key"
+            "routing_key": VALID_PD_KEY
         }),
     )
     .unwrap();
@@ -141,12 +144,45 @@ fn pagerduty_parse_regions_overrides_env_lookup_and_debug_redaction() {
         "pd_eu",
         &json!({
             "type": "pagerduty",
-            "routing_key": "super-secret-routing-key",
+            "routing_key": VALID_PD_KEY,
             "region": "eu"
         }),
     )
     .unwrap();
     assert_eq!(eu.endpoint_url(), PAGERDUTY_EU_EVENTS_URL);
+
+    // Native endpoint via env var requires 32-hex format
+    let bad_env = |k: &str| match k {
+        "FERRUM_PLUGIN_SECRET_PD_KEY" => Ok("too-short-for-native".to_string()),
+        _ => Err(std::env::VarError::NotPresent),
+    };
+    assert!(
+        PagerDutyChannel::new_with_env_lookup(
+            "pd_bad_env",
+            &json!({
+                "type": "pagerduty",
+                "routing_key_env": "FERRUM_PLUGIN_SECRET_PD_KEY"
+            }),
+            &bad_env,
+        )
+        .is_err()
+    );
+
+    let good_native_env = |k: &str| match k {
+        "FERRUM_PLUGIN_SECRET_PD_KEY" => Ok(VALID_PD_KEY.to_string()),
+        _ => Err(std::env::VarError::NotPresent),
+    };
+    assert!(
+        PagerDutyChannel::new_with_env_lookup(
+            "pd_good_env",
+            &json!({
+                "type": "pagerduty",
+                "routing_key_env": "FERRUM_PLUGIN_SECRET_PD_KEY"
+            }),
+            &good_native_env,
+        )
+        .is_ok()
+    );
 
     let env_lookup = |k: &str| match k {
         "FERRUM_PLUGIN_SECRET_PD_KEY" => Ok("env-secret-routing-key".to_string()),
@@ -186,10 +222,32 @@ fn pagerduty_rejects_invalid_configs_and_disallowed_env_names() {
     for (desc, def) in [
         ("missing routing key", json!({"type": "pagerduty"})),
         (
+            "short non-hex key on native endpoint",
+            json!({
+                "type": "pagerduty",
+                "routing_key": "short-key"
+            }),
+        ),
+        (
+            "32-char non-hex key on native endpoint",
+            json!({
+                "type": "pagerduty",
+                "routing_key": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+            }),
+        ),
+        (
+            "whitespace-only key on custom relay",
+            json!({
+                "type": "pagerduty",
+                "routing_key": "   ",
+                "api_url": "https://relay.example.com/v2/enqueue"
+            }),
+        ),
+        (
             "both routing_key and routing_key_env",
             json!({
                 "type": "pagerduty",
-                "routing_key": "rk",
+                "routing_key": VALID_PD_KEY,
                 "routing_key_env": "FERRUM_PLUGIN_SECRET_PD_KEY"
             }),
         ),
@@ -204,7 +262,7 @@ fn pagerduty_rejects_invalid_configs_and_disallowed_env_names() {
             "invalid region",
             json!({
                 "type": "pagerduty",
-                "routing_key": "rk",
+                "routing_key": VALID_PD_KEY,
                 "region": "ap-southeast-1"
             }),
         ),
@@ -212,7 +270,7 @@ fn pagerduty_rejects_invalid_configs_and_disallowed_env_names() {
             "both api_url and api_url_env",
             json!({
                 "type": "pagerduty",
-                "routing_key": "rk",
+                "routing_key": VALID_PD_KEY,
                 "api_url": "https://relay.example.com/v2/enqueue",
                 "api_url_env": "FERRUM_PLUGIN_SECRET_PD_URL"
             }),
@@ -221,7 +279,7 @@ fn pagerduty_rejects_invalid_configs_and_disallowed_env_names() {
             "ftp api_url",
             json!({
                 "type": "pagerduty",
-                "routing_key": "rk",
+                "routing_key": VALID_PD_KEY,
                 "api_url": "ftp://relay.example.com/v2/enqueue"
             }),
         ),
@@ -229,7 +287,7 @@ fn pagerduty_rejects_invalid_configs_and_disallowed_env_names() {
             "userinfo api_url",
             json!({
                 "type": "pagerduty",
-                "routing_key": "rk",
+                "routing_key": VALID_PD_KEY,
                 "api_url": "https://user:pass@relay.example.com/v2/enqueue"
             }),
         ),
@@ -237,15 +295,23 @@ fn pagerduty_rejects_invalid_configs_and_disallowed_env_names() {
             "whitespace in api_url",
             json!({
                 "type": "pagerduty",
-                "routing_key": "rk",
+                "routing_key": VALID_PD_KEY,
                 "api_url": "https://relay.example.com/v2/enqueue\n"
+            }),
+        ),
+        (
+            "out of range port in api_url",
+            json!({
+                "type": "pagerduty",
+                "routing_key": VALID_PD_KEY,
+                "api_url": "https://relay.example.com:65536/v2/enqueue"
             }),
         ),
         (
             "empty source",
             json!({
                 "type": "pagerduty",
-                "routing_key": "rk",
+                "routing_key": VALID_PD_KEY,
                 "source": ""
             }),
         ),
@@ -253,7 +319,7 @@ fn pagerduty_rejects_invalid_configs_and_disallowed_env_names() {
             "unknown key",
             json!({
                 "type": "pagerduty",
-                "routing_key": "rk",
+                "routing_key": VALID_PD_KEY,
                 "webhook_url": "https://hooks.slack.com/x"
             }),
         ),
@@ -270,7 +336,7 @@ fn pagerduty_payload_shapes_severity_mapping_truncation_and_resolve_contract() {
         "pd",
         &json!({
             "type": "pagerduty",
-            "routing_key": "rk-123",
+            "routing_key": VALID_PD_KEY,
             "component": "gateway",
             "group": "edge",
             "class": "availability"
@@ -282,7 +348,7 @@ fn pagerduty_payload_shapes_severity_mapping_truncation_and_resolve_contract() {
     let trigger = ch
         .build_payload(&sample_notification(EventAction::Trigger))
         .unwrap();
-    assert_eq!(trigger["routing_key"], "rk-123");
+    assert_eq!(trigger["routing_key"], VALID_PD_KEY);
     assert_eq!(trigger["event_action"], "trigger");
     assert_eq!(
         trigger["dedup_key"],
@@ -354,6 +420,46 @@ fn pagerduty_payload_shapes_severity_mapping_truncation_and_resolve_contract() {
         .event_action(EventAction::Resolve)
         .build();
     assert!(ch.build_payload(&missing_key).is_err());
+}
+
+#[test]
+fn pagerduty_enforces_512kib_serialized_payload_budget_with_multibyte_and_escapes() {
+    let ch = PagerDutyChannel::new(
+        "pd_big",
+        &json!({
+            "type": "pagerduty",
+            "routing_key": VALID_PD_KEY,
+            "source": "🔥".repeat(2000),
+            "component": "é".repeat(2000),
+            "group": "\"\\\u{0001}".repeat(1000),
+            "class": "c".repeat(2000)
+        }),
+    )
+    .unwrap();
+
+    let mut builder = Notification::builder("🔥\"\\\u{0001}".repeat(500))
+        .body("é\"\u{0001}".repeat(200_000))
+        .severity(Severity::Critical)
+        .event_action(EventAction::Trigger)
+        .dedup_key("pa1-bounded-budget-key");
+    for i in 0..300 {
+        builder = builder.field(format!("field_{i}"), "🔥\"\u{0002}".repeat(1000));
+    }
+    let payload = ch.build_payload(&builder.build()).unwrap();
+    let serialized = serde_json::to_vec(&payload).unwrap();
+    assert!(
+        serialized.len() <= 512 * 1024,
+        "serialized payload exceeded PagerDuty 512 KiB limit: {} bytes",
+        serialized.len()
+    );
+    // Required fields and correlation key are always preserved intact.
+    assert_eq!(payload["routing_key"], VALID_PD_KEY);
+    assert_eq!(payload["event_action"], "trigger");
+    assert_eq!(payload["dedup_key"], "pa1-bounded-budget-key");
+    assert_eq!(payload["payload"]["severity"], "critical");
+    assert!(!payload["payload"]["summary"].as_str().unwrap().is_empty());
+    assert!(!payload["payload"]["source"].as_str().unwrap().is_empty());
+    assert!(payload["payload"]["timestamp"].as_str().is_some());
 }
 
 #[test]
@@ -574,6 +680,104 @@ fn opsgenie_request_shapes_encoding_truncation_and_bounds() {
     assert!(ch.build_request(&missing_key).is_err());
 }
 
+#[test]
+fn opsgenie_dot_segment_aliases_hash_consistently_and_preserve_close_path() {
+    let ch = OpsgenieChannel::new(
+        "og_dots",
+        &json!({
+            "type": "opsgenie",
+            "api_key": "og-key-123"
+        }),
+    )
+    .unwrap();
+
+    for dot_alias in [".", ".."] {
+        let trigger = Notification::builder("alert")
+            .event_action(EventAction::Trigger)
+            .dedup_key(dot_alias)
+            .build();
+        let resolve = Notification::builder("recovered")
+            .event_action(EventAction::Resolve)
+            .dedup_key(dot_alias)
+            .build();
+
+        let (_, trig_body) = ch.build_request(&trigger).unwrap();
+        let (close_url, _) = ch.build_request(&resolve).unwrap();
+        let hashed = trig_body["alias"].as_str().unwrap();
+        assert!(hashed.starts_with("og1-"), "got {hashed}");
+
+        let parsed = url::Url::parse(&close_url).unwrap();
+        assert_eq!(parsed.path(), format!("/v2/alerts/{hashed}/close"));
+        assert_eq!(parsed.query(), Some("identifierType=alias"));
+    }
+}
+
+#[tokio::test]
+async fn pagerduty_and_opsgenie_classify_egress_denial_as_permanent_without_retries() {
+    let channels = parse_channels(&json!({
+        "pd_denied": {
+            "type": "pagerduty",
+            "routing_key": "relay-key",
+            "api_url": "http://169.254.169.254/v2/enqueue"
+        },
+        "og_denied": {
+            "type": "opsgenie",
+            "api_key": "og-key-123",
+            "api_url": "http://169.254.169.254"
+        }
+    }))
+    .unwrap();
+
+    let public_only_http = PluginHttpClient::default_with_backend_allow_ips(
+        BackendEgressPolicy::from_allow_ips(BackendAllowIps::Public),
+    );
+    let trigger = Arc::new(sample_notification(EventAction::Trigger));
+    let extras = Arc::new(HashMap::new());
+
+    for (name, expected_kind) in [("pd_denied", "pagerduty"), ("og_denied", "opsgenie")] {
+        let ch = Arc::clone(&channels[name]);
+        let attempt = ch
+            .dispatch_classified(&trigger, &extras, &public_only_http)
+            .await;
+        match attempt {
+            DeliveryAttempt::Failed { class, message } => {
+                assert_eq!(
+                    class,
+                    FailureClass::Permanent,
+                    "{expected_kind} egress denial must be permanent: {message}"
+                );
+            }
+            other => panic!("expected permanent failure for {expected_kind}, got {other:?}"),
+        }
+
+        // Through dispatch_one with retries enabled, egress denial still fails
+        // permanently without consuming retries or counting as transient.
+        let metrics = Arc::new(DeliveryMetrics::new());
+        let generation = DispatchGeneration::with_metrics(Arc::clone(&metrics));
+        let sem = Arc::new(Semaphore::new(1));
+        assert!(dispatch_one(
+            Arc::clone(&trigger),
+            Arc::clone(&extras),
+            ch,
+            Arc::clone(&sem),
+            public_only_http.clone(),
+            generation,
+            DeliveryRetryPolicy {
+                max_retries: 3,
+                ..DeliveryRetryPolicy::DEFAULT
+            },
+            "egress_test",
+            None,
+        ));
+        let _permit = sem.acquire().await.unwrap();
+        let snap = metrics.channel_snapshot(expected_kind);
+        assert_eq!(snap.attempted, 1);
+        assert_eq!(snap.failed_permanent, 1);
+        assert_eq!(snap.failed_transient, 0);
+        assert_eq!(snap.succeeded, 0);
+    }
+}
+
 #[tokio::test]
 async fn pagerduty_and_opsgenie_end_to_end_wire_delivery_and_metrics() {
     let (pd_addr, pd_captured, pd_server) = spawn_capture_server(vec![
@@ -709,8 +913,11 @@ fn notification_field_constructor_preserved_for_pagerduty_and_opsgenie() {
         .event_action(EventAction::Info)
         .fields(vec![NotificationField::new("Key", "Val")])
         .build();
-    let pd =
-        PagerDutyChannel::new("pd", &json!({"type": "pagerduty", "routing_key": "rk"})).unwrap();
+    let pd = PagerDutyChannel::new(
+        "pd",
+        &json!({"type": "pagerduty", "routing_key": VALID_PD_KEY}),
+    )
+    .unwrap();
     let p = pd.build_payload(&n).unwrap();
     assert_eq!(p["event_action"], "trigger");
     assert_eq!(p["payload"]["custom_details"]["fields"]["Key"], "Val");

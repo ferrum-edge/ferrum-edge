@@ -9,16 +9,17 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use http::header::{HeaderName, HeaderValue};
 use serde_json::Value;
 use url::Url;
 
 use crate::config::BackendEgressPolicy;
-use crate::plugins::utils::http_client::PluginHttpClient;
+use crate::plugins::utils::http_client::{PluginHttpClient, PluginHttpFailure};
 use crate::plugins::utils::plugin_secret_env::validate_plugin_secret_env_name;
 use crate::plugins::utils::response_body::{BoundedReadError, measure_response_body_bounded};
-use crate::retry::{ErrorClass, classify_reqwest_error};
+use crate::retry::ErrorClass;
 use crate::util::unknown_keys::{near_miss_for_missing_key, reject_unknown_keys};
 
 use super::notification::Notification;
@@ -452,6 +453,12 @@ pub(super) fn normalize_correlation_key(raw: &str, max_chars: usize, prefix: &st
     if raw.chars().count() <= max_chars {
         return raw.to_string();
     }
+    hash_correlation_key(raw, prefix)
+}
+
+/// Deterministically hash `raw` into a fixed-length ASCII correlation key
+/// (`<prefix>-<64 lowercase hex chars>`).
+pub(super) fn hash_correlation_key(raw: &str, prefix: &str) -> String {
     use crate::fips::approved::Sha256;
     let mut hasher = Sha256::new();
     hasher.update(b"ferrum-edge/notifications/correlation-key/v1");
@@ -459,6 +466,45 @@ pub(super) fn normalize_correlation_key(raw: &str, max_chars: usize, prefix: &st
     hasher.update((raw.len() as u64).to_le_bytes());
     hasher.update(raw.as_bytes());
     format!("{prefix}-{}", hex::encode(hasher.finalize()))
+}
+
+/// Return the exact serialized UTF-8 byte length of `ch` inside a JSON string
+/// literal (excluding the surrounding quotes).
+#[inline]
+pub(super) fn json_escaped_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\u{0008}' | '\u{000C}' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6, // `\u00XX`
+        c => c.len_utf8(),
+    }
+}
+
+/// Truncate `input` so its JSON-serialized string representation (including the
+/// two surrounding `"` quotes) fits within `max_json_bytes`, preserving valid
+/// UTF-8 boundaries and appending `"..."` when truncated and room permits.
+pub(super) fn truncate_json_string_to_bytes(input: &str, max_json_bytes: usize) -> String {
+    if max_json_bytes < 2 {
+        return String::new();
+    }
+    let content_budget = max_json_bytes - 2;
+    let total_escaped: usize = input.chars().map(json_escaped_char_len).sum();
+    if total_escaped <= content_budget {
+        return input.to_string();
+    }
+    let ellipsis = if content_budget >= 3 { "..." } else { "" };
+    let target = content_budget - ellipsis.len();
+    let mut used = 0usize;
+    let mut out = String::new();
+    for ch in input.chars() {
+        let len = json_escaped_char_len(ch);
+        if used + len > target {
+            break;
+        }
+        used += len;
+        out.push(ch);
+    }
+    out.push_str(ellipsis);
+    out
 }
 
 pub(super) fn validate_webhook_url(url: &str, channel: &str, kind: &str) -> Result<(), String> {
@@ -471,6 +517,75 @@ pub(super) fn validate_notification_url(
     kind: &str,
     field: &str,
 ) -> Result<(), String> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "channel {channel:?} ({kind}): invalid `{field}`: URL must not contain whitespace or control characters"
+        ));
+    }
+    let after_scheme = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        &url[7..]
+    } else if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        &url[8..]
+    } else {
+        // Provide a scheme-specific error when a different scheme is parsed
+        // (e.g. `ftp://...`), otherwise reject malformed scheme syntax.
+        if let Ok(parsed) = Url::parse(url)
+            && !matches!(parsed.scheme(), "http" | "https")
+        {
+            return Err(format!(
+                "channel {channel:?} ({kind}): `{field}` must use http:// or https:// (got {:?})",
+                parsed.scheme()
+            ));
+        }
+        return Err(format!(
+            "channel {channel:?} ({kind}): `{field}` must use http:// or https://"
+        ));
+    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() || authority.contains('\\') {
+        return Err(format!(
+            "channel {channel:?} ({kind}): `{field}` must include a valid hostname"
+        ));
+    }
+    if authority.contains('@') {
+        return Err(format!(
+            "channel {channel:?} ({kind}): `{field}` must not include username or password credentials"
+        ));
+    }
+    let port_part = if let Some(rest) = authority.strip_prefix('[') {
+        let Some(close) = rest.find(']') else {
+            return Err(format!(
+                "channel {channel:?} ({kind}): invalid `{field}`: malformed IPv6 host"
+            ));
+        };
+        let after_bracket = &rest[close + 1..];
+        if after_bracket.is_empty() {
+            None
+        } else if let Some(port) = after_bracket.strip_prefix(':') {
+            Some(port)
+        } else {
+            return Err(format!(
+                "channel {channel:?} ({kind}): invalid `{field}`: invalid authority"
+            ));
+        }
+    } else if let Some((_, port)) = authority.rsplit_once(':') {
+        Some(port)
+    } else {
+        None
+    };
+    if let Some(port) = port_part
+        && (port.is_empty()
+            || port.len() > 5
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return Err(format!(
+            "channel {channel:?} ({kind}): invalid `{field}`: invalid port"
+        ));
+    }
     let parsed = Url::parse(url)
         .map_err(|_| format!("channel {channel:?} ({kind}): invalid `{field}`: invalid URL"))?;
     match parsed.scheme() {
@@ -549,14 +664,39 @@ pub(super) async fn dispatch_json_request_classified(
         req = req.header(name.clone(), value.clone());
     }
     let req = req.json(payload);
+    let latency = AtomicU64::new(0);
     let resp = match http
-        .execute_with_redacted_url(req, client_label, &redacted_url)
+        .execute_redacted_tracked_classified_single_attempt(
+            req,
+            client_label,
+            &redacted_url,
+            &latency,
+        )
         .await
     {
         Ok(resp) => resp,
-        Err(error) => return transport_failure(channel, &error, &redacted_url),
+        Err(failure) => return classified_transport_failure(channel, &failure, &redacted_url),
     };
     finalize_dispatch_response_classified(resp, channel, &redacted_url).await
+}
+
+pub(super) fn classified_transport_failure(
+    channel: &str,
+    failure: &PluginHttpFailure,
+    redacted_url: &str,
+) -> DeliveryAttempt {
+    let class = if failure.error_class == ErrorClass::DispatchPolicyRejected {
+        FailureClass::Permanent
+    } else {
+        FailureClass::Transient
+    };
+    DeliveryAttempt::failed(
+        class,
+        format!(
+            "{channel} dispatch failed ({}) calling {redacted_url}",
+            failure.error_class
+        ),
+    )
 }
 
 pub(super) fn client_unavailable(channel: &str, redacted_url: &str) -> DeliveryAttempt {
@@ -565,25 +705,6 @@ pub(super) fn client_unavailable(channel: &str, redacted_url: &str) -> DeliveryA
         format!(
             "{channel} dispatch failed (plugin HTTP client unavailable) calling {redacted_url}"
         ),
-    )
-}
-
-pub(super) fn transport_failure(
-    channel: &str,
-    error: &reqwest::Error,
-    redacted_url: &str,
-) -> DeliveryAttempt {
-    let error_class = classify_reqwest_error(error);
-    let class = if error.is_builder() || error_class == ErrorClass::DispatchPolicyRejected {
-        FailureClass::Permanent
-    } else {
-        FailureClass::Transient
-    };
-    // Never render `reqwest::Error`: its Display includes the complete request
-    // URL, whose path/query commonly contains webhook credentials.
-    DeliveryAttempt::failed(
-        class,
-        format!("{channel} dispatch failed ({error_class}) calling {redacted_url}"),
     )
 }
 

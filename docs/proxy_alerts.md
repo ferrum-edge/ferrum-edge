@@ -46,13 +46,6 @@ This plugin is a lightweight in-gateway alerting surface — useful when you wan
       "api_key_env": "FERRUM_PLUGIN_SECRET_OPSGENIE_API_KEY",
       "region": "us",
       "tags": ["edge", "prod"]
-    },
-    "pagerduty_v2": {
-      "type": "webhook",
-      "url": "https://events.pagerduty.com/v2/enqueue",
-      "method": "POST",
-      "headers": { "Content-Type": "application/json" },
-      "body_template": "{\"routing_key\":\"$ROUTING_KEY\",\"event_action\":\"${event_action}\",\"dedup_key\":\"${incident_key}\",\"payload\":{\"summary\":\"${rule_name}: ${reason}\",\"source\":\"${proxy_name}\",\"severity\":\"${severity}\"}}"
     }
   },
 
@@ -65,7 +58,7 @@ This plugin is a lightweight in-gateway alerting surface — useful when you wan
       "window_seconds": 60,
       "threshold_percent": 5.0,
       "min_request_count": 100,
-      "channels": ["ops_slack", "pagerduty_v2"],
+      "channels": ["ops_slack", "ops_pagerduty", "ops_opsgenie"],
       "cooldown_seconds": 300,
       "recovery": { "resolved_window_seconds": 300 },
       "severity": "high"
@@ -76,7 +69,28 @@ This plugin is a lightweight in-gateway alerting surface — useful when you wan
 
 See [docs/notifications.md](notifications.md#channel-json-schema) for the full per-channel field reference (including `*_env` secret-resolver forms).
 
-Native `pagerduty` and `opsgenie` channels automatically correlate Trigger, reminders, and Resolve using the plugin's per-policy `incident_key` (sent as PagerDuty `dedup_key` and Opsgenie `alias`). The generic `webhook` PagerDuty Events v2 example above sets `dedup_key` to `${incident_key}` explicitly. PagerDuty only closes the incident whose `dedup_key` a `resolve` event carries; without it the Trigger opens an incident under a PagerDuty-generated key the gateway never learns, and the later Resolve cannot close it. Use the same variable for any custom webhook receiver that correlates Trigger and Resolve (for example an Opsgenie webhook `alias`).
+Native `pagerduty` and `opsgenie` channels automatically correlate Trigger, reminders, and Resolve using the plugin's per-policy `incident_key` (sent as PagerDuty `dedup_key` and Opsgenie `alias`) and map Ferrum severities (`info`/`low`/`medium`/`high`/`critical`) onto each vendor's native severity/priority enum.
+
+#### Custom webhook correlation example
+
+If you forward alerts through a custom `webhook` channel instead of a native integration, pass `${incident_key}` as the receiver's correlation key (for example `"dedup_key":"${incident_key}"` for a PagerDuty-compatible relay) and inject credentials via `url_env` or `headers` (remember PagerDuty Events v2 only accepts `critical`/`error`/`warning`/`info` severities, not Ferrum's `high`/`medium`/`low`):
+
+```jsonc
+{
+  "pagerduty_relay": {
+    "type": "webhook",
+    "url_env": "FERRUM_PLUGIN_SECRET_PAGERDUTY_RELAY_URL",
+    "method": "POST",
+    "headers": {
+      "Content-Type": "application/json",
+      "X-Relay-Token": "..."
+    },
+    "body_template": "{\"event_action\":\"${event_action}\",\"dedup_key\":\"${incident_key}\",\"payload\":{\"summary\":\"${rule_name}: ${reason}\",\"source\":\"${proxy_name}\",\"severity\":\"error\"}}"
+  }
+}
+```
+
+Without `dedup_key` (or Opsgenie `alias`), a Trigger opens an incident under a receiver-generated key the gateway never learns, and the later Resolve cannot close it.
 
 Unknown properties are rejected at the top level and within quiet-hours, recovery, each selected rule variant, and each selected notification channel. The `channels` map stays open for arbitrary channel names, and generic webhook `headers` stay open for arbitrary header names.
 

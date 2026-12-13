@@ -12955,7 +12955,7 @@ fn proxy_alerts_schema_matches_constructor_admission() {
     retry_inversion["delivery_retry_base_ms"] = json!(2000);
     retry_inversion["delivery_retry_max_ms"] = json!(100);
 
-    let cases: [(&str, serde_json::Value, bool, bool); 35] = [
+    let cases: [(&str, serde_json::Value, bool, bool); 46] = [
         (
             "minimal webhook",
             proxy_alerts_channel_config(webhook.clone()),
@@ -13008,10 +13008,10 @@ fn proxy_alerts_schema_matches_constructor_admission() {
             true,
         ),
         (
-            "pagerduty us minimal",
+            "pagerduty us minimal 32-hex key",
             proxy_alerts_channel_config(json!({
                 "type": "pagerduty",
-                "routing_key": "pd-routing-key-123"
+                "routing_key": "0123456789abcdef0123456789abcdef"
             })),
             true,
             true,
@@ -13020,7 +13020,7 @@ fn proxy_alerts_schema_matches_constructor_admission() {
             "pagerduty eu with metadata",
             proxy_alerts_channel_config(json!({
                 "type": "pagerduty",
-                "routing_key": "pd-routing-key-123",
+                "routing_key": "0123456789ABCDEF0123456789abcdef",
                 "region": "eu",
                 "source": "edge-gw",
                 "component": "api",
@@ -13031,10 +13031,39 @@ fn proxy_alerts_schema_matches_constructor_admission() {
             true,
         ),
         (
+            "pagerduty custom api_url allows non-32-hex printable key",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "relay-custom-key",
+                "api_url": "https://[::1]:8443/v2/enqueue"
+            })),
+            true,
+            true,
+        ),
+        (
+            "pagerduty native endpoint rejects short routing_key",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "short-key"
+            })),
+            false,
+            false,
+        ),
+        (
+            "pagerduty custom api_url still rejects whitespace routing_key",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "bad key",
+                "api_url": "https://relay.example.com/v2/enqueue"
+            })),
+            false,
+            false,
+        ),
+        (
             "pagerduty invalid region",
             proxy_alerts_channel_config(json!({
                 "type": "pagerduty",
-                "routing_key": "pd-routing-key-123",
+                "routing_key": "0123456789abcdef0123456789abcdef",
                 "region": "ap"
             })),
             false,
@@ -13044,7 +13073,7 @@ fn proxy_alerts_schema_matches_constructor_admission() {
             "pagerduty mutually exclusive routing_key and routing_key_env",
             proxy_alerts_channel_config(json!({
                 "type": "pagerduty",
-                "routing_key": "pd-routing-key-123",
+                "routing_key": "0123456789abcdef0123456789abcdef",
                 "routing_key_env": "FERRUM_PLUGIN_SECRET_PD_KEY"
             })),
             false,
@@ -13054,8 +13083,68 @@ fn proxy_alerts_schema_matches_constructor_admission() {
             "pagerduty empty source",
             proxy_alerts_channel_config(json!({
                 "type": "pagerduty",
-                "routing_key": "pd-routing-key-123",
+                "routing_key": "0123456789abcdef0123456789abcdef",
                 "source": ""
+            })),
+            false,
+            false,
+        ),
+        (
+            "pagerduty api_url rejects out-of-range port 65536",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "relay-key",
+                "api_url": "https://relay.example.com:65536/v2/enqueue"
+            })),
+            false,
+            false,
+        ),
+        (
+            "pagerduty api_url rejects control char in path",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "relay-key",
+                "api_url": "https://relay.example.com/v2/\u{0001}enqueue"
+            })),
+            false,
+            false,
+        ),
+        (
+            "pagerduty api_url rejects triple slash scheme",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "relay-key",
+                "api_url": "https:///relay.example.com/v2/enqueue"
+            })),
+            false,
+            false,
+        ),
+        (
+            "pagerduty api_url rejects scheme without double slash",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "relay-key",
+                "api_url": "https:relay.example.com/v2/enqueue"
+            })),
+            false,
+            false,
+        ),
+        (
+            "pagerduty api_url rejects empty userinfo at-sign",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "relay-key",
+                "api_url": "https://@relay.example.com/v2/enqueue"
+            })),
+            false,
+            false,
+        ),
+        (
+            "pagerduty api_url rejects empty trailing port colon",
+            proxy_alerts_channel_config(json!({
+                "type": "pagerduty",
+                "routing_key": "relay-key",
+                "api_url": "https://relay.example.com:/v2/enqueue"
             })),
             false,
             false,
@@ -13082,6 +13171,26 @@ fn proxy_alerts_schema_matches_constructor_admission() {
             })),
             true,
             true,
+        ),
+        (
+            "opsgenie api_url rejects out-of-range port 65536",
+            proxy_alerts_channel_config(json!({
+                "type": "opsgenie",
+                "api_key": "og-api-key-123",
+                "api_url": "https://relay.example.com:65536"
+            })),
+            false,
+            false,
+        ),
+        (
+            "opsgenie api_url rejects control char in base path",
+            proxy_alerts_channel_config(json!({
+                "type": "opsgenie",
+                "api_key": "og-api-key-123",
+                "api_url": "https://relay.example.com/\u{0007}og"
+            })),
+            false,
+            false,
         ),
         (
             "opsgenie api_url with query rejected",
