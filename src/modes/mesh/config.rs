@@ -5004,12 +5004,24 @@ impl Default for MeshTrafficPolicyTls {
 }
 
 /// Outlier detection settings from Istio DestinationRule.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeshOutlierDetection {
-    /// Number of consecutive errors before ejecting a target.
+    /// Number of consecutive 5xx errors before ejecting a target (`0` disables).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consecutive_errors: Option<u32>,
+    /// Number of consecutive gateway errors (`502`, `503`, `504`) before
+    /// ejecting a target (`0` disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consecutive_gateway_errors: Option<u32>,
+    /// Number of consecutive locally originated failures before ejecting a
+    /// target when `split_external_local_origin_errors` is true (`0` disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consecutive_local_origin_failures: Option<u32>,
+    /// Split locally originated transport errors from external HTTP 5xx/gateway
+    /// error streaks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_external_local_origin_errors: Option<bool>,
     /// Detection interval in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_seconds: Option<u64>,
@@ -5019,6 +5031,10 @@ pub struct MeshOutlierDetection {
     /// Maximum percentage of hosts that can be ejected (0-100).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ejection_percent: Option<u8>,
+    /// Minimum healthy host percentage (0-100) below which outlier detection
+    /// is disabled (`0` disables the floor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_health_percent: Option<u8>,
 }
 
 /// Load balancer configuration from Istio DestinationRule.
@@ -9344,6 +9360,31 @@ fn validate_mesh_outlier_detection(
     // would make a valid Istio config fail mesh startup/reload, so only reject
     // negatives-via-overflow ranges and the degenerate zero-interval /
     // zero-base-ejection cases that disable recovery.
+    if let Some(consecutive_errors) = outlier.consecutive_errors
+        && consecutive_errors > crate::config::types::MAX_CONSECUTIVE_OUTLIER_THRESHOLD
+    {
+        errors.push(format!(
+            "{context}.consecutive_errors: must be at most {}",
+            crate::config::types::MAX_CONSECUTIVE_OUTLIER_THRESHOLD
+        ));
+    }
+    if let Some(consecutive_gateway_errors) = outlier.consecutive_gateway_errors
+        && consecutive_gateway_errors > crate::config::types::MAX_CONSECUTIVE_OUTLIER_THRESHOLD
+    {
+        errors.push(format!(
+            "{context}.consecutive_gateway_errors: must be at most {}",
+            crate::config::types::MAX_CONSECUTIVE_OUTLIER_THRESHOLD
+        ));
+    }
+    if let Some(consecutive_local_origin_failures) = outlier.consecutive_local_origin_failures
+        && consecutive_local_origin_failures
+            > crate::config::types::MAX_CONSECUTIVE_OUTLIER_THRESHOLD
+    {
+        errors.push(format!(
+            "{context}.consecutive_local_origin_failures: must be at most {}",
+            crate::config::types::MAX_CONSECUTIVE_OUTLIER_THRESHOLD
+        ));
+    }
     if matches!(outlier.interval_seconds, Some(0)) {
         errors.push(format!(
             "{context}.interval_seconds: must be greater than 0"
@@ -9364,6 +9405,13 @@ fn validate_mesh_outlier_detection(
     {
         errors.push(format!(
             "{context}.max_ejection_percent: must be from 0 to 100"
+        ));
+    }
+    if let Some(min_health_percent) = outlier.min_health_percent
+        && min_health_percent > 100
+    {
+        errors.push(format!(
+            "{context}.min_health_percent: must be from 0 to 100"
         ));
     }
 }

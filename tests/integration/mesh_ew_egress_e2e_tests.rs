@@ -1822,6 +1822,7 @@ fn an_exact_destination_rule_governs_the_east_west_passthrough_leg() {
                 interval_seconds: None,
                 base_ejection_seconds: None,
                 max_ejection_percent: None,
+                ..Default::default()
             }),
             ..MeshTrafficPolicy::default()
         },

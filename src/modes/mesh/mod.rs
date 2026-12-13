@@ -18169,14 +18169,12 @@ pub(crate) fn apply_outlier_detection_to_passive(
 ) {
     match od.consecutive_errors {
         Some(0) => {
-            // Istio `consecutive5xxErrors: 0` disables the 5xx detector,
-            // including locally originated connection failures that Envoy
-            // counts in that bucket when split mode is off (the default;
-            // Ferrum's split mode is deferred). It must not map to
-            // threshold 0 (which would eject on the first failure). The
-            // sentinel is normally Istio-translated, while direct native
-            // configuration may opt in explicitly.
+            // Istio `consecutive5xxErrors: 0` disables the 5xx detector. It
+            // must not map to threshold 0 (which would eject on the first
+            // failure). Gateway-error and split local-origin detectors remain
+            // independent.
             passive.consecutive_5xx_ejection_disabled = true;
+            passive.consecutive_error_mode = true;
         }
         Some(consecutive) => {
             // A higher-precedence overlay with an explicit positive threshold
@@ -18187,6 +18185,39 @@ pub(crate) fn apply_outlier_detection_to_passive(
         }
         None if !passive.consecutive_error_mode && !passive.consecutive_5xx_ejection_disabled => {
             passive.unhealthy_threshold = 5;
+            passive.consecutive_error_mode = true;
+        }
+        None => {}
+    }
+    match od.consecutive_gateway_errors {
+        Some(0) => {
+            passive.consecutive_gateway_errors = None;
+        }
+        Some(consecutive) => {
+            passive.consecutive_gateway_errors = Some(consecutive);
+            passive.consecutive_error_mode = true;
+        }
+        None => {}
+    }
+    if let Some(split) = od.split_external_local_origin_errors {
+        passive.split_external_local_origin_errors = split;
+    }
+    match od.consecutive_local_origin_failures {
+        Some(0) => {
+            // Preserve `Some(0)` so a later overlay that omits this field does
+            // not re-apply Istio's default of 5 when split mode is enabled.
+            passive.consecutive_local_origin_failures = Some(0);
+        }
+        Some(consecutive) => {
+            passive.consecutive_local_origin_failures = Some(consecutive);
+            passive.consecutive_error_mode = true;
+        }
+        None if passive.split_external_local_origin_errors
+            && passive.consecutive_local_origin_failures.is_none() =>
+        {
+            // Istio defaults `consecutiveLocalOriginFailures` to 5 when
+            // `splitExternalLocalOriginErrors` is true and no tier set it.
+            passive.consecutive_local_origin_failures = Some(5);
             passive.consecutive_error_mode = true;
         }
         None => {}
@@ -18204,6 +18235,11 @@ pub(crate) fn apply_outlier_detection_to_passive(
         }
         None => {}
     }
+    match od.min_health_percent {
+        Some(0) => passive.min_health_percent = None,
+        Some(min_pct) => passive.min_health_percent = Some(min_pct),
+        None => {}
+    }
 }
 
 fn merge_outlier_detection_overlay(
@@ -18213,6 +18249,15 @@ fn merge_outlier_detection_overlay(
     if overlay.consecutive_errors.is_some() {
         accumulated.consecutive_errors = overlay.consecutive_errors;
     }
+    if overlay.consecutive_gateway_errors.is_some() {
+        accumulated.consecutive_gateway_errors = overlay.consecutive_gateway_errors;
+    }
+    if overlay.consecutive_local_origin_failures.is_some() {
+        accumulated.consecutive_local_origin_failures = overlay.consecutive_local_origin_failures;
+    }
+    if overlay.split_external_local_origin_errors.is_some() {
+        accumulated.split_external_local_origin_errors = overlay.split_external_local_origin_errors;
+    }
     if overlay.interval_seconds.is_some() {
         accumulated.interval_seconds = overlay.interval_seconds;
     }
@@ -18221,6 +18266,9 @@ fn merge_outlier_detection_overlay(
     }
     if overlay.max_ejection_percent.is_some() {
         accumulated.max_ejection_percent = overlay.max_ejection_percent;
+    }
+    if overlay.min_health_percent.is_some() {
+        accumulated.min_health_percent = overlay.min_health_percent;
     }
 }
 
@@ -33386,6 +33434,7 @@ mod tests {
                         interval_seconds: Some(33),
                         base_ejection_seconds: Some(44),
                         max_ejection_percent: None,
+                        ..Default::default()
                     }),
                     ..MeshTrafficPolicy::default()
                 }),
@@ -33397,6 +33446,7 @@ mod tests {
                             interval_seconds: None,
                             base_ejection_seconds: None,
                             max_ejection_percent: None,
+                            ..Default::default()
                         }),
                         ..MeshTrafficPolicy::default()
                     },
@@ -37349,6 +37399,7 @@ mod tests {
                             interval_seconds: Some(20),
                             base_ejection_seconds: None,
                             max_ejection_percent: None,
+                            ..Default::default()
                         }),
                         ..MeshTrafficPolicy::default()
                     }),
@@ -37810,6 +37861,7 @@ mod tests {
                     interval_seconds: Some(30),
                     base_ejection_seconds: Some(60),
                     max_ejection_percent: Some(40),
+                    ..Default::default()
                 }),
                 ..MeshTrafficPolicy::default()
             },
@@ -37823,6 +37875,7 @@ mod tests {
                     interval_seconds: None,
                     base_ejection_seconds: None,
                     max_ejection_percent: None,
+                    ..Default::default()
                 }),
                 ..MeshTrafficPolicy::default()
             },

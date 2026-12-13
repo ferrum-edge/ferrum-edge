@@ -1412,9 +1412,13 @@ fn request_authentication_output_claim_to_headers_is_not_deferred() {
 }
 
 /// The `outlierDetection` knobs Ferrum parses past must be visible, with no
-/// operator-configured value echoed into the status object.
+/// All supported `outlierDetection` fields — including gateway errors, split
+/// local-origin failures, and `minHealthPercent` — are enforced across
+/// top-level, `portLevelSettings`, and `subsets` policies, so none of them
+/// appear in `deferred_fields`. `subsets[].trafficPolicy.portLevelSettings`
+/// remains deferred as an unsupported tier.
 #[test]
-fn destination_rule_reports_unenforced_outlier_fields_as_deferred() {
+fn destination_rule_enforced_outlier_fields_are_not_deferred() {
     let deferred = deferred_fields_for(object(
         "networking.istio.io/v1",
         "DestinationRule",
@@ -1428,113 +1432,43 @@ fn destination_rule_reports_unenforced_outlier_fields_as_deferred() {
                     "consecutiveLocalOriginFailures": 2,
                     "minHealthPercent": 40,
                     "splitExternalLocalOriginErrors": true
-                }
-            }
-        }),
-    ));
-
-    for field in [
-        "consecutiveGatewayErrors",
-        "consecutiveLocalOriginFailures",
-        "minHealthPercent",
-        "splitExternalLocalOriginErrors",
-    ] {
-        assert!(
-            deferred.iter().any(|entry| entry.contains(field)),
-            "{field} must be reported as deferred: {deferred:?}"
-        );
-    }
-    assert!(
-        !deferred.iter().any(|entry| entry.contains("40")),
-        "labels must not echo configured values: {deferred:?}"
-    );
-    assert!(
-        deferred.iter().any(|entry| entry == SPLIT_TOP_LEVEL_LABEL),
-        "top-level split=true must carry the top-level label: {deferred:?}"
-    );
-}
-
-const SPLIT_TOP_LEVEL_LABEL: &str = "trafficPolicy.outlierDetection.splitExternalLocalOriginErrors \
-     (not applied: local-origin failures share the consecutive5xxErrors bucket)";
-const SPLIT_PORT_LEVEL_LABEL: &str = "trafficPolicy.portLevelSettings[].outlierDetection.\
-     splitExternalLocalOriginErrors (not applied: local-origin failures share the \
-     consecutive5xxErrors bucket)";
-const SPLIT_SUBSET_LABEL: &str = "subsets[].trafficPolicy.outlierDetection.\
-     splitExternalLocalOriginErrors (not applied: local-origin failures share the \
-     consecutive5xxErrors bucket)";
-
-fn split_labels(deferred: &[String]) -> Vec<&str> {
-    deferred
-        .iter()
-        .map(String::as_str)
-        .filter(|entry| entry.contains("splitExternalLocalOriginErrors"))
-        .collect()
-}
-
-/// `splitExternalLocalOriginErrors: false` is Istio's default and the only
-/// mode Ferrum implements, so it must not be reported as a deferred gap; a
-/// `true` value is reported under the scope of the tier that carries it.
-#[test]
-fn destination_rule_split_local_origin_is_reported_per_tier() {
-    let deferred = deferred_fields_for(object(
-        "networking.istio.io/v1",
-        "DestinationRule",
-        "dr-outlier-split-false",
-        json!({
-            "host": "reviews.default.svc.cluster.local",
-            "trafficPolicy": {
-                "outlierDetection": {
-                    "consecutive5xxErrors": 5,
-                    "splitExternalLocalOriginErrors": false
-                }
-            }
-        }),
-    ));
-    assert!(split_labels(&deferred).is_empty(), "{deferred:?}");
-
-    // Top-level false, subset true: only the subset scope is named.
-    let deferred = deferred_fields_for(object(
-        "networking.istio.io/v1",
-        "DestinationRule",
-        "dr-outlier-split-subset",
-        json!({
-            "host": "reviews.default.svc.cluster.local",
-            "trafficPolicy": {
-                "outlierDetection": {"splitExternalLocalOriginErrors": false}
+                },
+                "portLevelSettings": [{
+                    "port": {"number": 8080},
+                    "outlierDetection": {
+                        "consecutiveGatewayErrors": 2,
+                        "consecutiveLocalOriginFailures": 4,
+                        "minHealthPercent": 50,
+                        "splitExternalLocalOriginErrors": true
+                    }
+                }]
             },
             "subsets": [{
                 "name": "v1",
                 "labels": {"version": "v1"},
                 "trafficPolicy": {
-                    "outlierDetection": {"splitExternalLocalOriginErrors": true}
+                    "outlierDetection": {
+                        "consecutiveGatewayErrors": 1,
+                        "consecutiveLocalOriginFailures": 3,
+                        "minHealthPercent": 25,
+                        "splitExternalLocalOriginErrors": true
+                    }
                 }
             }]
         }),
     ));
-    assert_eq!(split_labels(&deferred), vec![SPLIT_SUBSET_LABEL]);
 
+    assert!(
+        deferred.is_empty(),
+        "supported outlierDetection fields must not appear in deferred_fields: {deferred:?}"
+    );
+
+    // A subset's own portLevelSettings are still never parsed and keep the
+    // generic unsupported-tier entry.
     let deferred = deferred_fields_for(object(
         "networking.istio.io/v1",
         "DestinationRule",
-        "dr-outlier-split-port",
-        json!({
-            "host": "reviews.default.svc.cluster.local",
-            "trafficPolicy": {
-                "portLevelSettings": [{
-                    "port": {"number": 8080},
-                    "outlierDetection": {"splitExternalLocalOriginErrors": true}
-                }]
-            }
-        }),
-    ));
-    assert_eq!(split_labels(&deferred), vec![SPLIT_PORT_LEVEL_LABEL]);
-
-    // A subset's own portLevelSettings are never parsed: the generic
-    // unsupported-tier entry covers them and no split label is invented.
-    let deferred = deferred_fields_for(object(
-        "networking.istio.io/v1",
-        "DestinationRule",
-        "dr-outlier-split-subset-port",
+        "dr-outlier-subset-port",
         json!({
             "host": "reviews.default.svc.cluster.local",
             "subsets": [{
@@ -1549,7 +1483,6 @@ fn destination_rule_split_local_origin_is_reported_per_tier() {
             }]
         }),
     ));
-    assert!(split_labels(&deferred).is_empty(), "{deferred:?}");
     assert!(
         deferred
             .iter()

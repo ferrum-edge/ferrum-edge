@@ -453,8 +453,7 @@ fn malformed_outlier_detection_values_fail_closed() {
 }
 
 #[test]
-fn unenforced_outlier_fields_do_not_reject_the_resource() {
-    // They are reported through `deferred_fields` (status-planning tests).
+fn extended_outlier_fields_are_translated_and_validated() {
     let mesh = translate_in(
         "default",
         &[destination_rule(json!({
@@ -465,14 +464,51 @@ fn unenforced_outlier_fields_do_not_reject_the_resource() {
             "splitExternalLocalOriginErrors": true
         }))],
     )
-    .expect("deferred outlier fields are accepted, not rejected");
-    assert!(
-        mesh.destination_rules[0]
-            .traffic_policy
-            .as_ref()
-            .and_then(|policy| policy.outlier_detection.as_ref())
-            .is_some()
-    );
+    .expect("valid extended outlier fields translate cleanly");
+    let outlier = mesh.destination_rules[0]
+        .traffic_policy
+        .as_ref()
+        .and_then(|policy| policy.outlier_detection.as_ref())
+        .expect("outlierDetection should be translated");
+    assert_eq!(outlier.consecutive_errors, Some(5));
+    assert_eq!(outlier.consecutive_gateway_errors, Some(3));
+    assert_eq!(outlier.consecutive_local_origin_failures, Some(2));
+    assert_eq!(outlier.min_health_percent, Some(40));
+    assert_eq!(outlier.split_external_local_origin_errors, Some(true));
+
+    // Reject out-of-range or wrong-typed extended outlierDetection fields.
+    for (field, payload) in [
+        (
+            "consecutiveGatewayErrors",
+            json!({ "consecutiveGatewayErrors": -1 }),
+        ),
+        (
+            "consecutiveGatewayErrors",
+            json!({ "consecutiveGatewayErrors": 16_777_216 }),
+        ),
+        (
+            "consecutiveLocalOriginFailures",
+            json!({ "consecutiveLocalOriginFailures": "2" }),
+        ),
+        (
+            "consecutiveLocalOriginFailures",
+            json!({ "consecutiveLocalOriginFailures": 16_777_216 }),
+        ),
+        (
+            "splitExternalLocalOriginErrors",
+            json!({ "splitExternalLocalOriginErrors": "true" }),
+        ),
+        ("minHealthPercent", json!({ "minHealthPercent": 101 })),
+        ("minHealthPercent", json!({ "minHealthPercent": -5 })),
+    ] {
+        let error = translate_in("default", &[destination_rule(payload)])
+            .expect_err("invalid extended outlierDetection value must reject translation")
+            .to_string();
+        assert!(
+            error.contains(field),
+            "expected error mentioning {field}, got: {error}"
+        );
+    }
 }
 
 #[test]
