@@ -145,7 +145,11 @@ async fn spawn_h3_gateway_with_env(
             .env("FERRUM_TLS_NO_VERIFY", "true")
             .env("FERRUM_POOL_WARMUP_ENABLED", "false");
         for (key, value) in extra_env {
-            builder = builder.env(*key, *value);
+            if *key == "FERRUM_ADMIN_JWT_SECRET" {
+                builder = builder.jwt_secret(*value);
+            } else {
+                builder = builder.env(*key, *value);
+            }
         }
         match builder.spawn().await {
             Ok(harness) => return (harness, https_port, scratch),
@@ -2075,15 +2079,69 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
         ]
     });
 
-    let (_gateway, https_port, _scratch) = spawn_h3_gateway_with_env(
+    const DIAG_JWT_SECRET: &str = "h3-grpc-web-413-diagnostic-test-secret-at-least-32-chars";
+    const DIAG_JWT_ISSUER: &str = "ferrum-edge-shared-harness";
+    let (gateway, https_port, _scratch) = spawn_h3_gateway_with_env(
         config.clone(),
         &[
             ("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", "1024"),
             ("FERRUM_DIAGNOSTIC_REFS", "all"),
+            ("FERRUM_ADMIN_JWT_SECRET", DIAG_JWT_SECRET),
+            ("FERRUM_ADMIN_JWT_ISSUER", DIAG_JWT_ISSUER),
         ],
     )
     .await;
     let client = Http3Client::insecure().expect("H3 client");
+    let admin_http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("admin http client");
+    let diag_token = {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("epoch")
+            .as_secs();
+        let claims = json!({
+            "iss": DIAG_JWT_ISSUER,
+            "sub": "h3-diag-reader",
+            "role": "viewer",
+            "scope": "diagnostics:read",
+            "ns": ["ferrum", "default"],
+            "jti": uuid::Uuid::new_v4().to_string(),
+            "iat": now,
+            "nbf": now,
+            "exp": now + 3600,
+        });
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(DIAG_JWT_SECRET.as_bytes())
+                .expect("encoding key"),
+        )
+        .expect("mint diagnostics:read JWT")
+    };
+    let lookup_diag_phase = |reference: String| {
+        let admin_http = admin_http.clone();
+        let url = gateway.admin_url(&format!("/diagnostics/v1/refs/{reference}"));
+        let token = diag_token.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let resp = admin_http
+                    .get(&url)
+                    .header("authorization", format!("Bearer {token}"))
+                    .send()
+                    .await
+                    .expect("diagnostic lookup request");
+                assert_eq!(resp.status(), StatusCode::OK, "diagnostic lookup {url}");
+                let body: Value = resp.json().await.expect("diagnostic lookup json");
+                if body["detail_available"] == true || Instant::now() >= deadline {
+                    return body;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
 
     let read_stream_response = |mut stream: crate::scaffolding::clients::Http3GrpcStream| async move {
         let (status, headers) =
@@ -2110,7 +2168,7 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
             tokio::time::timeout(Duration::from_secs(5), stream.recv_trailers())
                 .await
                 .expect("trailers timeout")
-                .unwrap_or(None)
+                .expect("response trailers")
         } else {
             None
         };
@@ -2147,10 +2205,12 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
             Some("https://app.example"),
             "oversized declared Content-Length 413 must carry gateway CORS headers for gRPC-Web"
         );
-        assert!(
-            response.headers.contains_key("x-ferrum-diagnostic-ref"),
-            "FERRUM_DIAGNOSTIC_REFS=all must stamp X-Ferrum-Diagnostic-Ref on gRPC-Web 413"
-        );
+        let diag_ref = response
+            .headers
+            .get("x-ferrum-diagnostic-ref")
+            .and_then(|v| v.to_str().ok())
+            .expect("FERRUM_DIAGNOSTIC_REFS=all must stamp X-Ferrum-Diagnostic-Ref on gRPC-Web 413")
+            .to_string();
         let exposed = response
             .headers
             .get("access-control-expose-headers")
@@ -2161,6 +2221,11 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
                 .to_ascii_lowercase()
                 .contains("x-ferrum-diagnostic-ref"),
             "gRPC-Web 413 with diagnostic ref must expose x-ferrum-diagnostic-ref in CORS: {exposed:?}"
+        );
+        let diag = lookup_diag_phase(diag_ref).await;
+        assert_eq!(
+            diag["detail"]["rejection"]["phase"], "request_body_refused_before_dispatch",
+            "pre-wire declared Content-Length 413 must record before-dispatch phase: {diag}"
         );
     }
 
@@ -2189,10 +2254,12 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
             Some("https://app.example"),
             "mid-body streaming overflow 413 must carry gateway CORS headers for gRPC-Web"
         );
-        assert!(
-            response.headers.contains_key("x-ferrum-diagnostic-ref"),
-            "FERRUM_DIAGNOSTIC_REFS=all must stamp X-Ferrum-Diagnostic-Ref on mid-body 413"
-        );
+        let diag_ref = response
+            .headers
+            .get("x-ferrum-diagnostic-ref")
+            .and_then(|v| v.to_str().ok())
+            .expect("FERRUM_DIAGNOSTIC_REFS=all must stamp X-Ferrum-Diagnostic-Ref on mid-body 413")
+            .to_string();
         let exposed = response
             .headers
             .get("access-control-expose-headers")
@@ -2203,6 +2270,11 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
                 .to_ascii_lowercase()
                 .contains("x-ferrum-diagnostic-ref"),
             "mid-body gRPC-Web 413 with diagnostic ref must expose x-ferrum-diagnostic-ref in CORS: {exposed:?}"
+        );
+        let diag = lookup_diag_phase(diag_ref).await;
+        assert_eq!(
+            diag["detail"]["rejection"]["phase"], "request_body_refused_during_dispatch",
+            "post-handoff mid-body overflow 413 must record during-dispatch phase: {diag}"
         );
     }
 
@@ -2227,12 +2299,29 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
         let response = read_stream_response(stream).await;
         assert_eq!(response.status, StatusCode::PAYLOAD_TOO_LARGE);
         assert!(
+            response.body_error.is_none(),
+            "plain HTTP 413 response body must complete cleanly: {:?}",
+            response.body_error
+        );
+        assert!(
+            response.trailers.is_none(),
+            "plain HTTP 413 must emit no trailers: {:?}",
+            response.trailers
+        );
+        assert!(
             !response.headers.contains_key("access-control-allow-origin"),
             "plain HTTP clients keep the undecorated gateway error terminal"
         );
-        assert!(
-            response.headers.contains_key("x-ferrum-diagnostic-ref"),
-            "FERRUM_DIAGNOSTIC_REFS=all must stamp plain HTTP 413 as well"
+        let diag_ref = response
+            .headers
+            .get("x-ferrum-diagnostic-ref")
+            .and_then(|v| v.to_str().ok())
+            .expect("FERRUM_DIAGNOSTIC_REFS=all must stamp plain HTTP 413 as well")
+            .to_string();
+        let diag = lookup_diag_phase(diag_ref).await;
+        assert_eq!(
+            diag["detail"]["rejection"]["phase"], "request_body_refused_during_dispatch",
+            "plain HTTP mid-body overflow 413 must record during-dispatch phase: {diag}"
         );
     }
 

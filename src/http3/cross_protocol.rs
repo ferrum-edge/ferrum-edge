@@ -3875,6 +3875,7 @@ where
                     Bytes::from_static(br#"{"error":"Request timeout"}"#),
                     false,
                     true,
+                    crate::diagnostic_ref::REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE,
                     backend_start,
                     0,
                 )
@@ -5239,6 +5240,7 @@ where
                         Bytes::from_static(br#"{"error":"Request body exceeds maximum size"}"#),
                         false,
                         true,
+                        crate::diagnostic_ref::REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE,
                         backend_start,
                         0,
                     )
@@ -6269,6 +6271,7 @@ where
                             Bytes::from_static(br#"{"error":"Request body exceeds maximum size"}"#),
                             false,
                             true,
+                            crate::diagnostic_ref::REQUEST_BODY_REFUSED_DURING_DISPATCH_PHASE,
                             backend_start,
                             bytes_sent,
                         )
@@ -13250,6 +13253,9 @@ where
 
 /// Boxed trampoline for [`write_plain_gateway_error_terminal`] so cold
 /// request-side terminal arms in `dispatch_plain` do not widen its poll frame.
+/// Stages the caller's explicit compiled-in `rejection_phase` on `ctx` so
+/// tokenless `408`/`413` refusals record accurate pre- vs during-dispatch
+/// provenance before `stamp_h3_response` runs.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn boxed_write_plain_gateway_error_terminal<'a, S>(
@@ -13260,12 +13266,14 @@ fn boxed_write_plain_gateway_error_terminal<'a, S>(
     body: Bytes,
     connection_error: bool,
     run_committed_observers: bool,
+    rejection_phase: &'static str,
     backend_start: Instant,
     bytes_sent: u64,
 ) -> BoxedPlainDispatchFuture<'a>
 where
     S: RecvStream + SendStream<Bytes> + Send + 'a,
 {
+    ctx.pending_h3_terminal_rejection_phase = Some(rejection_phase);
     Box::pin(async move {
         write_plain_gateway_error_terminal(
             stream,
@@ -13380,7 +13388,9 @@ where
     );
     let (mut normalized, mut translated) =
         normalize_reject_for_client(ctx, status, body, &headers, false);
-    let write_deadline = ctx.precommit_response_phase_bound().deadline();
+    let rejection_phase = ctx.pending_h3_terminal_rejection_phase.take();
+    let write_bound = ctx.precommit_response_phase_bound();
+    let write_deadline = write_bound.deadline();
     if run_committed_observers {
         run_cross_protocol_reject_committed_hooks_with(
             plugins,
@@ -13405,7 +13415,11 @@ where
             .await;
         }
     }
-    if let Some(termination) = ctx.precommit_response_phase_bound().expired_authorization() {
+    // Check `elapsed_authorization()` (not `expired_authorization()`): even if
+    // an earlier RPC deadline won the composed bound before the observer
+    // detached, an elapsed credential must still receive the fixed redacted
+    // 401 terminal rather than the abandoned decorated error.
+    if let Some(termination) = write_bound.elapsed_authorization() {
         ctx.record_authorization_termination_once(
             termination,
             crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
@@ -13414,32 +13428,29 @@ where
             .await;
     }
     // Tokenless request-side upload refusals (`408` / `413`) carry no
-    // `X-Gateway-Error` token; record them in the diagnostic slot before the
-    // head is written so `FERRUM_DIAGNOSTIC_REFS=all` stamps the reference (and
-    // exposes it in CORS `Access-Control-Expose-Headers` for gRPC-Web).
-    if matches!(
-        status,
-        StatusCode::REQUEST_TIMEOUT | StatusCode::PAYLOAD_TOO_LARGE
-    ) {
+    // `X-Gateway-Error` token; record their caller-supplied compiled-in phase
+    // in the diagnostic slot before the head is written so
+    // `FERRUM_DIAGNOSTIC_REFS=all` stamps the reference (and exposes it in
+    // CORS `Access-Control-Expose-Headers` for gRPC-Web).
+    if let Some(phase) = rejection_phase {
         let head_status = if translated.is_some() {
             StatusCode::OK.as_u16()
         } else {
             normalized.http_status.as_u16()
         };
-        crate::diagnostic_ref::record_rejection(
-            ctx,
-            "request_body_refused_before_dispatch",
-            head_status,
-        );
+        crate::diagnostic_ref::record_rejection(ctx, phase, head_status);
     }
-    // The upload timeout already fired (`408`), or the RPC / authorization
-    // deadline already passed while an observer was pending. Write the
-    // gateway's terminal under the bounded post-deadline grace instead of the
-    // unbounded writer, so a client withholding flow-control credit cannot hold
-    // the request open.
-    if status == StatusCode::REQUEST_TIMEOUT
-        || write_deadline.is_some_and(|at| at <= tokio::time::Instant::now())
-    {
+    let now = tokio::time::Instant::now();
+    // An elapsed RPC deadline, or a post-timeout `408` whose remaining active
+    // deadline (if any) does not expire sooner than the 1 s grace, uses the
+    // shared post-deadline grace writer. A shorter active authorization or RPC
+    // deadline still caps the `408` write below so a stalled client can never
+    // hold the stream past an active credential lifetime.
+    let timeout_uses_grace = status == StatusCode::REQUEST_TIMEOUT
+        && !write_deadline.is_some_and(|at| {
+            at > now && at < now + crate::http3::stream_util::H3_POST_DEADLINE_TERMINAL_WRITE_GRACE
+        });
+    if write_deadline.is_some_and(|at| at <= now) || timeout_uses_grace {
         return write_normalized_plain_gateway_reject_after_deadline(
             stream,
             normalized,
@@ -13449,11 +13460,14 @@ where
         )
         .await;
     }
-    // A still-active RPC or authorization deadline also bounds the wire write
-    // itself so a flow-control stall cannot outlive the deadline.
+    // A still-active RPC or authorization deadline bounds the wire write
+    // itself with a deadline-first race so a flow-control stall cannot outlive
+    // the deadline and authorization expiry is attributed once if it wins.
     if let Some(deadline) = write_deadline {
         return write_normalized_plain_gateway_reject_before_deadline(
             stream,
+            ctx,
+            write_bound,
             normalized,
             translated,
             deadline,
@@ -13626,12 +13640,16 @@ where
     result
 }
 
-/// [`write_normalized_plain_gateway_reject`] raced against a still-active RPC
-/// or authorization deadline: if the client withholds QUIC flow-control credit
-/// past `deadline`, cancel the write, reset the response stream, and halt the
-/// receive half so the terminal cannot outlive the deadline.
+/// [`write_normalized_plain_gateway_reject`] raced deadline-first against a
+/// still-active RPC or authorization deadline: if the client withholds QUIC
+/// flow-control credit past `deadline`, cancel the write, record authorization
+/// termination if an authorization bound elapsed, reset the response stream,
+/// and halt the receive half so the terminal cannot outlive the deadline.
+#[allow(clippy::too_many_arguments)]
 async fn write_normalized_plain_gateway_reject_before_deadline<S>(
     stream: &mut RequestStream<S, Bytes>,
+    ctx: &mut RequestContext,
+    bound: crate::plugins::PrecommitResponsePhaseBound,
     normalized: crate::proxy::NormalizedRejectResponse,
     translated: Option<crate::plugins::grpc_web::GrpcWebErrorResponse>,
     deadline: tokio::time::Instant,
@@ -13654,14 +13672,9 @@ where
         bytes_sent,
         false,
     );
-    let result = match crate::http3::stream_util::await_terminal_response_write_before_deadline(
-        Some(deadline),
-        write,
-    )
-    .await
-    {
-        Ok(outcome) => Ok(outcome),
-        Err(crate::http3::stream_util::H3ResponseWriteError::Write(_)) => {
+    let result = match crate::proxy::await_deadline_first(deadline, write).await {
+        Ok(Ok(outcome)) => Ok(outcome),
+        Ok(Err(_)) => {
             crate::http3::stream_util::abort_response_stream(stream);
             Ok(terminal_deadline_write_aborted_outcome(
                 status,
@@ -13671,7 +13684,13 @@ where
                 true,
             ))
         }
-        Err(crate::http3::stream_util::H3ResponseWriteError::DeadlineExceeded) => {
+        Err(()) => {
+            if let Some(termination) = bound.elapsed_authorization() {
+                ctx.record_authorization_termination_once(
+                    termination,
+                    crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
+                );
+            }
             crate::http3::stream_util::abort_response_stream(stream);
             Ok(terminal_deadline_write_aborted_outcome(
                 status,
@@ -17588,6 +17607,11 @@ mod tests {
                         body,
                         false,
                         true,
+                        if pre_wire {
+                            crate::diagnostic_ref::REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE
+                        } else {
+                            crate::diagnostic_ref::REQUEST_BODY_REFUSED_DURING_DISPATCH_PHASE
+                        },
                         Instant::now(),
                         0,
                     )
@@ -17710,6 +17734,7 @@ mod tests {
                     Bytes::from_static(br#"{"error":"Request body exceeds maximum size"}"#),
                     false,
                     true,
+                    crate::diagnostic_ref::REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE,
                     Instant::now(),
                     0,
                 ),
@@ -17774,6 +17799,163 @@ mod tests {
             assert!(
                 !outcome.body_completed,
                 "a flow-control-blocked write cancelled at the deadline must reset"
+            );
+        }
+
+        /// Even when an earlier RPC deadline wins the composed bound before a
+        /// committed observer finishes, an elapsed authorization credential
+        /// must still replace the decorated terminal with the fixed redacted
+        /// `401` (gRPC `16` `UNAUTHENTICATED`).
+        #[tokio::test]
+        async fn elapsed_authorization_behind_earlier_rpc_deadline_still_emits_401() {
+            struct CorsAndSlowObserver;
+
+            #[async_trait]
+            impl Plugin for CorsAndSlowObserver {
+                fn name(&self) -> &str {
+                    "cors_and_slow_observer"
+                }
+
+                fn applies_after_proxy_on_reject(&self) -> bool {
+                    true
+                }
+
+                fn requires_response_committed_hook(&self) -> bool {
+                    true
+                }
+
+                async fn after_proxy(
+                    &self,
+                    _ctx: &mut RequestContext,
+                    _response_status: u16,
+                    response_headers: &mut HashMap<String, String>,
+                ) -> PluginResult {
+                    response_headers.insert(
+                        "access-control-allow-origin".to_string(),
+                        "https://app.example".to_string(),
+                    );
+                    PluginResult::Continue
+                }
+
+                async fn on_response_committed(
+                    &self,
+                    _ctx: &mut RequestContext,
+                    _response_status: u16,
+                    _response_headers: &HashMap<String, String>,
+                    _body: &[u8],
+                ) {
+                    // Yield long enough that both the earlier RPC deadline and
+                    // the slightly later credential deadline have elapsed.
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            }
+
+            let plugins: Vec<Arc<dyn Plugin>> = vec![Arc::new(CorsAndSlowObserver)];
+            let mut ctx = RequestContext::new(
+                "127.0.0.1".to_string(),
+                "POST".to_string(),
+                "/echo.Echo/Upload".to_string(),
+            );
+            ctx.authenticated_identity = Some("alice".to_string());
+            crate::plugins::grpc_web::retain_negotiated_response_content_type(
+                &mut ctx,
+                "application/grpc-web+proto",
+            );
+            let mut exchange = h3_exchange("application/grpc-web+proto").await;
+            let now = tokio::time::Instant::now();
+            // Earlier RPC deadline + slightly later credential deadline, both
+            // already elapsed once the observer gate runs (simulating both
+            // expiring before resumption).
+            ctx.grpc_deadline_at = Some(now - Duration::from_millis(20));
+            ctx.credential_deadline_at = Some(now - Duration::from_millis(10));
+
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::http3::cross_protocol::boxed_write_plain_gateway_error_terminal(
+                    &mut exchange.server_stream,
+                    &plugins,
+                    &mut ctx,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Bytes::from_static(br#"{"error":"Request body exceeds maximum size"}"#),
+                    false,
+                    true,
+                    crate::diagnostic_ref::REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE,
+                    Instant::now(),
+                    0,
+                ),
+            )
+            .await
+            .expect("terminal settles promptly")
+            .expect("authorization terminal writes");
+            let (response, wire_body) = read_response(&mut exchange.client_stream).await;
+
+            assert_eq!(outcome.response_status, StatusCode::OK.as_u16());
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("access-control-allow-origin"),
+                "elapsed authorization behind an earlier RPC deadline must strip decorator headers"
+            );
+            assert!(
+                ctx.authorization_termination().is_some(),
+                "authorization termination must be recorded"
+            );
+            let wire_body = String::from_utf8_lossy(&wire_body);
+            assert!(
+                wire_body.contains("grpc-status: 16"),
+                "elapsed credential must emit gRPC UNAUTHENTICATED (16): {wire_body:?}"
+            );
+        }
+
+        /// A flow-control-blocked `408` upload-timeout terminal must be capped
+        /// by a shorter remaining authorization lifetime rather than taking the
+        /// full 1 s post-deadline grace, and must record authorization
+        /// termination when that credential expires mid-write.
+        #[tokio::test]
+        async fn timeout_408_terminal_write_capped_by_shorter_authorization_deadline() {
+            let mut ctx = RequestContext::new(
+                "127.0.0.1".to_string(),
+                "POST".to_string(),
+                "/operation".to_string(),
+            );
+            ctx.authenticated_identity = Some("alice".to_string());
+            let mut exchange = h3_exchange("application/json").await;
+            ctx.credential_deadline_at =
+                Some(tokio::time::Instant::now() + Duration::from_millis(120));
+            let oversized = Bytes::from(vec![b'x'; 16 * 1024 * 1024]);
+            let started = Instant::now();
+
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::http3::cross_protocol::boxed_write_plain_gateway_error_terminal(
+                    &mut exchange.server_stream,
+                    &[],
+                    &mut ctx,
+                    StatusCode::REQUEST_TIMEOUT,
+                    oversized,
+                    false,
+                    false,
+                    crate::diagnostic_ref::REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE,
+                    Instant::now(),
+                    0,
+                ),
+            )
+            .await
+            .expect("408 write must not outlive shorter credential lifetime")
+            .expect("capped write settles");
+
+            assert!(
+                started.elapsed() < Duration::from_millis(700),
+                "408 write should cancel at the 120ms credential deadline, not wait for the 1s grace (elapsed {:?})",
+                started.elapsed()
+            );
+            assert!(
+                !outcome.body_completed,
+                "stalled 408 write cancelled at credential expiry must reset"
+            );
+            assert!(
+                ctx.authorization_termination().is_some(),
+                "credential expiry winning the active-deadline write must record authorization termination"
             );
         }
 
