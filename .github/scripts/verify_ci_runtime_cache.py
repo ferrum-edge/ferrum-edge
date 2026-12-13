@@ -167,7 +167,6 @@ DIRECT_CACHE_DIET_JOBS = (
     ("ci.yml", "build-binaries", False),
     ("ci.yml", "build-ebpf", False),
     ("perf-benchmark.yml", "benchmark", False),
-    ("payload-size-benchmark.yml", "benchmark", False),
     ("scale-benchmark.yml", "scale-benchmark", False),
     ("comparison-benchmark.yml", "comparison", True),
     ("connection-saturation-benchmark.yml", "saturation", True),

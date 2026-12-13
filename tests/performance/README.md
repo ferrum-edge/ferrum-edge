@@ -61,8 +61,6 @@ failed start cannot kill or remove an unrelated local service's resources.
   gate and selected mesh Criterion benches twice a week against `main` (and on demand).
 - `.github/workflows/perf-benchmark.yml` runs the multi-protocol benchmark on
   demand.
-- `.github/workflows/payload-size-benchmark.yml` runs the payload-size matrix on
-  demand.
 - `.github/workflows/connection-saturation-benchmark.yml` runs the sustained
   connection-capacity harness with the host-level tuning needed for headline
   saturation numbers.

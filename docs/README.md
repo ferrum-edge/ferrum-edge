@@ -134,7 +134,7 @@ Contributing to Ferrum Edge itself.
 | [udp_internal_profile.md](udp_internal_profile.md) | `bench-udp-profile` UDP internal profiling |
 | [h2_cpu_profile.md](h2_cpu_profile.md) | Manual H2 and gRPC CPU profile workflow |
 | [mesh_runtime_benchmark.md](mesh_runtime_benchmark.md) | Mesh data-plane head-to-head benchmark methodology |
-| [codeql-extraction-diagnostic.md](codeql-extraction-diagnostic.md) | Rust CodeQL extraction diagnostic |
+| [codeql-extraction-diagnostic.md](codeql-extraction-diagnostic.md) | Rust CodeQL extraction diagnostic (dated study; lane retired) |
 | [unit_compile_diagnostics.md](unit_compile_diagnostics.md) | Retained CI unit-test compilation diagnostics |
 | [native_cache_envelope.md](native_cache_envelope.md) | Native compiler-cache container-envelope proof (dated study; lane retired) |
 | [native_compiler_store_transfer.md](native_compiler_store_transfer.md) | Native compiler-store transfer proof (dated study; lane retired) |
