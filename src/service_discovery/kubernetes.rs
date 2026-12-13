@@ -167,6 +167,10 @@ pub struct KubernetesClusterCa {
     ca_path: String,
     /// The PEM the current client trusts, and that client.
     current: std::sync::Mutex<Option<(String, DedicatedPluginClient)>>,
+    /// The gateway's outbound CA bundle (`FERRUM_TLS_CA_BUNDLE_PATH`, any
+    /// supported source form), loaded once on first use through the same
+    /// material loader and size ceiling as the shared plugin client.
+    gateway_ca: tokio::sync::OnceCell<String>,
     /// How many dedicated clients were built (tests).
     builds: std::sync::atomic::AtomicU64,
 }
@@ -180,6 +184,7 @@ impl KubernetesClusterCa {
             http_client,
             ca_path,
             current: std::sync::Mutex::new(None),
+            gateway_ca: tokio::sync::OnceCell::new(),
             builds: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -188,6 +193,40 @@ impl KubernetesClusterCa {
     #[doc(hidden)]
     pub fn client_builds_for_tests(&self) -> u64 {
         self.builds.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The operator's outbound CA bundle, when one is configured.
+    ///
+    /// Loaded once (as the shared plugin client loads it once) on a blocking
+    /// worker; concurrent pollers wait on the same load instead of starting
+    /// their own, and a failed load is retried on the next poll.
+    async fn gateway_ca_bundle(&self) -> Result<Option<&str>, anyhow::Error> {
+        use crate::tls::source::{CertSource, MaterialKind, load_material_blocking};
+
+        let Some(source) = self.http_client.tls_ca_bundle_path() else {
+            return Ok(None);
+        };
+        let source = source.to_string();
+        let bundle = self
+            .gateway_ca
+            .get_or_try_init(|| async move {
+                tokio::task::spawn_blocking(move || {
+                    let source = CertSource::parse(source, MaterialKind::CaBundle);
+                    let material = load_material_blocking(&source, MaterialKind::CaBundle)
+                        .map_err(|error| {
+                            anyhow::anyhow!(
+                                "failed to load the gateway CA bundle ({})",
+                                error.failure_class()
+                            )
+                        })?;
+                    String::from_utf8(material.bytes.expose_secret().to_vec())
+                        .map_err(|_| anyhow::anyhow!("gateway CA bundle is not PEM text"))
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("gateway CA bundle loader unavailable"))?
+            })
+            .await?;
+        Ok(Some(bundle.as_str()))
     }
 
     /// The client for this poll, or `None` to keep the shared plugin client
@@ -203,8 +242,12 @@ impl KubernetesClusterCa {
         // the cluster CA: before the cluster CA was honoured it was the only
         // trust discovery had, and an API endpoint it already verified must
         // not stop verifying.
-        let pem = match self.http_client.tls_ca_bundle_path() {
-            Some(path) => format!("{cluster_ca}\n{}", read_gateway_ca_bundle(path).await?),
+        //
+        // The mounted CA is admitted on its own first, so a valid gateway
+        // bundle can never mask an empty or invalid `ca.crt`.
+        cluster_ca_certificates(&cluster_ca)?;
+        let pem = match self.gateway_ca_bundle().await? {
+            Some(gateway_ca) => format!("{cluster_ca}\n{gateway_ca}"),
             None => cluster_ca,
         };
 
@@ -504,33 +547,19 @@ async fn read_cluster_ca(path: &str) -> Result<Option<String>, anyhow::Error> {
     }
 }
 
-/// Read the gateway's configured outbound CA bundle (`FERRUM_TLS_CA_BUNDLE_PATH`)
-/// for this poll. Every failure fails the poll closed; the path is never
-/// echoed.
-async fn read_gateway_ca_bundle(path: &str) -> Result<String, anyhow::Error> {
-    let read = async {
-        let metadata = tokio::fs::metadata(path).await.map_err(|error| {
-            anyhow::anyhow!("failed to read the gateway CA bundle: {:?}", error.kind())
-        })?;
-        if metadata.len() > crate::tls::MAX_PEM_MATERIAL_BYTES as u64 {
-            anyhow::bail!(
-                "gateway CA bundle exceeds the {} byte admission limit",
-                crate::tls::MAX_PEM_MATERIAL_BYTES
-            );
-        }
-        let bytes = tokio::fs::read(path).await.map_err(|error| {
-            anyhow::anyhow!("failed to read the gateway CA bundle: {:?}", error.kind())
-        })?;
-        String::from_utf8(bytes)
-            .map_err(|_| anyhow::anyhow!("gateway CA bundle is not valid PEM text"))
-    };
-    match tokio::time::timeout(K8S_SA_TOKEN_FILE_READ_TIMEOUT, read).await {
-        Ok(result) => result,
-        Err(_) => Err(anyhow::anyhow!(
-            "failed to read the gateway CA bundle: timed out after {}s",
-            K8S_SA_TOKEN_FILE_READ_TIMEOUT.as_secs()
-        )),
-    }
+/// Admit a CA bundle through the gateway's one PEM certificate admission
+/// boundary: record and size limits, malformed records, and (when FIPS is
+/// enforced) the approved key strength of every certificate, trust anchors
+/// included. The display source is fixed, never the mount path.
+fn cluster_ca_certificates(
+    pem: &str,
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, anyhow::Error> {
+    crate::tls::parse_pem_certificate_bundle(
+        pem.as_bytes(),
+        "Kubernetes service-account CA",
+        "service-account ca.crt",
+    )
+    .map_err(|error| anyhow::anyhow!("Kubernetes service-account CA rejected: {error}"))
 }
 
 /// Build the dedicated API client that trusts exactly the CA bundle `pem`
@@ -539,20 +568,11 @@ fn build_cluster_ca_client(
     http_client: &PluginHttpClient,
     pem: &str,
 ) -> Result<DedicatedPluginClient, anyhow::Error> {
-    // The gateway's one PEM certificate admission boundary: record and size
-    // limits, malformed records, and (when FIPS is enforced) the approved key
-    // strength of every certificate, trust anchors included. The display
-    // source is fixed, never the mount path.
-    let certificates = crate::tls::parse_pem_certificate_bundle(
-        pem.as_bytes(),
-        "Kubernetes service-account CA",
-        "service-account ca.crt",
-    )
-    .map_err(|error| anyhow::anyhow!("Kubernetes service-account CA rejected: {error}"))?
-    .iter()
-    .map(|certificate| reqwest::Certificate::from_der(certificate.as_ref()))
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|_| anyhow::anyhow!("Kubernetes service-account CA rejected"))?;
+    let certificates = cluster_ca_certificates(pem)?
+        .iter()
+        .map(|certificate| reqwest::Certificate::from_der(certificate.as_ref()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| anyhow::anyhow!("Kubernetes service-account CA rejected"))?;
     let dns_cache = http_client.dns_cache().cloned();
     http_client
         .dedicated_client(

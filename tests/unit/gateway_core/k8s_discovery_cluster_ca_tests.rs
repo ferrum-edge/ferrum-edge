@@ -363,3 +363,52 @@ async fn gateway_ca_bundle_stays_trusted_alongside_the_cluster_ca() {
         .expect("the gateway CA bundle still verifies the API server");
     assert_eq!(snapshot.targets().len(), 2);
 }
+
+/// Every supported `FERRUM_TLS_CA_BUNDLE_PATH` source form works here, not
+/// only a filesystem path: inline PEM is loaded by the same material loader
+/// the shared plugin client uses.
+#[tokio::test]
+async fn inline_pem_gateway_ca_bundle_stays_trusted() {
+    let enterprise = cluster_ca("enterprise-ca");
+    let (cert_pem, key_pem) = api_server_cert(&enterprise);
+    let port = spawn_api_server(&cert_pem, &key_pem).await;
+    let http_client = plugin_client_with_ca_bundle(false, Some(&enterprise.cert_pem));
+
+    let unrelated = cluster_ca("cluster-ca");
+    let ca_file = write_file(&unrelated.cert_pem);
+    let snapshot = discoverer(&http_client, port)
+        .with_cluster_ca(KubernetesClusterCa::new(
+            http_client.clone(),
+            ca_file.path().to_string_lossy().into_owned(),
+        ))
+        .discover()
+        .await
+        .expect("an inline-PEM gateway CA bundle still verifies the API server");
+    assert_eq!(snapshot.targets().len(), 2);
+}
+
+/// A valid gateway CA bundle never masks an invalid mounted `ca.crt`: the
+/// poll still fails closed.
+#[tokio::test]
+async fn invalid_cluster_ca_fails_closed_even_with_a_gateway_ca_bundle() {
+    let enterprise = cluster_ca("enterprise-ca");
+    let (cert_pem, key_pem) = api_server_cert(&enterprise);
+    let port = spawn_api_server(&cert_pem, &key_pem).await;
+    let bundle = write_file(&enterprise.cert_pem);
+    let bundle_path = bundle.path().to_string_lossy().into_owned();
+    let http_client = plugin_client_with_ca_bundle(false, Some(&bundle_path));
+
+    let garbage = write_file("not a certificate");
+    let error = discoverer(&http_client, port)
+        .with_cluster_ca(KubernetesClusterCa::new(
+            http_client.clone(),
+            garbage.path().to_string_lossy().into_owned(),
+        ))
+        .discover()
+        .await
+        .expect_err("an invalid mounted CA must fail the poll closed");
+    assert!(
+        format!("{error:#}").contains("service-account CA"),
+        "got: {error:#}"
+    );
+}
