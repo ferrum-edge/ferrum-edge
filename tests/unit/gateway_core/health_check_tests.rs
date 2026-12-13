@@ -4411,3 +4411,207 @@ fn healthy_sibling_target_stays_on_fast_path_when_another_target_is_ejected() {
         "an unrelated ejected target in the same proxy must not push healthy siblings onto the synchronized recovery path"
     );
 }
+
+#[test]
+fn stale_retired_instance_post_insert_cleanup_cannot_retract_replacement_ejection() {
+    let checker = Arc::new(HealthChecker::new());
+    let target = make_target("backend-readded", 8080);
+    let config = PassiveHealthCheck {
+        unhealthy_threshold: 1,
+        healthy_after_seconds: 0,
+        consecutive_error_mode: true,
+        ..PassiveHealthCheck::default()
+    };
+
+    // Failure publishes epoch 0, pauses at `after_ejection_insert` while discovery
+    // prunes the target and a fresh replacement instance re-ejects at epoch 0.
+    // The stale retired instance must NOT retract the replacement's ejection.
+    let checker_for_hook = Arc::clone(&checker);
+    let target_for_hook = target.clone();
+    let config_for_hook = config.clone();
+    let mut hook_ran = false;
+    let mut hook = || {
+        hook_ran = true;
+        checker_for_hook.remove_stale_passive_targets_for_proxy(DEFAULT_NAMESPACE, TEST_PROXY, &[]);
+        assert!(!is_passive_unhealthy(
+            &checker_for_hook,
+            TEST_PROXY,
+            "backend-readded:8080"
+        ));
+        // Endpoint returns with a brand-new TargetHealth at epoch 0 and ejects.
+        checker_for_hook.report_response(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "test-upstream",
+            &target_for_hook,
+            500,
+            false,
+            Some(&config_for_hook),
+        );
+        assert!(is_passive_unhealthy(
+            &checker_for_hook,
+            TEST_PROXY,
+            "backend-readded:8080"
+        ));
+    };
+    checker.report_response_with_after_consecutive_ejection_insert_hook_for_test(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        500,
+        false,
+        Some(&config),
+        &mut hook,
+    );
+    assert!(hook_ran, "post-insert hook must execute");
+    assert!(
+        is_passive_unhealthy(&checker, TEST_PROXY, "backend-readded:8080"),
+        "a retired instance's post-insert cleanup must never retract a replacement instance's epoch-0 ejection"
+    );
+}
+
+#[test]
+fn removing_passive_policy_clears_stale_gateway_streak_before_restoration() {
+    let checker = HealthChecker::new();
+    let target = make_target("backend-policy-removed", 8080);
+    let gw_config = PassiveHealthCheck {
+        unhealthy_threshold: 10,
+        consecutive_error_mode: true,
+        consecutive_gateway_errors: Some(2),
+        ..PassiveHealthCheck::default()
+    };
+
+    // Seed gateway streak = 1.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        502,
+        false,
+        Some(&gw_config),
+    );
+    // Reload removes passive health configuration completely; target serves 200.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        200,
+        false,
+        None,
+    );
+    // Restore original policy; a single 502 must not eject from the pre-removal streak.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        502,
+        false,
+        Some(&gw_config),
+    );
+    assert!(
+        !is_passive_unhealthy(&checker, TEST_PROXY, "backend-policy-removed:8080"),
+        "removing passive policy and serving responses must clear stale detector streaks before policy restoration"
+    );
+}
+
+#[test]
+fn overlapping_successes_preserve_post_recovery_windowed_failure() {
+    let checker = Arc::new(HealthChecker::new());
+    let target = make_target("backend-overlap-win", 8080);
+    let config = PassiveHealthCheck {
+        unhealthy_threshold: 2,
+        unhealthy_window_seconds: 60,
+        healthy_after_seconds: 60,
+        consecutive_error_mode: false,
+        ..PassiveHealthCheck::default()
+    };
+
+    // Two 500s eject the target in epoch 0.
+    for _ in 0..2 {
+        checker.report_response(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "test-upstream",
+            &target,
+            500,
+            false,
+            Some(&config),
+        );
+    }
+    assert!(is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-overlap-win:8080"
+    ));
+
+    // Success A recovers epoch 0; inside its hook, a fresh 500 records one
+    // failure in epoch 1 AND an overlapping Success B runs in epoch 1.
+    // Success B must NOT discard epoch 1's sub-threshold windowed failure!
+    let checker_for_hook = Arc::clone(&checker);
+    let target_for_hook = target.clone();
+    let config_for_hook = config.clone();
+    let mut hook = || {
+        checker_for_hook.report_response(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "test-upstream",
+            &target_for_hook,
+            500,
+            false,
+            Some(&config_for_hook),
+        );
+        checker_for_hook.report_response(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "test-upstream",
+            &target_for_hook,
+            200,
+            false,
+            Some(&config_for_hook),
+        );
+    };
+    checker.report_response_with_after_consecutive_success_reset_hook_for_test(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        200,
+        false,
+        Some(&config),
+        &mut hook,
+    );
+
+    assert!(!is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-overlap-win:8080"
+    ));
+    assert_eq!(
+        checker.passive_recent_failure_len_for_test(
+            DEFAULT_NAMESPACE,
+            TEST_PROXY,
+            "backend-overlap-win:8080"
+        ),
+        1,
+        "an overlapping success observing a stale ejection epoch must not discard a post-recovery windowed failure"
+    );
+    // One more 500 hits threshold 2 within the window and ejects.
+    checker.report_response(
+        DEFAULT_NAMESPACE,
+        TEST_PROXY,
+        "test-upstream",
+        &target,
+        500,
+        false,
+        Some(&config),
+    );
+    assert!(is_passive_unhealthy(
+        &checker,
+        TEST_PROXY,
+        "backend-overlap-win:8080"
+    ));
+}

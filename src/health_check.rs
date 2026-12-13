@@ -424,6 +424,10 @@ struct TargetHealth {
     /// locking `passive` completely even when another target in the same proxy
     /// is ejected.
     has_passive_activity: AtomicBool,
+    /// Lock-free mirror of `passive.retired`, set with `Release` during
+    /// stale-target pruning so a retired instance can never retract a
+    /// replacement instance's ejection.
+    retired_atomic: AtomicBool,
     /// Target-wide passive streaks, recovery epoch, and windowed failure ring.
     /// Lock ordering invariant: whenever a DashMap shard lock (`unhealthy` or
     /// `states`) and `TargetHealth.passive` are both needed, ALWAYS acquire
@@ -439,6 +443,7 @@ impl TargetHealth {
             consecutive_failures: AtomicU32::new(0),
             recovery_epoch_atomic: AtomicU64::new(0),
             has_passive_activity: AtomicBool::new(false),
+            retired_atomic: AtomicBool::new(false),
             passive: Mutex::new(TargetPassiveState::new()),
         }
     }
@@ -457,6 +462,11 @@ impl TargetHealth {
     #[inline]
     fn has_passive_activity(&self) -> bool {
         self.has_passive_activity.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn is_retired(&self) -> bool {
+        self.retired_atomic.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -604,15 +614,20 @@ impl TargetHealth {
     }
 
     /// Atomically zero all consecutive streaks, reset the windowed counter,
-    /// clear the windowed failure ring if an ejection was earned or live, and
-    /// advance `recovery_epoch`. Returns the retired `recovery_epoch` whose
-    /// ejections this full success is authorized to remove.
-    fn record_full_success(&self, has_live_ejection: bool) -> u64 {
+    /// clear the windowed failure ring only when an ejection was earned in
+    /// this epoch (or `observed_ejection` matches this exact epoch or a
+    /// legacy `None`-generation entry), and advance `recovery_epoch`.
+    /// Returns the retired `recovery_epoch` whose ejections this full success
+    /// is authorized to remove.
+    fn record_full_success(&self, observed_ejection: Option<Option<u64>>) -> u64 {
         let mut guard = self.lock_passive();
         guard.five_xx_streak = 0;
         guard.gateway_streak = 0;
         guard.local_origin_streak = 0;
-        if guard.ejection_earned || has_live_ejection {
+        let clears_ring = guard.ejection_earned
+            || matches!(observed_ejection, Some(None))
+            || observed_ejection == Some(Some(guard.recovery_epoch));
+        if clears_ring {
             guard.recent_failures.clear();
             guard.ejection_earned = false;
         }
@@ -638,10 +653,12 @@ impl TargetHealth {
 
     /// Mark this target instance retired during stale-target pruning so a
     /// delayed in-flight failure that captured its `Arc<TargetHealth>` cannot
-    /// publish an orphaned ejection after removal/re-addition.
+    /// publish an orphaned ejection or retract a replacement instance's
+    /// ejection after removal/re-addition.
     fn retire(&self) {
         let mut guard = self.lock_passive();
         guard.retired = true;
+        self.retired_atomic.store(true, Ordering::Release);
         guard.ejection_earned = false;
         guard.five_xx_streak = 0;
         guard.gateway_streak = 0;
@@ -2509,7 +2526,24 @@ impl HealthChecker {
     ) {
         let config = match passive_config {
             Some(c) => c,
-            None => return,
+            None => {
+                // When passive health is removed by a reload, clear any stale
+                // streaks on already-allocated targets without allocating state
+                // or touching existing ejection recovery deadlines.
+                if let Some(proxy_state) = self.passive_state(namespace, proxy_id) {
+                    HP_KEY_BUF.with(|cell| {
+                        let mut buf = cell.borrow_mut();
+                        buf.clear();
+                        write_target_host_port_key(&mut buf, target);
+                        if let Some(state) = proxy_state.states.get(buf.as_str())
+                            && state.has_passive_activity()
+                        {
+                            state.reset_stale_disabled_streaks(true, true);
+                        }
+                    });
+                }
+                return;
+            }
         };
 
         let consecutive_5xx_enabled =
@@ -2596,10 +2630,13 @@ impl HealthChecker {
                     };
                     if published {
                         if state.recovery_epoch() != pub_info.recovery_epoch {
-                            if let Some((_, ejection)) =
-                                proxy_state.unhealthy.remove_if(buf.as_str(), |_, current| {
-                                    current.consecutive_generation == Some(pub_info.recovery_epoch)
-                                })
+                            if !state.is_retired()
+                                && let Some((_, ejection)) =
+                                    proxy_state.unhealthy.remove_if(buf.as_str(), |_, current| {
+                                        !state.is_retired()
+                                            && current.consecutive_generation
+                                                == Some(pub_info.recovery_epoch)
+                                    })
                             {
                                 self.reset_latency_after_passive_recovery(
                                     namespace,
@@ -2771,12 +2808,17 @@ impl HealthChecker {
                         }
                         // Only a full recovery (advancing `recovery_epoch`)
                         // retracts an already-published ejection; partial
-                        // streak resets leave `recovery_epoch` unchanged.
+                        // streak resets leave `recovery_epoch` unchanged, and
+                        // a retired target instance never retracts a
+                        // replacement instance's ejection.
                         if state.recovery_epoch() != pub_info.recovery_epoch {
-                            if let Some((_, ejection)) =
-                                proxy_state.unhealthy.remove_if(buf.as_str(), |_, current| {
-                                    current.consecutive_generation == Some(pub_info.recovery_epoch)
-                                })
+                            if !state.is_retired()
+                                && let Some((_, ejection)) =
+                                    proxy_state.unhealthy.remove_if(buf.as_str(), |_, current| {
+                                        !state.is_retired()
+                                            && current.consecutive_generation
+                                                == Some(pub_info.recovery_epoch)
+                                    })
                             {
                                 self.reset_latency_after_passive_recovery(
                                     namespace,
@@ -2821,16 +2863,22 @@ impl HealthChecker {
                 // THIS target has no passive activity and is not in
                 // `unhealthy`, so one ejected endpoint in a proxy never adds
                 // mutex contention to healthy sibling endpoints.
-                let this_target_unhealthy = !proxy_state.unhealthy.is_empty()
-                    && proxy_state.unhealthy.contains_key(buf.as_str());
+                let observed_ejection = if proxy_state.unhealthy.is_empty() {
+                    None
+                } else {
+                    proxy_state
+                        .unhealthy
+                        .get(buf.as_str())
+                        .map(|entry| entry.consecutive_generation)
+                };
                 if hooks.after_success_reset.is_none()
                     && !state.has_passive_activity()
-                    && !this_target_unhealthy
+                    && observed_ejection.is_none()
                 {
                     return;
                 }
 
-                let retired_epoch = state.record_full_success(this_target_unhealthy);
+                let retired_epoch = state.record_full_success(observed_ejection);
                 if let Some(hook) = hooks.after_success_reset.as_mut() {
                     drop(buf);
                     hook();
@@ -2839,12 +2887,16 @@ impl HealthChecker {
                     write_target_host_port_key(&mut buf, target);
                 }
 
-                if this_target_unhealthy || proxy_state.unhealthy.contains_key(buf.as_str()) {
+                if !state.is_retired()
+                    && (observed_ejection.is_some()
+                        || proxy_state.unhealthy.contains_key(buf.as_str()))
+                {
                     let removed = proxy_state.unhealthy.remove_if(buf.as_str(), |_, current| {
-                        match current.consecutive_generation {
-                            None => true,
-                            Some(epoch) => epoch == retired_epoch,
-                        }
+                        !state.is_retired()
+                            && match current.consecutive_generation {
+                                None => true,
+                                Some(epoch) => epoch == retired_epoch,
+                            }
                     });
                     if let Some((_, ejection)) = removed {
                         info!(
