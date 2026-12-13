@@ -141,7 +141,8 @@ question above is settled. No failed repetition is silently removed from a favor
 ## Hosted checks and bounded manual campaign
 
 `.github/workflows/pool-internal-profile.yml` runs its checks job on PRs that
-edit the pool profiler itself, daily on the `main` tip, and on manual dispatch
+edit the pool profiler itself, twice a week (Monday, Thursday) on the `main`
+tip, and on manual dispatch
 (see `docs/ci_cd.md` -> "Optional PR lanes and post-merge validation"),
 with pinned external actions, the shared Rust build setup and native prerequisites
 including `libcurl4-openssl-dev`. It registers feature-on formatting/lint/binary
