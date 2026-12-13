@@ -2147,6 +2147,8 @@ fn materialize_source_side_external_udp(
                 ports: HashMap::new(),
                 labels: HashMap::new(),
                 network: None,
+                weight: None,
+                locality: None,
             }],
             resolution: Resolution::Static,
             location: ServiceEntryLocation::MeshExternal,

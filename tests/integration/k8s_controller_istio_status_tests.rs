@@ -1866,8 +1866,9 @@ fn service_entry_workload_selector_is_accepted_and_reports_resolved_endpoints() 
         "wildcard stream host backed by a selected workload endpoint must not be deferred: {deferred:?}"
     );
 
-    // Invalid shapes must be rejected with FerrumAccepted=False.
-    for (desc, spec) in [
+    // Non-STATIC resolution and empty workloadSelector.labels remain accepted
+    // for Istio / 1.1.1 compatibility, with explicit deferred_fields reporting.
+    for (desc, spec, expected_deferred_prefix) in [
         (
             "DNS resolution with workloadSelector",
             json!({
@@ -1877,17 +1878,7 @@ fn service_entry_workload_selector_is_accepted_and_reports_resolved_endpoints() 
                 "ports": [{"number": 443, "name": "https", "protocol": "TLS"}],
                 "workloadSelector": {"labels": {"app": "vm"}}
             }),
-        ),
-        (
-            "workloadSelector combined with endpoints[]",
-            json!({
-                "hosts": ["api.example.com"],
-                "resolution": "STATIC",
-                "location": "MESH_EXTERNAL",
-                "ports": [{"number": 443, "name": "https", "protocol": "TLS"}],
-                "endpoints": [{"address": "10.0.0.1"}],
-                "workloadSelector": {"labels": {"app": "vm"}}
-            }),
+            "spec.workloadSelector —",
         ),
         (
             "empty workloadSelector.labels",
@@ -1898,9 +1889,10 @@ fn service_entry_workload_selector_is_accepted_and_reports_resolved_endpoints() 
                 "ports": [{"number": 443, "name": "https", "protocol": "TLS"}],
                 "workloadSelector": {"labels": {}}
             }),
+            "spec.workloadSelector.labels —",
         ),
     ] {
-        let obj = object("networking.istio.io/v1", "ServiceEntry", "bad-se", spec);
+        let obj = object("networking.istio.io/v1", "ServiceEntry", "compat-se", spec);
         let updates = plan_istio_status_updates(&[obj], options());
         let condition = find_condition(
             updates[0].status["conditions"].as_array().unwrap(),
@@ -1908,10 +1900,48 @@ fn service_entry_workload_selector_is_accepted_and_reports_resolved_endpoints() 
         );
         assert_eq!(
             condition["status"].as_str(),
-            Some("False"),
-            "{desc} must be rejected"
+            Some("True"),
+            "{desc} must stay accepted for backward compatibility"
+        );
+        let deferred: Vec<&str> =
+            updates[0].ferrum_detail.as_ref().unwrap()["translation"]["deferred_fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+        assert!(
+            deferred
+                .iter()
+                .any(|f| f.starts_with(expected_deferred_prefix)),
+            "{desc} must report deferred_fields starting with {expected_deferred_prefix}: {deferred:?}"
         );
     }
+
+    // Mutually exclusive workloadSelector + endpoints[] must be rejected.
+    let combined = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "bad-se",
+        json!({
+            "hosts": ["api.example.com"],
+            "resolution": "STATIC",
+            "location": "MESH_EXTERNAL",
+            "ports": [{"number": 443, "name": "https", "protocol": "TLS"}],
+            "endpoints": [{"address": "10.0.0.1"}],
+            "workloadSelector": {"labels": {"app": "vm"}}
+        }),
+    );
+    let updates = plan_istio_status_updates(&[combined], options());
+    let condition = find_condition(
+        updates[0].status["conditions"].as_array().unwrap(),
+        "FerrumAccepted",
+    );
+    assert_eq!(
+        condition["status"].as_str(),
+        Some("False"),
+        "workloadSelector combined with endpoints[] must be rejected"
+    );
 }
 
 /// Issue #7390: a mesh-bound VirtualService's `http[]` routes are applied only

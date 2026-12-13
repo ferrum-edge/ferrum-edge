@@ -1943,6 +1943,31 @@ fn service_entry_status(
         );
     }
 
+    // `spec.workloadSelector` resolves matching same-namespace Pods and
+    // WorkloadEntries only when `resolution: STATIC` and `labels` is non-empty.
+    // Non-STATIC resolutions and empty label maps are still accepted for
+    // Istio / 1.1.1 compatibility, so surface the deferred endpoint resolution
+    // explicitly while keeping `FerrumAccepted=True`.
+    if let Some(ws) = object
+        .spec
+        .get("workloadSelector")
+        .and_then(Value::as_object)
+    {
+        if !resolution.eq_ignore_ascii_case("STATIC") {
+            deferred.push(
+                "spec.workloadSelector — workload-selected endpoints are only materialized \
+                 for resolution: STATIC",
+            );
+        }
+        let has_labels = ws
+            .get("labels")
+            .and_then(Value::as_object)
+            .is_some_and(|labels| !labels.is_empty());
+        if !has_labels {
+            deferred.push("spec.workloadSelector.labels — empty label map selects no workloads");
+        }
+    }
+
     match result {
         Ok(_translation) => {
             let message = if deferred.is_empty() {

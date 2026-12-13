@@ -12587,6 +12587,8 @@ mod tests {
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 }],
                 resolution: Resolution::Static,
                 location: ServiceEntryLocation::MeshExternal,

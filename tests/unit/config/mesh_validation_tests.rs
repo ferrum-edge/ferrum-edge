@@ -213,6 +213,8 @@ fn mesh_ports_reject_zero_on_core_resources() {
             ports: HashMap::from([("http".into(), 0)]),
             labels: HashMap::new(),
             network: None,
+            weight: None,
+            locality: None,
         }],
         resolution: Resolution::Static,
         location: ServiceEntryLocation::MeshExternal,
@@ -1147,6 +1149,8 @@ fn service_entry_endpoints_only_with_static_resolution() {
             ports: HashMap::new(),
             labels: HashMap::new(),
             network: None,
+            weight: None,
+            locality: None,
         }],
         // DNS resolution + endpoints = invalid.
         resolution: Resolution::Dns,
@@ -1257,7 +1261,9 @@ fn service_entry_workload_selector_validation_rules() {
         );
     }
 
-    // Invalid: empty labels
+    // Backward-compatible: empty labels and non-STATIC resolution remain
+    // accepted (no endpoints materialized; translator emits a warning and
+    // controller status surfaces deferred_fields).
     let mut empty_labels = minimal_valid_service_entry();
     empty_labels.resolution = Resolution::Static;
     empty_labels.workload_selector = Some(WorkloadSelector {
@@ -1266,13 +1272,10 @@ fn service_entry_workload_selector_validation_rules() {
     });
     let errors = validate_mesh_config(&[], &[], &[], &[], &[empty_labels], &[], None);
     assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("workload_selector.labels")),
-        "{errors:?}"
+        errors.is_empty(),
+        "empty workload_selector.labels must remain accepted for 1.1.1 compatibility: {errors:?}"
     );
 
-    // Invalid: resolution != STATIC
     let mut non_static = minimal_valid_service_entry();
     non_static.resolution = Resolution::Dns;
     non_static.workload_selector = Some(WorkloadSelector {
@@ -1281,8 +1284,8 @@ fn service_entry_workload_selector_validation_rules() {
     });
     let errors = validate_mesh_config(&[], &[], &[], &[], &[non_static], &[], None);
     assert!(
-        errors.iter().any(|e| e.contains("resolution=static")),
-        "{errors:?}"
+        errors.is_empty(),
+        "non-STATIC workload_selector must remain accepted for 1.1.1/Istio compatibility: {errors:?}"
     );
 
     // Invalid: mutually exclusive with explicit endpoints
@@ -1293,6 +1296,8 @@ fn service_entry_workload_selector_validation_rules() {
         ports: HashMap::new(),
         labels: HashMap::new(),
         network: None,
+        weight: None,
+        locality: None,
     }];
     both.workload_selector = Some(WorkloadSelector {
         labels: HashMap::from([("app".to_string(), "vm".to_string())]),
@@ -1317,6 +1322,23 @@ fn service_entry_workload_selector_validation_rules() {
             .iter()
             .any(|e| e.contains("workload_selector.namespace")),
         "{errors:?}"
+    );
+
+    // Invalid: endpoint weight above MAX_TARGET_WEIGHT
+    let mut over_weight = minimal_valid_service_entry();
+    over_weight.resolution = Resolution::Static;
+    over_weight.endpoints = vec![MeshEndpoint {
+        address: "10.0.0.1".to_string(),
+        ports: HashMap::new(),
+        labels: HashMap::new(),
+        network: None,
+        weight: Some(ferrum_edge::config::types::MAX_TARGET_WEIGHT + 1),
+        locality: None,
+    }];
+    let errors = validate_mesh_config(&[], &[], &[], &[], &[over_weight], &[], None);
+    assert!(
+        errors.iter().any(|e| e.contains("weight")),
+        "expected endpoint weight validation error: {errors:?}"
     );
 }
 

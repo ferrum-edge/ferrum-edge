@@ -3508,11 +3508,34 @@ fn service_entry(object: &K8sObject) -> Result<ServiceEntry, K8sTranslateError> 
                 port_from_u64(object, raw_port, "endpoints[].ports")?,
             );
         }
+        let weight = endpoint
+            .get("weight")
+            .map(|w| {
+                let raw = w.as_u64().ok_or_else(|| {
+                    invalid_resource(
+                        object,
+                        "ServiceEntry endpoints[].weight must be a non-negative integer",
+                    )
+                })?;
+                if raw > u64::from(MAX_TARGET_WEIGHT) {
+                    return Err(invalid_resource(
+                        object,
+                        format!("ServiceEntry endpoints[].weight must be 0..={MAX_TARGET_WEIGHT}"),
+                    ));
+                }
+                Ok(raw as u32)
+            })
+            .transpose()?;
+        let locality = string_field(endpoint, "locality")
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         endpoints.push(MeshEndpoint {
             address: address.to_string(),
             ports,
             labels: endpoint.get("labels").map(string_map).unwrap_or_default(),
             network: string_field(endpoint, "network").map(ToOwned::to_owned),
+            weight,
+            locality,
         });
     }
 
@@ -3548,40 +3571,34 @@ fn service_entry(object: &K8sObject) -> Result<ServiceEntry, K8sTranslateError> 
                     ));
                 }
             }
-            let Some(labels_obj) = selector_obj.get("labels").and_then(Value::as_object) else {
-                return Err(invalid_resource(
-                    object,
-                    "ServiceEntry spec.workloadSelector.labels must be an object",
-                ));
+            let labels = match selector_obj.get("labels") {
+                None | Some(Value::Null) => HashMap::new(),
+                Some(labels_val) => {
+                    let Some(labels_obj) = labels_val.as_object() else {
+                        return Err(invalid_resource(
+                            object,
+                            "ServiceEntry spec.workloadSelector.labels must be an object",
+                        ));
+                    };
+                    let mut parsed = HashMap::with_capacity(labels_obj.len());
+                    for (k, v) in labels_obj {
+                        let Some(val) = v.as_str() else {
+                            return Err(invalid_resource(
+                                object,
+                                format!(
+                                    "ServiceEntry spec.workloadSelector.labels[{k:?}] must be a string"
+                                ),
+                            ));
+                        };
+                        parsed.insert(k.clone(), val.to_string());
+                    }
+                    parsed
+                }
             };
-            let mut labels = HashMap::with_capacity(labels_obj.len());
-            for (k, v) in labels_obj {
-                let Some(val) = v.as_str() else {
-                    return Err(invalid_resource(
-                        object,
-                        format!(
-                            "ServiceEntry spec.workloadSelector.labels[{k:?}] must be a string"
-                        ),
-                    ));
-                };
-                labels.insert(k.clone(), val.to_string());
-            }
-            if labels.is_empty() {
-                return Err(invalid_resource(
-                    object,
-                    "ServiceEntry spec.workloadSelector.labels must not be empty",
-                ));
-            }
             if raw_endpoints_non_empty {
                 return Err(invalid_resource(
                     object,
                     "ServiceEntry spec.workloadSelector and spec.endpoints are mutually exclusive",
-                ));
-            }
-            if resolution != Resolution::Static {
-                return Err(invalid_resource(
-                    object,
-                    "ServiceEntry spec.workloadSelector requires spec.resolution: STATIC",
                 ));
             }
             Some(WorkloadSelector {

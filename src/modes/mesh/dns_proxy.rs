@@ -3480,6 +3480,8 @@ mod tests {
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 })
                 .collect(),
             resolution: Resolution::Static,
@@ -4028,6 +4030,8 @@ mod tests {
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 }],
                 resolution,
                 location: ServiceEntryLocation::MeshExternal,

@@ -18740,9 +18740,10 @@ fn resolve_static_udp_dial_endpoints(
             );
             continue;
         };
-        let port = match (numeric_target_port, port_spec.name.as_deref()) {
-            (Some(numeric), _) => numeric,
-            (None, Some(name)) => endpoint.ports.get(name).copied().unwrap_or(port_spec.port),
+        let port = match (port_spec.name.as_deref(), numeric_target_port) {
+            (Some(name), Some(numeric)) => endpoint.ports.get(name).copied().unwrap_or(numeric),
+            (Some(name), None) => endpoint.ports.get(name).copied().unwrap_or(port_spec.port),
+            (None, Some(numeric)) => numeric,
             (None, None) => port_spec.port,
         };
         if port == 0 {
@@ -18862,17 +18863,12 @@ fn build_http_egress_for_entry(
         return;
     }
 
-    // Honor a numeric ServiceEntry `targetPort` for the backend (the proxy/
-    // upstream IDs below stay keyed on the service `port`). A numeric targetPort
-    // also overrides the per-endpoint named port map for STATIC endpoints, so
-    // pass NO port name in that case — otherwise the static path requires each
-    // endpoint to carry a matching `ports[name]` entry and ignores the resolved
-    // targetPort. A named/absent targetPort keeps the endpoint port map.
-    let (backend_port, backend_port_name) =
-        match resolve_target_port(port_spec.target_port.as_ref(), &[]) {
-            Some(resolved) => (resolved, None),
-            None => (port_spec.port, port_spec.name.clone()),
-        };
+    // Per-endpoint named port maps (`ep.ports[name]`) take precedence over a
+    // numeric `targetPort` (Istio `WorkloadEntry` / `ServiceEntry` semantics),
+    // with `numeric_target_port` as the fallback when an endpoint omits the
+    // named port override.
+    let numeric_target_port = resolve_target_port(port_spec.target_port.as_ref(), &[]);
+    let backend_port = numeric_target_port.unwrap_or(port_spec.port);
     for host in proxy_hosts {
         let route_host = host.trim_end_matches('.');
         if materialized_http_hosts.contains(route_host) {
@@ -18883,7 +18879,8 @@ fn build_http_egress_for_entry(
             host,
             port_spec.port,
             backend_port,
-            &backend_port_name,
+            numeric_target_port,
+            &port_spec.name,
         );
 
         if targets.is_empty() {
@@ -19018,25 +19015,18 @@ fn build_stream_egress_for_entry(
         return;
     }
 
-    // Honor a numeric ServiceEntry `targetPort` for the backend dial port while
-    // the listener, proxy/upstream IDs, and port-dedup stay keyed on the service
-    // `port`. Mirrors the HTTP egress branch; without it a TCP ServiceEntry like
-    // `number: 5432, targetPort: 15432` would bind 5432 but dial 5432. A numeric
-    // targetPort also overrides the per-endpoint named port map for STATIC
-    // endpoints, so pass NO port name in that case — otherwise
-    // `build_egress_upstream_targets` requires each endpoint to carry a matching
-    // `ports[name]` entry and ignores the resolved targetPort.
-    let (backend_port, backend_port_name) =
-        match resolve_target_port(port_spec.target_port.as_ref(), &[]) {
-            Some(resolved) => (resolved, None),
-            None => (port_spec.port, port_spec.name.clone()),
-        };
+    // Per-endpoint named port maps (`ep.ports[name]`) take precedence over a
+    // numeric `targetPort`, falling back to `numeric_target_port` when an
+    // endpoint omits the named port override.
+    let numeric_target_port = resolve_target_port(port_spec.target_port.as_ref(), &[]);
+    let backend_port = numeric_target_port.unwrap_or(port_spec.port);
     let targets = build_egress_upstream_targets(
         entry,
         representative_host,
         port_spec.port,
         backend_port,
-        &backend_port_name,
+        numeric_target_port,
+        &port_spec.name,
     );
 
     if targets.is_empty() {
@@ -19112,13 +19102,21 @@ fn build_egress_upstream(
     targets: Vec<UpstreamTarget>,
     now: crate::time_compat::UtcTimestamp,
 ) -> Upstream {
+    let has_non_uniform_weights = targets
+        .first()
+        .is_some_and(|first| targets.iter().any(|target| target.weight != first.weight));
+    let algorithm = if has_non_uniform_weights {
+        LoadBalancerAlgorithm::WeightedRoundRobin
+    } else {
+        LoadBalancerAlgorithm::RoundRobin
+    };
     Upstream {
         labels: Default::default(),
         id: upstream_id.to_string(),
         name: Some(service_entry_host.to_string()),
         namespace: namespace.to_string(),
         targets,
-        algorithm: LoadBalancerAlgorithm::RoundRobin,
+        algorithm,
         hash_on: None,
         hash_on_cookie_config: None,
         health_checks: egress_health_checks(),
@@ -19162,6 +19160,7 @@ fn build_egress_upstream_targets(
     host: &str,
     service_port: u16,
     backend_port: u16,
+    numeric_target_port: Option<u16>,
     port_name: &Option<String>,
 ) -> Vec<UpstreamTarget> {
     if entry.resolution == Resolution::Static {
@@ -19169,12 +19168,21 @@ fn build_egress_upstream_targets(
             .endpoints
             .iter()
             .filter_map(|ep| {
-                // Named endpoint ports must be present on each endpoint. Falling
-                // back to the ServiceEntry port would route to an unrelated
-                // service when endpoint port maps are partial.
-                let target_port = match port_name.as_ref() {
-                    Some(name) => ep.ports.get(name).copied(),
-                    None => Some(backend_port),
+                // Respect Ferrum's explicit `weight: 0` drain convention.
+                if ep.weight == Some(0) {
+                    return None;
+                }
+                // Per-endpoint named port maps (`ep.ports[name]`) take
+                // precedence over `numeric_target_port`. When no numeric
+                // `targetPort` is declared, named endpoint ports must be
+                // present on each endpoint so partial maps never route to an
+                // unrelated port.
+                let target_port = match (port_name.as_ref(), numeric_target_port) {
+                    (Some(name), Some(numeric)) => {
+                        Some(ep.ports.get(name).copied().unwrap_or(numeric))
+                    }
+                    (Some(name), None) => ep.ports.get(name).copied(),
+                    (None, _) => Some(backend_port),
                 }?;
 
                 // Copy the ServiceEntry endpoint's operator-authored labels as
@@ -19186,17 +19194,21 @@ fn build_egress_upstream_targets(
                 crate::service_discovery::strip_reserved_srv_tags(&mut tags);
                 crate::config::types::merge_derived_topology_labels(
                     &mut tags,
-                    None,
+                    ep.locality.as_deref(),
                     ep.network.as_deref(),
                     None,
                 );
+                let weight = ep
+                    .weight
+                    .unwrap_or(1)
+                    .min(crate::config::types::MAX_TARGET_WEIGHT);
                 Some(UpstreamTarget {
                     host: ep.address.clone(),
                     port: target_port,
                     service_port_policy_key: Some(service_port),
-                    weight: 1,
+                    weight,
                     tags,
-                    locality: None,
+                    locality: ep.locality.clone(),
                     path: None,
                 })
             })
@@ -32382,6 +32394,8 @@ mod tests {
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 }],
                 resolution: Resolution::Static,
                 location: ServiceEntryLocation::MeshExternal,
@@ -45303,6 +45317,8 @@ mod tests {
                 ports: HashMap::new(),
                 labels: HashMap::new(),
                 network: None,
+                weight: None,
+                locality: None,
             }],
             resolution: Resolution::Static,
             location: ServiceEntryLocation::MeshExternal,
@@ -45382,6 +45398,8 @@ mod tests {
                 ports: HashMap::new(),
                 labels: HashMap::new(),
                 network: None,
+                weight: None,
+                locality: None,
             }],
             resolution: Resolution::Static,
             location: ServiceEntryLocation::MeshExternal,
@@ -47025,6 +47043,8 @@ mod tests {
                 ports: HashMap::from([("http".to_string(), 8080)]),
                 labels: HashMap::new(),
                 network: None,
+                weight: None,
+                locality: None,
             }],
             resolution: Resolution::Static,
             location: ServiceEntryLocation::MeshInternal,
@@ -47278,12 +47298,16 @@ mod tests {
                         ports: HashMap::new(),
                         labels: HashMap::new(),
                         network: None,
+                        weight: None,
+                        locality: None,
                     },
                     MeshEndpoint {
                         address: "198.51.100.9".to_string(),
                         ports: HashMap::new(),
                         labels: HashMap::new(),
                         network: None,
+                        weight: None,
+                        locality: None,
                     },
                 ],
                 resolution: Resolution::Static,
@@ -47370,6 +47394,8 @@ mod tests {
                 ports: HashMap::new(),
                 labels: HashMap::new(),
                 network: None,
+                weight: None,
+                locality: None,
             }],
             resolution: Resolution::Static,
             location: ServiceEntryLocation::MeshExternal,
@@ -47414,12 +47440,16 @@ mod tests {
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
                 MeshEndpoint {
                     address: "203.0.113.11".to_string(),
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
             ],
             resolution: Resolution::Static,
@@ -47491,6 +47521,8 @@ mod tests {
                 ports: HashMap::new(),
                 labels: HashMap::new(),
                 network: None,
+                weight: None,
+                locality: None,
             }],
             resolution: Resolution::Static,
             location: ServiceEntryLocation::MeshExternal,
@@ -47714,6 +47746,8 @@ mod tests {
             ports: std::collections::HashMap::from([("http".to_string(), 443u16)]),
             labels: std::collections::HashMap::new(),
             network: None,
+            weight: None,
+            locality: None,
         }];
         let service_entries = vec![entry];
 
@@ -47930,12 +47964,16 @@ mod tests {
                     ports: HashMap::from([("http".to_string(), 8080)]),
                     labels: HashMap::from([("az".to_string(), "us-east-1a".to_string())]),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
                 MeshEndpoint {
                     address: "10.0.0.2".to_string(),
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
             ],
             resolution: Resolution::Static,
@@ -48344,12 +48382,16 @@ mod tests {
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
                 MeshEndpoint {
                     address: "203.0.113.11".to_string(),
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
             ],
             resolution: Resolution::Static,
@@ -48654,12 +48696,16 @@ mod tests {
                     ports: HashMap::from([("mysql".to_string(), 3306)]),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
                 MeshEndpoint {
                     address: "203.0.113.21".to_string(),
                     ports: HashMap::from([("mysql".to_string(), 3306)]),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
             ],
             resolution: Resolution::Static,
@@ -49007,6 +49053,8 @@ mod tests {
                 ports: HashMap::new(),
                 labels: HashMap::new(),
                 network: None,
+                weight: None,
+                locality: None,
             }],
             resolution: Resolution::Static,
             location: ServiceEntryLocation::MeshExternal,
