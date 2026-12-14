@@ -754,7 +754,9 @@ fn admin_https_fail_closed_error_names_the_signal_that_requested_https() {
                 admin_tls_client_ca_bundle_path: Some("/tmp/admin-client-ca.pem".into()),
                 ..base()
             },
-            vec!["FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH"],
+            vec![
+                "FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH (or FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_SOURCE)",
+            ],
         ),
         (
             EnvConfig {
@@ -770,7 +772,7 @@ fn admin_https_fail_closed_error_names_the_signal_that_requested_https() {
                 ..base()
             },
             vec![
-                "FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH",
+                "FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH (or FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_SOURCE)",
                 "FERRUM_ADMIN_TLS_NO_VERIFY=true",
             ],
         ),

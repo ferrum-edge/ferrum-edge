@@ -6700,21 +6700,23 @@ impl EnvConfig {
 
     /// The settings that make [`Self::admin_https_explicitly_requested`] true,
     /// by name (never value), in a fixed order, so a fail-closed diagnostic
-    /// can name the setting that actually requested admin HTTPS (#7784).
+    /// can name the setting that actually requested admin HTTPS (#7784). A
+    /// path field that its `_SOURCE` spelling also populates names both, since
+    /// the resolved value does not record which one was set.
     pub fn admin_https_request_signals(&self) -> Vec<&'static str> {
         [
             (self.admin_https_port_configured, "FERRUM_ADMIN_HTTPS_PORT"),
             (
                 self.admin_tls_cert_path.is_some(),
-                "FERRUM_ADMIN_TLS_CERT_PATH",
+                "FERRUM_ADMIN_TLS_CERT_PATH (or FERRUM_ADMIN_TLS_CERT_SOURCE)",
             ),
             (
                 self.admin_tls_key_path.is_some(),
-                "FERRUM_ADMIN_TLS_KEY_PATH",
+                "FERRUM_ADMIN_TLS_KEY_PATH (or FERRUM_ADMIN_TLS_KEY_SOURCE)",
             ),
             (
                 self.admin_tls_client_ca_bundle_path.is_some(),
-                "FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH",
+                "FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH (or FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_SOURCE)",
             ),
             (
                 self.admin_tls_ocsp_response_source.is_some(),

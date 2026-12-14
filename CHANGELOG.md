@@ -33,7 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`FERRUM_ADMIN_TLS_NO_VERIFY=true`, `FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH`
   or `FERRUM_ADMIN_TLS_OCSP_RESPONSE_SOURCE`) correctly fails startup without
   server cert/key, but the error claimed "FERRUM_ADMIN_HTTPS_PORT is
-  explicitly configured". It now names the setting(s) by name, never value,
+  explicitly configured". It now names the setting(s) by name, never value
+  (a path setting with a `_SOURCE` spelling is named with both),
   and suggests removing them as well as setting both TLS paths or
   `FERRUM_ADMIN_HTTPS_PORT=0`. An explicitly configured port keeps the
   original message.
