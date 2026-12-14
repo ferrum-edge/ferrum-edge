@@ -12085,32 +12085,14 @@ async fn build_consistent_api_specs_backup(
     }
 }
 
-/// Whether the cached config can stand in for a full backup of `namespace`
-/// when its database export cannot run (issue #7684): the namespace this
-/// process's data plane loads, or one the cache holds resources for. A cache
-/// that never loaded `namespace` would export it as empty.
-fn cached_config_covers_backup_namespace(state: &AdminState, namespace: &str) -> bool {
-    if active_data_plane_namespace(state) == Some(namespace) {
-        return state.cached_gateway_config().is_some();
-    }
-    state.cached_gateway_config().is_some_and(|config| {
-        config
-            .proxies
-            .iter()
-            .any(|item| item.namespace == namespace)
-            || config
-                .consumers
-                .iter()
-                .any(|item| item.namespace == namespace)
-            || config
-                .plugin_configs
-                .iter()
-                .any(|item| item.namespace == namespace)
-            || config
-                .upstreams
-                .iter()
-                .any(|item| item.namespace == namespace)
-    })
+/// Whether a namespace-filtered config holds any resource. A cached export of
+/// a namespace with none could be a namespace this process never loaded; as a
+/// "successful" backup it would wipe that namespace when restored.
+fn backup_config_has_resources(config: &GatewayConfig) -> bool {
+    !(config.proxies.is_empty()
+        && config.consumers.is_empty()
+        && config.plugin_configs.is_empty()
+        && config.upstreams.is_empty())
 }
 
 /// Export the current gateway config as a JSON backup payload.
@@ -12231,20 +12213,20 @@ async fn handle_backup(
     // below when a cached config exists, as every other admin read does during
     // an outage (issue #7684). That export omits `api_specs` and clears
     // ownership tags, so it claims no config↔document generation and needs no
-    // lease. Contention, or a failure whose namespace the cache does not hold,
-    // still fails closed: an empty "successful" export of a namespace this
-    // process never loaded would wipe it when restored.
+    // lease. Contention still fails closed here, and so (below) does a
+    // fallback with no cached config or whose cached namespace holds nothing:
+    // an empty "successful" export of a namespace this process never loaded
+    // would wipe it when restored.
+    let mut admission_unavailable_fallback = false;
     let admission = if include_api_specs && let Some(ref db) = state.db {
         match crud::lock_namespace_config_admission(db.clone(), namespace).await {
             Ok(guard) => Some((db, guard)),
-            Err(error)
-                if !crud::is_namespace_config_admission_lease_busy(&error)
-                    && cached_config_covers_backup_namespace(state, namespace) =>
-            {
+            Err(error) if !crud::is_namespace_config_admission_lease_busy(&error) => {
                 warn_persistence_failure_redacted("backup_namespace_admission_acquire");
+                admission_unavailable_fallback = true;
                 None
             }
-            Err(_contended_or_uncached) => {
+            Err(_contended) => {
                 warn_persistence_failure_redacted("backup_namespace_admission_acquire");
                 audit_backup_failure(
                     state,
@@ -12402,9 +12384,18 @@ async fn handle_backup(
         // either the lease acquisition failed against an unreachable
         // datastore, or the load under the lease observed ConfigUnavailable.
         // Skip a second unguarded DB read.
-        match state.cached_gateway_config() {
-            Some(c) => (filter_config_by_namespace(&c, namespace), "cached"),
-            None => {
+        // One snapshot decides both whether the namespace is covered and what
+        // is exported.
+        let cached = state
+            .cached_gateway_config()
+            .map(|c| filter_config_by_namespace(&c, namespace));
+        match cached {
+            Some(filtered)
+                if !admission_unavailable_fallback || backup_config_has_resources(&filtered) =>
+            {
+                (filtered, "cached")
+            }
+            _ => {
                 audit_backup_failure(
                     state,
                     actor,
@@ -12415,6 +12406,9 @@ async fn handle_backup(
                     audit::outcome::UNAVAILABLE,
                 )
                 .await;
+                if admission_unavailable_fallback {
+                    return Ok(backup_admission_unavailable_response());
+                }
                 return Ok(json_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     &json!({"error": "Database unavailable and no cached config"}),

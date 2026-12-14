@@ -5788,8 +5788,8 @@ paths:
         cannot be acquired because the datastore is unreachable; the cached
         export omits `api_specs`. A full database-backed export instead returns
         `503` when another writer holds that lease for the whole acquisition
-        window, or when the acquisition fails and the cached config does not
-        hold the requested namespace.
+        window, or when the acquisition fails and the cached config is missing
+        or holds no resources in the requested namespace.
 
         A durable security audit record is always admitted before the
         unredacted body is released (independent of
