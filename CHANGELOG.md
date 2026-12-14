@@ -95,6 +95,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the complete set (with a downward-API `pod-template-hash` example) or leaving
   it unset.
 
+- **`ferrum-mesh` chart keeps every metrics Service when observability scrapes
+  the control plane or east-west gateway (#7638).** The `---` before the
+  `ServiceMonitor` in `metrics-servicemonitor.yaml` followed a right-trimmed
+  `{{- end -}}`, so it was glued onto the last Service's `protocol: TCP` and
+  Kubernetes dropped that Service (no Prometheus target) while `helm template`
+  still succeeded. Helm CI now parses the rendered documents and requires one
+  metrics Service per scraped Deployment.
+
 - **`tcp_logging` no longer loses the first batch after the collector restarts
   (#7644).** Nothing read from the cached collector connection, so after the
   collector closed it (restart, crash, rolling deploy) the next batch was

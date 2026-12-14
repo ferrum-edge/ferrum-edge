@@ -1010,7 +1010,8 @@ paths:
         (3) the shared ACME account store (`acme-accounts.json` via
         `certificate.account_id`), creating a new account only when none are available.
         Finalize the returned
-        order after the selected challenge is reachable. The same HTTPS,
+        order after the selected challenge is reachable; that finalize replaces
+        the existing certificate record without `allow_overwrite`. The same HTTPS,
         same-origin, shared 30-second fresh-DNS/TCP deadline, 64-address DNS limit,
         public-egress checks, and 1 MiB streaming response cap used for initial
         issuance apply to this renewal. An explicit `id` that names an existing
@@ -11182,7 +11183,13 @@ components:
         allow_overwrite:
           type: boolean
           default: false
-          description: Replace an existing ACME certificate record with the target id.
+          description: >-
+            Replace an existing ACME certificate record with the target id. Not
+            needed when the order re-issues that record (its own
+            `certificate_id`, the same ACME directory and the same domain set),
+            which is what `POST /admin/tls/acme/renew/{cert_id}` creates. Without
+            it, any other existing record returns `409` before any directory
+            request.
         allow_expired:
           type: boolean
           default: false
