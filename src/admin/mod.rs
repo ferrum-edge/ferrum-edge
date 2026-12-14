@@ -918,9 +918,15 @@ impl AdminState {
         if let Some(ref flag) = self.db_available
             && !flag.load(Ordering::Relaxed)
         {
+            // `failure_class` matches the restore abort contract, so recovery
+            // tooling sees the same retryable class for the whole outage, not
+            // only until the first failed poll engages this gate (#7719).
             return Some(json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
-                &json!({"error": "Database is currently unavailable — admin API is temporarily read-only"}),
+                &json!({
+                    "error": "Database is currently unavailable — admin API is temporarily read-only",
+                    "failure_class": "connectivity",
+                }),
             ));
         }
         None
