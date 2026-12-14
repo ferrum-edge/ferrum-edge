@@ -7109,14 +7109,22 @@ fn contains_control_chars(s: &str) -> bool {
 /// drop it, or break the request line (issue #7678). Operator entry points
 /// refuse such a value; database/CP/DP loads keep loading stored rows.
 pub(crate) fn backend_path_prefix_error(field_name: &str, value: &str) -> Option<String> {
-    if value.contains(['?', '#']) || value.chars().any(char::is_whitespace) {
-        Some(format!(
-            "{field_name} must be a path prefix: it must not contain '?', '#' or whitespace \
+    // Backticks, not quotes: the startup/`validate` diagnostic sanitizer
+    // withholds every quoted span, which would hide the rule (issue #7720).
+    (!is_backend_path_prefix(value)).then(|| {
+        format!(
+            "{field_name} must be a path prefix: it must not contain `?`, `#` or whitespace \
              (query strings and fragments are not supported)"
-        ))
-    } else {
-        None
-    }
+        )
+    })
+}
+
+/// The one predicate behind [`backend_path_prefix_error`] (admission refuses)
+/// and the stored-row load warnings ([`Proxy::warn_stored_backend_path_not_a_prefix`],
+/// [`Upstream::warn_stored_target_paths_not_a_prefix`]), so the two never
+/// classify a value differently (issue #7678).
+fn is_backend_path_prefix(value: &str) -> bool {
+    !(value.contains(['?', '#']) || value.chars().any(char::is_whitespace))
 }
 
 /// Validate a string field length and reject control characters.
@@ -9210,6 +9218,31 @@ impl Proxy {
             .and_then(|path| backend_path_prefix_error("backend_path", path))
     }
 
+    /// Warn on a config load when a stored proxy's `backend_path` is one that
+    /// admission now refuses (issue #7678). Database, CP and DP loads keep
+    /// loading the row; the warning tells the operator that the next Admin
+    /// API write to this proxy is refused until the path is fixed. Returns
+    /// whether it warned. The path value is never logged: a query string in
+    /// it can carry a token.
+    pub fn warn_stored_backend_path_not_a_prefix(&self) -> bool {
+        let Some(path) = self.backend_path.as_deref() else {
+            return false;
+        };
+        if is_backend_path_prefix(path) {
+            return false;
+        }
+        tracing::warn!(
+            proxy_id = ?self.id,
+            namespace = ?self.namespace,
+            field = "backend_path",
+            "stored proxy `backend_path` contains `?`, `#` or whitespace, which is not a path \
+             prefix (issue #7678); the stored value is still loaded, but the next Admin API \
+             write to this proxy is refused until `backend_path` is fixed, and file-mode \
+             loads, restore and `ferrum-edge validate` refuse it"
+        );
+        true
+    }
+
     /// Validate fields with a shared cache of already-validated TLS file paths.
     /// When multiple proxies reference the same cert/key/CA file, each path is
     /// opened and parsed only once — subsequent proxies skip the I/O.
@@ -11015,6 +11048,37 @@ impl Upstream {
     /// addition to `validate_fields`; the mesh slice-prep path never does.
     /// See [`GatewayConfig::validate_operator_provided_fields`] for the config-wide
     /// wrapper the file loader uses.
+    /// Warn on a config load when a stored upstream has a target `path` that
+    /// admission now refuses (issue #7678). One warning per upstream, naming
+    /// the first affected target and the count; database, CP and DP loads keep
+    /// loading the row, and the next Admin API write to this upstream is
+    /// refused until every such path is fixed. Returns whether it warned. The
+    /// path values are never logged: a query string can carry a token.
+    pub fn warn_stored_target_paths_not_a_prefix(&self) -> bool {
+        let mut affected = self.targets.iter().enumerate().filter(|(_, target)| {
+            target
+                .path
+                .as_deref()
+                .is_some_and(|path| !is_backend_path_prefix(path))
+        });
+        let Some((first_index, _)) = affected.next() else {
+            return false;
+        };
+        let affected_targets = 1 + affected.count();
+        let field = format!("targets[{first_index}].path");
+        tracing::warn!(
+            upstream_id = ?self.id,
+            namespace = ?self.namespace,
+            field = %field,
+            affected_targets,
+            "stored upstream target `path` contains `?`, `#` or whitespace, which is not a \
+             path prefix (issue #7678); the stored value is still loaded, but the next Admin \
+             API write to this upstream is refused until every such target `path` is fixed, \
+             and file-mode loads, restore and `ferrum-edge validate` refuse it"
+        );
+        true
+    }
+
     pub fn validate_operator_provided_fields(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
 
@@ -12112,6 +12176,9 @@ impl GatewayConfig {
             // the warning because it refuses the same values.
             if warn_legacy_allowed_ws_origins {
                 proxy.warn_legacy_allowed_ws_origins();
+                // Same grandfathering for a stored `backend_path` that is
+                // not a path prefix (issue #7678); restore refuses it instead.
+                proxy.warn_stored_backend_path_not_a_prefix();
             }
             proxy.warn_unreachable_regex_path_parameters();
         }
@@ -12127,6 +12194,8 @@ impl GatewayConfig {
             // `validate_all_fields_for_admission_with_ip_policy` (#7714). Loads
             // still open the files, warning where the material is missing.
             let result = if warn_legacy_allowed_ws_origins {
+                // Stored target `path` grandfathering (issue #7678).
+                upstream.warn_stored_target_paths_not_a_prefix();
                 upstream
                     .validate_fields_with_cache(&mut validated_tls_paths, cert_expiry_warning_days)
             } else {

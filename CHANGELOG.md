@@ -127,6 +127,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backend. They are now ignored with the same folded (`_` = `-`,
   case-insensitive) ownership rules `request_transformer` applies to its rules.
 
+- **Breaking: a `backend_path` or upstream target `path` containing `?`, `#`
+  or whitespace is refused on operator entry points (#7678).** The proxy joins
+  the base path and the forwarded request path as text, so on 1.1.1 a `?` in
+  the base path moved the forwarded path into the backend query string
+  (`/base?k=v` sent `/q/x?c=1` as path `/base`, query `k=v/x?c=1`) and a `#`
+  dropped the forwarded path and the client's query (`/base#frag` sent
+  `/base`). Now refused: file-mode configs (startup, SIGHUP reload and
+  `ferrum-edge validate` fail with ``backend_path must be a path prefix: it
+  must not contain `?`, `#` or whitespace (query strings and fragments are not
+  supported)``, or ``targets[N].path must be a path prefix: ...`` for a
+  target; a failed SIGHUP reload keeps the previous config); Admin API
+  `POST`/`PUT` of proxies and upstreams, `POST /batch` and `POST /api-specs`
+  (`400` ``Invalid proxy fields: backend_path must be a path prefix: ...`` /
+  ``Invalid upstream fields: targets[N].path must be a path prefix: ...``; a
+  `PUT` of an existing row that carries such a path is refused until the path
+  is fixed, whatever else it changes); and `POST /restore` /
+  `ferrum-edge validate --backup` of a backup that carries one, including in a
+  stored API spec document. Rows already stored in a database or received from
+  a CP still load and route exactly as on 1.1.1; database, CP and DP loads now
+  log a WARN for each affected proxy or upstream, never per request (``stored proxy
+  `backend_path` contains `?`, `#` or whitespace ...`` with `proxy_id` or
+  `upstream_id`, `namespace` and `field`; the path value is never logged).
+  Before upgrading, run the new binary's `ferrum-edge validate` against
+  file-mode configs and `ferrum-edge validate -m database --backup <file>`
+  against a `GET /backup` export, then percent-encode the character (`%3F`,
+  `%23`, `%20`) when it belongs to a path segment, or move a query string into
+  the request (for example with a `request_transformer` query rule). See
+  [docs/upgrade_guide.md](docs/upgrade_guide.md#backend-path-with-a-query-fragment-or-whitespace-is-refused-7678).
+
 - **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
   inbound routes unmaterialized (#7636).** A workload is local only when every
   label on it (on Kubernetes, the Pod's complete label set) matches the

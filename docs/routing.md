@@ -310,7 +310,11 @@ The base path is a path only. Admin API writes, restore, file-mode loads and
 `?`, `#` or whitespace, because the join would push the forwarded path into the
 backend query string or drop it. Percent-encode those characters if they are
 part of a path segment (`%3F`, `%23`, `%20`). A value already stored in a
-database keeps loading unchanged.
+database or received from a CP keeps loading and routing unchanged, and each
+database, CP or DP config load logs a warning for each affected proxy or
+upstream (the path value is not logged); the next Admin API write to that resource is
+refused until the path is fixed. See the
+[upgrade guide](upgrade_guide.md#backend-path-with-a-query-fragment-or-whitespace-is-refused-7678).
 
 A trailing `/` on the base path and the leading `/` of the forwarded path collapse to one, so
 the join itself never creates the `//` empty segment the gateway refuses from clients (see

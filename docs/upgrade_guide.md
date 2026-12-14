@@ -33,6 +33,122 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Upgrading to the next release (unreleased)
+
+These changes are on `main` and ship in the next 1.x release. Some are
+breaking: check each section below before deploying a build from `main`.
+
+### Backend path with a query, fragment or whitespace is refused (#7678)
+
+**Breaking.** A proxy `backend_path` or an upstream target `path` that
+contains `?`, `#` or a whitespace character (including non-ASCII whitespace
+such as a no-break space) is now refused on every operator entry point.
+
+**Who is affected.** Any deployment with such a value in a file-mode config,
+in a database (database and CP modes), in a `GET /backup` export it may
+restore, or in the `x-ferrum-proxy` / `x-ferrum-upstream` extension of a
+stored API spec.
+
+**What 1.1.1 does with such a path.** The proxy appends the forwarded request
+path to the base path as text and then parses the result as a URL, so the
+value never worked as a base path:
+
+- `?`: everything after it, including the forwarded path, becomes the backend
+  query string. `backend_path: /base?k=v` sends a request for `/q/x?c=1` to
+  path `/base` with query `k=v/x?c=1`.
+- `#`: everything after it, including the forwarded path and the client's
+  query string, is a fragment and is not sent. `backend_path: /base#frag`
+  sends `/base`.
+- Whitespace: the HTTP/1.1 backend client percent-encodes it; the direct
+  HTTP/2 and Unix-socket backend clients cannot parse the URL and answer
+  `502`.
+
+**What changes on upgrade.**
+
+- File mode: startup, SIGHUP reload and `ferrum-edge validate` fail with
+  ``Configuration validation failed: N field(s) cannot be set in file config
+  (mesh-projected upstream fields, or a backend path that is not a path
+  prefix): Proxy <redacted scalar>: backend_path must be a path prefix: it must
+  not contain `?`, `#` or whitespace (query strings and fragments are not
+  supported)`` (for a target: ``Upstream <redacted scalar>: targets[N].path
+  must be a path prefix: ...``). The startup diagnostic withholds the resource
+  id; the field name and rule are shown. A failed SIGHUP reload keeps serving
+  the previous config.
+- Admin API: `POST` / `PUT` of a proxy or upstream, `POST /batch` and
+  `POST /api-specs` return `400` with ``Invalid proxy fields: backend_path must
+  be a path prefix: ...`` or ``Invalid upstream fields: targets[N].path must be
+  a path prefix: ...``. A `PUT` of an existing row that still carries such a
+  path is refused even when it changes another field, so fix the path in the
+  same request.
+- `POST /restore` and `ferrum-edge validate -m database --backup <file>` (or
+  `-m cp`) refuse a backup that carries such a path, including inside a stored
+  API spec document.
+- Rows already stored in a database or received from a CP keep loading and
+  route exactly as on 1.1.1. Each database, CP and DP config load logs a WARN
+  for each affected proxy or upstream (never per request), for example
+  ``stored proxy `backend_path` contains `?`, `#` or whitespace, which is not a
+  path prefix (issue #7678); the stored value is still loaded, but the next
+  Admin API write to this proxy is refused until `backend_path` is fixed ...``
+  with `proxy_id` (or `upstream_id`, plus the first affected
+  `targets[N].path` and an `affected_targets` count), `namespace` and `field`.
+  The path value is not logged.
+
+**How to check before upgrading.**
+
+- File mode: run the new binary's `ferrum-edge validate -m file -c <config
+  file>` with the deployment's settings (`-s`) or environment.
+- Database and CP modes: take a `GET /backup` export and run the new binary's
+  `ferrum-edge validate -m database --backup backup.json` (`-m cp` on a control
+  plane) with the deployment's environment. This applies exactly the
+  `POST /restore` checks, so it also covers stored API specs and non-ASCII
+  whitespace.
+- Or query the database directly. These find `?`, `#` and ASCII whitespace
+  (space, tab, CR, LF):
+
+  PostgreSQL:
+
+  ```sql
+  SELECT namespace, id FROM proxies WHERE backend_path ~ '[?#[:space:]]';
+  SELECT DISTINCT u.namespace, u.id
+    FROM upstreams u, json_array_elements(u.targets::json) AS t
+   WHERE t->>'path' ~ '[?#[:space:]]';
+  ```
+
+  MySQL:
+
+  ```sql
+  SELECT namespace, id FROM proxies WHERE backend_path REGEXP '[?#[:space:]]';
+  SELECT DISTINCT u.namespace, u.id
+    FROM upstreams u,
+         JSON_TABLE(u.targets, '$[*]' COLUMNS (path TEXT PATH '$.path')) AS t
+   WHERE t.path REGEXP '[?#[:space:]]';
+  ```
+
+  SQLite:
+
+  ```sql
+  SELECT namespace, id FROM proxies
+   WHERE backend_path GLOB '*[?#' || char(9, 10, 13, 32) || ']*';
+  SELECT DISTINCT u.namespace, u.id
+    FROM upstreams u, json_each(u.targets) AS t
+   WHERE json_extract(t.value, '$.path') GLOB '*[?#' || char(9, 10, 13, 32) || ']*';
+  ```
+
+  MongoDB (`mongosh`):
+
+  ```js
+  db.proxies.find({ backend_path: { $regex: "[?#\\s]" } }, { _id: 0, namespace: 1, id: 1 })
+  db.upstreams.find({ "targets.path": { $regex: "[?#\\s]" } }, { _id: 0, namespace: 1, id: 1 })
+  ```
+
+**How to fix.** A base path is a path only. If the character belongs to a path
+segment, percent-encode it (`%3F`, `%23`, `%20`). If you relied on a query
+string in the base path, add the parameter to the request instead (for
+example with a `request_transformer` query rule) and keep only the path in
+`backend_path` / `path`. Drop a fragment: it was never sent. Update the row
+with `PUT` (database/CP) or edit the file (file mode) before you upgrade, or
+right after it; a stored row keeps routing as before until you change it.
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database
