@@ -11145,6 +11145,24 @@ async fn handle_h3_request(
                         );
                     }
                 }
+                // Report the failed attempt to passive health and least-latency
+                // for the target that produced it (#7742); the breaker was
+                // settled just above. The post-loop record skips health for an
+                // attempt reported here (`last_attempt_recorded`).
+                crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
+                    &state,
+                    &proxy,
+                    &epoch.load_balancer,
+                    upstream_balancer.as_ref(),
+                    current_target.as_deref(),
+                    current_cb_target_key.as_deref(),
+                    result.status,
+                    h3_connection_error(result.handoff.request_on_wire(), result.error_class),
+                    result.error_class,
+                    crate::proxy::BreakerSettlement::none(),
+                    true,
+                    backend_admission_start.elapsed(),
+                );
 
                 // Diagnostic reference detail (issue #5846): this attempt is
                 // settled and a retry replaces it.
@@ -11543,12 +11561,22 @@ async fn handle_h3_request(
         // accounting treats a graceful close (or any other post-`send_request`
         // fault) as a successful (post-wire) request for latency purposes —
         // the request did reach the backend.
+        //
+        // A retry loop that ended without dispatching again serves an attempt
+        // it already reported to passive health and least-latency (#7742), or
+        // a gateway-synthesized terminal that reached no backend: no target,
+        // so only the breaker settles here.
+        let final_health_target = if last_attempt_recorded {
+            None
+        } else {
+            final_target.as_deref()
+        };
         crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
             &state,
             &proxy,
             &epoch.load_balancer,
             upstream_balancer.as_ref(),
-            final_target.as_deref(),
+            final_health_target,
             final_cb_target_key.as_deref(),
             response_status,
             h3_connection_failure,

@@ -954,6 +954,42 @@ fn record_cross_protocol_retry_failure(
     }
 }
 
+/// Report a failed attempt that the bridge's retry loop will not serve to
+/// passive health and least-latency (#7742). The loops call this only once the
+/// attempt is known to be superseded: the next attempt was admitted, or the
+/// request ended during the backoff or on a refused rotated target. A failed
+/// attempt that IS served, because the next target's breaker is open, is
+/// reported once by the terminal record instead. The breaker was already
+/// settled by [`record_cross_protocol_retry_failure`].
+#[allow(clippy::too_many_arguments)]
+fn record_cross_protocol_unserved_attempt_health(
+    state: &ProxyState,
+    proxy: &Proxy,
+    epoch: &RequestEpoch,
+    upstream_balancer: Option<&Arc<LoadBalancer>>,
+    target: Option<&UpstreamTarget>,
+    cb_target_key: Option<&str>,
+    response_status: u16,
+    connection_error: bool,
+    error_class: Option<ErrorClass>,
+    backend_elapsed: Duration,
+) {
+    record_backend_outcome_no_conn_end(
+        state,
+        proxy,
+        &epoch.load_balancer,
+        upstream_balancer,
+        target,
+        cb_target_key,
+        response_status,
+        connection_error,
+        error_class,
+        crate::proxy::BreakerSettlement::none(),
+        true,
+        backend_elapsed,
+    );
+}
+
 enum CrossProtocolRetryTarget {
     Unchanged,
     Selected(Arc<UpstreamTarget>, String, String),
@@ -4188,6 +4224,23 @@ where
                                     attempt_result.connection_error,
                                     cb_probe,
                                 );
+                                // Reported to passive health and least-latency only once it is
+                                // known not to be served (#7742).
+                                let unserved_attempt_elapsed = backend_admission_start.elapsed();
+                                let record_unserved_attempt_health = || {
+                                    record_cross_protocol_unserved_attempt_health(
+                                        state,
+                                        proxy,
+                                        epoch,
+                                        upstream_balancer,
+                                        current_target.as_deref(),
+                                        current_cb_target_key.as_deref(),
+                                        attempt_result.status_code,
+                                        attempt_result.connection_error,
+                                        attempt_result.error_class,
+                                        unserved_attempt_elapsed,
+                                    );
+                                };
                                 // A gRPC-Web route attempt budget (#5646) ends with the failed
                                 // attempt, so backoff is bounded by the total deadline alone.
                                 (grpc_web_deadline_at, plain_write_bound, plain_local_bound) =
@@ -4214,6 +4267,7 @@ where
                                     // that outcome a SECOND time, so settle only
                                     // the client-facing write — same as the
                                     // reqwest retry arms below.
+                                    record_unserved_attempt_health();
                                     if let Some(termination) =
                                         plain_local_bound.expired_authorization()
                                     {
@@ -4263,6 +4317,7 @@ where
                                     next_cb_target_key,
                                     cb_probe,
                                 ) {
+                                    record_unserved_attempt_health();
                                     attempt += 1;
                                     if let CrossProtocolRetryTarget::Selected(
                                         next_target,
@@ -4932,6 +4987,24 @@ where
                                         attempt_result.connection_error,
                                         cb_probe,
                                     );
+                                    // Reported to passive health and least-latency only once it is
+                                    // known not to be served (#7742).
+                                    let unserved_attempt_elapsed =
+                                        backend_admission_start.elapsed();
+                                    let record_unserved_attempt_health = || {
+                                        record_cross_protocol_unserved_attempt_health(
+                                            state,
+                                            proxy,
+                                            epoch,
+                                            upstream_balancer,
+                                            current_target.as_deref(),
+                                            current_cb_target_key.as_deref(),
+                                            attempt_result.status_code,
+                                            attempt_result.connection_error,
+                                            attempt_result.error_class,
+                                            unserved_attempt_elapsed,
+                                        );
+                                    };
                                     // A gRPC-Web route attempt budget (#5646) ends with the failed
                                     // attempt, so backoff is bounded by the total deadline alone.
                                     (grpc_web_deadline_at, plain_write_bound, plain_local_bound) =
@@ -4949,6 +5022,7 @@ where
                                     .await
                                     .is_err()
                                     {
+                                        record_unserved_attempt_health();
                                         if let Some(termination) =
                                             plain_local_bound.expired_authorization()
                                         {
@@ -4998,6 +5072,7 @@ where
                                         next_cb_target_key,
                                         cb_probe,
                                     ) {
+                                        record_unserved_attempt_health();
                                         attempt += 1;
                                         if let CrossProtocolRetryTarget::Selected(
                                             next_target,
@@ -5084,6 +5159,24 @@ where
                                         attempt_result.connection_error,
                                         cb_probe,
                                     );
+                                    // Reported to passive health and least-latency only once it is
+                                    // known not to be served (#7742).
+                                    let unserved_attempt_elapsed =
+                                        backend_admission_start.elapsed();
+                                    let record_unserved_attempt_health = || {
+                                        record_cross_protocol_unserved_attempt_health(
+                                            state,
+                                            proxy,
+                                            epoch,
+                                            upstream_balancer,
+                                            current_target.as_deref(),
+                                            current_cb_target_key.as_deref(),
+                                            attempt_result.status_code,
+                                            attempt_result.connection_error,
+                                            attempt_result.error_class,
+                                            unserved_attempt_elapsed,
+                                        );
+                                    };
                                     // A gRPC-Web route attempt budget (#5646) ends with the failed
                                     // attempt, so backoff is bounded by the total deadline alone.
                                     (grpc_web_deadline_at, plain_write_bound, plain_local_bound) =
@@ -5101,6 +5194,7 @@ where
                                     .await
                                     .is_err()
                                     {
+                                        record_unserved_attempt_health();
                                         if let Some(termination) =
                                             plain_local_bound.expired_authorization()
                                         {
@@ -5150,6 +5244,7 @@ where
                                         next_cb_target_key,
                                         cb_probe,
                                     ) {
+                                        record_unserved_attempt_health();
                                         attempt += 1;
                                         if let CrossProtocolRetryTarget::Selected(
                                             next_target,
@@ -9305,6 +9400,9 @@ where
                 true,
                 cb_probe,
             );
+            // Reported to passive health and least-latency only once it is
+            // known not to be served (#7742), against the target that failed.
+            let unserved_attempt_elapsed = backend_admission_start.elapsed();
             // This attempt is settled and a retry replaces it (issue #5867),
             // with its TLS failure detail as the other gRPC paths note it
             // (issue #5875).
@@ -9327,6 +9425,18 @@ where
                     .await
                     .is_err()
                 {
+                    record_cross_protocol_unserved_attempt_health(
+                        state,
+                        proxy,
+                        epoch,
+                        upstream_balancer,
+                        current_target.as_deref(),
+                        current_cb_target_key.as_deref(),
+                        502,
+                        true,
+                        retry_error_class,
+                        unserved_attempt_elapsed,
+                    );
                     result = Err(grpc_proxy::GrpcProxyError::ClientDeadlineExceeded(
                         grpc_proxy::GrpcDeadlinePhase::RetryBackoff,
                     ));
@@ -9382,6 +9492,18 @@ where
                         "cross-protocol H3→gRPC: retry rotated onto a target with no \
                          dispatchable mesh transport; failing closed with gRPC UNAVAILABLE"
                     );
+                    record_cross_protocol_unserved_attempt_health(
+                        state,
+                        proxy,
+                        epoch,
+                        upstream_balancer,
+                        pre_rotation_target.as_deref(),
+                        pre_rotation_cb_target_key.as_deref(),
+                        502,
+                        true,
+                        retry_error_class,
+                        unserved_attempt_elapsed,
+                    );
                     return write_grpc_error_for_request(
                         stream,
                         ctx,
@@ -9413,6 +9535,18 @@ where
                 current_url = pre_rotation_url;
                 break;
             }
+            record_cross_protocol_unserved_attempt_health(
+                state,
+                proxy,
+                epoch,
+                upstream_balancer,
+                pre_rotation_target.as_deref(),
+                pre_rotation_cb_target_key.as_deref(),
+                502,
+                true,
+                retry_error_class,
+                unserved_attempt_elapsed,
+            );
 
             warn!(
                 proxy_id = %proxy.id,
