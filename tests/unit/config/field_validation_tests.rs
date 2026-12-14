@@ -1892,6 +1892,69 @@ fn test_plugin_config_deeply_nested_json() {
     assert!(errs.iter().any(|e| e.contains("nesting depth")));
 }
 
+/// Issue #7670: `body_validator` schemas are bounded by the plugin's own
+/// documented 32-level schema audit, not the generic 10-level config budget.
+/// Other `body_validator` fields keep the ordinary budget.
+#[test]
+fn test_body_validator_schema_depth_uses_the_plugin_schema_budget() {
+    use ferrum_edge::plugins::body_validator::BodyValidator;
+
+    /// Schema for a payload whose objects nest `objects` deep; its JSON
+    /// container depth is `2 * objects + 1`.
+    fn nested_schema(objects: usize) -> serde_json::Value {
+        let mut schema = serde_json::json!({"type": "string"});
+        for _ in 0..objects {
+            schema = serde_json::json!({"type": "object", "properties": {"a": schema}});
+        }
+        schema
+    }
+
+    let mut pc = make_plugin_config("bv");
+    pc.plugin_name = "body_validator".into();
+    // 5 and 15 objects deep: container depths 11 and 31 (refused before).
+    for objects in [5, 15] {
+        for field in ["json_schema", "response_json_schema"] {
+            pc.config = serde_json::json!({ field: nested_schema(objects) });
+            assert!(
+                pc.validate_fields().is_ok(),
+                "{field} {objects} objects deep: {:?}",
+                pc.validate_fields()
+            );
+            assert!(BodyValidator::new(&pc.config).is_ok(), "{field} {objects}");
+        }
+    }
+
+    // Past the plugin budget (container depth 33 → scalar at schema depth 33):
+    // still refused, by the generic check or the plugin audit.
+    pc.config = serde_json::json!({"json_schema": nested_schema(16)});
+    let generic = pc.validate_fields();
+    let plugin = BodyValidator::new(&pc.config).err();
+    assert!(
+        generic.is_err() || plugin.as_deref().is_some_and(|e| e.contains("32-level")),
+        "a schema deeper than 32 levels must be refused: {generic:?} / {plugin:?}"
+    );
+    pc.config = serde_json::json!({"json_schema": nested_schema(17)});
+    let errs = pc.validate_fields().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("nesting depth must not exceed 34") && e.contains("json_schema")),
+        "{errs:?}"
+    );
+
+    // Non-schema fields keep the ordinary 10-level budget.
+    let mut deep = serde_json::json!("leaf");
+    for _ in 0..12 {
+        deep = serde_json::json!([deep]);
+    }
+    pc.config = serde_json::json!({"required_fields": deep});
+    let errs = pc.validate_fields().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("nesting depth must not exceed 10")),
+        "{errs:?}"
+    );
+}
+
 #[test]
 fn test_plugin_config_proxy_scope_requires_proxy_id() {
     let mut pc = make_plugin_config("test");

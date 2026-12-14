@@ -453,7 +453,7 @@ DNS/Kubernetes/Consul name syntax) can independently restrict valid values.
 |-------|-------|-------------|
 | `plugin_name` | 255 UTF-8 bytes | Plugin name |
 | `config` (JSON size) | 1 MiB | Maximum serialized config size (14 MiB for `openapi_validator` and for an `mcp_gateway` that declares an OpenAPI bridge server — an object-valued `servers.*.openapi` block; upstream-only `mcp_gateway` configs and `mcp_gateway` configs without such a block keep the ordinary budget) |
-| `config` (nesting depth) | 10 levels | Maximum JSON nesting (64 for `openapi_validator` and for an `mcp_gateway` with the same OpenAPI bridge-server shape) |
+| `config` (nesting depth) | 10 levels | Maximum JSON nesting (64 for `openapi_validator` and for an `mcp_gateway` with the same OpenAPI bridge-server shape). `body_validator`'s `json_schema` and `response_json_schema` are bounded by the plugin's own 32-level schema audit instead (34 levels counted from `config`); its other fields keep 10 |
 
 ### Circuit Breaker Fields
 
