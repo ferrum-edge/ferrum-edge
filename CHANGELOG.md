@@ -127,8 +127,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backend. They are now ignored with the same folded (`_` = `-`,
   case-insensitive) ownership rules `request_transformer` applies to its rules.
 
-- **Breaking: a `backend_path` or upstream target `path` containing `?`, `#`
-  or whitespace is refused on operator entry points (#7678).** The proxy joins
+- **BREAKING: a `backend_path` or upstream target `path` containing `?`, `#`
+  or whitespace is refused on operator entry points (issue #7678).** The proxy joins
   the base path and the forwarded request path as text, so on 1.1.1 a `?` in
   the base path moved the forwarded path into the backend query string
   (`/base?k=v` sent `/q/x?c=1` as path `/base`, query `k=v/x?c=1`) and a `#`
