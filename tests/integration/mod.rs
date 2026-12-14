@@ -145,6 +145,7 @@ mod mesh_node_waypoint_udp_scope_tests;
 mod mesh_outbound_registry_route_miss_tests;
 mod mesh_outbound_registry_stream_tests;
 mod mesh_peer_auth_live_reload_tests;
+mod mesh_prometheus_exporter_tests;
 mod mesh_proxy_config_tests;
 mod mesh_retry_rotation_tests;
 mod mesh_runtime_overlay_consumers_tests;

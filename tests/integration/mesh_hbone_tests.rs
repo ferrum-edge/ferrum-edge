@@ -2274,6 +2274,7 @@ fn source_sidecar_runtime() -> ferrum_edge::modes::mesh::MeshRuntimeConfig {
         sidecar_identity_narrowing: false,
         egress_stream_enabled: true,
         egress_stream_allow_plaintext: false,
+        prometheus_metrics_enabled: false,
         request_auth_require_exp: true,
         unix_socket_allowed_roots: Vec::new(),
         unix_socket_allowed_uids: Vec::new(),

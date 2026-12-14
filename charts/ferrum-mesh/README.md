@@ -371,6 +371,15 @@ only. Optional Prometheus Operator CRDs stay gated on `observability.enabled`.
 `FerrumMeshControlPlaneConfigStale` does not use `absent()` — it is silent
 no-data until a scraped data plane emits the freshness timestamp.
 
+Scraping alone does not record mesh request traffic. The mesh request, latency
+and mTLS families behind the bundled dashboards and the policy-deny alert are
+recorded only by a process-global `prometheus_metrics` exporter, which mesh
+config sources cannot carry. Set `observability.metrics.meshExporter.enabled=true`
+to render `FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=true` on the ambient and
+east-west workloads and on the injector (which forwards it to injected
+sidecars); mesh preparation then installs one exporter. It is off by default
+and independent of `observability.enabled`.
+
 A **bearer credential is only ever attached to a verified HTTPS scrape.**
 `FERRUM_METRICS_BEARER_TOKEN` is not scrape-only: a match also unlocks full
 `/health`, `/status`, and `/overload` diagnostic detail, and both DaemonSets run

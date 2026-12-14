@@ -143,6 +143,9 @@ pub(crate) const MESH_REQUEST_AUTH_REFUSED_MESSAGE: &str = "RequestAuthenticatio
 pub const MESH_ACCESS_LOG_PLUGIN_ID: &str = "__mesh_access_log";
 pub const MESH_OUTBOUND_REGISTRY_PLUGIN_ID: &str = "__mesh_outbound_registry";
 pub const MESH_BPF_METRICS_PLUGIN_ID: &str = "__mesh_bpf_metrics";
+/// Reserved id of the opt-in mesh `prometheus_metrics` exporter
+/// (`FERRUM_MESH_PROMETHEUS_METRICS_ENABLED`, issue #7635).
+pub const MESH_PROMETHEUS_METRICS_PLUGIN_ID: &str = "__mesh_prometheus_metrics";
 
 /// Exact identities created by one trusted mesh-materialization pass.
 ///
@@ -695,6 +698,14 @@ pub struct MeshRuntimeConfig {
     /// at slice apply so the load balancer reads it at cache-build time without a
     /// per-request env lookup. Sourced from `FERRUM_MESH_LOCALITY_LB_STRICT`.
     pub locality_lb_strict: bool,
+    /// Opt-in process-global `prometheus_metrics` exporter (issue #7635).
+    /// Default `false`: mesh mode does not inject it, so the mesh RED and
+    /// lifecycle families stay unrecorded unless an operator global exists.
+    /// When `true`, mesh preparation installs one under
+    /// [`MESH_PROMETHEUS_METRICS_PLUGIN_ID`] (an enabled operator-managed
+    /// exporter still takes precedence). Sourced from
+    /// `FERRUM_MESH_PROMETHEUS_METRICS_ENABLED`.
+    pub prometheus_metrics_enabled: bool,
 }
 
 impl MeshRuntimeConfig {
@@ -1063,6 +1074,7 @@ impl MeshRuntimeConfig {
             sidecar_identity_narrowing: env_config.mesh_sidecar_identity_narrowing,
             egress_stream_enabled: env_config.mesh_egress_stream_enabled,
             egress_stream_allow_plaintext: env_config.mesh_egress_stream_allow_plaintext,
+            prometheus_metrics_enabled: env_config.mesh_prometheus_metrics_enabled,
             request_auth_require_exp: env_config.mesh_request_auth_require_exp,
             locality_lb_strict: env_config.mesh_locality_lb_strict,
         };
@@ -20252,6 +20264,11 @@ fn inject_mesh_global_plugins(
         workload_metrics_config,
         &runtime.namespace,
     );
+    // Issue #7635: `workload_metrics` only labels mesh traffic; the RED and
+    // lifecycle families are recorded by the one process-global
+    // `prometheus_metrics` exporter, which no mesh config source can carry.
+    // Opt-in only, so mesh mode still injects no exporter by default.
+    inject_mesh_prometheus_metrics_plugin(config, runtime);
     inject_mesh_request_auth_plugin(config, runtime, mesh_slice);
 
     // Build access log config with optional filter from Telemetry CRD.
@@ -21663,6 +21680,42 @@ fn build_jwks_provider_config(rule: &MeshJwtRule) -> Option<serde_json::Value> {
     }
 
     Some(provider)
+}
+
+/// Install or withdraw the opt-in mesh `prometheus_metrics` exporter
+/// (`FERRUM_MESH_PROMETHEUS_METRICS_ENABLED`, issue #7635).
+///
+/// `prometheus_metrics` permits at most one enabled instance per process, so
+/// any other enabled instance (an operator-managed global in a prepared
+/// config, in any namespace) keeps precedence and the reserved id is
+/// withdrawn rather than upserted next to it. Unlike [`ensure_global_plugin`],
+/// a disabled operator instance does not suppress the exporter: it owns no
+/// registry, and the setting is an explicit opt-in. When the setting is off
+/// the reserved id is removed, so turning it off takes effect on the next
+/// slice apply.
+fn inject_mesh_prometheus_metrics_plugin(config: &mut GatewayConfig, runtime: &MeshRuntimeConfig) {
+    let is_reserved = |plugin: &PluginConfig| {
+        plugin.namespace == runtime.namespace && plugin.id == MESH_PROMETHEUS_METRICS_PLUGIN_ID
+    };
+    let operator_exporter = config.plugin_configs.iter().any(|plugin| {
+        plugin.enabled && plugin.plugin_name == "prometheus_metrics" && !is_reserved(plugin)
+    });
+    if runtime.prometheus_metrics_enabled && !operator_exporter {
+        ensure_global_plugin_inner(
+            config,
+            MESH_PROMETHEUS_METRICS_PLUGIN_ID,
+            "prometheus_metrics",
+            serde_json::json!({}),
+            &runtime.namespace,
+            true,
+        );
+    } else {
+        remove_mesh_managed_plugin(
+            config,
+            MESH_PROMETHEUS_METRICS_PLUGIN_ID,
+            &runtime.namespace,
+        );
+    }
 }
 
 fn ensure_global_plugin(
@@ -28312,6 +28365,7 @@ pub mod startup_rollback_test_seams {
             sidecar_identity_narrowing: false,
             egress_stream_enabled: false,
             egress_stream_allow_plaintext: false,
+            prometheus_metrics_enabled: false,
             request_auth_require_exp: true,
             locality_lb_strict: false,
         }
@@ -30346,6 +30400,7 @@ mod tests {
             sidecar_identity_narrowing: false,
             egress_stream_enabled: false,
             egress_stream_allow_plaintext: false,
+            prometheus_metrics_enabled: false,
             request_auth_require_exp: true,
             locality_lb_strict: false,
         };
@@ -30474,6 +30529,7 @@ mod tests {
             sidecar_identity_narrowing: false,
             egress_stream_enabled: false,
             egress_stream_allow_plaintext: false,
+            prometheus_metrics_enabled: false,
             request_auth_require_exp: true,
             locality_lb_strict: false,
         }

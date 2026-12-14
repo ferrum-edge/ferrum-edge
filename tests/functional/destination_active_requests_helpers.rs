@@ -291,6 +291,7 @@ pub(super) fn mesh_runtime_config() -> MeshRuntimeConfig {
         ca_backend: ferrum_edge::identity::ca::CaBackend::None,
         egress_stream_enabled: false,
         egress_stream_allow_plaintext: false,
+        prometheus_metrics_enabled: false,
         request_auth_require_exp: true,
         unix_socket_allowed_roots: Vec::new(),
         unix_socket_allowed_uids: Vec::new(),

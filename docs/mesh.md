@@ -3986,7 +3986,7 @@ Istio's separate `connectionPool.http.maxConcurrentStreams` **is** the per-conne
 
 ### RED Metrics
 
-The auto-injected `workload_metrics` plugin supplies Istio/GAMMA labels and Telemetry policy for these RED and lifecycle families. Registry updates occur only when the one enabled process-global `prometheus_metrics` plugin also observes the request or stream; mesh mode does not auto-inject that exporter. Without it, TCP lifecycle production and gRPC body scanning remain silent, just like the other plugin-owned families:
+The auto-injected `workload_metrics` plugin supplies Istio/GAMMA labels and Telemetry policy for these RED and lifecycle families. Registry updates occur only when the one enabled process-global `prometheus_metrics` plugin also observes the request or stream; by default mesh mode does not auto-inject that exporter. Without it, TCP lifecycle production and gRPC body scanning remain silent, just like the other plugin-owned families. Because mesh config sources (file, native, xDS) cannot carry operator `plugin_configs`, set `FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=true` (chart: `observability.metrics.meshExporter.enabled=true`) to have mesh preparation install one global exporter under the reserved id `__mesh_prometheus_metrics`. The bundled `ferrum-mesh` request-rate, latency and mTLS-coverage panels and the policy-deny alert read these families and stay empty until it is on. An enabled operator-managed `prometheus_metrics` in a prepared config keeps precedence, so there is never a second exporter, and turning the setting off removes the reserved instance on the next slice apply:
 
 - `ferrum_mesh_requests_total` -- request counter.
 - `ferrum_mesh_request_duration_ms` -- request duration histogram.
@@ -4575,6 +4575,7 @@ Mesh mode automatically injects these global plugins with reserved IDs:
 | `__mesh_spiffe_identity` | `spiffe_identity` | 940 | Extract peer SPIFFE ID from TLS/DTLS client certs |
 | `__mesh_authz` | `mesh_authz` | 2075 | Evaluate MeshPolicy authorization rules |
 | `__mesh_workload_metrics` | `workload_metrics` | (default) | Istio/GAMMA RED metric labels from SPIFFE/HBONE identity |
+| `__mesh_prometheus_metrics` | `prometheus_metrics` | (default) | Records the mesh RED/lifecycle families. Opt-in only: injected when `FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=true` |
 | `__mesh_request_auth` | `jwks_auth` | (default) | JWT validation from MeshRequestAuthentication rules |
 | `__mesh_access_log` | `stdout_logging` | (default) | Access logging with optional Telemetry API filters |
 
