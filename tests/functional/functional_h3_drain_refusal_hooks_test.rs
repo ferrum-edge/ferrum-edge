@@ -2349,5 +2349,12 @@ async fn h3_native_backend_oversized_response_502_carries_reject_path_decorators
         "backend_error",
         "native H3 backend 502, declared response over the ceiling",
     );
+    // The size refusal's own body: a backend that failed before its head
+    // would also be a decorated `502` / `backend_error`, with another body.
+    assert_eq!(
+        response.body_bytes.as_ref(),
+        br#"{"error":"Backend response body exceeds maximum size"}"#,
+        "native H3 backend 502 must be the response-size refusal"
+    );
     drop(harness);
 }
