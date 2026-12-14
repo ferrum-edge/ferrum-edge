@@ -3,4 +3,6 @@ mod deserialization_tests;
 mod endpointslice_tests;
 mod json_object_tests;
 mod mesh_enrollment_tests;
+#[cfg(unix)]
+mod unix_fixture;
 mod unix_socket_tests;

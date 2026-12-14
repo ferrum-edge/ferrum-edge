@@ -8,6 +8,11 @@ sinks on disjoint proxies are allowed; fan-out from one transaction is not.
 Independent sinks mint different `event_id` values, so ClickHouse cannot deduplicate
 their rows. A scoped sink replaces the global sink on that proxy.
 
+Only transactions with an identified consumer (a mapped gateway Consumer or an
+external authenticated identity) are charged: anonymous traffic produces no row,
+whatever its status or byte counts. Shadow/mirror transactions are never charged
+either. Put an authentication plugin on every proxy whose traffic must be billed.
+
 An explicitly configured `price_per_call: 0` meters matching calls with
 `call_count: 1` and zero call charge, even without bandwidth pricing. An unmatched
 status has no row unless bandwidth pricing applies. Successful WebSocket
@@ -495,7 +500,7 @@ unprojected row is the 25-column `ferrum.charges_raw` contract:
 | JSON key | JSON kind | ClickHouse type |
 |---|---|---|
 | `event_id` | string | `String` |
-| `received_at` | integer (Unix epoch nanoseconds) | `DateTime64(9, 'UTC')` |
+| `received_at` | string (decimal Unix seconds, nine fractional digits, e.g. `"1797217874.424645200"`) | `DateTime64(9, 'UTC')` |
 | `node_id` | string | `LowCardinality(String)` |
 | `namespace` | string | `LowCardinality(String)` |
 | `consumer_id` | string | `String` |
@@ -520,11 +525,30 @@ unprojected row is the 25-column `ferrum.charges_raw` contract:
 | `trace_id` | string, omitted when unset | `String` |
 | `snapshot_id` | string, omitted when unset | `String` |
 
+`received_at` is a JSON **string** of decimal Unix seconds rather than a bare
+integer because ClickHouse 26.8 changed the default of
+`input_format_read_datetime_number_as_raw_value` from `1` to `0`: from 26.8 an
+unquoted number bound for a `DateTime64` column is read as Unix *seconds*, so an
+epoch-nanosecond integer overflows and the INSERT fails with
+`Code: 407 ... Numeric value is out of range for DateTime64`. Every supported
+ClickHouse line (24.8 through 26.8 and later) parses the decimal-seconds string
+to the same nanosecond instant regardless of that setting or the column's
+timezone. An all-digit string is not used: 26.8+ infers its unit from the digit
+count while earlier lines read raw ticks. Releases before #7643 sent the bare
+integer, so **spool artifacts written by an older build** still carry it and are
+replayed verbatim; to drain them into ClickHouse 26.8+, temporarily add
+`input_format_read_datetime_number_as_raw_value: "1"` to
+`clickhouse.insert_query_params` (the setting is unknown before 26.8, where the
+server answers `404 UNKNOWN_SETTING` and the sink dead-letters the batch, so do
+not set it against older servers). Query parameters are not part of the spool
+ownership identity, so adding and later removing it keeps the existing spool.
+
 A static integration test parses `schemas/clickhouse/charges.sql` at
 compile time and asserts that exact key set, plus JSON-kind vs declared-type
 compatibility, against the serializer output for a fully populated native
 event and for the identity (order-only) projection. Hosted CI also boots
-`clickhouse/clickhouse-server:24.8` in the Service Integration job and
+`clickhouse/clickhouse-server:24.8` and the current LTS
+`clickhouse/clickhouse-server:26.8` in the Service Integration job and
 round-trips HTTP, gRPC, stream (nullable statuses), Unicode, max-integer, and
 durable-artifact replay inserts. Adding, renaming, or retyping a native field
 without updating the DDL (or the other way around) fails required checks.
@@ -547,8 +571,9 @@ come from the native JSON keys above. Derived kinds are `status_class` (from
 billable `status_code`), `summary_kind` (always `charge_event`), and `outcome`
 (`error` for `status_code >= 500` or a nonzero `grpc_status`, otherwise `ok`).
 `backend_host` is rejected. The keys `summary_type`, `timestamp_format`, and
-`metadata` are forbidden even with null/default values; `received_at` remains
-an epoch-nanosecond integer.
+`metadata` are forbidden even with null/default values; `received_at` keeps
+its fixed decimal-seconds string form (renaming it is allowed, reformatting it
+is not).
 
 `schema` and `schema_ref` are mutually exclusive by key presence, including
 null values. `schema_ref` must be a nonempty registered name; the constructor
@@ -1355,8 +1380,17 @@ Prometheus counters are cumulative. Metrics:
 - `chargeback_sink_spool_dead_letter_rows_total`
 - `chargeback_sink_spool_unbound_files` (records not bound to a live destination identity; never replayed or deleted; a lower bound when the rate-limited warning reports `scan_truncated=true`)
 - `chargeback_sink_spool_unbound_namespaces` (same bounded-scan lower-bound semantics)
+- `chargeback_sink_queue_retained_bytes` (retained export and spool-delivery bytes under `batch.buffer_max_bytes`)
+- `chargeback_sink_queue_byte_budget_exhausted_total` (export admissions refused by that retained-byte budget)
+- `chargeback_sink_spool_jobs_enqueued_total`, `chargeback_sink_spool_jobs_written_total` (jobs accepted and written by the async spool delivery worker)
+- `chargeback_sink_spool_jobs_lost_total`, `chargeback_sink_spool_events_lost_total` (spool delivery jobs, and the events in them, dropped under saturation or write failure)
 - `chargeback_sink_export_latency_seconds`
 - `chargeback_sink_snapshot_emits_total` in snapshot mode
+- `chargeback_sink_snapshot_entries`, `chargeback_sink_snapshot_retained_bytes` (snapshot accumulator identities and estimated retained bytes)
+- `chargeback_sink_snapshot_cardinality_rejections_total` (snapshot charges that could be neither accumulated nor overflow-spooled under the hard budgets)
+- `chargeback_sink_snapshot_overflow_spooled_total`, `chargeback_sink_snapshot_overflow_pending_total` (overflow charges durably spooled, or staged for the next emission)
+- `chargeback_sink_snapshot_late_charges_dropped_total` (snapshot charges whose record hook ran after the generation closed admission; see above)
+- `chargeback_sink_snapshot_finalizations_pending_bytes`, `chargeback_sink_snapshot_finalizations_oldest_age_seconds` (retained state and age of pending snapshot finalizations)
 
 Per-instance identity, generation, configuration, and counters are available
 from the authenticated status endpoint. Prometheus deliberately does not add a
@@ -1372,7 +1406,19 @@ certificate or hostname verification, so Basic Auth credentials are never sent
 over cleartext. Configure mTLS with `clickhouse.tls.client_cert_file`
 and `clickhouse.tls.client_key_file` when ClickHouse requires client
 authentication. Both files must be configured together; an incomplete pair is
-refused at admission rather than at serving startup. Keep `password_ref`
+refused at admission rather than at serving startup.
+
+Two settings relax server verification, and both default to the safe value:
+
+- `clickhouse.tls.verify_hostname` (default `true`): `false` skips the hostname
+  check. It requires `clickhouse.tls.ca_file` (the server certificate is still
+  verified against that pinned bundle) or `clickhouse.tls.insecure_skip_verify:
+  true`; without either it is refused at admission.
+- `clickhouse.tls.insecure_skip_verify` (default `false`): `true` disables
+  server certificate verification entirely.
+
+Either relaxation is refused when `clickhouse.password_ref` is set, and both are
+refused in FIPS `enforce` mode (see [fips.md](../fips.md)). Keep `password_ref`
 pointed at an environment variable resolved by Ferrum's existing secret
 materialization; do not place credentials directly in plugin config.
 

@@ -12,8 +12,10 @@
 {{- $hasHttp := and (hasKey $ports "proxyHttp") (ne ($ports.proxyHttp | toString) "0") -}}
 {{- $hasHttps := and (hasKey $ports "proxyHttps") (ne ($ports.proxyHttps | toString) "0") $httpsListenerActive -}}
 {{/* HTTP/3 (QUIC) rides UDP on the SAME HTTPS port; when enabled the Service must
-     publish a UDP port next to the TCP one or kube-proxy drops the QUIC datagrams. */}}
-{{- $hasHttp3 := and $hasHttps (eq (include "ferrum-gateway.http3Enabled" .) "true") -}}
+     publish a UDP port next to the TCP one or kube-proxy drops the QUIC datagrams.
+     The same predicate makes the pod advertise this Service port in Alt-Svc
+     (FERRUM_HTTP3_ADVERTISED_PORT, ferrum-gateway.http3AdvertisedPortEnv). */}}
+{{- $hasHttp3 := eq (include "ferrum-gateway.http3ServicePublished" .) "true" -}}
 {{- $hasStreamSvc := false -}}
 {{- range .Values.streamPorts -}}{{- if .service -}}{{- $hasStreamSvc = true -}}{{- end -}}{{- end -}}
 {{/* Skip the Service entirely when no port would be published — a ClusterIP with

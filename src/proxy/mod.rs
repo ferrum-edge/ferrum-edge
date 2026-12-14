@@ -11306,10 +11306,14 @@ impl ProxyState {
         }
 
         let alt_svc_header: Option<Arc<str>> = if env_config.enable_http3 {
-            Some(Arc::from(format!(
-                "h3=\":{}\"; ma=86400",
-                env_config.proxy_https_port
-            )))
+            // Advertise the port clients reach the QUIC listener on, which a
+            // Service or load balancer may map away from the bind port
+            // (issue #7611); `0` keeps the bind port.
+            let advertised_port = match env_config.http3_advertised_port {
+                0 => env_config.proxy_https_port,
+                port => port,
+            };
+            Some(Arc::from(format!("h3=\":{advertised_port}\"; ma=86400")))
         } else {
             None
         };
@@ -18210,7 +18214,8 @@ async fn handle_websocket_request_authenticated(
                 if ws_attempt_dispatched {
                     ctx.record_backend_attempt(
                         ws_outcome_error_class,
-                        !ws_is_pre_wire,
+                        // An egress-policy refusal never dialed (issue #7645).
+                        retry::transport_failure_reached_wire(ws_error_class),
                         ws_backend_refusal
                             .as_ref()
                             .map(|refusal| refusal.status.as_u16()),
@@ -18259,7 +18264,7 @@ async fn handle_websocket_request_authenticated(
                             return Ok(build_websocket_backend_failure_response(
                                 ws_failure_status,
                                 ws_failure_body,
-                                ws_is_pre_wire && !ws_egress_denied,
+                                ws_is_pre_wire || ws_egress_denied,
                                 &initial_response_header_policy_plugins,
                             ));
                         }
@@ -18602,7 +18607,7 @@ async fn handle_websocket_request_authenticated(
                 return Ok(build_websocket_backend_failure_response(
                     ws_failure_status,
                     ws_failure_body,
-                    ws_is_pre_wire && !ws_egress_denied,
+                    ws_is_pre_wire || ws_egress_denied,
                     &initial_response_header_policy_plugins,
                 ));
             }
@@ -31155,6 +31160,15 @@ pub(crate) fn x_gateway_error_for_backend_failure(
 /// route-timeout phase is not `dispatch`) is `request_timeout`, never
 /// `backend_timeout`, so the token does not blame a backend that was never
 /// asked.
+///
+/// A gateway dispatch-policy refusal taken before any backend dial (the
+/// backend egress policy denying a resolved address, a DestinationRule
+/// `http1MaxPendingRequests` overflow, and the like) is `connection_failure`, never `backend_error`: no
+/// backend was reached (issue #7645). Its `connection_error` bit stays `false`
+/// on purpose, because that bit also drives `retry_on_connect_failure` and
+/// connect-class circuit-breaker accounting, neither of which may fire for a
+/// terminal, health-neutral gateway refusal; the token is therefore decided
+/// from the recorded dispatch outcome instead.
 pub(crate) fn x_gateway_error_for_response(
     ctx: &RequestContext,
     connection_error: bool,
@@ -31167,9 +31181,22 @@ pub(crate) fn x_gateway_error_for_response(
         && ctx.route_request_timeout_before_backend()
     {
         Some(X_GATEWAY_ERROR_REQUEST_TIMEOUT)
+    } else if !connection_error && status >= 500 && pre_dial_dispatch_policy_refusal(ctx) {
+        Some(crate::retry::OBS_CONNECTION_FAILURE)
     } else {
         x_gateway_error_for_backend_failure(connection_error, status)
     }
+}
+
+/// Whether this request's only backend dispatch outcome is a gateway
+/// dispatch-policy refusal that never reached a backend: the latest attempt is
+/// `DispatchPolicyRejected` and no attempt put the request on the wire or got
+/// a backend response.
+#[inline]
+fn pre_dial_dispatch_policy_refusal(ctx: &RequestContext) -> bool {
+    ctx.backend_dispatch_state() == crate::plugins::BackendDispatchState::PreWireFailure
+        && ctx.last_backend_dispatch_error_class()
+            == Some(crate::retry::ErrorClass::DispatchPolicyRejected)
 }
 
 /// Insert or replace the gateway-owned `X-Gateway-Error` value after generic
@@ -54267,7 +54294,7 @@ pub(crate) fn http_backend_dispatch_error_response(
         connection_error: !retry::request_reached_wire(error_class),
         backend_resolved_ip: resolved_ip,
         error_class: Some(error_class),
-        request_on_wire: retry::request_reached_wire(error_class),
+        request_on_wire: retry::transport_failure_reached_wire(error_class),
         buffered_trailers: None,
     }
 }

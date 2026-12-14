@@ -17,7 +17,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`request_deduplication` no longer refuses a byte-identical retry when a
+  `correlation_id` instance generated a custom correlation header (#7621).**
+  A `correlation_id` instance with a custom `header_name` (for example
+  `x-billing-id`) mints a fresh value per request when the client sends none.
+  The request fingerprint excluded only the standard trace/correlation names
+  and the rate limiter's own telemetry, so the generated value made every
+  retry with the same idempotency key a "different request" (`409`), and the
+  client lost the completed response. The fingerprint now also excludes the
+  exact value this request's `correlation_id` instance generated, proven by
+  private provenance; a caller-supplied or rewritten value stays bound.
+
 - **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
+
+- **Diagnostic reference records keep sub-millisecond timestamps (#7619).**
+  `GET` diagnostic-reference lookups now serialize `created_at` and
+  `expires_at` with full RFC 3339 precision (`AutoSi`: 3, 6 or 9 fractional
+  digits as needed) instead of truncating to milliseconds, which could place
+  `created_at` before the client's own request start and make Alloy reject a
+  matching 404/502 record. The `ferrum.diagnostic_ref.v1` schema already types
+  both fields as `date-time`, so the shape is unchanged.
 
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
@@ -32,6 +51,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   egress screen and gateway CRLs; the shared outbound client is unchanged. When the file is
   absent the previous trust store is used. Poll failures now log the transport
   cause chain without the request URL.
+- **`api_chargeback_sink` charge rows land in ClickHouse 26.8 and later
+  (#7643).** `received_at` was serialized as a bare epoch-nanosecond JSON
+  integer. ClickHouse 26.8 changed `input_format_read_datetime_number_as_raw_value`
+  to `0`, so that integer is read as Unix seconds, overflows `DateTime64(9)`, and
+  every INSERT failed with `Code: 407` (HTTP 500, rows retried from the spool
+  forever). `received_at` is now a JSON string of decimal Unix seconds with nine
+  fractional digits (`"1797217874.424645200"`), which ClickHouse 24.8 through
+  26.8+ all parse to the same nanosecond instant. **Wire change:** consumers that
+  read the JSONEachRow body or spool artifacts directly, or that insert into a
+  non-`DateTime64` `received_at` column, see a string instead of an integer.
+  Spool files written by an older build still carry the integer; drain them on
+  26.8+ with `insert_query_params: {input_format_read_datetime_number_as_raw_value: "1"}`
+  (see the plugin's JSONEachRow wire contract). Service Integration CI now also
+  runs the ClickHouse round trip against 26.8.
+
+- **Helm audit-spool overlay no longer crash-loops on a root-owned claim
+  (#7610).** `examples/audit-spool-values.yaml` now spools to
+  `/var/lib/ferrum/audit-spool/state`, a child of the claim mount, because the
+  gateway hardens its spool root to `0700`, which needs ownership, and
+  provisioners such as kind's `local-path` leave the mount root owned by root.
+  Releases already spooling at the mount root should keep that path or migrate
+  while stopped, as documented in the chart README.
 
 - **Rebuild the route table when a reload only reorders regex routes.**
   Regex listen paths match first-wins in configuration order, but a file-mode
@@ -42,13 +83,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   regex routes now counts as a route-table change and is applied on reload
   (issue #7606). Reordering only prefix, exact, or host-only routes remains a
   no-op, since their precedence does not depend on configuration order.
+- **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
+  inbound routes unmaterialized (#7636).** A workload is local only when every
+  label on it (on Kubernetes, the Pod's complete label set) matches the
+  configured value, so the documented `app=…,version=…` example matched no
+  Deployment Pod — the controller adds `pod-template-hash` — and every inbound
+  request returned 404 with no diagnostic. The identity rule is unchanged; the
+  sidecar now logs a rate-limited `No local workload matches
+  FERRUM_MESH_WORKLOAD_LABELS` warning naming the label keys the value omits, and
+  `docs/mesh.md`, `docs/configuration.md` and `ferrum.conf` document supplying
+  the complete set (with a downward-API `pod-template-hash` example) or leaving
+  it unset.
+
 - **`tcp_logging` no longer loses the first batch after the collector restarts
   (#7644).** Nothing read from the cached collector connection, so after the
   collector closed it (restart, crash, rolling deploy) the next batch was
   written into the dead socket, accepted locally, counted as delivered and
   never retried, with every dropped-record counter at `0`. Before reusing a
-  cached connection the sink now polls it once without blocking (through
-  rustls for TLS, so TLS 1.3 session tickets do not force reconnects) and
+  cached connection the sink now checks it without blocking: it asks the kernel
+  (`MSG_PEEK`, so a FIN the runtime has not yet processed still counts), reads
+  any buffered bytes through rustls for TLS (so TLS 1.3 session tickets do not
+  force reconnects, and a `close_notify` behind application data does), and
   reconnects when the peer has closed it.
 
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
@@ -60,6 +115,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decorators (such as CORS headers) for gRPC-Web clients and running
   `response_committed` observers (releasing pre-wire `request_deduplication`
   in-flight ownership on the two pre-wire refusals).
+
+- **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
+  `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
+  named in the process-global `Alt-Svc: h3=":<port>"` header, for deployments
+  where clients reach the UDP listener through a different public port. The
+  `ferrum-gateway` chart now sets it to `service.httpsPort` whenever its Service
+  publishes the QUIC port, so the default install advertises UDP 443 instead of
+  the unreachable container port 8443; an `env`/`extraEnv` value overrides it.
 
 ## [1.1.1] - 2026-12-12
 

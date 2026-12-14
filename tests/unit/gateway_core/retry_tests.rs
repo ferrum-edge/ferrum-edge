@@ -2854,6 +2854,48 @@ fn test_http_backend_dispatch_maps_read_write_timeout_to_504_timeout_body() {
 }
 
 #[test]
+fn test_http_backend_dispatch_egress_refusal_is_pre_wire_connection_failure() {
+    // #7645: a hostname that resolves to an address the backend egress policy
+    // forbids while the connection is being set up is a gateway refusal before
+    // any dial. It stays health-neutral and non-retryable (`connection_error`
+    // false), but the outcome record must be pre-wire so the client reads
+    // `X-Gateway-Error: connection_failure`, not `backend_error`.
+    use ferrum_edge::_test_support::{
+        http_backend_dispatch_error_response_for_test as map,
+        record_backend_dispatch_outcome_for_test as record,
+        response_policy_observability_for_test as observe,
+    };
+    use ferrum_edge::plugins::RequestContext;
+    use ferrum_edge::retry::transport_failure_reached_wire;
+
+    let resp = map(ErrorClass::DispatchPolicyRejected, None);
+    assert_eq!(resp.status_code, 502);
+    assert!(
+        !resp.connection_error,
+        "no connect-failure retry or breaker"
+    );
+    assert!(!resp.request_on_wire, "refused before any dial");
+    assert!(!transport_failure_reached_wire(
+        ErrorClass::DispatchPolicyRejected
+    ));
+    assert!(transport_failure_reached_wire(ErrorClass::ConnectionReset));
+
+    let mut ctx = RequestContext::new("127.0.0.1".into(), "POST".into(), "/".into());
+    record(&mut ctx, resp.error_class, resp.request_on_wire);
+    assert_eq!(
+        observe(&ctx, resp.status_code).1,
+        Some("connection_failure")
+    );
+
+    // The same class after an attempt that did reach a backend stays
+    // `backend_error`: something was dispatched.
+    let mut ctx = RequestContext::new("127.0.0.1".into(), "POST".into(), "/".into());
+    record(&mut ctx, Some(ErrorClass::ConnectionReset), true);
+    record(&mut ctx, resp.error_class, resp.request_on_wire);
+    assert_eq!(observe(&ctx, resp.status_code).1, Some("backend_error"));
+}
+
+#[test]
 fn test_http_backend_dispatch_keeps_connect_refused_as_502_unavailable() {
     // Connection-refused / DNS / TLS stay 502 with the generic unavailable
     // body and `connection_error=true` so retry and

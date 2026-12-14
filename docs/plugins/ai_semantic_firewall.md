@@ -131,6 +131,17 @@ Provider API-key resolution remains lazy and secret-independent at validation ti
 
 In `mode: enforce`, the default `on_error: reject` fails closed when provider outages, parse errors, or timeouts prevent semantic evaluation. `on_error: warn` and `on_error: allow` are explicit fail-open choices; `warn` continues the request/response and emits provider-error metadata. In `dry_run`, the default remains `warn` so rollout traffic continues while surfacing provider problems. Use `on_error: reject` for production enforcement, especially for `allow_topics` where a provider outage otherwise prevents proving the request is in an allowed topic.
 
+**Rejection responses.** Only `mode: enforce` rejects; `warn` decisions and dry-run record metadata and continue. Every rejection body is JSON of the form `{"error":{"code":"<code>","message":"<text>"}}`, with an added `rule_ids` member on policy violations when `expose_rule_id_to_client: true`:
+
+| Situation | Status | `error.code` |
+|---|---|---|
+| Request violates a `reject` rule or topic (including an `allow_topics` no-match) | `403` | `ai_semantic_firewall_rejected` |
+| Buffered response violates a `reject` rule or topic | `502` | `ai_semantic_firewall_response_blocked` |
+| `streaming_response: inspect` with `enforcement: block` cuts a stream mid-flight (a violation, or a fail-closed inspection failure) | the status already sent | stream ends; with `streaming.on_violation: cut_with_error_event` (default) the last bytes are an SSE `event: error` whose `data:` is `{"error":{"code":"ai_semantic_firewall_response_blocked",...}}`, then `data: [DONE]` |
+| `streaming_response: reject` and the request declares a stream | `400` | `ai_semantic_firewall_streaming_rejected` |
+| Embedding provider failure under `on_error: reject` | `503` | `ai_semantic_firewall_unavailable` |
+| Uninspectable request / response body under `fail_on_uninspectable_body: true` and `on_error: reject` | `400` / `502` | `ai_semantic_firewall_request_uninspectable` / `ai_semantic_firewall_response_uninspectable` |
+
 **Supported provider shapes.** The plugin is not OpenAI-only: the supported extraction paths below are also the complete allowlist `extraction.request_json_paths` / `extraction.response_json_paths` accept, and by default every one of them is active.
 
 Request paths:

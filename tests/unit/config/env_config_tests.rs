@@ -2418,6 +2418,21 @@ fn test_env_config_default_log_level() {
 }
 
 #[test]
+fn test_env_config_http3_advertised_port() {
+    with_env_vars(
+        &[
+            ("FERRUM_MODE", "file"),
+            ("FERRUM_FILE_CONFIG_PATH", "/path/config.yaml"),
+            ("FERRUM_HTTP3_ADVERTISED_PORT", "443"),
+        ],
+        || {
+            let config = EnvConfig::from_env().unwrap();
+            assert_eq!(config.http3_advertised_port, 443);
+        },
+    );
+}
+
+#[test]
 fn test_env_config_http3_defaults() {
     with_env_vars(
         &[
@@ -2426,6 +2441,7 @@ fn test_env_config_http3_defaults() {
         ],
         || {
             remove_var("FERRUM_ENABLE_HTTP3");
+            remove_var("FERRUM_HTTP3_ADVERTISED_PORT");
             remove_var("FERRUM_HTTP3_IDLE_TIMEOUT");
             remove_var("FERRUM_HTTP3_MAX_STREAMS");
             remove_var("FERRUM_HTTP3_STREAM_RECEIVE_WINDOW");
@@ -2440,6 +2456,7 @@ fn test_env_config_http3_defaults() {
 
             let config = EnvConfig::from_env().unwrap();
             assert!(!config.enable_http3);
+            assert_eq!(config.http3_advertised_port, 0);
             assert_eq!(config.http3_idle_timeout, 30);
             assert_eq!(config.http3_max_streams, 1000);
             // Frontend H3 defaults (conservative for untrusted clients)

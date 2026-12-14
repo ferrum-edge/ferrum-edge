@@ -19,6 +19,8 @@
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
+
+use super::unix_fixture::{fixture_dir_all, fixture_socket, fixture_tempdir};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -40,7 +42,10 @@ struct HoldingPeer {
 
 impl HoldingPeer {
     fn bind(path: &Path) -> Self {
-        let listener = tokio::net::UnixListener::bind(path).expect("bind unix socket");
+        let listener = fixture_socket(
+            path,
+            tokio::net::UnixListener::bind(path).expect("bind unix socket"),
+        );
         let accepts = Arc::new(AtomicUsize::new(0));
         let accepts_task = Arc::clone(&accepts);
         let task = tokio::spawn(async move {
@@ -177,7 +182,7 @@ fn default_pool() -> Arc<UnixBackendConnectionPool> {
 /// costing another `connect(2)`, and the backend sees exactly one acceptance.
 #[tokio::test]
 async fn a_checked_in_http1_lease_is_reused_instead_of_redialed() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -228,7 +233,7 @@ async fn a_checked_in_http1_lease_is_reused_instead_of_redialed() {
 /// requests from interleaving on one HTTP/1.1 connection.
 #[tokio::test]
 async fn an_outstanding_http1_lease_is_exclusive() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -276,7 +281,7 @@ async fn an_outstanding_http1_lease_is_exclusive() {
 /// and no request byte can reach the old peer.
 #[tokio::test]
 async fn replacing_the_socket_retires_every_connection_admitted_to_the_old_inode() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let original = HoldingPeer::bind(&socket);
@@ -331,10 +336,10 @@ async fn replacing_the_socket_retires_every_connection_admitted_to_the_old_inode
 /// to pool and nothing to send bytes over.
 #[tokio::test]
 async fn an_out_of_root_socket_never_yields_a_lease() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let allowed = root.join("allowed");
-    std::fs::create_dir_all(&allowed).expect("create allowed root");
+    fixture_dir_all(&allowed).expect("create allowed root");
     let outside = root.join("outside.sock");
     let _peer = HoldingPeer::bind(&outside);
     let pool = default_pool();
@@ -364,7 +369,7 @@ async fn an_out_of_root_socket_never_yields_a_lease() {
 /// share a physical connection even though the path, inode, and owner match.
 #[tokio::test]
 async fn distinct_proxy_identities_do_not_share_a_connection() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -405,7 +410,7 @@ async fn distinct_proxy_identities_do_not_share_a_connection() {
 /// than growing without limit.
 #[tokio::test]
 async fn the_idle_set_is_bounded_by_max_idle_per_host() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -444,7 +449,7 @@ async fn the_idle_set_is_bounded_by_max_idle_per_host() {
 /// Shutdown / config replacement must be able to retire everything deterministically.
 #[tokio::test]
 async fn force_drain_retires_every_pooled_connection() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -493,7 +498,7 @@ async fn force_drain_retires_every_pooled_connection() {
 /// pooled, so the next request re-admits from scratch.
 #[tokio::test]
 async fn h2c_checkout_fails_closed_when_the_peer_never_speaks_http2() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -539,7 +544,10 @@ struct ClosingPeer {
 
 impl ClosingPeer {
     fn bind(path: &Path) -> Self {
-        let listener = tokio::net::UnixListener::bind(path).expect("bind unix socket");
+        let listener = fixture_socket(
+            path,
+            tokio::net::UnixListener::bind(path).expect("bind unix socket"),
+        );
         let accepts = Arc::new(AtomicUsize::new(0));
         let accepts_task = Arc::clone(&accepts);
         let task = tokio::spawn(async move {
@@ -583,7 +591,7 @@ async fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
 /// `ProxyBody` terminal arm invokes.
 #[tokio::test]
 async fn a_streaming_lease_returns_the_carrier_on_clean_eof() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -641,7 +649,7 @@ async fn a_streaming_lease_returns_the_carrier_on_clean_eof() {
 /// A dropped lease must retire its carrier, never pool it.
 #[tokio::test]
 async fn a_streaming_lease_dropped_before_eof_retires_the_carrier() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -692,7 +700,7 @@ async fn a_streaming_lease_dropped_before_eof_retires_the_carrier() {
 /// connection handed to a later request.
 #[tokio::test]
 async fn a_carrier_closed_by_the_peer_is_never_reused() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = ClosingPeer::bind(&socket);
@@ -751,7 +759,7 @@ async fn a_carrier_closed_by_the_peer_is_never_reused() {
 /// nobody will drain again.
 #[tokio::test]
 async fn shutdown_drain_latches_the_pool_closed_against_a_late_checkin() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -799,7 +807,7 @@ async fn shutdown_drain_latches_the_pool_closed_against_a_late_checkin() {
 async fn retain_live_targets_retires_only_withdrawn_unix_targets() {
     use ferrum_edge::proxy::unix_backend_pool::UnixTargetIdentity;
 
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let kept_socket = root.join("kept.sock");
     let withdrawn_socket = root.join("withdrawn.sock");
@@ -895,7 +903,7 @@ fn live_http1_set(
 /// identity it would be pooled under no longer exists in configuration.
 #[tokio::test]
 async fn a_lease_held_across_a_withdrawal_cannot_repopulate_the_pool() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -961,7 +969,7 @@ async fn a_lease_held_across_a_withdrawal_cannot_repopulate_the_pool() {
 /// generation, not to a name, so it stays out.
 #[tokio::test]
 async fn a_lease_from_a_previous_incarnation_cannot_re_enter_after_a_same_identity_re_add() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -1014,7 +1022,7 @@ async fn a_lease_from_a_previous_incarnation_cannot_re_enter_after_a_same_identi
 /// it is pooled and reused exactly as before.
 #[tokio::test]
 async fn a_current_generation_checkin_is_still_pooled_and_reused() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -1081,7 +1089,7 @@ async fn a_current_generation_checkin_is_still_pooled_and_reused() {
 async fn a_checkin_that_inserts_after_the_retirement_pass_withdraws_its_own_entry() {
     use ferrum_edge::_test_support::checkin_unix_h1_with_publication_between;
 
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -1165,7 +1173,7 @@ fn live_h2c_set(
 async fn a_checkout_in_the_post_insert_window_refuses_the_stale_carrier() {
     use ferrum_edge::_test_support::checkin_unix_h1_with_checkout_after_insert;
 
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -1257,7 +1265,7 @@ async fn a_checkout_in_the_post_insert_window_refuses_the_stale_carrier() {
 async fn a_same_identity_readd_refuses_a_carrier_inserted_during_the_absence() {
     use ferrum_edge::_test_support::checkin_unix_h1_with_checkout_after_insert;
 
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -1347,7 +1355,7 @@ async fn a_same_identity_readd_refuses_a_carrier_inserted_during_the_absence() {
 async fn a_losing_cleanup_withdraws_only_its_own_entry() {
     use ferrum_edge::_test_support::checkin_unix_h1_with_checkout_after_insert;
 
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -1425,7 +1433,7 @@ async fn a_losing_cleanup_withdraws_only_its_own_entry() {
 /// Without that, every unrelated reload would empty the whole pool.
 #[tokio::test]
 async fn a_publication_that_keeps_an_identity_preserves_its_idle_carrier() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -1477,7 +1485,7 @@ async fn a_publication_that_keeps_an_identity_preserves_its_idle_carrier() {
 /// into draining the pool whenever any publication changes anything.
 #[tokio::test]
 async fn a_neighbours_withdraw_and_readd_leaves_a_continuously_live_carrier_pooled() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -1561,7 +1569,7 @@ async fn a_neighbours_withdraw_and_readd_leaves_a_continuously_live_carrier_pool
 /// snapshot is what refuses it.
 #[tokio::test]
 async fn a_checkin_for_a_withdrawn_identity_is_refused_after_the_withdrawal() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -1618,7 +1626,7 @@ async fn a_checkin_for_a_withdrawn_identity_is_refused_after_the_withdrawal() {
 /// duplicated per-key state.
 #[tokio::test]
 async fn withdrawals_reclaim_empty_key_slots_while_the_socket_stays_live() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -1658,7 +1666,7 @@ async fn withdrawals_reclaim_empty_key_slots_while_the_socket_stays_live() {
 /// become reusable under an identity absent from the current config.
 #[tokio::test]
 async fn a_withdrawal_without_an_existing_slot_still_refuses_a_late_checkin() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -1693,7 +1701,7 @@ async fn a_withdrawal_without_an_existing_slot_still_refuses_a_late_checkin() {
 /// resuming late must not restore generation 1's older live-set verdict.
 #[tokio::test]
 async fn an_older_config_reconcile_cannot_overwrite_a_newer_live_set() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -1727,7 +1735,7 @@ async fn an_older_config_reconcile_cannot_overwrite_a_newer_live_set() {
 /// withdrawn identity serves the RPC it was dialed for and nothing after it.
 #[tokio::test]
 async fn an_h2c_carrier_dialed_after_a_slotless_withdrawal_is_not_published() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = SettingsThenClosePeer::bind(&socket, std::time::Duration::from_secs(30));
@@ -1765,7 +1773,7 @@ async fn the_h2c_selector_refuses_a_carrier_published_under_a_superseded_generat
         checkout_unix_h2c_with_publication_hooks, unix_pool_shared_h2c_selector_yields_carrier,
     };
 
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = SettingsThenClosePeer::bind(&socket, std::time::Duration::from_secs(30));
@@ -1839,7 +1847,7 @@ async fn the_h2c_publish_is_not_adopted_by_a_same_identity_readd() {
         checkout_unix_h2c_with_publication_hooks, unix_pool_shared_h2c_selector_yields_carrier,
     };
 
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = SettingsThenClosePeer::bind(&socket, std::time::Duration::from_secs(30));
@@ -1910,7 +1918,7 @@ async fn the_h2c_publish_is_not_adopted_by_a_same_identity_readd() {
 async fn retain_live_targets_retires_a_protocol_flip_on_the_same_path() {
     use ferrum_edge::proxy::unix_backend_pool::UnixTargetIdentity;
 
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -1958,7 +1966,10 @@ struct SettingsThenClosePeer {
 
 impl SettingsThenClosePeer {
     fn bind(path: &Path, hold: std::time::Duration) -> Self {
-        let listener = tokio::net::UnixListener::bind(path).expect("bind unix socket");
+        let listener = fixture_socket(
+            path,
+            tokio::net::UnixListener::bind(path).expect("bind unix socket"),
+        );
         let accepts = Arc::new(AtomicUsize::new(0));
         let accepts_task = Arc::clone(&accepts);
         let task = tokio::spawn(async move {
@@ -2001,7 +2012,7 @@ impl Drop for SettingsThenClosePeer {
 /// a dead one would otherwise fail every concurrent RPC riding it.
 #[tokio::test]
 async fn a_closed_h2c_carrier_is_replaced_on_the_next_checkout() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = SettingsThenClosePeer::bind(&socket, std::time::Duration::from_millis(400));
@@ -2046,7 +2057,7 @@ async fn a_closed_h2c_carrier_is_replaced_on_the_next_checkout() {
 async fn a_withdrawn_h2c_target_retains_no_shared_carrier() {
     use ferrum_edge::proxy::unix_backend_pool::UnixTargetIdentity;
 
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     // Long enough to hold the carrier open for the whole test.
@@ -2114,7 +2125,7 @@ fn admitted(socket: &Path, root: &Path) -> AdmittedUnixSocket {
 /// for the request that was refused.
 #[tokio::test]
 async fn a_new_physical_connection_is_refused_at_the_target_bound() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -2186,7 +2197,7 @@ async fn a_new_physical_connection_is_refused_at_the_target_bound() {
 /// allocated, so an operator who disables the bound pays nothing for it.
 #[tokio::test]
 async fn a_zero_bound_admits_every_connection_and_allocates_no_lane() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -2221,7 +2232,7 @@ async fn a_zero_bound_admits_every_connection_and_allocates_no_lane() {
 /// requests.
 #[tokio::test]
 async fn reusing_a_pooled_carrier_takes_no_second_connection_slot() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -2271,7 +2282,7 @@ async fn reusing_a_pooled_carrier_takes_no_second_connection_slot() {
 /// dropped.
 #[tokio::test]
 async fn retiring_a_carrier_releases_its_slot_for_a_later_dial() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -2327,7 +2338,7 @@ async fn retiring_a_carrier_releases_its_slot_for_a_later_dial() {
 /// neither steal the other's capacity nor be refused because of it.
 #[tokio::test]
 async fn sibling_ingress_listeners_do_not_share_a_connection_lane() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -2385,7 +2396,7 @@ async fn sibling_ingress_listeners_do_not_share_a_connection_lane() {
 /// keyed by the complete transport identity, not by the path.
 #[tokio::test]
 async fn the_wire_protocol_is_part_of_the_connection_lane() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -2430,7 +2441,7 @@ async fn the_wire_protocol_is_part_of_the_connection_lane() {
 /// admitted connection.
 #[tokio::test]
 async fn disabling_keep_alive_stops_http1_connection_reuse() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -2469,7 +2480,7 @@ async fn disabling_keep_alive_stops_http1_connection_reuse() {
 /// is a real switch rather than a permanent downgrade.
 #[tokio::test]
 async fn keep_alive_enabled_by_default_still_reuses() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -2506,7 +2517,7 @@ async fn keep_alive_enabled_by_default_still_reuses() {
 /// and a config withdrawal — without scanning anything.
 #[tokio::test]
 async fn the_exported_gauges_follow_checkout_checkin_and_withdrawal() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -2552,7 +2563,7 @@ async fn the_exported_gauges_follow_checkout_checkin_and_withdrawal() {
 /// goes silent must therefore fail inside roughly one budget, not two or three.
 #[tokio::test]
 async fn h2c_establishment_spends_one_budget_end_to_end() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     // Accepts and holds the connection without ever speaking h2c.
@@ -2593,7 +2604,7 @@ async fn h2c_establishment_spends_one_budget_end_to_end() {
 /// so the upgrade exchange cannot start a second full timer.
 #[tokio::test]
 async fn the_websocket_dial_returns_the_remainder_of_one_budget() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -2651,7 +2662,7 @@ async fn the_websocket_dial_returns_the_remainder_of_one_budget() {
 /// and its lease must keep that lane charged through the whole session.
 #[tokio::test]
 async fn dedicated_websocket_holds_the_per_target_physical_connection_lane() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -2721,7 +2732,7 @@ async fn dedicated_websocket_holds_the_per_target_physical_connection_lane() {
 /// rather than sleeping and hoping.
 #[tokio::test]
 async fn a_forced_drain_cancels_reaps_and_settles_every_driver() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -2772,7 +2783,7 @@ async fn a_forced_drain_cancels_reaps_and_settles_every_driver() {
 /// survive the drain forever.
 #[tokio::test]
 async fn a_graceful_drain_leaves_no_tracked_driver_behind() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -2820,7 +2831,7 @@ fn expect_refusal<T>(result: Result<T, UnixBackendError>, what: &str) -> UnixBac
 /// and the caller gets the typed, health-neutral shutdown outcome.
 #[tokio::test]
 async fn a_post_drain_h1_checkout_is_refused_before_any_connect() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -2880,7 +2891,7 @@ async fn a_post_drain_h1_checkout_is_refused_before_any_connect() {
 /// the same point, so neither wire protocol can dial after the drain.
 #[tokio::test]
 async fn a_post_drain_h2c_checkout_is_refused_before_any_connect() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = SettingsThenClosePeer::bind(&socket, std::time::Duration::from_secs(30));
@@ -2931,7 +2942,7 @@ async fn a_post_drain_h2c_checkout_is_refused_before_any_connect() {
 async fn an_h1_checkout_racing_the_shutdown_latch_refuses_and_settles_exactly() {
     use ferrum_edge::_test_support::checkout_unix_h1_with_registration_seam;
 
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -3032,7 +3043,7 @@ async fn an_h1_checkout_racing_the_shutdown_latch_refuses_and_settles_exactly() 
 async fn an_h2c_checkout_racing_the_shutdown_latch_refuses_and_settles_exactly() {
     use ferrum_edge::_test_support::checkout_unix_h2c_with_registration_seam;
 
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = SettingsThenClosePeer::bind(&socket, std::time::Duration::from_secs(30));
@@ -3116,7 +3127,7 @@ async fn a_checkout_released_inside_the_former_force_drain_interval_still_refuse
         checkout_unix_h1_with_registration_seam, shutdown_unix_pool_with_latch_seam,
     };
 
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -3238,7 +3249,7 @@ async fn registration_is_already_closed_before_the_pool_latch_is_published() {
         checkout_unix_h1_with_registration_seam, shutdown_unix_pool_with_inter_latch_seam,
     };
 
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -3377,7 +3388,7 @@ async fn registration_is_already_closed_before_the_pool_latch_is_published() {
 /// the closed idle carrier this test plants — must therefore not have run.
 #[tokio::test]
 async fn the_establishment_budget_opens_before_the_idle_sweep() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -3480,7 +3491,7 @@ async fn wait_for_open_physical(pool: &UnixBackendConnectionPool, expected: u64)
 /// than `BackendConnectionLimit`.
 #[tokio::test]
 async fn publishing_keep_alive_false_retires_a_full_idle_set_and_admits_a_fresh_dial() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -3574,7 +3585,7 @@ async fn publishing_keep_alive_false_retires_a_full_idle_set_and_admits_a_fresh_
 /// identity: protocol is part of the live-identity tuple.
 #[tokio::test]
 async fn an_h1_reuse_disable_publication_leaves_a_live_h2c_carrier() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let h1_socket = root.join("h1.sock");
     let h2c_socket = root.join("h2c.sock");
@@ -3637,7 +3648,7 @@ async fn a_lease_refused_by_the_handoff_gate_is_checked_back_in_untouched() {
         StreamAuthTerminationLatch,
     };
 
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);
@@ -3703,7 +3714,7 @@ async fn a_lease_refused_by_the_handoff_gate_is_checked_back_in_untouched() {
 /// carrier through a sweep that the global one-second timeout drives.
 #[tokio::test]
 async fn the_idle_sweep_honours_the_per_proxy_idle_timeout() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let peer = HoldingPeer::bind(&socket);

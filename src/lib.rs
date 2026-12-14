@@ -99,6 +99,20 @@ pub use router_cache::RouterCache;
 /// The leading underscore signals that this module is not part of the public API.
 #[doc(hidden)]
 pub mod _test_support {
+    /// `(contention error is recognised, a plain datastore error is not)` for
+    /// the namespace config admission lease (issue #7684): `GET /backup` keeps
+    /// `503` for the first and may fall back to the cached config for the second.
+    pub fn namespace_config_admission_lease_busy_classification_for_test() -> (bool, bool) {
+        (
+            crate::admin::crud::is_namespace_config_admission_lease_busy(
+                &crate::admin::crud::namespace_config_admission_lease_busy_error("ferrum"),
+            ),
+            crate::admin::crud::is_namespace_config_admission_lease_busy(&anyhow::anyhow!(
+                "pool timed out while waiting for an open connection"
+            )),
+        )
+    }
+
     /// `ferrum-edge reload`'s `/proc` scan over a fake procfs tree
     /// (issue #7577).
     #[cfg(feature = "test-support")]
@@ -605,6 +619,30 @@ pub mod _test_support {
         resolved: &std::path::Path,
     ) -> std::io::Result<std::fs::File> {
         crate::tls::source::open_resolved_tenant_file(root, resolved)
+    }
+
+    /// Label keys that keep same-identity workloads from matching a sidecar's
+    /// configured labels (issue #7636), and whether any workload resolves as
+    /// local under them.
+    pub fn local_workload_label_gaps_for_test(
+        workloads: &[crate::modes::mesh::config::Workload],
+        local_spiffe: &str,
+        sidecar_labels: &std::collections::BTreeMap<String, String>,
+    ) -> (std::collections::BTreeSet<String>, usize) {
+        let gaps = crate::modes::mesh::slice::local_workload_label_gaps(
+            workloads,
+            local_spiffe,
+            sidecar_labels,
+            None,
+        );
+        let resolved = crate::modes::mesh::slice::resolve_local_workloads(
+            workloads,
+            local_spiffe,
+            sidecar_labels,
+            None,
+        )
+        .len();
+        (gaps, resolved)
     }
 
     pub fn apply_destination_rules_with_tenant_roots_for_test(
@@ -3358,6 +3396,83 @@ pub mod _test_support {
             "/".to_string(),
         );
         crate::http3::cross_protocol::plain_pool_client_failure_headers(&ctx)
+    }
+
+    /// Classified cross-protocol `BackendResponse` for a reqwest failure class
+    /// on the HTTP/3 -> HTTP/1.1+2 plain bridge.
+    pub fn h3_cross_protocol_classified_error_response_for_test(
+        error_class: crate::retry::ErrorClass,
+        resolved_ip: Option<String>,
+    ) -> crate::retry::BackendResponse {
+        crate::http3::cross_protocol::cross_protocol_classified_error_response(
+            error_class,
+            resolved_ip,
+        )
+    }
+
+    /// Record a failed plain-bridge attempt (`PlainAttemptRecord::failed`) on a
+    /// fresh context and return the `X-Gateway-Error` token resolved for
+    /// `status` with `connection_error = !request_reached_wire(class)`.
+    pub fn h3_plain_attempt_failed_x_gateway_error_for_test(
+        class: crate::retry::ErrorClass,
+        status: u16,
+    ) -> Option<&'static str> {
+        let mut ctx = crate::plugins::RequestContext::new(
+            "127.0.0.1".to_string(),
+            "GET".to_string(),
+            "/".to_string(),
+        );
+        crate::http3::cross_protocol::PlainAttemptRecord::failed(class).record(&mut ctx);
+        crate::proxy::x_gateway_error_for_response(
+            &ctx,
+            !crate::retry::request_reached_wire(class),
+            status,
+        )
+    }
+
+    /// Headers of `write_plain_gateway_error` for a fresh (or pre-dial
+    /// `DispatchPolicyRejected`) context.
+    pub fn h3_plain_gateway_error_headers_for_test(
+        record_pre_dial_dispatch_policy: bool,
+        status: u16,
+        extra_header: Option<(&'static str, &'static str)>,
+    ) -> HashMap<String, String> {
+        let mut ctx = crate::plugins::RequestContext::new(
+            "127.0.0.1".to_string(),
+            "GET".to_string(),
+            "/".to_string(),
+        );
+        if record_pre_dial_dispatch_policy {
+            ctx.record_backend_dispatch_outcome(
+                Some(crate::retry::ErrorClass::DispatchPolicyRejected),
+                false,
+            );
+        }
+        crate::http3::cross_protocol::plain_gateway_error_headers(
+            &ctx,
+            hyper::StatusCode::from_u16(status).expect("valid status"),
+            extra_header,
+        )
+    }
+
+    /// Headers of the pre-dial HTTP/3 literal-IP / `dns_override` egress-policy
+    /// refusal for Plain (`websocket == false`) or WebSocket (`websocket == true`).
+    pub fn h3_egress_policy_refusal_headers_for_test(websocket: bool) -> HashMap<String, String> {
+        let mut ctx = crate::plugins::RequestContext::new(
+            "127.0.0.1".to_string(),
+            "GET".to_string(),
+            "/".to_string(),
+        );
+        ctx.record_backend_dispatch_outcome(
+            Some(crate::retry::ErrorClass::DispatchPolicyRejected),
+            false,
+        );
+        let flavor = if websocket {
+            crate::config::types::HttpFlavor::WebSocket
+        } else {
+            crate::config::types::HttpFlavor::Plain
+        };
+        crate::http3::server::finalize_h3_egress_policy_refusal_headers(&ctx, flavor, &[])
     }
 
     /// A plugin pre-writes `route_request_timeout` metadata (`plugin_value`),

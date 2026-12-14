@@ -13,6 +13,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+use super::unix_fixture::{fixture_socket, fixture_tempdir};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -69,7 +71,10 @@ struct CountingPeer {
 
 impl CountingPeer {
     fn bind(path: &Path) -> Self {
-        let listener = tokio::net::UnixListener::bind(path).expect("bind substituted peer");
+        let listener = fixture_socket(
+            path,
+            tokio::net::UnixListener::bind(path).expect("bind substituted peer"),
+        );
         let bytes = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&bytes);
         let task = tokio::spawn(async move {
@@ -207,11 +212,14 @@ fn mixed_reserved_mesh_transport_tags_are_rejected() {
 /// only thing that can catch a same-uid substitution.
 #[tokio::test]
 async fn a_socket_swapped_after_admission_is_refused_before_any_request_byte() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = canonical_root(&temp);
     let path = root.join("app.sock");
 
-    let _original = std::os::unix::net::UnixListener::bind(&path).expect("bind original socket");
+    let _original = fixture_socket(
+        &path,
+        std::os::unix::net::UnixListener::bind(&path).expect("bind original socket"),
+    );
     let admitted = admit_socket_for_connect(path.to_str().expect("utf-8"), &roots(&root), &[])
         .expect("the original socket is admitted");
 
@@ -242,10 +250,13 @@ async fn a_socket_swapped_after_admission_is_refused_before_any_request_byte() {
 /// that could fabricate the security type.
 #[test]
 fn connected_peer_uid_must_exactly_match_the_checked_owner() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = canonical_root(&temp);
     let path = root.join("app.sock");
-    let _peer = std::os::unix::net::UnixListener::bind(&path).expect("bind socket");
+    let _peer = fixture_socket(
+        &path,
+        std::os::unix::net::UnixListener::bind(&path).expect("bind socket"),
+    );
     let admitted = admit_socket_for_connect(path.to_str().expect("utf-8"), &roots(&root), &[])
         .expect("the socket is admitted");
 
@@ -266,10 +277,13 @@ fn connected_peer_uid_must_exactly_match_the_checked_owner() {
 /// fails closed rather than dialing whatever appears next.
 #[tokio::test]
 async fn an_unlinked_socket_is_refused_rather_than_dialed_blind() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = canonical_root(&temp);
     let path = root.join("app.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind socket");
+    let listener = fixture_socket(
+        &path,
+        std::os::unix::net::UnixListener::bind(&path).expect("bind socket"),
+    );
     let admitted = admit_socket_for_connect(path.to_str().expect("utf-8"), &roots(&root), &[])
         .expect("the socket is admitted");
 
@@ -300,10 +314,13 @@ async fn an_unlinked_socket_is_refused_rather_than_dialed_blind() {
 async fn a_stalled_h2c_handshake_is_bounded_by_the_connect_budget() {
     const BUDGET_MS: u64 = 200;
 
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = canonical_root(&temp);
     let path = root.join("stalled-h2c.sock");
-    let listener = tokio::net::UnixListener::bind(&path).expect("bind h2c socket");
+    let listener = fixture_socket(
+        &path,
+        tokio::net::UnixListener::bind(&path).expect("bind h2c socket"),
+    );
     let peer = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept h2c connection");
         tokio::time::sleep(Duration::from_secs(30)).await;
@@ -345,10 +362,13 @@ async fn a_stalled_h2c_handshake_is_bounded_by_the_connect_budget() {
 /// transport that never establishes anything at all.
 #[tokio::test]
 async fn a_peer_that_sends_its_settings_preface_establishes_the_h2c_dial() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = canonical_root(&temp);
     let path = root.join("live-h2c.sock");
-    let listener = tokio::net::UnixListener::bind(&path).expect("bind h2c socket");
+    let listener = fixture_socket(
+        &path,
+        tokio::net::UnixListener::bind(&path).expect("bind h2c socket"),
+    );
     let peer = tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut stream, _) = listener.accept().await.expect("accept h2c connection");

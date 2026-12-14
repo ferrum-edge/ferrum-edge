@@ -517,13 +517,33 @@ fn json_integer(value: &Value) -> Option<i128> {
         .or_else(|| value.as_i64().map(|n| n as i128))
 }
 
+/// The only version-neutral textual `DateTime64` value: decimal Unix seconds
+/// with a fractional part. An all-digit string is not neutral — ClickHouse
+/// 26.8+ infers its unit from the digit count while older releases read raw
+/// ticks (issue #7643).
+fn is_decimal_unix_seconds(text: &str) -> bool {
+    text.split_once('.').is_some_and(|(seconds, fraction)| {
+        !seconds.is_empty()
+            && (1..=9).contains(&fraction.len())
+            && seconds.bytes().all(|b| b.is_ascii_digit())
+            && fraction.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 fn type_mismatch(key: &str, kind: JsonValueKind, declared: &str, value: &Value) -> Option<String> {
     let (base, nullable) = unwrap_clickhouse_type(declared);
     let family = clickhouse_family(&base);
     let compatible = match kind {
         JsonValueKind::Null => nullable,
-        JsonValueKind::String => family == "string" || family == "datetime",
-        JsonValueKind::Integer => family == "integer" || family == "datetime" || family == "float",
+        JsonValueKind::String => {
+            family == "string"
+                || (family == "datetime" && value.as_str().is_some_and(is_decimal_unix_seconds))
+        }
+        // A bare JSON number bound for a DateTime/DateTime64 column is read as
+        // raw ticks before ClickHouse 26.8 and as Unix *seconds* from 26.8 on
+        // (`input_format_read_datetime_number_as_raw_value` flipped to 0), so
+        // no integer is a version-neutral DateTime64 value (issue #7643).
+        JsonValueKind::Integer => family == "integer" || family == "float",
         JsonValueKind::Float => family == "float",
         JsonValueKind::Bool => family == "bool",
         JsonValueKind::Nested => false,
@@ -584,6 +604,17 @@ fn assert_wire_contract(row: &Value, context: &str) {
         "{context}: ClickHouse JSONEachRow wire contract failed:\n  {}",
         errors.join("\n  ")
     );
+}
+
+/// Decode the decimal-seconds `received_at` wire string into epoch nanoseconds.
+fn received_at_nanos(value: &Value) -> i64 {
+    let text = value
+        .as_str()
+        .unwrap_or_else(|| panic!("received_at must be a decimal-seconds string, got {value}"));
+    assert!(is_decimal_unix_seconds(text), "received_at {text:?}");
+    let (seconds, fraction) = text.split_once('.').unwrap();
+    let fraction = format!("{fraction:0<9}");
+    seconds.parse::<i64>().unwrap() * 1_000_000_000 + fraction.parse::<i64>().unwrap()
 }
 
 fn serialize_row(event: &ChargeEvent) -> Value {
@@ -779,6 +810,46 @@ fn wire_contract_rejects_string_against_uint64() {
     );
 }
 
+#[test]
+fn wire_contract_rejects_non_version_neutral_datetime64_values() {
+    let columns = parse_charges_raw_columns(CHARGES_RAW_DDL);
+    let received_at = columns
+        .iter()
+        .find(|(name, _)| name == "received_at")
+        .map(|(_, declared)| declared.as_str())
+        .expect("received_at column");
+    // The pre-#7643 bare epoch-nanosecond integer: ClickHouse 26.8+ rejects
+    // it with `Code: 407 ... out of range for DateTime64`.
+    let bare = json!(1_797_217_874_424_645_200_i64);
+    assert!(
+        type_mismatch("received_at", json_value_kind(&bare), received_at, &bare).is_some(),
+        "a bare integer must not satisfy a DateTime64 column"
+    );
+    // An all-digit string changes meaning with the digit count on 26.8+.
+    let digits = json!("1797217874424645200");
+    assert!(
+        type_mismatch(
+            "received_at",
+            json_value_kind(&digits),
+            received_at,
+            &digits
+        )
+        .is_some(),
+        "an all-digit string must not satisfy a DateTime64 column"
+    );
+    let decimal = json!("1797217874.424645200");
+    assert!(
+        type_mismatch(
+            "received_at",
+            json_value_kind(&decimal),
+            received_at,
+            &decimal
+        )
+        .is_none(),
+        "decimal Unix seconds must satisfy a DateTime64 column"
+    );
+}
+
 fn lifecycle_sink_config(server: &MockServer) -> Value {
     json!({
         "clickhouse": {"url": server.uri(), "timeout_ms": 1000},
@@ -952,7 +1023,7 @@ async fn free_tiers_emit_counted_zero_charge_rows_with_and_without_bandwidth() {
         assert_eq!(row["charge_call"], 0.0);
         assert!(row["consumer_name"].is_null());
         assert!(row["route_id"].is_null());
-        let received_at = row["received_at"].as_i64().unwrap();
+        let received_at = received_at_nanos(&row["received_at"]);
         assert!((emitted_after..=emitted_before).contains(&received_at));
     }
     assert_eq!(rows[0]["charge_total"], 0.0);

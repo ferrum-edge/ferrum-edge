@@ -452,6 +452,104 @@ async fn restore_consumer_admission_rejects_conflicts_without_replacing_resource
     assert_eq!(backup["consumers"], json!([]));
 }
 
+/// Issue #7688: the Admin API stores a consumer whose `keyauth` array repeats
+/// one of its own keys. That namespace's unmodified `GET /backup` must still
+/// pass `POST /restore` and `POST /batch`; a repeat inside one consumer is not
+/// a cross-consumer collision. Another consumer reusing the key stays refused.
+#[tokio::test]
+async fn keyauth_key_repeated_within_one_consumer_round_trips_backup_and_restore() {
+    let tmp = TempDir::new().unwrap();
+    let (base, _shutdown) = start_admin(admin_state(make_store(&tmp).await)).await;
+    let admin = token("keyauth-repeat-admin", Some("admin"));
+    let client = reqwest::Client::new();
+    let repeated_key = "keyauth-repeat-0001-aaaaaaaaaaaa";
+
+    let created = client
+        .post(format!("{base}/consumers"))
+        .bearer_auth(&admin)
+        .json(&json!({
+            "id": "repeat-owner",
+            "username": "repeat-owner",
+            "credentials": {"keyauth": [{"key": repeated_key}, {"key": repeated_key}]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201, "{}", created.text().await.unwrap());
+
+    let (status, backup, _) = get_backup(&base, "/backup", &admin, None).await;
+    assert_eq!(status, 200, "{backup}");
+    assert_eq!(
+        backup["consumers"][0]["credentials"]["keyauth"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "the export keeps both stored entries: {backup}"
+    );
+
+    let restored = client
+        .post(format!("{base}/restore?confirm=true"))
+        .bearer_auth(&admin)
+        .json(&backup)
+        .send()
+        .await
+        .unwrap();
+    let restored_status = restored.status();
+    let restored_body = restored.text().await.unwrap();
+    assert_eq!(
+        restored_status, 200,
+        "an unmodified backup must restore: {restored_body}"
+    );
+    assert!(!restored_body.contains(repeated_key), "{restored_body}");
+
+    let batch = client
+        .post(format!("{base}/batch"))
+        .bearer_auth(&admin)
+        .json(&json!({"consumers": [{
+            "id": "batch-repeat",
+            "username": "batch-repeat",
+            "credentials": {"keyauth": [
+                {"key": "keyauth-repeat-0002-bbbbbbbbbbbb"},
+                {"key": "keyauth-repeat-0002-bbbbbbbbbbbb"}
+            ]}
+        }]}))
+        .send()
+        .await
+        .unwrap();
+    let batch_status = batch.status();
+    assert!(
+        batch_status.is_success(),
+        "batch: {batch_status} {}",
+        batch.text().await.unwrap()
+    );
+
+    // Control: a different consumer claiming the same key is still refused.
+    let mut conflicting = backup.clone();
+    conflicting["consumers"]
+        .as_array_mut()
+        .expect("consumers array")
+        .push(json!({
+            "id": "key-thief",
+            "username": "key-thief",
+            "credentials": {"keyauth": [{"key": repeated_key}]}
+        }));
+    let refused = client
+        .post(format!("{base}/restore?confirm=true"))
+        .bearer_auth(&admin)
+        .json(&conflicting)
+        .send()
+        .await
+        .unwrap();
+    let refused_status = refused.status();
+    let refused_body = refused.text().await.unwrap();
+    assert_eq!(refused_status, 400, "{refused_body}");
+    assert!(
+        refused_body.contains("Duplicate keyauth API key"),
+        "{refused_body}"
+    );
+    assert!(!refused_body.contains(repeated_key), "{refused_body}");
+}
+
 #[tokio::test]
 async fn backup_success_writes_audit_with_counts_bytes_and_request_id() {
     let tmp = TempDir::new().unwrap();
@@ -874,6 +972,77 @@ async fn cached_backup_without_db_uses_local_fallback_audit_sink() {
     assert!(events[0].diff["bytes"].as_u64().unwrap() > 0);
     let rendered = serde_json::to_string(&events[0]).unwrap();
     assert!(!rendered.contains(JWT_CANARY));
+}
+
+/// Issue #7684: in database mode an unfiltered `GET /backup` takes the
+/// namespace config admission lease before reading. When the database is
+/// unreachable that acquisition fails, and the export must fall back to the
+/// labelled cached config (as every other admin read does) instead of `503`.
+/// The cached export omits `api_specs`, and its audit record goes to the local
+/// fallback sink.
+#[tokio::test]
+#[serial_test::serial(admin_audit_local_fallback_lock)]
+async fn full_backup_falls_back_to_cached_config_when_the_database_is_unreachable() {
+    let tmp = TempDir::new().unwrap();
+    let fallback = TempDir::new().unwrap();
+    let db = make_store(&tmp).await;
+    db.create_proxy(&create_test_proxy("db-proxy", "/db"))
+        .await
+        .unwrap();
+    let pool = db.pool();
+    let mut state = admin_state(db);
+    state.cached_config = Some(Arc::new(ArcSwap::new(Arc::new(sample_cached_config()))));
+    state.admin_audit_fallback_dir = Some(fallback.path().to_path_buf());
+    let (base, _shutdown) = start_admin(state).await;
+    let admin = token("backup-admin", Some("admin"));
+
+    let (status, body, source) = get_backup(&base, "/backup", &admin, None).await;
+    assert_eq!(status, 200, "database backup body: {body:?}");
+    assert_eq!(source.as_deref(), Some("database"));
+    assert_eq!(body["proxies"][0]["id"], "db-proxy");
+
+    pool.close().await;
+
+    let (status, body, source) =
+        get_backup(&base, "/backup", &admin, Some("outage-backup-1")).await;
+    assert_eq!(
+        status, 200,
+        "a full backup during a database outage must use the cached config: {body:?}"
+    );
+    assert_eq!(source.as_deref(), Some("cached"));
+    assert_eq!(body["source"], "cached");
+    assert_eq!(body["proxies"][0]["id"], "p1");
+    assert!(
+        body.get("api_specs").is_none(),
+        "the cached export omits api_specs rather than emitting a wipe section: {body:?}"
+    );
+
+    let events = list_local_fallback_events(fallback.path()).expect("list fallback");
+    let outage = events
+        .iter()
+        .find(|event| event.request_id == "outage-backup-1")
+        .expect("the outage export is audited to the local fallback sink");
+    assert_eq!(outage.outcome, audit::outcome::SUCCESS.as_str());
+    assert_eq!(outage.diff["data_source"], "cached");
+
+    // A namespace the cache never loaded is not exported as an empty
+    // "successful" backup (restoring that would wipe it): it still fails
+    // closed.
+    let (status, body, source) = get_backup_with_headers(
+        &base,
+        "/backup",
+        &admin,
+        Some("outage-backup-2"),
+        None,
+        Some("tenant-unloaded"),
+    )
+    .await;
+    assert_eq!(
+        status, 503,
+        "an uncached namespace must not be exported from the cache: {body:?}"
+    );
+    assert_ne!(source.as_deref(), Some("cached"));
+    assert!(body.get("proxies").is_none(), "no backup body: {body:?}");
 }
 
 /// Issue #2422: credentials/tokens/cookies/payload fragments must never appear

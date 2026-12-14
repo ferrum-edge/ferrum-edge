@@ -1698,10 +1698,10 @@ impl PlainAttemptRecord {
 
     /// An attempt that ended with the gateway error `class` before any
     /// response head.
-    fn failed(class: ErrorClass) -> Self {
+    pub(crate) fn failed(class: ErrorClass) -> Self {
         Self {
             error_class: Some(class),
-            on_wire: crate::retry::request_reached_wire(class),
+            on_wire: crate::retry::transport_failure_reached_wire(class),
             status: None,
         }
     }
@@ -1721,7 +1721,7 @@ impl PlainAttemptRecord {
     /// after the dispatch provenance response-side plugins read
     /// (`request_deduplication` releases its in-flight lease only on a proven
     /// pre-wire failure), recorded for every attempt as proxy core records it.
-    fn record(self, ctx: &mut RequestContext) {
+    pub(crate) fn record(self, ctx: &mut RequestContext) {
         ctx.record_backend_dispatch_outcome(self.error_class, self.on_wire);
         ctx.record_backend_attempt(self.error_class, self.on_wire, self.status);
     }
@@ -1818,15 +1818,10 @@ impl<T: PlainSettledAttempt, D> PlainAttemptEnd<T, D> {
     }
 }
 
-fn reqwest_error_response_for_cross_protocol(
-    state: &ProxyState,
-    e: &reqwest::Error,
+pub(crate) fn cross_protocol_classified_error_response(
+    error_class: crate::retry::ErrorClass,
     backend_resolved_ip: Option<String>,
 ) -> crate::retry::BackendResponse {
-    let error_class = crate::retry::classify_reqwest_error(e);
-    if error_class == crate::retry::ErrorClass::PortExhaustion {
-        state.overload.record_port_exhaustion();
-    }
     let (status_code, body) = if error_class == crate::retry::ErrorClass::DnsLookupError {
         (502, r#"{"error":"DNS resolution for backend failed"}"#)
     } else {
@@ -1846,9 +1841,21 @@ fn reqwest_error_response_for_cross_protocol(
         connection_error: !crate::retry::request_reached_wire(error_class),
         backend_resolved_ip,
         error_class: Some(error_class),
-        request_on_wire: crate::retry::request_reached_wire(error_class),
+        request_on_wire: crate::retry::transport_failure_reached_wire(error_class),
         buffered_trailers: None,
     }
+}
+
+fn reqwest_error_response_for_cross_protocol(
+    state: &ProxyState,
+    e: &reqwest::Error,
+    backend_resolved_ip: Option<String>,
+) -> crate::retry::BackendResponse {
+    let error_class = crate::retry::classify_reqwest_error(e);
+    if error_class == crate::retry::ErrorClass::PortExhaustion {
+        state.overload.record_port_exhaustion();
+    }
+    cross_protocol_classified_error_response(error_class, backend_resolved_ip)
 }
 
 /// Map a retained-allocation refusal onto this bridge's `(status, body, class)`
@@ -2595,6 +2602,7 @@ where
         if halt_request_body_before_reject {
             crate::http3::stream_util::halt_request_body(stream);
         }
+        ctx.record_backend_dispatch_outcome(Some(ErrorClass::DispatchPolicyRejected), false);
         let mut outcome = write_plain_gateway_error(
             stream,
             ctx,
@@ -2642,6 +2650,7 @@ where
         if halt_request_body_before_reject {
             crate::http3::stream_util::halt_request_body(stream);
         }
+        ctx.record_backend_dispatch_outcome(Some(ErrorClass::DispatchPolicyRejected), false);
         let mut outcome = write_plain_gateway_error(
             stream,
             ctx,
@@ -2722,6 +2731,10 @@ where
                 if halt_request_body_before_reject {
                     crate::http3::stream_util::halt_request_body(stream);
                 }
+                ctx.record_backend_dispatch_outcome(
+                    Some(ErrorClass::DispatchPolicyRejected),
+                    false,
+                );
                 let mut outcome = write_plain_gateway_error(
                     stream,
                     ctx,
@@ -2816,6 +2829,10 @@ where
                 if halt_request_body_before_reject {
                     crate::http3::stream_util::halt_request_body(stream);
                 }
+                ctx.record_backend_dispatch_outcome(
+                    Some(ErrorClass::DispatchPolicyRejected),
+                    false,
+                );
                 let mut outcome = write_plain_gateway_error(
                     stream,
                     ctx,
@@ -13224,6 +13241,29 @@ async fn run_cross_protocol_reject_committed_hooks_with(
     false
 }
 
+pub(crate) fn plain_gateway_error_headers(
+    ctx: &RequestContext,
+    status: StatusCode,
+    extra_header: Option<(&'static str, &'static str)>,
+) -> HashMap<String, String> {
+    let mut headers = extra_header
+        .map(|(name, value)| HashMap::from([(name.to_string(), value.to_string())]))
+        .unwrap_or_default();
+    if status.as_u16() >= 500
+        && !headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case(crate::proxy::X_GATEWAY_ERROR_HEADER))
+    {
+        crate::proxy::apply_authoritative_gateway_error_header_for_response(
+            &mut headers,
+            ctx,
+            false,
+            status.as_u16(),
+        );
+    }
+    headers
+}
+
 async fn write_plain_gateway_error<S>(
     stream: &mut RequestStream<S, Bytes>,
     ctx: &mut RequestContext,
@@ -13236,9 +13276,7 @@ async fn write_plain_gateway_error<S>(
 where
     S: RecvStream + SendStream<Bytes>,
 {
-    let headers = extra_header
-        .map(|(name, value)| HashMap::from([(name.to_string(), value.to_string())]))
-        .unwrap_or_default();
+    let headers = plain_gateway_error_headers(ctx, status, extra_header);
     write_plain_gateway_reject(
         stream,
         ctx,

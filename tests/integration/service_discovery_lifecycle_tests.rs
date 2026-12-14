@@ -47,6 +47,44 @@ async fn isolated() -> tokio::sync::MutexGuard<'static, ()> {
 
 // ── Fixtures ──────────────────────────────────────────────────────────
 
+/// Discovered targets of the expiry/staleness tests (issue #7641). Their
+/// subject is publication, staleness and retry timing, not DNS, so they use
+/// IP literals: discovery never warms a literal, so no resolver is consulted
+/// before the initial snapshot publishes. TEST-NET-1 addresses are never
+/// dialed by these tests.
+const DISCOVERED_TARGET_IP: &str = "192.0.2.10";
+const STALE_DISCOVERED_TARGET_IP: &str = "192.0.2.11";
+
+/// A DNS cache whose only nameserver accepts queries and never answers.
+///
+/// The expiry tests below must not depend on ambient DNS: a hostname target
+/// would stall publication for the full resolver timeout (several seconds)
+/// before the initial-publication wait expires. Pinning a silent resolver turns
+/// any regression back to hostname targets into a deterministic failure on
+/// every host, instead of one that only shows on hosts whose resolver is slow.
+///
+/// The socket is leased from the shared test port registry and held for the
+/// life of the process, so no other test can be handed its port.
+async fn silent_dns_cache() -> DnsCache {
+    static SILENT_RESOLVER: tokio::sync::OnceCell<std::net::UdpSocket> =
+        tokio::sync::OnceCell::const_new();
+    let socket = SILENT_RESOLVER
+        .get_or_init(|| async {
+            crate::scaffolding::ports::reserve_udp_port()
+                .await
+                .expect("reserve silent DNS resolver")
+                .into_socket()
+                .into_std()
+                .expect("detach silent DNS resolver from the test runtime")
+        })
+        .await;
+    let addr = socket.local_addr().expect("silent DNS resolver address");
+    DnsCache::new(ferrum_edge::dns::DnsConfig {
+        resolver_addresses: Some(addr.to_string()),
+        ..Default::default()
+    })
+}
+
 fn target(host: &str, port: u16) -> UpstreamTarget {
     UpstreamTarget {
         host: host.to_string(),
@@ -1132,7 +1170,7 @@ async fn expiry_withdraws_discovered_targets_and_retains_static_targets() {
     let config = config_with(vec![upstream_with_sd("stale-mixed", statics.clone(), None)]);
     let lb_cache = Arc::new(LoadBalancerCache::new(&config));
     let discoverer = Arc::new(ScriptedDiscoverer::new(vec![target(
-        "discovered.local",
+        DISCOVERED_TARGET_IP,
         8080,
     )]));
     let fail = Arc::clone(&discoverer.fail);
@@ -1148,7 +1186,7 @@ async fn expiry_withdraws_discovered_targets_and_retains_static_targets() {
         None,
         Arc::new(HealthChecker::new()),
         Arc::new(CircuitBreakerCache::default()),
-        DnsCache::new(Default::default()),
+        silent_dns_cache().await,
         statics,
         LoadBalancerAlgorithm::RoundRobin,
         1,
@@ -1208,7 +1246,7 @@ async fn expiry_recovers_and_republishes_without_a_config_reload() {
     let config = config_with(vec![upstream_with_sd("recovering", Vec::new(), None)]);
     let lb_cache = Arc::new(LoadBalancerCache::new(&config));
     let discoverer = Arc::new(ScriptedDiscoverer::new(vec![target(
-        "discovered.local",
+        DISCOVERED_TARGET_IP,
         8080,
     )]));
     let fail = Arc::clone(&discoverer.fail);
@@ -1224,7 +1262,7 @@ async fn expiry_recovers_and_republishes_without_a_config_reload() {
         None,
         Arc::new(HealthChecker::new()),
         Arc::new(CircuitBreakerCache::default()),
-        DnsCache::new(Default::default()),
+        silent_dns_cache().await,
         Vec::new(),
         LoadBalancerAlgorithm::RoundRobin,
         1,
@@ -1281,7 +1319,7 @@ async fn expiry_withdrawal_is_not_blocked_by_a_hung_discovery_call() {
     let config = config_with(vec![upstream_with_sd("hung-registry", Vec::new(), None)]);
     let lb_cache = Arc::new(LoadBalancerCache::new(&config));
     let discoverer = Arc::new(ScriptedDiscoverer::new(vec![target(
-        "discovered.local",
+        DISCOVERED_TARGET_IP,
         8080,
     )]));
     let calls = Arc::clone(&discoverer.calls);
@@ -1296,7 +1334,7 @@ async fn expiry_withdrawal_is_not_blocked_by_a_hung_discovery_call() {
         None,
         Arc::new(HealthChecker::new()),
         Arc::new(CircuitBreakerCache::default()),
-        DnsCache::new(Default::default()),
+        silent_dns_cache().await,
         Vec::new(),
         LoadBalancerAlgorithm::RoundRobin,
         1,
@@ -1349,7 +1387,7 @@ async fn failed_expiry_publication_retries_and_fails_readiness_closed() {
         ),
     );
     let discoverer = Arc::new(ScriptedDiscoverer::new(vec![target(
-        "stale-discovered.local",
+        STALE_DISCOVERED_TARGET_IP,
         8080,
     )]));
     let calls = discoverer.calls.clone();
@@ -1364,7 +1402,7 @@ async fn failed_expiry_publication_retries_and_fails_readiness_closed() {
         Some(exhausted_store),
         Arc::new(HealthChecker::new()),
         Arc::new(CircuitBreakerCache::default()),
-        DnsCache::new(Default::default()),
+        silent_dns_cache().await,
         Vec::new(),
         LoadBalancerAlgorithm::RoundRobin,
         1,
@@ -1420,7 +1458,7 @@ async fn fail_readiness_policy_degrades_readiness_until_recovery() {
     let config = config_with(vec![upstream_with_sd("critical", Vec::new(), None)]);
     let lb_cache = Arc::new(LoadBalancerCache::new(&config));
     let discoverer = Arc::new(ScriptedDiscoverer::new(vec![target(
-        "discovered.local",
+        DISCOVERED_TARGET_IP,
         8080,
     )]));
     let fail = Arc::clone(&discoverer.fail);
@@ -1434,7 +1472,7 @@ async fn fail_readiness_policy_degrades_readiness_until_recovery() {
         None,
         Arc::new(HealthChecker::new()),
         Arc::new(CircuitBreakerCache::default()),
-        DnsCache::new(Default::default()),
+        silent_dns_cache().await,
         Vec::new(),
         LoadBalancerAlgorithm::RoundRobin,
         1,
@@ -1479,7 +1517,7 @@ async fn retain_policy_keeps_targets_but_still_reports_staleness() {
     let config = config_with(vec![upstream_with_sd("legacy", Vec::new(), None)]);
     let lb_cache = Arc::new(LoadBalancerCache::new(&config));
     let discoverer = Arc::new(ScriptedDiscoverer::new(vec![target(
-        "discovered.local",
+        DISCOVERED_TARGET_IP,
         8080,
     )]));
     let fail = Arc::clone(&discoverer.fail);
@@ -1493,7 +1531,7 @@ async fn retain_policy_keeps_targets_but_still_reports_staleness() {
         None,
         Arc::new(HealthChecker::new()),
         Arc::new(CircuitBreakerCache::default()),
-        DnsCache::new(Default::default()),
+        silent_dns_cache().await,
         Vec::new(),
         LoadBalancerAlgorithm::RoundRobin,
         1,
