@@ -244,21 +244,28 @@ async fn a_named_gateway_listener_never_attributes_anonymous_clients_to_itself()
     }
 }
 
-/// Two effective instances: an earlier one with no topology stamps this
-/// workload's principal; a later gateway instance must not leave that
-/// principal beside `unknown` workload labels.
+/// Two effective instances, one with a gateway topology and one with none:
+/// whichever runs first, the anonymous client stays `unknown` with no source
+/// principal. A gateway instance clears the principal an earlier
+/// topology-unset instance stamped, and a later topology-unset instance keeps
+/// the gateway instance's attribution instead of restoring its own.
 #[tokio::test]
-async fn a_gateway_instance_clears_an_earlier_local_principal() {
-    let earlier = plugin(None);
+async fn a_gateway_instance_decides_anonymous_attribution_in_either_order() {
+    let unset = plugin(None);
     for topology in GATEWAY_TOPOLOGIES {
-        let later = plugin(Some(topology));
-        let mut ctx = stream(None);
-        for instance in [&earlier, &later] {
-            assert!(matches!(
-                instance.on_stream_connect(&mut ctx).await,
-                PluginResult::Continue
-            ));
+        let gateway = plugin(Some(topology));
+        for (order, instances) in [
+            ("unset first", [&unset, &gateway]),
+            ("gateway first", [&gateway, &unset]),
+        ] {
+            let mut ctx = stream(None);
+            for instance in instances {
+                assert!(matches!(
+                    instance.on_stream_connect(&mut ctx).await,
+                    PluginResult::Continue
+                ));
+            }
+            assert_anonymous_source(&ctx, &format!("{topology} {order}"));
         }
-        assert_anonymous_source(&ctx, topology);
     }
 }

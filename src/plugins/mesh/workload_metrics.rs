@@ -1789,6 +1789,12 @@ impl Plugin for WorkloadMetrics {
                         clear_source_spiffe_labels(metadata);
                         self.insert_remote_source_workload_labels(metadata, None);
                     }
+                    // An instance with no topology cannot tell its own
+                    // streams from a gateway's clients, so it keeps the source
+                    // an earlier instance already attributed (for example a
+                    // gateway instance's `unknown`).
+                    _ if self.topology.is_none()
+                        && metadata.contains_key("mesh.source.workload") => {}
                     // Sidecar / Ambient (or an unset topology): an undirected
                     // stream without a peer is this workload's own traffic,
                     // e.g. a client-side VirtualService L4 route.
