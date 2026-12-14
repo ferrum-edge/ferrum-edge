@@ -6881,7 +6881,7 @@ pub fn validate_host_entry(host: &str) -> Result<(), String> {
     }
     if host.len() > MAX_HOST_LENGTH {
         return Err(format!(
-            "host {:?} must not exceed {} characters (got {})",
+            "host {:?} must not exceed {} bytes (UTF-8) (got {} bytes)",
             host,
             MAX_HOST_LENGTH,
             host.len()
@@ -7101,11 +7101,14 @@ fn contains_control_chars(s: &str) -> bool {
 }
 
 /// Validate a string field length and reject control characters.
-/// Returns `Err(message)` if the value exceeds `max_len` or contains control characters.
+/// Returns `Err(message)` if the value exceeds `max_len` UTF-8 bytes or
+/// contains control characters. The bound is in bytes (storage widths are
+/// byte-bounded), so the message says bytes: a 200-character non-ASCII value
+/// can exceed a 255 limit (issue #7666).
 fn validate_string_field(field_name: &str, value: &str, max_len: usize) -> Result<(), String> {
     if value.len() > max_len {
         return Err(format!(
-            "{} must not exceed {} characters (got {})",
+            "{} must not exceed {} bytes (UTF-8) (got {} bytes)",
             field_name,
             max_len,
             value.len()
@@ -9314,7 +9317,7 @@ impl Proxy {
                 Some(path) => {
                     if path.len() > MAX_LISTEN_PATH_LENGTH {
                         errors.push(format!(
-                            "listen_path must not exceed {} characters (got {})",
+                            "listen_path must not exceed {} bytes (UTF-8) (got {} bytes)",
                             MAX_LISTEN_PATH_LENGTH,
                             path.len()
                         ));
@@ -10749,13 +10752,13 @@ impl Upstream {
             for (key, val) in &target.tags {
                 if key.len() > MAX_TAG_LENGTH {
                     errors.push(format!(
-                        "targets[{}].tags key must not exceed {} characters",
+                        "targets[{}].tags key must not exceed {} bytes (UTF-8)",
                         i, MAX_TAG_LENGTH
                     ));
                 }
                 if val.len() > MAX_TAG_LENGTH {
                     errors.push(format!(
-                        "targets[{}].tags value must not exceed {} characters",
+                        "targets[{}].tags value must not exceed {} bytes (UTF-8)",
                         i, MAX_TAG_LENGTH
                     ));
                 }
@@ -10851,13 +10854,13 @@ impl Upstream {
                 for (key, val) in &subset.labels {
                     if key.len() > MAX_TAG_LENGTH {
                         errors.push(format!(
-                            "subsets[{}].labels key must not exceed {} characters",
+                            "subsets[{}].labels key must not exceed {} bytes (UTF-8)",
                             i, MAX_TAG_LENGTH
                         ));
                     }
                     if val.len() > MAX_TAG_LENGTH {
                         errors.push(format!(
-                            "subsets[{}].labels value must not exceed {} characters",
+                            "subsets[{}].labels value must not exceed {} bytes (UTF-8)",
                             i, MAX_TAG_LENGTH
                         ));
                     }

@@ -771,6 +771,29 @@ fn test_consumer_username_too_long() {
     assert!(errs.iter().any(|e| e.contains("username")));
 }
 
+/// Issue #7666: resource string limits are UTF-8 byte bounds, and the
+/// diagnostic says so. 200 two-byte characters are 400 bytes.
+#[test]
+fn test_consumer_username_limit_is_reported_in_utf8_bytes() {
+    let consumer = make_consumer("test", &"\u{e9}".repeat(200));
+    let errs = consumer.validate_fields().unwrap_err();
+    assert!(
+        errs.iter().any(|e| e
+            == &format!(
+                "username must not exceed {MAX_USERNAME_LENGTH} bytes (UTF-8) (got 400 bytes)"
+            )),
+        "unexpected diagnostics: {errs:?}"
+    );
+    assert!(
+        !errs.iter().any(|e| e.contains("characters")),
+        "a byte bound must not be reported as characters: {errs:?}"
+    );
+
+    // Exactly at the byte bound is accepted, whatever the character count.
+    let at_bound = "\u{e9}".repeat(MAX_USERNAME_LENGTH / 2);
+    assert!(make_consumer("test", &at_bound).validate_fields().is_ok());
+}
+
 #[test]
 fn test_consumer_username_control_chars() {
     let consumer = make_consumer("test", "alice\x00evil");
