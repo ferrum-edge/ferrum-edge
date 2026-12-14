@@ -30,6 +30,95 @@ fn make_config(url: &str, tls: bool) -> RedisConfig {
     }
 }
 
+/// Issue #7665: the shared Redis config parser is used by every Redis-backed
+/// plugin, but its diagnostics said `redis rate limiter:` and the validation
+/// pipeline redacts the plugin name around them. The plugin-attributed entry
+/// point names the calling plugin instead.
+#[test]
+fn redis_config_diagnostics_name_the_calling_plugin() {
+    let err = RedisConfig::from_plugin_config_for(
+        "ai_semantic_cache",
+        &json!({"sync_mode": "redis"}),
+        "ferrum:test",
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "ai_semantic_cache: `redis_url` is required when `sync_mode=redis`"
+    );
+
+    let err = RedisConfig::from_plugin_config_for(
+        "hmac_auth",
+        &json!({"redis_pool_size": 0}),
+        "ferrum:test",
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        "hmac_auth: `redis_pool_size` must be greater than zero"
+    );
+
+    let err = RedisConfig::from_plugin_config_for("jwks_auth", &json!([]), "ferrum:test")
+        .unwrap_err();
+    assert_eq!(err, "jwks_auth: redis config must be a JSON object");
+
+    // A URL diagnostic from the shared validator keeps its text and never
+    // echoes the value.
+    let err = RedisConfig::from_plugin_config_for(
+        "request_deduplication",
+        &json!({"sync_mode": "redis", "redis_url": "http://secret-host/0"}),
+        "ferrum:test",
+    )
+    .unwrap_err();
+    assert!(
+        err.starts_with("request_deduplication: `redis_url`"),
+        "unexpected diagnostic: {err}"
+    );
+    assert!(!err.contains("secret-host"), "value echoed: {err}");
+    assert!(!err.contains("rate limiter"), "stale label: {err}");
+
+    // Success is unchanged.
+    assert!(
+        RedisConfig::from_plugin_config_for(
+            "soap_ws_security",
+            &json!({"sync_mode": "redis", "redis_url": "redis://localhost/0"}),
+            "ferrum:test",
+        )
+        .unwrap()
+        .is_some()
+    );
+}
+
+/// Every production plugin goes through the plugin-attributed parser, so no
+/// Redis-backed plugin reports its admission errors as a rate limiter's.
+#[test]
+fn production_plugins_use_plugin_attributed_redis_config_parser() {
+    fn walk(dir: &std::path::Path, offenders: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, offenders);
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && !path.ends_with("utils/redis_rate_limiter.rs")
+                && std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("RedisConfig::from_plugin_config(")
+            {
+                offenders.push(path.display().to_string());
+            }
+        }
+    }
+    let mut offenders = Vec::new();
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut offenders,
+    );
+    assert!(
+        offenders.is_empty(),
+        "use RedisConfig::from_plugin_config_for(<plugin name>, ..) so Redis diagnostics name the plugin: {offenders:?}"
+    );
+}
+
 #[test]
 fn redis_admission_diagnostics_preserve_schema_without_supplied_scalars() {
     let cases = [
