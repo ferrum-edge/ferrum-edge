@@ -243,6 +243,14 @@ below take precedence for the pods they select. To issue SVIDs only to the
 workloads you register explicitly, set
 `spire-server.controllerManager.identities.clusterSPIFFEIDs.default.enabled: false`.
 
+Neither entry reaches a pod in a namespace the controller manager ignores:
+`spire-server.controllerManager.ignoreNamespaces` defaults to `kube-system`,
+`kube-public`, `local-path-storage`, `openshift-.*` and `ibm-.*` (regular
+expressions). A Ferrum workload in one of those namespaces (for example an
+OpenShift router namespace) gets no SVID from any `ClusterSPIFFEID` and its mesh
+startup fails on the missing identity. Run Ferrum outside them, or override the
+list (it replaces the default, so keep the entries you still want ignored).
+
 Pin the chart version. CRDs in the controller-manager change between minor
 releases; mixing chart versions across clusters in a federation is the easiest
 way to get a "looks installed but doesn't issue" failure mode.
@@ -288,7 +296,8 @@ spec:
 
 `ttl` caps the X.509-SVID lifetime and `jwtTtl` the JWT-SVID lifetime on the
 `ClusterSPIFFEID` CRD (`spire-crds` 0.6.1). There is no `x509SVIDTTL` field on
-`ClusterSPIFFEID` (that name belongs to `ClusterStaticEntry`), and the API
+`ClusterSPIFFEID` (that spelling belongs to `ClusterStaticEntry` and the
+`entry create -x509SVIDTTL` CLI flag), and the API
 server rejects it as an unknown field. Without a matching `className` the
 controller manager ignores the entry. With the chart's default fallback entry
 enabled the pods then still receive the same SPIFFE ID, but from the fallback,
@@ -305,7 +314,7 @@ kubectl exec -n spire-server spire-server-0 -- \
     -parentID    spiffe://us-east-1.prod.example.com/spire/agent/k8s_psat/prod-us-east-1/<agent-node-uuid> \
     -selector    k8s:ns:gateway \
     -selector    k8s:sa:ferrum-edge \
-    -ttl         3600
+    -x509SVIDTTL 3600
 ```
 
 #### 4b. Mesh workload entry (per ServiceAccount)
@@ -421,7 +430,7 @@ FERRUM_MESH_SPIRE_AGENT_SOCKET=/run/spire/sockets/agent.sock
 FERRUM_MESH_WORKLOAD_SPIFFE_ID=spiffe://<trust-domain>/ns/<ns>/sa/<sa>   # required; the fetched SVID is pinned to it
 ```
 
-SPIRE controls SVID lifetime through its registration-entry TTL (`ClusterSPIFFEID` `ttl` / `entry create -ttl`), server defaults, and issuance policy; `FERRUM_MESH_CERT_TTL_SECONDS` applies only to Ferrum's `internal` CA.
+SPIRE controls SVID lifetime through its registration-entry TTL (`ClusterSPIFFEID` `ttl` / `entry create -x509SVIDTTL`), server defaults, and issuance policy; `FERRUM_MESH_CERT_TTL_SECONDS` applies only to Ferrum's `internal` CA.
 
 Mount the agent socket into the pod. Two equivalent options:
 
@@ -817,8 +826,8 @@ expired chain).
    runbook).
 2. If `ca_type=spire_agent` is healthy but no fresh SVID arrived, the SPIRE
    Server's *server-side* TTL math may be the issue. Check
-   `spire-server entry show -spiffeID <ferrum-spiffe-id>` and verify `ttl`
-   matches your operational target — an accidentally large `ttl` combined with
+   `spire-server entry show -spiffeID <ferrum-spiffe-id>` and verify the
+   X509-SVID TTL matches your operational target — an accidentally large TTL combined with
    server-side rate limiting can stall rotation.
 3. For the gateway file path: confirm whatever process writes the SVID files
    (`spiffe-helper` sidecar, init job, custom controller) is still running and

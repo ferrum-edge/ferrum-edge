@@ -214,7 +214,31 @@ fn cluster_spiffe_id_examples_match_the_crd_and_controller_class() {
         "the guide must name the chart's default fallback entry and how to disable it"
     );
     assert!(
-        !read("docs/configuration.md").contains("`x509SVIDTTL` / `-ttl`"),
+        normalized.contains("`spire-server.controllerManager.ignoreNamespaces` defaults to"),
+        "the guide must say the controller manager ignores some namespaces outright"
+    );
+    let configuration = read("docs/configuration.md");
+    assert!(
+        !configuration.contains("`x509SVIDTTL` / `-ttl`"),
         "docs/configuration.md must not name x509SVIDTTL as the ClusterSPIFFEID TTL field"
+    );
+    // SPIRE 1.16 (spiffe/spire chart 0.31.1) `entry create` has `-x509SVIDTTL` /
+    // `-jwtSVIDTTL` and no `-ttl` flag.
+    for (path, text) in [
+        ("docs/spire_deployment.md", doc.as_str()),
+        ("docs/configuration.md", configuration.as_str()),
+    ] {
+        assert!(
+            !text.contains("entry create -ttl")
+                && !text
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("-ttl ")),
+            "{path}: SPIRE 1.16 `entry create` has no `-ttl` flag"
+        );
+    }
+    assert!(
+        doc.contains("    -x509SVIDTTL 3600")
+            && configuration.contains("`entry create -x509SVIDTTL`"),
+        "the CLI registration example must use -x509SVIDTTL"
     );
 }
