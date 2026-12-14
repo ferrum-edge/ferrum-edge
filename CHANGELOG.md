@@ -82,8 +82,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   absent the previous trust store is used. Poll failures now log the transport
   cause chain without the request URL.
 
-- **Breaking: invalid TLS store limits and an invalid
-  `FERRUM_TLS_STORE_INSTANCE_ID` now stop `validate` and startup (#7710).**
+- **BREAKING: invalid TLS store limits and an invalid
+  `FERRUM_TLS_STORE_INSTANCE_ID` now stop `validate` and startup (issue #7710).**
   `FERRUM_TLS_STORE_MAX_DOCUMENT_BYTES`, `FERRUM_TLS_MANAGED_MAX_RECORDS`,
   `FERRUM_TLS_ACME_MAX_CERTIFICATES`, `FERRUM_TLS_ACME_MAX_ACCOUNTS`,
   `FERRUM_TLS_ACME_TERMINAL_ORDER_HISTORY` and `FERRUM_TLS_STORE_INSTANCE_ID`
