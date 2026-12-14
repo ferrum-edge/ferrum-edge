@@ -427,43 +427,31 @@ pub(crate) fn vault_failure_reason(error: &vaultrs::error::ClientError) -> Strin
         }
         Rest::RequestError { source, .. }
         | Rest::ResponseError { source }
-        | Rest::GenericError { source } => vault_transport_failure_class(source.chain()).into(),
-        Rest::ReqwestBuildError { source } => vault_transport_failure_class(std::iter::successors(
-            Some(source as &(dyn std::error::Error + 'static)),
-            |error| error.source(),
-        ))
-        .into(),
+        | Rest::GenericError { source } => vault_transport_failure_class(&**source).into(),
+        Rest::ReqwestBuildError { source } => vault_transport_failure_class(source).into(),
         _ => "the request could not be built".into(),
     };
     format!("{error}: {class}")
 }
 
-/// Fixed class of a transport failure, from the first typed cause found in the
-/// chain. TLS and refused connections are checked before reqwest's coarse
-/// `is_connect`, which covers both.
-fn vault_transport_failure_class<'a>(
-    chain: impl Iterator<Item = &'a (dyn std::error::Error + 'static)>,
-) -> &'static str {
+/// Fixed class of a transport failure, from the typed causes in `error`'s
+/// chain. A rustls error wins wherever it sits; refused/reset connections are
+/// checked before reqwest's coarse `is_connect`, which covers both.
+fn vault_transport_failure_class(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    if let Some(tls) = crate::retry::rustls_error_from_chain(error) {
+        return vault_tls_failure_class(tls);
+    }
     let mut timeout = false;
     let mut redirect = false;
     let mut connect = false;
-    for cause in chain {
-        // `io::Error::source()` skips the wrapped error itself, so a rustls
-        // error carried inside an `io::Error` is only reachable via `get_ref`.
-        let io = cause.downcast_ref::<std::io::Error>();
-        let tls = cause.downcast_ref::<rustls::Error>().or_else(|| {
-            io.and_then(|io| io.get_ref())
-                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-        });
-        if let Some(tls) = tls {
-            return match tls {
-                rustls::Error::InvalidCertificate(_) => {
-                    "TLS server certificate not trusted; add its CA with \
-                     FERRUM_TLS_CA_BUNDLE_PATH"
-                }
-                _ => "TLS handshake failed",
-            };
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if let Some(request) = cause.downcast_ref::<reqwest::Error>() {
+            timeout |= request.is_timeout();
+            redirect |= request.is_redirect();
+            connect |= request.is_connect();
         }
+        let io = cause.downcast_ref::<std::io::Error>();
         if let Some(io) = io {
             match io.kind() {
                 std::io::ErrorKind::ConnectionRefused => return "connection refused",
@@ -474,11 +462,13 @@ fn vault_transport_failure_class<'a>(
                 _ => {}
             }
         }
-        if let Some(request) = cause.downcast_ref::<reqwest::Error>() {
-            timeout |= request.is_timeout();
-            redirect |= request.is_redirect();
-            connect |= request.is_connect();
-        }
+        // `io::Error::source()` skips the error it wraps, so descend into the
+        // payload itself (it may be another `io::Error`), as
+        // `rustls_error_from_chain` does.
+        current = match io.and_then(std::io::Error::get_ref) {
+            Some(inner) => Some(inner as &(dyn std::error::Error + 'static)),
+            None => cause.source(),
+        };
     }
     if timeout {
         "request timed out"
@@ -488,5 +478,26 @@ fn vault_transport_failure_class<'a>(
         "could not connect (address resolution or TCP connect failed)"
     } else {
         "request failed"
+    }
+}
+
+/// Fixed class of a TLS failure. Only an unknown issuer is fixed by adding a CA.
+fn vault_tls_failure_class(error: &rustls::Error) -> &'static str {
+    use rustls::CertificateError as Cert;
+    match error {
+        rustls::Error::InvalidCertificate(Cert::UnknownIssuer) => {
+            "TLS server certificate not trusted; add its CA with FERRUM_TLS_CA_BUNDLE_PATH"
+        }
+        rustls::Error::InvalidCertificate(
+            Cert::Expired
+            | Cert::ExpiredContext { .. }
+            | Cert::NotValidYet
+            | Cert::NotValidYetContext { .. },
+        ) => "TLS server certificate is expired or not yet valid",
+        rustls::Error::InvalidCertificate(
+            Cert::NotValidForName | Cert::NotValidForNameContext { .. },
+        ) => "TLS server certificate does not match the VAULT_ADDR host",
+        rustls::Error::InvalidCertificate(_) => "TLS server certificate rejected",
+        _ => "TLS handshake failed",
     }
 }
