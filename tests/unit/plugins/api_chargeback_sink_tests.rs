@@ -16087,7 +16087,9 @@ fn spool_dir_with_dot_components_is_refused_at_validation() {
             .err()
             .unwrap_or_else(|| panic!("{dir:?} must be refused at validation"));
         assert!(
-            error.contains("`spool.dir` must not contain `.` or `..` path components"),
+            error.contains(
+                "`spool.dir` must not start with a `.` component or contain a `..` component"
+            ),
             "{dir:?}: {error}"
         );
     }

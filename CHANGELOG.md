@@ -21,10 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#7660).** The sink replaces the URL query with its own INSERT parameters,
   so settings written there never reached ClickHouse. Such a URL is still
   accepted but now logs a configuration warning; set them in
-  `clickhouse.insert_query_params`. A future release will refuse them. In the
-  same fix, a `spool.dir` with a leading `.` or any `..` component — which
-  always aborted `run` with "managed spool path ... is outside root" — is now
-  refused by `validate` with a message that names the problem.
+  `clickhouse.insert_query_params`. A future release will refuse them.
 
 ### Fixed
 
@@ -84,6 +81,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   provisioners such as kind's `local-path` leave the mount root owned by root.
   Releases already spooling at the mount root should keep that path or migrate
   while stopped, as documented in the chart README.
+
+- **`api_chargeback_sink` refuses an unusable `spool.dir` at admission
+  (#7660).** A `spool.dir` that starts with a `.` component or contains any
+  `..` component passed `validate` and the Admin API, then always aborted
+  `run` with "managed spool path ... is outside root", because the managed-path
+  containment check compares lexically normalized paths with `spool.dir` as
+  written. Such a path is now refused by `validate` and plugin-config
+  create/update with a message that names the problem; absolute paths and
+  plain relative paths such as `spool` are unchanged.
 
 - **Rebuild the route table when a reload only reorders regex routes.**
   Regex listen paths match first-wins in configuration order, but a file-mode

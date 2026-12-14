@@ -5837,8 +5837,8 @@ fn validate_spool_dir_shape(path: &Path) -> Result<(), String> {
         )
     }) {
         return Err(format!(
-            "{PLUGIN_NAME}: `spool.dir` must not contain `.` or `..` path components; \
-             use an absolute path"
+            "{PLUGIN_NAME}: `spool.dir` must not start with a `.` component or contain a `..` \
+             component; use an absolute path"
         ));
     }
     Ok(())

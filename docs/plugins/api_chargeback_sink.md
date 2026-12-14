@@ -442,7 +442,8 @@ cumulative inter-attempt delay budget, and
 `snapshot.stale_entry_ttl_secs >= snapshot.interval_secs` — plus shape checks
 that need no I/O: ClickHouse egress screening of a literal-IP `clickhouse.url`,
 that a nonempty `password_ref` *is spelled* `FERRUM_*`, that `spool.dir` is a
-nonempty NUL-free path with no `.` or `..` component when spooling is enabled
+nonempty NUL-free path that neither starts with a `.` component nor contains
+any `..` component when spooling is enabled
 (an absolute path is recommended; a plain relative path such as `spool` resolves
 against the gateway's working directory), that
 `clickhouse.tls.client_cert_file` and `client_key_file` are either both set or
