@@ -521,10 +521,17 @@ impl GrpcMethodRouter {
     /// the hard cardinality cap (Redis-healthy admission is unaffected).
     async fn check_rate(&self, key: String, spec: &RateSpec) -> Option<RateLimitOutcome> {
         self.evict_stale_entries();
-        self.limiter
+        let decision = self
+            .limiter
             .check_same_key_with_local_capacity_attributed(key, &spec.op, MAX_STATE_ENTRIES)
-            .await
-            .outcome
+            .await;
+        // Count decisions served on the per-process fallback budget, as every
+        // rate-limit plugin does (issue #7663).
+        if decision.served_on_local_fallback() {
+            super::prometheus_metrics::global_registry()
+                .record_rate_limit_local_fallback_decision();
+        }
+        decision.outcome
     }
 
     /// The most specific rate rule covering a method: exact, then
