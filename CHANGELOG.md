@@ -88,6 +88,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   admission now record a decision whenever Redis is unavailable and the local
   limiter decided.
 
+- **Security: `ai_tool_governor` no longer forwards a binary Bedrock event
+  stream in enforce mode.** With `streaming_response_tool_calls` enabled, a 2xx
+  `application/vnd.amazon.eventstream` response (Bedrock `ConverseStream` /
+  `InvokeModelWithResponseStream`) stayed on the buffered path and was
+  forwarded without inspection. Such a response is now rejected with `502` in
+  enforce mode and released unchanged in dry-run, whether or not the request
+  was marked as streaming. Event-stream framing is also recognised from its
+  bytes (a valid prelude CRC32, after decoding a supported `Content-Encoding`)
+  under any `Content-Type`, and a binary body on a stream-marked request gets
+  the same treatment under any `Content-Type`. Upgrade note: an enforce-mode
+  route with `streaming_response_tool_calls: true` now returns `502` for
+  Bedrock streaming responses and for binary bodies (images, audio, non-UTF-8
+  text) answering a stream-marked request; use `dry_run` or disable
+  `streaming_response_tool_calls` on that route to keep forwarding them
+  ungoverned.
+
 - **`api_chargeback_sink` charge rows land in ClickHouse 26.8 and later
   (#7643).** `received_at` was serialized as a bare epoch-nanosecond JSON
   integer. ClickHouse 26.8 changed `input_format_read_datetime_number_as_raw_value`
