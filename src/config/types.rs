@@ -9334,13 +9334,13 @@ impl Proxy {
                     } else if let Some(exact) = path.strip_prefix('=') {
                         if !exact.starts_with('/') {
                             errors.push(
-                                "exact listen_path must start with '=/' (for example, '=/api')"
+                                "exact listen_path must start with `=/` (for example, `=/api`)"
                                     .to_string(),
                             );
                         }
                     } else if !path.starts_with('/') {
                         errors.push(
-                            "listen_path must start with '/', '~' (regex), or '=/' (exact)"
+                            "listen_path must start with `/`, `~` (regex), or `=/` (exact)"
                                 .to_string(),
                         );
                     }
