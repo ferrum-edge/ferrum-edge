@@ -580,12 +580,14 @@ pub(crate) fn parse_federation_document(
 /// validator applies to [`TrustBundleSet::federated`]. Centralised here so the
 /// poller stays in lock-step with `validate_mesh_config_internal`.
 ///
-/// X.509 authorities must decode from base64 AND be usable as rustls trust
-/// roots: the same verifier build the slice path runs when it merges the
-/// effective trust set. A response carrying an `x5c` that is valid base64 but
-/// not a certificate is therefore rejected here, the last-good bundle stays,
-/// and a poll failure is counted, instead of the bundle being installed and
-/// every later slice apply being refused (issue #7850).
+/// The slice path stages the merged trust set through two validators:
+/// `gateway_trust::validate_trust_bundle_set` (counts, sizes, complete X.509
+/// and usable JWT authorities) and the rustls verifier build. The poller runs
+/// the per-bundle part of both, so a response carrying, for example, an `x5c`
+/// that is valid base64 but not a certificate, or more authorities than a
+/// bundle may hold, is rejected here: the last-good bundle stays and a poll
+/// failure is counted, instead of the bundle being installed and every later
+/// slice apply being refused (issue #7850).
 pub(crate) fn validate_polled_bundle(bundle: &TrustBundle) -> Result<(), String> {
     if bundle.x509_authorities.is_empty() && bundle.jwt_authorities.is_empty() {
         return Err(format!(
@@ -593,6 +595,16 @@ pub(crate) fn validate_polled_bundle(bundle: &TrustBundle) -> Result<(), String>
             bundle.trust_domain
         ));
     }
+    bundle
+        .decode_x509_authorities()
+        .map_err(|e| format!("federation bundle for {:?}: {}", bundle.trust_domain, e))?;
+    crate::config::gateway_trust::validate_federated_trust_bundle(bundle).map_err(|errors| {
+        format!(
+            "federation bundle for {:?} failed gateway trust validation: {}",
+            bundle.trust_domain,
+            errors.join("; ")
+        )
+    })?;
     let runtime = bundle
         .to_runtime()
         .map_err(|e| format!("federation bundle for {:?}: {}", bundle.trust_domain, e))?;

@@ -3156,10 +3156,12 @@ overlays the fetched bundle onto `TrustBundleSet.federated` for cross-cluster
 mTLS verification. The polled bundle is validated through the same invariants
 the slice validator applies before swapping the `ArcSwap`-held snapshot, so a
 malformed remote response is rejected and the last-good bundle stays in
-service. Every X.509 authority must decode from base64 and be usable as a
-rustls trust root (the check the slice path runs on the merged trust set), so
-an `x5c` that is valid base64 but not a certificate fails the poll, is logged
-and counted as a poll failure, and never replaces the last-good bundle.
+service. Each polled bundle must pass the per-bundle checks the slice path
+runs on the merged trust set (authority counts and sizes, every X.509
+authority a complete certificate usable as a rustls trust root, every JWT
+authority a usable public key), so an `x5c` that is valid base64 but not a
+certificate, for example, fails the poll, is logged and counted as a poll
+failure, and never replaces the last-good bundle.
 Per-target failures use jittered exponential backoff (1s → 30s cap,
 ±25%, matching `src/grpc/dp_client.rs`); successes reset the backoff to the
 configured poll interval. The polled bundles win on conflict against any

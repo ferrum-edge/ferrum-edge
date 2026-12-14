@@ -330,8 +330,6 @@ async fn wait_for_requests(mock: &MockFederationEndpoint, at_least: usize) {
         mock.request_count.load(Ordering::SeqCst) >= at_least,
         "federation endpoint saw fewer than {at_least} polls"
     );
-    // Let the poller finish validating the response it just received.
-    tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
 /// Issue #7850: an `x5c` that is valid base64 but not a certificate must fail
@@ -373,10 +371,11 @@ async fn federation_poller_rejects_an_x5c_that_is_not_a_certificate() {
     );
 
     *body.lock().expect("mock body lock") = jwks(vec![good_root.clone(), not_a_cert]);
-    // A poll already in flight may still read the valid answer; every poll
-    // after the next one reads the malformed answer.
+    // A poll already in flight may still read the valid answer; every later
+    // poll reads the malformed one. The poller polls one target sequentially,
+    // so once request `hits + 2` arrives, poll `hits + 1` has fully finished.
     let hits = mock.request_count.load(Ordering::SeqCst);
-    wait_for_requests(&mock, hits + 1).await;
+    wait_for_requests(&mock, hits + 2).await;
     let installed = |store: &FederationStore| {
         let snapshot = store.snapshot();
         let bundle = snapshot
@@ -389,7 +388,7 @@ async fn federation_poller_rejects_an_x5c_that_is_not_a_certificate() {
         )
     };
     let before = installed(&store);
-    wait_for_requests(&mock, hits + 3).await;
+    wait_for_requests(&mock, hits + 4).await;
     let after = installed(&store);
     assert_eq!(
         after.0,
@@ -405,12 +404,12 @@ async fn federation_poller_rejects_an_x5c_that_is_not_a_certificate() {
     let _ = mock.shutdown.send(true);
 }
 
-#[tokio::test]
-async fn federation_poller_never_installs_a_first_bundle_with_a_non_certificate_x5c() {
-    let not_a_cert = base64::engine::general_purpose::STANDARD.encode(b"not-a-cert");
+/// Drive the poller against an endpoint that always serves `x509_authorities`
+/// and assert that no bundle is ever installed.
+async fn assert_polled_authorities_are_never_installed(x509_authorities: Vec<String>) {
     let body = json!({
         "trust_domain": TEST_TRUST_DOMAIN,
-        "x509_authorities": [not_a_cert],
+        "x509_authorities": x509_authorities,
     })
     .to_string();
     let mock = start_mock_federation_endpoint(body, 0).await;
@@ -427,13 +426,30 @@ async fn federation_poller_never_installs_a_first_bundle_with_a_non_certificate_
         store.clone(),
     );
     manager.reconcile(Some(&multi_cluster));
-    wait_for_requests(&mock, 1).await;
+    // A second request arrives only after the first poll has finished (and
+    // failed), so the assertions below observe a completed rejection.
+    wait_for_requests(&mock, 2).await;
 
     assert!(!store.has_first_success());
     assert!(store.snapshot().bundles.is_empty());
 
     manager.shutdown();
     let _ = mock.shutdown.send(true);
+}
+
+#[tokio::test]
+async fn federation_poller_never_installs_a_first_bundle_with_a_non_certificate_x5c() {
+    let not_a_cert = base64::engine::general_purpose::STANDARD.encode(b"not-a-cert");
+    assert_polled_authorities_are_never_installed(vec![not_a_cert]).await;
+}
+
+/// The gateway trust stage the slice path runs caps the X.509 authorities of
+/// one bundle; a polled bundle over that cap must fail the poll too.
+#[tokio::test]
+async fn federation_poller_never_installs_a_bundle_over_the_authority_cap() {
+    let over_cap = ferrum_edge::config::gateway_trust::MAX_X509_AUTHORITIES_PER_BUNDLE + 1;
+    let roots = (0..over_cap).map(|_| sample_cert_base64()).collect();
+    assert_polled_authorities_are_never_installed(roots).await;
 }
 
 #[test]

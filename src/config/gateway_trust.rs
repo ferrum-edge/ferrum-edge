@@ -406,6 +406,27 @@ pub fn validate_trust_bundle_set(bundle: &TrustBundleSet) -> Result<(), Vec<Stri
     finish_validation(errors)
 }
 
+/// Validate ONE federated bundle with the per-entry checks
+/// [`validate_trust_bundle_set`] applies to each `bundle.federated[]` entry:
+/// authority counts and encoded sizes, every X.509 authority a complete
+/// parseable certificate, and every JWT authority a usable, uniquely keyed
+/// public key. The SPIFFE federation poller runs this before installing a
+/// polled bundle (issue #7850), so a bundle the slice path's staging would
+/// reject never replaces the last-good one. Whole-set bounds (federated
+/// count, aggregate bytes) depend on the merged set and stay with
+/// [`validate_trust_bundle_set`].
+pub fn validate_federated_trust_bundle(
+    bundle: &crate::modes::mesh::config::TrustBundle,
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    collect_bundle_count_and_encoded_size_errors(bundle, "federated bundle", &mut errors);
+    if !errors.is_empty() {
+        return finish_validation(errors);
+    }
+    validate_single_bundle(bundle, "federated bundle", &mut errors);
+    finish_validation(errors)
+}
+
 fn finish_validation(mut errors: Vec<String>) -> Result<(), Vec<String>> {
     if errors.is_empty() {
         Ok(())
