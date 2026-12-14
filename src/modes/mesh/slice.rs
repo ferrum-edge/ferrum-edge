@@ -8873,6 +8873,27 @@ pub(crate) fn workload_is_local(
     sidecar_labels: &BTreeMap<String, String>,
     local_cluster: Option<&str>,
 ) -> bool {
+    if !workload_has_local_identity(workload, local_spiffe, local_cluster) {
+        return false;
+    }
+    if sidecar_labels.is_empty() {
+        return true;
+    }
+    !workload.selector.labels.is_empty()
+        && workload
+            .selector
+            .labels
+            .iter()
+            .all(|(k, v)| sidecar_labels.get(k) == Some(v))
+}
+
+/// The identity half of [`workload_is_local`]: same SPIFFE id, same cluster,
+/// and not a remote-provenance record. Labels are checked separately.
+fn workload_has_local_identity(
+    workload: &Workload,
+    local_spiffe: &str,
+    local_cluster: Option<&str>,
+) -> bool {
     // Remote discovery stamps this non-serialized marker at ingestion. Check it
     // before the payload-controlled cluster name: a remote endpoint may claim
     // the local cluster name and must never become a loopback inbound route.
@@ -8887,15 +8908,40 @@ pub(crate) fn workload_is_local(
     {
         return false;
     }
+    true
+}
+
+/// Label keys that keep this sidecar's own-identity workloads from matching
+/// its configured labels (issue #7636).
+///
+/// [`workload_is_local`] requires every label the workload record carries — on
+/// Kubernetes, the Pod's complete label set — to be present with the same
+/// value in `FERRUM_MESH_WORKLOAD_LABELS`. A Deployment adds the
+/// controller-generated `pod-template-hash`, so a literal `app=…,version=…`
+/// value silently matches no workload and every inbound route for the local
+/// Service is skipped (HTTP 404). This returns the label keys a same-identity
+/// candidate carries that the configured labels omit entirely, so the miss can
+/// be reported. A key present with a different value is not reported: during
+/// a rollout the new Pod's sidecar legitimately names a `pod-template-hash`
+/// that discovery has not observed yet. Empty when labels are unset or nothing
+/// is same-identity. Only keys are returned, never values.
+pub(crate) fn local_workload_label_gaps(
+    workloads: &[Workload],
+    local_spiffe: &str,
+    sidecar_labels: &BTreeMap<String, String>,
+    local_cluster: Option<&str>,
+) -> BTreeSet<String> {
     if sidecar_labels.is_empty() {
-        return true;
+        return BTreeSet::new();
     }
-    !workload.selector.labels.is_empty()
-        && workload
-            .selector
-            .labels
-            .iter()
-            .all(|(k, v)| sidecar_labels.get(k) == Some(v))
+    workloads
+        .iter()
+        .filter(|w| workload_has_local_identity(w, local_spiffe, local_cluster))
+        .flat_map(|w| w.selector.labels.iter())
+        .map(|(key, _)| key)
+        .filter(|key| !sidecar_labels.contains_key(*key))
+        .cloned()
+        .collect()
 }
 
 /// The local workload(s) backing this sidecar, identified precisely — or an
@@ -8923,6 +8969,21 @@ pub(crate) fn resolve_local_workloads<'a>(
         .iter()
         .filter(|w| workload_is_local(w, local_spiffe, sidecar_labels, local_cluster))
         .collect();
+    if matched.is_empty() {
+        let gaps =
+            local_workload_label_gaps(workloads, local_spiffe, sidecar_labels, local_cluster);
+        if !gaps.is_empty() {
+            crate::warn_sampled!(
+                local_spiffe = ?local_spiffe,
+                unmatched_label_keys = ?gaps,
+                "No local workload matches FERRUM_MESH_WORKLOAD_LABELS: workloads with this \
+                 sidecar's identity carry label keys the configured set omits, so \
+                 no inbound route is materialized for the local Service (requests return 404). \
+                 FERRUM_MESH_WORKLOAD_LABELS must list the Pod's complete label set, including \
+                 controller-generated labels such as pod-template-hash, or be left unset."
+            );
+        }
+    }
     let distinct_services: BTreeSet<(&str, &str)> = matched
         .iter()
         .map(|w| (w.service_name.as_str(), w.attached_service_namespace()))
