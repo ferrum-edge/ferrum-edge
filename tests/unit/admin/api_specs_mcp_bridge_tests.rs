@@ -729,8 +729,16 @@ fn x_ferrum_mcp_root_operation_keeps_the_literal_listen_path() {
         object.remove("servers");
         object["x-ferrum-proxy"]["listen_path"] = json!(listen_path);
         let config = generated_gateway(&document);
-        assert_eq!(operation(&config, "root")["path"], root_path, "{listen_path}");
-        assert_eq!(operation(&config, "items")["path"], items_path, "{listen_path}");
+        assert_eq!(
+            operation(&config, "root")["path"],
+            root_path,
+            "{listen_path}"
+        );
+        assert_eq!(
+            operation(&config, "items")["path"],
+            items_path,
+            "{listen_path}"
+        );
         assert_eq!(config["endpoint"]["path"], endpoint, "{listen_path}");
     }
 
