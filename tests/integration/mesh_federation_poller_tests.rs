@@ -620,3 +620,61 @@ async fn mesh_federation_endpoint_requires_jwt() {
         .unwrap();
     assert_eq!(response.status().as_u16(), 401);
 }
+
+/// Issue #7767: polled federation joins the effective trust set only as an
+/// overlay on the slice's `TrustBundleSet`. A slice that declares a polled
+/// `federation_endpoint` but no `trust_bundles` cannot use what the poller
+/// fetches; the runtime warns on exactly that shape.
+#[test]
+fn polled_federation_without_a_trust_bundle_set_is_detected() {
+    use ferrum_edge::modes::mesh::config::{TrustBundle, TrustBundleSet};
+    use ferrum_edge::modes::mesh::federation::{
+        merge_federation_into_trust_bundles, polled_federation_lacks_trust_bundle_set,
+    };
+
+    let polled = MultiClusterConfig {
+        local_cluster: Some("local-cluster".to_string()),
+        federation_endpoint: None,
+        remote_clusters: vec![remote_cluster("remote", "https://remote.example/jwks")],
+        east_west_gateways: Vec::new(),
+    };
+    let set = TrustBundleSet {
+        local: TrustBundle {
+            trust_domain: td("cluster.local"),
+            x509_authorities: vec![sample_cert_base64()],
+            jwt_authorities: Vec::new(),
+            refresh_hint_seconds: None,
+        },
+        federated: Vec::new(),
+    };
+
+    // The defect: with no set, the merge has nothing to overlay polled bundles
+    // onto, so they never become trust.
+    assert!(
+        merge_federation_into_trust_bundles(None, &Default::default(), Some(&polled), false, true)
+            .is_none()
+    );
+    assert!(polled_federation_lacks_trust_bundle_set(
+        None,
+        Some(&polled)
+    ));
+
+    // A slice with a set, or with no polled endpoint, is not the unusable shape.
+    assert!(!polled_federation_lacks_trust_bundle_set(
+        Some(&set),
+        Some(&polled)
+    ));
+    let mut unpolled = polled.clone();
+    unpolled.remote_clusters[0].federation_endpoint = None;
+    assert!(!polled_federation_lacks_trust_bundle_set(
+        None,
+        Some(&unpolled)
+    ));
+    let mut blank = polled.clone();
+    blank.remote_clusters[0].federation_endpoint = Some("  ".to_string());
+    assert!(!polled_federation_lacks_trust_bundle_set(
+        None,
+        Some(&blank)
+    ));
+    assert!(!polled_federation_lacks_trust_bundle_set(None, None));
+}

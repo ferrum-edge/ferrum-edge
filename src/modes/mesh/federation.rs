@@ -850,6 +850,11 @@ impl FederationPollerManager {
         }
     }
 
+    /// How many remote clusters have a running federation poller.
+    pub fn running_cluster_count(&self) -> usize {
+        self.running.len()
+    }
+
     #[cfg(test)]
     fn running_cluster_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.running.keys().cloned().collect();
@@ -1202,6 +1207,23 @@ fn dynamic_federation_trust_domains(
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Whether polled federation cannot take effect because the slice carries no
+/// [`TrustBundleSet`] to overlay it onto (issue #7767).
+///
+/// The polled bundles join the effective trust set only through
+/// [`merge_federation_into_trust_bundles`], which needs the slice's set as its
+/// base (the set's `local` entry is the local trust domain's anchor). A slice
+/// that declares a polled `RemoteCluster.federation_endpoint` but no
+/// `trust_bundles` still runs the pollers, which fetch and install bundles that
+/// nothing uses, so every remote stays untrusted. The mesh runtime warns when
+/// this holds rather than refusing the slice, which earlier releases accepted.
+pub fn polled_federation_lacks_trust_bundle_set(
+    trust_bundles: Option<&TrustBundleSet>,
+    multi_cluster: Option<&MultiClusterConfig>,
+) -> bool {
+    trust_bundles.is_none() && !dynamic_federation_trust_domains(multi_cluster, true).is_empty()
 }
 
 /// Merge the live federation snapshot into the static [`TrustBundleSet`] the

@@ -27052,6 +27052,9 @@ fn start_federation_poller_reconcile_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut updates = mesh_state.subscribe_applied();
+        // Edge-triggered: warn when an applied slice starts polling federation
+        // it cannot use, not on every apply while it stays that way.
+        let mut warned_unused_federation = false;
         loop {
             if *shutdown_rx.borrow() {
                 manager.shutdown();
@@ -27064,6 +27067,25 @@ fn start_federation_poller_reconcile_task(
                 .as_ref()
                 .and_then(|slice| slice.multi_cluster.as_ref());
             manager.reconcile(multi_cluster);
+
+            let unused_federation = manager.running_cluster_count() > 0
+                && federation::polled_federation_lacks_trust_bundle_set(
+                    snapshot
+                        .as_ref()
+                        .as_ref()
+                        .and_then(|slice| slice.trust_bundles.as_ref()),
+                    multi_cluster,
+                );
+            if unused_federation && !warned_unused_federation {
+                warn!(
+                    "Mesh config declares RemoteCluster.federation_endpoint but no \
+                     trust_bundles: polled federation bundles are fetched but cannot join \
+                     the effective trust set, so remote trust domains stay untrusted. Add \
+                     mesh.trust_bundles (at least the local trust domain's bundle) to use \
+                     polled federation"
+                );
+            }
+            warned_unused_federation = unused_federation;
 
             tokio::select! {
                 changed = updates.changed() => {
