@@ -119,7 +119,9 @@ pub(crate) fn collect(
     // The mesh-wide outbound traffic policy is a mesh-global block: it lands
     // on the translated `MeshConfig`, and the CP overlay merge lets it
     // override the base layer's value while the ConfigMap declares it.
-    acc.mesh.outbound_traffic_policy = parsed.outbound_traffic_policy;
+    if acc.options.mesh_config_outbound_policy_enabled {
+        acc.mesh.outbound_traffic_policy = parsed.outbound_traffic_policy;
+    }
     acc.warnings.extend(parsed.warnings);
     Ok(())
 }
@@ -143,6 +145,31 @@ fn parse_mesh_config(raw: &str) -> Result<ParsedMeshConfig, String> {
     collect_default_providers(&value, &mut parsed)?;
     collect_outbound_traffic_policy(&value, &mut parsed);
     Ok(parsed)
+}
+
+/// The mesh-wide outbound traffic policy of a root `istio` ConfigMap whose
+/// translation was refused (issue #7808), so dropping the ConfigMap for an
+/// unrelated error cannot relax egress enforcement.
+///
+/// When `data.mesh` still decodes, the policy is read by the same rules as an
+/// accepted ConfigMap. When it does not decode but mentions
+/// `outboundTrafficPolicy`, the declared mode cannot be known, so the result
+/// fails closed to `REGISTRY_ONLY`. Otherwise there is no policy to keep.
+pub(crate) fn refused_outbound_traffic_policy(object: &K8sObject) -> Option<OutboundTrafficPolicy> {
+    let raw = mesh_config_yaml(object)?;
+    let decoded = admit_yaml_alias_expansion(raw)
+        .ok()
+        .and_then(|()| crate::util::deserialization::from_yaml_str::<Value>(raw).ok());
+    match decoded {
+        Some(value) => {
+            let mut parsed = ParsedMeshConfig::default();
+            collect_outbound_traffic_policy(&value, &mut parsed);
+            parsed.outbound_traffic_policy
+        }
+        None => raw
+            .contains("outboundTrafficPolicy")
+            .then_some(OutboundTrafficPolicy::RegistryOnly),
+    }
 }
 
 /// Read `meshConfig.outboundTrafficPolicy.mode` (issue #7808).

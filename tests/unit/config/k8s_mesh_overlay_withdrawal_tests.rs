@@ -34,6 +34,7 @@ use ferrum_edge::_test_support::{
 use ferrum_edge::config::types::{GatewayConfig, K8sMeshOverlay, Upstream};
 use ferrum_edge::config_sources::k8s::{
     K8sMetadata, K8sObject, K8sTranslationOptions, translate_k8s_objects,
+    translate_k8s_objects_collecting_skips,
 };
 use ferrum_edge::identity::spiffe::{SpiffeId, TrustDomain};
 use ferrum_edge::modes::mesh::config::{
@@ -707,6 +708,79 @@ fn mesh_config_outbound_traffic_policy_is_translated_from_the_istio_config_map()
                 .iter()
                 .any(|warning| warning.contains("meshConfig.outboundTrafficPolicy")),
             "{mesh}: expected a fail-closed warning, got {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_mesh_config_map_keeps_its_outbound_traffic_policy() {
+    // An unrelated meshConfig error refuses the whole ConfigMap. Its
+    // REGISTRY_ONLY must survive the skip instead of falling back to ALLOW_ANY.
+    let objects = [istio_mesh_config_map(
+        "defaultProviders: {tracing: zipkin}\noutboundTrafficPolicy: {mode: REGISTRY_ONLY}\n",
+    )];
+    let (translation, skipped) =
+        translate_k8s_objects_collecting_skips(&objects, authoritative_options())
+            .expect("translation completes with the ConfigMap skipped");
+    assert!(
+        skipped.keys().any(|key| key.kind == "ConfigMap"),
+        "the malformed ConfigMap must be reported as skipped"
+    );
+    assert_eq!(
+        translation
+            .config
+            .mesh
+            .as_deref()
+            .and_then(|mesh| mesh.outbound_traffic_policy),
+        Some(OutboundTrafficPolicy::RegistryOnly)
+    );
+
+    // A refused ConfigMap that declares ALLOW_ANY keeps ALLOW_ANY, and one
+    // that declares no policy carries nothing.
+    for (mesh, expected) in [
+        (
+            "defaultProviders: {tracing: zipkin}\noutboundTrafficPolicy: {mode: ALLOW_ANY}\n",
+            Some(OutboundTrafficPolicy::AllowAny),
+        ),
+        ("defaultProviders: {tracing: zipkin}\n", None),
+    ] {
+        let (translation, _) = translate_k8s_objects_collecting_skips(
+            &[istio_mesh_config_map(mesh)],
+            authoritative_options(),
+        )
+        .expect("translation completes");
+        assert_eq!(
+            translation
+                .config
+                .mesh
+                .as_deref()
+                .and_then(|mesh| mesh.outbound_traffic_policy),
+            expected,
+            "{mesh}"
+        );
+    }
+}
+
+#[test]
+fn mesh_config_outbound_traffic_policy_is_ignored_when_mesh_config_is_not_a_source() {
+    // A controller with FERRUM_K8S_WATCH_MESH_CONFIG=false can still see the
+    // root ConfigMap through another ConfigMap watch; it must not apply.
+    let options = authoritative_options().with_mesh_config_outbound_policy_enabled(false);
+    for mesh in [
+        "outboundTrafficPolicy: {mode: ALLOW_ANY}",
+        "defaultProviders: {tracing: zipkin}\noutboundTrafficPolicy: {mode: ALLOW_ANY}\n",
+    ] {
+        let (translation, _) =
+            translate_k8s_objects_collecting_skips(&[istio_mesh_config_map(mesh)], options.clone())
+                .expect("translation completes");
+        assert_eq!(
+            translation
+                .config
+                .mesh
+                .as_deref()
+                .and_then(|mesh| mesh.outbound_traffic_policy),
+            None,
+            "{mesh}"
         );
     }
 }

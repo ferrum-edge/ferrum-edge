@@ -242,6 +242,10 @@ pub struct ReconcilerConfig {
     /// (issue #2452). See
     /// [`crate::config_sources::k8s::K8sTranslationOptions::mesh_overlay_authority`].
     pub mesh_overlay_authority: bool,
+    /// Whether the root `istio` ConfigMap's `outboundTrafficPolicy` is
+    /// consumed (issue #7808). See
+    /// [`crate::config_sources::k8s::K8sTranslationOptions::mesh_config_outbound_policy_enabled`].
+    pub mesh_config_outbound_policy_enabled: bool,
 }
 
 pub struct ReconcileBroadcasters {
@@ -376,6 +380,8 @@ async fn run_reconcile_loop(
             gateway_api_status_address: reconciler_config.gateway_api_status_address.clone(),
             mesh_sidecar_ingress_enforced: reconciler_config.mesh_sidecar_ingress_enforced,
             mesh_overlay_authority: reconciler_config.mesh_overlay_authority,
+            mesh_config_outbound_policy_enabled: reconciler_config
+                .mesh_config_outbound_policy_enabled,
             gateway_status_writer: gateway_status_writer.clone(),
             istio_status_writer: istio_status_writer.clone(),
             metrics: Arc::clone(&metrics),
@@ -430,6 +436,8 @@ async fn run_reconcile_loop(
                         mesh_sidecar_ingress_enforced: reconciler_config
                             .mesh_sidecar_ingress_enforced,
                         mesh_overlay_authority: reconciler_config.mesh_overlay_authority,
+            mesh_config_outbound_policy_enabled: reconciler_config
+                .mesh_config_outbound_policy_enabled,
                         gateway_status_writer: gateway_status_writer.clone(),
                         istio_status_writer: istio_status_writer.clone(),
                         metrics: Arc::clone(&metrics),
@@ -478,6 +486,8 @@ async fn run_reconcile_loop(
                         mesh_sidecar_ingress_enforced: reconciler_config
                             .mesh_sidecar_ingress_enforced,
                         mesh_overlay_authority: reconciler_config.mesh_overlay_authority,
+            mesh_config_outbound_policy_enabled: reconciler_config
+                .mesh_config_outbound_policy_enabled,
                         gateway_status_writer: gateway_status_writer.clone(),
                         istio_status_writer: istio_status_writer.clone(),
                         metrics: Arc::clone(&metrics),
@@ -669,6 +679,8 @@ struct ReconcileContext {
     mesh_sidecar_ingress_enforced: bool,
     /// Kubernetes mesh-overlay ownership gate (issue #2452).
     mesh_overlay_authority: bool,
+    /// meshConfig outbound-policy source gate (issue #7808).
+    mesh_config_outbound_policy_enabled: bool,
     gateway_status_writer: Option<GatewayApiStatusWriter>,
     /// T2-B: Istio CRD status sub-resource patcher. `None` when the
     /// controller couldn't be built (no Istio CRD watching, or the
@@ -1176,6 +1188,7 @@ async fn do_reconcile(store_set: Arc<tokio::sync::Mutex<ResourceStoreSet>>, ctx:
         .with_selectorless_external_endpoints_allowed(ctx.allow_selectorless_external_endpoints)
         .with_mesh_sidecar_ingress_enforced(ctx.mesh_sidecar_ingress_enforced)
         .with_mesh_overlay_authority(ctx.mesh_overlay_authority)
+        .with_mesh_config_outbound_policy_enabled(ctx.mesh_config_outbound_policy_enabled)
         .with_node_waypoint_inventory(ctx.node_waypoint_inventory.clone())
         .with_pod_claim_inventory(ctx.pod_claim_inventory.clone());
     let Some((translation, translation_errors)) =
