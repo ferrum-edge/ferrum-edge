@@ -24,6 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **A failed Vault read names why it failed (#7711).** Every `_VAULT` /
+  `vault://` transport failure reported the client's outer text, "An error
+  occurred with the request", so an untrusted server certificate, a refused
+  connection and a server that is not Vault looked identical. The diagnostic
+  now appends one fixed reason class picked from the typed cause (for example
+  `TLS server certificate not trusted; add its CA with
+  FERRUM_TLS_CA_BUNDLE_PATH`, `connection refused`, or `the server answered
+  HTTP 404 without a Vault error body`). No text from the underlying error or
+  response body is echoed, so the source reference and token stay out of it.
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example

@@ -365,7 +365,13 @@ async fn fetch_with_client(
     let secret: std::collections::HashMap<String, String> =
         vaultrs::kv2::read(client, mount, secret_path)
             .await
-            .map_err(|e| format!("Failed to read {} from Vault: {}", key, e))?;
+            .map_err(|e| {
+                format!(
+                    "Failed to read {} from Vault: {}",
+                    key,
+                    vault_failure_reason(&e)
+                )
+            })?;
 
     match json_key {
         Some(jk) => secret.get(jk).cloned().ok_or_else(|| {
@@ -390,5 +396,97 @@ async fn fetch_with_client(
                 .next()
                 .ok_or_else(|| format!("Vault secret for {} is empty", key))
         }
+    }
+}
+
+/// Operator-facing reason for a failed Vault read (issue #7711).
+///
+/// `vaultrs` reports every transport failure as the same outer text, "An
+/// error occurred with the request", and keeps the cause in its source chain.
+/// An untrusted server certificate, a refused connection and a server that is
+/// not Vault were therefore indistinguishable. This keeps that outer text and
+/// appends one **fixed** class picked from the typed cause. No text from the
+/// chain is echoed: an inner error or a non-Vault response body could carry the
+/// request URL, which embeds the source reference.
+pub(crate) fn vault_failure_reason(error: &vaultrs::error::ClientError) -> String {
+    use rustify::errors::ClientError as Rest;
+    use vaultrs::error::ClientError as Vault;
+
+    let Vault::RestClientError { source } = error else {
+        // Every other variant's text is fixed or carries only a status code.
+        return error.to_string();
+    };
+    let class: std::borrow::Cow<'static, str> = match source {
+        Rest::ServerResponseError { code, .. } => format!(
+            "the server answered HTTP {code} without a Vault error body; check that \
+             VAULT_ADDR points at Vault"
+        )
+        .into(),
+        Rest::ResponseParseError { .. } | Rest::ResponseConversionError { .. } => {
+            "the response is not a Vault API response; check that VAULT_ADDR points at Vault".into()
+        }
+        Rest::RequestError { source, .. }
+        | Rest::ResponseError { source }
+        | Rest::GenericError { source } => vault_transport_failure_class(source.chain()).into(),
+        Rest::ReqwestBuildError { source } => vault_transport_failure_class(std::iter::successors(
+            Some(source as &(dyn std::error::Error + 'static)),
+            |error| error.source(),
+        ))
+        .into(),
+        _ => "the request could not be built".into(),
+    };
+    format!("{error}: {class}")
+}
+
+/// Fixed class of a transport failure, from the first typed cause found in the
+/// chain. TLS and refused connections are checked before reqwest's coarse
+/// `is_connect`, which covers both.
+fn vault_transport_failure_class<'a>(
+    chain: impl Iterator<Item = &'a (dyn std::error::Error + 'static)>,
+) -> &'static str {
+    let mut timeout = false;
+    let mut redirect = false;
+    let mut connect = false;
+    for cause in chain {
+        // `io::Error::source()` skips the wrapped error itself, so a rustls
+        // error carried inside an `io::Error` is only reachable via `get_ref`.
+        let io = cause.downcast_ref::<std::io::Error>();
+        let tls = cause.downcast_ref::<rustls::Error>().or_else(|| {
+            io.and_then(|io| io.get_ref())
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        });
+        if let Some(tls) = tls {
+            return match tls {
+                rustls::Error::InvalidCertificate(_) => {
+                    "TLS server certificate not trusted; add its CA with \
+                     FERRUM_TLS_CA_BUNDLE_PATH"
+                }
+                _ => "TLS handshake failed",
+            };
+        }
+        if let Some(io) = io {
+            match io.kind() {
+                std::io::ErrorKind::ConnectionRefused => return "connection refused",
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted => {
+                    return "connection reset by the server";
+                }
+                std::io::ErrorKind::TimedOut => timeout = true,
+                _ => {}
+            }
+        }
+        if let Some(request) = cause.downcast_ref::<reqwest::Error>() {
+            timeout |= request.is_timeout();
+            redirect |= request.is_redirect();
+            connect |= request.is_connect();
+        }
+    }
+    if timeout {
+        "request timed out"
+    } else if redirect {
+        "a redirect was refused"
+    } else if connect {
+        "could not connect (address resolution or TCP connect failed)"
+    } else {
+        "request failed"
     }
 }
