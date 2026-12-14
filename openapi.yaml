@@ -14184,9 +14184,9 @@ components:
             May be JSON `null` when the
             selected plugin's schema permits it (for example `stdout_logging`);
             object-only plugins still reject null while enabled. An omitted
-            `config` is the empty object `{}` (the default above), never
-            `null`; plugins for which `{}` is not a valid config require the
-            field. Resource-level
+            `config` is the empty object `{}` (the default above), except for
+            plugins whose branch below requires `config` while enabled: for
+            them an omission is refused, never defaulted. Resource-level
             size and depth constraints are always validated. Plugin-specific
             construction schemas in this document apply only when `enabled` is
             true or omitted (`POST` defaults `enabled` to true), matching admin

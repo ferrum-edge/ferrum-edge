@@ -3615,35 +3615,38 @@ pub struct Consumer {
 }
 
 /// A plugin configuration resource.
+///
+/// Deserialized through [`PluginConfigWire`], which records whether `config`
+/// was present so an omitted `config` can take the documented default (see
+/// [`PluginConfig::config`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "PluginConfigWire")]
 pub struct PluginConfig {
     /// Operator metadata, independent of routing, credentials and API-spec ownership.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
-    #[serde(default)]
     pub id: String,
     pub plugin_name: String,
     /// Namespace this resource belongs to. Defaults to "ferrum".
-    #[serde(default = "default_namespace")]
     pub namespace: String,
-    /// Plugin-specific configuration. An omitted `config` is the empty object
-    /// `{}`, the documented OpenAPI default (#7745); an explicit JSON `null`
-    /// is kept as `null`, so stored rows and bodies that carry `null` load and
-    /// admit exactly as before.
-    #[serde(default = "default_plugin_config_object")]
+    /// Plugin-specific configuration.
+    ///
+    /// An omitted `config` is the empty object `{}`, the documented OpenAPI
+    /// default (#7745), except for the plugins in
+    /// [`PLUGINS_REQUIRING_EXPLICIT_CONFIG`], whose schema requires the field:
+    /// for them an omission stays `null` and is refused while enabled, exactly
+    /// as before. An explicit JSON `null` is always kept as `null`, so stored
+    /// rows and bodies that carry `null` load and admit as before.
     pub config: serde_json::Value,
     pub scope: PluginScope,
-    #[serde(default)]
     pub proxy_id: Option<String>,
-    #[serde(default = "default_true")]
     pub enabled: bool,
     /// Optional execution priority override. When set, replaces the plugin's
     /// built-in priority constant. Lower values execute first. Useful when
     /// multiple instances of the same plugin type are attached to a proxy
     /// (e.g., two `http_logging` instances for different log destinations)
     /// and you need to control their relative execution order.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub priority_override: Option<u16>,
     /// Optional declarative execution trigger for this one instance.
     ///
@@ -3657,21 +3660,154 @@ pub struct PluginConfig {
     /// See [`crate::config::plugin_trigger`] and
     /// `docs/plugin_execution_order.md` for the phase model and the
     /// fail-closed composition rules.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::util::json_object::deserialize_optional_object"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger: Option<PluginTrigger>,
     /// ID of the `ApiSpec` that created this plugin config via the spec-import admin API.
     /// `None` for hand-crafted plugin configs. Used to scope cascading DELETE when a
     /// spec is removed. NOT loaded by the gateway runtime — admin-only metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub api_spec_id: Option<String>,
-    #[serde(default = "UtcTimestamp::now")]
     pub created_at: UtcTimestamp,
-    #[serde(default = "UtcTimestamp::now")]
     pub updated_at: UtcTimestamp,
+}
+
+/// Built-in plugins whose OpenAPI `PluginConfigBase` branch declares `config`
+/// required while enabled. An omitted `config` is not defaulted to `{}` for
+/// them: several accept `{}` with a consequential meaning (an empty
+/// `request_termination` config answers every request with `503`), so an
+/// accidental omission must keep being refused rather than silently enable
+/// that default. Pinned to `openapi.yaml` by
+/// `omitted_plugin_config_is_the_documented_empty_object`.
+pub const PLUGINS_REQUIRING_EXPLICIT_CONFIG: &[&str] = &[
+    "a2a_gateway",
+    "access_control",
+    "ai_federation",
+    "ai_prompt_compressor",
+    "ai_rate_limiter",
+    "ai_request_guard",
+    "ai_response_guard",
+    "ai_semantic_firewall",
+    "ai_stream_router",
+    "ai_tool_governor",
+    "ai_transcript_audit",
+    "api_chargeback",
+    "api_chargeback_sink",
+    "body_validator",
+    "bot_detection",
+    "correlation_id",
+    "cors",
+    "fault_injection",
+    "geo_restriction",
+    "graphql",
+    "grpc_deadline",
+    "grpc_method_router",
+    "hmac_auth",
+    "http_logging",
+    "ip_restriction",
+    "jwks_auth",
+    "kafka_logging",
+    "ldap_auth",
+    "load_testing",
+    "loki_logging",
+    "mcp_gateway",
+    "mesh_route_dispatch",
+    "oauth2_introspection",
+    "oidc_relying_party",
+    "opa",
+    "openapi_validator",
+    "proxy_alerts",
+    "rate_limiting",
+    "request_mirror",
+    "request_size_limiting",
+    "request_termination",
+    "request_transformer",
+    "response_mock",
+    "response_size_limiting",
+    "response_transformer",
+    "security_headers",
+    "serverless_function",
+    "spec_expose",
+    "statsd_logging",
+    "tcp_connection_throttle",
+    "tcp_logging",
+    "transaction_log_schema",
+    "udp_logging",
+    "udp_rate_limiting",
+    "ws_logging",
+    "ws_message_size_limiting",
+];
+
+/// The wire shape of [`PluginConfig`]: identical fields and defaults, except
+/// that `config` records presence so [`From`] can apply the omitted-config
+/// default per plugin.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginConfigWire {
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    id: String,
+    plugin_name: String,
+    #[serde(default = "default_namespace")]
+    namespace: String,
+    /// `None` when the field is absent; `Some(Value::Null)` for an explicit
+    /// `null`.
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    config: Option<serde_json::Value>,
+    scope: PluginScope,
+    #[serde(default)]
+    proxy_id: Option<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    priority_override: Option<u16>,
+    #[serde(
+        default,
+        deserialize_with = "crate::util::json_object::deserialize_optional_object"
+    )]
+    trigger: Option<PluginTrigger>,
+    #[serde(default)]
+    api_spec_id: Option<String>,
+    #[serde(default = "UtcTimestamp::now")]
+    created_at: UtcTimestamp,
+    #[serde(default = "UtcTimestamp::now")]
+    updated_at: UtcTimestamp,
+}
+
+/// Deserialize a present field, keeping an explicit JSON `null` as
+/// `Some(Value::Null)` (a plain `Option<Value>` would fold it into `None`).
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+impl From<PluginConfigWire> for PluginConfig {
+    fn from(wire: PluginConfigWire) -> Self {
+        let config = wire.config.unwrap_or_else(|| {
+            if PLUGINS_REQUIRING_EXPLICIT_CONFIG.contains(&wire.plugin_name.as_str()) {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::Object(serde_json::Map::new())
+            }
+        });
+        Self {
+            labels: wire.labels,
+            id: wire.id,
+            plugin_name: wire.plugin_name,
+            namespace: wire.namespace,
+            config,
+            scope: wire.scope,
+            proxy_id: wire.proxy_id,
+            enabled: wire.enabled,
+            priority_override: wire.priority_override,
+            trigger: wire.trigger,
+            api_spec_id: wire.api_spec_id,
+            created_at: wire.created_at,
+            updated_at: wire.updated_at,
+        }
+    }
 }
 
 /// Wire format of the stored OpenAPI / Swagger spec document.
@@ -6856,12 +6992,6 @@ impl GatewayConfig {
 
 fn default_true() -> bool {
     true
-}
-
-/// The default for an omitted [`PluginConfig::config`]: an empty object, as
-/// `openapi.yaml` documents (`PluginConfigBase.properties.config.default`).
-fn default_plugin_config_object() -> serde_json::Value {
-    serde_json::Value::Object(serde_json::Map::new())
 }
 
 fn default_connect_timeout() -> u64 {

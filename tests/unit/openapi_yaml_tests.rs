@@ -7120,7 +7120,10 @@ fn plugin_config_schema_applies_plugin_specific_config() {
 /// `null`. At runtime the omitted field deserializes to `{}` (an explicit
 /// `null` is kept), and in the schema an omitted `config` is never accepted
 /// where `config: {}` is refused, so a schema-valid body without `config` is
-/// admitted exactly like the same body with `config: {}`.
+/// admitted exactly like the same body with `config: {}`. Plugins whose
+/// branch requires `config` keep refusing an omission at runtime too (an
+/// omitted `request_termination` config must not become the 503-everything
+/// `{}`), and that runtime list is exactly the schema's.
 #[test]
 fn omitted_plugin_config_is_the_documented_empty_object() {
     let spec: serde_json::Value =
@@ -7128,6 +7131,34 @@ fn omitted_plugin_config_is_the_documented_empty_object() {
     assert_eq!(
         spec["components"]["schemas"]["PluginConfigBase"]["properties"]["config"]["default"],
         json!({})
+    );
+    let schema_requires_config: BTreeSet<String> = spec
+        .pointer("/components/schemas/PluginConfigBase/allOf/0/then/allOf")
+        .and_then(serde_json::Value::as_array)
+        .expect("enabled PluginConfigBase allOf")
+        .iter()
+        .filter(|branch| {
+            branch
+                .pointer("/then/required")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|required| required.contains(&json!("config")))
+        })
+        .filter_map(|branch| {
+            branch
+                .pointer("/if/properties/plugin_name/const")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    let runtime_requires_config: BTreeSet<String> =
+        ferrum_edge::config::types::PLUGINS_REQUIRING_EXPLICIT_CONFIG
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+    assert_eq!(
+        runtime_requires_config, schema_requires_config,
+        "PLUGINS_REQUIRING_EXPLICIT_CONFIG must list exactly the plugins whose \
+         openapi.yaml branch requires `config`"
     );
 
     let custom_plugins: BTreeSet<_> = ferrum_edge::custom_plugins::custom_plugin_names()
@@ -7181,6 +7212,38 @@ fn omitted_plugin_config_is_the_documented_empty_object() {
     assert!(
         serde_json::to_value(&omitted).expect("serializes")["config"] == json!({}),
         "the stored and returned form of an omitted config is `{{}}`"
+    );
+    // A plugin whose schema requires `config` keeps the old refusal: the
+    // omission is `null`, which its constructor rejects, so an omitted
+    // `request_termination` config never becomes the 503-everything `{}`.
+    for plugin_name in ["request_termination", "correlation_id", "cors"] {
+        let omitted: ferrum_edge::config::types::PluginConfig = serde_json::from_value(json!({
+            "plugin_name": plugin_name,
+            "scope": "global",
+            "enabled": true
+        }))
+        .expect("a body without config deserializes");
+        assert!(omitted.config.is_null(), "{plugin_name}");
+        assert!(
+            ferrum_edge::plugins::validate_plugin_config(plugin_name, &omitted.config).is_err(),
+            "{plugin_name}: an omitted config must be refused"
+        );
+    }
+    // Every other field keeps its default through the wire shape, and an
+    // unknown field is still refused.
+    assert_eq!(
+        omitted.namespace,
+        ferrum_edge::config::types::default_namespace()
+    );
+    assert!(omitted.trigger.is_none() && omitted.priority_override.is_none());
+    assert!(
+        serde_json::from_value::<ferrum_edge::config::types::PluginConfig>(json!({
+            "plugin_name": "key_auth",
+            "scope": "global",
+            "confg": {}
+        }))
+        .is_err(),
+        "unknown PluginConfig fields stay refused"
     );
 
     // The plugins the issue reproduced: each refused an omitted config with
