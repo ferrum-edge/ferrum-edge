@@ -632,6 +632,19 @@ Connectivity failures return `503` with `failure_class: "connectivity"`; stored
 data that cannot be decoded returns `500` with `failure_class: "data_integrity"`,
 so persistent corruption is distinguishable from a retryable outage.
 
+Once a database poll has failed, the gateway marks the database unavailable and
+refuses every Admin API write, restore and `POST /batch` included, before the
+handler runs and until a poll succeeds again. That gate also answers `503` with
+`failure_class: "connectivity"`, so a restore attempted at any point of an
+outage carries the same class:
+
+```json
+{
+  "error": "Database is currently unavailable — admin API is temporarily read-only",
+  "failure_class": "connectivity"
+}
+```
+
 #### Restore aborted — `503`
 
 ```json
