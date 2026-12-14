@@ -1237,6 +1237,17 @@ impl OpenapiValidator {
         )
     }
 
+    /// Whether the request side already reported "no operation matched" for
+    /// this request (its `openapi_validator.request_error` holds that exact,
+    /// possibly truncated, diagnostic).
+    fn request_reported_unknown_operation(&self, ctx: &RequestContext) -> bool {
+        ctx.metadata
+            .get("openapi_validator.request_error")
+            .is_some_and(|detail| {
+                *detail == truncate_chars(UNMATCHED_OPERATION_DETAIL, self.error_truncate_chars)
+            })
+    }
+
     /// `status_override` selects a protocol-appropriate status for a violation
     /// class that is not a schema failure (currently only "no declared media
     /// type covers this representation" → 415). `None` keeps the configured
@@ -1880,7 +1891,14 @@ impl Plugin for OpenapiValidator {
             return PluginResult::Continue;
         }
         let Some(matched) = self.operation_for_context(ctx) else {
-            if self.fail_on_unknown_operation {
+            // An unmatched operation is a request-contract fact. When the
+            // request side already reported it (`block` refuses the request,
+            // so only `log_only` gets here), reporting it again would
+            // overwrite `openapi_validator.action` with
+            // `logged_response_mismatch` and blame a response that was never
+            // validated against anything (issue #7655). Record the skip
+            // instead; report it here only if the request side did not.
+            if self.fail_on_unknown_operation && !self.request_reported_unknown_operation(ctx) {
                 return self.handle_unknown_operation_violation(ctx, ValidationSide::Response);
             }
             self.mark_skip(ctx, "no_match");
