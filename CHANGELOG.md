@@ -143,8 +143,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backend_path must be a path prefix: ...`` / ``Invalid upstream fields:
   targets[N].path must be a path prefix: ...``; a `PUT` of an existing row
   that carries such a path is refused until the path is fixed, whatever else
-  it changes), `POST /batch` (`400` `Batch validation failed` with the same
-  text in `validation_errors`), `POST`/`PUT /api-specs` (`422`
+  it changes), `POST /batch` (`400` `Batch validation failed`, with
+  ``Proxy '<id>': backend_path must be a path prefix: ...`` in
+  `validation_errors`), `POST`/`PUT /api-specs` (`422`
   `Spec validation failed`); and `POST /restore` /
   `ferrum-edge validate --backup` of a backup that carries one, including in a
   stored API spec document. Rows already stored in a database or received from
@@ -154,8 +155,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `upstream_id`, `namespace` and `field`; the path value is never logged).
   Before upgrading, run the new binary's `ferrum-edge validate` against
   file-mode configs and `ferrum-edge validate -m database --backup <file>`
-  against a `GET /backup` export taken from the database, then percent-encode
-  the character (`%3F`, `%23`, `%20`) when it belongs to a path segment, or
+  against a `GET /backup` export of each namespace taken from the database,
+  then percent-encode the character (`%3F`, `%23`, `%20`) when it belongs to
+  a path segment, or
   move a query string into the request (for example with a
   `request_transformer` query rule); fix a resource created from an API spec
   with `PUT /api-specs/{id}`. See

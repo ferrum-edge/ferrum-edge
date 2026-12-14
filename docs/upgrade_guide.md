@@ -59,10 +59,12 @@ value never worked as a base path:
 - `#`: everything after it, including the forwarded path and the client's
   query string, is a fragment and is not sent. `backend_path: /base#frag`
   sends `/base`.
-- Whitespace: the HTTP/1.1 backend client percent-encodes a space (and
-  non-ASCII whitespace) and removes an ASCII tab, CR or LF (`/a<TAB>b` sends
-  `/ab/...`); the direct HTTP/2 and Unix-socket backend clients cannot parse
-  the URL and answer `502`.
+- Whitespace: the HTTP/1.1 backend client removes an ASCII tab, CR or LF
+  (`/a<TAB>b` sends `/ab/...`), trims a space at the very end of the URL (a
+  trailing space on a fully stripped request with no query), and
+  percent-encodes any other space or non-ASCII whitespace (`%20`, ...). The
+  direct HTTP/2 and Unix-socket backend clients refuse an ASCII space, tab, CR
+  or LF in the URL and answer `502`.
 
 **What changes on upgrade.**
 
@@ -80,8 +82,9 @@ value never worked as a base path:
   A `PUT` of an existing row that still carries such a path is refused even
   when it changes another field, so fix the path in the same request.
   `POST /batch` returns `400` with `"error": "Batch validation failed"` and
-  the same text, prefixed ``Proxy '<id>':`` or ``Upstream '<id>':``, in
-  `validation_errors`. `POST /api-specs` and `PUT /api-specs/{id}` return
+  the bare field error (without the `Invalid proxy fields:` /
+  `Invalid upstream fields:` prefix), prefixed ``Proxy '<id>':`` or
+  ``Upstream '<id>':``, in `validation_errors`. `POST /api-specs` and `PUT /api-specs/{id}` return
   `422` with `"error": "Spec validation failed"` and the refusal in
   `failures`.
 - `POST /restore` and `ferrum-edge validate -m database --backup <file>` (or
@@ -106,7 +109,9 @@ value never worked as a base path:
   plane) with the deployment's environment. This applies the `POST /restore`
   admission checks that do not need the target database, which include this
   one for proxies, upstream targets and stored API spec documents, with any
-  whitespace. Take the export while the database is reachable and without a
+  whitespace. `GET /backup` exports one namespace (the `X-Ferrum-Namespace`
+  header, default `ferrum`), so take and check one export per namespace in
+  use. Take each export while the database is reachable and without a
   `resources` filter: an export served from the cached config during a
   database outage has no `api_specs` section, so it cannot check stored specs.
 - Or query the database directly. These find `?`, `#` and ASCII whitespace
@@ -149,9 +154,9 @@ value never worked as a base path:
   ```
 
 **How to fix.** A base path is a path only. If the character belongs to a path
-segment, percent-encode it (`%3F`, `%23`; `%20` for a space, which is what the
-HTTP/1.1 client already sent). Remove a tab, CR or LF: the HTTP/1.1 client
-already dropped it. If you relied on a query string in the base path, add the
+segment, percent-encode it (`%3F`, `%23`; `%20` for a space inside the path,
+which is what the HTTP/1.1 client already sent). Remove a trailing space and
+any tab, CR or LF: the HTTP/1.1 client already dropped them. If you relied on a query string in the base path, add the
 parameter to the request instead (for example with a `request_transformer`
 query rule) and keep only the path in `backend_path` / `path`. Drop a
 fragment: it was never sent. Update the row with `PUT` (database/CP) or edit
