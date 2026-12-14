@@ -412,3 +412,83 @@ fn empty_gateway_class_name_is_missing_not_owned() {
     );
     assert!(!programmed(&[ferrum_class(), gateway]));
 }
+
+/// Issue #7807: a class name does not select a control plane. One control
+/// plane's snapshot holding two Ferrum-owned classes (its own `ferrum` and a
+/// second release's `other-release`) accepts both and reconciles the Gateways
+/// of both, so the docs must not present a unique `gatewayClass.name` as
+/// release isolation.
+#[test]
+fn one_control_plane_reconciles_every_ferrum_owned_class() {
+    let mut other_gateway = object(
+        "Gateway",
+        "edge-other",
+        "default",
+        json!({
+            "gatewayClassName": "other-release",
+            "listeners": [{
+                "name": "http",
+                "port": 8094,
+                "protocol": "HTTP",
+                "allowedRoutes": {"namespaces": {"from": "All"}}
+            }]
+        }),
+    );
+    other_gateway.metadata.uid = "uid-edge-other".to_string();
+    let objects = vec![
+        ferrum_class(),
+        gateway_class("other-release", FERRUM_GATEWAY_CONTROLLER_NAME),
+        http_gateway("ferrum"),
+        other_gateway,
+    ];
+    for class in [&objects[0], &objects[1]] {
+        assert_eq!(
+            GatewayClassAuthority::from_gateway_class(class),
+            GatewayClassAuthority::Owned,
+            "every class with Ferrum's controllerName is owned, whatever its name"
+        );
+    }
+    let updates = plan_gateway_api_status_updates(&objects, options(), &[]);
+    for (kind, name) in [
+        ("GatewayClass", "ferrum"),
+        ("GatewayClass", "other-release"),
+        ("Gateway", "edge"),
+        ("Gateway", "edge-other"),
+    ] {
+        assert!(
+            updates
+                .iter()
+                .any(|update| update.kind == kind && update.name == name),
+            "one control plane must plan status for {kind} {name}"
+        );
+    }
+    let translation = translate_k8s_objects(&objects, options()).expect("translation succeeds");
+    assert!(
+        translation.materialized_gateway_listeners.len() >= 2,
+        "both classes' Gateways must be programmed by the one control plane"
+    );
+
+    let normalized = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (path, text, needle) in [
+        (
+            "charts/ferrum-mesh/values.yaml",
+            include_str!("../../../charts/ferrum-mesh/values.yaml"),
+            "A unique name # only avoids that Helm ownership conflict: it does not isolate releases.",
+        ),
+        (
+            "docs/kubernetes_deployment.md",
+            include_str!("../../../docs/kubernetes_deployment.md"),
+            "A unique class name only avoids that Helm ownership conflict; it does not isolate the releases.",
+        ),
+        (
+            "docs/mesh.md",
+            include_str!("../../../docs/mesh.md"),
+            "independent releases in one cluster are separated by non-overlapping watch namespaces, not by `gatewayClass.name`",
+        ),
+    ] {
+        assert!(
+            normalized(text).contains(needle),
+            "{path} must say a GatewayClass name does not isolate releases"
+        );
+    }
+}

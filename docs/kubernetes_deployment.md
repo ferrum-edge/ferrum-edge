@@ -338,7 +338,15 @@ does not infer controller ownership from the class name spelling; disable
 independent `ferrum-mesh` release in the same cluster must set a unique
 `gatewayClass.name`; Helm ownership of the cluster-scoped object is
 intentional, and a later release must not force-import or skip-create to share
-another release's class.
+another release's class. A unique class name only avoids that Helm ownership
+conflict; it does not isolate the releases. Every Ferrum control plane accepts
+every `GatewayClass` whose `controllerName` is `ferrum.io/gateway-controller`,
+whatever its name, and programs the Gateways of any such class in the
+namespaces it watches. Separate releases by giving their control planes
+non-overlapping watch namespaces (`FERRUM_CP_NAMESPACES`, or
+`FERRUM_K8S_WATCH_NAMESPACES` when set); running two Gateway API control planes
+over the same namespace is unsupported, because both would program and
+status-write the same Gateways and routes.
 
 The control plane is held to the CP gRPC transport check at render time: a
 non-loopback, non-zero `FERRUM_CP_GRPC_LISTEN_ADDR` (default
