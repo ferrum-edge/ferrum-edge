@@ -43,6 +43,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **The egress-scope diagnostics apply Sidecar identity narrowing (#7841).**
+  With Sidecar enforcement and `FERRUM_MESH_SIDECAR_IDENTITY_NARROWING` on,
+  `GET /mesh/egress-scope` listed, and `POST /mesh/egress-scope/test` admitted,
+  the workload address of a service outside the Sidecar's egress scope, which
+  the live `REGISTRY_ONLY` registry refuses. The snapshot now keeps only the
+  workloads of admitted services, as the slice does, and the dry-run preview
+  shows the narrowing enforcement would apply.
+
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
   `soap_ws_security` and the rate-limit plugins share one Redis config parser,
