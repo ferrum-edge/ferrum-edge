@@ -472,9 +472,6 @@ pub const BUILTIN_SAFE_METADATA_KEYS: &[&str] = &[
     "mesh_route_dispatch.rule_index",
     "mesh_route_dispatch.rule_name",
     "mirror_error",
-    // `request_mirror` summary: the stable plugin-config id and byte counts.
-    "mirror_plugin_id",
-    "mirror_response_advertised_size_bytes",
     "namespace",
     "opa.decision",
     "opa.reason",
@@ -512,7 +509,6 @@ pub const BUILTIN_SAFE_METADATA_KEYS: &[&str] = &[
     // `non_json_content_type`, …); never request content.
     "request_transformer.body_skipped",
     "request_transformer.rule_skipped",
-    "response_size_bytes",
     "response_status_code",
     "route_request_timeout",
     "server_address",
@@ -719,11 +715,27 @@ pub fn parse_safe_metadata_keys(resolved: Option<String>) -> ParsedSafeMetadataK
     parsed
 }
 
+/// Value-free names reviewed for logging that are NOT reserved against
+/// operator-chosen metadata names. `request_mirror` writes them only into its
+/// own shadow transaction summaries (`mirror: true`), never into the primary
+/// request's metadata other plugins read, and before they were reviewed an
+/// operator config (for example a `workload_metrics` custom tag) could already
+/// use these names, so [`is_gateway_published_metadata_name`] keeps accepting
+/// them (issue #7654). Sorted for binary search.
+pub const BUILTIN_LOG_ONLY_SAFE_METADATA_KEYS: &[&str] = &[
+    "mirror_plugin_id",
+    "mirror_response_advertised_size_bytes",
+    "response_size_bytes",
+];
+
 /// Whether `key` is a reviewed built-in metadata name: an exact built-in key
 /// or a member of a fixed-grammar per-instance family. Payload keys never are.
 pub fn is_builtin_safe_metadata_name(key: &str) -> bool {
     !is_payload_metadata_key(key)
         && (BUILTIN_SAFE_METADATA_KEYS.binary_search(&key).is_ok()
+            || BUILTIN_LOG_ONLY_SAFE_METADATA_KEYS
+                .binary_search(&key)
+                .is_ok()
             || is_builtin_metadata_key_family(key))
 }
 

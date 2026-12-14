@@ -1042,6 +1042,25 @@ fn documented_plugin_log_fields_are_reviewed_builtin_names() {
         );
     }
 
+    // The request_mirror summary names are logged but not reserved: a
+    // `workload_metrics` custom tag named like one stays valid.
+    use ferrum_edge::plugins::utils::metadata_redaction::{
+        BUILTIN_LOG_ONLY_SAFE_METADATA_KEYS, is_gateway_published_metadata_name,
+    };
+    for pair in BUILTIN_LOG_ONLY_SAFE_METADATA_KEYS.windows(2) {
+        assert!(pair[0] < pair[1], "{pair:?} must be sorted and unique");
+    }
+    for key in BUILTIN_LOG_ONLY_SAFE_METADATA_KEYS {
+        assert!(!is_gateway_published_metadata_name(key), "{key}");
+        assert!(
+            ferrum_edge::plugins::mesh::workload_metrics::WorkloadMetrics::new(
+                &serde_json::json!({ "custom_tags": { *key: "operator-value" } })
+            )
+            .is_ok(),
+            "a workload_metrics custom tag named {key} must stay valid"
+        );
+    }
+
     // ai_token_metrics keys under a non-default `metadata_prefix` are not
     // built-in names; they need an operator allowlist entry, as documented.
     for key in ["llm_model", "llm_total_tokens", "llm_provider"] {
