@@ -279,3 +279,46 @@ async fn interim_responses_do_not_extend_the_header_wait() {
         "the header wait must end in a read timeout: {error}"
     );
 }
+
+/// A backend that sends a burst of interim heads with no final response is
+/// failed after a bounded number of them, rather than holding the request
+/// (or a worker, when the frames are already buffered) in the header wait.
+#[tokio::test]
+async fn an_unbounded_run_of_interim_responses_fails_the_request() {
+    let mut script = vec![H3Step::AcceptStream];
+    script.extend((0..40).map(|_| interim("102")));
+    script.push(final_ok());
+    let (_backend, port, tls) = backend("h3-interim-burst", script).await;
+    // A read timeout long enough that only the interim-response cap can end
+    // the wait inside the test's own bound.
+    let proxy = proxy(port, 30_000);
+    let pool = pool();
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        h3_pool_buffered_request_for_test(
+            &pool,
+            &proxy,
+            None,
+            "GET",
+            &format!("https://127.0.0.1:{port}/interim"),
+            &host_header(port),
+            bytes::Bytes::new(),
+            std::future::ready(Ok(tls)),
+        ),
+    )
+    .await
+    .expect("a burst of interim responses must end the request promptly");
+    let error = match result {
+        Ok(response) => panic!(
+            "40 interim responses exceed the cap; got status {}",
+            response.status
+        ),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("interim (1xx) responses"),
+        "the request must fail on the interim-response cap: {error}"
+    );
+    assert!(error.request_on_wire());
+}
