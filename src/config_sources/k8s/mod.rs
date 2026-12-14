@@ -1465,8 +1465,16 @@ impl K8sAccumulator {
         service: &str,
         service_port: u16,
         weight: u32,
+        pin_cluster_ip_endpoints: bool,
     ) -> Vec<RouteBackend> {
-        core::endpoint_route_backends_for_service(self, namespace, service, service_port, weight)
+        core::endpoint_route_backends_for_service(
+            self,
+            namespace,
+            service,
+            service_port,
+            weight,
+            pin_cluster_ip_endpoints,
+        )
     }
 
     pub(crate) fn service_dns_fallback_dial_port(

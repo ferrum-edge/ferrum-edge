@@ -867,6 +867,45 @@ fn parse_gateway_api_duration_secs(
     Ok(secs)
 }
 
+/// Whether a route rule will resolve session persistence, decided before its
+/// backends are materialized: a rule-level `sessionPersistence`, or a
+/// Service-targeted `BackendLBPolicy` / `XBackendTrafficPolicy` session on any
+/// core Service the rule references (the same lookup
+/// [`resolve_rule_session_persistence`] applies to the whole rule). Such a rule
+/// expands selector-backed ClusterIP Services onto their Pod endpoints, so the
+/// session binds a Pod rather than the Service VIP (issues #7835, #7846).
+fn rule_requests_session_persistence(
+    object: &K8sObject,
+    rule: &Value,
+    acc: &K8sAccumulator,
+) -> bool {
+    if rule.get("sessionPersistence").is_some() {
+        return true;
+    }
+    if acc.gateway_api_backend_session_policies.is_empty() {
+        return false;
+    }
+    rule.get("backendRefs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|backend_ref| {
+            matches!(string_field(backend_ref, "group"), None | Some(""))
+                && matches!(string_field(backend_ref, "kind"), None | Some("Service"))
+        })
+        .filter_map(|backend_ref| {
+            let name = string_field(backend_ref, "name")?;
+            let namespace =
+                string_field(backend_ref, "namespace").unwrap_or(&object.metadata.namespace);
+            Some((namespace.to_string(), name.to_string()))
+        })
+        .any(|key| {
+            acc.gateway_api_backend_session_policies
+                .get(&key)
+                .is_some_and(|policy| policy.session.is_some())
+        })
+}
+
 fn resolve_rule_session_persistence(
     object: &K8sObject,
     rule: &Value,
@@ -8711,6 +8750,7 @@ fn route_backends(
     let mut invalid_weight = 0u32;
     let mut valid_weight = 0u32;
     let mut skipped_zero = 0usize;
+    let pin_session_endpoints = rule_requests_session_persistence(object, rule, acc);
     for backend_ref in rule
         .get("backendRefs")
         .and_then(Value::as_array)
@@ -8784,7 +8824,28 @@ fn route_backends(
             backend_name,
             backend_port,
             weight,
+            pin_session_endpoints,
         );
+        if pin_session_endpoints
+            && backend_kind == super::backend_ref::BackendKind::Service
+            && endpoint_backends
+                .iter()
+                .any(|backend| backend.host.parse::<std::net::IpAddr>().is_err())
+        {
+            // No attributed ready Pod endpoint to bind: the rule still serves
+            // through the Service DNS name, but kube-proxy picks a Pod per
+            // connection, so the session cookie cannot pin one.
+            acc.push_warning_once(format!(
+                "{} {:?}/{:?} sessionPersistence cannot pin a Pod of backendRef Service \
+                 {:?}/{:?}: no ready EndpointSlice endpoint attributed to a Pod of its \
+                 namespace is known, so it is dialed through the Service DNS name",
+                object.kind,
+                object.metadata.namespace,
+                object.metadata.name,
+                backend_namespace,
+                backend_name
+            ));
+        }
         // Match historical Service semantics: only multi-address EndpointSlice
         // expansion triggers weight redistribution across targets.
         let expanded_endpoints = endpoint_backends.len() > 1;

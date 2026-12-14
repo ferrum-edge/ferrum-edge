@@ -1256,12 +1256,24 @@ fn secret_data_decodes_to_bytes<T>(
     predicate(&bytes)
 }
 
+/// Ready EndpointSlice backends for a Gateway API Service backendRef.
+///
+/// Selector-less and headless Services always expand. A selector-backed
+/// ClusterIP Service is normally dialed through its Service DNS name so
+/// kube-proxy picks the Pod; it expands onto its Pods only when
+/// `pin_cluster_ip_endpoints` is set, which the caller does for a rule that
+/// carries session persistence (issues #7835, #7846): a binding to the Service
+/// VIP pins nothing, because kube-proxy chooses a Pod per connection. That
+/// expansion additionally requires the Service's namespace to be inside the
+/// Pod watch scope and the EndpointSlice guard to hold no finding for the
+/// Service, so every dialed address is an attributed Pod of its namespace.
 pub(super) fn endpoint_route_backends_for_service(
     acc: &K8sAccumulator,
     namespace: &str,
     service_name: &str,
     service_port: u16,
     weight: u32,
+    pin_cluster_ip_endpoints: bool,
 ) -> Vec<RouteBackend> {
     if !acc.options.pod_discovery_enabled {
         return Vec::new();
@@ -1273,7 +1285,14 @@ pub(super) fn endpoint_route_backends_for_service(
     let Some(service) = acc.core.services.get(&service_key) else {
         return Vec::new();
     };
-    if service.has_selector && !service.cluster_ips.is_empty() {
+    if service.has_selector
+        && !service.cluster_ips.is_empty()
+        && !(pin_cluster_ip_endpoints
+            && acc.options.includes_pod_namespace(namespace)
+            && acc
+                .endpoint_slice_guard()
+                .admits_every_route(namespace, service_name))
+    {
         return Vec::new();
     }
 
