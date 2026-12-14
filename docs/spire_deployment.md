@@ -179,6 +179,8 @@ global:
     trustDomain: us-east-1.prod.example.com   # match what Ferrum will use
     recommendations:
       enabled: true                            # turn on production defaults
+    namespaces:
+      create: true                             # creates spire-server and spire-system
 
 spire-server:
   caKeyType: ec-p256
@@ -216,14 +218,30 @@ change `spiffe-csi-driver.agentSocketPath` with it, or CSI-mounted workloads
 defaults to `false`), so every `ClusterSPIFFEID` below sets
 `className: ferrum-spire`.
 
+With `recommendations.enabled` the chart places the SPIRE Server (StatefulSet
+`spire-server`, pod `spire-server-0`) in the `spire-server` namespace and the
+Agent and CSI driver in `spire-system`. It does not create those namespaces
+unless `global.spire.namespaces.create` is `true`, and then it owns them, so
+install the releases into a separate management namespace rather than into
+`spire-server` itself:
+
 ```bash
 helm upgrade --install spire-crds spire-crds \
   --repo https://spiffe.github.io/helm-charts-hardened/ --version 0.6.1 \
-  -n spire-server --create-namespace
+  -n spire-mgmt --create-namespace
 helm upgrade --install spire spire \
   --repo https://spiffe.github.io/helm-charts-hardened/ --version 0.31.1 \
-  -n spire-server -f values.yaml
+  -n spire-mgmt -f values.yaml
 ```
+
+The chart also installs its own default `ClusterSPIFFEID`
+(`controllerManager.identities.clusterSPIFFEIDs.default`, `fallback: true`).
+It issues the same `spiffe://<trust-domain>/ns/<namespace>/sa/<serviceaccount>`
+ID to every pod outside the SPIRE namespaces that no other `ClusterSPIFFEID`
+matches, with the server's default TTL and no federation. The Ferrum entries
+below take precedence for the pods they select. To issue SVIDs only to the
+workloads you register explicitly, set
+`spire-server.controllerManager.identities.clusterSPIFFEIDs.default.enabled: false`.
 
 Pin the chart version. CRDs in the controller-manager change between minor
 releases; mixing chart versions across clusters in a federation is the easiest
@@ -272,12 +290,16 @@ spec:
 `ClusterSPIFFEID` CRD (`spire-crds` 0.6.1). There is no `x509SVIDTTL` field on
 `ClusterSPIFFEID` (that name belongs to `ClusterStaticEntry`), and the API
 server rejects it as an unknown field. Without a matching `className` the
-controller manager ignores the entry and the pods never receive an SVID.
+controller manager ignores the entry. With the chart's default fallback entry
+enabled the pods then still receive the same SPIFFE ID, but from the fallback,
+without this entry's `ttl` or `federatesWith`; with the fallback disabled they
+receive no SVID. Check which entry issued an SVID with `spire-server entry show`
+before relying on these settings.
 
 For one-off gateways (no controller-manager), the equivalent CLI is:
 
 ```bash
-kubectl exec -n spire-system spire-server-0 -- \
+kubectl exec -n spire-server spire-server-0 -- \
   spire-server entry create \
     -spiffeID    spiffe://us-east-1.prod.example.com/ns/gateway/sa/ferrum-edge \
     -parentID    spiffe://us-east-1.prod.example.com/spire/agent/k8s_psat/prod-us-east-1/<agent-node-uuid> \
@@ -307,7 +329,7 @@ spec:
     matchExpressions:
       - key: kubernetes.io/metadata.name
         operator: NotIn
-        values: [kube-system, kube-public, kube-node-lease, spire-system]
+        values: [kube-system, kube-public, kube-node-lease, spire-system, spire-server, spire-mgmt]
   workloadSelectorTemplates:
     - "k8s:ns:{{ .PodMeta.Namespace }}"
     - "k8s:sa:{{ .PodSpec.ServiceAccountName }}"
@@ -338,7 +360,7 @@ target pod:
 
 ```bash
 # 1. The registration entry exists (runs in the SPIRE Server image, which ships its CLI)
-kubectl exec -n spire-system spire-server-0 -- \
+kubectl exec -n spire-server spire-server-0 -- \
   spire-server entry show -spiffeID spiffe://us-east-1.prod.example.com/ns/gateway/sa/ferrum-edge
 
 # 2. The target mesh pod received its SVID. Ferrum's admin listener binds
@@ -731,7 +753,7 @@ described above aborts startup before mesh listeners bind.
 
 **Recovery**:
 
-1. Check the agent pod on the same node — `kubectl get pod -n spire-system -l app=spire-agent --field-selector spec.nodeName=<node>`.
+1. Check the agent pod on the same node — `kubectl get pod -n spire-system -l app.kubernetes.io/name=agent --field-selector spec.nodeName=<node>`.
 2. Check the socket mount of the Ferrum pod. The default and `-ebpf` images are distroless and have no `ls`, so inspect it from Kubernetes: `kubectl describe pod <ferrum-pod>` shows volume/CSI mount events and errors, and `kubectl get pod <ferrum-pod> -o jsonpath='{.spec.volumes}'` shows the `spire-agent-socket` source. A missing socket file surfaces in Ferrum's own logs as `failed to connect to Workload API agent`.
 3. Verify the registration entry is still present — `spire-server entry show -spiffeID <ferrum-spiffe-id>`. If a recent SPIRE Server failover dropped the entry, recreate via your controller-manager `ClusterSPIFFEID` or CLI.
 4. Watch `ferrum_mesh_ca_health` flip back to `1` once the stream re-establishes.
