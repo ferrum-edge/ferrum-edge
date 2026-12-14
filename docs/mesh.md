@@ -2017,12 +2017,14 @@ vocabulary — see the two tables below. Every matched delegation is counted
 `unexecutable` for an L4 session), so a fail-closed denial is never invisible.
 One refusal comes before that point and is not counted here: a body over the
 generation's shared pre-`authorize` ceiling (the largest `maxRequestBytes`; with
-one provider, any body over its cap) is refused by the proxy's body buffer with
-the generic `413` `{"error":"Request body exceeds maximum size"}` while it is
-read, before `mesh_authz` runs, so no delegation has matched yet. It is in no
-`ferrum_mesh_ext_authz_checks_total` series; it shows as a `413` whose
-transaction record carries `rejection_phase =
-"request_body_refused_before_authorize"` (see **Request body** above).
+one provider, any body over its cap) is refused by the proxy's body buffer while
+it is read, before `mesh_authz` runs, so no delegation has matched yet. It is in
+no `ferrum_mesh_ext_authz_checks_total` series. The client gets the generic
+request-body refusal: `413` `{"error":"Request body exceeds maximum size"}`, or
+for gRPC an HTTP `200` with `grpc-status: 8` (`RESOURCE_EXHAUSTED`). On HTTP/1.1
+and HTTP/2 the transaction record carries `rejection_phase =
+"request_body_refused_before_authorize"`; on HTTP/3 only the request-status
+counters record it (see **Request body** above).
 No request body, credential header value, provider secret, or resolved provider
 URL is ever logged.
 
