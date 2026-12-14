@@ -1889,11 +1889,15 @@ pub fn merge_k8s_translation(
 /// waypoint binding or policy whose own namespace differs from the namespace
 /// of the services it governs.
 ///
-/// Mesh-global blocks (`trust_bundles`, `multi_cluster`,
-/// `outbound_traffic_policy`, `extension_configs`) ride the base untouched:
-/// the Kubernetes translator does not produce them, so it does not own them.
-/// `istio_root_namespace` is adopted from the translation only when the
-/// translation actually carries a mesh block.
+/// Mesh-global blocks (`trust_bundles`, `multi_cluster`, `extension_configs`)
+/// ride the base untouched: the Kubernetes translator does not produce them,
+/// so it does not own them. The one exception is `outbound_traffic_policy`,
+/// which the translator reads from the root-namespace `istio` ConfigMap
+/// (`meshConfig.outboundTrafficPolicy.mode`, issue #7808): while the
+/// translation declares a mode it overrides the base value, and once the
+/// ConfigMap stops declaring one the recomposition from the retained base
+/// restores the base value. `istio_root_namespace` is adopted from the
+/// translation only when the translation actually carries a mesh block.
 fn merge_k8s_mesh_overlay(merged: &mut GatewayConfig, k8s_config: &GatewayConfig) {
     if !k8s_config.k8s_mesh_overlay.is_authoritative() {
         // No Kubernetes mesh authority: this source may not withdraw anything.
@@ -1916,6 +1920,9 @@ fn merge_k8s_mesh_overlay(merged: &mut GatewayConfig, k8s_config: &GatewayConfig
     if let Some(k8s_mesh) = k8s_config.mesh.as_deref() {
         composed.istio_root_namespace = k8s_mesh.istio_root_namespace.clone();
         composed.overlay_objects_from(k8s_mesh);
+        if let Some(policy) = k8s_mesh.outbound_traffic_policy {
+            composed.outbound_traffic_policy = Some(policy);
+        }
     }
 
     merged.mesh = if composed.is_empty_overlay() {

@@ -7445,8 +7445,9 @@ impl MeshConfig {
     ///
     /// Mesh-global blocks (`trust_bundles`, `multi_cluster`,
     /// `outbound_traffic_policy`, `extension_configs`, `istio_root_namespace`)
-    /// are NOT namespaced objects and are never layered here — the Kubernetes
-    /// translator does not produce them, so it cannot own them.
+    /// are NOT namespaced objects and are never layered here. The Kubernetes
+    /// merge handles the two it translates (`istio_root_namespace`, and
+    /// `outbound_traffic_policy` from the root `istio` ConfigMap) itself.
     ///
     /// Ordering inside each collection is base-then-overlay, so a source that
     /// emits its objects deterministically keeps that order in the composed

@@ -643,6 +643,131 @@ fn mesh_global_blocks_owned_by_another_source_survive_the_overlay_lifecycle() {
     assert!(mesh_of(&withdrawn).service_entries.is_empty());
 }
 
+/// The root-namespace `istio` ConfigMap carrying `meshConfig` (issue #7808).
+fn istio_mesh_config_map(mesh: &str) -> K8sObject {
+    object(
+        "v1",
+        "ConfigMap",
+        "istio-system",
+        "istio",
+        json!({ "data": { "mesh": mesh } }),
+    )
+}
+
+fn translated_outbound_policy(mesh: &str) -> (Option<OutboundTrafficPolicy>, Vec<String>) {
+    let translation =
+        translate_k8s_objects(&[istio_mesh_config_map(mesh)], authoritative_options())
+            .expect("translation succeeds");
+    let policy = translation
+        .config
+        .mesh
+        .as_deref()
+        .and_then(|mesh| mesh.outbound_traffic_policy);
+    (policy, translation.warnings)
+}
+
+#[test]
+fn mesh_config_outbound_traffic_policy_is_translated_from_the_istio_config_map() {
+    let (policy, warnings) =
+        translated_outbound_policy("outboundTrafficPolicy: {mode: REGISTRY_ONLY}");
+    assert_eq!(policy, Some(OutboundTrafficPolicy::RegistryOnly));
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+    let (policy, warnings) =
+        translated_outbound_policy("outboundTrafficPolicy:\n  mode: ALLOW_ANY\n");
+    assert_eq!(policy, Some(OutboundTrafficPolicy::AllowAny));
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+    // No declared mode leaves the mesh-wide tier to other sources.
+    for mesh in [
+        "defaultProviders: {}",
+        "outboundTrafficPolicy: {}",
+        "outboundTrafficPolicy: {mode: null}",
+        "outboundTrafficPolicy: null",
+    ] {
+        let (policy, warnings) = translated_outbound_policy(mesh);
+        assert_eq!(policy, None, "{mesh}");
+        assert!(
+            warnings.is_empty(),
+            "{mesh}: unexpected warnings: {warnings:?}"
+        );
+    }
+
+    // Unrepresentable present blocks fail closed with a warning.
+    for mesh in [
+        "outboundTrafficPolicy: {mode: ALOW_ANY}",
+        "outboundTrafficPolicy: {mode: 1}",
+        "outboundTrafficPolicy: REGISTRY_ONLY",
+        "outboundTrafficPolicy: {mode: ALLOW_ANY, egressProxy: {host: egress.example}}",
+    ] {
+        let (policy, warnings) = translated_outbound_policy(mesh);
+        assert_eq!(policy, Some(OutboundTrafficPolicy::RegistryOnly), "{mesh}");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("meshConfig.outboundTrafficPolicy")),
+            "{mesh}: expected a fail-closed warning, got {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn mesh_config_outbound_traffic_policy_reaches_the_composed_mesh_and_is_withdrawn() {
+    let managed = managed(&["default"]);
+    let registry_only = authoritative_translation(&[istio_mesh_config_map(
+        "outboundTrafficPolicy: {mode: REGISTRY_ONLY}",
+    )]);
+
+    // A CP with no other mesh source: the ConfigMap's mode is published.
+    let published = merge_k8s_translation(&GatewayConfig::default(), &registry_only, &managed);
+    assert_eq!(
+        mesh_of(&published).outbound_traffic_policy,
+        Some(OutboundTrafficPolicy::RegistryOnly),
+        "meshConfig.outboundTrafficPolicy must reach the published mesh"
+    );
+
+    // Deleting the ConfigMap (or its mode) withdraws the Kubernetes value.
+    let withdrawn = merge_k8s_translation(&published, &authoritative_empty_translation(), &managed);
+    assert!(
+        withdrawn
+            .mesh
+            .as_deref()
+            .is_none_or(|mesh| mesh.outbound_traffic_policy.is_none()),
+        "a withdrawn ConfigMap must not leave its policy behind"
+    );
+
+    // Layered on a base that sets the policy, the ConfigMap's explicit mode
+    // wins while it is declared, and the base value comes back afterwards.
+    let base = other_source_config(MeshConfig {
+        outbound_traffic_policy: Some(OutboundTrafficPolicy::RegistryOnly),
+        ..MeshConfig::default()
+    });
+    let allow_any = authoritative_translation(&[istio_mesh_config_map(
+        "outboundTrafficPolicy: {mode: ALLOW_ANY}",
+    )]);
+    let overridden = merge_k8s_translation(&base, &allow_any, &managed);
+    assert_eq!(
+        mesh_of(&overridden).outbound_traffic_policy,
+        Some(OutboundTrafficPolicy::AllowAny)
+    );
+    let restored = merge_k8s_translation(&overridden, &authoritative_empty_translation(), &managed);
+    assert_eq!(
+        mesh_of(&restored).outbound_traffic_policy,
+        Some(OutboundTrafficPolicy::RegistryOnly)
+    );
+
+    // A ConfigMap with no declared mode leaves the base value alone.
+    let no_mode = authoritative_translation(&[
+        istio_mesh_config_map("defaultProviders: {}"),
+        service_entry("default", "api", "api.example.com"),
+    ]);
+    let kept = merge_k8s_translation(&base, &no_mode, &managed);
+    assert_eq!(
+        mesh_of(&kept).outbound_traffic_policy,
+        Some(OutboundTrafficPolicy::RegistryOnly)
+    );
+}
+
 // ── Watch-scope shrink ────────────────────────────────────────────────────
 
 #[test]
