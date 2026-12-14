@@ -17,6 +17,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
+  cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
+  client, whose trust store holds only the platform roots (or the operator's
+  `FERRUM_TLS_CA_BUNDLE_PATH`), so on a standard cluster such as kind every
+  poll failed TLS verification with `error sending request for url` and an
+  upstream with `targets: []` never acquired endpoints. Discovery now verifies
+  the API server against the mounted service-account CA
+  (`/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`, re-read each poll)
+  (plus `FERRUM_TLS_CA_BUNDLE_PATH` when configured) on one dedicated client
+  shared by all Kubernetes upstreams that keeps the shared DNS resolver /
+  egress screen and gateway CRLs; the shared outbound client is unchanged. When the file is
+  absent the previous trust store is used. Poll failures now log the transport
+  cause chain without the request URL.
 - **`api_chargeback_sink` charge rows land in ClickHouse 26.8 and later
   (#7643).** `received_at` was serialized as a bare epoch-nanosecond JSON
   integer. ClickHouse 26.8 changed `input_format_read_datetime_number_as_raw_value`
