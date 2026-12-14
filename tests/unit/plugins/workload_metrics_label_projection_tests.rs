@@ -800,3 +800,21 @@ async fn an_unpinned_dispatch_target_keeps_the_route_destination() {
     assert_eq!(&*key.destination_workload, "orders");
     assert_eq!(&*key.destination_app, "orders");
 }
+
+/// A gateway-relayed target (source-side external UDP egress) pins the
+/// EgressGateway's identity, not the destination's, and carries no
+/// `mesh.trust_domain`: it names no destination workload, so the route
+/// destination stays instead of reporting the gateway for every external
+/// service.
+#[tokio::test]
+async fn a_gateway_relayed_target_keeps_the_route_destination() {
+    let plugins = chain(&configs()[1]);
+    let mut ctx = context(Shape::OutboundLocal, false);
+    stamp(&plugins, &mut ctx).await;
+    let mut tags = mesh_target_tags();
+    tags.remove("mesh.trust_domain");
+    ferrum_edge::_test_support::annotate_gateway_mesh_dispatch_for_test(&mut ctx, tags);
+    let key = mesh_request_key(&summary_for(&ctx)).expect("mesh key");
+    assert_eq!(&*key.destination_workload, "orders");
+    assert_eq!(&*key.destination_app, "orders");
+}

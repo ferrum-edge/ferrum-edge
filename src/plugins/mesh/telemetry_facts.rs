@@ -361,12 +361,17 @@ pub(crate) fn first_nonempty_label<'a, MS: BuildHasher>(
 /// target pins, resolved from the workload labels the target carries as tags
 /// with the same precedence the destination uses for itself: the label lists
 /// above, then the service account of the pinned `mesh.spiffe_id`, then
-/// `unknown`. `None` when the target pins no destination workload (no
-/// `mesh.spiffe_id` tag), so the route-derived labels stay (issue #7768).
+/// `unknown`. `None` when the target pins no destination workload, so the
+/// route-derived labels stay (issue #7768). A pinned identity names the
+/// destination workload only on a target built from a slice workload, whose
+/// shared tag core stamps `mesh.trust_domain` beside it. A gateway-relayed
+/// target (source-side external UDP egress) pins the EgressGateway, not the
+/// destination, and carries no `mesh.trust_domain`.
 pub(crate) fn pinned_destination_workload_labels<MS: BuildHasher>(
     tags: &HashMap<String, String, MS>,
 ) -> Option<(Cow<'_, str>, Cow<'_, str>)> {
     let principal = tags.get(crate::proxy::hbone_pool::MESH_SPIFFE_ID_TAG)?;
+    tags.get("mesh.trust_domain")?;
     let workload = match first_nonempty_label(tags, &WORKLOAD_NAME_LABELS) {
         Some(label) => Cow::Borrowed(label),
         // Labelless workloads only: the tag was stamped from a parsed
