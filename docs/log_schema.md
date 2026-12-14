@@ -709,7 +709,7 @@ suggestion where applicable):
    `rename` and `static_fields` maps remain intentionally open.
 2. Unknown field names in `omit`, `rename`, and `order`.
 3. Renaming and omitting the same field.
-4. Duplicate output keys (e.g. renaming two fields onto the same target).
+4. Duplicate output keys (e.g. renaming two fields onto the same target). The error names both colliding entries, for example `duplicate output key "x" produced by native field "proxy_id" (renamed) and native field "proxy_name" (renamed)`; a `static_fields` or `derived_fields` entry is named by its key.
 5. `order` referencing unknown output keys.
 6. `order` without `"*"` missing some fields.
 7. `order` containing more than one `"*"`.
