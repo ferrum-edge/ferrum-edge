@@ -792,20 +792,19 @@ async fn hbone_connect_without_authenticated_peer_is_rejected() {
 async fn hbone_connect_with_body_auth_plugin_is_rejected() {
     const HMAC_SECRET: &str = "mesh-hbone-secret-at-least-32-bytes";
 
+    // An authenticated mesh peer: a peerless CONNECT is refused before any
+    // plugin runs (issue #7756), so only a verified peer reaches `hmac_auth`.
+    let certs = generate_hbone_mtls_certs("spiffe://cluster.local/ns/default/sa/client");
     let (backend_addr, backend_handle) = start_echo_backend().await;
     let state = create_mesh_proxy_state_with_config(
         create_mesh_proxy(backend_addr.port()),
         vec![create_hmac_consumer(HMAC_SECRET)],
         vec![hmac_auth_plugin_config()],
     );
-    let (gateway_addr, shutdown_tx) = start_gateway(state).await;
+    let (gateway_addr, shutdown_tx) = start_gateway_mtls(state, hbone_server_config(&certs)).await;
 
-    let stream = tokio::net::TcpStream::connect(gateway_addr)
-        .await
-        .expect("connect gateway");
-    let _ = stream.set_nodelay(true);
-    let (mut sender, conn) = h2::client::handshake(stream).await.expect("h2 handshake");
-    let conn_task = tokio::spawn(conn);
+    let (mut sender, conn_task) =
+        connect_hbone_h2_mtls(gateway_addr, hbone_client_config(&certs)).await;
 
     let method = "CONNECT";
     let path = "/";
@@ -1351,7 +1350,18 @@ pub(super) fn create_egress_udp_gateway_state(mesh: MeshConfig) -> ProxyState {
 /// [`create_egress_udp_gateway_state`] with an optional mesh block: `None` is
 /// a terminator that has not applied its first mesh slice yet.
 fn create_inbound_relay_gateway_state(mesh: Option<MeshConfig>) -> ProxyState {
+    create_inbound_relay_gateway_state_with_plugins(mesh, Vec::new())
+}
+
+/// [`create_inbound_relay_gateway_state`] with extra plugin rows next to the
+/// global `spiffe_identity`.
+fn create_inbound_relay_gateway_state_with_plugins(
+    mesh: Option<MeshConfig>,
+    extra_plugins: Vec<PluginConfig>,
+) -> ProxyState {
     let spiffe_plugin = spiffe_identity_global_plugin_config();
+    let mut plugin_configs = vec![spiffe_plugin];
+    plugin_configs.extend(extra_plugins);
     let config = GatewayConfig {
         quarantined_plugin_configs: Vec::new(),
         quarantined_jwt_shared_secrets: Default::default(),
@@ -1361,7 +1371,7 @@ fn create_inbound_relay_gateway_state(mesh: Option<MeshConfig>) -> ProxyState {
         // a route miss so it always takes the guarded relay-synthesis path.
         proxies: vec![create_mesh_proxy(1)],
         consumers: vec![],
-        plugin_configs: vec![spiffe_plugin],
+        plugin_configs,
         upstreams: vec![],
         loaded_at: UtcTimestamp::now(),
         known_namespaces: Vec::new(),
@@ -1925,10 +1935,11 @@ async fn peerless_connect_refused_at_synthesis_gets_unauthenticated_peer_termina
     assert_eq!(hits, Some(0), "a refused CONNECT must dial nothing");
 }
 
-/// A proxy-scoped `mesh_authz` instance carrying one mesh-wide ALLOW policy
-/// that admits only `spiffe://cluster.local/ns/default/sa/someone-else`, so
-/// every other request on the route is an implicit deny (issue #7756).
-fn allow_someone_else_mesh_authz_config(proxy_id: &str) -> PluginConfig {
+/// A `mesh_authz` instance (scoped to `proxy_id`, or global for `None`)
+/// carrying one mesh-wide ALLOW policy that admits only
+/// `spiffe://cluster.local/ns/default/sa/someone-else`, so every other request
+/// it sees is an implicit deny (issue #7756).
+fn allow_someone_else_mesh_authz_config(proxy_id: Option<&str>) -> PluginConfig {
     PluginConfig {
         labels: Default::default(),
         id: "mesh-authz-allow-someone-else".to_string(),
@@ -1947,8 +1958,12 @@ fn allow_someone_else_mesh_authz_config(proxy_id: &str) -> PluginConfig {
                 }],
             }],
         }),
-        scope: PluginScope::Proxy,
-        proxy_id: Some(proxy_id.to_string()),
+        scope: if proxy_id.is_some() {
+            PluginScope::Proxy
+        } else {
+            PluginScope::Global
+        },
+        proxy_id: proxy_id.map(str::to_string),
         enabled: true,
         priority_override: None,
         trigger: None,
@@ -1986,7 +2001,7 @@ async fn peerless_connect_under_an_allow_policy_gets_unauthenticated_peer_termin
     let build_state = || {
         let mut proxy = create_mesh_proxy(backend_addr.port());
         let spiffe_plugin = spiffe_identity_plugin_config(&proxy.id);
-        let authz_plugin = allow_someone_else_mesh_authz_config(&proxy.id);
+        let authz_plugin = allow_someone_else_mesh_authz_config(Some(&proxy.id));
         proxy.plugins.push(PluginAssociation {
             plugin_config_id: spiffe_plugin.id.clone(),
         });
@@ -2019,11 +2034,6 @@ async fn peerless_connect_under_an_allow_policy_gets_unauthenticated_peer_termin
     let (mut plain_sender, conn) = h2::client::handshake(stream).await.expect("h2 handshake");
     let plain_conn = tokio::spawn(conn);
     let (status, text) = connect_status_and_body(&mut plain_sender, connect()).await;
-    let (udp_status, udp_text) = connect_status_and_body(
-        &mut plain_sender,
-        udp_connect_request("orders.default.svc.cluster.local:8080"),
-    )
-    .await;
     let hits = observe_backend_hits(&mut hit_rx, std::time::Duration::from_millis(500)).await;
 
     mtls_shutdown.send(true).expect("shutdown mTLS gateway");
@@ -2046,13 +2056,69 @@ async fn peerless_connect_under_an_allow_policy_gets_unauthenticated_peer_termin
         "a peerless CONNECT must get the unauthenticated-peer terminal whatever the \
          policy, never the policy's implicit deny. body={text}"
     );
-    assert_eq!(udp_status, StatusCode::FORBIDDEN, "body={udp_text}");
-    assert!(
-        udp_text.contains("HBONE UDP tunnel requires an authenticated mesh peer"),
-        "a peerless datagram CONNECT must get its unauthenticated-peer terminal. \
-         body={udp_text}"
-    );
     assert_eq!(hits, Some(0), "a refused CONNECT must dial nothing");
+}
+
+/// Issue #7756, datagram relay: a peerless `udp` CONNECT to a destination the
+/// EgressGateway allowlist ADMITS (so relay synthesis succeeds and the global
+/// chain runs) gets the UDP unauthenticated-peer terminal, not the implicit
+/// deny of a global ALLOW policy. The authenticated control proves the policy
+/// is live on the synthesized relay.
+#[tokio::test(flavor = "multi_thread")]
+async fn peerless_udp_connect_under_an_allow_policy_gets_unauthenticated_peer_terminal() {
+    let certs = generate_hbone_mtls_certs("spiffe://cluster.local/ns/default/sa/client");
+    let (external_addr, external_handle) = start_external_udp_echo().await;
+    let build_state = || {
+        create_inbound_relay_gateway_state_with_plugins(
+            Some(egress_udp_mesh_config(
+                "127.0.0.1",
+                external_addr.port(),
+                external_addr.port(),
+            )),
+            vec![allow_someone_else_mesh_authz_config(None)],
+        )
+    };
+    let authority = format!("127.0.0.1:{}", external_addr.port());
+
+    // Control: an authenticated peer the policy does not admit.
+    let (mtls_addr, mtls_shutdown) =
+        start_egress_udp_gateway(build_state(), hbone_server_config(&certs)).await;
+    let (mut mtls_sender, mtls_conn) =
+        connect_hbone_h2_mtls(mtls_addr, hbone_client_config(&certs)).await;
+    let (authed_status, authed_text) =
+        connect_status_and_body(&mut mtls_sender, udp_connect_request(&authority)).await;
+
+    // Peerless: a plaintext listener, so no client certificate at all.
+    let (plain_addr, plain_shutdown) = start_plaintext_inbound_gateway(build_state()).await;
+    let stream = tokio::net::TcpStream::connect(plain_addr)
+        .await
+        .expect("connect gateway");
+    let _ = stream.set_nodelay(true);
+    let (mut plain_sender, conn) = h2::client::handshake(stream).await.expect("h2 handshake");
+    let plain_conn = tokio::spawn(conn);
+    let (status, text) =
+        connect_status_and_body(&mut plain_sender, udp_connect_request(&authority)).await;
+
+    mtls_shutdown.send(true).expect("shutdown mTLS gateway");
+    plain_shutdown
+        .send(true)
+        .expect("shutdown plaintext gateway");
+    external_handle.abort();
+    mtls_conn.abort();
+    plain_conn.abort();
+
+    assert_eq!(authed_status, StatusCode::FORBIDDEN, "body={authed_text}");
+    assert!(
+        authed_text.contains("Mesh authorization denied"),
+        "the global ALLOW policy must be live on the synthesized relay for the test \
+         to mean anything. body={authed_text}"
+    );
+    assert_eq!(status, StatusCode::FORBIDDEN, "body={text}");
+    assert!(
+        text.contains("HBONE UDP tunnel requires an authenticated mesh peer"),
+        "a peerless datagram CONNECT must get its unauthenticated-peer terminal whatever \
+         the policy, never the policy's implicit deny. body={text}"
+    );
 }
 
 /// Issue #5763: before its first mesh slice is applied a terminator cannot
