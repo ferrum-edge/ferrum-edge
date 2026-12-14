@@ -681,6 +681,21 @@ where
     crate::http3::stream_util::halt_request_body(stream);
 }
 
+/// [`halt_cancelled_h3_upload`] for a failed upload read the caller answers
+/// with no response head (it only logs the terminal). A content-length
+/// mismatch left the stream itself healthy, so its response direction is reset
+/// with `H3_MESSAGE_ERROR` (issue #7679); every other read failure already
+/// ended the stream.
+fn halt_failed_h3_upload<S>(stream: &mut RequestStream<S, Bytes>, error: &H3UploadReadError)
+where
+    S: RecvStream + SendStream<Bytes>,
+{
+    halt_cancelled_h3_upload(stream);
+    if matches!(error, H3UploadReadError::ContentLength(_)) {
+        crate::http3::stream_util::reset_malformed_request_stream(stream);
+    }
+}
+
 fn h3_request_body_timeout_contract<E>(
     error: &H3RequestBodyReadError<E>,
 ) -> (&'static str, &'static str) {
@@ -5057,7 +5072,7 @@ async fn handle_h3_request(
                 return Ok(());
             }
             Err(H3RequestBodyReadError::Read(error)) => {
-                halt_cancelled_h3_upload(&mut stream);
+                halt_failed_h3_upload(&mut stream, &error);
                 boxed_finalize_h3_upload_read_failure(
                     &state,
                     &plugins,
@@ -5290,7 +5305,7 @@ async fn handle_h3_request(
                     return Ok(());
                 }
                 Err(H3RequestBodyReadError::Read(error)) => {
-                    halt_cancelled_h3_upload(&mut stream);
+                    halt_failed_h3_upload(&mut stream, &error);
                     boxed_finalize_h3_upload_read_failure(
                         &state,
                         &plugins,
@@ -5598,7 +5613,7 @@ async fn handle_h3_request(
                 return Ok(());
             }
             Err(H3RequestBodyReadError::Read(error)) => {
-                halt_cancelled_h3_upload(&mut stream);
+                halt_failed_h3_upload(&mut stream, &error);
                 boxed_finalize_h3_upload_read_failure(
                     &state,
                     &plugins,
@@ -6896,7 +6911,7 @@ async fn handle_h3_request(
                     return Ok(());
                 }
                 Err(H3RequestBodyReadError::Read(error)) => {
-                    halt_cancelled_h3_upload(&mut stream);
+                    halt_failed_h3_upload(&mut stream, &error);
                     boxed_finalize_h3_upload_read_failure(
                         &state,
                         &plugins,
@@ -7482,7 +7497,7 @@ async fn handle_h3_request(
                     .await;
                 }
                 Err(H3RequestBodyReadError::Read(error)) => {
-                    halt_cancelled_h3_upload(&mut stream);
+                    halt_failed_h3_upload(&mut stream, &error);
                     cb_probe.release_neutral();
                     boxed_finalize_h3_upload_read_failure(
                         &state,
@@ -8320,7 +8335,7 @@ async fn handle_h3_request(
                             .await;
                         }
                         Err(H3RequestBodyReadError::Read(error)) => {
-                            halt_cancelled_h3_upload(&mut stream);
+                            halt_failed_h3_upload(&mut stream, &error);
                             // This path returns before cross_protocol::run can
                             // release an admitted HALF_OPEN probe.
                             crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
@@ -10305,7 +10320,7 @@ async fn handle_h3_request(
                 .await;
             }
             Err(H3RequestBodyReadError::Read(error)) => {
-                halt_cancelled_h3_upload(&mut stream);
+                halt_failed_h3_upload(&mut stream, &error);
                 cb_probe.release_neutral();
                 boxed_finalize_h3_upload_read_failure(
                     &state,

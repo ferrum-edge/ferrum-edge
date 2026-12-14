@@ -528,8 +528,11 @@ refuses them too (issue #7679):
   refused at the end of DATA, before the backend request is finished. The
   reader stops the client's request direction with
   `STOP_SENDING(H3_MESSAGE_ERROR)`, and the request takes the malformed-input
-  terminal of the path: `400` (gRPC `INVALID_ARGUMENT`) when no response has
-  been committed. A buffered request never reaches the backend; a streamed one
+  terminal of the path: a `400` (gRPC `INVALID_ARGUMENT`) response on the
+  cross-protocol drains and the gRPC paths, and a reset of the response stream
+  with `H3_MESSAGE_ERROR` where the path writes no response head (the native
+  buffered drains and the streamed H3-to-HTTP bridge). The transaction log
+  records `400` either way. A buffered request never reaches the backend; a streamed one
   has its backend request aborted (HTTP/1.1: a closed connection before the
   terminal chunk; HTTP/2 and HTTP/3: a stream reset), never completed. An
   invalid or conflicting `content-length` value was already refused with `400`

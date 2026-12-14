@@ -27,8 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or less than its declared `content-length` is now refused on every HTTP/3
   request-body path (buffered drains, the streamed H3-to-HTTP bridge, native
   HTTP/3 uploads, and both gRPC upload pumps): `STOP_SENDING(H3_MESSAGE_ERROR)`
-  and `400` (gRPC `INVALID_ARGUMENT`), with the backend request aborted, never
-  completed. Before, a repeated pseudo-header silently replaced the earlier
+  and a `400` (gRPC `INVALID_ARGUMENT`), or an `H3_MESSAGE_ERROR` reset of the
+  response stream where the path writes no response head. The backend request
+  is aborted, never completed. Before, a repeated pseudo-header silently replaced the earlier
   value, an overrun body was forwarded, and a short body was forwarded as
   complete.
 - **`request_deduplication` no longer refuses a byte-identical retry when a

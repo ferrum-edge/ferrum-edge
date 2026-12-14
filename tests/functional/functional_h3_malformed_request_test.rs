@@ -184,12 +184,17 @@ async fn upload_with_declared_length(
     }
 }
 
-/// A refused upload: a `400`, or a reset of the response direction (the
-/// streamed bridge has no head to write once the backend holds the request).
+/// A refused upload: a `400`, or a reset of the response stream with
+/// `H3_MESSAGE_ERROR` (RFC 9114 §4.1.2) where the path writes no head. Any
+/// other failure is not a refusal: a connection error (for example
+/// `H3_FRAME_UNEXPECTED` from a response stream finished without HEADERS), a
+/// gateway-internal reset or a timeout fails the case.
 fn assert_refused(answer: &UploadAnswer, case: &str, logs: &str) {
     match answer {
         UploadAnswer::Status(status, _) if *status == StatusCode::BAD_REQUEST => {}
-        UploadAnswer::Reset(reason) => eprintln!("{case}: response reset: {reason}"),
+        UploadAnswer::Reset(reason) if reason.contains("H3_MESSAGE_ERROR") => {
+            eprintln!("{case}: response reset: {reason}")
+        }
         other => panic!(
             "{case}: a body that does not match its content-length must be refused with 400 or a \
              reset, got {other:?}; logs:\n{logs}"
@@ -408,23 +413,29 @@ async fn h3_content_length_mismatch_is_refused_on_the_native_h3_path() {
                     "{case}: a buffered mismatched upload must never reach the H3 backend"
                 );
             } else {
-                let deadline = Instant::now() + OBSERVATION_WINDOW;
-                while h3_backend.received_requests().await.len() == requests_before
-                    && Instant::now() < deadline
-                {
+                // Positive evidence only: wait until the script either saw the
+                // reset (`request_resets`) or stopped on an error. Its only
+                // acceptable error is the reset itself arriving before it read
+                // the request head: h3 surfaces a reset ahead of frames it
+                // still has buffered. A clean FIN, or nothing at all within
+                // the window, fails the case.
+                let deadline = Instant::now() + Duration::from_secs(20);
+                let errors = loop {
+                    let errors = h3_backend.step_errors().await;
+                    if h3_backend.request_resets() > 0 || !errors.is_empty() {
+                        break errors;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{case}: the backend stream was neither reset nor finished; logs:\n{logs}"
+                    );
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                // Give the script time to see the reset (or the clean FIN it
-                // must not get).
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                // The script's only acceptable failure is the reset itself
-                // arriving before it read the request head: h3 surfaces a
-                // reset ahead of frames it still has buffered.
-                let errors = h3_backend.step_errors().await;
+                };
                 assert!(
-                    errors
-                        .iter()
-                        .all(|error| error.contains("H3_REQUEST_CANCELLED")),
+                    h3_backend.request_resets() > 0
+                        || errors
+                            .iter()
+                            .all(|error| error.contains("H3_REQUEST_CANCELLED")),
                     "{case}: the backend stream must be reset with H3_REQUEST_CANCELLED, never \
                      finished: {errors:?}; logs:\n{logs}"
                 );

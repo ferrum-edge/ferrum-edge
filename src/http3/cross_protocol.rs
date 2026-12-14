@@ -620,16 +620,18 @@ impl PlainPeerGone {
     }
 
     /// End the response direction without writing to it: a departed client's
-    /// with `H3_REQUEST_CANCELLED`, anything else as an error.
+    /// with `H3_REQUEST_CANCELLED`, malformed input with `H3_MESSAGE_ERROR`,
+    /// anything else as an internal error.
     fn reset_response<S>(self, stream: &mut RequestStream<S, Bytes>)
     where
         S: SendStream<Bytes>,
     {
         match self {
             Self::ClientAbort(_) => stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED),
-            Self::Malformed | Self::GatewayClosed => {
-                crate::http3::stream_util::abort_response_stream(stream)
-            }
+            // Malformed input is a stream error of type `H3_MESSAGE_ERROR`
+            // (RFC 9114 §4.1.2), not a gateway failure.
+            Self::Malformed => crate::http3::stream_util::reset_malformed_request_stream(stream),
+            Self::GatewayClosed => crate::http3::stream_util::abort_response_stream(stream),
         }
     }
 }

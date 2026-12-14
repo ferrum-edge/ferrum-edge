@@ -535,8 +535,10 @@ fn h3_terminal_body_read_failures_commit_dedup_cleanup_once() {
         .split("H3RequestBodyReadError::TimedOut")
         .next()
         .expect("bounded terminal upload branch");
+    // `halt_failed_h3_upload` is `halt_cancelled_h3_upload` plus the
+    // `H3_MESSAGE_ERROR` response reset of a content-length mismatch (#7679).
     let disconnected_halt = disconnected
-        .find("halt_cancelled_h3_upload(")
+        .find("halt_failed_h3_upload(")
         .expect("disconnected terminal upload must STOP_SENDING");
     let disconnected_finalize = disconnected
         .find("boxed_finalize_h3_upload_read_failure(")

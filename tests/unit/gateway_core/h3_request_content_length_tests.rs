@@ -206,3 +206,55 @@ fn every_retained_upload_admission_carries_the_declared_length() {
         "the declared length must be captured from the wire request before any plugin runs"
     );
 }
+
+/// A buffered drain that refuses a mismatch writes no response head: the
+/// read-failure arm only logs the terminal. The stream itself is still healthy
+/// then, so dropping it would FIN the response with no HEADERS, which the
+/// client must treat as a connection error that takes its other requests
+/// down. Every such arm must reset the response with `H3_MESSAGE_ERROR`
+/// instead, and the plain bridge's head-less malformed reset must use the same
+/// code rather than `H3_INTERNAL_ERROR`.
+#[test]
+fn a_refused_mismatch_never_leaves_a_head_less_response_stream() {
+    let read_arms: Vec<&str> = SERVER
+        .match_indices("Err(H3RequestBodyReadError::Read(error)) => {")
+        .map(|(at, arm)| {
+            let rest = &SERVER[at + arm.len()..];
+            &rest[..rest.find(';').expect("read-failure arm has a statement")]
+        })
+        .collect();
+    assert!(
+        read_arms.len() >= 7,
+        "expected every buffered drain's read-failure arm, found {}",
+        read_arms.len()
+    );
+    for arm in read_arms {
+        assert!(
+            arm.trim() == "halt_failed_h3_upload(&mut stream, &error)",
+            "a buffered drain's read-failure arm must start with \
+             `halt_failed_h3_upload(&mut stream, &error)`, found `{}`",
+            arm.trim()
+        );
+    }
+    let halt = top_level_body(SERVER, "fn halt_failed_h3_upload<S>(");
+    assert!(
+        halt.contains("H3UploadReadError::ContentLength(_)")
+            && halt.contains("reset_malformed_request_stream(stream)"),
+        "halt_failed_h3_upload must reset the response of a content-length mismatch"
+    );
+    let reset = top_level_body(
+        STREAM_UTIL,
+        "pub(crate) fn reset_malformed_request_stream<S>(",
+    );
+    assert!(
+        reset.contains("stream.stop_stream(Code::H3_MESSAGE_ERROR)"),
+        "a malformed request's response reset must carry H3_MESSAGE_ERROR"
+    );
+    let plain_reset = method_body(CROSS_PROTOCOL, "fn reset_response<S>(");
+    assert!(
+        plain_reset.contains(
+            "Self::Malformed => crate::http3::stream_util::reset_malformed_request_stream(stream)"
+        ),
+        "the plain bridge must reset a malformed upload's response with H3_MESSAGE_ERROR"
+    );
+}

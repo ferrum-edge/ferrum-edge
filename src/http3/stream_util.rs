@@ -626,13 +626,27 @@ impl H3RequestBodyLength {
 /// stream error RFC 9114 §4.1.2 requires for a malformed message:
 /// `STOP_SENDING(H3_MESSAGE_ERROR)` on the request direction, as h3 does for a
 /// malformed trailer section. The response direction stays open for the
-/// path's own `400` (or reset). A later `halt_request_body` is a no-op: Quinn
+/// path's own `400`, or for [`reset_malformed_request_stream`] where the path
+/// writes no head. A later `halt_request_body` is a no-op: Quinn
 /// keeps the first `STOP_SENDING` code.
 pub(crate) fn refuse_malformed_request_body<S>(stream: &mut RequestStream<S, Bytes>)
 where
     S: RecvStream,
 {
     stream.stop_sending(Code::H3_MESSAGE_ERROR);
+}
+
+/// Reset the response direction of a malformed request (RFC 9114 §4.1.2: a
+/// stream error of type `H3_MESSAGE_ERROR`) when the path writes no response
+/// head of its own. Dropping the stream instead would FIN the response with no
+/// HEADERS, which a client must treat as a CONNECTION error
+/// (`H3_FRAME_UNEXPECTED`) that takes its other requests down too.
+#[inline]
+pub(crate) fn reset_malformed_request_stream<S>(stream: &mut RequestStream<S, Bytes>)
+where
+    S: SendStream<Bytes>,
+{
+    stream.stop_stream(Code::H3_MESSAGE_ERROR);
 }
 
 /// Why a read of the client's HTTP/3 request stream failed (issue #6772).
