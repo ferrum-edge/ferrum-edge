@@ -2294,8 +2294,8 @@ async fn h3_native_backend_gateway_error_carries_reject_path_decorators() {
     let (backend_port, _h3_backend) = spawn_native_h3_backend(
         "h3-gateway-error-decorators-be",
         vec![
+            // A bodyless GET: no DATA to read before the backend answers.
             H3Step::AcceptStream,
-            H3Step::ReadRequestData,
             H3Step::StallFor(Duration::from_secs(30)),
         ],
     )
@@ -2325,8 +2325,8 @@ async fn h3_native_backend_oversized_response_502_carries_reject_path_decorators
     let (backend_port, _h3_backend) = spawn_native_h3_backend(
         "h3-gateway-error-decorators-large-be",
         vec![
+            // A bodyless GET: no DATA to read before the backend answers.
             H3Step::AcceptStream,
-            H3Step::ReadRequestData,
             H3Step::RespondHeaders(vec![
                 (":status", "200".to_string()),
                 ("content-length", "100000".to_string()),
