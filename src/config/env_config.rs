@@ -1067,7 +1067,17 @@ impl OperatingMode {
     }
 
     fn resolve(conf: &ConfFile) -> Result<Self, String> {
-        let raw = resolve_var(conf, "FERRUM_MODE").unwrap_or_default();
+        // A blank value at either level configures nothing: `FERRUM_MODE=`
+        // must not hide the settings file's mode.
+        let env_value = env::var("FERRUM_MODE").ok();
+        let conf_value = conf.get("FERRUM_MODE");
+        let raw = super::conf_file::configured_mode_from(env_value.as_deref(), conf_value)
+            .unwrap_or_default();
+        if env_value.as_deref() == Some(raw.as_str())
+            && conf_value.is_some_and(|conf_val| !conf_val.trim().is_empty() && conf_val != raw)
+        {
+            tracing::info!("FERRUM_MODE: environment variable overrides ferrum.conf default");
+        }
         match raw.to_lowercase().as_str() {
             "database" => Ok(Self::Database),
             "file" => Ok(Self::File),
@@ -7927,7 +7937,7 @@ impl EnvConfig {
                     return Err(
                         "FERRUM_DP_CP_GRPC_TOKEN_FILE is not supported in dp mode: a DP \
                          sends a random per-process node_id and ConfigSync.Subscribe requires \
-                         the token's sub to equal it, so the CP would refuse the token. Use \
+                         the `sub` claim of the token to equal it, so the CP would refuse the token. Use \
                          FERRUM_CP_DP_GRPC_JWT_SECRET (plus FERRUM_CP_DP_GRPC_JWT_KEY_ID \
                          against a trust-bundle CP) instead"
                             .into(),

@@ -114,11 +114,12 @@ use super::ai_stream_router::{
     strip_gateway_identity_assertions,
 };
 use super::utils::ai_model_glob::{
-    MAX_MODEL_PATTERNS_PER_PROVIDER, is_valid_model_pattern, matches_model_glob,
+    MAX_MODEL_PATTERN_BYTES, MAX_MODEL_PATTERNS_PER_PROVIDER, is_valid_model_pattern,
+    matches_model_glob,
 };
 use super::utils::ai_translation::{
-    self, present_tool_calls, screen_gemini_strict_schema_document, valid_tool_call_id,
-    valid_tool_name,
+    self, MAX_TOOL_CALL_ID_BYTES, ToolCallIdError, present_tool_calls, read_tool_call_id,
+    screen_gemini_strict_schema_document, valid_tool_call_id, valid_tool_name,
 };
 use super::utils::ambient_cloud_credentials::{
     ALLOW_CUSTOM_ENDPOINT_WITH_AMBIENT_CREDENTIALS, AmbientAwsEndpointScope, AwsCredentialSources,
@@ -1500,24 +1501,36 @@ impl AiFederation {
             };
 
             let model_patterns = optional_string_vec(pv, "model_patterns")?.unwrap_or_default();
-            if model_patterns.len() > MAX_MODEL_PATTERNS_PER_PROVIDER
-                || model_patterns
-                    .iter()
-                    .any(|pattern| !is_valid_model_pattern(pattern))
+            if model_patterns.len() > MAX_MODEL_PATTERNS_PER_PROVIDER {
+                return Err(format!(
+                    "ai_federation: provider {name:?} `model_patterns` must contain at most {MAX_MODEL_PATTERNS_PER_PROVIDER} model globs"
+                ));
+            }
+            // Report an invalid entry by index (never by value) so the
+            // diagnostic names the rule that failed rather than the count.
+            if let Some(index) = model_patterns
+                .iter()
+                .position(|pattern| !is_valid_model_pattern(pattern))
             {
                 return Err(format!(
-                    "ai_federation: provider {name:?} `model_patterns` must contain at most {MAX_MODEL_PATTERNS_PER_PROVIDER} bounded model globs"
+                    "ai_federation: provider {name:?} `model_patterns[{index}]` is not a valid model glob: \
+                     1-{MAX_MODEL_PATTERN_BYTES} ASCII bytes of letters, digits, `.`, `_`, `:`, \
+                     `/`, `+`, `-` and the `*` wildcard, with no `..`"
                 ));
             }
 
             let model_mapping = optional_string_map(pv, "model_mapping")?.unwrap_or_default();
-            if model_mapping.len() > MAX_MODEL_MAPPINGS_PER_PROVIDER
-                || model_mapping
-                    .keys()
-                    .any(|model| !is_valid_model_identifier(model))
+            if model_mapping.len() > MAX_MODEL_MAPPINGS_PER_PROVIDER {
+                return Err(format!(
+                    "ai_federation: provider {name:?} `model_mapping` must contain at most {MAX_MODEL_MAPPINGS_PER_PROVIDER} entries"
+                ));
+            }
+            if model_mapping
+                .keys()
+                .any(|model| !is_valid_model_identifier(model))
             {
                 return Err(format!(
-                    "ai_federation: provider {name:?} `model_mapping` must contain at most {MAX_MODEL_MAPPINGS_PER_PROVIDER} valid client model identifiers"
+                    "ai_federation: provider {name:?} `model_mapping` has a key that is not a valid client model identifier"
                 ));
             }
 
@@ -2741,13 +2754,16 @@ fn validate_openai_request(
         }
 
         if role == "tool" {
-            let tool_call_id = message_object
-                .get("tool_call_id")
-                .and_then(Value::as_str)
-                .filter(|value| valid_tool_call_id(value))
-                .ok_or_else(|| {
-                    format!("ai_federation: messages[{index}] tool message missing tool_call_id")
-                })?;
+            let tool_call_id = read_tool_call_id(message_object.get("tool_call_id")).map_err(
+                |error| match error {
+                    ToolCallIdError::Missing => format!(
+                        "ai_federation: messages[{index}] tool message missing tool_call_id"
+                    ),
+                    ToolCallIdError::InvalidLength => format!(
+                        "ai_federation: messages[{index}] tool_call_id must be 1-{MAX_TOOL_CALL_ID_BYTES} bytes"
+                    ),
+                },
+            )?;
             if !tool_call_ids.contains(tool_call_id) {
                 return Err(format!(
                     "ai_federation: messages[{index}] tool_call_id has no preceding assistant tool call"
