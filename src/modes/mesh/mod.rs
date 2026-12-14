@@ -27083,7 +27083,8 @@ fn start_federation_poller_reconcile_task(
                      the effective trust set, so remote trust domains stay untrusted. Add \
                      mesh.trust_bundles with the local trust domain's bundle and a federated \
                      bootstrap bundle for each distinct remote trust domain other than the \
-                     local one to use polled federation"
+                     local one to use polled federation, and drop federation_endpoint from \
+                     any remote cluster in the local trust domain"
                 );
             }
 

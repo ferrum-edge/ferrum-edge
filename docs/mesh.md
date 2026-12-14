@@ -3165,7 +3165,10 @@ warning when an applied slice has that shape. To use polled federation, set
 bootstrap bundle for each distinct remote trust domain other than the local one
 (slice validation requires it for every `RemoteCluster.trust_domain` that is not
 the local domain, and refuses a federated entry for the local domain; the poller
-then replaces it, subject to `FERRUM_MESH_FEDERATION_FAIL_OPEN` below). The polled bundle is validated through the same invariants
+then replaces it, subject to `FERRUM_MESH_FEDERATION_FAIL_OPEN` below). A remote
+cluster in the local trust domain must not declare a `federation_endpoint`: its
+polled bundle would be overlaid as a federated entry for the local domain, which
+gateway trust validation refuses. The polled bundle is validated through the same invariants
 the slice validator applies before swapping the `ArcSwap`-held snapshot, so a
 malformed remote response is rejected and the last-good bundle stays in
 service. Per-target failures use jittered exponential backoff (1s → 30s cap,
