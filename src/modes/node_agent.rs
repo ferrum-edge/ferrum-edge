@@ -1952,6 +1952,20 @@ async fn run_with_backend(
             publish_node_identity(&client, config.node_name.as_str(), registry_dir).await
         }
         Some(registry_dir) => {
+            // Same order as `publish_node_identity`: the registry-sync proof
+            // first, then the identity. A marker an earlier Ambient incarnation
+            // bound to this node's UID must not outlive the registry contents
+            // it vouched for, or a later rollback to Ambient could let the
+            // preflight accept it before the new agent relists.
+            if let Err(error) =
+                crate::proxy::udp_placement_migration::clear_registry_sync_marker(registry_dir)
+            {
+                warn!(
+                    error = %crate::startup::sanitize_startup_scalar(&error),
+                    "could not remove an Ambient UDP registry proof left by an earlier \
+                     Ambient node-agent; this topology does not publish a node-bound one"
+                );
+            }
             if let Err(error) =
                 crate::proxy::udp_placement_migration::retract_node_identity(registry_dir)
             {

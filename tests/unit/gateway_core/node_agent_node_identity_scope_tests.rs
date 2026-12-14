@@ -43,9 +43,16 @@ fn both_lookup_sites_are_gated() {
     assert!(compact.contains(
         "Some(registry_dir)ifnode_identity_lookup_enabled(config)=>{publish_node_identity(&client,"
     ));
-    assert!(compact.contains(
-        "Some(registry_dir)=>{ifletErr(error)=crate::proxy::udp_placement_migration::retract_node_identity(registry_dir)"
-    ));
+    let retract_branch = compact
+        .find("Some(registry_dir)=>{ifletErr(error)=crate::proxy::udp_placement_migration::clear_registry_sync_marker(registry_dir)")
+        .expect("non-Ambient startup branch clears the registry-sync proof first");
+    let identity = compact[retract_branch..]
+        .find("crate::proxy::udp_placement_migration::retract_node_identity(registry_dir)")
+        .expect("then retracts the identity");
+    assert!(
+        identity < 1_000,
+        "both retractions belong to the same branch"
+    );
     assert!(compact.contains(
         "ifnode_uid_lookup.is_none()&&node_identity_lookup_enabled&&letSome(client)=kube_client.as_ref()"
     ));
