@@ -553,6 +553,24 @@ fn admin_builder_fallback_is_500_not_default_200() {
     }
 }
 
+/// A backend DNS failure on the H3 cross-protocol path answers the documented
+/// generic 502 body, the same as the HTTP/1.1 and HTTP/2 DNS preflight
+/// (issue #7691).
+#[test]
+fn h3_cross_protocol_dns_failure_uses_the_generic_unavailable_body() {
+    use ferrum_edge::_test_support::h3_cross_protocol_classified_error_response_for_test;
+    use ferrum_edge::retry::{ErrorClass, ResponseBody};
+
+    let resp =
+        h3_cross_protocol_classified_error_response_for_test(ErrorClass::DnsLookupError, None);
+    assert_eq!(resp.status_code, 502);
+    assert!(resp.connection_error);
+    let ResponseBody::Buffered(body) = &resp.body else {
+        panic!("buffered body expected");
+    };
+    assert_eq!(body.as_ref(), br#"{"error":"Backend unavailable"}"#);
+}
+
 #[test]
 fn h3_cross_protocol_dispatch_policy_rejected_reads_connection_failure_and_stays_neutral() {
     use ferrum_edge::_test_support::{

@@ -449,11 +449,14 @@ Every resource in the batch is validated before any database write. If any resou
 Conflicts between resources in the same request are collected during graph
 validation and return `400` with `error` and `validation_errors`. The store
 preflight then checks existing consumer identities, proxy listen paths and
-names, and upstream names; a conflict returns `409` with only `error`, while a
-failed preflight lookup returns the redacted datastore `503` body. The atomic
-transaction remains the final uniqueness backstop: a collision found during
-persistence returns `409` with `rollback: not_needed`. Neither conflict path
-writes any resource from the batch.
+names, and upstream names; a conflict returns `409` with `error` and
+`rollback: not_needed`, while a failed preflight lookup returns the redacted
+datastore `503` body. The atomic transaction remains the final uniqueness
+backstop: a collision found during persistence also returns `409` with `error`
+and `rollback: not_needed`. Neither conflict path writes any resource from the
+batch, and the two share one body shape, so a client cannot tell them apart
+from the response; both mean "an existing resource conflicts, nothing was
+written".
 
 ### Error Responses
 
@@ -464,7 +467,7 @@ writes any resource from the batch.
 | 400 | Invalid JSON body or unknown top-level envelope key — response has `error` only | No |
 | 400 | Graph validation failed, including conflicts between resources in this request — response has `error` and `validation_errors` | No |
 | 403 | Admin API is in read-only mode | No |
-| 409 | Existing-resource conflict found by the store preflight — response has `error` only | No |
+| 409 | Existing-resource conflict found by the store preflight — response has `error` and `rollback: not_needed` | No |
 | 409 | Uniqueness conflict found by the atomic persistence transaction, including a concurrent writer race — response has `error` and `rollback: not_needed` | No |
 | 500 | Server-side resource preparation failed, including a missing or weak `FERRUM_BASIC_AUTH_HMAC_SECRET` for plaintext Basic credentials | No |
 | 501 | The configured database deployment cannot provide the all-or-nothing guarantee (standalone MongoDB) — response has `error` and `detail`, before persistence | No |
@@ -474,8 +477,9 @@ writes any resource from the batch.
 
 Except for the `"applied": false` case and the lost-acknowledgement case below,
 every non-2xx status leaves the namespace as it was. The `rollback: not_needed`
-marker appears on the atomic write's conflict, datastore-error, and lease-loss
-responses, and on the explicit pre-persist lease-expiry response; it is not a
+marker appears on the store-preflight and atomic-write conflict responses, the
+atomic write's datastore-error and lease-loss responses, and the explicit
+pre-persist lease-expiry response; it is not a
 shared envelope for all failures. Earlier stages retain their own shapes:
 malformed input returns only `error`, graph validation returns `error` plus
 `validation_errors`, the unsupported-topology response returns `error` plus

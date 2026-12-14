@@ -4461,8 +4461,17 @@ impl Plugin for ServerlessFunction {
                             .into_iter()
                             .collect();
                     for (key, value) in candidates {
+                        // Gateway-owned destinations are refused exactly as
+                        // `request_transformer` refuses them as write targets
+                        // (issue #7650): `Host`, the regenerated
+                        // `X-Forwarded-*` family, the router's
+                        // `x-path-param-*` captures, and the consumer
+                        // assertion namespace, under backend `_`/`-` folding.
                         if connection_listed.contains(&key)
                             || crate::proxy::headers::is_backend_request_strip_header(&key)
+                            || super::request_transformer::is_gateway_owned_header_destination(&key)
+                            || crate::proxy::headers::is_path_param_assertion_header(&key)
+                            || crate::proxy::headers::is_consumer_assertion_header(&key)
                         {
                             continue;
                         }
