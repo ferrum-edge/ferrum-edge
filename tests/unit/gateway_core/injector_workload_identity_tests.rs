@@ -406,6 +406,14 @@ fn invalid_identity_and_key_id_settings_fail_injector_startup() {
             )],
             "require",
         ),
+        (
+            &[
+                ("FERRUM_INJECTOR_JWT_SECRET_REF_NAME", "s"),
+                ("FERRUM_INJECTOR_JWT_SECRET_REF_KEY", "k"),
+                ("FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY", "jwt/kid"),
+            ],
+            "Kubernetes Secret key",
+        ),
     ];
     for (vars, expected) in cases {
         let err = parse(vars).expect_err(&format!("{vars:?} must be refused"));
@@ -469,5 +477,39 @@ fn dollar_signs_reach_the_sidecar_literally() {
     assert_eq!(
         sidecar["volumeMounts"][0]["mountPath"],
         json!("/run/$spire")
+    );
+}
+
+#[test]
+fn a_socket_path_beyond_the_unix_limit_fails_startup() {
+    // 100-byte directory + "/agent.sock" = 111 bytes > 107.
+    let long_dir = format!("/{}", "s".repeat(99));
+    let err = parse(&[
+        ("FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH", "/run/spire"),
+        (
+            "FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_MOUNT_PATH",
+            long_dir.as_str(),
+        ),
+    ])
+    .expect_err("an over-long socket path must be refused");
+    assert!(err.contains("Unix socket path limit"), "{err}");
+
+    // Exactly at the limit is accepted.
+    let dir = format!("/{}", "s".repeat(95));
+    let config = parse(&[
+        ("FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH", "/run/spire"),
+        (
+            "FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_MOUNT_PATH",
+            dir.as_str(),
+        ),
+    ])
+    .expect("a 107-byte socket path fits");
+    assert_eq!(
+        config
+            .spire_agent_socket
+            .expect("spire")
+            .socket_path()
+            .len(),
+        107
     );
 }

@@ -615,6 +615,7 @@ fn jwt_key_id_from_runtime(
                      as the signing secret"
                     .to_string());
             };
+            validate_kubernetes_secret_data_key("FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY", &key)?;
             if key == secret_ref.key {
                 return Err(
                     "`FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY` names the same Secret key as \
@@ -630,6 +631,27 @@ fn jwt_key_id_from_runtime(
         (None, None) => Ok(None),
     }
 }
+
+/// A Kubernetes Secret data key: `[-._a-zA-Z0-9]+`, at most 253 characters.
+/// The apiserver rejects a Pod whose `secretKeyRef.key` violates this, so a bad
+/// value must fail injector startup rather than every admitted Pod.
+fn validate_kubernetes_secret_data_key(env_key: &str, key: &str) -> Result<(), String> {
+    let valid = key.len() <= 253
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{env_key}` must be a Kubernetes Secret key (letters, digits, `-`, `.`, `_`; at \
+             most 253 characters)"
+        ))
+    }
+}
+
+/// Linux `sockaddr_un.sun_path` holds 108 bytes including the terminating NUL.
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
 
 fn validate_injector_jwt_key_id(kid: &str) -> Result<(), String> {
     if kid.len() > MAX_INJECTOR_JWT_KEY_ID_LEN {
@@ -693,11 +715,19 @@ fn spire_agent_socket_from_runtime() -> Result<Option<SpireAgentSocketConfig>, S
                 .to_string(),
         );
     }
-    Ok(Some(SpireAgentSocketConfig {
+    let config = SpireAgentSocketConfig {
         source,
         mount_path,
         file_name,
-    }))
+    };
+    if config.socket_path().len() > MAX_UNIX_SOCKET_PATH_BYTES {
+        return Err(format!(
+            "`FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_MOUNT_PATH` plus \
+             `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_FILE_NAME` exceed the {MAX_UNIX_SOCKET_PATH_BYTES}-byte \
+             Unix socket path limit"
+        ));
+    }
+    Ok(Some(config))
 }
 
 fn validate_injector_absolute_path(key: &str, path: &str) -> Result<(), String> {
