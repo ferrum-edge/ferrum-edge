@@ -3777,6 +3777,25 @@ fn gamma_service_parent_status(
         }
         Err(_) => (verdict.resolved_refs, verdict.resolved_refs_reason, None),
     };
+    // The route-wide message for a shape refusal judged backendRefs with a
+    // grant required; this parent's verdict above may differ (a consumer
+    // route needs no grant), so every condition of it uses this instead.
+    let shape_error_message = match result {
+        Err(error) if error_is_unsupported_shape(error) || error_is_incompatible_filters(error) => {
+            Some(match (resolved_refs, resolved_refs_detail.as_deref()) {
+                (true, _) => format!("Ferrum does not implement this route shape: {error}"),
+                (false, Some(detail)) => format!(
+                    "Ferrum does not implement this route shape: {error}; could not resolve all \
+                     backendRefs: {resolved_refs_reason}: {detail}"
+                ),
+                (false, None) => format!(
+                    "Ferrum does not implement this route shape: {error}; could not resolve all \
+                     backendRefs: {resolved_refs_reason}"
+                ),
+            })
+        }
+        _ => None,
+    };
     let existing = existing_parent_status_for_controller(
         &object.status,
         object,
@@ -3799,14 +3818,18 @@ fn gamma_service_parent_status(
         Err(_) => (
             verdict.accepted,
             verdict.accepted_reason.to_string(),
-            verdict.message.to_string(),
+            shape_error_message
+                .clone()
+                .unwrap_or_else(|| verdict.message.to_string()),
             false,
-            if verdict.resolved_refs {
+            if resolved_refs {
                 "TranslationFailed".to_string()
             } else {
-                verdict.resolved_refs_reason.to_string()
+                resolved_refs_reason.to_string()
             },
-            verdict.message.to_string(),
+            shape_error_message
+                .clone()
+                .unwrap_or_else(|| verdict.message.to_string()),
             None,
         ),
         Ok(translation) => match translation.gamma_route_parents.get(&key) {
@@ -3914,22 +3937,8 @@ fn gamma_service_parent_status(
                  {resolved_refs_reason}"
             ),
         }
-    } else if let Err(error) = result
-        && (error_is_unsupported_shape(error) || error_is_incompatible_filters(error))
-    {
-        // The route-wide message judged backendRefs with a grant required;
-        // this parent's verdict above may differ (a consumer route needs no
-        // grant), so build the message from it.
-        match resolved_refs_detail {
-            Some(detail) => format!(
-                "Ferrum does not implement this route shape: {error}; could not resolve all \
-                 backendRefs: {resolved_refs_reason}: {detail}"
-            ),
-            None => format!(
-                "Ferrum does not implement this route shape: {error}; could not resolve all \
-                 backendRefs: {resolved_refs_reason}"
-            ),
-        }
+    } else if let Some(message) = shape_error_message {
+        message
     } else {
         verdict.message.to_string()
     };

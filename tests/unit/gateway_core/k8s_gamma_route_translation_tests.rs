@@ -1903,4 +1903,14 @@ fn refused_consumer_route_judges_backend_refs_without_a_grant() {
     let parent = mesh_parent(&parents);
     assert_eq!(condition(parent, "Accepted")["status"], json!("False"));
     assert_condition(parent, "ResolvedRefs", "True", "ResolvedRefs");
+    assert_condition(parent, "Programmed", "False", "TranslationFailed");
+    for condition_type in ["Accepted", "ResolvedRefs", "Programmed"] {
+        let message = condition(parent, condition_type)["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            !message.contains("ReferenceGrant"),
+            "{condition_type}: a consumer route needs no grant: {message}"
+        );
+    }
 }
