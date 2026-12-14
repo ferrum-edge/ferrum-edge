@@ -16,11 +16,11 @@ use ferrum_edge::grpc::configsync_lifecycle::{
     AppliedSnapshotAuthority, CONFIGSYNC_HTTP2_KEEPALIVE_INTERVAL_SECS,
     CONFIGSYNC_HTTP2_KEEPALIVE_TIMEOUT_SECS, CONFIGSYNC_MAX_FUTURE_SKEW_SECS,
     CONFIGSYNC_MAX_SILENCE_SECS, CONFIGSYNC_TCP_KEEPALIVE_SECS, ConfigSyncAttemptOutcome,
-    ConfigSyncDivergenceMetrics, DeltaRefuse, DeltaRejectionKind, DeltaRejectionStreamDisposition,
-    FullSnapshotStreamDisposition, GatewayTrustEquivalenceState, MultiCpBackoffState,
-    SnapshotFailureStreamDisposition, StaleSnapshotReject, SubscriberSnapshotCursor,
-    SubscriptionApplyState, VersionCompatError, VersionReconcileError,
-    advance_authority_from_committed, advance_multi_cp_backoff,
+    ConfigSyncDivergenceMetrics, CpConfigSourceFreshness, CpSourceFailoverState, DeltaRefuse,
+    DeltaRejectionKind, DeltaRejectionStreamDisposition, FullSnapshotStreamDisposition,
+    GatewayTrustEquivalenceState, MultiCpBackoffState, SnapshotFailureStreamDisposition,
+    StaleSnapshotReject, SubscriberSnapshotCursor, SubscriptionApplyState, VersionCompatError,
+    VersionReconcileError, advance_authority_from_committed, advance_multi_cp_backoff,
     authoritative_snapshot_payload_matches, check_config_sync_build_identity,
     check_peer_version_compatibility, config_sync_build_identity, connection_error_outcome,
     cp_endpoints_same_source, delta_rejection_stream_disposition,
@@ -1819,4 +1819,124 @@ fn subscriber_snapshot_cursor_drops_only_positions_queued_before_its_snapshots()
     let mut cursor = SubscriberSnapshotCursor::new(0);
     assert!(cursor.admit_next());
     assert!(cursor.admit_next());
+}
+
+// ---------------------------------------------------------------------------
+// Issue #7639: CP configuration-source freshness and the failover choice.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cp_config_source_freshness_reports_zero_while_the_source_is_available() {
+    let epoch = std::time::Instant::now();
+    let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available);
+    freshness.observe_at(epoch + std::time::Duration::from_secs(10));
+    assert_eq!(
+        freshness.stale_ms_at(epoch + std::time::Duration::from_secs(500)),
+        0,
+        "an available source is fresh however long since the last poll"
+    );
+}
+
+#[test]
+fn cp_config_source_freshness_measures_from_the_last_available_poll() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let epoch = std::time::Instant::now();
+    let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available.clone());
+    freshness.observe_at(epoch + Duration::from_secs(30));
+    freshness.observe_at(epoch + Duration::from_secs(60));
+
+    // The next poll fails: observations no longer advance the sync point.
+    available.store(false, Ordering::Relaxed);
+    freshness.observe_at(epoch + Duration::from_secs(90));
+    assert_eq!(
+        freshness.stale_ms_at(epoch + Duration::from_secs(100)),
+        40_000,
+        "stale since the last poll that left the source available"
+    );
+
+    // Never reports 0 (which would read as available) while unavailable.
+    assert_eq!(
+        freshness.stale_ms_at(epoch + Duration::from_secs(60)),
+        1,
+        "an unavailable source never reports 0"
+    );
+
+    // Recovery: available again, and the next poll records a new sync point.
+    available.store(true, Ordering::Relaxed);
+    assert_eq!(freshness.stale_ms_at(epoch + Duration::from_secs(120)), 0);
+    freshness.observe_at(epoch + Duration::from_secs(120));
+    available.store(false, Ordering::Relaxed);
+    assert_eq!(
+        freshness.stale_ms_at(epoch + Duration::from_secs(125)),
+        5_000
+    );
+}
+
+#[test]
+fn cp_config_source_freshness_counts_from_startup_before_any_poll() {
+    use std::time::Duration;
+    let epoch = std::time::Instant::now();
+    let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available);
+    assert_eq!(freshness.stale_ms_at(epoch + Duration::from_secs(7)), 7_000);
+}
+
+#[test]
+fn source_failover_never_leaves_the_only_cp() {
+    let state = CpSourceFailoverState::new();
+    assert!(!state.should_leave(0));
+    assert!(!state.should_leave(1));
+}
+
+#[test]
+fn source_failover_tries_every_cp_once_then_stays() {
+    // Three CPs, all of them without their source: leave the first two, stay
+    // on the third rather than churning.
+    let mut state = CpSourceFailoverState::new();
+    assert!(state.should_leave(3));
+    state.record_left();
+    assert!(state.should_leave(3));
+    state.record_left();
+    assert!(
+        !state.should_leave(3),
+        "every CP reported an unavailable source"
+    );
+    assert_eq!(state.consecutive_source_unavailable(), 2);
+
+    // The re-probe interval (or any CP reporting a reachable source) starts a
+    // fresh round.
+    state.reset();
+    assert!(state.should_leave(3));
+
+    // Two CPs: leave the first, stay on the second.
+    let mut two = CpSourceFailoverState::new();
+    assert!(two.should_leave(2));
+    two.record_left();
+    assert!(!two.should_leave(2));
+}
+
+#[test]
+fn source_unavailable_failover_moves_to_the_next_cp_without_sleeping_or_backoff() {
+    let mut state = MultiCpBackoffState::new();
+    state.backoff_secs = 8;
+    let should_sleep =
+        advance_multi_cp_backoff(&mut state, 3, ConfigSyncAttemptOutcome::CpSourceUnavailable);
+    assert!(!should_sleep, "the CP is alive; move on at once");
+    assert_eq!(state.current_cp_index, 1);
+    assert_eq!(state.backoff_secs, 8, "backoff is neither reset nor grown");
+
+    state.current_cp_index = 2;
+    advance_multi_cp_backoff(&mut state, 3, ConfigSyncAttemptOutcome::CpSourceUnavailable);
+    assert_eq!(state.current_cp_index, 0, "wraps to the primary");
+
+    let mut single = MultiCpBackoffState::new();
+    advance_multi_cp_backoff(
+        &mut single,
+        1,
+        ConfigSyncAttemptOutcome::CpSourceUnavailable,
+    );
+    assert_eq!(single.current_cp_index, 0);
 }

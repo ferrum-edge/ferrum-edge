@@ -18857,7 +18857,10 @@ components:
         CP transport success, fenced/rejected snapshots, rejected deltas, and
         failed applies do not reset it; only an applied snapshot does. Once the
         age reaches `max_stale_seconds` while no control plane is authoritative
-        (`cp_authority: lost`), `stale` latches, `/health` reports
+        (`cp_authority: lost`), or once a connected CP has reported its own
+        configuration source unavailable for `max_stale_seconds` since its
+        last successful sync (`cp_source_stale_seconds`), `stale` latches,
+        `/health` reports
         `ready: false` with `status: "unavailable"`, and — under
         `stale_action: fail_closed` — new HTTP/1.1, HTTP/2, HTTP/3, TCP,
         UDP-session, and DTLS-session admissions are refused while
@@ -18881,6 +18884,7 @@ components:
           apply_failed_total,
           stale_transitions_total,
           cp_admission_refused_total,
+          cp_source_stale_seconds,
         ]
       properties:
         stale:
@@ -18896,6 +18900,7 @@ components:
               ok,
               awaiting_first_snapshot,
               cp_disconnected,
+              cp_source_unavailable,
               snapshot_stale,
               snapshot_rejected,
               snapshot_apply_failed,
@@ -18906,6 +18911,10 @@ components:
             trust side channel, or TLS staging); `snapshot_apply_failed` is one
             that was admitted and then failed to apply. `cp_disconnected` means
             no CP stream while the snapshot is still inside its bound.
+            `cp_source_unavailable` means a CP is connected but reports that
+            its own configuration source (database) is unavailable and it is
+            serving cached configuration, still inside the bound measured
+            from its last successful source sync.
         stale_action:
           type: string
           enum: [fail_closed, readiness_only]
@@ -18981,6 +18990,16 @@ components:
             `RESOURCE_EXHAUSTED` because a CP gRPC stream admission budget is
             saturated, since process start. Recorded as a reconnect, never as
             authority loss, so it never latches the bound.
+        cp_source_stale_seconds:
+          type: integer
+          format: uint64
+          description: >
+            While the attached CP reports its configuration source (database)
+            unavailable, how long ago that CP last loaded from it successfully;
+            `0` while the CP's source is reachable. The bound is measured from
+            that sync while a CP is connected or the DP is failing over, so a
+            CP serving cached configuration cannot keep the DP fresh
+            indefinitely (issue #7639).
 
     JwksTrustHealthSnapshot:
       type: object

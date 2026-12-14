@@ -32,6 +32,10 @@ pub const CONFIGSYNC_HEARTBEAT_INTERVAL_SECS: u64 = 60;
 /// this bound. Sized above the application heartbeat so healthy idle streams
 /// are not treated as dead.
 pub const CONFIGSYNC_MAX_SILENCE_SECS: u64 = 150;
+/// While every configured CP reports an unavailable configuration source, a
+/// multi-CP DP stays on one of them and re-probes the others this often
+/// (issue #7639).
+pub const CONFIGSYNC_SOURCE_REPROBE_SECS: u64 = 60;
 
 /// Per-connection ConfigSync stream timing policy.
 ///
@@ -48,6 +52,10 @@ pub struct ConfigSyncStreamTimings {
     /// Reconnect when a stream delivers no message (config or heartbeat) for
     /// this long.
     pub max_silence: std::time::Duration,
+    /// How long a multi-CP DP stays on a CP whose configuration source is
+    /// unavailable, once every CP has reported the same, before it looks for a
+    /// CP whose source has recovered (issue #7639).
+    pub source_reprobe: std::time::Duration,
 }
 
 impl ConfigSyncStreamTimings {
@@ -55,6 +63,7 @@ impl ConfigSyncStreamTimings {
     pub const fn production() -> Self {
         Self {
             max_silence: std::time::Duration::from_secs(CONFIGSYNC_MAX_SILENCE_SECS),
+            source_reprobe: std::time::Duration::from_secs(CONFIGSYNC_SOURCE_REPROBE_SECS),
         }
     }
 }
@@ -994,7 +1003,11 @@ pub fn check_peer_version_compatibility(
 /// Revision 11: `GatewayConfig` gained `stream_tls_alpn_disabled_ports` for
 /// Gateway API `TLSRoute` Terminate listeners, which a pre-change peer's
 /// closed `GatewayConfig` refuses.
-pub const CONFIG_SYNC_PROTOCOL_REVISION: u32 = 11;
+///
+/// Revision 12: `ConfigUpdate` gained `config_source_stale_ms` (issue #7639),
+/// the CP's configuration-source staleness, which the DP's
+/// `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` bound and multi-CP failover now read.
+pub const CONFIG_SYNC_PROTOCOL_REVISION: u32 = 12;
 
 /// Leading text of every ConfigSync build-mismatch refusal. The DP recognises
 /// the CP's `FAILED_PRECONDITION` Subscribe status by this prefix.
@@ -1128,6 +1141,12 @@ pub enum ConfigSyncAttemptOutcome {
     /// backoff, and reconnect to the same CP for a fresh authoritative snapshot
     /// (issues #2394 / mid-stream snapshot failure).
     ResyncAfterAcceptedConfig,
+    /// The CP reported that its configuration source (database) is
+    /// unavailable, so it is serving cached configuration, and another CP may
+    /// still reach its source (issue #7639). Move to the next CP at once: the
+    /// CP is alive, so this neither sleeps nor grows backoff, and
+    /// [`CpSourceFailoverState`] bounds how many CPs one round visits.
+    CpSourceUnavailable,
 }
 
 /// Advance multi-CP index/backoff after one attempt.
@@ -1141,6 +1160,12 @@ pub fn advance_multi_cp_backoff(
     match outcome {
         ConfigSyncAttemptOutcome::IntentionalDisconnect => {
             state.backoff_secs = BACKOFF_INITIAL_SECS;
+            false
+        }
+        ConfigSyncAttemptOutcome::CpSourceUnavailable => {
+            if cp_count > 1 {
+                state.current_cp_index = (state.current_cp_index + 1) % cp_count;
+            }
             false
         }
         ConfigSyncAttemptOutcome::CleanCloseAfterConfig
@@ -1169,6 +1194,123 @@ pub fn advance_multi_cp_backoff(
             // Callers sleep first, then invoke `grow_backoff_after_sleep`.
             true
         }
+    }
+}
+
+/// Multi-CP preference for a CP whose configuration source is reachable
+/// (issue #7639).
+///
+/// A CP that has lost its database keeps its ConfigSync streams up and serves
+/// cached configuration by design, so a single-CP deployment keeps working.
+/// With several CPs, a DP should instead be attached to one that can still read
+/// the source, because only that one delivers revocations. This counts the
+/// consecutive CPs that reported an unavailable source: the DP leaves such a
+/// CP while untried CPs remain, and once every CP has reported the same it
+/// stays where it is (the stale-config bound still applies) and re-probes on
+/// [`ConfigSyncStreamTimings::source_reprobe`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CpSourceFailoverState {
+    consecutive_source_unavailable: usize,
+}
+
+impl CpSourceFailoverState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether the DP should leave a CP that reports an unavailable source for
+    /// the next configured CP. Never with a single CP, and not once every
+    /// other CP in this round has already reported an unavailable source.
+    pub fn should_leave(&self, cp_count: usize) -> bool {
+        cp_count > 1 && self.consecutive_source_unavailable.saturating_add(1) < cp_count
+    }
+
+    /// The DP left a CP because its source was unavailable.
+    pub fn record_left(&mut self) {
+        self.consecutive_source_unavailable = self.consecutive_source_unavailable.saturating_add(1);
+    }
+
+    /// A CP reported a reachable source, or the re-probe interval elapsed:
+    /// start a fresh round.
+    pub fn reset(&mut self) {
+        self.consecutive_source_unavailable = 0;
+    }
+
+    /// CPs that reported an unavailable source since the last reset.
+    pub fn consecutive_source_unavailable(&self) -> usize {
+        self.consecutive_source_unavailable
+    }
+}
+
+/// CP-side freshness of its own configuration source (issue #7639).
+///
+/// The CP keeps serving cached configuration when its database is unreachable.
+/// It stamps every ConfigSync frame with how long ago it last loaded from the
+/// source successfully, so a DP can bound how long it serves that
+/// configuration and prefer a CP whose source is reachable.
+///
+/// `available` is the CP's shared `db_available` flag (the same atomic behind
+/// `ferrum_database_config_source_connected`). The poll loop calls
+/// [`Self::observe`] after every poll, which records the instant of the last
+/// poll that left the source available. Stamps are monotonic offsets from
+/// `epoch`, so a wall-clock step cannot move them.
+#[derive(Debug)]
+pub struct CpConfigSourceFreshness {
+    epoch: std::time::Instant,
+    available: std::sync::Arc<AtomicBool>,
+    /// Offset in milliseconds from `epoch` of the last observation that found
+    /// the source available. Starts at `0`: the CP reaches this point only
+    /// after its initial load.
+    last_available_ms: AtomicU64,
+}
+
+impl CpConfigSourceFreshness {
+    pub fn new(available: std::sync::Arc<AtomicBool>) -> Self {
+        Self::new_at(std::time::Instant::now(), available)
+    }
+
+    /// [`Self::new`] with an explicit monotonic base (tests).
+    pub fn new_at(epoch: std::time::Instant, available: std::sync::Arc<AtomicBool>) -> Self {
+        Self {
+            epoch,
+            available,
+            last_available_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn offset_ms(&self, now: std::time::Instant) -> u64 {
+        u64::try_from(now.saturating_duration_since(self.epoch).as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Record a completed poll: if the source is available now, it was last
+    /// synced successfully at `now`.
+    pub fn observe(&self) {
+        self.observe_at(std::time::Instant::now());
+    }
+
+    /// [`Self::observe`] with an explicit instant (tests).
+    pub fn observe_at(&self, now: std::time::Instant) {
+        if self.available.load(Ordering::Relaxed) {
+            self.last_available_ms
+                .fetch_max(self.offset_ms(now), Ordering::Relaxed);
+        }
+    }
+
+    /// The `ConfigUpdate.config_source_stale_ms` value for a frame sent now:
+    /// `0` while the source is available, otherwise the milliseconds since the
+    /// last successful sync (at least `1`, so it never reads as available).
+    pub fn stale_ms(&self) -> u64 {
+        self.stale_ms_at(std::time::Instant::now())
+    }
+
+    /// [`Self::stale_ms`] with an explicit instant (tests).
+    pub fn stale_ms_at(&self, now: std::time::Instant) -> u64 {
+        if self.available.load(Ordering::Relaxed) {
+            return 0;
+        }
+        self.offset_ms(now)
+            .saturating_sub(self.last_available_ms.load(Ordering::Relaxed))
+            .max(1)
     }
 }
 

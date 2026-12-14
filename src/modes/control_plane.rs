@@ -2872,6 +2872,14 @@ pub async fn run(
     }
     let stream_admission =
         crate::grpc::admission::CpGrpcAdmissionController::new(stream_admission_limits);
+    // Shared flag: DB polling loop sets this to false when the database is
+    // unreachable, causing the admin API to reject writes early and preserve
+    // the cached config until the DB recovers. Created before the gRPC server
+    // because every ConfigSync frame reports it to the DPs (issue #7639).
+    let db_available = Arc::new(AtomicBool::new(true));
+    let config_source_freshness = Arc::new(
+        crate::grpc::configsync_lifecycle::CpConfigSourceFreshness::new(db_available.clone()),
+    );
     let grpc_server = CpGrpcServer::builder(config_arc.clone(), grpc_secret.clone())
         .channel_capacity(env_config.cp_broadcast_channel_capacity)
         .admission(stream_admission.clone())
@@ -2885,6 +2893,7 @@ pub async fn run(
         // Subscribe streams capture snapshot coverage under the same gate
         // both config writers publish through (issue #6163).
         .publication_gate(publication_gate.clone())
+        .config_source_freshness(config_source_freshness.clone())
         .build();
     let broadcasts = grpc_server.broadcasts();
     let (mesh_grpc_server, mesh_update_tx) =
@@ -2962,9 +2971,6 @@ pub async fn run(
     let jwt_manager = create_jwt_manager_from_env()
         .map_err(|e| anyhow::anyhow!("Failed to create JWT manager: {}", e))?;
 
-    // Shared flag: DB polling loop sets this to false when the database is
-    // unreachable, causing the admin API to reject writes early and preserve
-    // the cached config until the DB recovers.
     let startup_ready = Arc::new(AtomicBool::new(false));
     // Sticky serving-degradation flag: set true (never unset) if the gRPC serve
     // future exits with an error after startup. `/health` reports not-ready when
@@ -2972,7 +2978,6 @@ pub async fn run(
     // between the gRPC start signal and the main task's `startup_ready.store(true)`
     // below is not re-masked by that store.
     let serving_degraded = Arc::new(AtomicBool::new(false));
-    let db_available = Arc::new(AtomicBool::new(true));
     // Raised by the poll loop when a full config load is rejected by the
     // runtime-config validation contract (reachable backend, invalid snapshot).
     // Distinct from `db_available`: the CP is a writer, so admin stays writable
@@ -3662,6 +3667,10 @@ pub async fn run(
         let mut last_change_sequences = initial_change_sequences;
 
         loop {
+            // Every pass through here follows a completed poll (or startup's
+            // initial load): if it left the source available, that is the CP's
+            // last successful source sync (issue #7639).
+            config_source_freshness.observe();
             tokio::select! {
                 _ = interval.tick() => {
                     // Check if the database FQDN now resolves to different IPs
