@@ -21,10 +21,11 @@
 //! http_logging plugin's behavior.
 
 use async_trait::async_trait;
+use futures_util::FutureExt as _;
 use rustls::pki_types::{CertificateRevocationListDer, ServerName};
 use serde_json::{Map, Value};
 use std::sync::{Arc, Mutex};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Duration;
 use tracing::warn;
@@ -371,6 +372,127 @@ impl TcpWriter {
             TcpWriter::Tls(stream) => stream.flush().await,
         }
     }
+
+    /// Non-blocking liveness probe run before a cached connection is reused
+    /// (issue #7644).
+    ///
+    /// Nothing else ever reads from the collector socket, so a collector that
+    /// restarted (FIN / RST, or TLS `close_notify`) is invisible until a write
+    /// fails — and the first write into a peer-closed socket still succeeds
+    /// locally, so that whole batch would be counted as delivered and lost.
+    ///
+    /// The kernel is asked first, with a non-blocking `MSG_PEEK`: Tokio's
+    /// cached readiness can still say "not readable" for a socket whose FIN has
+    /// already arrived (the I/O driver has not processed that event yet), so a
+    /// Tokio read alone can report `Pending` for a closed peer. `WouldBlock`
+    /// from the kernel means nothing is buffered and the peer has not closed;
+    /// EOF or an error means it closed. Only when bytes are buffered is the
+    /// socket read through Tokio (and rustls for TLS, which consumes TLS 1.3
+    /// `NewSessionTicket` records internally and reports `close_notify` as
+    /// EOF). Before trusting an empty kernel buffer on TLS, rustls's own state
+    /// is checked too: one read can return the collector's last application
+    /// bytes and consume its `close_notify` behind them. If a read cannot make
+    /// progress on bytes the kernel holds, the connection's state is unknown
+    /// and it is treated as unusable — a spare reconnect is cheap, a lost batch
+    /// is not.
+    fn peer_closed(&mut self) -> bool {
+        const MAX_DRAIN_READS: usize = 64;
+        let mut buf = [0u8; 1024];
+        for _ in 0..MAX_DRAIN_READS {
+            // rustls may already hold the peer's `close_notify` (or decrypted
+            // bytes) from an earlier read that also returned application data,
+            // with nothing left in the kernel and no FIN behind it.
+            let tls_plaintext_buffered = match self.tls_session_state() {
+                TlsSessionState::Closed => return true,
+                TlsSessionState::PlaintextBuffered => true,
+                TlsSessionState::Idle => false,
+            };
+            match self.kernel_receive_state() {
+                KernelReceiveState::Closed => return true,
+                KernelReceiveState::Empty if !tls_plaintext_buffered => return false,
+                KernelReceiveState::Empty | KernelReceiveState::Buffered => {}
+            }
+            // `unconstrained`: by the time a full batch is flushed, receiving
+            // its records has usually spent this task's cooperative budget, and
+            // a budget-limited read would report `Pending` without reading.
+            let polled = match self {
+                TcpWriter::Plain(stream) => {
+                    tokio::task::unconstrained(stream.read(&mut buf)).now_or_never()
+                }
+                TcpWriter::Tls(stream) => {
+                    tokio::task::unconstrained(stream.read(&mut buf)).now_or_never()
+                }
+            };
+            match polled {
+                // rustls consumed post-handshake records (or a partial record)
+                // and the kernel buffer is now empty: still open. Bytes left in
+                // the kernel mean the read never reached them (stale
+                // readiness), so the peer's state is unknown.
+                None => {
+                    return matches!(self.tls_session_state(), TlsSessionState::Closed)
+                        || !matches!(self.kernel_receive_state(), KernelReceiveState::Empty);
+                }
+                Some(Ok(0)) | Some(Err(_)) => return true,
+                Some(Ok(_)) => continue,
+            }
+        }
+        true
+    }
+
+    /// What rustls has already received on a TLS connection. Plain TCP keeps
+    /// no state above the kernel.
+    fn tls_session_state(&mut self) -> TlsSessionState {
+        let TcpWriter::Tls(stream) = self else {
+            return TlsSessionState::Idle;
+        };
+        match stream.get_mut().1.process_new_packets() {
+            Err(_) => TlsSessionState::Closed,
+            Ok(state) if state.peer_has_closed() => TlsSessionState::Closed,
+            Ok(state) if state.plaintext_bytes_to_read() > 0 => TlsSessionState::PlaintextBuffered,
+            Ok(_) => TlsSessionState::Idle,
+        }
+    }
+
+    /// What the kernel holds for this socket, via a non-blocking `MSG_PEEK`
+    /// that bypasses Tokio's readiness cache.
+    fn kernel_receive_state(&self) -> KernelReceiveState {
+        let tcp = match self {
+            TcpWriter::Plain(stream) => stream,
+            TcpWriter::Tls(stream) => stream.get_ref().0,
+        };
+        let mut peek = [std::mem::MaybeUninit::<u8>::uninit(); 1];
+        loop {
+            return match socket2::SockRef::from(tcp).peek(&mut peek) {
+                Ok(0) => KernelReceiveState::Closed,
+                Ok(_) => KernelReceiveState::Buffered,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    KernelReceiveState::Empty
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => KernelReceiveState::Closed,
+            };
+        }
+    }
+}
+
+/// Receive-side state rustls holds for a TLS collector connection.
+enum TlsSessionState {
+    /// Nothing buffered and no `close_notify` received.
+    Idle,
+    /// Decrypted application bytes are waiting to be read.
+    PlaintextBuffered,
+    /// The peer sent `close_notify`, or the session failed.
+    Closed,
+}
+
+/// Receive-side state of a collector socket as the kernel reports it.
+enum KernelReceiveState {
+    /// Nothing buffered and no FIN: the peer has not closed.
+    Empty,
+    /// Bytes are buffered (application data, TLS records, or `close_notify`).
+    Buffered,
+    /// EOF or a socket error (FIN / RST received).
+    Closed,
 }
 
 async fn connect_tcp(cfg: &TcpFlushConfig) -> Result<TcpWriter, String> {
@@ -523,6 +645,12 @@ async fn send_batch(
         .lock()
         .map_err(|_| "TCP logging: writer state lock poisoned".to_string())?
         .take();
+
+    // A cached connection whose collector has since closed it would accept
+    // this batch locally and lose it; reconnect instead (issue #7644).
+    if connection.as_mut().is_some_and(TcpWriter::peer_closed) {
+        connection = None;
+    }
 
     if connection.is_none() {
         connection = Some(connect_tcp(cfg).await?);

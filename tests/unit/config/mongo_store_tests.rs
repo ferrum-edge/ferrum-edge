@@ -24,7 +24,10 @@ use ferrum_edge::_test_support::{
     mongo_store_set_reconnect_transition_hooks_for_test,
     mongo_store_try_publish_reconnected_bundle_for_test, mtls_dns_policy_requires_consumer_load,
 };
-use ferrum_edge::config::db_backend::{DatabaseBackend, MtlsDnsAdmissionUnavailable};
+use ferrum_edge::config::db_backend::{
+    DatabaseBackend, MtlsDnsAdmissionUnavailable, incremental_fallback_reason,
+    is_incremental_full_reload_required, is_standalone_mongo_incremental_refusal,
+};
 use ferrum_edge::config::types::{GatewayConfig, PluginConfig, PluginScope};
 use ferrum_edge::time_compat::UtcTimestamp;
 use mongodb::bson::{Bson, Document, doc};
@@ -3180,4 +3183,81 @@ fn documented_kubernetes_deployment_has_selector_matching_pod_labels() {
             "selector label {key:?} must match the Pod template labels"
         );
     }
+}
+
+/// Issue #7682: the standalone-MongoDB incremental refusal is the designed
+/// full-reload path, so it must be classifiable apart from real poll failures
+/// (which the pollers log at WARN) and from the consumer-rehydration
+/// escalation. A lazy store has no replica set configured, so it takes the
+/// standalone branch without any I/O.
+#[tokio::test]
+async fn standalone_incremental_refusal_is_typed_not_a_poll_failure() {
+    let store = mongo_store_new_unconnected_for_test(vec![]).expect("lazy mongo store");
+    let error = match store.load_incremental_config("ferrum", 0).await {
+        Ok(_) => panic!("standalone MongoDB must refuse incremental polling"),
+        Err(error) => error,
+    };
+    assert!(
+        is_standalone_mongo_incremental_refusal(&error),
+        "standalone refusal must carry its marker type: {error}"
+    );
+    assert!(!is_incremental_full_reload_required(&error));
+    assert_eq!(
+        incremental_fallback_reason(&error),
+        "standalone MongoDB change log"
+    );
+
+    let real_failure = anyhow::anyhow!("connection reset by peer");
+    assert!(!is_standalone_mongo_incremental_refusal(&real_failure));
+}
+
+/// Both pollers route the standalone refusal away from the WARN branch.
+#[test]
+fn pollers_do_not_warn_on_the_standalone_full_reload_path() {
+    for (name, source) in [
+        ("database", include_str!("../../../src/modes/database.rs")),
+        (
+            "control_plane",
+            include_str!("../../../src/modes/control_plane.rs"),
+        ),
+    ] {
+        let branch = source
+            .split("is_standalone_mongo_incremental_refusal(&e)")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{name} poller must classify the standalone refusal"));
+        let branch = branch
+            .split("Authoritative primary incremental poll failed")
+            .next()
+            .expect("branch body");
+        let standalone_arm = branch
+            .split("} else {\n")
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("} else {\n");
+        assert!(
+            standalone_arm.contains("info!(")
+                && standalone_arm.contains("debug!(")
+                && !standalone_arm.contains("warn!("),
+            "{name} poller must announce the standalone path once at INFO and \
+             then log it at DEBUG, never WARN:\n{standalone_arm}"
+        );
+    }
+
+    // A multi-namespace CP must not log the designed refusal as a
+    // per-namespace load failure: it escalates to the full-reload path the
+    // way a consumer-change refusal does.
+    let control_plane = include_str!("../../../src/modes/control_plane.rs");
+    let multi_loader = control_plane
+        .split("CP incremental load failed for namespace")
+        .next()
+        .expect("multi-namespace loader");
+    let escalation = multi_loader
+        .rsplit("Err(error) => {")
+        .next()
+        .expect("multi-namespace error arm");
+    assert!(
+        escalation.contains("is_incremental_full_reload_required(&error)")
+            && escalation.contains("is_standalone_mongo_incremental_refusal(&error)"),
+        "the multi-namespace loader must escalate the standalone refusal:\n{escalation}"
+    );
 }

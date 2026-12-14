@@ -5897,6 +5897,68 @@ async fn test_pre_proxy_succeeds_when_response_body_within_limit() {
     }
 }
 
+/// Issue #7650: a `pre_proxy` function cannot inject gateway-owned request
+/// headers — `Host`, the regenerated `X-Forwarded-*` family, the router's
+/// `x-path-param-*` captures, or consumer assertions — under any `_`/`-`
+/// spelling. Ordinary headers are still injected.
+#[tokio::test]
+#[parallel(serverless_env)]
+async fn test_pre_proxy_ignores_gateway_owned_headers() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"headers": {
+            "host": "evil.example",
+            "X-Forwarded-Host": "fh.example",
+            "x_forwarded_for": "203.0.113.9",
+            "x-forwarded-proto": "https",
+            "x-path-param-id": "999",
+            "X_Path_Param_Tenant": "other",
+            "x-consumer-username": "admin",
+            "x-authenticated-identity": "admin",
+            "x-custom": "ok"
+        }})))
+        .mount(&server)
+        .await;
+
+    let plugin = ServerlessFunction::new(
+        &json!({
+            "provider": "azure_functions",
+            "function_url": format!("{}/func", server.uri()),
+            "mode": "pre_proxy",
+            "on_error": "reject",
+            "timeout_ms": 5000
+        }),
+        default_client(),
+    )
+    .unwrap();
+
+    let mut ctx = create_test_context();
+    let mut headers = HashMap::new();
+    match plugin.finalized_egress(&mut ctx, &mut headers).await {
+        PluginResult::Continue => {}
+        other => panic!("expected Continue, got {other:?}"),
+    }
+    assert_eq!(headers.get("x-custom").map(String::as_str), Some("ok"));
+    for owned in [
+        "host",
+        "x-forwarded-host",
+        "x_forwarded_for",
+        "x-forwarded-proto",
+        "x-path-param-id",
+        "x_path_param_tenant",
+        "x-consumer-username",
+        "x-authenticated-identity",
+    ] {
+        assert!(
+            !headers.contains_key(owned),
+            "gateway-owned {owned} must not be injected: {headers:?}"
+        );
+    }
+}
+
 /// A 2xx `pre_proxy` body that is not a JSON object must fail closed under
 /// `on_error: reject` rather than silently continuing without injection.
 #[tokio::test]

@@ -783,8 +783,13 @@ async fn load_incremental_config_multi<B: CpIncrementalLoadSource + ?Sized>(
             }
             Err(error) => {
                 // Consumer changes escalate to full reload for the whole CP —
-                // credential rehydration is not safe to partition.
-                if db_backend::is_incremental_full_reload_required(&error) {
+                // credential rehydration is not safe to partition. A
+                // standalone MongoDB refuses incremental loads for every
+                // namespace by design, so it takes the same full-reload
+                // path instead of an ERROR per namespace (#7682).
+                if db_backend::is_incremental_full_reload_required(&error)
+                    || db_backend::is_standalone_mongo_incremental_refusal(&error)
+                {
                     // Admit nothing more. Loads already started run to
                     // completion (never dropped mid-query) and are discarded.
                     while in_flight.next().await.is_some() {}
@@ -4298,6 +4303,15 @@ pub async fn run(
                                     info!(
                                         "Consumer change detected; using authoritative full reload for credential rehydration"
                                     );
+                                } else if db_backend::is_standalone_mongo_incremental_refusal(&e) {
+                                    // Designed standalone path, not a failure (#7682).
+                                    if db_backend::first_standalone_mongo_full_reload() {
+                                        info!(
+                                            "Standalone MongoDB: incremental polling is unavailable, so every config poll is a full reload"
+                                        );
+                                    } else {
+                                        debug!("Standalone MongoDB config poll: full reload");
+                                    }
                                 } else {
                                     warn!(
                                         reason = db_backend::incremental_fallback_reason(&e),
