@@ -512,8 +512,11 @@ pub struct H3BackendTransportParams {
     /// idle timeout, capped at [`H3_BACKEND_KEEP_ALIVE_MAX_INTERVAL`] so a
     /// backend that negotiates a shorter idle timeout is still kept alive;
     /// the cap alone when the idle timer is disabled (`0`), since the backend
-    /// may still run its own. Unused pooled connections are retired by the
-    /// pool's own idle eviction (`FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS`).
+    /// may still run its own. quinn does not expose the negotiated idle
+    /// timeout per connection, so a backend that advertises one at or below
+    /// the cap can still close a silent connection between PINGs. Unused
+    /// pooled connections are retired by the pool's own idle eviction
+    /// (`FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS`).
     pub keep_alive_interval: Duration,
 }
 

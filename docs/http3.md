@@ -344,7 +344,13 @@ QUIC PING every `min(FERRUM_HTTP3_IDLE_TIMEOUT / 3, 5 s)`. The 5 s cap keeps a
 connection alive when the backend negotiates a shorter idle timeout than the
 gateway; when `FERRUM_HTTP3_IDLE_TIMEOUT=0` the interval is 5 s, since the
 backend may still run its own timer. The response-head and body waits stay
-bounded by `backend_read_timeout_ms`.
+bounded by `backend_read_timeout_ms`. The interval is fixed when the
+connection is built (quinn does not expose the negotiated idle timeout), so a
+backend that advertises an idle timeout of 5 s or less can still close a
+silent connection between PINGs; raise that backend's idle timeout.
+The standalone `Http3Client` (a test and diagnostic client with no read
+deadline) does not send keep-alives, so the QUIC idle timer still ends its
+waits.
 
 Keep-alive also holds unused pooled connections open, so they are no longer
 closed by the QUIC idle timer after 30 s. They are retired by the pool's idle

@@ -5541,7 +5541,13 @@ impl Http3Client {
         // documented backend flow-control windows and the configured
         // `FERRUM_HTTP3_IDLE_TIMEOUT`, never the hardened frontend listener's
         // untrusted-client budgets and never quinn's 30 s idle default.
-        let transport_config = crate::http3::config::build_backend_transport_config(cfg)?;
+        let mut transport_config = crate::http3::config::build_backend_transport_config(cfg)?;
+        // No backend keep-alive here (issue #7856): this client awaits its
+        // response head and body without a read deadline, so the QUIC idle
+        // timer stays the bound that ends a backend gone silent. Pooled
+        // backend connections bound those waits with `backend_read_timeout_ms`
+        // and keep the PINGs.
+        transport_config.keep_alive_interval(None);
 
         let mut client_config = quinn::ClientConfig::new(Arc::new(quic_client_config));
         client_config.transport_config(Arc::new(transport_config));
