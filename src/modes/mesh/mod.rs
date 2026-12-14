@@ -2086,7 +2086,7 @@ fn prepare_normalized_gateway_config_for_mesh(
                 mesh_slice.workloads.as_slice(),
             ),
         };
-        mesh.local_ingress_authority_aliases = mesh
+        let mut authority_aliases: std::collections::BTreeMap<u16, Vec<u16>> = mesh
             .local_ingress_listeners
             .iter()
             .filter_map(|listener| {
@@ -2099,6 +2099,18 @@ fn prepare_normalized_gateway_config_for_mesh(
                 (!aliases.is_empty()).then_some((listener.port, aliases))
             })
             .collect();
+        // A Service port that aliases more than one listener is ambiguous
+        // (for example the same number declared for two transports): it
+        // selects none of them, so such a request fails closed.
+        let mut alias_owners = std::collections::HashMap::<u16, usize>::new();
+        for alias in authority_aliases.values().flatten() {
+            *alias_owners.entry(*alias).or_default() += 1;
+        }
+        for aliases in authority_aliases.values_mut() {
+            aliases.retain(|alias| alias_owners.get(alias) == Some(&1));
+        }
+        authority_aliases.retain(|_, aliases| !aliases.is_empty());
+        mesh.local_ingress_authority_aliases = authority_aliases;
         // Bound the authenticated inbound CONNECT terminator to the
         // destinations THIS proxy actually terminates for (issue #4150).
         //
@@ -11127,8 +11139,17 @@ pub(crate) fn mesh_ingress_listener_service_port_aliases(
                         && workload.service_name == service.name
                         && workload.attached_service_namespace() == service.namespace
                 });
+                // Only stream-transport container ports can back this HTTP
+                // Service port: a name declared on a UDP container port is
+                // not a target Kubernetes can forward it to.
                 let resolves_to_listener = |workload: &crate::modes::mesh::config::Workload| {
-                    service_port.backend_port_for(&workload.ports) == Some(listener.port)
+                    let stream_ports: Vec<_> = workload
+                        .ports
+                        .iter()
+                        .filter(|port| !is_udp_mesh_protocol(port.protocol))
+                        .cloned()
+                        .collect();
+                    service_port.backend_port_for(&stream_ports) == Some(listener.port)
                 };
                 local.next().is_some_and(resolves_to_listener) && local.all(resolves_to_listener)
             }

@@ -770,3 +770,81 @@ fn ingress_listener_records_the_service_ports_that_target_it() {
     assert_eq!(routed(None, Some(53)), None);
     assert_eq!(routed(None, Some(9000)), None);
 }
+
+/// Issue #7813 review: a Service port that would alias two `ingress[]`
+/// listeners is ambiguous and aliases neither, and a named `targetPort` never
+/// resolves to a UDP container port.
+#[test]
+fn ingress_listener_aliases_fail_closed_when_ambiguous() {
+    use ferrum_edge::modes::mesh::config::ServiceTargetPort;
+
+    let namespace = "default";
+    let spiffe = "spiffe://cluster.local/ns/default/sa/srva";
+    let (mut workload, mut service) =
+        local_echo(namespace, "srva", spiffe, 8080, AppProtocol::Http);
+    workload.ports.push(WorkloadPort {
+        port: 9090,
+        protocol: AppProtocol::Udp,
+        name: Some("udp-web".to_string()),
+    });
+    service.ports = vec![
+        // Port 80 declared twice (two transports), targeting both listeners.
+        ServicePort {
+            port: 80,
+            protocol: AppProtocol::Http,
+            name: Some("http".to_string()),
+            target_port: Some(ServiceTargetPort::Number(8080)),
+        },
+        ServicePort {
+            port: 80,
+            protocol: AppProtocol::Unknown,
+            name: Some("other".to_string()),
+            target_port: Some(ServiceTargetPort::Number(9090)),
+        },
+        // Unambiguous alias for listener 9090 that keeps working.
+        ServicePort {
+            port: 90,
+            protocol: AppProtocol::Http,
+            name: Some("web".to_string()),
+            target_port: Some(ServiceTargetPort::Number(9090)),
+        },
+        // Named target that only a UDP container port carries.
+        ServicePort {
+            port: 91,
+            protocol: AppProtocol::Http,
+            name: Some("udp-named".to_string()),
+            target_port: Some(ServiceTargetPort::Name("udp-web".to_string())),
+        },
+    ];
+    let runtime = sidecar_runtime(namespace, spiffe);
+    let config = GatewayConfig {
+        mesh: Some(Box::new(MeshConfig {
+            workloads: vec![workload],
+            services: vec![service],
+            sidecars: vec![MeshSidecar {
+                name: "srva-ingress".to_string(),
+                namespace: namespace.to_string(),
+                workload_selector: None,
+                egress_inherits_defaults: true,
+                egress: Vec::new(),
+                outbound_traffic_policy: None,
+                ingress_declared: true,
+                ingress: vec![
+                    ingress_entry(AppProtocol::Http, None, 8080, 18080),
+                    ingress_entry(AppProtocol::Http, None, 9090, 19090),
+                ],
+            }],
+            ..MeshConfig::default()
+        })),
+        ..GatewayConfig::default()
+    };
+    let prepared = prepare_gateway_config_via_mesh_slice(config, &runtime).expect("prepare");
+    let mesh = prepared.mesh.as_deref().expect("mesh");
+    assert_eq!(mesh.local_ingress_authority_aliases.get(&8080), None);
+    assert_eq!(
+        mesh.local_ingress_authority_aliases.get(&9090),
+        Some(&vec![90]),
+        "aliases: {:?}",
+        mesh.local_ingress_authority_aliases
+    );
+}
