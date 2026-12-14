@@ -57,11 +57,11 @@ fn open_lock(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Advisory locks on a local filesystem need only a readable descriptor, so a
-/// lock file another user created (for example a live test run as root in a
-/// private network namespace against the same target directory) falls back to
-/// a read-only open rather than being refused. Read-write is still tried first:
-/// on NFS an exclusive `flock` is emulated with a write lock and needs a
+/// `allocation.lock` another user created (for example a live test run as root
+/// in a private network namespace against the same target directory) falls back
+/// to a read-only open rather than being refused; an exclusive `flock` on a
+/// local filesystem needs only a readable descriptor. Read-write is still tried
+/// first: on NFS an exclusive `flock` is emulated with a write lock and needs a
 /// writable descriptor.
 fn open_existing_lock(path: &Path) -> io::Result<File> {
     match open_lock(path) {
@@ -70,13 +70,11 @@ fn open_existing_lock(path: &Path) -> io::Result<File> {
     }
 }
 
-/// [`open_existing_lock`] for another owner's lock, without `create`: a missing
-/// owner lock means its table has no live owner and must not be recreated.
+/// Another owner's lock is only probed, so it is opened read-only (it may
+/// belong to another user) and without `create`: a missing owner lock means its
+/// table has no live owner and must not be recreated.
 fn open_owner_lock(path: &Path) -> io::Result<File> {
-    match OpenOptions::new().read(true).write(true).open(path) {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => File::open(path),
-        result => result,
-    }
+    File::open(path)
 }
 
 /// Only `<uuid>.ports` files are registry tables, so a registry pointed at a
@@ -167,11 +165,12 @@ impl PortRegistry {
     // Called only under allocation.lock. Never infer liveness from a PID, which
     // can be reused, or unlink the permanent allocation lock (inode split race).
     //
-    // Another owner's lock file falls back to a read-only open: it may belong to
-    // a different user (issue #7642: a root-run live test in a private network namespace
-    // leaves root-owned 0644 tables in a shared target directory). A dead owner's
-    // ports are never occupied, so when its files cannot be unlinked they are
-    // skipped rather than failing every later allocation.
+    // Another owner's lock file is opened read-only and probed with a shared
+    // lock: it may belong to a different user (issue #7642: a root-run live test
+    // in a private network namespace leaves root-owned 0644 tables in a shared
+    // target directory). A dead owner's ports are never occupied, so when its
+    // files cannot be unlinked they are skipped rather than failing every later
+    // allocation.
     fn occupied_ports(&self) -> io::Result<BTreeSet<u16>> {
         let mut occupied = BTreeSet::new();
         let entries =
@@ -195,7 +194,12 @@ impl PortRegistry {
                     }
                     Err(error) => return Err(registry_error("open", &owner_path, error)),
                 };
-                match owner.try_lock() {
+                // A live owner holds its lock exclusively for its lifetime, so
+                // a shared lock succeeds only for a dead one. Shared, because a
+                // read lock needs only a readable descriptor even where `flock`
+                // is emulated with POSIX locks (NFS); allocation.lock already
+                // serializes reclamation.
+                match owner.try_lock_shared() {
                     Ok(()) => {
                         Self::remove_dead_owner_file(&path)?;
                         drop(owner);
