@@ -74,7 +74,7 @@ spec:
 {{- end -}}
 {{- if and $hasBearerSecret ($smTls.insecureSkipVerify | default false) -}}
 {{- fail "observability.metrics.serviceMonitor.tlsConfig.insecureSkipVerify cannot be true when bearer authorization is configured; the bearer token requires certificate verification." -}}
-{{- end -}}
+{{- end }}
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor

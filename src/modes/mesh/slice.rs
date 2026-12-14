@@ -2597,11 +2597,20 @@ impl MeshSlice {
         // which can resolve no egress scope and leave `applicable_sidecar` `None`,
         // yet its ingress listeners were still resolved and need a local-service
         // anchor). The closure borrows the workload sets immutably and is pure.
+        let labels_are_configured = !request.labels.is_empty();
         let resolve_local_inbound = |spiffe: &str| -> (Vec<Workload>, Vec<MeshService>) {
             let local_cluster = mesh
                 .multi_cluster
                 .as_ref()
                 .and_then(|mc| mc.local_cluster.as_deref());
+            if labels_are_configured {
+                warn_on_unmatched_local_workload_labels(
+                    &[&workloads],
+                    spiffe,
+                    &effective_labels,
+                    local_cluster,
+                );
+            }
             let local_workloads: Vec<Workload> =
                 resolve_local_workloads(&workloads, spiffe, &effective_labels, local_cluster)
                     .into_iter()
@@ -8925,8 +8934,8 @@ fn workload_has_local_identity(
 /// a rollout the new Pod's sidecar legitimately names a `pod-template-hash`
 /// that discovery has not observed yet. Empty when labels are unset or nothing
 /// is same-identity. Only keys are returned, never values.
-pub(crate) fn local_workload_label_gaps(
-    workloads: &[Workload],
+pub(crate) fn local_workload_label_gaps<'a>(
+    workloads: impl IntoIterator<Item = &'a Workload>,
     local_spiffe: &str,
     sidecar_labels: &BTreeMap<String, String>,
     local_cluster: Option<&str>,
@@ -8935,13 +8944,51 @@ pub(crate) fn local_workload_label_gaps(
         return BTreeSet::new();
     }
     workloads
-        .iter()
+        .into_iter()
         .filter(|w| workload_has_local_identity(w, local_spiffe, local_cluster))
         .flat_map(|w| w.selector.labels.iter())
         .map(|(key, _)| key)
         .filter(|key| !sidecar_labels.contains_key(*key))
         .cloned()
         .collect()
+}
+
+/// Warn when operator-supplied workload labels match none of this sidecar's own
+/// workload records because they omit label keys those records carry (issue
+/// #7636). Call only with labels the operator configured
+/// (`FERRUM_MESH_WORKLOAD_LABELS`, echoed as explicit request labels), never
+/// with an inferred intersection: with the variable unset, the intersection of
+/// a rolling Deployment's old and new replicas legitimately lacks
+/// `pod-template-hash`, and that is the shared-SPIFFE ambiguity guard working,
+/// not a misconfiguration. `sources` may overlap; a record matched in any of
+/// them silences the warning. The event goes through `warn_sampled!`, which
+/// also emits it at DEBUG unsampled.
+pub(crate) fn warn_on_unmatched_local_workload_labels(
+    sources: &[&[Workload]],
+    local_spiffe: &str,
+    configured_labels: &BTreeMap<String, String>,
+    local_cluster: Option<&str>,
+) {
+    if configured_labels.is_empty() {
+        return;
+    }
+    let all = || sources.iter().flat_map(|source| source.iter());
+    if all().any(|w| workload_is_local(w, local_spiffe, configured_labels, local_cluster)) {
+        return;
+    }
+    let gaps = local_workload_label_gaps(all(), local_spiffe, configured_labels, local_cluster);
+    if gaps.is_empty() {
+        return;
+    }
+    crate::warn_sampled!(
+        local_spiffe = ?local_spiffe,
+        unmatched_label_keys = ?gaps,
+        "No local workload matches FERRUM_MESH_WORKLOAD_LABELS: workloads with this sidecar's \
+         identity carry label keys the configured set omits, so no inbound route is \
+         materialized for the local Service (requests return 404). FERRUM_MESH_WORKLOAD_LABELS \
+         must list the Pod's complete label set, including controller-generated labels such as \
+         pod-template-hash, or be left unset."
+    );
 }
 
 /// The local workload(s) backing this sidecar, identified precisely — or an
@@ -8969,21 +9016,6 @@ pub(crate) fn resolve_local_workloads<'a>(
         .iter()
         .filter(|w| workload_is_local(w, local_spiffe, sidecar_labels, local_cluster))
         .collect();
-    if matched.is_empty() {
-        let gaps =
-            local_workload_label_gaps(workloads, local_spiffe, sidecar_labels, local_cluster);
-        if !gaps.is_empty() {
-            crate::warn_sampled!(
-                local_spiffe = ?local_spiffe,
-                unmatched_label_keys = ?gaps,
-                "No local workload matches FERRUM_MESH_WORKLOAD_LABELS: workloads with this \
-                 sidecar's identity carry label keys the configured set omits, so \
-                 no inbound route is materialized for the local Service (requests return 404). \
-                 FERRUM_MESH_WORKLOAD_LABELS must list the Pod's complete label set, including \
-                 controller-generated labels such as pod-template-hash, or be left unset."
-            );
-        }
-    }
     let distinct_services: BTreeSet<(&str, &str)> = matched
         .iter()
         .map(|w| (w.service_name.as_str(), w.attached_service_namespace()))

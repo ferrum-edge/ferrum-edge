@@ -357,10 +357,25 @@ async fn test_check_write_allowed_blocks_when_db_unavailable() {
         resp.is_some(),
         "Writes should be blocked when db_available=false"
     );
+    let resp = resp.unwrap();
     assert_eq!(
-        resp.unwrap().status(),
+        resp.status(),
         hyper::StatusCode::SERVICE_UNAVAILABLE,
         "Should return 503 when DB is unavailable"
+    );
+    // Issue #7719: the gate carries the same retryable class restore reports
+    // for its own connectivity aborts, for the whole outage.
+    let body = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "error": "Database is currently unavailable — admin API is temporarily read-only",
+            "failure_class": "connectivity",
+        })
     );
 }
 
