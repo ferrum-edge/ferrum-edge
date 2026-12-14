@@ -1484,7 +1484,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 The Admin API validates `listen_port` at creation and update time:
 - **409 Conflict** if the port is already used by another stream proxy
 - **409 Conflict** if the port conflicts with a gateway reserved port (proxy HTTP/HTTPS, admin HTTP/HTTPS, or CP gRPC)
-- **409 Conflict** if the port is already bound by another process on the host (OS-level probe)
+- **409 Conflict** if the port is already bound by another process on the host (OS-level probe). The probe is skipped in CP mode and for a namespace this gateway does not serve (`x-ferrum-namespace-unserved`), whose listeners run on other hosts
 
 In **CP mode**, the gateway reserved port and OS-level checks are skipped since stream proxies run on remote Data Plane nodes.
 
