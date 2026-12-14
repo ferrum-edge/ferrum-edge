@@ -822,3 +822,57 @@ fn multi_process_mutation_is_atomic_and_visible() {
         .get("rec-19")
         .expect("final record visible across OS processes");
 }
+
+/// Issue #7710: the lazily read store limits and the lease identity are
+/// refused at settings time with the same messages the stores produce, so
+/// `ferrum-edge validate` and startup fail instead of passing and then failing
+/// every ACME read or renewal scan.
+#[test]
+fn tls_store_settings_are_refused_at_settings_time() {
+    use ferrum_edge::config::env_config::{TLS_STORE_INSTANCE_ID_KEY, validate_tls_store_settings};
+
+    validate_tls_store_settings(|_| None).expect("every setting unset is valid");
+    let valid = [
+        (TLS_STORE_MAX_DOCUMENT_BYTES_KEY, "4096"),
+        (TLS_MANAGED_MAX_RECORDS_KEY, "10"),
+        (TLS_ACME_MAX_CERTIFICATES_KEY, "10"),
+        (TLS_ACME_MAX_ACCOUNTS_KEY, "10"),
+        (TLS_ACME_TERMINAL_ORDER_HISTORY_KEY, "0"),
+        (TLS_STORE_INSTANCE_ID_KEY, "pod-a_1.example:0"),
+    ];
+    validate_tls_store_settings(|key| {
+        valid
+            .iter()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, value)| value.to_string())
+    })
+    .expect("valid values pass");
+
+    for (key, value) in [
+        (TLS_STORE_MAX_DOCUMENT_BYTES_KEY, "0"),
+        (TLS_MANAGED_MAX_RECORDS_KEY, "0"),
+        (TLS_ACME_MAX_CERTIFICATES_KEY, "0"),
+        (TLS_ACME_MAX_CERTIFICATES_KEY, "abc"),
+        (TLS_ACME_MAX_ACCOUNTS_KEY, "0"),
+        (TLS_ACME_TERMINAL_ORDER_HISTORY_KEY, "abc"),
+        (TLS_STORE_INSTANCE_ID_KEY, "bad id!"),
+        (TLS_STORE_INSTANCE_ID_KEY, ""),
+    ] {
+        let error =
+            validate_tls_store_settings(|candidate| (candidate == key).then(|| value.to_string()))
+                .expect_err("an invalid value must fail at settings time");
+        assert!(error.contains(key), "{key}={value:?}: {error}");
+        if value.len() > 1 {
+            assert!(
+                !error.contains(value),
+                "{key}: the configured value must be withheld: {error}"
+            );
+        }
+        // The rule survives the startup diagnostic sanitizer.
+        let rendered = ferrum_edge::startup::sanitize_startup_cause(&error, &[]);
+        assert!(
+            !rendered.contains("<redacted"),
+            "{key}={value:?}: the rule must survive rendering: {rendered}"
+        );
+    }
+}
