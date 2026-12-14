@@ -31122,8 +31122,8 @@ pub(crate) fn x_gateway_error_for_backend_failure(
 /// asked.
 ///
 /// A gateway dispatch-policy refusal taken before any backend dial (the
-/// backend egress policy denying a resolved address, a refused Unix-socket
-/// target, and the like) is `connection_failure`, never `backend_error`: no
+/// backend egress policy denying a resolved address, a DestinationRule
+/// `http1MaxPendingRequests` overflow, and the like) is `connection_failure`, never `backend_error`: no
 /// backend was reached (issue #7645). Its `connection_error` bit stays `false`
 /// on purpose, because that bit also drives `retry_on_connect_failure` and
 /// connect-class circuit-breaker accounting, neither of which may fire for a

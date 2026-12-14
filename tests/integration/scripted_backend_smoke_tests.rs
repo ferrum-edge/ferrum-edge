@@ -613,7 +613,20 @@ async fn in_process_harness_rejects_invalid_backend_allow_ips_override() {
 // ────────────────────────────────────────────────────────────────────────────
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_process_egress_policy_refusal_reads_connection_failure() {
-    let backend_port = reserve_port().await.expect("port").drop_and_take_port();
+    // A live listener on the backend port counts connections, so a refusal
+    // that only looks like one (an ordinary connect failure, or a bypassed
+    // policy) cannot pass: the policy must refuse before any dial.
+    let reservation = reserve_port().await.expect("port");
+    let backend_port = reservation.port;
+    let listener = reservation.into_listener();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept_counter = Arc::clone(&accepted);
+    let accept_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            accept_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
     let yaml = file_mode_yaml_for_backend_with(backend_port, json!({"backend_host": "localhost"}));
     let harness = GatewayHarness::builder()
         .mode_in_process()
@@ -655,6 +668,12 @@ async fn in_process_egress_policy_refusal_reads_connection_failure() {
             "{method}: an egress-policy refusal never reached a backend"
         );
     }
+    assert_eq!(
+        accepted.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the egress policy must refuse before dialing the backend"
+    );
+    accept_task.abort();
 }
 
 // ────────────────────────────────────────────────────────────────────────────
