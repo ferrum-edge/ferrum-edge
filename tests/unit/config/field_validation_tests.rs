@@ -421,8 +421,22 @@ fn test_proxy_http_listen_path_must_start_with_slash_or_regex_prefix() {
     let errs = proxy.validate_fields().unwrap_err();
     assert!(
         errs.iter()
-            .any(|e| e.contains("listen_path must start with '/', '~' (regex), or '=/' (exact)"))
+            .any(|e| e.contains("listen_path must start with `/`, `~` (regex), or `=/` (exact)"))
     );
+    // Issue #7720: the allowed prefixes are fixed text and must survive the
+    // startup diagnostic sanitizer used by `validate` and startup.
+    for errors in [
+        errs,
+        make_proxy("test", "=api").validate_fields().unwrap_err(),
+    ] {
+        for error in errors
+            .iter()
+            .filter(|e| e.contains("listen_path must start"))
+        {
+            let rendered = ferrum_edge::util::deserialization::sanitize_custom_message(error);
+            assert_eq!(&rendered, error, "nothing in the rule is withheld");
+        }
+    }
 }
 
 #[test]
@@ -840,6 +854,43 @@ fn test_consumer_username_too_long() {
     let consumer = make_consumer("test", &"a".repeat(MAX_USERNAME_LENGTH + 1));
     let errs = consumer.validate_fields().unwrap_err();
     assert!(errs.iter().any(|e| e.contains("username")));
+}
+
+/// Issue #7666: resource string limits are UTF-8 byte bounds, and the
+/// diagnostic says so. 200 two-byte characters are 400 bytes.
+#[test]
+fn test_consumer_username_limit_is_reported_in_utf8_bytes() {
+    let consumer = make_consumer("test", &"\u{e9}".repeat(200));
+    let errs = consumer.validate_fields().unwrap_err();
+    assert!(
+        errs.iter().any(|e| e
+            == &format!(
+                "username must not exceed {MAX_USERNAME_LENGTH} bytes (UTF-8) (got 400 bytes)"
+            )),
+        "unexpected diagnostics: {errs:?}"
+    );
+    assert!(
+        !errs.iter().any(|e| e.contains("characters")),
+        "a byte bound must not be reported as characters: {errs:?}"
+    );
+
+    // Exactly at the byte bound is accepted, whatever the character count.
+    let at_bound = "\u{e9}".repeat(MAX_USERNAME_LENGTH / 2);
+    assert!(make_consumer("test", &at_bound).validate_fields().is_ok());
+
+    // Proxy host entries: 90 x `€` is 90 characters but 270 UTF-8 bytes.
+    let mut proxy = make_proxy("test", "/api");
+    proxy.hosts = vec!["\u{20ac}".repeat(90)];
+    let errs = proxy.validate_fields().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.starts_with("host entry") && e.ends_with("bytes (UTF-8) (got 270 bytes)")),
+        "unexpected diagnostics: {errs:?}"
+    );
+    assert!(
+        !errs.iter().any(|e| e.contains("characters")),
+        "a byte bound must not be reported as characters: {errs:?}"
+    );
 }
 
 #[test]
@@ -1924,6 +1975,69 @@ fn test_plugin_config_deeply_nested_json() {
     pc.config = val;
     let errs = pc.validate_fields().unwrap_err();
     assert!(errs.iter().any(|e| e.contains("nesting depth")));
+}
+
+/// Issue #7670: `body_validator` schemas are bounded by the plugin's own
+/// documented 32-level schema audit, not the generic 10-level config budget.
+/// Other `body_validator` fields keep the ordinary budget.
+#[test]
+fn test_body_validator_schema_depth_uses_the_plugin_schema_budget() {
+    use ferrum_edge::plugins::body_validator::BodyValidator;
+
+    /// Schema for a payload whose objects nest `objects` deep; its JSON
+    /// container depth is `2 * objects + 1`.
+    fn nested_schema(objects: usize) -> serde_json::Value {
+        let mut schema = serde_json::json!({"type": "string"});
+        for _ in 0..objects {
+            schema = serde_json::json!({"type": "object", "properties": {"a": schema}});
+        }
+        schema
+    }
+
+    let mut pc = make_plugin_config("bv");
+    pc.plugin_name = "body_validator".into();
+    // 5 and 15 objects deep: container depths 11 and 31 (refused before).
+    for objects in [5, 15] {
+        for field in ["json_schema", "response_json_schema"] {
+            pc.config = serde_json::json!({ field: nested_schema(objects) });
+            assert!(
+                pc.validate_fields().is_ok(),
+                "{field} {objects} objects deep: {:?}",
+                pc.validate_fields()
+            );
+            assert!(BodyValidator::new(&pc.config).is_ok(), "{field} {objects}");
+        }
+    }
+
+    // Past the plugin budget (container depth 33 → scalar at schema depth 33):
+    // still refused, by the generic check or the plugin audit.
+    pc.config = serde_json::json!({"json_schema": nested_schema(16)});
+    let generic = pc.validate_fields();
+    let plugin = BodyValidator::new(&pc.config).err();
+    assert!(
+        generic.is_err() || plugin.as_deref().is_some_and(|e| e.contains("32-level")),
+        "a schema deeper than 32 levels must be refused: {generic:?} / {plugin:?}"
+    );
+    pc.config = serde_json::json!({"json_schema": nested_schema(17)});
+    let errs = pc.validate_fields().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("nesting depth must not exceed 34") && e.contains("json_schema")),
+        "{errs:?}"
+    );
+
+    // Non-schema fields keep the ordinary 10-level budget.
+    let mut deep = serde_json::json!("leaf");
+    for _ in 0..12 {
+        deep = serde_json::json!([deep]);
+    }
+    pc.config = serde_json::json!({"required_fields": deep});
+    let errs = pc.validate_fields().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("nesting depth must not exceed 10")),
+        "{errs:?}"
+    );
 }
 
 #[test]
