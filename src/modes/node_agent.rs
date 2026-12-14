@@ -402,6 +402,25 @@ fn node_agent_mesh_topology() -> Result<crate::modes::mesh::MeshTopology, String
     )
 }
 
+/// Whether this node-agent resolves and publishes its Node UID (issue #7820).
+fn node_identity_lookup_enabled(config: &NodeAgentConfig) -> bool {
+    node_identity_lookup_enabled_for(
+        config.node_waypoint_pod_registry_dir.is_some(),
+        node_agent_mesh_topology(),
+    )
+}
+
+/// Only the Ambient topology consumes the published node identity (its UDP
+/// placement proof and the privileged preflight), and the chart grants
+/// `get nodes` only for it. NodeWaypoint also publishes the pod registry, but a
+/// lookup there could only fail with a 403 every maintenance tick.
+fn node_identity_lookup_enabled_for(
+    registry_published: bool,
+    topology: Result<crate::modes::mesh::MeshTopology, String>,
+) -> bool {
+    registry_published && topology == Ok(crate::modes::mesh::MeshTopology::Ambient)
+}
+
 impl NodeAgentConfig {
     pub fn from_env_config(env_config: &EnvConfig) -> Result<Self, String> {
         let node_name = resolve_ferrum_var("FERRUM_NODE_AGENT_NODE_NAME").ok_or(
@@ -1922,9 +1941,27 @@ async fn run_with_backend(
     // object's pod inventory. An unresolved UID publishes the marker unbound,
     // which the preflight refuses and the migration cleanup phase — which
     // decides from durable node-bound ownership — still accepts.
+    //
+    // Only the Ambient topology consumes this identity (its UDP placement
+    // proof), and the chart grants `get nodes` only there (issue #7820). Every
+    // other topology that publishes the pod registry (NodeWaypoint) makes no
+    // Node API call; it only removes an identity a previous Ambient incarnation
+    // may have left, so nothing can read a predecessor's UID from this registry.
     let udp_node_uid = match config.node_waypoint_pod_registry_dir.as_deref() {
-        Some(registry_dir) => {
+        Some(registry_dir) if node_identity_lookup_enabled(config) => {
             publish_node_identity(&client, config.node_name.as_str(), registry_dir).await
+        }
+        Some(registry_dir) => {
+            if let Err(error) =
+                crate::proxy::udp_placement_migration::retract_node_identity(registry_dir)
+            {
+                warn!(
+                    error = %crate::startup::sanitize_startup_scalar(&error),
+                    "could not remove a node identity left by an earlier Ambient node-agent; \
+                     this topology does not publish one"
+                );
+            }
+            None
         }
         None => None,
     };
@@ -2478,6 +2515,8 @@ where
     // retry cadence; this loop applies its result when it lands, so pod
     // events, CNI calls and the other timers never wait on the API (#7254).
     let mut node_uid_lookup: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
+    // Only the Ambient topology resolves its Node UID (issue #7820).
+    let node_identity_lookup_enabled = node_identity_lookup_enabled(config);
     // The last applied refresh left identity fenced; the capture retry pass
     // stays deferred while its registry-proof retraction is outstanding.
     let mut node_identity_fenced = false;
@@ -2931,7 +2970,7 @@ where
                 // Start the next node-identity revalidation in the background
                 // (see `node_uid_lookup`); at most one is in flight.
                 if node_uid_lookup.is_none()
-                    && config.node_waypoint_pod_registry_dir.is_some()
+                    && node_identity_lookup_enabled
                     && let Some(client) = kube_client.as_ref()
                 {
                     let client = client.clone();
@@ -11007,6 +11046,10 @@ pub mod startup_cleanup_test_seams {
 #[cfg(test)]
 #[path = "../../tests/unit/gateway_core/node_agent_capture_boundary_tests.rs"]
 mod capture_boundary_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/gateway_core/node_agent_node_identity_scope_tests.rs"]
+mod node_identity_scope_tests;
 
 #[cfg(test)]
 mod tests {

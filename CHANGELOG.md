@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Node-agent: NodeWaypoint no longer looks up its Node object every 30 s.** The node UID lookup ran whenever the pod registry was published, which includes NodeWaypoint. The chart grants `get nodes` only to the Ambient topology, so a default NodeWaypoint install got a forbidden GET and a "could not publish this node's Kubernetes UID" warning on every maintenance tick. Only the Ambient topology, the one that consumes the identity, now resolves it. NodeWaypoint just removes a stale identity file at startup. (#7820)
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example
