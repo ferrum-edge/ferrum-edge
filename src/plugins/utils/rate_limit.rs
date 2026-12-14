@@ -753,7 +753,8 @@ impl<A: RateLimitAlgorithm> RedisLimiter<A> {
         crate::config::types::validate_namespace(http_client.namespace())
             .map_err(|error| format!("{plugin_name:?}: invalid Redis namespace: {error}"))?;
         let default_prefix = format!("{}:{plugin_name}:{config_id}", http_client.namespace());
-        let Some(cfg) = RedisConfig::from_plugin_config(config, &default_prefix)? else {
+        let Some(cfg) = RedisConfig::from_plugin_config_for(plugin_name, config, &default_prefix)?
+        else {
             return Ok(None);
         };
         let health_check_interval = Duration::from_secs(cfg.health_check_interval_seconds.max(1));
