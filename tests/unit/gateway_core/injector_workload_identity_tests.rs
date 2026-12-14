@@ -414,6 +414,22 @@ fn invalid_identity_and_key_id_settings_fail_injector_startup() {
             ],
             "Kubernetes Secret key",
         ),
+        (
+            &[
+                ("FERRUM_INJECTOR_JWT_SECRET_REF_NAME", "s"),
+                ("FERRUM_INJECTOR_JWT_SECRET_REF_KEY", "k"),
+                ("FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY", "."),
+            ],
+            "Kubernetes Secret key",
+        ),
+        (
+            &[
+                ("FERRUM_INJECTOR_JWT_SECRET_REF_NAME", "s"),
+                ("FERRUM_INJECTOR_JWT_SECRET_REF_KEY", "k"),
+                ("FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY", "..kid"),
+            ],
+            "Kubernetes Secret key",
+        ),
     ];
     for (vars, expected) in cases {
         let err = parse(vars).expect_err(&format!("{vars:?} must be refused"));

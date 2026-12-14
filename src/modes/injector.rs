@@ -636,7 +636,12 @@ fn jwt_key_id_from_runtime(
 /// The apiserver rejects a Pod whose `secretKeyRef.key` violates this, so a bad
 /// value must fail injector startup rather than every admitted Pod.
 fn validate_kubernetes_secret_data_key(env_key: &str, key: &str) -> Result<(), String> {
-    let valid = key.len() <= 253
+    // apimachinery `IsConfigMapKey`: also never `.`, and never `..` or a
+    // `..` prefix (reserved for the projected-volume atomic writer).
+    let valid = !key.is_empty()
+        && key.len() <= 253
+        && key != "."
+        && !key.starts_with("..")
         && key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
@@ -645,7 +650,7 @@ fn validate_kubernetes_secret_data_key(env_key: &str, key: &str) -> Result<(), S
     } else {
         Err(format!(
             "`{env_key}` must be a Kubernetes Secret key (letters, digits, `-`, `.`, `_`; at \
-             most 253 characters)"
+             most 253 characters; not `.` and not starting with `..`)"
         ))
     }
 }
