@@ -499,7 +499,7 @@ fn compile_configured_value(
 /// Whether `dest` is a gateway-owned header destination from the primary
 /// egress strip inventory, the generated forwarding family, or Host, under
 /// the backend folding (`_` ≡ `-`, ASCII case-insensitive).
-fn is_gateway_owned_header_destination(dest: &str) -> bool {
+pub(crate) fn is_gateway_owned_header_destination(dest: &str) -> bool {
     use crate::proxy::headers::{
         BACKEND_REQUEST_STRIP_HEADER_NAMES, PROXY_GENERATED_FORWARDING_HEADER_NAMES,
         field_names_equivalent_for_backends,

@@ -290,7 +290,9 @@ spec:
 When the configured set omits a label key carried by a workload that has this
 sidecar's identity, no inbound route is materialized for the local Service and
 the sidecar logs `No local workload matches FERRUM_MESH_WORKLOAD_LABELS` with
-the omitted keys. (A differing value, such as a `pod-template-hash` that
+the omitted keys (as does the control plane when it resolves the sidecar's
+local-inbound view for a Sidecar resource). Only operator-supplied labels are
+diagnosed: with the variable unset, an inferred label set never triggers it. (A differing value, such as a `pod-template-hash` that
 discovery has not observed yet mid-rollout, also matches nothing but is not
 reported, since it resolves once the new Pod is discovered.)
 

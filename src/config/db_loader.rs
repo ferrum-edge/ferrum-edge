@@ -15561,14 +15561,20 @@ fn strict_datetime_column(
     })
 }
 
-/// Decode stored timestamp text the way the chrono-based loader did (issue
-/// #7419): strict RFC 3339, else SQLite's `CURRENT_TIMESTAMP` default
-/// (`YYYY-MM-DD HH:MM:SS`, UTC). An instant outside `UtcTimestamp`'s year
-/// range is an error like any other undecodable value.
+/// Decode stored timestamp text: strict RFC 3339 (what Ferrum writes), else
+/// SQLite's and MySQL's `CURRENT_TIMESTAMP` default (`YYYY-MM-DD HH:MM:SS`,
+/// UTC), as the chrono-based loader did (issue #7419), else PostgreSQL's
+/// `CURRENT_TIMESTAMP` default cast to TEXT (`YYYY-MM-DD HH:MM:SS.ffffff+00`).
+/// Rows that keep the V001 schema's column defaults store the last form on
+/// PostgreSQL; before it was accepted they fell back to "now" on every load,
+/// so a rejected delta never repeated its fingerprint (issue #7686). An
+/// instant outside `UtcTimestamp`'s year range is an error like any other
+/// undecodable value.
 fn parse_stored_timestamp(raw: &str) -> Result<UtcTimestamp, crate::time_compat::TimestampError> {
     crate::time_compat::parse_rfc3339_chrono(raw)
         .or_else(|_| crate::time_compat::parse_naive_from_str_chrono(raw, "%Y-%m-%d %H:%M:%S"))
         .and_then(|parsed| parsed.to_utc_timestamp())
+        .or_else(|_| crate::time_compat::parse_postgres_datetime_text(raw))
 }
 
 fn row_to_gateway_trust_bundle_inner(
