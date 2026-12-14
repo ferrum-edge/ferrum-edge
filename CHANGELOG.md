@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Mesh: `FERRUM_MESH_CAPTURE_UDP_ENABLED=true` on a topology with no UDP relay logs its warning.** EgressGateway, EastWestGateway, ServiceWaypoint and NodeWaypoint correctly emitted no UDP capture listener, but the documented one-time warning was never logged, because it sat in a helper only the Sidecar and Ambient arms call. It is now logged once at mesh startup. (#7786)
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example
