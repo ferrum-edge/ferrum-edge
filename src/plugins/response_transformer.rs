@@ -390,6 +390,37 @@ impl ResponseTransformer {
             })
     }
 
+    /// A `HEAD` response keeps the `Content-Length` on its header map because
+    /// it describes the representation a `GET` would return. Body rules only
+    /// run on a body, so on `HEAD` that field still carries the backend's
+    /// untransformed length while a `GET` returns the rewritten document with a
+    /// recomputed one (issue #7652). When this instance's body rules would
+    /// apply to the declared media type, the transformed length is unknown
+    /// without the body, so the field is dropped (RFC 9110 §9.3.2 lets a
+    /// `HEAD` response omit it).
+    fn drop_head_content_length_under_body_rules(
+        &self,
+        ctx: &RequestContext,
+        response_headers: &mut HashMap<String, String>,
+    ) {
+        if self.body_rules.is_empty()
+            || !self.rules_enabled
+            || !ctx.method.eq_ignore_ascii_case("HEAD")
+        {
+            return;
+        }
+        // Same media-type scope as `transform_response_body`: an absent
+        // `Content-Type` is treated as JSON; declared non-JSON and framed gRPC
+        // representations are never rewritten.
+        let transformable = response_headers.get("content-type").is_none_or(|ct| {
+            body_transform::is_json_content_type(ct)
+                && !body_transform::is_framed_grpc_content_type(ct)
+        });
+        if transformable {
+            response_headers.remove("content-length");
+        }
+    }
+
     /// `fired_write_keys`, when `Some`, collects every key this rule set wrote
     /// WHOLE — that is, wrote a complete value that net-diff mutation tracking
     /// cannot be relied on to notice:
@@ -1068,6 +1099,7 @@ impl Plugin for ResponseTransformer {
             return;
         }
         self.apply_static_header_rules(response_headers, false, None);
+        self.drop_head_content_length_under_body_rules(ctx, response_headers);
         // Route-level transforms are applied once after the last eligible
         // response_transformer by proxy core — do not take or apply them here.
     }
@@ -1385,6 +1417,7 @@ impl Plugin for ResponseTransformer {
             true,
             track_owned.then_some(&mut fired_write_keys),
         );
+        self.drop_head_content_length_under_body_rules(ctx, response_headers);
         // Route-level overrides are applied exactly once by proxy core after
         // the last eligible response_transformer — see
         // `finalize_route_override_response_headers`. Applying them here would

@@ -95,6 +95,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the complete set (with a downward-API `pod-template-hash` example) or leaving
   it unset.
 
+- **`response_transformer` no longer reports the untransformed length on `HEAD`
+  (#7652).** Body rules never run on a `HEAD` response, so it kept the
+  backend's `Content-Length` while a `GET` returned the rewritten document with
+  a different length. With body rules configured and a JSON (or absent)
+  `Content-Type`, `HEAD` now omits `Content-Length`.
+
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
   The HTTP/3 cross-protocol plain bridge's three remaining direct request-side
   error terminals — `413` for an oversized declared `Content-Length` on a
