@@ -20948,8 +20948,10 @@ components:
           items:
             $ref: "#/components/schemas/AdminMetricsCircuitBreaker"
           description: |
-            Circuit breaker states for direct-backend proxies (no `target`) and
-            per-upstream-target breakers (`target` = `host:port`). Only proxies
+            Circuit breaker states. Upstream-backed proxies and direct-backend
+            HTTP-family proxies report one breaker per `host:port` `target`;
+            only direct-backend stream proxies (`tcp`, `tcps`, `udp`, `dtls`)
+            report a per-proxy breaker without `target`. Only proxies
             with circuit breaker config that have been accessed appear here.
         health_check:
           $ref: "#/components/schemas/AdminMetricsHealthCheck"
@@ -21128,9 +21130,13 @@ components:
         - **open**: Failures exceeded threshold, requests rejected with 503
         - **half_open**: Timeout elapsed, limited probe requests allowed to test recovery
 
-        Direct-backend proxies (no upstream) emit one per-proxy entry without
-        `target`. Proxies with upstream targets emit one independent breaker per
-        target and include `target` as `host:port`.
+        Proxies with upstream targets emit one independent breaker per target
+        and include `target` as `host:port`. Direct-backend HTTP-family proxies
+        (`backend_scheme` `http`/`https`, including gRPC and WebSocket traffic)
+        are keyed by the dispatched backend `host:port` (normally
+        `backend_host:backend_port`) and report it as `target` too. Only
+        direct-backend stream proxies (`tcp`, `tcps`, `udp`, `dtls`) emit a
+        per-proxy entry without `target`.
 
         Runtime cache keys are namespace-qualified; authenticated admin output
         keeps the original resource id in `proxy_id` and exposes `namespace`
@@ -21147,9 +21153,11 @@ components:
         target:
           type: string
           description: |
-            Upstream target `host:port` this breaker is scoped to. Present for
-            per-target (upstream) breakers; omitted for direct-backend
-            (per-proxy) breakers.
+            Target `host:port` this breaker is scoped to: the upstream target,
+            or the dispatched backend (normally `backend_host:backend_port`) for
+            a direct-backend HTTP-family proxy. Omitted only for direct-backend
+            stream proxies (`tcp`, `tcps`, `udp`, `dtls`), whose breaker is
+            per-proxy.
           example: "10.0.2.1:8080"
         state:
           type: string
