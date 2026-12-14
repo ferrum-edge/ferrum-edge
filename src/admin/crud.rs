@@ -6078,8 +6078,15 @@ impl AdminResource for Proxy {
             let transport_changed = existing
                 .map(|proxy| proxy.dispatch_kind.is_udp() != resource.dispatch_kind.is_udp())
                 .unwrap_or(false);
+            // The OS probe asks whether *this host* can bind the port. A
+            // namespace this process does not serve is bound by another fleet
+            // on other hosts, never here, so this host's sockets (including
+            // this gateway's own listener for its namespace) say nothing
+            // about it (issue #7716). In-namespace port uniqueness is still
+            // enforced by the stream-proxy validation above.
             let should_probe = (existing.is_none() || port_changed || transport_changed)
-                && !shares_existing_stream_port;
+                && !shares_existing_stream_port
+                && super::namespace_served_by_local_data_plane(state, namespace);
             if should_probe
                 && let Err(error) = check_port_available(
                     port,

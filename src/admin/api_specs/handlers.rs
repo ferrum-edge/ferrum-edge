@@ -2714,9 +2714,13 @@ async fn validate_bundle(
                     let transport_changed = existing_proxy
                         .map(|p| p.dispatch_kind.is_udp() != proxy.dispatch_kind.is_udp())
                         .unwrap_or(false);
+                    // Another fleet binds an unserved namespace's listeners
+                    // on other hosts, so this host's sockets say nothing about
+                    // them (issue #7716; same rule as Proxy::after_validate).
                     let should_probe =
                         (existing_proxy.is_none() || port_changed || transport_changed)
-                            && !shares_existing_stream_port;
+                            && !shares_existing_stream_port
+                            && crate::admin::namespace_served_by_local_data_plane(state, namespace);
                     if should_probe
                         && let Err(error) = crate::admin::crud::check_port_available(
                             port,
@@ -4531,6 +4535,29 @@ pub async fn handle_post_api_spec(
                 )));
             }
         };
+
+    // A spec already stored for this proxy is a 409 "already exists", not a
+    // resource-validation failure: check it before `validate_bundle`, whose
+    // listen-path overlap check would otherwise match the spec's own stored
+    // proxy and answer 422 (issue #7712). The namespace admission guard is
+    // held, so no concurrent create can land between this check and persist.
+    match db
+        .get_api_spec_conditional_meta_by_proxy(namespace, &bundle.proxy.id)
+        .await
+    {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return Ok(json_resp(
+                StatusCode::CONFLICT,
+                &json!({
+                    "error": "API spec conflict: a spec already exists for this proxy; replace \
+                              it with PUT /api-specs/{id} (find it with GET \
+                              /api-specs/by-proxy/{proxy_id})"
+                }),
+            ));
+        }
+        Err(error) => return Ok(error_response(classify_db_error(error))),
+    }
 
     // Validate: field checks + DB cross-checks (listen_path uniqueness, etc.)
     let ValidatedBundle { bundle, metadata } = match validate_bundle(
