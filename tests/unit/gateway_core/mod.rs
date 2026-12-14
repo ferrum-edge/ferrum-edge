@@ -37,6 +37,7 @@ mod client_write_stall_tests;
 #[cfg(unix)]
 mod cni_install_mode_tests;
 mod cni_ownership_tests;
+mod cni_recovery_owner_scope_tests;
 mod collection_object_admission_tests;
 mod config_delta_namespace_prune_tests;
 mod config_delta_tests;
