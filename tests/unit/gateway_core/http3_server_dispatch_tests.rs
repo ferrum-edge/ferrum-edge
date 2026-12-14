@@ -4807,7 +4807,7 @@ const H3_REQUEST_FIN_ENTRY_POINTS: [(&str, &str, &str, &str, &str); 5] = [
         "/// Send an HTTP/3 request to the specified backend.\n    pub async fn request(",
         "\n}\n\n/// Create a shared QUIC endpoint",
         H3_STANDALONE_FIN,
-        "letresponse=stream.recv_response().await?;",
+        "letresponse=recv_h3_final_response(&mutstream).await?;",
     ),
     (
         "streaming request body",
