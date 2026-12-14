@@ -576,9 +576,13 @@ without a restart. These bounds are deliberate and tested:
   ends is cut off when its QUIC endpoint closes (at once when that budget is
   `0`). A request that still reaches an old connection after the retirement,
   racing that close, is answered `421 Misdirected Request` (gRPC
-  `UNAVAILABLE`; HTTP/1 also closes the connection) and is never routed under
-  the old class. A client that retries on a new connection reaches the
-  replacement once it is bound, normally in the same reconcile. If the old
+  `UNAVAILABLE`; HTTP/1 also closes the connection), or, for an HTTP/3 stream
+  that arrives after the server sent `GOAWAY`, refused with
+  `H3_REQUEST_REJECTED`. It is never routed under the old class. A client that
+  retries on a new connection with the replacement's protocol (HTTPS after an
+  HTTP→HTTPS flip, plaintext HTTP/1.1 or HTTP/2 after an HTTPS→HTTP flip, since
+  only an HTTPS listener serves HTTP/3) reaches the replacement once it is
+  bound, normally in the same reconcile. If the old
   listener does not finish retiring within 10 seconds (for example while its
   HTTP/3 connections drain), the replacement is deferred to the next reconcile
   and an early retry can be refused. A client that does not retry a request
