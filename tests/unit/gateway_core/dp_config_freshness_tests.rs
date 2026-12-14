@@ -1009,3 +1009,32 @@ fn a_disabled_bound_ignores_cp_source_staleness() {
             .is_none()
     );
 }
+
+/// A change of the CP's source state bumps the state word's generation (and
+/// keeps the stale bit), so a deadline-monitor verdict computed against the
+/// previous source state cannot commit a latch after a recovery (review of
+/// #7639).
+#[test]
+fn a_cp_source_change_invalidates_in_flight_verdicts() {
+    let epoch = epoch();
+    let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_snapshot_applied_at(epoch);
+    let before = freshness.state_word();
+    freshness.record_cp_source_status_at(at(epoch, 10), secs(10));
+    let stale_source = freshness.state_word();
+    assert_ne!(before >> 1, stale_source >> 1);
+    assert_eq!(stale_source & 1, 0);
+
+    // Latch, then recover: the generation moves again and the stale bit stays
+    // until an applied snapshot clears it.
+    assert!(freshness.evaluate_at(at(epoch, 600)).stale);
+    let latched = freshness.state_word();
+    freshness.record_cp_source_status_at(at(epoch, 601), Duration::ZERO);
+    let recovered = freshness.state_word();
+    assert_ne!(latched >> 1, recovered >> 1);
+    assert_eq!(recovered & 1, 1);
+    assert!(freshness.evaluate_at(at(epoch, 602)).stale);
+    freshness.record_snapshot_applied_at(at(epoch, 603));
+    assert!(!freshness.evaluate_at(at(epoch, 603)).stale);
+}

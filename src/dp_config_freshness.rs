@@ -525,6 +525,16 @@ impl DpConfigFreshness {
         };
         let previous = self.cp_source_synced_ms.swap(synced, Ordering::AcqRel);
         if previous != synced {
+            // Bump the generation (keeping the stale bit) so a concurrent
+            // evaluator that read the previous source state cannot commit a
+            // latch after this change: a source that recovered just as the
+            // monitor computed its verdict must not leave the DP stale with
+            // nothing left to trigger the recovery resubscribe.
+            let _ = self
+                .state
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    Some((((current >> 1) + 1) << 1) | (current & STALE_BIT))
+                });
             self.wake();
             self.evaluate_at(now);
         }

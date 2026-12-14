@@ -1982,6 +1982,26 @@ fn source_failover_counts_unreachable_cps_as_tried() {
     );
 }
 
+/// The re-probe deadline is fixed by the round's first stay and survives
+/// reconnects, so a primary-retry timer shorter than the re-probe interval
+/// cannot postpone it forever (review of #7639).
+#[test]
+fn source_failover_reprobe_deadline_survives_reconnects() {
+    use std::time::Duration;
+    let start = std::time::Instant::now();
+    let after = Duration::from_secs(60);
+    let mut state = CpSourceFailoverState::new();
+    assert_eq!(state.reprobe_deadline(start, after), start + after);
+    // A later stream (after a primary retry) gets the same deadline.
+    assert_eq!(
+        state.reprobe_deadline(start + Duration::from_secs(45), after),
+        start + after
+    );
+    state.reset();
+    let later = start + Duration::from_secs(90);
+    assert_eq!(state.reprobe_deadline(later, after), later + after);
+}
+
 #[test]
 fn source_unavailable_failover_moves_to_the_next_cp_without_sleeping_or_backoff() {
     let mut state = MultiCpBackoffState::new();

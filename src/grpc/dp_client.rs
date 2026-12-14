@@ -1545,10 +1545,12 @@ struct StreamSourceState {
     /// When to re-probe the other CPs while staying on this source-stale CP.
     reprobe_at: Option<tokio::time::Instant>,
     /// This CP reported a reachable source before its FULL_SNAPSHOT applied.
-    /// The failover round restarts only once that snapshot is accepted, so a
-    /// CP with a reachable source but unusable configuration cannot keep the
-    /// DP cycling away from a usable source-stale CP.
-    reset_round_on_apply: bool,
+    /// The previous CP's source staleness is cleared and the failover round
+    /// restarts only once that snapshot is accepted: a CP with a reachable
+    /// source but unusable configuration must neither erase the age of the
+    /// configuration the DP is still serving nor keep the DP cycling away
+    /// from a usable source-stale CP.
+    fresh_source_pending: bool,
 }
 
 /// Apply the configuration-source freshness a CP stamped on an admitted frame
@@ -1575,11 +1577,11 @@ fn observe_cp_source_frame(
     reprobe_after: Duration,
 ) -> Option<DpStreamEnd> {
     if config_source_stale_ms == 0 {
-        crate::dp_config_freshness::record_cp_source_status(Duration::ZERO);
         if base_applied {
+            crate::dp_config_freshness::record_cp_source_status(Duration::ZERO);
             source_failover.reset();
         } else {
-            stream.reset_round_on_apply = true;
+            stream.fresh_source_pending = true;
         }
         stream.reprobe_at = None;
         if stream.stale_seen && crate::dp_config_freshness::is_stale() {
@@ -1588,7 +1590,7 @@ fn observe_cp_source_frame(
         stream.stale_seen = false;
         return None;
     }
-    stream.reset_round_on_apply = false;
+    stream.fresh_source_pending = false;
     if !base_applied && source_failover.should_leave(cp_count) {
         return Some(DpStreamEnd::CpSourceUnavailable { reprobe: false });
     }
@@ -1600,7 +1602,9 @@ fn observe_cp_source_frame(
         return Some(DpStreamEnd::CpSourceUnavailable { reprobe: false });
     }
     if cp_count > 1 && stream.reprobe_at.is_none() {
-        stream.reprobe_at = Some(tokio::time::Instant::now() + reprobe_after);
+        stream.reprobe_at = Some(tokio::time::Instant::from_std(
+            source_failover.reprobe_deadline(std::time::Instant::now(), reprobe_after),
+        ));
     }
     None
 }
@@ -3029,6 +3033,14 @@ async fn connect_and_subscribe_with_startup_ready_inner(
                             cp_frontend_tls_materialized.as_ref(),
                         )
                         .await;
+                        // A CP that reported a reachable source has now also
+                        // delivered usable configuration: clear the previous
+                        // CP's source staleness before this apply is dated,
+                        // and restart the source-failover round (issue #7639).
+                        if std::mem::take(&mut source_state.fresh_source_pending) {
+                            crate::dp_config_freshness::record_cp_source_status(Duration::ZERO);
+                            source_failover.reset();
+                        }
                         update_state_config_received(connection_state);
                         received_config = true;
                         // Watermark is the monotonic value from fencing policy
@@ -3054,12 +3066,6 @@ async fn connect_and_subscribe_with_startup_ready_inner(
                         );
                         let first_base_on_subscription = !subscription.base_applied;
                         subscription.note_full_snapshot_accepted();
-                        // A CP that reported a reachable source has now also
-                        // delivered usable configuration: restart the
-                        // source-failover round (issue #7639).
-                        if std::mem::take(&mut source_state.reset_round_on_apply) {
-                            source_failover.reset();
-                        }
                         if first_base_on_subscription && !skip_startup_readiness_work {
                             // Bind failures are non-fatal in DP mode —
                             // do not tear down a healthy ConfigSync

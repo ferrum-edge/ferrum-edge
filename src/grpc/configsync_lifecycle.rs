@@ -1216,6 +1216,11 @@ pub fn advance_multi_cp_backoff(
 pub struct CpSourceFailoverState {
     /// Indexes of the CPs attempted in this round.
     tried: std::collections::BTreeSet<usize>,
+    /// When the DP first stayed on a source-stale CP in this round. The
+    /// re-probe is due a fixed interval after it, across reconnects, so a
+    /// primary-retry timer shorter than the re-probe interval cannot keep
+    /// postponing it.
+    staying_since: Option<std::time::Instant>,
 }
 
 impl CpSourceFailoverState {
@@ -1239,6 +1244,18 @@ impl CpSourceFailoverState {
     /// re-probe interval elapsed: start a fresh round.
     pub fn reset(&mut self) {
         self.tried.clear();
+        self.staying_since = None;
+    }
+
+    /// The DP stays on a source-stale CP: when to re-probe the others. The
+    /// first stay of a round fixes the deadline at `now + after`.
+    pub fn reprobe_deadline(
+        &mut self,
+        now: std::time::Instant,
+        after: std::time::Duration,
+    ) -> std::time::Instant {
+        let since = *self.staying_since.get_or_insert(now);
+        since.checked_add(after).unwrap_or(since)
     }
 
     /// CPs attempted in this round.
