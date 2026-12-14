@@ -206,8 +206,11 @@ A volume created by an older image at that path, or a bind mount, keeps its
 own ownership: chown it to `65532:65532` first. Alternatively keep the spool
 on the existing `/data` volume with
 `FERRUM_ADMIN_AUDIT_SPOOL_DIR=/data/audit-spool`. Confirm with the credentialed
-`GET /health`: `audit_pipeline.durability` is `"spool"` when the spool is
-usable and `"memory"` (with `status: "degraded"`) when it is not.
+`GET /health`: `audit_pipeline.durability` is `"spool"` when the spool opened at
+startup and `"memory"` (with `status: "degraded"`) when it did not. It does not
+change if the spool later fills up or becomes unwritable; that shows as
+`audit_pipeline.available: false` with a `last_unavailable_reason`, so check
+both.
 
 Kubernetes volumes also rely on storage permissions rather than Docker's volume
 copy-up. The gateway Helm chart already sets UID/GID and `fsGroup` to `65532`;
