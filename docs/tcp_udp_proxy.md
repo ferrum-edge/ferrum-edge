@@ -548,7 +548,7 @@ TCP connections are monitored for idle activity. When no data is transferred in 
 - A watchdog compares the last activity timestamp against the timeout. It ticks every 1 second for sub-30s timeouts and every 5 seconds for 30s+ timeouts, reducing timer churn for production-length connections
 - When the timeout fires, the connection is closed gracefully and logged as a TCP idle timeout
 - Connections with active data flow in either direction are never affected
-- On Linux, plaintext TCP connections (no TLS on either side) use `splice(2)` zero-copy relay, eliminating userspace memory copies entirely, **for unauthenticated sessions**. A session admitted with an authorization deadline (an authenticated relay carrying authorization/revocation bounds) cannot hand its sockets to the kernel — the deadline must stay enforceable in userspace — so it always keeps the deadline-aware userspace relay instead (issue #3816). The splice loops enforce `tcp_idle_timeout_seconds`, the global half-close cap (`FERRUM_TCP_HALF_CLOSE_MAX_WAIT_SECONDS`), `backend_read_timeout_ms`, and `backend_write_timeout_ms` directly via per-direction watermarks, so configuring any of those does not demote the connection to a userspace copy. Frontend-TLS TCP connections use `splice(2)` too when — and only when — the TLS session can be handed to the kernel TLS ULP; see "Frontend-TLS kTLS splice" below. Every connection that cannot be handed off keeps the userspace rustls relay and reports `splice=false` in its stream transaction summary.
+- On Linux, plaintext TCP connections (no TLS on either side) use `splice(2)` zero-copy relay, eliminating userspace memory copies entirely, **for unauthenticated sessions**. A session admitted with an authorization deadline (an authenticated relay carrying authorization/revocation bounds) cannot hand its sockets to the kernel — the deadline must stay enforceable in userspace — so it always keeps the deadline-aware userspace relay instead (issue #3816). The splice loops enforce `tcp_idle_timeout_seconds`, the global half-close cap (`FERRUM_TCP_HALF_CLOSE_MAX_WAIT_SECONDS`), `backend_read_timeout_ms`, and `backend_write_timeout_ms` directly via per-direction watermarks, so configuring any of those does not demote the connection to a userspace copy. Frontend-TLS TCP connections use `splice(2)` too when — and only when — the TLS session can be handed to the kernel TLS ULP; see "Frontend-TLS kTLS splice" below. Every connection that cannot be handed off keeps the userspace rustls relay; the `debug`-level `TCP connection completed` log line reports `splice=false` for it (the stream transaction summary carries no `splice` field).
 - TLS userspace relays additionally collapse to `tokio::io::copy_bidirectional_with_sizes` (no per-direction tracking) when the TCP idle timeout, TCP half-close cap, `backend_read_timeout_ms`, and `backend_write_timeout_ms` are all disabled (`0`) **and no authorization deadline or revocation bound is armed**; any non-zero bound, an authorization deadline, or a revocation bound opts into the direction-tracking copy path so the bound stays enforceable.
 
 ```yaml
@@ -678,14 +678,53 @@ install on this socket, leaving ENOMEM-class kernel failure.
 
 ### Observability and semantics
 
-A handed-off connection reports `splice=true` in its stream transaction
-summary; a fallback reports `splice=false`. Peer certificate identity (mTLS),
+Which path a connection took is visible only in `debug`-level logs: the
+`TCP connection completed` line (enable `debug` for `ferrum_edge::proxy`, e.g. `FERRUM_LOG_LEVEL=info,ferrum_edge::proxy=debug`) carries
+`splice=true` for a handed-off connection and `splice=false` for a fallback, and
+a handoff also logs `kTLS: kernel TLS installed from the unbuffered handshake`.
+The stream transaction summary that the logging plugins export carries no
+`splice` (or kTLS) field on either path. Peer certificate identity (mTLS),
 SNI, `on_stream_connect` plugin ordering, `tcp_idle_timeout_seconds`,
 the global half-close cap (`FERRUM_TCP_HALF_CLOSE_MAX_WAIT_SECONDS`), `backend_read_timeout_ms`,
-`backend_write_timeout_ms`, byte accounting, and first-failure direction
-attribution are configured, enforced and reported identically on both paths —
-the kTLS socket carries plaintext to userspace, so it feeds the same splice
-loops as a plain-to-plain relay.
+and `backend_write_timeout_ms` are configured and enforced identically on both
+paths — the kTLS socket carries plaintext to userspace, so it feeds the same
+splice loops as a plain-to-plain relay. Enforcement timing, byte accounting, and first-failure
+attribution are **not** always identical: the cases below are classified
+differently, so the same client behaviour can produce different stream
+summaries on the two paths:
+
+- **A client FIN without `close_notify`.** On the userspace (buffered rustls)
+  path, a client that closes TCP without sending a TLS `close_notify` is treated
+  as an ordinary teardown: the summary reports `disconnect_cause:
+  "graceful_shutdown"` with no `connection_error`. On a handed-off kTLS
+  connection the same close is a truncation (see "A bare FIN is a truncation,
+  not an EOF" below), reported as `disconnect_cause: "recv_error"` with
+  `connection_error: "kTLS receive side: peer closed without an authenticated
+  close_notify (TLS truncation)"`. Many TLS clients skip `close_notify`, so
+  enabling `FERRUM_KTLS_ENABLED` can raise the rate of `recv_error` stream
+  summaries with no change in client behaviour; account for that in error-rate
+  alerts.
+- **A write error after one direction closed cleanly.** When traffic has
+  flowed both ways and one direction has reached a clean EOF, the userspace
+  relay treats a `BrokenPipe`, `ConnectionReset`, or `WriteZero` on the
+  remaining direction as the tail of a graceful close; the kTLS splice drain
+  reports it as an attributed failure.
+- **All relay bounds disabled.** With `tcp_idle_timeout_seconds`, the
+  half-close cap, `backend_read_timeout_ms`, and `backend_write_timeout_ms` all
+  `0` and no authorization or revocation bound, the userspace relay uses a
+  plain bidirectional copy (see above): a failure there is reported with an
+  unknown direction, the bytes moved by the copy itself are reported as zero
+  (an inspected prefix forwarded before the copy is still counted), and the
+  missing-`close_notify` normalization above does not apply.
+- **A short half-close cap next to long timeouts.** The userspace relay picks
+  its watchdog tick from the half-close cap as well as the idle and backend
+  timeouts; the kTLS relay picks it from the idle and backend timeouts only.
+  During a kTLS half-close drain, if the idle timeout or the remaining
+  direction's backend timeout is active, the cap is checked on that tick (every
+  5 s when those bounds are all 30 s or more); only when neither is active is
+  the cap timed directly. So with a cap under 30 s next to 30 s-or-longer
+  timeouts, a half-closed kTLS connection can outlive the cap by a few seconds
+  and finish normally where the userspace relay would have timed it out.
 
 One deliberate difference remains inside `backend_write_timeout_ms`, and it is
 about *when the watermark disarms*, not about the timer's meaning or its
@@ -1425,10 +1464,12 @@ Port conflicts are detected at multiple levels depending on the operating mode:
 |-------|---------------|-----------|---------|---------|
 | Port uniqueness across proxies | Admin API (DB query) | Config load | Admin API (DB query) | N/A (read-only) |
 | Gateway reserved port conflict | Admin API (reject) | Startup (fatal) | Skipped¹ | Startup (warn) |
-| OS-level port availability | Admin API (probe) | Startup (fatal) | Skipped¹ | Startup (warn) |
+| OS-level port availability | Admin API (probe; skipped² for a namespace this gateway does not serve) | Startup (fatal) | Skipped¹ | Startup (warn) |
 | Bind failure at listener start | Startup: fatal | Startup: fatal | N/A (no proxy) | Startup: warn, runtime: warn |
 
 ¹ In CP mode, stream proxies run on remote Data Plane nodes, not the CP host. The CP cannot probe DP ports, so local port checks are skipped. Port conflicts are caught when the DP attempts to bind.
+
+² A database-mode gateway also stores writes for namespaces it does not serve (`X-Ferrum-Namespace` other than `FERRUM_NAMESPACE`; the response carries `x-ferrum-namespace-unserved: true`). Those listeners are bound by that namespace's own gateways on their hosts, never here, so the Admin API (single writes and `POST /batch`) does not probe this host for them. Port uniqueness within the target namespace and the reserved-port check still apply.
 
 **Database mode** provides the strongest pre-flight validation: the Admin API rejects a stream proxy configuration if the port conflicts with a gateway reserved port or is already bound by another process on the host.
 

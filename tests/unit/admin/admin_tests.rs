@@ -2449,3 +2449,14 @@ fn acme_certificate_store_update_existing_rejects_missing() {
         .expect("update existing acme cert");
     assert_eq!(updated.id, "acme-missing");
 }
+
+/// Issue #7684: `GET /backup` tells lease contention (`503`, retry later) from
+/// a datastore failure (cached-config fallback). The contention marker must be
+/// visible through the outer `MtlsDnsAdmissionUnavailable` context.
+#[test]
+fn namespace_config_admission_contention_is_told_from_datastore_failure() {
+    let (contention, datastore_failure) =
+        ferrum_edge::_test_support::namespace_config_admission_lease_busy_classification_for_test();
+    assert!(contention, "lease contention must be recognised");
+    assert!(!datastore_failure, "a datastore failure is not contention");
+}

@@ -82,6 +82,8 @@ separate gates from this constructor policy.
 **Example** (file mode YAML):
 
 ```yaml
+version: "1"
+
 plugin_configs:
   # Global — applies to ALL proxies automatically
   - id: global-logging
@@ -304,7 +306,7 @@ Every gateway-generated HTTP `401` carries at least one applicable `WWW-Authenti
 
 Only equivalent challenges are merged — the same auth-scheme (case-insensitive) with the same `token68` or the same parameter set (names case-insensitive, values exact, order-insensitive). Challenges that differ in realm or in any parameter are distinct alternatives and are all listed: `jwt_auth` beside `oidc_relying_party` answers `Bearer error="invalid_token", Bearer realm="oidc"`, and a custom mechanism offering two `Digest` algorithms for one realm (RFC 7616 §3.7) keeps both.
 
-For example, a route chaining `key_auth`, `jwt_auth`, and `basic_auth` that receives an unknown API key and a malformed JWT answers `WWW-Authenticate: ApiKey realm="ferrum-edge", Bearer error="invalid_token", Basic realm="ferrum-edge", charset="UTF-8"`, and with no credential at all `ApiKey realm="ferrum-edge", Bearer, Basic realm="ferrum-edge", charset="UTF-8"`.
+Chain order is plugin priority order (`jwt_auth` 1100, `key_auth` 1200, `basic_auth` 1300, adjusted by any `priority_override`), not the order of the proxy's `plugins:` list. For example, a route chaining `key_auth`, `jwt_auth`, and `basic_auth` that receives an unknown API key and a malformed JWT answers `WWW-Authenticate: Bearer error="invalid_token", ApiKey realm="ferrum-edge", Basic realm="ferrum-edge", charset="UTF-8"`, and with no credential at all `Bearer, ApiKey realm="ferrum-edge", Basic realm="ferrum-edge", charset="UTF-8"`.
 
 | Mechanism | Absent credential | Malformed credential | Invalid, unknown, or failed credential |
 |---|---|---|---|
@@ -988,7 +990,7 @@ Unknown top-level configuration keys are rejected at admission with an actionabl
 
 Each entry is serialized as a single JSON line followed by a newline (`\n`), making the output compatible with NDJSON/JSON Lines consumers.
 
-The TCP connection is persistent — it is reused across batches and automatically re-established on write failure, write/flush timeout, connect/handshake timeout, or disconnect. Delivery is at-least-once: a timeout or I/O error after a partial write may cause the full batch to be retried, so collectors must tolerate duplicates. TLS uses the gateway's global CA bundle (`FERRUM_TLS_CA_BUNDLE_PATH`), skip-verify setting (`FERRUM_TLS_NO_VERIFY`), and CRL list (`FERRUM_TLS_CRL_FILE_PATH`). A selected custom CA bundle is admitted atomically: every certificate record must parse and be usable as a trust root, and an empty bundle rejects the candidate while the last-known-good logger remains active.
+The TCP connection is persistent — it is reused across batches and automatically re-established on write failure, write/flush timeout, connect/handshake timeout, or disconnect. Before a cached connection is reused for a batch, the sink checks without blocking whether the collector has closed it (FIN/RST, or TLS `close_notify`; TLS is read through rustls, so TLS 1.3 session tickets do not count) and reconnects first, so a collector restart between batches does not swallow the next batch into the dead socket. Delivery is at-least-once for failures the sink can observe: a timeout or I/O error after a partial write may cause the full batch to be retried, so collectors must tolerate duplicates. Plain TCP has no application-level acknowledgement, so bytes already accepted by the local socket when the collector crashes mid-batch can still be lost without a sink error; use `http_logging` or `kafka_logging` when that loss is unacceptable. TLS uses the gateway's global CA bundle (`FERRUM_TLS_CA_BUNDLE_PATH`), skip-verify setting (`FERRUM_TLS_NO_VERIFY`), and CRL list (`FERRUM_TLS_CRL_FILE_PATH`). A selected custom CA bundle is admitted atomically: every certificate record must parse and be usable as a trust root, and an empty bundle rejects the candidate while the last-known-good logger remains active.
 
 ```yaml
 plugin_name: tcp_logging
@@ -3292,7 +3294,20 @@ Basic encodes a **reusable** username and password in reversible Base64: an upst
 
 This framing is not specific to `Authorization`: it applies to every violation of the ingress protocol-header guard that reaches the request handler (Content-Length / Transfer-Encoding conflicts, malformed or conflicting `Content-Length`, missing, repeated, or disagreeing `Host`, repeated or folded `Authorization`, repeated or list-valued `Content-Type`, and the rest of the guard). Native gRPC receives every such refusal as HTTP `200` with a Trailers-Only `grpc-status: 3` (`INVALID_ARGUMENT`) and `grpc-message: Protocol header violation`, with no response DATA. gRPC-Web receives HTTP `200` with the same status and message in its body trailer frame. A WebSocket Upgrade or H2/H3 Extended CONNECT receives the HTTP `400` handshake refusal even when it carries a gRPC or gRPC-Web content type. On HTTP/1.1, a malformed request the connection-level framing guard or Hyper's parser rejects before the handler runs (for example a first request head with conflicting `Content-Length` values, or a non-numeric `Content-Length`) keeps its parse-layer `400` whatever its content type; see [HTTP/1.1 parse-layer 400 contract](error_classification.md#http11-parse-layer-400-contract). The other pre-routing refusals (header limits, URL length, query-parameter count, Host/`:authority` checks, TRACE, 0-RTT early data, the per-IP concurrent-request limit) follow the same rule on HTTP/1.1, HTTP/2, and HTTP/3, except that gRPC-Web keeps the JSON `431` for the header limits. A CONNECT that is not a WebSocket Extended CONNECT is never framed as gRPC or gRPC-Web: a `2xx` answer to CONNECT means the tunnel is established, so the unsupported-CONNECT `405` and every other refusal the gateway issues for such a CONNECT keep their HTTP status and JSON body whatever the `Content-Type`. On HTTP/3, a CONNECT with an unregistered `:protocol` token never reaches the gateway: the HTTP/3 layer resets the stream with `H3_MESSAGE_ERROR`. See [Size Limits: Error Responses](size_limits.md#error-responses).
 
-Admin API writes may supply exactly one of `password` or `password_hash`; plaintext passwords are hashed and removed before persistence. File-mode configuration must supply only `password_hash` so plaintext credentials never enter observable runtime configuration.
+Admin API writes may supply exactly one of `password` or `password_hash`; plaintext passwords are hashed and removed before persistence. File-mode configuration must supply only `password_hash` so plaintext credentials never enter observable runtime configuration. The hash is `hmac_sha256:` followed by the lowercase hex HMAC-SHA256 of the password's UTF-8 bytes (the message), keyed with the bytes of `FERRUM_BASIC_AUTH_HMAC_SECRET` exactly as the gateway sees it (the key). Compute it with the same secret the gateway runs with, for example:
+
+```bash
+# Reads the secret from the environment and the password from stdin, so neither
+# appears in a process listing. Refuses an unset or empty PASSWORD.
+printf '%s' "${PASSWORD-}" | python3 -c 'import hashlib, hmac, os, sys
+key = os.environb[b"FERRUM_BASIC_AUTH_HMAC_SECRET"]
+password = sys.stdin.buffer.read()
+if not password:
+    sys.exit("PASSWORD is unset or empty")
+print("hmac_sha256:" + hmac.new(key, password, hashlib.sha256).hexdigest())'
+```
+
+`printf '%s'` matters: a trailing newline (as `echo` adds) would be hashed as part of the password. (`openssl dgst -sha256 -hmac "$FERRUM_BASIC_AUTH_HMAC_SECRET"` computes the same digest, but puts the secret on the command line.)
 
 Ordinary Consumer API responses omit the entire `basicauth` credential type so the strict request/backup hash schema is never populated with a synthetic placeholder. The authenticated `/backup` endpoint remains intentionally unredacted for restoration.
 
@@ -5146,7 +5161,7 @@ Returns configurable mock responses without proxying to the backend. Supports ma
 
 On WebSocket proxies it acts on the upgrade handshake (native gRPC unsupported).
 
-Configuration must be a top-level object. Unknown top-level, per-rule, and `match` keys are rejected instead of falling back to defaults (typos such as `passthrough_on_no_mach` or `status_cod` fail construction). Omitted or explicit `null` on `method`, `match`, `status_code`, `headers`, `body`, `delay_ms`, and `passthrough_on_no_match` selects the documented default. The free-form `headers` map accepts ordinary string-valued response headers but **rejects [protocol-managed response header names](#protocol-managed-response-header-names)**. The gateway derives `Content-Length` from the mock body/status/method and strips connection/framing fields at the final H1/H2/H3 response boundary after every mutable hook. When supplied, `method` must be a non-empty HTTP method token, `path` must be non-empty, and `status_code` must be a final status `200–599`. Registered standard methods are matched case-insensitively (`get` matches `GET`). Extension methods are case-sensitive per RFC 9110 §9.1 and match the configured spelling exactly: a rule written as `Foo` matches a request method `Foo` and never `FOO`. Informational statuses (`100`–`199`, including `101`) are rejected — a mock cannot emit a 1xx as a final response or upgrade the connection, and HTTP/2 / HTTP/3 cannot carry `101` at all. `delay_ms` is an unsigned integer `0`–`60000` (1 minute, the shared fault-delay ceiling); omit or `null` selects `0`. Runtime construction and request-flavor enforcement are the authoritative final boundaries.
+Configuration must be a top-level object. Unknown top-level, per-rule, and `match` keys are rejected instead of falling back to defaults (typos such as `passthrough_on_no_mach` or `status_cod` fail construction). Omitted or explicit `null` on `method`, `match`, `status_code`, `headers`, `body`, `delay_ms`, and `passthrough_on_no_match` selects the documented default. The free-form `headers` map accepts ordinary string-valued response headers but **rejects [protocol-managed response header names](#protocol-managed-response-header-names)**. When a rule's `headers` has no `content-type` entry (names compare case-insensitively), including when `headers` is omitted or `null`, the mock sends `Content-Type: application/json` whatever the `body` holds; set `content-type` explicitly (for example `text/plain`) for a non-JSON body. The gateway derives `Content-Length` from the mock body/status/method and strips connection/framing fields at the final H1/H2/H3 response boundary after every mutable hook. When supplied, `method` must be a non-empty HTTP method token, `path` must be non-empty, and `status_code` must be a final status `200–599`. Registered standard methods are matched case-insensitively (`get` matches `GET`). Extension methods are case-sensitive per RFC 9110 §9.1 and match the configured spelling exactly: a rule written as `Foo` matches a request method `Foo` and never `FOO`. Informational statuses (`100`–`199`, including `101`) are rejected — a mock cannot emit a 1xx as a final response or upgrade the connection, and HTTP/2 / HTTP/3 cannot carry `101` at all. `delay_ms` is an unsigned integer `0`–`60000` (1 minute, the shared fault-delay ceiling); omit or `null` selects `0`. Runtime construction and request-flavor enforcement are the authoritative final boundaries.
 
 **Bounds:** at most 1024 `rules`; per rule at most 64 response `headers` with values of at most 8192 bytes, a `body` of at most 262144 UTF-8 bytes, and at most 16 conditions in each of `match.headers` and `match.query_params`. A config over any bound is rejected at construction (startup, reload, and admin API writes) with an error naming the rule index.
 
@@ -5181,7 +5196,7 @@ Condition values are at most 8192 bytes and are redacted in non-admin plugin-con
 |---|---|---|
 | Prefix (e.g. `/api/v1` or `/api/v1/`) | Relative after stripping the prefix with trailing slashes trimmed. A request exactly equal to that prefix matches `/`. | Request `/api/v1/users` → rule `/users` |
 | Exact (`=/api/v1`) | Full request path (no stripping). A rule of `/` does **not** match `/api/v1`. | Request `/api/v1` → rule `/api/v1` |
-| Regex (`~/api/v[0-9]+`) | Full request path (no literal prefix to strip). | Request `/api/v1/users` → rule `/api/v1/users` |
+| Regex (`~/api/v[0-9]+/.*`) | Full request path (no literal prefix to strip). Regex listen paths are [anchored to the whole request path](routing.md#regex-path-routing) (`^(?:pattern)$`), so the pattern must also cover the subpath: `~/api/v[0-9]+` alone matches only `/api/v1` and never reaches the mock for `/api/v1/users`. | Request `/api/v1/users` → rule `/api/v1/users` |
 | Root (`/`) | Full request path (stripping `/` would corrupt paths). | Request `/users` → rule `/users` |
 | Host-only (`listen_path` omitted) | Full request path (no prefix scope). | Request `/health` → rule `/health` |
 
@@ -5765,7 +5780,7 @@ config:
 
 **Priority:** 2930 · **Phases:** `authorize`, `on_final_request_body`, `after_proxy`, `finalize_client_visible_response_body`, `finalize_client_visible_response_headers`, `on_ws_frame`, `on_stream_connect`, `on_udp_datagram` · **Protocols:** HTTP, gRPC, WebSocket; TCP and UDP/DTLS when a `stream` block is configured · **Failure policy:** `FailClosed`
 
-Inspects HTTP-family traffic, WebSocket messages, and (with a `stream` block) TCP first bytes and UDP/DTLS datagrams for content-threat patterns such as SQL injection, XSS, command injection, path traversal, SSRF, response disclosure, and data leakage. The built-in rules are monitor-only by default; set `default_rule_action: enforce` or per-rule `rule_modes` to block. Invalid WAF configuration is security-fatal at startup and reload.
+Inspects HTTP-family traffic, WebSocket messages, and (with a `stream` block) TCP first bytes and UDP/DTLS datagrams for content-threat patterns such as SQL injection, XSS, command injection, path traversal, SSRF, response disclosure, and data leakage. The built-in rules are monitor-only by default; set `default_rule_action: enforce` or per-rule `rule_modes` to block. `mode` defaults to `enforce`, which is refused when no enforcement path can block, so a bare `config: {}` does not load: start with `config: { mode: monitor }` to watch what the WAF flags, then enforce as below. Invalid WAF configuration is security-fatal at startup and reload.
 
 ```yaml
 plugin_name: waf
@@ -5788,7 +5803,7 @@ Request-side validation buffers by **configured representation, never by request
 
 **Enforcement mode and outcome metadata.** `enforcement_mode: block` (default) rejects violations: `400` request, `415` unsupported request media type (see `reject_unsupported_media_types`), `502` response. `enforcement_mode: log_only` evaluates every configured rule but always continues, so a schema can be rolled out against live traffic and its would-reject rate measured before enforcing it. `log_only` never claims the shared request/response representation gates (it cannot refuse, so it has nothing to fail closed about); a content-coded body it was not handed decoded is recorded as `uninspected` rather than as a spurious UTF-8 violation, and an inspection-capacity refusal is recorded as `uninspected` instead of returning `503`. In both modes a violation is published in transaction metadata for logging plugins: `body_validator.request_outcome` / `body_validator.response_outcome` (`rejected`, `would_reject`, `uninspected`, or `capacity_refused`), `body_validator.request_status` / `body_validator.response_status` (the status the violation maps to), and `body_validator.request_detail` / `body_validator.response_detail` (the same payload-free, bounded diagnostic as the client-visible `details` field). These keys are on the built-in log-metadata allowlist. Nothing is written for a passing body; with several instances on one proxy the last violation recorded wins.
 
-**Strict media-type admission (`reject_unsupported_media_types`).** By default a request whose media type no configured rule inspects passes through untouched (see below). With `reject_unsupported_media_types: true`, such a request is refused with `415` when it carries a body: a missing, malformed, or comma-joined (duplicate) `Content-Type`, a media type outside `content_types`, an allowlisted type no configured rule can inspect, or a gRPC request when no protobuf request rule is configured. Whether a body is present is decided by `Content-Length` / `Transfer-Encoding` when present (only a well-formed `Content-Length: 0` proves there is none); otherwise the plugin buffers the request so the transport can prove it empty. `CONNECT` requests (including HTTP/2 extended CONNECT and mesh HBONE) and frontend-classified WebSocket handshakes open a tunnel and are unaffected; a bare client-supplied `Upgrade` header does not exempt an ordinary upload. The option requires at least one request validation rule. The same refusal applies in the final request-body hook when a later `before_proxy` plugin relabeled the request to an ungoverned type.
+**Strict media-type admission (`reject_unsupported_media_types`).** By default a request whose media type no configured rule inspects passes through untouched (see below). With `reject_unsupported_media_types: true`, such a request is refused with `415` when it carries a body: a missing, malformed, or comma-joined (duplicate) `Content-Type`, a media type outside `content_types`, an allowlisted type no configured rule can inspect, or a gRPC request when no protobuf request rule is configured. Whether a body is present is decided by `Content-Length` / `Transfer-Encoding` when present (only a well-formed `Content-Length: 0` proves there is none); otherwise the plugin buffers the request so the transport can prove it empty. `CONNECT` requests (including HTTP/2 extended CONNECT and mesh HBONE) and frontend-classified WebSocket handshakes open a tunnel and are unaffected; a bare client-supplied `Upgrade` header does not exempt an ordinary upload. The option requires at least one request validation rule. The same refusal applies in the final request-body hook when a later `before_proxy` plugin relabeled the request to an ungoverned type. Duplicate or list-valued `Content-Type` never reaches the plugin on client traffic: the gateway's frontend protocol guard (`check_protocol_headers()`, before routing and before any plugin) refuses two `Content-Type` field lines with HTTP 400 `{"error":"Request contains multiple Content-Type headers"}` and one comma-joined list of media types with HTTP 400 `{"error":"Content-Type header contains more than one media type"}` (native gRPC and gRPC-Web requests get the guard's gRPC framing instead: HTTP 200 with `grpc-status: 3`, see [`basic_auth`](#basic_auth)); the plugin's comma-joined check is defence in depth.
 
 **Fail-closed representation.** Once a configured rule applies, the plugin never degrades to "pass through" because the data was awkward:
 
@@ -6032,6 +6047,19 @@ agreed value (disagreeing members, a non-`1*DIGIT` member such as `+2048`, an
 empty member, or a value wider than `u64`) is refused **fail-closed** with HTTP
 400 and `{"error":"Request Content-Length is ambiguous"}` (no `limit` field)
 instead of being treated as an absent length.
+On client traffic this plugin answer is defence in depth: such a request is
+refused before any plugin runs. On HTTP/1.1, separate `Content-Length` lines
+with different values are refused with HTTP 400
+`{"error":"Multiple Content-Length headers with conflicting values"}` (by the
+connection-level framing guard or the gateway's frontend protocol guard,
+`check_protocol_headers()`) when it is the first request on the connection; on
+a reused or pipelined connection Hyper refuses it with a bodyless 400 instead.
+One line with disagreeing comma-separated members
+(`5, 6`) or a non-`1*DIGIT` or empty member such as `+2048` or `abc` is refused
+by Hyper's parser with a bodyless parse-layer 400. On HTTP/2 the protocol stack resets a stream whose
+`Content-Length` values disagree or do not parse (`PROTOCOL_ERROR`) before the
+gateway handler runs, so the client gets a stream reset rather than an HTTP
+response.
 
 ### `response_size_limiting`
 
@@ -6095,8 +6123,15 @@ folds those repeats with `", "`. Every folded member is parsed and must agree, s
 a coalesced `Content-Length: 2048, 2048` is compared against `max_bytes` rather
 than failing to parse and skipping the check. A declared length that cannot be
 reduced to one agreed value is refused **fail-closed** with HTTP 502 and
-`{"error":"Response Content-Length is ambiguous"}` instead of being treated as an
-absent length. Bodyless semantics are exempt from both checks.
+`{"error":"Response Content-Length is ambiguous","limit":<max_bytes>}` instead of
+being treated as an absent length. Bodyless semantics are exempt from both checks. A backend HTTP/1.1 response
+without `Transfer-Encoding` whose `Content-Length` lines disagree (`5` and `6`)
+does not reach the plugin: the backend HTTP client refuses it as a malformed
+response, and the client gets the gateway's ordinary backend-failure answer
+(HTTP 502 `{"error":"Backend unavailable"}`), not the plugin body above. When
+the response also carries `Transfer-Encoding`, the client frames it by that
+header and the conflicting `Content-Length` lines can reach the plugin, which
+then answers as described above.
 
 For streaming responses without `Content-Length` where buffering is disabled, the effective limit applies via the gateway's `SizeLimitedStreamingResponse` adapter (frame-by-frame enforcement, no buffering).
 
@@ -7163,7 +7198,7 @@ Because every `POST` / `PUT` / `PATCH` on the route is now buffered — and, for
 | `custom_patterns` | Object[] | `[]` | Custom `{name, regex}` patterns, at most 256 entries. Closed member set: an unknown member is fatal. `regex` must not match the empty string; `name` is at most 128 characters. Match enumeration is work-bounded (see **Bounded match iteration**) |
 | `scan_fields` | String | `"content"` | `content` (LLM prompt fields only), `all` (entire body), or `mcp_arguments` (only `params.arguments` of MCP `tools/call` requests — see **MCP tool arguments** below) |
 | `exclude_roles` | String[] | `[]` | Message roles to skip scanning. **`scan_fields: "content"` only** — see below |
-| `redaction_placeholder` | String | `"[REDACTED:{type}]"` | Template for redacted text; the rendered result is at most 512 UTF-8 bytes |
+| `redaction_placeholder` | String | `"[REDACTED:{type}]"` | Template for redacted text; the rendered result is at most 512 UTF-8 bytes. `{type}` is the pattern name as configured, unprefixed: a built-in pattern renders as `[REDACTED:ssn]`, a `custom_patterns` entry as `[REDACTED:<name>]` |
 | `max_scan_bytes` | Integer | `1048576` | Maximum scanned body size, `1`–`67108864` (64 MiB hard ceiling); `reject`/`redact` fail closed above it, while `warn` records an oversize warning and continues |
 
 **Built-in patterns**: `ssn`, `credit_card`, `email`, `phone_us`, `api_key`, `aws_key`, `ip_address`, `iban` — the shared catalog described under [`ai_response_guard`](#ai_response_guard) (Mastercard 2-series and 4-6-5 American Express cards, multi-segment `sk-proj-…` / `sk-ant-api03-…` keys, IPv6, spaced IBANs). This plugin applies the `credit_card` regex as a shape match; the Luhn confirmation `ai_response_guard` and `ai_transcript_audit` perform is not applied here.
@@ -7286,7 +7321,7 @@ Validates and filters LLM response content before it reaches the client. Complem
 | `blocked_phrases` | String[] | `[]` | Case-insensitive literal phrases to block, at most 1024 entries |
 | `blocked_patterns` | Object[] | `[]` | Custom `{name, regex}` content patterns to block, at most 256 entries. `regex` must not match the empty string; `name` is at most 128 characters |
 | `scan_fields` | String | `"content"` | `content` (supported completion and tool/function-call fields) or `all` (entire body) |
-| `redaction_placeholder` | String | `"[REDACTED:{type}]"` | Template for redacted text; the rendered result is at most 512 UTF-8 bytes |
+| `redaction_placeholder` | String | `"[REDACTED:{type}]"` | Template for redacted text; the rendered result is at most 512 UTF-8 bytes. `{type}` is `pii:<name>` for `pii_patterns` and `custom_pii_patterns` entries (for example `[REDACTED:pii:ssn]`), `blocked_phrase:<index>` for `blocked_phrases` (for example `[REDACTED:blocked_phrase:0]`), and the configured `name` for `blocked_patterns` entries |
 | `max_scan_bytes` | Integer | `1048576` | Maximum governed buffered body size (hard ceiling `67108864`, 64 MiB), including buffered non-2xx error bodies and the aggregate decoded/decompressed native-gRPC payload across frames; reject/redact and structural rules fail closed above it, while warn-only content rules record a bounded warning and pass through |
 | `require_json` | bool | `false` | Reject responses that are not valid JSON |
 | `required_fields` | String[] | `[]` | Required top-level JSON fields (rejects with 502 if missing) |
@@ -7521,7 +7556,11 @@ scope: proxy
 config:
   endpoint:
     path: /a2a
+  discovery:
+    public_base_url: https://agents.example.com
 ```
+
+Agent Card URL rewriting (`discovery.rewrite_agent_card_urls`) is on by default and needs a public origin, so a config without `discovery.public_base_url` (or `discovery.trust_forwarded_headers: true` with a nonempty `discovery.allowed_public_origins`) is refused at admission. To publish backend Agent Cards unchanged instead, set `discovery.rewrite_agent_card_urls: false`.
 
 Full configuration reference, behavior, and examples: [plugins/a2a_gateway.md](plugins/a2a_gateway.md).
 
