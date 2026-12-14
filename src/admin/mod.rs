@@ -12197,10 +12197,20 @@ async fn handle_backup(
     // Filtered backups that explicitly omit `api_specs` skip this guard: they
     // strip ownership tags and emit an intentional empty wipe section, so they
     // do not claim a consistent config↔document generation.
-    if include_api_specs && let Some(ref db) = state.db {
-        let guard = match crud::lock_namespace_config_admission(db.clone(), namespace).await {
-            Ok(guard) => guard,
-            Err(_error) => {
+    //
+    // A lease that cannot be acquired because the datastore is unreachable (as
+    // opposed to held by another writer) falls through to the labelled cached
+    // export below, as every other admin read does during an outage (issue
+    // #7684). That export omits `api_specs` and clears ownership tags, so it
+    // claims no config↔document generation and needs no lease.
+    let admission = if include_api_specs && let Some(ref db) = state.db {
+        match crud::lock_namespace_config_admission(db.clone(), namespace).await {
+            Ok(guard) => Some((db, guard)),
+            Err(error) if !crud::is_namespace_config_admission_lease_busy(&error) => {
+                warn_persistence_failure_redacted("backup_namespace_admission_acquire");
+                None
+            }
+            Err(_contended) => {
                 warn_persistence_failure_redacted("backup_namespace_admission_acquire");
                 audit_backup_failure(
                     state,
@@ -12214,8 +12224,11 @@ async fn handle_backup(
                 .await;
                 return Ok(backup_admission_unavailable_response());
             }
-        };
-
+        }
+    } else {
+        None
+    };
+    if let Some((db, guard)) = admission {
         let export = match guard
             .run_to_completion_while_held(build_consistent_api_specs_backup(
                 db.as_ref(),
@@ -12348,10 +12361,13 @@ async fn handle_backup(
     }
 
     // Unguarded path: no database, filtered omit of api_specs, or cached
-    // fallback after a held-lease config load failure.
+    // fallback after a held-lease config load failure or a lease acquisition
+    // the unreachable datastore could not serve.
     let (config, source) = if include_api_specs && state.db.is_some() {
-        // Reaching here means the guarded path already attempted the database
-        // load and observed ConfigUnavailable. Skip a second unguarded DB read.
+        // Reaching here means the guarded path already tried the database:
+        // either the lease acquisition failed against an unreachable
+        // datastore, or the load under the lease observed ConfigUnavailable.
+        // Skip a second unguarded DB read.
         match state.cached_gateway_config() {
             Some(c) => (filter_config_by_namespace(&c, namespace), "cached"),
             None => {

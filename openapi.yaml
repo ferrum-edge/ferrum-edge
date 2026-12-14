@@ -5784,6 +5784,11 @@ paths:
 
         Falls back to the in-memory cached configuration when the database is
         unavailable, indicated by the `X-Data-Source: cached` response header.
+        This includes a full export whose namespace config admission lease
+        cannot be acquired because the datastore is unreachable; the cached
+        export omits `api_specs`. A full database-backed export instead returns
+        `503` when the datastore is reachable but another writer holds that
+        lease for the whole acquisition window.
 
         A durable security audit record is always admitted before the
         unredacted body is released (independent of
