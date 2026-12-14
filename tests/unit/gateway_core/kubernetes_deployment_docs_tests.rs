@@ -68,6 +68,11 @@ fn quickstart_blocks_run_as_pasted_on_a_clean_cluster() {
             && intro.contains("helm uninstall ferrum -n ferrum"),
         "the quickstarts must say they are alternatives sharing release `ferrum`"
     );
+    assert!(
+        intro.contains("also need a PostgreSQL the pods can reach")
+            && !intro.contains("runs as pasted"),
+        "the quickstarts must state the PostgreSQL prerequisite of the database blocks"
+    );
     let block = first_code_block(&doc[start..]);
     let create_ns = "kubectl create namespace ferrum --dry-run=client -o yaml | kubectl apply -f -";
     for marker in ["# Database mode", "# Control plane + data plane pair"] {
@@ -195,6 +200,31 @@ fn raw_control_plane_env_disables_in_pod_kubernetes_watches() {
         assert!(
             chart.contains(name),
             "the chart must still manage {name}; re-check the raw CP env if it stops"
+        );
+    }
+}
+
+#[test]
+fn raw_data_plane_publishes_https_only_with_certificate_material() {
+    // #7797 review: a DP binds 8443 but refuses handshakes until it holds a
+    // certificate, and the database-backed raw CP delivers no Gateway TLS.
+    let doc = guide();
+    let dp = section(&doc, "### Data Plane");
+    assert!(
+        normalized(dp).contains(
+            "The database-backed CP above delivers no Gateway TLS, so configure frontend TLS \
+             on the DP before publishing 443"
+        ),
+        "the raw DP section must tie HTTPS publication to certificate material"
+    );
+    for line in dp.lines() {
+        let live = line.trim_start();
+        if live.starts_with('#') {
+            continue;
+        }
+        assert!(
+            !live.contains("port: 443") && !live.contains("targetPort: 8443"),
+            "the raw DP Service must not publish HTTPS without a certificate: {line:?}"
         );
     }
 }

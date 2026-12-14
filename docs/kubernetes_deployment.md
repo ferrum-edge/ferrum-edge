@@ -101,10 +101,13 @@ the Ferrum image and would otherwise strand `helm uninstall` in
 key at all.
 
 Per-mode quickstarts. The three blocks are alternatives: pick the one for your
-mode. Each runs as pasted on a cluster without an existing `ferrum` namespace
-or release. The file and database blocks both install release `ferrum` in
-namespace `ferrum`, so to try a second mode afterwards run
-`helm uninstall ferrum -n ferrum` first or pick another release name.
+mode. Each creates the `ferrum` namespace if it does not exist. The file and
+database blocks both install release `ferrum` in namespace `ferrum`, so to try
+a second mode afterwards run `helm uninstall ferrum -n ferrum` first or pick
+another release name. The database and CP + DP blocks also need a PostgreSQL
+the pods can reach: replace `postgres.ferrum.svc:5432` and the placeholder
+credentials in the URL with your own (percent-encode special characters in the
+password), or the gateway or CP fails at startup.
 
 ```bash
 # File mode (inline config, no Secrets needed)
@@ -1323,9 +1326,13 @@ spec:
 
 ### Data Plane
 
-- Container ports: `8000`, `8443` (a DP binds HTTPS whenever its port is
-  nonzero and serves its own frontend TLS or CP-delivered Gateway TLS),
-  `9000`, plus `9443` only with admin TLS
+- Container ports: `8000`, `8443`, `9000`, plus `9443` only with admin TLS.
+  A DP binds 8443 whenever the port is nonzero but refuses TLS handshakes
+  until it has a certificate: either its own frontend TLS
+  (`FERRUM_FRONTEND_TLS_CERT_PATH`/`FERRUM_FRONTEND_TLS_KEY_PATH`) or Gateway
+  TLS delivered by a Kubernetes-controller CP. The database-backed CP above
+  delivers no Gateway TLS, so configure frontend TLS on the DP before
+  publishing 443, or set `FERRUM_PROXY_HTTPS_PORT=0`
 - Public service: proxy ports only
 - Private service: admin ports only
 - Key env vars:
@@ -1388,9 +1395,11 @@ spec:
     - name: http
       port: 80
       targetPort: 8000
-    - name: https
-      port: 443
-      targetPort: 8443
+    # Publish HTTPS only once the DP has a certificate (see "Container ports"
+    # above); without one, 8443 accepts TCP but refuses every TLS handshake.
+    # - name: https
+    #   port: 443
+    #   targetPort: 8443
 ```
 
 Data Plane admin service example:
