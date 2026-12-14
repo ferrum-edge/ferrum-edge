@@ -2316,3 +2316,38 @@ async fn h3_native_backend_gateway_error_carries_reject_path_decorators() {
     );
     drop(harness);
 }
+
+/// #7857: the native HTTP/3 backend path's `502` for a response whose declared
+/// `Content-Length` exceeds the response ceiling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn h3_native_backend_oversized_response_502_carries_reject_path_decorators() {
+    let (backend_port, _h3_backend) = spawn_native_h3_backend(
+        "h3-gateway-error-decorators-large-be",
+        vec![
+            H3Step::AcceptStream,
+            H3Step::ReadRequestData,
+            H3Step::RespondHeaders(vec![
+                (":status", "200".to_string()),
+                ("content-length", "100000".to_string()),
+            ]),
+            H3Step::StallFor(Duration::from_secs(30)),
+        ],
+    )
+    .await;
+    let (harness, https_port) = spawn_h3_gateway(
+        decorator_gateway_yaml(vec![decorator_proxy("native", "https", backend_port)]),
+        &[("FERRUM_MAX_RESPONSE_BODY_SIZE_BYTES", "1024")],
+    )
+    .await;
+    wait_for_h3_supported(&harness).await;
+
+    let response = decorator_h3_get(https_port, "/native/x").await;
+    assert_decorated_gateway_error(
+        &response,
+        StatusCode::BAD_GATEWAY,
+        "backend_error",
+        "native H3 backend 502, declared response over the ceiling",
+    );
+    drop(harness);
+}

@@ -6448,12 +6448,12 @@ fn h3_gateway_dispatch_failure_terminals_run_reject_path_decorators() {
 
     // Native HTTP/3 backend failure writer: decorators, then the token.
     let native = server
-        .split("async fn send_h3_backend_failure_response(")
+        .split("async fn send_h3_decorated_gateway_terminal(")
         .nth(1)
-        .expect("native H3 backend failure writer")
+        .expect("native H3 decorated gateway terminal")
         .split("\n}\n")
         .next()
-        .expect("bounded native H3 backend failure writer");
+        .expect("bounded native H3 decorated gateway terminal");
     assert!(native.contains("plugins: &[Arc<dyn Plugin>],"));
     let hooks = native
         .find("apply_after_proxy_hooks_to_gateway_error_terminal(")
@@ -6470,9 +6470,27 @@ fn h3_gateway_dispatch_failure_terminals_run_reject_path_decorators() {
         "a credential elapsed after the hooks gets the authorization terminal"
     );
     assert!(
-        native.contains("timeout_at(deadline.at, write)"),
-        "a decorated terminal's write is bounded by the credential's lifetime"
+        native.contains("await_deadline_first(deadline.at, write)"),
+        "a decorated terminal's write is bounded deadline-first by the credential's lifetime"
     );
+    // The thin failure writer and the oversized-response `502` share it.
+    let failure = server
+        .split("async fn send_h3_backend_failure_response(")
+        .nth(1)
+        .expect("native H3 backend failure writer")
+        .split("\n}\n")
+        .next()
+        .expect("bounded native H3 backend failure writer");
+    assert!(failure.contains("send_h3_decorated_gateway_terminal("));
+    let too_large = server
+        .split("async fn send_h3_response_too_large(")
+        .nth(1)
+        .expect("native H3 oversized-response writer")
+        .split("\n}\n")
+        .next()
+        .expect("bounded native H3 oversized-response writer");
+    assert!(too_large.contains("plugins: &[Arc<dyn Plugin>],"));
+    assert!(too_large.contains("send_h3_decorated_gateway_terminal("));
     // Every caller hands over the route's plugins and logs the written status.
     assert_eq!(
         server.matches("send_h3_backend_failure_response(").count(),
