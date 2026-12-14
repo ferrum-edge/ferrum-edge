@@ -4178,9 +4178,10 @@ fn parse_list_filter(uri: &hyper::Uri) -> Result<ApiSpecListFilter, ApiSpecError
         // URL-decode both names and values, NAME FIRST. Decoding only values
         // lets encoded pagination names bypass this endpoint's narrower `u32`
         // offset bound (e.g. `?%6fffset=` aliasing `offset`), so names are
-        // decoded too. A *name* that does not decode to valid UTF-8 cannot
-        // alias any recognized ASCII filter name, so it is an unknown parameter
-        // and is ignored like every other unknown key.
+        // decoded too. A *name* that does not decode (a malformed `%` escape,
+        // or bytes that are not valid UTF-8) cannot alias any recognized ASCII
+        // filter name, so it is an unknown parameter and is ignored like every
+        // other unknown key.
         let Ok(key) = percent_decode(raw_key) else {
             continue;
         };
@@ -4189,10 +4190,10 @@ fn parse_list_filter(uri: &hyper::Uri) -> Result<ApiSpecListFilter, ApiSpecError
         // decoded, and the value of an ignored name is never decoded at all.
         // Otherwise a parameter that is ignored anyway (`?%80=%80`, or any
         // third-party `?unknown=%80`) would still fail the request on its
-        // value. Invalid UTF-8 in the value of a *recognized* name stays a
-        // strict 400: decoding it is what stops percent-encoded bytes from
-        // bypassing the character-validation checks below (e.g. the
-        // `title_contains` LIKE-wildcard rejection).
+        // value. A malformed escape or invalid UTF-8 in the value of a
+        // *recognized* name stays a strict 400: decoding it is what stops
+        // percent-encoded bytes from bypassing the character-validation checks
+        // below (e.g. the `title_contains` LIKE-wildcard rejection).
         //
         // Keep this list in sync with the recognized arms of the match below;
         // a name missing here is silently ignored.
@@ -4364,22 +4365,29 @@ pub(crate) fn max_spec_decompress_bytes(max_mib: usize) -> usize {
 /// Only decodes `%XX` sequences; `+` is NOT decoded as space (RFC 3986 query
 /// semantics).
 ///
-/// Returns `Err` if the decoded byte sequence is not valid UTF-8.  Callers
-/// should surface this as a 400 response — invalid percent-encoding could
-/// otherwise bypass character-validation checks (e.g. `title_contains` wildcard
-/// rejection) by encoding the forbidden bytes.
+/// Returns `Err` when a `%` is not followed by two hex digits (`%`, `%Z`,
+/// `%ZZ`, a trailing `%2`) or when the decoded byte sequence is not valid
+/// UTF-8. Callers should surface this as a 400 response — malformed
+/// percent-encoding must not be passed through as literal text, and invalid
+/// UTF-8 could otherwise bypass character-validation checks (e.g.
+/// `title_contains` wildcard rejection) by encoding the forbidden bytes.
 fn percent_decode(s: &str) -> Result<String, ApiSpecError> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(h), Some(l)) = (
-                char::from(bytes[i + 1]).to_digit(16),
-                char::from(bytes[i + 2]).to_digit(16),
-            )
-        {
+        if bytes[i] == b'%' {
+            let hex_digit = |offset: usize| {
+                bytes
+                    .get(i + offset)
+                    .and_then(|b| char::from(*b).to_digit(16))
+            };
+            let (Some(h), Some(l)) = (hex_digit(1), hex_digit(2)) else {
+                return Err(ApiSpecError::BadRequest(
+                    "invalid percent-encoding in query parameter: `%` must be followed by two hex digits"
+                        .to_string(),
+                ));
+            };
             out.push((h * 16 + l) as u8);
             i += 3;
             continue;
