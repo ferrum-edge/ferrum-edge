@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use http::header::{HeaderName, HeaderValue};
 use serde_json::Value;
@@ -17,8 +18,8 @@ use super::super::templating::{
     render_template, render_template_json_string_escaped, validate_template,
 };
 use super::{
-    client_unavailable, finalize_dispatch_response_classified, redacted_endpoint_url,
-    resolve_optional_string, transport_failure, validate_notification_url,
+    classified_transport_failure, client_unavailable, finalize_dispatch_response_classified,
+    redacted_endpoint_url, resolve_optional_string, validate_notification_url,
 };
 
 /// Template variable names the webhook channel projects from a generic
@@ -213,12 +214,20 @@ impl WebhookChannel {
             req = req.header(k.clone(), v.clone());
         }
         req = req.body(body);
+        let latency = AtomicU64::new(0);
         let resp = match http
-            .execute_with_redacted_url(req, "notification_webhook", &redacted_url)
+            .execute_redacted_tracked_classified_single_attempt(
+                req,
+                "notification_webhook",
+                &redacted_url,
+                &latency,
+            )
             .await
         {
             Ok(response) => response,
-            Err(error) => return transport_failure("webhook", &error, &redacted_url),
+            Err(failure) => {
+                return classified_transport_failure("webhook", &failure, &redacted_url);
+            }
         };
         finalize_dispatch_response_classified(resp, "webhook", &redacted_url).await
     }

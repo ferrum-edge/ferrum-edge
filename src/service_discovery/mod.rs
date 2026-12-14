@@ -442,6 +442,10 @@ pub struct ServiceDiscoveryManager {
     /// Inherits the gateway's pool config, DNS cache, trust store, and
     /// `FERRUM_TLS_NO_VERIFY` setting.
     http_client: PluginHttpClient,
+    /// In-cluster Kubernetes API trust (the mounted service-account CA),
+    /// shared by every Kubernetes discoverer so they reuse one API client
+    /// and connection pool (issue #7612).
+    k8s_cluster_ca: Arc<kubernetes::KubernetesClusterCa>,
     /// Monotonic task generation counter. Every started task takes the next
     /// value; superseded generations can neither restart nor publish.
     next_generation: AtomicU64,
@@ -463,6 +467,10 @@ impl ServiceDiscoveryManager {
             dns_cache,
             health_checker,
             circuit_breaker_cache,
+            k8s_cluster_ca: kubernetes::KubernetesClusterCa::new(
+                http_client.clone(),
+                kubernetes::DEFAULT_SERVICE_ACCOUNT_CA_PATH.to_string(),
+            ),
             http_client,
             next_generation: AtomicU64::new(1),
         }
@@ -677,7 +685,11 @@ impl ServiceDiscoveryManager {
                             k8s_config.label_selector.clone(),
                             sd_config.default_weight,
                         )
-                        .with_address_type(k8s_config.address_type),
+                        .with_address_type(k8s_config.address_type)
+                        // The in-cluster API server certificate is issued by
+                        // the cluster CA, which the shared client's trust
+                        // store does not contain (issue #7612).
+                        .with_cluster_ca(Arc::clone(&self.k8s_cluster_ca)),
                     )
                 } else {
                     warn!(

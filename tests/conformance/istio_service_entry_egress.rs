@@ -1250,6 +1250,8 @@ fn se_udp_hostless_service_entry_admits_nothing_on_either_half() {
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 }],
                 resolution: Resolution::Static,
                 location: ServiceEntryLocation::MeshExternal,

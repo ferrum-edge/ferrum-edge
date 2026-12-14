@@ -46,6 +46,7 @@ fn notification(event_action: EventAction) -> Notification {
         source: Some("proxy_alerts:proxy_5xx".into()),
         subject_id: Some("api-gateway".into()),
         namespace: Some("ferrum".into()),
+        dedup_key: None,
         fired_at: "2026-05-14T10:00:00Z".parse::<UtcTimestamp>().unwrap(),
         fields: vec![
             NotificationField::new("Rule", "proxy_5xx"),

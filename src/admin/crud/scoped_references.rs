@@ -348,6 +348,12 @@ pub(crate) const REVIEWED_NON_MATERIAL_FIELDS: &[(&str, &str)] = &[
     ("openapi_validator", "operations[].path_regex"),
     ("openapi_validator", "bypass.paths"),
     ("otel_tracing", "include_url_path"),
+    ("proxy_alerts", "channels.*.api_key"),
+    // Environment references are limited to `FERRUM_PLUGIN_SECRET_*`.
+    ("proxy_alerts", "channels.*.api_key_env"),
+    ("proxy_alerts", "channels.*.routing_key"),
+    // Environment references are limited to `FERRUM_PLUGIN_SECRET_*`.
+    ("proxy_alerts", "channels.*.routing_key_env"),
     ("rate_limiting", "mcp_tool_calls.endpoint_path"),
     ("rate_limiting", "redis_key_prefix"),
     ("request_deduplication", "redis_key_prefix"),

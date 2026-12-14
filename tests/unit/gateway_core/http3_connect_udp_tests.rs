@@ -236,6 +236,7 @@ fn all_healthy<'a>(active: &'a ActiveUnhealthyTargets) -> HealthContext<'a> {
         active_unhealthy: active,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     }
 }
 

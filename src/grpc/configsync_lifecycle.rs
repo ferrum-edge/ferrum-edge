@@ -990,7 +990,11 @@ pub fn check_peer_version_compatibility(
 ///
 /// Revision 10: a mesh `Workload` gained `mesh_transport` (issue #7500),
 /// which a pre-change peer's closed `Workload` refuses.
-pub const CONFIG_SYNC_PROTOCOL_REVISION: u32 = 10;
+///
+/// Revision 11: `GatewayConfig` gained `stream_tls_alpn_disabled_ports` for
+/// Gateway API `TLSRoute` Terminate listeners, which a pre-change peer's
+/// closed `GatewayConfig` refuses.
+pub const CONFIG_SYNC_PROTOCOL_REVISION: u32 = 11;
 
 /// Leading text of every ConfigSync build-mismatch refusal. The DP recognises
 /// the CP's `FAILED_PRECONDITION` Subscribe status by this prefix.

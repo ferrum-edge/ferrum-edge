@@ -1213,6 +1213,19 @@ fn proxy_alerts_generic_webhook_url_headers_and_body_template_are_projected() {
                 "ops-slack": {
                     "type": "slack",
                     "webhook_url": "https://hooks.slack.com/services/T0/B0/alerts-slack-canary"
+                },
+                "ops-pd": {
+                    "type": "pagerduty",
+                    "routing_key": "alerts-pd-routing-canary",
+                    "api_url": "https://pd-relay.example.com/v2/enqueue/pd-path-canary?k=pd-query-canary",
+                    "region": "eu"
+                },
+                "ops-og": {
+                    "type": "opsgenie",
+                    "api_key": "alerts-og-apikey-canary",
+                    "api_url": "https://og-relay.example.com/og-path-canary",
+                    "region": "us",
+                    "tags": ["edge"]
                 }
             },
             "rules": [{"name": "5xx", "type": "error_rate", "threshold": 5}]
@@ -1230,6 +1243,24 @@ fn proxy_alerts_generic_webhook_url_headers_and_body_template_are_projected() {
     assert_eq!(generic["method"], "POST");
     assert_eq!(projected["rules"][0]["name"], "5xx");
     assert_eq!(projected["rules"][0]["threshold"], 5);
+    // Native PagerDuty and Opsgenie credentials and override URLs are redacted.
+    let pd = &projected["channels"]["ops-pd"];
+    assert_eq!(pd["type"], "pagerduty");
+    assert_eq!(pd["region"], "eu");
+    assert_eq!(pd["routing_key"], REDACTED);
+    assert_eq!(
+        pd["api_url"],
+        "https://pd-relay.example.com/[REDACTED_PATH]?[REDACTED_QUERY]"
+    );
+    let og = &projected["channels"]["ops-og"];
+    assert_eq!(og["type"], "opsgenie");
+    assert_eq!(og["region"], "us");
+    assert_eq!(og["tags"], json!(["edge"]));
+    assert_eq!(og["api_key"], REDACTED);
+    assert_eq!(
+        og["api_url"],
+        "https://og-relay.example.com/[REDACTED_PATH]"
+    );
     // The name-heuristic layer already fully redacts `webhook_url`; the schema
     // must not weaken that to a structural projection.
     assert_eq!(projected["channels"]["ops-slack"]["webhook_url"], REDACTED);
@@ -1241,6 +1272,11 @@ fn proxy_alerts_generic_webhook_url_headers_and_body_template_are_projected() {
             "alerts-header-canary",
             "alerts-template-canary",
             "alerts-slack-canary",
+            "alerts-pd-routing-canary",
+            "pd-path-canary",
+            "pd-query-canary",
+            "alerts-og-apikey-canary",
+            "og-path-canary",
         ],
     );
 }

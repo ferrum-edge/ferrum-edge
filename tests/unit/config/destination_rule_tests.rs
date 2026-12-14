@@ -183,7 +183,11 @@ fn passive_health_check_default_omits_optional_fields() {
 fn passive_health_check_with_optional_fields_round_trip() {
     let phc = PassiveHealthCheck {
         max_ejection_percent: Some(50),
+        min_health_percent: Some(40),
         consecutive_error_mode: true,
+        consecutive_gateway_errors: Some(3),
+        consecutive_local_origin_failures: Some(2),
+        split_external_local_origin_errors: true,
         ..Default::default()
     };
 
@@ -191,7 +195,11 @@ fn passive_health_check_with_optional_fields_round_trip() {
     let back: PassiveHealthCheck = serde_json::from_str(&json).unwrap();
 
     assert_eq!(back.max_ejection_percent, Some(50));
+    assert_eq!(back.min_health_percent, Some(40));
     assert!(back.consecutive_error_mode);
+    assert_eq!(back.consecutive_gateway_errors, Some(3));
+    assert_eq!(back.consecutive_local_origin_failures, Some(2));
+    assert!(back.split_external_local_origin_errors);
 }
 
 #[test]
@@ -199,24 +207,20 @@ fn passive_health_check_skip_serializing_none_fields() {
     let phc = PassiveHealthCheck::default();
     let json = serde_json::to_string(&phc).unwrap();
     assert!(!json.contains("max_ejection_percent"));
+    assert!(!json.contains("min_health_percent"));
     assert!(!json.contains("consecutive_error_mode"));
     assert!(!json.contains("consecutive_5xx_ejection_disabled"));
+    assert!(!json.contains("consecutive_gateway_errors"));
+    assert!(!json.contains("consecutive_local_origin_failures"));
+    assert!(!json.contains("split_external_local_origin_errors"));
 }
 
-/// The removed reserved fields (never applied by passive health) and any
-/// other unknown key must fail deserialization rather than being dropped.
+/// Removed reserved fields and any other unknown key must fail deserialization
+/// rather than being silently dropped.
 #[test]
 fn passive_health_check_rejects_removed_and_unknown_fields() {
     for (field, value) in [
         ("gateway_error_codes", serde_json::json!([502, 503, 504])),
-        (
-            "split_external_local_origin_errors",
-            serde_json::json!(true),
-        ),
-        (
-            "split_external_local_origin_errors",
-            serde_json::json!(false),
-        ),
         ("unhealthy_treshold", serde_json::json!(3)),
     ] {
         let mut body = serde_json::json!({"unhealthy_threshold": 3});
@@ -814,5 +818,74 @@ fn tcp_keepalive_cfg_is_empty_recognises_all_none() {
             ..TcpKeepaliveCfg::default()
         }
         .is_empty()
+    );
+}
+
+#[test]
+fn passive_health_check_validates_min_health_percent_and_extended_consecutive_thresholds() {
+    use ferrum_edge::config::types::{
+        HealthCheckConfig, MAX_CONSECUTIVE_OUTLIER_THRESHOLD, PassiveHealthCheck,
+    };
+
+    // Valid boundaries pass.
+    let valid = HealthCheckConfig {
+        active: None,
+        passive: Some(PassiveHealthCheck {
+            max_ejection_percent: Some(100),
+            min_health_percent: Some(100),
+            consecutive_gateway_errors: Some(MAX_CONSECUTIVE_OUTLIER_THRESHOLD),
+            consecutive_local_origin_failures: Some(MAX_CONSECUTIVE_OUTLIER_THRESHOLD),
+            split_external_local_origin_errors: true,
+            ..Default::default()
+        }),
+    };
+    assert!(
+        valid.validate_fields().is_ok(),
+        "{:?}",
+        valid.validate_fields()
+    );
+
+    // min_health_percent > 100 fails.
+    let bad_min = HealthCheckConfig {
+        active: None,
+        passive: Some(PassiveHealthCheck {
+            min_health_percent: Some(101),
+            ..Default::default()
+        }),
+    };
+    let errs = bad_min.validate_fields().unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.contains("min_health_percent")),
+        "expected min_health_percent error, got {errs:?}"
+    );
+
+    // consecutive_gateway_errors > MAX fails.
+    let bad_gw = HealthCheckConfig {
+        active: None,
+        passive: Some(PassiveHealthCheck {
+            consecutive_gateway_errors: Some(MAX_CONSECUTIVE_OUTLIER_THRESHOLD + 1),
+            ..Default::default()
+        }),
+    };
+    let errs = bad_gw.validate_fields().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("consecutive_gateway_errors")),
+        "expected consecutive_gateway_errors error, got {errs:?}"
+    );
+
+    // consecutive_local_origin_failures > MAX fails.
+    let bad_local = HealthCheckConfig {
+        active: None,
+        passive: Some(PassiveHealthCheck {
+            consecutive_local_origin_failures: Some(MAX_CONSECUTIVE_OUTLIER_THRESHOLD + 1),
+            ..Default::default()
+        }),
+    };
+    let errs = bad_local.validate_fields().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("consecutive_local_origin_failures")),
+        "expected consecutive_local_origin_failures error, got {errs:?}"
     );
 }

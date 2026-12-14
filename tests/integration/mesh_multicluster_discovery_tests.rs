@@ -403,6 +403,7 @@ async fn mesh_multicluster_load_balancer_fails_over_local_to_remote() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     // Failover: with the local endpoint ejected, the LB falls through to the
