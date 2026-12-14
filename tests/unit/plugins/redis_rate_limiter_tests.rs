@@ -58,8 +58,8 @@ fn redis_config_diagnostics_name_the_calling_plugin() {
         "hmac_auth: `redis_pool_size` must be greater than zero"
     );
 
-    let err = RedisConfig::from_plugin_config_for("jwks_auth", &json!([]), "ferrum:test")
-        .unwrap_err();
+    let err =
+        RedisConfig::from_plugin_config_for("jwks_auth", &json!([]), "ferrum:test").unwrap_err();
     assert_eq!(err, "jwks_auth: redis config must be a JSON object");
 
     // A URL diagnostic from the shared validator keeps its text and never

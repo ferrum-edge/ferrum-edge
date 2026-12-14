@@ -2482,7 +2482,8 @@ impl SoapWsSecurity {
         // Redis fields are parsed (and range/shape-validated) whether or not
         // they are active, matching every other Redis-backed plugin.
         let default_prefix = default_nonce_redis_key_prefix(namespace, plugin_config_id);
-        let redis_config = RedisConfig::from_plugin_config_for("soap_ws_security", config, &default_prefix)?;
+        let redis_config =
+            RedisConfig::from_plugin_config_for("soap_ws_security", config, &default_prefix)?;
         match (replay_scope, redis_config.is_some()) {
             (Some(NonceReplayScope::Shared), false) => {
                 return Err(

@@ -531,7 +531,8 @@ impl JwksAuth {
             Some(_) => return Err("jwks_auth: `sync_mode` must be a string".to_string()),
         }
         let default_redis_prefix = default_dpop_redis_key_prefix(&namespace, &policy_config_id);
-        let redis_config = RedisConfig::from_plugin_config_for("jwks_auth", config, &default_redis_prefix)?;
+        let redis_config =
+            RedisConfig::from_plugin_config_for("jwks_auth", config, &default_redis_prefix)?;
         let redis_configured = redis_config.is_some();
         // One client per plugin generation, shared by every `shared` provider:
         // the marker already binds each provider's semantic identity, so

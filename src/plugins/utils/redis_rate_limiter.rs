@@ -1262,7 +1262,6 @@ fn normalize_redis_url_scheme(raw_url: &str) -> String {
     }
 }
 
-
 /// Replace the shared parser's leading `redis rate limiter` label with the
 /// calling plugin's name. Messages without that label are prefixed instead,
 /// so every diagnostic names the plugin exactly once.

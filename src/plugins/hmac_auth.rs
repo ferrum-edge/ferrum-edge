@@ -1456,7 +1456,8 @@ impl HmacAuth {
         // Redis fields are parsed and range-validated whether or not the
         // profile activates them, matching every other Redis-backed plugin.
         let default_prefix = default_replay_redis_key_prefix(namespace, policy_config_id);
-        let redis_config = RedisConfig::from_plugin_config_for("hmac_auth", config, &default_prefix)?;
+        let redis_config =
+            RedisConfig::from_plugin_config_for("hmac_auth", config, &default_prefix)?;
         let redis_configured = redis_config.is_some();
 
         let declared_scope = match config_obj.get("replay_scope") {

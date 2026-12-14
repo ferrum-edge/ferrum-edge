@@ -1326,7 +1326,11 @@ impl RequestDeduplication {
 
         // Build optional Redis client
         let default_prefix = default_redis_key_prefix(http_client.namespace());
-        let redis_client = match RedisConfig::from_plugin_config_for("request_deduplication", config, &default_prefix)? {
+        let redis_client = match RedisConfig::from_plugin_config_for(
+            "request_deduplication",
+            config,
+            &default_prefix,
+        )? {
             Some(redis_config) => {
                 let dns_cache = http_client.dns_cache();
                 let tls_no_verify = http_client.tls_no_verify();
