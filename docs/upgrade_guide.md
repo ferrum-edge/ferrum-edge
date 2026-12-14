@@ -1654,6 +1654,104 @@ FERRUM_MODE=file \
 
 ---
 
+## Mesh Mode (`FERRUM_MODE=mesh`)
+
+### ServiceWaypoint bindings without a class refuse enforcing GatewayClass policies
+
+An AuthorizationPolicy that targets a `GatewayClass` with an `ALLOW`, `DENY`
+or `CUSTOM` action applies to every waypoint of that class, so a waypoint can
+only judge it when its binding records its class. From the next release, a
+ServiceWaypoint whose binding has no `gateway_class_name` refuses its
+configuration while such a policy is visible to it, on every configuration
+source (file, native `MeshSubscribe`, embedded `mesh_slice`, Kubernetes, and
+xDS). `AUDIT`-only policies, a binding with `waypoint_for: none`, and a
+waypoint with no binding at all (which admits no destination) are unchanged.
+See [docs/mesh.md](mesh.md) (AuthorizationPolicy `targetRefs`, "Missing
+evidence never becomes allow-by-default").
+
+**What an affected waypoint does.**
+
+- A running waypoint keeps serving its last accepted configuration and logs
+  the refusal (`no authoritative waypoint gateway class`, or `no authoritative
+  WaypointGatewayClass carrier` over xDS).
+- After a restart or an upgrade it does not serve until the binding records a
+  class or the policy is removed or made `AUDIT`: the file source refuses
+  startup, a native `MeshSubscribe` data plane exits at startup (Kubernetes
+  restarts it with back-off), and an xDS data plane rejects each response and
+  stays not ready. Once the class is recorded, an xDS data plane accepts the
+  next response, a native data plane recovers on its next restart (Kubernetes
+  restarts it on its own), and a file-source waypoint needs a reload (`SIGHUP`
+  on Unix, otherwise a restart) or, if it refused startup, a restart.
+- With a control plane, the control plane builds the waypoint's configuration,
+  so the change takes effect when the control plane is upgraded. Data planes of
+  the previous release already refuse the resulting configuration, so fix
+  affected waypoints before upgrading the control plane.
+
+**Find affected waypoints before upgrading.** A waypoint is affected when both
+of these hold:
+
+1. An enforcing `GatewayClass`-targeted policy exists.
+   - Kubernetes: an Istio `AuthorizationPolicy` (normally in the mesh root
+     namespace, `istio-system` by default) whose `spec.targetRef` or
+     `spec.targetRefs` names `kind: GatewayClass` and whose `spec.action` is
+     `ALLOW` (or omitted), `DENY` or `CUSTOM`:
+
+     ```bash
+     kubectl get authorizationpolicies.security.istio.io -A -o json | jq -r '
+       .items[]
+       | select([.spec.targetRef?, .spec.targetRefs[]?] | any(.kind? == "GatewayClass"))
+       | select((.spec.action // "ALLOW") != "AUDIT")
+       | "\(.metadata.namespace)/\(.metadata.name)"'
+     ```
+
+   - File, native or embedded configuration: a `mesh.mesh_policies[]` entry
+     whose `scope` is `target_refs` with an `attachments[]` entry of
+     `kind: gateway_class`, and with any rule whose action is not `audit`.
+2. The ServiceWaypoint's binding records no class.
+   - Kubernetes: a Service labelled or annotated `istio.io/use-waypoint: <name>`
+     (not `None`) where no Gateway `<name>` with `spec.gatewayClassName`
+     `istio-waypoint` or `ferrum-waypoint` exists in the waypoint namespace
+     (`istio.io/use-waypoint-namespace`, or the Service's own namespace). This
+     covers a Gateway that was deleted, not created yet, or created with a
+     different class. Compare:
+
+     ```bash
+     # Each key is read from the label first, then the annotation.
+     kubectl get svc -A -o json | jq -r '.items[]
+       | (.metadata.labels // {}) as $l | (.metadata.annotations // {}) as $a
+       | ($l["istio.io/use-waypoint"] // $a["istio.io/use-waypoint"]) as $wp
+       | select($wp != null and ($wp | ascii_downcase) != "none")
+       | ($l["istio.io/use-waypoint-namespace"] // $a["istio.io/use-waypoint-namespace"]
+          // .metadata.namespace) as $wpns
+       | "\(.metadata.namespace)/\(.metadata.name) -> \($wpns)/\($wp)"'
+     kubectl get gateways.gateway.networking.k8s.io -A \
+       -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,CLASS:.spec.gatewayClassName
+     ```
+
+   - File, native or embedded configuration: a `mesh.waypoint_bindings[]`
+     entry with no `gateway_class_name` and a `waypoint_for` other than `none`,
+     whose `name` and `namespace` are a ServiceWaypoint's
+     `FERRUM_MESH_WAYPOINT_NAME` and namespace.
+
+**Fix each shape.**
+
+- File, native or embedded binding: add `gateway_class_name` with the
+  waypoint's class (`istio-waypoint` or `ferrum-waypoint`).
+- Kubernetes binding made only from Services: create the waypoint `Gateway`
+  (`gatewayClassName: istio-waypoint` or `ferrum-waypoint`) under the name and
+  namespace the Services name, point the Services at an existing waypoint
+  Gateway, or set `istio.io/use-waypoint: None` on Services that should not use
+  a waypoint.
+- A policy that should not govern that waypoint: record the waypoint's real
+  class with one of the fixes above (a class the policy does not name stops
+  matching it), or replace the policy's `GatewayClass` reference with
+  `kind: Gateway` references to the waypoints it is meant for (a `Gateway`
+  reference must be in the policy's own namespace). Removing the policy or
+  changing it to `AUDIT` also clears the refusal, but drops its enforcement on
+  every waypoint of that class.
+
+---
+
 ## General Recommendations
 
 ### Pre-Upgrade Checklist
