@@ -433,16 +433,23 @@ impl WsRateLimiting {
         op: WsRateLimitOp,
     ) -> Option<Message> {
         let _ = self.maybe_evict();
-        let Some(outcome) = self
+        let decision = self
             .limiter
-            .check_with_redis_key_and_local_capacity(
+            .check_with_redis_key_and_local_capacity_attributed(
                 key.clone(),
                 || self.redis_scope_key(proxy_id, key),
                 &op,
                 MAX_STATE_ENTRIES,
             )
-            .await
-        else {
+            .await;
+        // Count every decision served on the per-process fallback budget,
+        // including a capacity refusal, exactly as `rate_limiting` does
+        // (issue #7663).
+        if decision.served_on_local_fallback() {
+            super::prometheus_metrics::global_registry()
+                .record_rate_limit_local_fallback_decision();
+        }
+        let Some(outcome) = decision.outcome else {
             super::prometheus_metrics::global_registry().record_rate_limit_exceeded();
             return Some(self.policy_close());
         };
