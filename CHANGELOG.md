@@ -202,6 +202,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plugin's own schema audit; other `body_validator` fields keep the 10-level
   limit.
 
+- **`GET /api-specs` rejects malformed percent-encoding in its filters
+  (#7657).** A recognized filter value (`proxy_id`, `spec_version`,
+  `title_contains`, `has_tag`, `limit`, ...) with a `%` that is not followed by
+  two hex digits (`%ZZ`, `%`, `a%2`) was decoded leniently and silently matched
+  nothing; it now gets the documented `400`, like invalid UTF-8 already did.
+  Malformed unknown parameter names are still ignored.
+
 - **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
   `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
   named in the process-global `Alt-Svc: h3=":<port>"` header, for deployments
