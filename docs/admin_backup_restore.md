@@ -121,14 +121,17 @@ Replaces the entire gateway configuration with the provided backup payload. This
 **Availability during an unconditional restore.** Without `If-Match`, step 4
 commits on its own and step 5 imports in separate transactions (on SQL
 backends, chunks of up to 1,000 records; see
-[Memory and Performance](#memory-and-performance)). Every other gateway or
-control plane that polls the same database during that window can load the
-empty or partly imported namespace, and its routes then answer `404` until the
-import finishes, even routes that exist both before and after the restore. On
-a live fleet, use a [conditional restore](#conditional-snapshots-and-restore)
-instead: with `If-Match`, the clear and the whole import commit in one
-transaction, so pollers see either the old or the new configuration. An
-unconditional restore is fine for an empty or offline target.
+[Memory and Performance](#memory-and-performance)). A gateway or control plane
+that polls the same database while the namespace is cleared or partly imported
+loads that state, and its routes answer `404` (even routes that exist both
+before and after the restore) until its next poll after the import has
+finished: up to one more `FERRUM_DB_POLL_INTERVAL` (default 30 s) beyond the
+import itself. A poller that happens not to read during that window sees no
+gap, so the outage varies by node. On a live fleet, use a
+[conditional restore](#conditional-snapshots-and-restore) instead: with
+`If-Match`, the clear and the whole import commit in one transaction, so
+pollers see either the old or the new configuration. An unconditional restore
+is fine for an empty or offline target.
 
 ### The restore envelope is closed
 
@@ -548,26 +551,32 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 
 echo "Backed up $(cat backup.json | jq '.counts')"
 
-# 2. Restore to the target gateway. This unconditional form takes the
-#    target namespace's routes offline on every gateway polling the target's
-#    database until the import finishes; on a live target use the conditional
-#    form below.
-curl -s -X POST "$TARGET/restore?confirm=true" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d @backup.json | jq .
+# 2. Restore to the target gateway. Run ONE of the two forms.
 
-# 2b. Conditional form for a live target: take the namespace tag from the
-#     TARGET's current state, then send it as If-Match. The replacement
-#     commits in one transaction; a 412 means the target changed in between.
+# 2a. Empty or offline target only: unconditional restore (left commented
+#     out). On a live target this form takes the namespace's routes offline on
+#     every gateway that polls the target's database while the import runs.
+# curl -s -X POST "$TARGET/restore?confirm=true" \
+#   -H "Authorization: Bearer $TOKEN" \
+#   -H "Content-Type: application/json" \
+#   -d @backup.json | jq .
+
+# 2b. Live target: conditional restore. Take the namespace tag from the
+#     TARGET's current state and send it as If-Match; the replacement commits
+#     in one transaction, and a 412 means the target changed in between.
 #     Needs PostgreSQL, MySQL, SQLite or replica-set MongoDB on the target.
-TAG=$(curl -s -H "Authorization: Bearer $TOKEN" \
-  "$TARGET/backup?conditional=true" | jq -r '.conditional.namespace_etag')
-curl -s -X POST "$TARGET/restore?confirm=true" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -H "If-Match: $TAG" \
-  -d @backup.json | jq .
+#     Without a tag the request would run unconditionally, so stop instead.
+TAG=$(curl -sf -H "Authorization: Bearer $TOKEN" \
+  "$TARGET/backup?conditional=true" | jq -r '.conditional.namespace_etag // empty')
+if [ -z "$TAG" ]; then
+  echo "conditional backup of the target failed; not restoring" >&2
+else
+  curl -s -X POST "$TARGET/restore?confirm=true" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -H "If-Match: $TAG" \
+    -d @backup.json | jq .
+fi
 
 # Response:
 # {
