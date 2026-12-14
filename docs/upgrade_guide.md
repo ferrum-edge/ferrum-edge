@@ -115,7 +115,10 @@ value never worked as a base path:
   `resources` filter: an export served from the cached config during a
   database outage has no `api_specs` section, so it cannot check stored specs.
 - Or query the database directly. These find `?`, `#` and ASCII whitespace
-  (space, tab, CR, LF):
+  (space, tab, CR, LF) in proxy and upstream rows only. They do not look
+  inside stored API spec documents, which `POST /restore` also checks (a spec
+  can still carry the old path after its proxy was fixed directly), so use the
+  backup check above for every namespace that has API specs:
 
   PostgreSQL:
 
@@ -155,8 +158,11 @@ value never worked as a base path:
 
 **How to fix.** A base path is a path only. If the character belongs to a path
 segment, percent-encode it (`%3F`, `%23`; `%20` for a space inside the path,
-which is what the HTTP/1.1 client already sent). Remove a trailing space and
-any tab, CR or LF: the HTTP/1.1 client already dropped them. If you relied on a query string in the base path, add the
+which is what the HTTP/1.1 client already sent). A trailing space was sent as
+`%20` when a forwarded path followed it (`/base ` + `/x` sent `/base%20/x`)
+and trimmed only on a fully stripped request with no query: encode it as
+`%20` to keep the first behaviour, or remove it to keep the second. Remove any
+tab, CR or LF: the HTTP/1.1 client already dropped them. If you relied on a query string in the base path, add the
 parameter to the request instead (for example with a `request_transformer`
 query rule) and keep only the path in `backend_path` / `path`. Drop a
 fragment: it was never sent. Update the row with `PUT` (database/CP) or edit
