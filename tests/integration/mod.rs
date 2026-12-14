@@ -125,6 +125,7 @@ mod mesh_ew_egress_e2e_tests;
 mod mesh_ext_authz_custom_tests;
 mod mesh_federation_poller_tests;
 mod mesh_file_source_tests;
+mod mesh_generated_proxy_field_validation_tests;
 mod mesh_grpc_transport_tests;
 mod mesh_h3_plain_ws_bridge_tests;
 mod mesh_hbone_tests;
