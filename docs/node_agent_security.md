@@ -833,12 +833,16 @@ The node agent emits structured `tracing` events at `info!` / `warn!` /
 Pod and node identifiers in these events (`pod_uid`, `pod_name`,
 `namespace`, `pod_ip`, `pod_ip6`, `node_name`, and the interface name in
 the NodeWaypoint ingress-redirect attach failure) are logged as is when they
-have Kubernetes identifier shape: a DNS-1123 subdomain (lowercase
-alphanumerics, `-` and `.`, at most 253 bytes; object names, namespaces, node
-names and UIDs), a parsed IP address, or, for interfaces, a Linux interface
-name (at most 15 bytes of `[A-Za-z0-9._-]`). A value of any other shape, and
-every configuration value, path, port, mode and provider error, is still
-logged as `<redacted scalar>` (issue #7819).
+have Kubernetes identifier shape: a DNS-1123 subdomain (dot-separated labels
+of 1-63 lowercase alphanumerics and `-`, each starting and ending
+alphanumeric, at most 253 bytes in all; object names, namespaces, node names
+and UIDs), a parsed IP address, or, for interfaces, a Linux interface name (at
+most 15 bytes of `[A-Za-z0-9._-]`). A value of any other shape, a value
+containing a registered external secret, the node name or ingress-redirect
+interfaces when `FERRUM_NODE_AGENT_NODE_NAME` /
+`FERRUM_NODE_AGENT_INGRESS_REDIRECT_IFACES` came from an external secret
+(`_FILE`, `_VAULT`, ...), and every other configuration value, path, port, mode
+and provider error, is still logged as `<redacted scalar>` (issue #7819).
 
 The `ferrum_node_agent_attach_errors_total` Prometheus counter exposes
 attach failures for alerting. Alert on a non-zero rate per node.

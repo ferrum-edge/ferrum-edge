@@ -48,6 +48,21 @@ fn identifier_fields_use_the_identifier_helper() {
     }
     assert!(source.contains("pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid)"));
     assert!(source.contains("crate::startup::sanitize_interface_name(iface)"));
+    // Config-sourced identifiers are tied to their variable, so a value
+    // resolved from an external secret stays withheld (no textual pass needed).
+    assert!(!source.contains("sanitize_k8s_identifier(&config.node_name)"));
+    let compact: String = source.split_whitespace().collect();
+    assert_eq!(
+        compact
+            .matches(
+                "sanitize_config_k8s_identifier(\"FERRUM_NODE_AGENT_NODE_NAME\",&config.node_name)"
+            )
+            .count(),
+        2
+    );
+    assert!(compact.contains(
+        "sanitize_config_interface_name(\"FERRUM_NODE_AGENT_INGRESS_REDIRECT_IFACES\",iface)"
+    ));
     // The NodeWaypoint interface fatal names the interface unquoted, so the
     // final renderer does not withhold it as a quoted span.
     assert!(!source.contains("{iface:?} (backend details withheld)"));

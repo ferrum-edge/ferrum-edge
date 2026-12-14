@@ -259,6 +259,11 @@ fn identifier_helpers_show_only_grammar_valid_identifiers() {
         "'UNREGISTERED_ENV5591",
         "a\"UNREGISTERED",
         "ns\nforged=1",
+        "node..internal",
+        "node.-internal",
+        "node-.internal",
+        ".leading-dot",
+        "trailing-dot.",
         "/sys/fs/bpf",
         too_long.as_str(),
     ] {
@@ -284,6 +289,23 @@ fn identifier_helpers_show_only_grammar_valid_identifiers() {
             "{withheld:?}"
         );
     }
+    // A 64-byte label is over the per-label limit even inside a short name.
+    let long_label = format!("{}.example", "a".repeat(64));
+    assert_eq!(sanitize_k8s_identifier(&long_label), "<redacted scalar>");
+    let max_label = format!("{}.example", "a".repeat(63));
+    assert_eq!(sanitize_k8s_identifier(&max_label), max_label);
+
+    // Config-sourced variants match the plain helpers for a variable that was
+    // not externally resolved (this process registers no external secrets).
+    use ferrum_edge::startup::{sanitize_config_interface_name, sanitize_config_k8s_identifier};
+    assert_eq!(
+        sanitize_config_k8s_identifier("FERRUM_NODE_AGENT_NODE_NAME", "worker-1"),
+        "worker-1"
+    );
+    assert_eq!(
+        sanitize_config_interface_name("FERRUM_NODE_AGENT_INGRESS_REDIRECT_IFACES", "eth0"),
+        "eth0"
+    );
 }
 
 #[test]

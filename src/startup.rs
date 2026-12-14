@@ -94,19 +94,46 @@ pub fn sanitize_interface_name(value: impl Display) -> String {
     sanitize_startup_scalar(rendered)
 }
 
+/// [`sanitize_k8s_identifier`] for a value read from configuration variable
+/// `env_key` (for example the node name). Withholds it whenever that variable
+/// was resolved from an external secret, so no part of a secret-sourced value is
+/// shown, however short.
+pub fn sanitize_config_k8s_identifier(env_key: &str, value: impl Display) -> String {
+    if crate::secrets::is_external_secret_key(env_key) {
+        return sanitize_startup_scalar(value);
+    }
+    sanitize_k8s_identifier(value)
+}
+
+/// [`sanitize_interface_name`] for an interface read from configuration
+/// variable `env_key`; withheld whenever that variable came from an external
+/// secret. The textual secret pass skips derived list segments shorter than
+/// three bytes, so it alone cannot cover one entry of a secret-sourced list.
+pub fn sanitize_config_interface_name(env_key: &str, value: impl Display) -> String {
+    if crate::secrets::is_external_secret_key(env_key) {
+        return sanitize_startup_scalar(value);
+    }
+    sanitize_interface_name(value)
+}
+
 fn contains_registered_secret(rendered: &str) -> bool {
     crate::secrets::redact_external_secret_values(rendered) != rendered
 }
 
+/// RFC 1123 subdomain as Kubernetes validates it: at most 253 bytes of
+/// dot-separated labels, each 1-63 bytes of `[a-z0-9-]` that starts and ends
+/// with an alphanumeric.
 fn is_dns1123_subdomain(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 253
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
-        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+    let label_ok = |label: &str| {
+        let bytes = label.as_bytes();
+        (1..=63).contains(&bytes.len())
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+            && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+    };
+    !value.is_empty() && value.len() <= 253 && value.split('.').all(label_ok)
 }
 
 /// Render only the ordered, independently sanitized startup cause chain.

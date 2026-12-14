@@ -1181,7 +1181,7 @@ fn log_node_agent_startup(config: &NodeAgentConfig) {
     // name is a Kubernetes identifier and is shown when it has that shape
     // (issue #7819).
     info!(
-        node_name = %crate::startup::sanitize_k8s_identifier(&config.node_name),
+        node_name = %crate::startup::sanitize_config_k8s_identifier("FERRUM_NODE_AGENT_NODE_NAME", &config.node_name),
         capture_mode = %crate::startup::sanitize_startup_scalar(format_args!("{:?}", config.capture_config.mode)),
         proxy_mode = %crate::startup::sanitize_startup_scalar(config.capture_contract.proxy_mode),
         outbound_capture_port = %crate::startup::sanitize_startup_scalar(config.capture_contract.outbound_capture_port),
@@ -2462,7 +2462,10 @@ where
 
     info!(
         "Node agent initialized, watching pod events on node {}",
-        crate::startup::sanitize_k8s_identifier(&config.node_name)
+        crate::startup::sanitize_config_k8s_identifier(
+            "FERRUM_NODE_AGENT_NODE_NAME",
+            &config.node_name
+        )
     );
 
     // Periodic re-drive of transiently-failed enrollments. Failed pods are not
@@ -10380,7 +10383,10 @@ fn initialize_backend_after_load(
                      {} (backend details withheld). Verify the interface exists on this node \
                      (FERRUM_NODE_AGENT_INGRESS_REDIRECT_IFACES) and the container has \
                      NET_ADMIN.",
-                    crate::startup::sanitize_interface_name(iface)
+                    crate::startup::sanitize_config_interface_name(
+                        "FERRUM_NODE_AGENT_INGRESS_REDIRECT_IFACES",
+                        iface
+                    )
                 );
             }
         }
