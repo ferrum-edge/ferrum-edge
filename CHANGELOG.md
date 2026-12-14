@@ -28,6 +28,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **A native mesh data plane reports a control-plane credential refusal as
+  `auth_rejected`, not `transport_failure` (#7760).** When the control plane
+  answered `MeshSubscribe` with `UNAUTHENTICATED` or `PERMISSION_DENIED` (for
+  example a CP/DP JWT signed with the wrong `FERRUM_CP_DP_GRPC_JWT_SECRET`), the
+  data plane logged `Native MeshSubscribe connection failed` with
+  `outcome: transport_failure`, so a credential problem looked like a network
+  outage. It now logs the gRPC code with the credential settings to check and
+  records the closed-set outcome `auth_rejected` on
+  `ferrum_mesh_config_stream_attempts_total` and the `/health` mesh detail.
+  Rotation and backoff are unchanged.
+
 - **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
 
 - **Diagnostic reference records keep sub-millisecond timestamps (#7619).**

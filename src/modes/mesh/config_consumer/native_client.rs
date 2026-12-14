@@ -354,11 +354,43 @@ pub async fn start_native_mesh_client_with_shutdown(
                          workload) or add CP replicas"
                     );
                 }
+                // An `UNAUTHENTICATED` / `PERMISSION_DENIED` subscribe status is
+                // the CP refusing this data plane's credential (issue #7760):
+                // the CP is alive and answering, so it is not a transport
+                // failure. Only the gRPC code is logged — the status message is
+                // the peer's free text and is withheld.
+                let auth_refusal = e
+                    .downcast_ref::<tonic::Status>()
+                    .map(tonic::Status::code)
+                    .filter(|code| {
+                        matches!(
+                            code,
+                            tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
+                        )
+                    });
+                if let Some(code) = auth_refusal {
+                    error!(
+                        cp_url = %crate::startup::sanitize_startup_cause(
+                            format!("{:?}", cp_url.to_string()),
+                            &[]
+                        ),
+                        outcome = MeshStreamAttempt::AuthRejected.as_metric_label(),
+                        grpc_code = ?code,
+                        "Control plane REJECTED the native MeshSubscribe stream's credentials: \
+                         it is reachable and answering, but refused this data plane's token. \
+                         Check that FERRUM_CP_DP_GRPC_JWT_SECRET matches the control plane's \
+                         (or that the FERRUM_DP_CP_GRPC_TOKEN_FILE token is valid and \
+                         unexpired), and that the token's namespace binding covers \
+                         FERRUM_NAMESPACE"
+                    );
+                }
                 // A refusal by a fail-closed local gate (subscription binding or
                 // config-revision ordering) is about the CP's CONTENT, not its
                 // transport; both still rotate, but the reason label differs.
                 let attempt = if admission_refusal.is_some() {
                     MeshStreamAttempt::AdmissionRefused
+                } else if auth_refusal.is_some() {
+                    MeshStreamAttempt::AuthRejected
                 } else if e.downcast_ref::<MeshApplyError>().is_some() {
                     MeshStreamAttempt::PolicyRejected
                 } else {
@@ -374,10 +406,11 @@ pub async fn start_native_mesh_client_with_shutdown(
                 // Keep the live native mTLS classifier's closed-set
                 // `native_tls_class` field and connection-failed message while
                 // still recording the shared stream-lifecycle outcome. An
-                // admission refusal already logged its own operator-actionable
-                // line above and is not a connection failure, so it is not
-                // relabelled as one here.
-                match observed_class_from_error(&e).filter(|_| admission_refusal.is_none()) {
+                // admission or credential refusal already logged its own
+                // operator-actionable line above and is not a connection
+                // failure, so it is not relabelled as one here.
+                let answered_refusal = admission_refusal.is_some() || auth_refusal.is_some();
+                match observed_class_from_error(&e).filter(|_| !answered_refusal) {
                     Some(class) => {
                         error!(
                             cp_url = %crate::startup::sanitize_startup_cause(
@@ -390,7 +423,7 @@ pub async fn start_native_mesh_client_with_shutdown(
                             "Native MeshSubscribe connection failed"
                         );
                     }
-                    None if admission_refusal.is_none() => {
+                    None if !answered_refusal => {
                         error!(
                             cp_url = %crate::startup::sanitize_startup_cause(
                                 format!("{:?}", cp_url.to_string()),
