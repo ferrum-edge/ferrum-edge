@@ -1711,6 +1711,48 @@ pub fn configsync_refusal_reason(status: &tonic::Status) -> &'static str {
     }
 }
 
+/// Log a ConfigSync stream that ended with a gRPC status after Subscribe
+/// succeeded (issue #7723).
+///
+/// The CP closes every bearer-authenticated stream at the earlier of the
+/// credential deadline (`exp` plus leeway) and
+/// `FERRUM_CP_GRPC_MAX_STREAM_LIFETIME_SECONDS`. Both are documented, routine
+/// rotations: the DP mints a fresh credential on every connect, and its
+/// default token lifetime ends the stream at the same hour as the default
+/// ceiling. They are logged at INFO with the reason. The other CP stream-end
+/// reasons are fixed server text and are named with their gRPC code. Any other
+/// status keeps its gRPC code and withholds the peer's message, as the
+/// Subscribe refusal path does.
+fn log_configsync_stream_error(status: &tonic::Status, received_config: bool) {
+    use super::auth::StreamAuthEndReason;
+    match StreamAuthEndReason::from_status(status) {
+        Some(StreamAuthEndReason::ServerMaxLifetime) => info!(
+            received_config,
+            "ConfigSync stream ended by the CP at its maximum stream lifetime \
+             (FERRUM_CP_GRPC_MAX_STREAM_LIFETIME_SECONDS); reconnecting"
+        ),
+        Some(StreamAuthEndReason::Expired) => info!(
+            received_config,
+            "ConfigSync stream ended by the CP at the credential lifetime; reconnecting \
+             with a fresh credential"
+        ),
+        Some(reason) => error!(
+            code = ?status.code(),
+            reason = reason.label(),
+            // Not `message`: that key is the event's own text in the JSON
+            // record, and a duplicate key breaks strict consumers.
+            grpc_message = status.message(),
+            received_config,
+            "ConfigSync stream ended by the CP; reconnecting"
+        ),
+        None => error!(
+            code = ?status.code(),
+            received_config,
+            "ConfigSync stream RPC error (CP message withheld); reconnecting"
+        ),
+    }
+}
+
 /// Recognise the CP's ConfigSync build-mismatch refusal inside a Subscribe
 /// error: `FAILED_PRECONDITION` whose message starts with
 /// [`super::configsync_lifecycle::CONFIG_SYNC_BUILD_MISMATCH_PREFIX`]. Other
@@ -2552,11 +2594,7 @@ async fn connect_and_subscribe_with_startup_ready_inner(
                         return Ok(DpStreamEnd::Clean { received_config });
                     }
                     Err(e) => {
-                        error!(
-                            error = %sanitize_startup_cause(e, &[]),
-                            received_config,
-                            "ConfigSync stream RPC error; reconnecting"
-                        );
+                        log_configsync_stream_error(&e, received_config);
                         return Ok(DpStreamEnd::TransportFailure { received_config });
                     }
                 }
