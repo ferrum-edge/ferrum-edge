@@ -124,10 +124,12 @@ spec:
               containerPort: {{ include "ferrum-gateway.cpGrpcPort" . }}
               protocol: TCP
             {{- end }}
+            {{- if ne .Values.mode "cp" }}
             {{- range .Values.streamPorts }}
             - name: {{ .name }}
               containerPort: {{ .containerPort }}
               protocol: {{ .protocol | default "TCP" }}
+            {{- end }}
             {{- end }}
           env:
             {{- include "ferrum-gateway.modeEnv" . | nindent 12 }}

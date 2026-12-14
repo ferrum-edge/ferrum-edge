@@ -386,7 +386,8 @@ stream port), the proxy Service is skipped entirely rather than rendering an
 API-server-rejected empty `ports:` block.
 The pod's container ports follow the same rules: `proxy-https` (and
 `proxy-h3-udp`) only when the HTTPS proxy listener runs, `admin-https` only with
-admin TLS, and no `proxy-http`/`proxy-https` in `cp` mode, which runs no proxy.
+admin TLS, and no `proxy-http`/`proxy-https` or `streamPorts` in `cp` mode, which
+runs no proxy (the NetworkPolicy does not open `streamPorts` there either).
 
 Enabling HTTP/3 through the supported env passthrough (`env.FERRUM_ENABLE_HTTP3:
 "true"`) starts a QUIC listener on the same `ports.proxyHttps` port over UDP. The

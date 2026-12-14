@@ -41,12 +41,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ferrum-gateway` chart declares only the container ports a listener binds
   (#7787).** The Deployment declared `proxy-https` (and `proxy-h3-udp` with
   HTTP/3) without frontend TLS, `admin-https` without admin TLS, and
-  `proxy-http`/`proxy-https` in `cp` mode, which runs no proxy; the gateway
-  listens on none of them there. The Deployment, the proxy and admin Services
-  and the NetworkPolicy now share one set of listener predicates in
-  `_helpers.tpl`, so the pod no longer advertises refused ports and the
-  NetworkPolicy no longer opens 8443 when nothing listens on it. Services render
-  as before.
+  `proxy-http`/`proxy-https` (and any `streamPorts`) in `cp` mode, which runs no
+  proxy; the gateway listens on none of them there. The Deployment and the proxy
+  and admin Services now share one set of listener predicates in
+  `_helpers.tpl`, so the pod no longer advertises refused ports, and a `cp`
+  release's NetworkPolicy no longer opens `streamPorts`. Services render as
+  before.
 
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP

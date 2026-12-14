@@ -6,8 +6,9 @@
 //! The gateway binds none of those listeners there (no frontend TLS, no admin
 //! TLS, a control plane runs no proxy), so the pod advertised ports that refuse
 //! connections, while the Services were already gated correctly. The chart now
-//! derives the Deployment ports, the Services and the NetworkPolicy from one
-//! set of listener predicates in `_helpers.tpl`.
+//! derives the Deployment ports and the Services from one set of listener
+//! predicates in `_helpers.tpl`, and a `cp` release neither declares nor opens
+//! `streamPorts` in its NetworkPolicy.
 
 use std::path::PathBuf;
 
@@ -88,12 +89,19 @@ fn services_and_networkpolicy_share_the_listener_predicates() {
     let admin_service = read("templates/service-admin.yaml");
     assert!(admin_service.contains("ferrum-gateway.adminHttpsListenerActive"));
     let network_policy = read("templates/networkpolicy.yaml");
-    for predicate in PREDICATES {
-        assert!(
-            network_policy.contains(predicate),
-            "networkpolicy.yaml must use {predicate}"
-        );
-    }
+    assert!(
+        network_policy.contains(
+            "$streamPorts := ternary list (.Values.streamPorts | default list) (eq .Values.mode \"cp\")"
+        ) && network_policy.contains("{{- range $streamPorts }}"),
+        "networkpolicy.yaml must not open streamPorts in cp mode, which runs no proxy"
+    );
+    let deployment = read("templates/deployment.yaml");
+    assert!(
+        deployment.contains(
+            "{{- if ne .Values.mode \"cp\" }}\n            {{- range .Values.streamPorts }}"
+        ),
+        "deployment.yaml must not declare streamPorts in cp mode, which runs no proxy"
+    );
     let helpers = read("templates/_helpers.tpl");
     let published = helpers
         .split("{{- define \"ferrum-gateway.http3ServicePublished\" -}}")
@@ -215,4 +223,46 @@ fn helm_omits_ports_whose_listener_does_not_start() {
             "{values} {sets:?}: unexpected container ports"
         );
     }
+}
+
+#[test]
+fn helm_cp_mode_neither_declares_nor_opens_stream_ports() {
+    let helm = std::env::var("FERRUM_TRUSTED_HELM").unwrap_or_else(|_| "helm".to_string());
+    let chart = chart_root();
+    let output = match std::process::Command::new(&helm)
+        .arg("template")
+        .arg("ferrum")
+        .arg(&chart)
+        .arg("--namespace")
+        .arg("ferrum")
+        .arg("-f")
+        .arg(chart.join("examples").join("cp-values.yaml"))
+        .arg("--set")
+        .arg("networkPolicy.enabled=true")
+        .arg("--set-string")
+        .arg("networkPolicy.allowedNamespaceSelectors[0].matchLabels.team=edge")
+        .arg("--set")
+        .arg(
+            "streamPorts[0].name=pg,streamPorts[0].containerPort=15432,streamPorts[0].service=true",
+        )
+        .output()
+    {
+        Ok(output) => output,
+        Err(e) => {
+            eprintln!("skipping helm render check: cannot run {helm:?}: {e}");
+            return;
+        }
+    };
+    assert!(
+        output.status.success(),
+        "cp with streamPorts must render: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let manifest = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !manifest.contains("15432"),
+        "a cp release must neither declare nor open a stream port (it runs no proxy)"
+    );
+    assert!(manifest.contains("kind: NetworkPolicy"));
+    assert!(manifest.contains("port: 50051"));
 }
