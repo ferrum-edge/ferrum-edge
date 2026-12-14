@@ -3564,6 +3564,10 @@ async fn functional_dp_starts_acme_renewal_scheduler() {
                 "FERRUM_CP_DP_GRPC_JWT_SECRET",
                 "functional-acme-feature-dp-secret-0123456789",
             )
+            .env(
+                "FERRUM_ADMIN_JWT_SECRET",
+                "functional-acme-feature-admin-secret-0123456789",
+            )
             .env("FERRUM_ACME_AUTO_RENEW_ENABLED", "true")
             .env("FERRUM_ACME_RENEW_CHALLENGE_TYPE", "http01");
         let output = cli_contract_output(command).await;
