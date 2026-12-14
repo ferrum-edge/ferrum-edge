@@ -17,6 +17,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
+
+- **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
+  cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
+  client, whose trust store holds only the platform roots (or the operator's
+  `FERRUM_TLS_CA_BUNDLE_PATH`), so on a standard cluster such as kind every
+  poll failed TLS verification with `error sending request for url` and an
+  upstream with `targets: []` never acquired endpoints. Discovery now verifies
+  the API server against the mounted service-account CA
+  (`/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`, re-read each poll)
+  (plus `FERRUM_TLS_CA_BUNDLE_PATH` when configured) on one dedicated client
+  shared by all Kubernetes upstreams that keeps the shared DNS resolver /
+  egress screen and gateway CRLs; the shared outbound client is unchanged. When the file is
+  absent the previous trust store is used. Poll failures now log the transport
+  cause chain without the request URL.
+
+- **Rebuild the route table when a reload only reorders regex routes.**
+  Regex listen paths match first-wins in configuration order, but a file-mode
+  reload that only permuted proxies with fixed `updated_at` values produced an
+  empty config delta and identical per-proxy content, so it was treated as
+  unchanged: the old regex order (and its cached matches) kept routing until a
+  restart, which applied the new order. A change in the configuration order of
+  regex routes now counts as a route-table change and is applied on reload
+  (issue #7606). Reordering only prefix, exact, or host-only routes remains a
+  no-op, since their precedence does not depend on configuration order.
 - **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
   inbound routes unmaterialized (#7636).** A workload is local only when every
   label on it (on Kubernetes, the Pod's complete label set) matches the

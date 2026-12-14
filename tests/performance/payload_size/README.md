@@ -118,6 +118,11 @@ An invalid run still prints its report, with `"valid": false`, the
 `run_payload_test.sh` keeps that report, marks the row `INVALID`, and never
 declares a winner from an invalid run.
 
+The table's arithmetic (winner, overhead and latency units) runs in
+`payload_report.py` under Python 3, so `bc` is not required. `TIE` means equal
+RPS; any difference names a winner. A malformed value stops the run with an
+error instead of printing a zero.
+
 ## Port conflicts and cleanup
 
 `run_payload_test.sh` requires `lsof` and refuses to start if any of its fixed
@@ -126,6 +131,19 @@ is already bound, printing the port and an `lsof` command to inspect the listene
 stops only the gateway/backend/Envoy PIDs this run started (graceful `SIGTERM`,
 bounded wait, then `SIGKILL`), never whatever else happens to be listening on
 those ports.
+
+## Missing measurements and HTTP/3
+
+A selected measurement that produced no samples at all (no report, or zero
+completed requests) still gets its row and JSON file, but the script then lists
+it and exits 1, so an automated caller cannot mistake it for success. Standard
+mode saves each leg as `<type>_<size>_gateway.json` and, unless
+`--skip-direct`, `<type>_<size>_direct.json`.
+
+HTTP/3 rows start the gateway with `FERRUM_ENABLE_HTTP3=true` (the listener is
+off by default) and wait for the gateway's QUIC socket on UDP 8443 before
+measuring; every other row pins it to `false`, so an inherited value never
+changes what a row measures.
 
 ## Architecture
 
