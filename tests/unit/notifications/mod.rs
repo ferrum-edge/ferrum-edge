@@ -9,6 +9,7 @@ mod channels_tests;
 mod delivery_tests;
 mod dispatch_tests;
 mod email_channel_tests;
+mod pagerduty_opsgenie_tests;
 mod templating_tests;
 
 fn parse_channels(value: &Value) -> Result<HashMap<String, Arc<NotificationChannel>>, String> {

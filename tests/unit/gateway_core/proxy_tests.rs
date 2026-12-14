@@ -6053,7 +6053,7 @@ fn unix_websocket_invalid_backend_authority_is_dispatch_policy_rejected() {
 fn unix_websocket_dispatch_keeps_trusted_uri_separate_from_policy_host() {
     let src = include_str!("../../../src/proxy/mod.rs");
     let unix_dispatch = src
-        .find("let ws_unix_dispatch: Option<Result<&str, &'static str>> = current_target")
+        .find("let ws_unix_dispatch: Option<Result<(&str, bool), &'static str>> = current_target")
         .expect("Unix WebSocket dispatch must remain inside the retry loop");
     let authority = src[unix_dispatch..]
         .find("unix_websocket_url_authority(&current_backend_url)")
@@ -6065,6 +6065,10 @@ fn unix_websocket_dispatch_keeps_trusted_uri_separate_from_policy_host() {
         .find("WS_UNIX_BACKEND_AUTHORITY_INVALID")
         .map(|offset| authority + offset)
         .expect("unsafe Unix WebSocket backend authority must fail closed before dial");
+    let dial_h2c = src[refusal..]
+        .find("connect_unix_h2c_websocket_backend(")
+        .map(|offset| refusal + offset)
+        .expect("Unix h2c WebSocket dial must follow fail-closed authority selection");
     let dial = src[refusal..]
         .find("connect_unix_websocket_backend(")
         .map(|offset| refusal + offset)
@@ -6078,7 +6082,7 @@ fn unix_websocket_dispatch_keeps_trusted_uri_separate_from_policy_host() {
         .expect("Host header must be applied after the parse-only URI is built");
 
     assert!(
-        authority < refusal && refusal < dial,
+        authority < refusal && refusal < dial_h2c && refusal < dial,
         "authority parse and fail-closed refusal must precede socket admission/dial"
     );
     assert!(

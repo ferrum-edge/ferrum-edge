@@ -457,19 +457,33 @@ fn every_websocket_transport_refusal_feeds_the_shared_relay() {
     );
 
     let hbone = squeeze(include_str!("../../../src/proxy/hbone_pool.rs"));
-    let head = hbone
-        .find("asyncfnopen_h2_ws_connect_stream_head(")
-        .expect("Sidecar WebSocket Extended CONNECT head opener");
-    let head_body = &hbone[head..];
-    let refused = head_body
+    let classifier = hbone
+        .find("fnclassify_ws_connect_response(")
+        .expect("shared WebSocket Extended CONNECT response classifier");
+    let classifier_body = &hbone[classifier..classifier + 1600];
+    let refused = classifier_body
         .find("returnOk(WsConnectHead::Refused{")
-        .expect("the opener must hand back a 3xx-5xx refusal head");
-    let rejected = head_body
+        .expect("the classifier must hand back a 3xx-5xx refusal head");
+    let rejected = classifier_body
         .find("returnErr(HbonePoolError::ConnectRejected{")
-        .expect("other non-200 answers stay ConnectRejected");
+        .expect("other non-2xx answers stay ConnectRejected");
     assert!(
         refused < rejected,
         "the refusal must be carried before the ConnectRejected fallback"
+    );
+    let head = hbone
+        .find("asyncfnopen_h2_ws_connect_stream_head(")
+        .expect("Sidecar WebSocket Extended CONNECT head opener");
+    assert!(
+        hbone[head..].contains("classify_ws_connect_response("),
+        "Sidecar WebSocket Extended CONNECT opener must invoke the shared classifier"
+    );
+    let unix_h2c = hbone
+        .find("asyncfnopen_unix_h2c_ws_connect_stream_within(")
+        .expect("Unix h2c WebSocket Extended CONNECT opener");
+    assert!(
+        hbone[unix_h2c..head].contains("classify_ws_connect_response("),
+        "Unix h2c WebSocket Extended CONNECT opener must invoke the shared classifier"
     );
     let finish = hbone
         .find("asyncfnfinish_ws_connect_head(")

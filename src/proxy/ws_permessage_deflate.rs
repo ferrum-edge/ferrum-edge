@@ -295,6 +295,56 @@ pub fn parse_backend_answer(answer: &str) -> Result<DeflateLegConfig, &'static s
     })
 }
 
+/// Validate a single backend `permessage-deflate` negotiation answer element
+/// against the outbound `permessage-deflate` offer elements actually emitted on
+/// the request (RFC 7692 §7.1).
+///
+/// Used by Extended CONNECT (`passthrough` and `terminate` alike) so malformed
+/// parameters (e.g. `server_max_window_bits=99`, `=invalid`), unoffered
+/// `client_max_window_bits`, value-less `client_max_window_bits` in a server
+/// answer, or answers that violate an offer's `server_no_context_takeover` /
+/// `server_max_window_bits` ceiling are rejected before opening the relay.
+pub(crate) fn validate_permessage_deflate_answer_against_offers(
+    answer_element: &str,
+    offered_elements: &[String],
+) -> Result<(), &'static str> {
+    let answer = match parse_deflate_element(answer_element) {
+        Some(Some(params)) => params,
+        Some(None) => return Err("invalid permessage-deflate parameters"),
+        None => return Err("unexpected extension"),
+    };
+    // RFC 7692 §7.1.2.2: in a server response, `client_max_window_bits` MUST
+    // carry an explicit decimal value 8..=15.
+    if matches!(answer.client_max_window_bits, Some(None)) {
+        return Err("client_max_window_bits response requires a value");
+    }
+    let matches_any_offer = offered_elements.iter().any(|offer_raw| {
+        let Some(Some(offer)) = parse_deflate_element(offer_raw) else {
+            return false;
+        };
+        if offer.server_no_context_takeover && !answer.server_no_context_takeover {
+            return false;
+        }
+        if let Some(offer_server_bits) = offer.server_max_window_bits {
+            let Some(answer_server_bits) = answer.server_max_window_bits else {
+                return false;
+            };
+            if answer_server_bits > offer_server_bits {
+                return false;
+            }
+        }
+        // RFC 7692 §7.1.2.2 & §7.2.1: the server may include
+        // `client_max_window_bits` with any valid 8..=15 value whenever the
+        // client offered the parameter; a client-supplied value is only a hint,
+        // so a larger answer value is valid.
+        !(answer.client_max_window_bits.is_some() && offer.client_max_window_bits.is_none())
+    });
+    if !matches_any_offer {
+        return Err("permessage-deflate answer incompatible with outbound offer");
+    }
+    Ok(())
+}
+
 /// The negotiation state of one `terminate` upgrade between the client answer
 /// and the backend answer.
 #[derive(Debug, Clone, PartialEq, Eq)]

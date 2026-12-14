@@ -59,6 +59,9 @@ GATEWAY_BIN="$REPO_ROOT/target/release/ferrum-edge"
 BACKEND_BIN="$SCRIPT_DIR/target/release/payload_backend"
 BENCH_BIN="$SCRIPT_DIR/target/release/payload_bench"
 CONFIGS_DIR="$SCRIPT_DIR/configs"
+# Report arithmetic (latency units, overhead, winner). Python 3 is already
+# required; `bc` is not (#7615).
+REPORT_PY="$SCRIPT_DIR/payload_report.py"
 ENVOY_CONFIGS_DIR="$SCRIPT_DIR/configs/envoy"
 
 # PIDs to clean up
@@ -435,15 +438,21 @@ format_rps() {
     printf "%'.0f" "$1" 2>/dev/null || echo "$1"
 }
 
+# These fail (non-zero, message on stderr) on a malformed value instead of
+# printing a plausible zero. Assign their output to a variable before use so
+# `set -e` stops the run.
 format_latency_us() {
-    local us="$1"
-    if [ "$us" -ge 1000000 ] 2>/dev/null; then
-        printf "%.2fs" "$(echo "$us / 1000000" | bc -l)"
-    elif [ "$us" -ge 1000 ] 2>/dev/null; then
-        printf "%.2fms" "$(echo "$us / 1000" | bc -l)"
-    else
-        printf "%sus" "$us"
-    fi
+    python3 "$REPORT_PY" latency "$1"
+}
+
+# Prints the gateway's throughput loss vs the direct baseline, or N/A.
+direct_overhead() {
+    python3 "$REPORT_PY" overhead "$1" "$2"
+}
+
+# Prints WINNER|OVERHEAD for two valid runs; TIE only for equal RPS.
+compare_rps() {
+    python3 "$REPORT_PY" compare "$1" "$2"
 }
 
 format_throughput() {
@@ -567,10 +576,7 @@ run_standard_test() {
                 local direct_result
                 direct_result=$(run_bench "$ct_spec" "$size" "$direct_target" "$extra_flags")
                 direct_rps=$(extract_json_field "$direct_result" "rps")
-
-                if [ "$(echo "$direct_rps > 0" | bc -l 2>/dev/null || echo 0)" = "1" ]; then
-                    overhead=$(printf "%.1f%%" "$(echo "((($direct_rps - $gw_rps) / $direct_rps) * 100)" | bc -l 2>/dev/null || echo 0)")
-                fi
+                overhead=$(direct_overhead "$direct_rps" "$gw_rps")
                 direct_rps=$(format_rps "$direct_rps")
             fi
 
@@ -580,13 +586,17 @@ run_standard_test() {
                 echo "$gw_result" > "$RESULTS_DIR/${result_name}_${size}_gateway.json"
             fi
 
+            local gw_p50_fmt gw_p99_fmt
+            gw_p50_fmt=$(format_latency_us "$gw_p50")
+            gw_p99_fmt=$(format_latency_us "$gw_p99")
+
             print_table_row \
                 "$size" \
                 "$(format_rps "$gw_rps")" \
                 "$direct_rps" \
                 "$overhead" \
-                "$(format_latency_us "${gw_p50%.*}")" \
-                "$(format_latency_us "${gw_p99%.*}")" \
+                "$gw_p50_fmt" \
+                "$gw_p99_fmt" \
                 "$(format_throughput "$gw_throughput")" \
                 "$gw_errors"
         done
@@ -662,21 +672,14 @@ run_envoy_comparison() {
             stop_envoy
 
             # ── Compare ──
-            local winner="TIE"
-            local overhead="0.0%"
+            local winner overhead comparison
             if [ "$(bench_valid "$fe_result")" != true ] || [ "$(bench_valid "$ev_result")" != true ]; then
                 winner="INVALID"
                 overhead="N/A"
-            elif [ "$(echo "$fe_rps > $ev_rps" | bc -l 2>/dev/null || echo 0)" = "1" ]; then
-                winner="FERRUM"
-                if [ "$(echo "$ev_rps > 0" | bc -l 2>/dev/null || echo 0)" = "1" ]; then
-                    overhead=$(printf "+%.1f%%" "$(echo "(($fe_rps - $ev_rps) / $ev_rps) * 100" | bc -l 2>/dev/null || echo 0)")
-                fi
-            elif [ "$(echo "$ev_rps > $fe_rps" | bc -l 2>/dev/null || echo 0)" = "1" ]; then
-                winner="ENVOY"
-                if [ "$(echo "$fe_rps > 0" | bc -l 2>/dev/null || echo 0)" = "1" ]; then
-                    overhead=$(printf -- "-%.1f%%" "$(echo "(($ev_rps - $fe_rps) / $fe_rps) * 100" | bc -l 2>/dev/null || echo 0)")
-                fi
+            else
+                comparison=$(compare_rps "$fe_rps" "$ev_rps")
+                winner="${comparison%%|*}"
+                overhead="${comparison#*|}"
             fi
 
             # Save results
@@ -687,15 +690,21 @@ run_envoy_comparison() {
                 echo "$ev_result" > "$RESULTS_DIR/${result_name}_${size}_envoy.json"
             fi
 
+            local fe_p50_fmt fe_p99_fmt ev_p50_fmt ev_p99_fmt
+            fe_p50_fmt=$(format_latency_us "$fe_p50")
+            fe_p99_fmt=$(format_latency_us "$fe_p99")
+            ev_p50_fmt=$(format_latency_us "$ev_p50")
+            ev_p99_fmt=$(format_latency_us "$ev_p99")
+
             print_envoy_row \
                 "$size" \
                 "$(format_rps "$fe_rps")" \
-                "$(format_latency_us "${fe_p50%.*}")" \
-                "$(format_latency_us "${fe_p99%.*}")" \
+                "$fe_p50_fmt" \
+                "$fe_p99_fmt" \
                 "$(format_throughput "$fe_tp")" \
                 "$(format_rps "$ev_rps")" \
-                "$(format_latency_us "${ev_p50%.*}")" \
-                "$(format_latency_us "${ev_p99%.*}")" \
+                "$ev_p50_fmt" \
+                "$ev_p99_fmt" \
                 "$(format_throughput "$ev_tp")" \
                 "$winner" \
                 "$overhead"

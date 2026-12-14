@@ -25,7 +25,8 @@ cd tests/performance/multi_protocol
 ./run_protocol_test.sh all --envoy
 
 # Compare a single protocol against Envoy
-./run_protocol_test.sh http2 --envoy --duration 30 --concurrency 200
+# (http2, http3 and udp-dtls have no Envoy comparison and exit 1)
+./run_protocol_test.sh http1 --envoy --duration 30 --concurrency 200
 ```
 
 Protocols: `http1`, `http1-tls`, `http2`, `http3`, `ws`, `grpc`, `tcp`,

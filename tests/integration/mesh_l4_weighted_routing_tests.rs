@@ -313,6 +313,7 @@ fn virtual_service_tcp_weighted_split_failover_skips_unhealthy_target() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     let mut counts: HashMap<String, usize> = HashMap::new();

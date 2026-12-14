@@ -913,6 +913,7 @@ impl AlertCore {
                         rule,
                         observation,
                         subject,
+                        &self.policy_id,
                         dispatch.event_action,
                         now,
                     ));

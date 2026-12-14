@@ -345,13 +345,10 @@ pub async fn run(
             .and_then(|handles| handles.slot.clone())
             .unwrap_or_else(|| tls::frontend_tls_slot_with(cfg.clone()))
     });
-    let proxy_frontend_tls_slot = if env_config.proxy_https_port != 0 {
-        Some(proxy_frontend_tls_slot_from_operator(
-            operator_frontend_tls_slot.as_ref(),
-        ))
-    } else {
-        None
-    };
+    let (proxy_frontend_tls_slot, global_https_listener_enabled) = dp_frontend_tls_slot_policy(
+        env_config.proxy_https_port,
+        operator_frontend_tls_slot.as_ref(),
+    );
     let (proxy_frontend_tls_revision_tx, proxy_frontend_tls_revision_rx) =
         tokio::sync::watch::channel(0_u64);
     let cp_frontend_tls_materialized = Arc::new(AtomicBool::new(false));
@@ -593,10 +590,11 @@ pub async fn run(
     }
 
     // HTTPS listener. DP mode can hot-swap CP-delivered Gateway TLS material,
-    // so a HTTPS-enabled DP starts with an empty dynamic TLS slot when no
+    // so an HTTPS-enabled DP starts with an empty dynamic TLS slot when no
     // operator certificate was configured. Set FERRUM_PROXY_HTTPS_PORT=0 for
-    // HTTP-only DP deployments.
-    if let Some(tls_slot) = proxy_frontend_tls_slot.clone() {
+    // HTTP-only / stream-only DP deployments (the slot still serves CP
+    // material to terminating stream listeners).
+    if global_https_listener_enabled && let Some(tls_slot) = proxy_frontend_tls_slot.clone() {
         let https_addr: SocketAddr = env_config.proxy_socket_addr(env_config.proxy_https_port);
         let https_state = proxy_state.clone();
         let https_shutdown = shutdown_tx.subscribe();
@@ -634,7 +632,6 @@ pub async fn run(
         listener_handles.push(https_handle);
         startup_signals.push(("HTTPS proxy listener".to_string(), https_started_rx));
     } else {
-        // `proxy_frontend_tls_slot` is `None` exactly when the HTTPS port is 0.
         info!(
             "{} — HTTPS proxy listener disabled",
             crate::secrets::report_env_assignment("FERRUM_PROXY_HTTPS_PORT", "0")
@@ -706,9 +703,7 @@ pub async fn run(
     // HTTP/3 (QUIC) listener.
     let mut h3_listener_started = false;
     if env_config.enable_http3 {
-        // Like HTTPS, H3 needs only the dynamic TLS slot, which exists exactly
-        // when the HTTPS port is non-zero.
-        if proxy_frontend_tls_slot.is_none() {
+        if env_config.proxy_https_port == 0 {
             info!(
                 "{} — HTTP/3 proxy listener disabled",
                 crate::secrets::report_env_assignment("FERRUM_PROXY_HTTPS_PORT", "0")
@@ -780,7 +775,7 @@ pub async fn run(
             h3_listener_started = true;
         }
     }
-    if env_config.proxy_http_port == 0 && proxy_frontend_tls_slot.is_none() {
+    if env_config.proxy_http_port == 0 && env_config.proxy_https_port == 0 {
         warn!(
             "No HTTP or HTTPS proxy listeners are active — {} and HTTPS is disabled. Only stream proxies (TCP/UDP) will serve traffic.",
             crate::secrets::report_env_assignment("FERRUM_PROXY_HTTP_PORT", "0")
@@ -1245,6 +1240,26 @@ fn start_config_staleness_monitor(
     })
 }
 
+/// Decide the DP frontend TLS dynamic slot and global HTTPS listener enablement.
+///
+/// Always creates the dynamic frontend TLS slot — even when
+/// `proxy_https_port == 0` — so CP-delivered Gateway frontend TLS certificates
+/// (e.g. for `TLSRoute` Terminate stream listeners or port-scoped Gateway
+/// listeners) are staged, rotated, and withdrawn into `StreamListenerManager`
+/// instead of being discarded, while keeping the global HTTPS listener disabled
+/// whenever `proxy_https_port == 0`.
+pub fn dp_frontend_tls_slot_policy(
+    proxy_https_port: u16,
+    operator_frontend_tls_slot: Option<&tls::SharedFrontendTls>,
+) -> (Option<tls::SharedFrontendTls>, bool) {
+    (
+        Some(proxy_frontend_tls_slot_from_operator(
+            operator_frontend_tls_slot,
+        )),
+        proxy_https_port != 0,
+    )
+}
+
 fn proxy_frontend_tls_slot_from_operator(
     operator_frontend_tls_slot: Option<&tls::SharedFrontendTls>,
 ) -> tls::SharedFrontendTls {
@@ -1309,6 +1324,21 @@ mod tests {
         let listener_slot = proxy_frontend_tls_slot_from_operator(None);
 
         assert!(listener_slot.load_full().as_ref().is_none());
+    }
+
+    #[test]
+    fn dp_frontend_tls_slot_policy_arms_slot_while_disabling_global_https_when_port_is_zero() {
+        let (slot_zero, https_enabled_zero) = dp_frontend_tls_slot_policy(0, None);
+        assert!(
+            !https_enabled_zero,
+            "global HTTPS listener must stay disabled when proxy_https_port == 0"
+        );
+        let slot_zero = slot_zero.expect("dynamic TLS slot must still be armed when port is 0");
+        assert!(slot_zero.load_full().as_ref().is_none());
+
+        let (slot_nonzero, https_enabled_nonzero) = dp_frontend_tls_slot_policy(8443, None);
+        assert!(https_enabled_nonzero);
+        assert!(slot_nonzero.is_some());
     }
 
     #[test]

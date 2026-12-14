@@ -3468,12 +3468,15 @@ async fn open_h2_connect_stream_with_lease(
 /// `Role::Client` WebSocket framer.
 pub struct H2WsConnectTunnel {
     pub tunnel: H2ConnectTunnel,
+    /// Actual `2xx` HTTP status code returned by the peer for the Extended
+    /// CONNECT upgrade (RFC 9113 §8.5 / RFC 8441 §4).
+    pub status_code: u16,
     pub negotiated_subprotocol: Option<http::HeaderValue>,
     /// The peer's whole `Sec-WebSocket-Extensions` answer; a passthrough
     /// proxy that offered the extension forwards only its `permessage-deflate`
     /// part, and a `terminate` proxy validates all of it.
     pub backend_extensions: Option<http::HeaderValue>,
-    /// The peer's end-to-end `200` response headers, collected with the
+    /// The peer's end-to-end `2xx` response headers, collected with the
     /// backend-response strip (issue #7391).
     pub backend_response_headers: std::collections::HashMap<String, String>,
 }
@@ -3593,6 +3596,641 @@ pub(crate) async fn finish_ws_connect_head(
     }
 }
 
+impl MeshH2Transport {
+    /// Wrap a dedicated, non-pooled raw `h2` sender (e.g. a 1:1 h2c Unix
+    /// WebSocket carrier whose driver and connection slot are owned by
+    /// `UnixBackendConnectionPool`).
+    #[cfg(unix)]
+    pub(crate) fn dedicated(sender: SendRequest<Bytes>) -> Self {
+        Self {
+            sender,
+            gate: MeshTransportGate::new(),
+            load: HboneConnectionLoad::with_configured_stream_cap(None),
+            credential_not_after: u64::MAX,
+        }
+    }
+}
+
+/// Open an RFC 8441 Extended CONNECT (`:protocol=websocket`, `:scheme=http`)
+/// stream over a dedicated h2c Unix backend `h2` connection inside the
+/// remaining establishment `deadline`.
+///
+/// Pre-send waits (`sender.ready()` and bounded `SETTINGS_ENABLE_CONNECT_PROTOCOL`
+/// observation) map timeouts to pre-wire `UnixBackendError::H2HandshakeTimeout`.
+/// A peer that never advertised `SETTINGS_ENABLE_CONNECT_PROTOCOL` fails closed
+/// with `HbonePoolError::ExtendedConnectUnsupported` (`502`, non-retryable).
+/// Once `send_request` writes the Extended CONNECT request to the wire, a
+/// deadline expiry maps to post-wire `UnixBackendError::WebSocketHandshakeTimeout`
+/// (`504`, never connect-retried). A `3xx`–`5xx` refusal relays the backend's
+/// status, headers, and bounded refusal body via `finish_ws_connect_head`.
+#[cfg(unix)]
+pub(crate) async fn open_unix_h2c_ws_connect_stream_within(
+    sender: SendRequest<Bytes>,
+    deadline: tokio::time::Instant,
+    timeout_ms: u64,
+    authority: &str,
+    path_and_query: &str,
+    ws_handshake_headers: &[(String, String)],
+) -> Result<H2WsConnectTunnel, Box<dyn std::error::Error + Send + Sync>> {
+    let transport = MeshH2Transport::dedicated(sender);
+    let authority_owned = authority.to_string();
+    let request = build_h2_ws_connect_request(
+        "http",
+        &authority_owned,
+        path_and_query,
+        ws_handshake_headers,
+        None,
+        None,
+    )
+    .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?;
+    let outbound_offers = OutboundWsOffers::from_request_headers(request.headers());
+
+    let MeshH2Transport {
+        mut sender,
+        gate,
+        load,
+        ..
+    } = transport;
+
+    // Pre-send readiness + RFC 8441 SETTINGS_ENABLE_CONNECT_PROTOCOL + positive
+    // SETTINGS_MAX_CONCURRENT_STREAMS checks, all strictly inside the remaining
+    // establishment deadline (pre-wire). Transport errors before `send_request`
+    // queues any frame map to pre-wire `UnixBackendError::H2cRawHandshake`
+    // (`ConnectionPoolError`) so retries and attempt accounting see them
+    // accurately as pre-wire failures.
+    match super::await_deadline_first(
+        deadline,
+        futures_util::future::poll_fn(|cx| sender.poll_ready(cx)),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return Err(Box::new(
+                super::unix_backend::UnixBackendError::H2cRawHandshake(e),
+            ));
+        }
+        Err(()) => {
+            return Err(Box::new(
+                super::unix_backend::UnixBackendError::H2HandshakeTimeout { timeout_ms },
+            ));
+        }
+    }
+
+    if !sender.is_extended_connect_protocol_enabled() {
+        let poll_extended_connect = async {
+            for attempt in 0..EXTENDED_CONNECT_SETTINGS_POLL_ATTEMPTS {
+                if attempt == 0 {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(EXTENDED_CONNECT_SETTINGS_POLL_INTERVAL).await;
+                }
+                // Recheck sender readiness on every poll iteration: if the peer
+                // closes or sends GOAWAY after initial SETTINGS, classify that
+                // pre-wire transport loss as `H2cRawHandshake` rather than
+                // misreporting `ExtendedConnectUnsupported`.
+                futures_util::future::poll_fn(|cx| sender.poll_ready(cx)).await?;
+                if sender.is_extended_connect_protocol_enabled() {
+                    return Ok::<bool, h2::Error>(true);
+                }
+            }
+            futures_util::future::poll_fn(|cx| sender.poll_ready(cx)).await?;
+            Ok(sender.is_extended_connect_protocol_enabled())
+        };
+        let negotiated = match super::await_deadline_first(deadline, poll_extended_connect).await {
+            Ok(Ok(negotiated)) => negotiated,
+            Ok(Err(e)) => {
+                return Err(Box::new(
+                    super::unix_backend::UnixBackendError::H2cRawHandshake(e),
+                ));
+            }
+            Err(()) => {
+                return Err(Box::new(
+                    super::unix_backend::UnixBackendError::H2HandshakeTimeout { timeout_ms },
+                ));
+            }
+        };
+        if !negotiated {
+            return Err(Box::new(HbonePoolError::ExtendedConnectUnsupported {
+                authority: authority_owned,
+            }));
+        }
+    }
+
+    // If the peer advertised `SETTINGS_MAX_CONCURRENT_STREAMS=0`, calling
+    // `send_request` would only park a pending stream without transmitting any
+    // HEADERS frame onto the wire. Wait for positive stream capacity inside the
+    // same pre-wire establishment deadline so exhaustion stays a pre-wire
+    // `H2HandshakeTimeout` (and peer closure stays `H2cRawHandshake`).
+    if sender.current_max_send_streams() == 0 {
+        let wait_stream_capacity = async {
+            let mut attempt = 0usize;
+            loop {
+                if attempt == 0 {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(EXTENDED_CONNECT_SETTINGS_POLL_INTERVAL).await;
+                }
+                attempt += 1;
+                futures_util::future::poll_fn(|cx| sender.poll_ready(cx)).await?;
+                if sender.current_max_send_streams() > 0 {
+                    return Ok::<(), h2::Error>(());
+                }
+            }
+        };
+        match super::await_deadline_first(deadline, wait_stream_capacity).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                return Err(Box::new(
+                    super::unix_backend::UnixBackendError::H2cRawHandshake(e),
+                ));
+            }
+            Err(()) => {
+                return Err(Box::new(
+                    super::unix_backend::UnixBackendError::H2HandshakeTimeout { timeout_ms },
+                ));
+            }
+        }
+        if !sender.is_extended_connect_protocol_enabled() {
+            return Err(Box::new(HbonePoolError::ExtendedConnectUnsupported {
+                authority: authority_owned,
+            }));
+        }
+    }
+
+    // Re-check expiration immediately before queuing CONNECT so an already-
+    // expired establishment deadline can never dispatch a request onto the wire.
+    if tokio::time::Instant::now() >= deadline {
+        return Err(Box::new(
+            super::unix_backend::UnixBackendError::H2HandshakeTimeout { timeout_ms },
+        ));
+    }
+
+    let stream_lease = load.lease();
+    let (response_fut, send_stream) = sender.send_request(request, false).map_err(
+        |e| -> Box<dyn std::error::Error + Send + Sync> {
+            // Synchronous `send_request` failure happens before any frame is
+            // queued. Distinguish transport/connection errors (pre-wire,
+            // retryable) from local `UserError` request-construction errors
+            // (non-retryable `InvalidConnectRequest`).
+            if e.is_io() || e.reason().is_some() {
+                Box::new(super::unix_backend::UnixBackendError::H2cRawHandshake(e))
+            } else {
+                Box::new(HbonePoolError::InvalidConnectRequest {
+                    authority: authority_owned.clone(),
+                    message: e.to_string(),
+                })
+            }
+        },
+    )?;
+    // Drop the dedicated SendRequest handle immediately after queuing the one
+    // Extended CONNECT stream so when the WebSocket stream closes, the 1:1 h2
+    // driver sees zero remaining senders/streams and exits cleanly.
+    drop(sender);
+
+    // Post-wire response-head wait: the Extended CONNECT request has been
+    // handed to the wire, so a deadline expiry here is post-wire
+    // `WebSocketHandshakeTimeout` (never connect-retried).
+    let response = match super::await_deadline_first(deadline, response_fut).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => {
+            return Err(Box::new(HbonePoolError::ConnectStream {
+                authority: authority_owned,
+                message: e.to_string(),
+            }));
+        }
+        Err(()) => {
+            return Err(Box::new(
+                super::unix_backend::UnixBackendError::WebSocketHandshakeTimeout { timeout_ms },
+            ));
+        }
+    };
+
+    let head = classify_ws_connect_response(
+        authority_owned,
+        response,
+        send_stream,
+        gate,
+        stream_lease,
+        &outbound_offers,
+    )
+    .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?;
+    finish_ws_connect_head(head)
+        .await
+        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })
+}
+
+fn is_forbidden_h2_request_header(name: &str, value: &str) -> bool {
+    name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("proxy-connection")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("host")
+        || (name.eq_ignore_ascii_case("te") && !value.trim().eq_ignore_ascii_case("trailers"))
+}
+
+fn build_h2_ws_connect_request(
+    scheme: &str,
+    authority: &str,
+    path_and_query: &str,
+    ws_handshake_headers: &[(String, String)],
+    baggage: Option<&str>,
+    marker: Option<&'static str>,
+) -> Result<Request<()>, HbonePoolError> {
+    let uri = format!("{scheme}://{authority}{path_and_query}");
+    let mut request = Request::builder()
+        .method(Method::CONNECT)
+        .version(Version::HTTP_2)
+        .uri(uri.as_str())
+        .body(())
+        .map_err(|e| HbonePoolError::InvalidConnectRequest {
+            authority: authority.to_string(),
+            message: e.to_string(),
+        })?;
+    // The `:protocol` pseudo-header is carried as an h2 extension; the h2 client
+    // removes it from the request extensions and serializes it on the wire.
+    request
+        .extensions_mut()
+        .insert(h2::ext::Protocol::from_static("websocket"));
+    if let Some(baggage) = baggage {
+        request.headers_mut().insert(
+            BAGGAGE_HEADER,
+            http::HeaderValue::from_str(baggage).map_err(|e| {
+                HbonePoolError::InvalidConnectRequest {
+                    authority: authority.to_string(),
+                    message: e.to_string(),
+                }
+            })?,
+        );
+    }
+    if let Some(marker) = marker {
+        request.headers_mut().insert(
+            "x-ferrum-mesh-protocol",
+            http::HeaderValue::from_static(marker),
+        );
+    }
+    for (name, value) in ws_handshake_headers {
+        if is_forbidden_h2_request_header(name, value) {
+            continue;
+        }
+        if let (Ok(header_name), Ok(header_value)) = (
+            http::HeaderName::from_bytes(name.as_bytes()),
+            http::HeaderValue::from_str(value),
+        ) {
+            request.headers_mut().append(header_name, header_value);
+        }
+    }
+    // RFC 8441 §5 requires `sec-websocket-version: 13` on the Extended CONNECT
+    // request. The H1/H2 bridge strips `sec-websocket-version` from
+    // `client_headers` because tungstenite supplies it for HTTP/1.1 upgrades,
+    // so ensure it is present here for standards-compliant HTTP/2 peers.
+    if !request
+        .headers()
+        .contains_key(http::header::SEC_WEBSOCKET_VERSION)
+    {
+        request.headers_mut().insert(
+            http::header::SEC_WEBSOCKET_VERSION,
+            http::HeaderValue::from_static("13"),
+        );
+    }
+    Ok(request)
+}
+
+/// Offers actually emitted on the outbound Extended CONNECT request, used to
+/// validate the backend's `Sec-WebSocket-Protocol` and
+/// `Sec-WebSocket-Extensions` negotiation per RFC 8441 §5 / RFC 6455 §4.1.
+struct OutboundWsOffers {
+    subprotocols: Vec<String>,
+    extension_names_lower: Vec<String>,
+    permessage_deflate_offers: Vec<String>,
+}
+
+impl OutboundWsOffers {
+    fn from_request_headers(headers: &http::HeaderMap) -> Self {
+        let mut subprotocols = Vec::new();
+        for value in headers.get_all(http::header::SEC_WEBSOCKET_PROTOCOL) {
+            if let Ok(raw) = value.to_str() {
+                for token in raw.split(',') {
+                    let trimmed = token.trim_matches(|c| c == ' ' || c == '\t');
+                    if !trimmed.is_empty() {
+                        subprotocols.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        let mut extension_names_lower = Vec::new();
+        let mut permessage_deflate_offers = Vec::new();
+        for value in headers.get_all(http::header::SEC_WEBSOCKET_EXTENSIONS) {
+            if let Ok(raw) = value.to_str()
+                && let Some(elements) = split_ws_extension_list(raw)
+            {
+                for element in elements {
+                    let name = element
+                        .split(';')
+                        .next()
+                        .unwrap_or_default()
+                        .trim_matches(|c| c == ' ' || c == '\t');
+                    if !name.is_empty() {
+                        let lower = name.to_ascii_lowercase();
+                        if lower == "permessage-deflate" {
+                            permessage_deflate_offers.push(element.to_string());
+                        }
+                        extension_names_lower.push(lower);
+                    }
+                }
+            }
+        }
+        Self {
+            subprotocols,
+            extension_names_lower,
+            permessage_deflate_offers,
+        }
+    }
+}
+
+fn is_http_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn split_ws_extension_list(value: &str) -> Option<Vec<&str>> {
+    let mut elements = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, byte) in value.bytes().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_quotes = true,
+            b',' => {
+                let element = value[start..index].trim_matches(|c| c == ' ' || c == '\t');
+                if !element.is_empty() {
+                    elements.push(element);
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quotes {
+        return None;
+    }
+    let element = value[start..].trim_matches(|c| c == ' ' || c == '\t');
+    if !element.is_empty() {
+        elements.push(element);
+    }
+    Some(elements)
+}
+
+fn validate_ws_connect_subprotocol(
+    headers: &http::HeaderMap,
+    offered: &[String],
+) -> Result<Option<http::HeaderValue>, &'static str> {
+    let mut values = headers.get_all(http::header::SEC_WEBSOCKET_PROTOCOL).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err("backend returned multiple Sec-WebSocket-Protocol headers");
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| "backend returned non-ASCII Sec-WebSocket-Protocol")?;
+    let selected = raw.trim_matches(|c| c == ' ' || c == '\t');
+    if !is_http_token(selected) {
+        return Err("backend returned invalid or multiple Sec-WebSocket-Protocol values");
+    }
+    if !offered.iter().any(|candidate| candidate == selected) {
+        return Err("backend selected an unoffered Sec-WebSocket-Protocol");
+    }
+    if selected.len() == raw.len() {
+        Ok(Some(first.clone()))
+    } else {
+        http::HeaderValue::from_str(selected)
+            .map(Some)
+            .map_err(|_| "backend returned invalid Sec-WebSocket-Protocol")
+    }
+}
+
+fn is_valid_quoted_string(value: &str) -> bool {
+    let Some(inner) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return false;
+    };
+    let mut escaped = false;
+    for byte in inner.bytes() {
+        if escaped {
+            // RFC 9110 §5.6.4 quoted-pair: HTAB / SP / VCHAR / obs-text
+            if !(byte == b'\t' || (0x20..=0x7E).contains(&byte) || byte >= 0x80) {
+                return false;
+            }
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' || !(byte == b'\t' || (0x20..=0x7E).contains(&byte) || byte >= 0x80)
+        {
+            return false;
+        }
+    }
+    !escaped
+}
+
+fn split_extension_params(element: &str) -> Option<(&str, Vec<&str>)> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, byte) in element.bytes().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_quotes = true,
+            b';' => {
+                parts.push(element[start..index].trim_matches(|c| c == ' ' || c == '\t'));
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quotes {
+        return None;
+    }
+    parts.push(element[start..].trim_matches(|c| c == ' ' || c == '\t'));
+    let (name, params) = parts.split_first()?;
+    Some((name, params.to_vec()))
+}
+
+fn validate_ws_connect_extensions(
+    headers: &http::HeaderMap,
+    outbound_offers: &OutboundWsOffers,
+) -> Result<Option<http::HeaderValue>, &'static str> {
+    if headers
+        .get_all(http::header::SEC_WEBSOCKET_EXTENSIONS)
+        .iter()
+        .next()
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let joined = super::backend_extensions_answer(headers)
+        .ok_or("backend returned invalid Sec-WebSocket-Extensions")?;
+    let raw = joined
+        .to_str()
+        .map_err(|_| "backend returned non-ASCII Sec-WebSocket-Extensions")?;
+    let elements = split_ws_extension_list(raw)
+        .ok_or("backend returned malformed Sec-WebSocket-Extensions")?;
+    if elements.is_empty() {
+        return Err("backend returned empty Sec-WebSocket-Extensions");
+    }
+    let mut seen_names_lower: Vec<String> = Vec::new();
+    for element in elements {
+        let (name, params) = split_extension_params(element)
+            .ok_or("backend returned malformed Sec-WebSocket-Extensions parameters")?;
+        if !is_http_token(name) {
+            return Err("backend returned invalid Sec-WebSocket-Extensions token");
+        }
+        let lower = name.to_ascii_lowercase();
+        if seen_names_lower.iter().any(|seen| seen == &lower) {
+            return Err("backend returned duplicate Sec-WebSocket-Extensions entry");
+        }
+        if !outbound_offers
+            .extension_names_lower
+            .iter()
+            .any(|offered| offered == &lower)
+        {
+            return Err("backend negotiated an unoffered Sec-WebSocket-Extensions value");
+        }
+        for param in params {
+            if param.is_empty() {
+                return Err("backend returned empty Sec-WebSocket-Extensions parameter");
+            }
+            match param.split_once('=') {
+                Some((key, val)) => {
+                    let key = key.trim_matches(|c| c == ' ' || c == '\t');
+                    let val = val.trim_matches(|c| c == ' ' || c == '\t');
+                    if !is_http_token(key) || !(is_http_token(val) || is_valid_quoted_string(val)) {
+                        return Err(
+                            "backend returned malformed Sec-WebSocket-Extensions parameter",
+                        );
+                    }
+                }
+                None => {
+                    if !is_http_token(param) {
+                        return Err(
+                            "backend returned malformed Sec-WebSocket-Extensions parameter",
+                        );
+                    }
+                }
+            }
+        }
+        if lower == "permessage-deflate" {
+            super::ws_permessage_deflate::validate_permessage_deflate_answer_against_offers(
+                element,
+                &outbound_offers.permessage_deflate_offers,
+            )?;
+        }
+        seen_names_lower.push(lower);
+    }
+    Ok(Some(joined))
+}
+
+fn classify_ws_connect_response(
+    authority: String,
+    response: http::Response<RecvStream>,
+    send_stream: SendStream<Bytes>,
+    gate: MeshTransportGate,
+    stream_lease: HboneStreamLease,
+    outbound_offers: &OutboundWsOffers,
+) -> Result<WsConnectHead, HbonePoolError> {
+    let status = response.status();
+    if !status.is_success() {
+        // A `3xx`-`5xx` is the destination's application answer to the
+        // upgrade (GHSA-7x2j-3389-2h35): hand back its head so the caller can
+        // carry it to the relay after the head deadline, body read included.
+        if (300..=599).contains(&status.as_u16()) {
+            let (parts, body) = response.into_parts();
+            return Ok(WsConnectHead::Refused {
+                authority,
+                status,
+                headers: parts.headers,
+                body,
+            });
+        }
+        return Err(HbonePoolError::ConnectRejected {
+            authority,
+            status: status.as_u16(),
+        });
+    }
+    let negotiated_subprotocol =
+        validate_ws_connect_subprotocol(response.headers(), &outbound_offers.subprotocols)
+            .map_err(|message| HbonePoolError::ConnectStream {
+                authority: authority.clone(),
+                message: message.to_string(),
+            })?;
+    let backend_extensions = validate_ws_connect_extensions(response.headers(), outbound_offers)
+        .map_err(|message| HbonePoolError::ConnectStream {
+            authority: authority.clone(),
+            message: message.to_string(),
+        })?;
+    let mut backend_response_headers = std::collections::HashMap::new();
+    super::collect_hyper_response_headers(response.headers(), &mut backend_response_headers);
+    Ok(WsConnectHead::Open(Box::new(H2WsConnectTunnel {
+        tunnel: H2ConnectTunnel {
+            recv_stream: response.into_body(),
+            send_stream,
+            read_buf: Bytes::new(),
+            write_closed: false,
+            write_reservation: 0,
+            gate,
+            _stream_lease: stream_lease,
+            // An RFC 8441 Extended CONNECT carries a WebSocket frame stream,
+            // not an inner HTTP request/response exchange, so there is nothing
+            // to reuse and the capability is deliberately not read here.
+            reuse_advertised: false,
+        },
+        status_code: status.as_u16(),
+        negotiated_subprotocol,
+        backend_extensions,
+        backend_response_headers,
+    })))
+}
+
 /// Open the Extended CONNECT and wait for the peer's response head; see
 /// [`open_h2_ws_connect_stream_within`].
 async fn open_h2_ws_connect_stream_head(
@@ -3619,56 +4257,15 @@ async fn open_h2_ws_connect_stream_head(
     } = transport;
     // Owned copy for the error variants (which carry a `String`).
     let authority = authority.to_string();
-    // RFC 8441 Extended CONNECT keeps `:scheme` and `:path` (unlike a bare
-    // CONNECT, which drops them). h2 derives them from the request URI, so build
-    // a full `https://<authority><path_and_query>` URI rather than a bare
-    // authority. `path_and_query` is the CLIENT's request target (e.g.
-    // `/ws?room=1`), preserved byte-for-byte so the destination routes + builds
-    // the local backend WebSocket URL on the same path the client requested
-    // (parity with direct WS forwarding and the HTTP mesh paths). Callers
-    // normalize it to start with `/`; an empty/relative value would make
-    // `https://authority` parse as an opaque URI with no path, so the caller
-    // guarantees a leading `/`.
-    let uri = format!("https://{authority}{path_and_query}");
-    let mut request = Request::builder()
-        .method(Method::CONNECT)
-        .version(Version::HTTP_2)
-        .uri(uri.as_str())
-        .body(())
-        .map_err(|e| HbonePoolError::InvalidConnectRequest {
-            authority: authority.to_string(),
-            message: e.to_string(),
-        })?;
-    // The `:protocol` pseudo-header is carried as an h2 extension; the h2 client
-    // removes it from the request extensions and serializes it on the wire.
-    request
-        .extensions_mut()
-        .insert(h2::ext::Protocol::from_static("websocket"));
-    if let Some(baggage) = baggage {
-        request.headers_mut().insert(
-            BAGGAGE_HEADER,
-            http::HeaderValue::from_str(baggage).map_err(|e| {
-                HbonePoolError::InvalidConnectRequest {
-                    authority: authority.clone(),
-                    message: e.to_string(),
-                }
-            })?,
-        );
-    }
-    if let Some(marker) = marker {
-        request.headers_mut().insert(
-            "x-ferrum-mesh-protocol",
-            http::HeaderValue::from_static(marker),
-        );
-    }
-    for (name, value) in ws_handshake_headers {
-        if let (Ok(header_name), Ok(header_value)) = (
-            http::HeaderName::from_bytes(name.as_bytes()),
-            http::HeaderValue::from_str(value),
-        ) {
-            request.headers_mut().append(header_name, header_value);
-        }
-    }
+    let request = build_h2_ws_connect_request(
+        "https",
+        &authority,
+        path_and_query,
+        ws_handshake_headers,
+        baggage,
+        marker,
+    )?;
+    let outbound_offers = OutboundWsOffers::from_request_headers(request.headers());
 
     let mut sender = sender
         .ready()
@@ -3729,50 +4326,14 @@ async fn open_h2_ws_connect_stream_head(
             message: e.to_string(),
         })?;
     load.record_peer_max_streams(&sender);
-    let status = response.status();
-    if status != StatusCode::OK {
-        // A `3xx`-`5xx` is the destination's application answer to the
-        // upgrade (GHSA-7x2j-3389-2h35): hand back its head so the caller can
-        // carry it to the relay after the head deadline, body read included.
-        if (300..=599).contains(&status.as_u16()) {
-            let (parts, body) = response.into_parts();
-            return Ok(WsConnectHead::Refused {
-                authority,
-                status,
-                headers: parts.headers,
-                body,
-            });
-        }
-        return Err(HbonePoolError::ConnectRejected {
-            authority,
-            status: status.as_u16(),
-        });
-    }
-    let negotiated_subprotocol = response
-        .headers()
-        .get(http::header::SEC_WEBSOCKET_PROTOCOL)
-        .cloned();
-    let backend_extensions = super::backend_extensions_answer(response.headers());
-    let mut backend_response_headers = std::collections::HashMap::new();
-    super::collect_hyper_response_headers(response.headers(), &mut backend_response_headers);
-    Ok(WsConnectHead::Open(Box::new(H2WsConnectTunnel {
-        tunnel: H2ConnectTunnel {
-            recv_stream: response.into_body(),
-            send_stream,
-            read_buf: Bytes::new(),
-            write_closed: false,
-            write_reservation: 0,
-            gate,
-            _stream_lease: stream_lease,
-            // An RFC 8441 Extended CONNECT carries a WebSocket frame stream,
-            // not an inner HTTP request/response exchange, so there is nothing
-            // to reuse and the capability is deliberately not read here.
-            reuse_advertised: false,
-        },
-        negotiated_subprotocol,
-        backend_extensions,
-        backend_response_headers,
-    })))
+    classify_ws_connect_response(
+        authority,
+        response,
+        send_stream,
+        gate,
+        stream_lease,
+        &outbound_offers,
+    )
 }
 
 /// How long a Sidecar mesh-mTLS WebSocket refusal may wait for its body after
@@ -6169,5 +6730,155 @@ mod tests {
         tunnel.read_exact(&mut buf).await.expect("tunnel read echo");
         assert_eq!(&buf, b"frame-bytes");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_extended_connect_validates_negotiated_headers_and_accepts_2xx() {
+        // Shared Sidecar path (`open_h2_ws_connect_stream_within`):
+        // 1. Rejects an unoffered Sec-WebSocket-Protocol with post-wire ConnectStream.
+        // 2. Rejects an unoffered Sec-WebSocket-Extensions with post-wire ConnectStream.
+        // 3. Accepts a non-200 2xx (201 Created) CONNECT response per RFC 9113 §8.5.
+        async fn run_case(
+            resp_status: StatusCode,
+            resp_headers: Vec<(&'static str, &'static str)>,
+            req_headers: Vec<(String, String)>,
+        ) -> Result<H2WsConnectTunnel, HbonePoolError> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind h2 server");
+            let addr = listener.local_addr().expect("server addr");
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.expect("server accept");
+                let mut builder = h2::server::Builder::new();
+                builder.enable_connect_protocol();
+                let mut conn = builder
+                    .handshake::<_, Bytes>(tcp)
+                    .await
+                    .expect("server handshake");
+                if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                    let mut resp = http::Response::builder().status(resp_status);
+                    for (k, v) in resp_headers {
+                        resp = resp.header(k, v);
+                    }
+                    let _send = respond
+                        .send_response(resp.body(()).expect("response"), false)
+                        .expect("send response");
+                    while conn.accept().await.is_some() {}
+                }
+            });
+            let sender = h2_client_to(addr).await;
+            let res = open_h2_ws_connect_stream_within(
+                Duration::from_secs(10),
+                sender,
+                "orders.default.svc.cluster.local:8080",
+                "/ws",
+                &req_headers,
+                None,
+                None,
+            )
+            .await;
+            server.abort();
+            res
+        }
+
+        // Unoffered subprotocol -> ConnectStream (ProtocolError)
+        let err = run_case(
+            StatusCode::OK,
+            vec![("sec-websocket-protocol", "unoffered")],
+            vec![("Sec-WebSocket-Protocol".to_string(), "chat".to_string())],
+        )
+        .await
+        .err()
+        .expect("unoffered subprotocol must fail");
+        assert!(matches!(err, HbonePoolError::ConnectStream { .. }));
+
+        // Unsolicited extension -> ConnectStream (ProtocolError)
+        let err = run_case(
+            StatusCode::OK,
+            vec![("sec-websocket-extensions", "permessage-deflate")],
+            vec![],
+        )
+        .await
+        .err()
+        .expect("unsolicited extension must fail");
+        assert!(matches!(err, HbonePoolError::ConnectStream { .. }));
+
+        // Passthrough negative cases when permessage-deflate WAS offered:
+        // out-of-range window bits, malformed `=invalid` param, duplicate extension,
+        // and unoffered `client_max_window_bits` must all fail closed.
+        for bad_ext in [
+            "permessage-deflate; server_max_window_bits=99",
+            "permessage-deflate; =invalid",
+            "permessage-deflate, permessage-deflate",
+            "permessage-deflate; client_max_window_bits=12",
+        ] {
+            let err = run_case(
+                StatusCode::OK,
+                vec![("sec-websocket-extensions", bad_ext)],
+                vec![(
+                    "Sec-WebSocket-Extensions".to_string(),
+                    "permessage-deflate".to_string(),
+                )],
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("bad extension answer {bad_ext:?} must fail"));
+            assert!(
+                matches!(err, HbonePoolError::ConnectStream { .. }),
+                "bad extension answer {bad_ext:?} must return ConnectStream, got {err:?}"
+            );
+        }
+
+        // Valid 201 Created CONNECT with matching subprotocol & valid deflate -> Ok with status_code=201
+        let tunnel = run_case(
+            StatusCode::CREATED,
+            vec![
+                ("sec-websocket-protocol", "chat"),
+                (
+                    "sec-websocket-extensions",
+                    "permessage-deflate; server_no_context_takeover",
+                ),
+            ],
+            vec![
+                ("Sec-WebSocket-Protocol".to_string(), "chat".to_string()),
+                (
+                    "Sec-WebSocket-Extensions".to_string(),
+                    "permessage-deflate".to_string(),
+                ),
+            ],
+        )
+        .await
+        .expect("201 Created CONNECT must succeed");
+        assert_eq!(tunnel.status_code, 201);
+        assert_eq!(
+            tunnel
+                .negotiated_subprotocol
+                .as_ref()
+                .and_then(|v| v.to_str().ok()),
+            Some("chat")
+        );
+
+        // RFC 7692 §7.2.1: client_max_window_bits in the client offer is a hint,
+        // so a larger valid 8..=15 server answer (10 -> 12) must succeed.
+        let tunnel = run_case(
+            StatusCode::OK,
+            vec![(
+                "sec-websocket-extensions",
+                "permessage-deflate; client_max_window_bits=12",
+            )],
+            vec![(
+                "Sec-WebSocket-Extensions".to_string(),
+                "permessage-deflate; client_max_window_bits=10".to_string(),
+            )],
+        )
+        .await
+        .expect("RFC 7692 §7.2.1 larger client_max_window_bits answer must succeed");
+        assert_eq!(
+            tunnel
+                .backend_extensions
+                .as_ref()
+                .and_then(|v| v.to_str().ok()),
+            Some("permessage-deflate; client_max_window_bits=12")
+        );
     }
 }
