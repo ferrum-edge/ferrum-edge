@@ -192,6 +192,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spuriously. One context per module path is now shared for the life of the
   process.
 
+- **The published images now ship the default admin audit spool directory
+  (#7677).** `/var/lib/ferrum/audit-spool` (the `FERRUM_ADMIN_AUDIT_SPOOL_DIR`
+  default) did not exist in `Dockerfile` / `Dockerfile.release` images and the
+  non-root user could not create it, so `FERRUM_ADMIN_AUDIT_ENABLED=true` fell
+  back to memory-only delivery, and a named volume mounted at that path was
+  created root-owned. Both images now pre-create it owned by `65532:65532`
+  with mode `0700`, like `/data`. A volume an older image already created
+  there keeps its root ownership; see `docs/docker.md`.
+
 ## [1.1.1] - 2026-12-12
 
 1.1.1 is a patch release of Ferrum Edge on the 1.1 line. It updates
