@@ -77,15 +77,32 @@ with a body rule:
   jq -r '.plugin_configs[]
          | select(.plugin_name == "response_transformer" and .enabled
                   and any(.config.rules[]?; .target == "body"))
-         | [.namespace, .id, .scope, (.proxy_id // "-"), .enabled] | @tsv' backup.json
+         | [.namespace, .id, .scope, (.proxy_id // "-")] | @tsv' backup.json
   ```
 
-- SQL backends (PostgreSQL, MySQL, SQLite):
+- PostgreSQL:
 
   ```sql
-  SELECT namespace, id, scope, proxy_id, enabled FROM plugin_configs
+  SELECT namespace, id, scope, proxy_id FROM plugin_configs
    WHERE plugin_name = 'response_transformer' AND enabled = 1
-     AND config LIKE '%"target":"body"%';
+     AND config::jsonb -> 'rules' @> '[{"target": "body"}]';
+  ```
+
+- MySQL:
+
+  ```sql
+  SELECT namespace, id, scope, proxy_id FROM plugin_configs
+   WHERE plugin_name = 'response_transformer' AND enabled = 1
+     AND JSON_CONTAINS(config, '{"target": "body"}', '$.rules');
+  ```
+
+- SQLite:
+
+  ```sql
+  SELECT namespace, id, scope, proxy_id FROM plugin_configs
+   WHERE plugin_name = 'response_transformer' AND enabled = 1
+     AND EXISTS (SELECT 1 FROM json_each(config, '$.rules') AS r
+                  WHERE json_extract(r.value, '$.target') = 'body');
   ```
 
 - MongoDB (`mongosh`):
@@ -93,7 +110,7 @@ with a body rule:
   ```js
   db.plugin_configs.find(
     { plugin_name: "response_transformer", enabled: true, "config.rules.target": "body" },
-    { _id: 0, namespace: 1, id: 1, scope: 1, proxy_id: 1, enabled: 1 })
+    { _id: 0, namespace: 1, id: 1, scope: 1, proxy_id: 1 })
   ```
 
 - File mode: look for `plugin_name: response_transformer` entries under
