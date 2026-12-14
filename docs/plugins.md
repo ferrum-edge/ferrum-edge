@@ -3299,10 +3299,12 @@ Admin API writes may supply exactly one of `password` or `password_hash`; plaint
 ```bash
 # Reads the secret from the environment and the password from stdin, so neither
 # appears in a process listing. Refuses an unset or empty PASSWORD.
-: "${PASSWORD:?set PASSWORD to the non-empty password}"
-printf '%s' "$PASSWORD" | python3 -c 'import hashlib, hmac, os, sys
+printf '%s' "${PASSWORD-}" | python3 -c 'import hashlib, hmac, os, sys
 key = os.environb[b"FERRUM_BASIC_AUTH_HMAC_SECRET"]
-print("hmac_sha256:" + hmac.new(key, sys.stdin.buffer.read(), hashlib.sha256).hexdigest())'
+password = sys.stdin.buffer.read()
+if not password:
+    sys.exit("PASSWORD is unset or empty")
+print("hmac_sha256:" + hmac.new(key, password, hashlib.sha256).hexdigest())'
 ```
 
 `printf '%s'` matters: a trailing newline (as `echo` adds) would be hashed as part of the password. (`openssl dgst -sha256 -hmac "$FERRUM_BASIC_AUTH_HMAC_SECRET"` computes the same digest, but puts the secret on the command line.)
@@ -6050,7 +6052,9 @@ refused before any plugin runs. On HTTP/1.1, separate `Content-Length` lines
 with different values are refused with HTTP 400
 `{"error":"Multiple Content-Length headers with conflicting values"}` (by the
 connection-level framing guard or the gateway's frontend protocol guard,
-`check_protocol_headers()`); one line with disagreeing comma-separated members
+`check_protocol_headers()`) when it is the first request on the connection; on
+a reused or pipelined connection Hyper refuses it with a bodyless 400 instead.
+One line with disagreeing comma-separated members
 (`5, 6`) or a non-`1*DIGIT` or empty member such as `+2048` or `abc` is refused
 by Hyper's parser with a bodyless parse-layer 400. On HTTP/2 the protocol stack resets a stream whose
 `Content-Length` values disagree or do not parse (`PROTOCOL_ERROR`) before the
