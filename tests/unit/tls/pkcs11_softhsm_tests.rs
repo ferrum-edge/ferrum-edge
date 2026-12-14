@@ -274,3 +274,38 @@ fn certified_key_is_only_produced_for_the_matching_pair() {
         .expect_err("mismatched token key must not certify");
     assert_rejected_without_disclosure(&format!("{error:#}"));
 }
+
+/// Issue #7647: concurrent backend mTLS builds against one token key (what
+/// pool warm-up does for mixed HTTP/HTTPS backends) each built and then
+/// dropped their own PKCS#11 context. On macOS the last drop unloaded the
+/// still-initialized SoftHSM module under other threads' sessions (SIGSEGV),
+/// and the competing contexts made private-key searches fail spuriously.
+/// Every concurrent build must now succeed, across repeated build/drop rounds.
+#[test]
+#[ignore = "requires a configured SoftHSM token; see the PKCS#11 SoftHSM CI job"]
+fn concurrent_backend_mtls_builds_share_one_module_context() {
+    let source = matching_key_source();
+    for round in 0..5 {
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let source = source.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    build_backend_client_config(&source).map(drop)
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .expect("builder thread must not panic")
+                .unwrap_or_else(|error| panic!("round {round}: concurrent build failed: {error}"));
+        }
+    }
+    // A mismatched key is still a clean configuration error, not a crash.
+    let error = build_backend_client_config(&mismatched_key_source())
+        .expect_err("a mismatched token key must not produce a backend client identity");
+    assert_rejected_without_disclosure(&error);
+}

@@ -2059,6 +2059,43 @@ pub fn incremental_fallback_reason(error: &anyhow::Error) -> &'static str {
     }
 }
 
+/// Marker returned by MongoDB's incremental loader on a standalone server.
+///
+/// Standalone MongoDB has no multi-document transactions, so its
+/// `config_changes` writes are not atomic with the resource writes and an
+/// incremental cursor cannot be trusted; every poll deliberately takes the
+/// full-load path instead (`docs/mongodb.md`). This is the designed
+/// standalone behaviour, not a poll failure, so pollers must not log it as
+/// one (issue #7682).
+#[derive(Debug)]
+pub struct StandaloneMongoIncrementalUnsupported;
+
+impl std::fmt::Display for StandaloneMongoIncrementalUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "standalone MongoDB uses non-transactional config_changes writes; forcing full reload",
+        )
+    }
+}
+
+impl std::error::Error for StandaloneMongoIncrementalUnsupported {}
+
+/// Whether an incremental-load error is the designed standalone-MongoDB
+/// refusal (every poll is a full reload) rather than a real poll failure.
+pub fn is_standalone_mongo_incremental_refusal(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<StandaloneMongoIncrementalUnsupported>())
+}
+
+/// `true` the first time a poller in this process takes the standalone
+/// MongoDB full-reload path, so it is announced once at `info` and then
+/// logged per poll at `debug` only.
+pub fn first_standalone_mongo_full_reload() -> bool {
+    static ANNOUNCED: AtomicBool = AtomicBool::new(false);
+    !ANNOUNCED.swap(true, Ordering::Relaxed)
+}
+
 /// Marker returned by an incremental loader when a consumer mutation must be
 /// applied from an authoritative full snapshot.
 ///

@@ -423,6 +423,31 @@ pub(crate) fn valid_tool_call_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_TOOL_CALL_ID_BYTES
 }
 
+/// Why a tool-call id field was refused. Value-free, so callers can put it in
+/// a client-visible diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolCallIdError {
+    /// The field is absent or not a JSON string.
+    Missing,
+    /// The field is a string, but empty or longer than
+    /// [`MAX_TOOL_CALL_ID_BYTES`].
+    InvalidLength,
+}
+
+/// Read a `tool_calls[].id` or `tool_call_id` field, telling an absent id
+/// apart from one that is present but fails [`valid_tool_call_id`] (issue
+/// #7664: an over-long id used to be reported as "missing").
+pub(crate) fn read_tool_call_id(value: Option<&Value>) -> Result<&str, ToolCallIdError> {
+    let id = value
+        .and_then(Value::as_str)
+        .ok_or(ToolCallIdError::Missing)?;
+    if valid_tool_call_id(id) {
+        Ok(id)
+    } else {
+        Err(ToolCallIdError::InvalidLength)
+    }
+}
+
 /// A function name every translated provider accepts: 1 to
 /// [`MAX_TOOL_NAME_BYTES`] ASCII alphanumerics, `_`, or `-`.
 pub(crate) fn valid_tool_name(name: &str) -> bool {
@@ -532,11 +557,14 @@ pub(crate) fn parse_openai_tool_call(
             "messages[{message_index}].tool_calls[{tool_index}] must have type 'function'"
         ));
     }
-    let id = call_object
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|value| valid_tool_call_id(value))
-        .ok_or_else(|| format!("messages[{message_index}].tool_calls[{tool_index}] missing id"))?;
+    let id = read_tool_call_id(call_object.get("id")).map_err(|error| match error {
+        ToolCallIdError::Missing => {
+            format!("messages[{message_index}].tool_calls[{tool_index}] missing id")
+        }
+        ToolCallIdError::InvalidLength => format!(
+            "messages[{message_index}].tool_calls[{tool_index}] id must be 1-{MAX_TOOL_CALL_ID_BYTES} bytes"
+        ),
+    })?;
     let function = call_object
         .get("function")
         .and_then(Value::as_object)

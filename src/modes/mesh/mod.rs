@@ -11472,6 +11472,21 @@ fn materialize_sidecar_inbound_proxies(
         ),
     };
 
+    // Issue #7636: name the label keys when operator-supplied labels match none
+    // of this sidecar's own records. Scan the routing view too: a control plane
+    // that narrowed the local-inbound view with those labels sends it empty.
+    // An ambiguous (inferred-intersection) label set is not operator input.
+    // Checked before the `ingress[]` branch, which returns early and also
+    // relies on a local service anchor these labels can fail to resolve.
+    if !mesh_slice.labels_ambiguous {
+        crate::modes::mesh::slice::warn_on_unmatched_local_workload_labels(
+            &[local_workload_src, mesh_slice.workloads.as_slice()],
+            local_spiffe,
+            sidecar_labels,
+            local_cluster,
+        );
+    }
+
     // F6 §6.2: when the local workload's applicable Sidecar declares
     // `ingress[]` listeners, Istio configures the workload's inbound listeners
     // explicitly and they REPLACE the default per-service-port inbound
