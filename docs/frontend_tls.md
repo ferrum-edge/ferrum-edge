@@ -1692,7 +1692,12 @@ Enabled by default. TLS 1.3 normally uses stateless auto-rotating tickets; HTTP/
 ## ACME Auto-Renewal Requires Frontend TLS Live Reload
 
 `FERRUM_ACME_AUTO_RENEW_ENABLED=true` renews certificates **into the ACME
-certificate store**. Only `database`, `file`, and `dp` modes run the renewal
+certificate store**. Renewal needs a binary built with the optional `acme`
+Cargo feature. Published release images and binaries are built with
+`--features cloud-secrets` only, so they can import ACME certificates and serve
+`acme://` sources but cannot order or renew them; build with
+`docker build --build-arg FEATURES=acme,cloud-secrets .` or `cargo build --release --features acme,cloud-secrets` (to replace an `-ebpf` or `-ebpf-tools` image, build the matching Dockerfile target, `runtime-ebpf` or `runtime-ebpf-tools`, with `--build-arg FEATURES=acme,cloud-secrets,ebpf`)
+to use renewal. Only `database`, `file`, and `dp` modes run the renewal
 scheduler; every other mode (`mesh`, `cp`, `injector`, `node_agent`, `migrate`)
 refuses the flag at startup and in `ferrum-edge validate` rather than accepting
 it and never renewing. Mesh mode treats operator frontend TLS as static input
