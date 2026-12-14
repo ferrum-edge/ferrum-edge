@@ -583,23 +583,33 @@ impl Pkcs11SigningKey {
 /// unloaded while the process runs. A failed load or initialization is not
 /// cached, so a later attempt can still succeed.
 fn shared_pkcs11(module_path: &str) -> anyhow::Result<Pkcs11> {
+    type ModuleSlot = Arc<std::sync::Mutex<Option<Pkcs11>>>;
     static MODULES: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, Pkcs11>>,
+        std::sync::Mutex<std::collections::HashMap<String, ModuleSlot>>,
     > = std::sync::OnceLock::new();
+    // The process-wide map lock is held only to find or create this module's
+    // slot, so a slow load or `C_Initialize` of one module (a stalled network
+    // HSM) never blocks signers of another. Poisoning only means another
+    // thread panicked while holding a lock; the guarded data stays consistent.
+    let slot: ModuleSlot = {
+        let mut modules = MODULES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        modules.entry(module_path.to_string()).or_default().clone()
+    };
     // Held across load + initialize so concurrent first users of one module
-    // cannot race two contexts into existence. Poisoning only means another
-    // thread panicked while holding it; the map itself is still consistent.
-    let mut modules = MODULES
-        .get_or_init(Default::default)
+    // cannot race two contexts into existence.
+    let mut slot = slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(pkcs11) = modules.get(module_path) {
+    if let Some(pkcs11) = slot.as_ref() {
         return Ok(pkcs11.clone());
     }
     let pkcs11 = Pkcs11::new(module_path)
         .with_context(|| format!("failed to load PKCS#11 module '{}'", module_path))?;
     initialize_pkcs11(&pkcs11, module_path)?;
-    modules.insert(module_path.to_string(), pkcs11.clone());
+    *slot = Some(pkcs11.clone());
     Ok(pkcs11)
 }
 
