@@ -144,10 +144,13 @@ ports:
 # Each containerPort must differ from the chart's own ports (ports.proxyHttp,
 # ports.proxyHttps, ports.adminHttp, ports.adminHttps and, in cp mode,
 # ports.cpGrpc), for TCP and UDP alike: the gateway reserves those numbers for
-# its own listeners and refuses a stream proxy on them. Each
-# (containerPort, protocol) pair and each name may appear once, and names must
-# not reuse proxy-http, proxy-https, proxy-h3-udp, admin-http, admin-https or
-# grpc. The chart fails render otherwise.
+# its own listeners and refuses a stream proxy on them. The one exception is a
+# hand-added UDP entry on ports.proxyHttps for QUIC when HTTP/3 is enabled
+# through a valueFrom extraEnv (see extraEnv below). Each
+# (containerPort, protocol) pair and each name may appear once, and a name must
+# not repeat a built-in container port the chart renders (proxy-http,
+# proxy-https, proxy-h3-udp, admin-http, admin-https, grpc). The chart fails
+# render otherwise.
 #   - name: postgres-tcp
 #     containerPort: 15432
 #     protocol: TCP

@@ -37,10 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that did not mention `streamPorts`. Render now fails and names the entry when
   a `containerPort` reuses `ports.proxyHttp`, `ports.proxyHttps`,
   `ports.adminHttp`, `ports.adminHttps` or (in `cp` mode) `ports.cpGrpc` for
-  either protocol, when a `(containerPort, protocol)` pair or a `name` repeats,
-  or when a `name` reuses a built-in container port name. **Upgrade note:** such
-  values never produced a working listener (the gateway reserves those ports),
-  but a release whose values carry one now fails `helm upgrade` at render.
+  either protocol (an omitted port counts as the binary's default; a hand-added
+  UDP entry on `ports.proxyHttps` for a `valueFrom`-enabled HTTP/3 stays
+  allowed), when a `(containerPort, protocol)` pair or a `name` repeats, or when
+  a `name` repeats a built-in container port the chart renders. **Upgrade
+  note:** such values never produced a working listener (the gateway reserves
+  those ports), but a release whose values carry one now fails `helm upgrade`
+  at render.
 
 - **Diagnostic reference records keep sub-millisecond timestamps (#7619).**
   `GET` diagnostic-reference lookups now serialize `created_at` and

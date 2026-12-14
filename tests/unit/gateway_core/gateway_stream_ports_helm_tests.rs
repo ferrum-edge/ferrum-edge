@@ -52,16 +52,19 @@ fn validate_runs_the_stream_port_collision_check() {
 fn stream_port_check_covers_every_builtin_port_and_name() {
     let helpers = read("templates/_helpers.tpl");
     let block = define_block(&helpers, "ferrum-gateway.validateStreamPorts");
-    // Every built-in container port the Deployment can render, and the CP gRPC
-    // port the binary reserves in cp mode.
+    // Every built-in listener port the binary reserves, with the binary's
+    // default when the value is omitted, and the CP gRPC port in cp mode.
     for needle in [
-        "\"proxyHttp\" \"proxyHttps\" \"adminHttp\" \"adminHttps\"",
+        "list \"proxyHttp\" \"proxyHttps\" \"adminHttp\" \"adminHttps\"",
+        "dict \"proxyHttp\" \"8000\" \"proxyHttps\" \"8443\" \"adminHttp\" \"9000\" \"adminHttps\" \"9443\"",
         "include \"ferrum-gateway.cpGrpcPort\"",
         "\"ports.cpGrpc\"",
+        // The QUIC hand-add exception is limited to UDP on the HTTPS port.
+        "$quicPort := and (eq $protocol \"UDP\") (eq $port (get $effective \"proxyHttps\"))",
     ] {
         assert!(
             block.contains(needle),
-            "validateStreamPorts must cover {needle}"
+            "validateStreamPorts must contain {needle}"
         );
     }
     let deployment = read("templates/deployment.yaml");
@@ -79,12 +82,14 @@ fn stream_port_check_covers_every_builtin_port_and_name() {
         );
         assert!(
             block.contains(&format!("\"{name}\"")),
-            "validateStreamPorts must reject streamPorts named {name}"
+            "validateStreamPorts must know the built-in container port {name}"
         );
     }
     for message in [
         "streamPorts[%d].containerPort=%s collides with %s",
+        "streamPorts[%d] declares %s/UDP, which the chart already renders as the proxy-h3-udp",
         "streamPorts[%d] repeats containerPort %s/%s",
+        "streamPorts[%d].name=%q is the name of a container port the chart already renders",
         "streamPorts[%d].name=%q is already used by streamPorts[%s]",
     ] {
         assert!(
@@ -122,20 +127,26 @@ admin: {jwtSecret: {existingSecret: {name: creds, key: admin-jwt-secret}}}
 
 /// `Some(Ok(manifest))`, `Some(Err(stderr))`, or `None` when Helm is absent.
 fn helm_template(extra_values: &str) -> Option<Result<String, String>> {
+    helm_template_with(extra_values, &[])
+}
+
+fn helm_template_with(extra_values: &str, set_strings: &[&str]) -> Option<Result<String, String>> {
     let helm = std::env::var("FERRUM_TRUSTED_HELM").unwrap_or_else(|_| "helm".to_string());
     let dir = tempfile::tempdir().expect("tempdir");
     let values = dir.path().join("values.yaml");
     std::fs::write(&values, format!("{DP_VALUES}{extra_values}")).expect("write values");
-    let output = match std::process::Command::new(&helm)
-        .arg("template")
+    let mut cmd = std::process::Command::new(&helm);
+    cmd.arg("template")
         .arg("sp")
         .arg(chart_root())
         .arg("--namespace")
         .arg("ferrum")
         .arg("-f")
-        .arg(&values)
-        .output()
-    {
+        .arg(&values);
+    for set in set_strings {
+        cmd.arg("--set-string").arg(set);
+    }
+    let output = match cmd.output() {
         Ok(output) => output,
         Err(e) => {
             eprintln!("skipping helm render check: cannot run {helm:?}: {e}");
@@ -186,7 +197,13 @@ fn helm_refuses_repeated_stream_ports_and_names() {
         ),
         (
             "streamPorts:\n  - {name: admin-https, containerPort: 15432}\n",
-            "streamPorts[0].name=\"admin-https\" is a container port name the chart already uses",
+            "streamPorts[0].name=\"admin-https\" is the name of a container port the chart already renders",
+        ),
+        (
+            // An omitted/null ports.proxyHttp leaves the binary on its 8000
+            // default, which it still reserves.
+            "ports: {proxyHttp: null}\nstreamPorts:\n  - {name: a, containerPort: 8000}\n",
+            "streamPorts[0].containerPort=8000 collides with ports.proxyHttp",
         ),
     ];
     for (values, expected) in cases {
@@ -202,14 +219,38 @@ fn helm_refuses_repeated_stream_ports_and_names() {
 }
 
 #[test]
+fn helm_handles_the_quic_hand_add_on_the_https_port() {
+    let quic =
+        "streamPorts:\n  - {name: quic, containerPort: 8443, protocol: UDP, service: true}\n";
+    // FERRUM_ENABLE_HTTP3 from a valueFrom extraEnv is invisible to the chart,
+    // so the documented hand-added UDP port must render.
+    match helm_template(quic) {
+        None => return,
+        Some(Err(stderr)) => panic!("a hand-added QUIC UDP port must render: {stderr}"),
+        Some(Ok(manifest)) => assert!(manifest.contains("- name: quic\n")),
+    }
+    // With HTTP/3 visible to the chart it already renders proxy-h3-udp.
+    match helm_template_with(quic, &["env.FERRUM_ENABLE_HTTP3=true"]) {
+        None => {}
+        Some(Ok(_)) => panic!("a second 8443/UDP container port must fail render"),
+        Some(Err(stderr)) => assert!(
+            stderr.contains("streamPorts[0] declares 8443/UDP, which the chart already renders as the proxy-h3-udp"),
+            "unexpected render error: {stderr}"
+        ),
+    }
+}
+
+#[test]
 fn helm_renders_distinct_stream_ports() {
     // A TCP and a UDP listener may share a number; a port the chart has
-    // disabled (ports.adminHttps=0) is free for a stream listener.
+    // disabled (ports.adminHttps=0) is free for a stream listener; `grpc` is a
+    // built-in name only in cp mode.
     let values = "ports: {adminHttps: 0}
 streamPorts:
   - {name: dns-tcp, containerPort: 15353, protocol: TCP, service: true}
   - {name: dns-udp, containerPort: 15353, protocol: UDP, service: true}
   - {name: gw-alt-https, containerPort: 9443, protocol: TCP, service: true}
+  - {name: grpc, containerPort: 15051, protocol: TCP}
 ";
     match helm_template(values) {
         None => {}
@@ -217,6 +258,7 @@ streamPorts:
         Some(Ok(manifest)) => {
             assert!(manifest.contains("- name: dns-udp\n"));
             assert!(manifest.contains("- name: gw-alt-https\n"));
+            assert!(manifest.contains("- name: grpc\n"));
         }
     }
 }

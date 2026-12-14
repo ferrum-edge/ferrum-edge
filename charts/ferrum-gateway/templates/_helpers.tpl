@@ -1126,42 +1126,71 @@ Validation: fail render on missing/unsafe configuration.
      (issue #7803). The API server rejects a Deployment whose container lists
      the same (containerPort, protocol) or the same port name twice, but only
      at apply time and with an error that does not mention streamPorts. Fail at
-     render and name the entry instead. A built-in port number is refused for
-     either protocol: the binary reserves the proxy/admin listener ports and,
-     in cp mode, the CP gRPC port for its own listeners
-     (EnvConfig::reserved_gateway_ports) and rejects a stream proxy whose
-     listen_port is one of them, so such an entry could never carry traffic. */}}
+     render and name the entry instead.
+     A built-in port number is refused for either protocol: the binary reserves
+     the proxy/admin listener ports and, in cp mode, the CP gRPC port for its
+     own listeners (EnvConfig::reserved_gateway_ports) and rejects a stream
+     proxy whose listen_port is one of them, so such an entry could never carry
+     traffic. An omitted or null ports.* key leaves the FERRUM_*_PORT env unset,
+     so the binary's default port is the reserved one. One exception: UDP on
+     the HTTPS proxy port is the QUIC listener's own port, which a
+     valueFrom-sourced FERRUM_ENABLE_HTTP3 install must hand-add (see extraEnv
+     in values.yaml); it is refused only when the chart already declares
+     proxy-h3-udp. Built-in port NAMES are refused only when the chart renders
+     that built-in port. */}}
 {{- define "ferrum-gateway.validateStreamPorts" -}}
 {{- $ports := .Values.ports | default dict -}}
-{{- $builtinPorts := dict -}}
+{{- $isCp := eq .Values.mode "cp" -}}
+{{- $defaults := dict "proxyHttp" "8000" "proxyHttps" "8443" "adminHttp" "9000" "adminHttps" "9443" -}}
+{{- $effective := dict -}}
+{{- $reserved := dict -}}
 {{- range $key := list "proxyHttp" "proxyHttps" "adminHttp" "adminHttps" -}}
-{{- if and (hasKey $ports $key) (ne (get $ports $key | toString) "0") -}}
-{{- $_ := set $builtinPorts (get $ports $key | toString) (printf "ports.%s" $key) -}}
+{{- $value := get $defaults $key -}}
+{{- if and (hasKey $ports $key) (not (kindIs "invalid" (get $ports $key))) -}}
+{{- $value = get $ports $key | toString -}}
+{{- end -}}
+{{- $_ := set $effective $key $value -}}
+{{- if ne $value "0" -}}
+{{- $_ := set $reserved $value (printf "ports.%s" $key) -}}
 {{- end -}}
 {{- end -}}
-{{- if eq .Values.mode "cp" -}}
 {{- $grpcPort := include "ferrum-gateway.cpGrpcPort" . | toString -}}
-{{- if ne $grpcPort "0" -}}
-{{- $_ := set $builtinPorts $grpcPort "ports.cpGrpc" -}}
+{{- if and $isCp (ne $grpcPort "0") -}}
+{{- $_ := set $reserved $grpcPort "ports.cpGrpc" -}}
+{{- end -}}
+{{/* Built-in container ports deployment.yaml renders, by name. */}}
+{{- $rendered := dict -}}
+{{- range $key, $name := dict "proxyHttp" "proxy-http" "proxyHttps" "proxy-https" "adminHttp" "admin-http" "adminHttps" "admin-https" -}}
+{{- if and (hasKey $ports $key) (ne (get $ports $key | toString) "0") -}}
+{{- $_ := set $rendered $name (get $ports $key | toString) -}}
 {{- end -}}
 {{- end -}}
-{{- $builtinNames := list "proxy-http" "proxy-https" "proxy-h3-udp" "admin-http" "admin-https" "grpc" -}}
+{{- if and (hasKey $rendered "proxy-https") (eq (include "ferrum-gateway.http3Enabled" .) "true") -}}
+{{- $_ := set $rendered "proxy-h3-udp" (get $rendered "proxy-https") -}}
+{{- end -}}
+{{- if and $isCp (ne $grpcPort "0") -}}
+{{- $_ := set $rendered "grpc" $grpcPort -}}
+{{- end -}}
 {{- $seenPorts := dict -}}
 {{- $seenNames := dict -}}
 {{- range $i, $sp := .Values.streamPorts | default list -}}
 {{- $port := $sp.containerPort | toString -}}
 {{- $protocol := $sp.protocol | default "TCP" -}}
 {{- $name := $sp.name | toString -}}
-{{- if hasKey $builtinPorts $port -}}
-{{- fail (printf "streamPorts[%d].containerPort=%s collides with %s (%s), a port the gateway reserves for its own listener; the binary refuses a stream proxy on it and Kubernetes rejects the duplicate container port. Use a different port for the stream listener." $i $port (get $builtinPorts $port) $port) -}}
+{{- $quicPort := and (eq $protocol "UDP") (eq $port (get $effective "proxyHttps")) -}}
+{{- if and $quicPort (hasKey $rendered "proxy-h3-udp") -}}
+{{- fail (printf "streamPorts[%d] declares %s/UDP, which the chart already renders as the proxy-h3-udp container port for HTTP/3; remove the entry" $i $port) -}}
+{{- end -}}
+{{- if and (hasKey $reserved $port) (not $quicPort) -}}
+{{- fail (printf "streamPorts[%d].containerPort=%s collides with %s (%s), a port the gateway reserves for its own listener; the binary refuses a stream proxy on it and Kubernetes rejects a duplicate container port. Use a different port for the stream listener." $i $port (get $reserved $port) $port) -}}
 {{- end -}}
 {{- $portKey := printf "%s/%s" $port $protocol -}}
 {{- if hasKey $seenPorts $portKey -}}
 {{- fail (printf "streamPorts[%d] repeats containerPort %s/%s already declared by streamPorts[%s]; each (containerPort, protocol) pair may appear once" $i $port $protocol (get $seenPorts $portKey)) -}}
 {{- end -}}
 {{- $_ := set $seenPorts $portKey (toString $i) -}}
-{{- if has $name $builtinNames -}}
-{{- fail (printf "streamPorts[%d].name=%q is a container port name the chart already uses (%s); choose another name" $i $name (join ", " $builtinNames)) -}}
+{{- if hasKey $rendered $name -}}
+{{- fail (printf "streamPorts[%d].name=%q is the name of a container port the chart already renders; choose another name" $i $name) -}}
 {{- end -}}
 {{- if hasKey $seenNames $name -}}
 {{- fail (printf "streamPorts[%d].name=%q is already used by streamPorts[%s]; container port names must be unique" $i $name (get $seenNames $name)) -}}
