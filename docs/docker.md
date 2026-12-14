@@ -454,6 +454,18 @@ binary defaults (`8000`, `8443`, `9000`, `9443`), so a port in `ferrum.conf`, a
 `FERRUM_<PORT>_FILE` source and the node-agent rule for an inherited
 `FERRUM_ADMIN_HTTPS_PORT` behave as documented.
 
+**Upgrade note.** Images up to 1.1.1 preset `FERRUM_PROXY_HTTP_PORT`,
+`FERRUM_PROXY_HTTPS_PORT`, `FERRUM_ADMIN_HTTP_PORT` and
+`FERRUM_ADMIN_HTTPS_PORT`, which outranked a mounted settings file, so a port
+key in that file was ignored. It now takes effect: before upgrading a container
+whose settings file sets a port, make published ports (`-p`), Service
+`targetPort`s and probes match it. The built-in `HEALTHCHECK` runs
+`ferrum-edge health`, which reads `FERRUM_CONF_PATH` (or a default location:
+`/app/ferrum.conf`, `/app/config/ferrum.conf`, `/etc/ferrum/ferrum.conf`) but
+not a file passed to `run -s`. Select the settings file with `FERRUM_CONF_PATH`
+instead of `run -s`, so the probe checks the same admin port the gateway
+listens on.
+
 A preset is a process-environment variable. It conflicts with a suffixed
 source for the same key, and it outranks the same key in `ferrum.conf`:
 
