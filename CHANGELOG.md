@@ -183,6 +183,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   publishes the QUIC port, so the default install advertises UDP 443 instead of
   the unreachable container port 8443; an `env`/`extraEnv` value overrides it.
 
+- **Security: one failed request can no longer take an HTTP/3-only backend offline
+  until the next capability refresh.** A transport-class failure on the
+  native HTTP/3 path (a single backend stream reset, a backend restart, or a
+  backend `H3_MESSAGE_ERROR`) downgraded the target's cached `h3` capability
+  and moved every
+  later request onto the TCP bridge. For a backend that serves HTTP/3 only,
+  that meant `502` on every request until the periodic refresh (24 h by
+  default) or a manual `POST /backend-capabilities/refresh`. The request-path
+  downgrade now lands only when the target has a proven TCP fallback
+  (`h2_tls` or `h1` supported); an HTTP/3-only target stays on HTTP/3.
+  Dual-stack targets are unchanged.
+  Behaviour change: a target whose TCP side has not been proven by a
+  capability probe stays on HTTP/3 after a request-path failure, also when its
+  QUIC listener is what failed, until a refresh proves the TCP side.
+
 - **PKCS#11 token keys no longer crash the gateway during concurrent TLS
   builds (#7647).** Every token signer loaded and initialized its own PKCS#11
   context and unloaded the module when dropped. With a backend mTLS token key

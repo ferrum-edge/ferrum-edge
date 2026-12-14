@@ -81467,6 +81467,8 @@ mod tests {
         let probe = BackendCapabilityProbeTarget::from_proxy(&proxy, Some(&target));
         let mut record = BackendCapabilityRecord::default();
         record.plain_http.h3 = ProtocolSupport::Supported;
+        // The downgrade needs a proven TCP fallback to land.
+        record.plain_http.h2_tls = ProtocolSupport::Supported;
         registry.upsert(probe.key.clone(), record);
 
         assert!(
