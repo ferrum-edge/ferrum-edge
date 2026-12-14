@@ -180,6 +180,13 @@ missing, malformed, expired, unknown-key, wrong-signature, and wrong-algorithm
 credentials all remain the same non-disclosing `UNAUTHENTICATED` class. If key
 removal coincides with a deadline, removal takes precedence for an already
 admitted stream.
+A DP logs a ConfigSync stream closed at the maximum lifetime or at the
+credential deadline at INFO (`ConfigSync stream ended by the CP at its maximum
+stream lifetime` / `… at the credential lifetime`) and reconnects with a fresh
+credential; this is routine rotation, not an error. The other CP stream-end
+reasons (credential removal, trust staleness, transport closed) are logged at
+ERROR with their gRPC code and fixed reason, and any other stream error is
+logged at ERROR with its gRPC code and the CP message withheld.
 
 `FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH` is watched at
 `FERRUM_SECRET_REFRESH_INTERVAL_SECONDS`. A valid replacement is installed
