@@ -879,3 +879,68 @@ fn pinned_cluster_ip_expansion_ignores_a_stale_udp_slice_port_of_the_same_name()
     assert_eq!(result.config.upstreams.len(), 1);
     assert_eq!(sorted_targets(&result.config.upstreams[0]), pod_targets());
 }
+
+#[test]
+fn internal_traffic_policy_local_keeps_service_dns_target_and_warns() {
+    // kube-proxy keeps a `Local` Service's traffic on the client's Node;
+    // dialing Pods directly would send it to other Nodes, so the rule keeps
+    // the Service DNS target.
+    let mut objects = cluster_ip_service_objects();
+    objects[0].spec["internalTrafficPolicy"] = json!("Local");
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    assert_eq!(
+        sorted_targets(&result.config.upstreams[0]),
+        vec![("echo.default.svc.cluster.local".to_string(), 80)],
+    );
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("sessionPersistence cannot pin a Pod")),
+        "an unpinnable session must be reported: {:?}",
+        result.warnings
+    );
+}
+
+#[test]
+fn pinned_cluster_ip_expansion_dials_the_slice_port_not_the_target_port() {
+    // The slice port named like the Service port is the dial port, even when
+    // the numeric `targetPort` differs; a slice with only an unrelated port
+    // name contributes nothing.
+    let mut objects = cluster_ip_service_objects();
+    objects[0].spec["ports"] = json!([{"name": "http", "port": 80, "targetPort": 7000}]);
+    let mut extra_pod = object("Pod", "v1", "echo-extra", json!({}));
+    extra_pod
+        .metadata
+        .labels
+        .insert("app".to_string(), "echo".to_string());
+    extra_pod.status = json!({"phase": "Running", "podIP": "10.1.0.30"});
+    objects.push(extra_pod);
+    let mut metrics_slice = object(
+        "EndpointSlice",
+        "discovery.k8s.io/v1",
+        "echo-metrics",
+        json!({
+            "addressType": "IPv4",
+            "ports": [{"name": "metrics", "port": 9100, "protocol": "TCP"}],
+            "endpoints": [{"addresses": ["10.1.0.30"], "conditions": {"ready": true}}]
+        }),
+    );
+    metrics_slice
+        .metadata
+        .labels
+        .insert("kubernetes.io/service-name".to_string(), "echo".to_string());
+    objects.push(metrics_slice);
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    assert_eq!(sorted_targets(&result.config.upstreams[0]), pod_targets());
+}

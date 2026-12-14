@@ -80,6 +80,10 @@ struct CoreService {
     /// port. `ServicePort.protocol` folds SCTP into `Unknown`, which cannot
     /// tell a TCP port from an SCTP one sharing its number.
     port_is_tcp: Vec<bool>,
+    /// `spec.internalTrafficPolicy: Local`: kube-proxy sends in-cluster
+    /// traffic only to Pods on the client's own Node, which Ferrum cannot
+    /// reproduce by dialing Pods directly.
+    node_local_internal_traffic: bool,
     has_selector: bool,
     /// Explicit headless declaration (`spec.clusterIP: "None"` or
     /// `spec.clusterIPs` containing `"None"`). Empty VIP lists alone are not
@@ -887,6 +891,8 @@ fn collect_service(acc: &mut K8sAccumulator, object: &K8sObject) -> Result<(), K
         CoreService {
             ports: service_ports,
             port_is_tcp,
+            node_local_internal_traffic: string_field(&object.spec, "internalTrafficPolicy")
+                .is_some_and(|policy| policy.eq_ignore_ascii_case("Local")),
             has_selector: super::backend_ref::service_object_has_selector(object),
             is_headless: service_spec_is_headless(&object.spec),
             cluster_ips,
@@ -1298,6 +1304,8 @@ pub(super) fn endpoint_route_backends_for_service(
     let pinned_cluster_ip = service.has_selector && !service.cluster_ips.is_empty();
     if pinned_cluster_ip
         && !(pin_cluster_ip_endpoints
+            // Dialing Pods directly would bypass the node-local restriction.
+            && !service.node_local_internal_traffic
             && acc.options.includes_pod_namespace(namespace)
             && acc
                 .endpoint_slice_guard()
