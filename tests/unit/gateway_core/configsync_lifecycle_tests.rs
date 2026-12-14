@@ -361,7 +361,7 @@ fn dp_client_connect_failure_arm_consults_the_failover_round() {
     assert_eq!(
         compact
             .matches(
-                "letauthority_retained=received_config||connect_failure_round.connect_failed_retains_authority(backoff.current_cp_index);"
+                "letauthority_retained=received_config||(authority_held_entering_attempt&&connect_failure_round.connect_failed_retains_authority(backoff.current_cp_index));"
             )
             .count(),
         2
@@ -387,6 +387,46 @@ fn dp_client_connect_failure_arm_consults_the_failover_round() {
         compact.contains("tokio::time::timeout(timings.max_silence,client.subscribe(request))"),
         "a CP that never answers Subscribe must not hold the DP in reconnecting"
     );
+    // Establishing a stream records `Connected`; the authority the DP held is
+    // read before the attempt so a stream that ends without config cannot lift
+    // an earlier authority loss.
+    let held = compact
+        .find("letauthority_held_entering_attempt=")
+        .expect("authority is captured before each attempt");
+    let attempt = compact
+        .find("letresult=connect_and_subscribe_with_startup_ready_inner(")
+        .expect("the attempt itself");
+    assert!(held < attempt);
+}
+
+/// Issue #7829: which stream ends start a new failover round. Every session
+/// that accepted config does, including a deliberate primary retry or TLS
+/// rotation away from a healthy stream; one that never accepted config, or a
+/// CP whose payload this DP refused, does not.
+#[test]
+fn dp_stream_end_delivered_config_classifies_every_variant() {
+    use ferrum_edge::grpc::dp_client::DpStreamEnd;
+
+    for received_config in [true, false] {
+        for end in [
+            DpStreamEnd::Clean { received_config },
+            DpStreamEnd::PrimaryRetry { received_config },
+            DpStreamEnd::TlsReload { received_config },
+            DpStreamEnd::TransportFailure { received_config },
+        ] {
+            assert_eq!(end.delivered_config(), received_config, "{end:?}");
+        }
+    }
+    for end in [
+        DpStreamEnd::Shutdown,
+        DpStreamEnd::StaleSnapshotFenced,
+        DpStreamEnd::InvalidDeltaFreshness,
+        DpStreamEnd::InvalidSubscriptionBase,
+        DpStreamEnd::ResyncAfterAcceptedConfig,
+        DpStreamEnd::BuildMismatch,
+    ] {
+        assert!(!end.delivered_config(), "{end:?}");
+    }
 }
 
 #[test]

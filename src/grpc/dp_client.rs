@@ -1126,6 +1126,13 @@ pub async fn start_dp_client_with_stream_timings(
             );
         }
 
+        // Establishing a stream records `Connected` before any config arrives,
+        // so a stream that then ends without config must not turn an authority
+        // loss observed before this attempt into `Reconnecting` (#7829).
+        let authority_held_entering_attempt =
+            crate::dp_config_freshness::global().is_none_or(|freshness| {
+                freshness.cp_authority() != crate::dp_config_freshness::CpAuthority::Lost
+            });
         let result = connect_and_subscribe_with_startup_ready_inner(
             cp_url,
             &jwt_secret,
@@ -1194,10 +1201,12 @@ pub async fn start_dp_client_with_stream_timings(
                 // A stream that delivered config was authoritative until it
                 // closed. A stream that never did is a failed attempt against
                 // this URL: authority loss once the URL tried next has also
-                // failed in this failover round (#7829).
+                // failed in this failover round, or when the DP had already
+                // lost authority before this attempt (#7829).
                 let authority_retained = received_config
-                    || connect_failure_round
-                        .connect_failed_retains_authority(backoff.current_cp_index);
+                    || (authority_held_entering_attempt
+                        && connect_failure_round
+                            .connect_failed_retains_authority(backoff.current_cp_index));
                 update_state_disconnected(
                     &connection_state,
                     cp_url,
@@ -1294,8 +1303,9 @@ pub async fn start_dp_client_with_stream_timings(
                 // As for a clean close: without config this stream is a failed
                 // attempt against its URL in the failover round (#7829).
                 let authority_retained = received_config
-                    || connect_failure_round
-                        .connect_failed_retains_authority(backoff.current_cp_index);
+                    || (authority_held_entering_attempt
+                        && connect_failure_round
+                            .connect_failed_retains_authority(backoff.current_cp_index));
                 update_state_disconnected(
                     &connection_state,
                     cp_url,
@@ -1488,7 +1498,9 @@ pub async fn start_dp_client_with_stream_timings(
 impl DpStreamEnd {
     /// The session accepted config before it ended, so the DP held an
     /// authoritative stream and a new CP failover round starts (#7829).
-    fn delivered_config(&self) -> bool {
+    /// Public only so the classification can be tested directly.
+    #[doc(hidden)]
+    pub fn delivered_config(&self) -> bool {
         matches!(
             self,
             Self::Clean {
@@ -1505,8 +1517,10 @@ impl DpStreamEnd {
 }
 
 /// How a ConfigSync stream session ended when the connection itself succeeded.
+/// Public only so its failover-round classification can be tested directly.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DpStreamEnd {
+pub enum DpStreamEnd {
     /// Stream closed cleanly (EOF).
     Clean { received_config: bool },
     /// Fallback primary-retry timer fired between messages.
