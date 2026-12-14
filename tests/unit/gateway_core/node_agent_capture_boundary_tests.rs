@@ -37,7 +37,10 @@ fn root_proxy_uid_is_rejected_before_loading_or_writing_bpf_state() {
 }
 
 #[tokio::test]
-async fn root_proxy_uid_is_rejected_before_any_iptables_fallback_command() {
+async fn iptables_fallback_never_renders_a_capture_plan_even_for_a_root_proxy_uid() {
+    // Issue #7851: the fallback no longer builds an install plan from the
+    // capture config, so a config the plan would reject (root proxy UID) only
+    // reaches the fixed stale-rule deletions before the refusal.
     let mut config = config();
     config.capture_config.proxy_uid = Some(0);
     let probe = KernelProbeResult {
@@ -47,27 +50,31 @@ async fn root_proxy_uid_is_rejected_before_any_iptables_fallback_command() {
         bpf_fs_available: false,
     };
     let metrics = NodeAgentMetrics::default();
-    let (shutdown_tx, _shutdown_rx) =
-        crate::overload::ShutdownSender::channel(std::time::Duration::ZERO);
-    shutdown_tx.shutdown();
-    let executed = AtomicBool::new(false);
-    let ready = Arc::new(AtomicBool::new(false));
-    let error = handle_fallback_with(
-        &config,
-        &probe,
-        &metrics,
-        &shutdown_tx,
-        |_, _| {
-            executed.store(true, Ordering::SeqCst);
-            async { Ok(()) }
-        },
-        Arc::clone(&ready),
-    )
+    let executed = std::sync::Mutex::new(Vec::<String>::new());
+    let error = handle_fallback_with(&config, &probe, &metrics, |commands, _| {
+        executed.lock().unwrap().extend(commands);
+        async { Ok(()) }
+    })
     .await
     .unwrap_err();
-    assert!(error.to_string().contains("proxy UID must be non-zero"));
-    assert!(!executed.load(Ordering::SeqCst));
-    assert!(!ready.load(Ordering::SeqCst));
+    assert!(
+        error
+            .to_string()
+            .contains("refuses startup like fallback_mode=fail"),
+        "{error}"
+    );
+    let executed = executed.into_inner().unwrap();
+    assert!(!executed.is_empty(), "stale host rules are still removed");
+    assert!(
+        executed.iter().all(|cmd| !cmd.contains("REDIRECT")
+            && !cmd.contains(" -A ")
+            && !cmd.contains("owner")),
+        "{executed:?}"
+    );
+    assert_eq!(
+        metrics.snapshot().capture_state,
+        NODE_AGENT_CAPTURE_STATE_UNAVAILABLE
+    );
 }
 
 #[cfg(unix)]

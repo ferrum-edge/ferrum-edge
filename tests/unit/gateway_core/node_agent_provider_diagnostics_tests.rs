@@ -62,7 +62,7 @@ fn routing_install_provider_failures_are_safe_in_final_rendering() {
 }
 
 #[test]
-fn iptables_provider_failures_survive_cleanup_with_safe_fatal_diagnostics() {
+fn iptables_stale_cleanup_provider_failures_are_safe_and_never_replace_the_refusal() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -86,62 +86,45 @@ fn iptables_provider_failures_survive_cleanup_with_safe_fatal_diagnostics() {
             bpf_fs_available: false,
         };
         let metrics = NodeAgentMetrics::default();
-        let ready = Arc::new(AtomicBool::new(false));
-        let (shutdown_tx, _shutdown_rx) =
-            crate::overload::ShutdownSender::channel(std::time::Duration::from_secs(30));
         let mut phases = Vec::new();
-        let setup_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (error, logs) = crate::modes::tests::capture_logs(|| {
             runtime.block_on(async {
-                handle_fallback_with(
-                    &config,
-                    &probe,
-                    &metrics,
-                    &shutdown_tx,
-                    |commands, phase| {
-                        phases.push(phase);
-                        let setup_calls = setup_calls.clone();
-                        async move {
-                            execute_iptables_commands_with(&commands, phase, |_| {
-                                let result = if phase == "setup" {
-                                    setup_calls.fetch_add(1, Ordering::Relaxed);
-                                    if spawn_failure {
-                                        Err(spawn_error())
-                                    } else {
-                                        Ok(output(23))
-                                    }
-                                } else {
-                                    Ok(output(0))
-                                };
-                                std::future::ready(result)
+                handle_fallback_with(&config, &probe, &metrics, |commands, phase| {
+                    phases.push(phase);
+                    async move {
+                        execute_iptables_commands_with(&commands, phase, |_| {
+                            std::future::ready(if spawn_failure {
+                                Err(spawn_error())
+                            } else {
+                                Ok(output(23))
                             })
-                            .await
-                        }
-                    },
-                    ready.clone(),
-                )
+                        })
+                        .await
+                    }
+                })
                 .await
-                .expect_err("setup failure must survive fallback cleanup")
+                .expect_err("the iptables fallback refuses startup")
             })
         });
-        assert_eq!(phases, ["pre-setup UDP teardown", "setup", "cleanup"]);
-        assert_eq!(setup_calls.load(Ordering::Relaxed), 1);
-        assert!(!ready.load(Ordering::Acquire));
+        // Each batch stops at its first failure, but a failed TCP batch never
+        // skips the UDP batch.
+        assert_eq!(phases, ["stale TCP rule cleanup", "stale UDP rule cleanup"]);
         assert_eq!(
             metrics.snapshot().capture_state,
             NODE_AGENT_CAPTURE_STATE_UNAVAILABLE
         );
         let rendered = crate::startup::render_startup_error(error, &[]);
-        assert!(rendered.contains("iptables setup command"), "{rendered}");
-        assert!(rendered.contains("provider details withheld"), "{rendered}");
+        assert!(
+            rendered.contains("refuses startup like fallback_mode=fail"),
+            "{rendered}"
+        );
+        assert!(
+            logs.contains("Failed to remove stale Ferrum host iptables capture rules"),
+            "{logs}"
+        );
         if spawn_failure {
-            assert!(rendered.contains("PermissionDenied"), "{rendered}");
-            assert!(rendered.contains("/bin/sh"), "{rendered}");
-            assert!(rendered.contains("execution permissions"), "{rendered}");
             assert!(logs.contains("Failed to spawn iptables command"), "{logs}");
         } else {
-            assert!(rendered.contains("exit status: 23"), "{rendered}");
-            assert!(rendered.contains("NET_ADMIN"), "{rendered}");
             assert!(logs.contains("iptables command failed"), "{logs}");
         }
         assert!(!rendered.contains("UNREGISTERED"), "{rendered}");

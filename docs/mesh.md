@@ -5189,7 +5189,7 @@ The node agent runs on each Kubernetes node with the following responsibilities:
 2. **Pod watching**: monitors the Kubernetes API for pod events on the local node, matching pods that have opted into mesh injection.
 3. **eBPF program attachment**: attaches cgroup-level and tc-level BPF programs to enrolled pods for transparent traffic redirection (4 cgroup + 1 tc program per pod).
 4. **Lifecycle management**: enrolls/unenrolls pods with rollback on attach failure, graceful cleanup on pod deletion or agent shutdown.
-5. **Fallback policy**: on kernels that lack eBPF support, fails fast by default; operators can explicitly opt into host iptables fallback with `fallbackMode: iptables` only when their node-agent image includes the required shell and iptables binaries.
+5. **Fallback policy**: on kernels that lack eBPF support, refuses startup. The deprecated `fallbackMode: iptables` no longer installs host iptables capture (issue #7851); it removes stale Ferrum host capture rules an earlier release left behind and then refuses like `fail`.
 
 ### Deployment
 
@@ -5205,7 +5205,7 @@ nodeAgent:
     tag: ""
   captureMode: ebpf
   proxyMode: node_waypoint
-  fallbackMode: fail      # set "iptables" only with a custom image that ships iptables tools
+  fallbackMode: fail      # "iptables" is deprecated: it only removes stale host rules, then refuses
   resources:
     limits:
       cpu: 250m
@@ -5267,18 +5267,18 @@ the cluster network.
 - `ferrum_node_agent_pods_enrolled_total` -- total pods successfully enrolled for capture.
 - `ferrum_node_agent_pods_unenrolled_total` -- total pods unenrolled (deletion or shutdown).
 - `ferrum_node_agent_attach_errors_total` -- total BPF attachment or map update failures.
-- `ferrum_node_agent_capture_state{state}` -- gauge. Exactly one state is `1` (`starting`, `ready`, `unavailable`, `partially_attached`, `identity_bridge_unavailable`, `interface_topology_unavailable`, `node_global_fallback`).
+- `ferrum_node_agent_capture_state{state}` -- gauge. Exactly one state is `1` (`starting`, `ready`, `unavailable`, `partially_attached`, `identity_bridge_unavailable`, `interface_topology_unavailable`, `node_global_fallback`; the last is never `1` since issue #7851).
 - `ferrum_mesh_node_topology_degraded{reason}` -- gauge. `1` with the first startup degradation reason; `0` with `reason="none"` when the eBPF path is nominal. See [node_agent.md](node_agent.md#kernel-fallback) for the full reason table and remediations.
 
 ### Mixed-kernel clusters
 
-Mesh ambient mode requires Linux kernel >= 5.7 with cgroup v2 and bpffs for the per-pod eBPF capture path. The node agent fails fast on degraded nodes by default (`FERRUM_NODE_AGENT_FALLBACK_MODE=fail`), matching the published distroless `-ebpf` image: it includes `ip` and its runtime libraries for the supported capture path but deliberately omits a shell and the iptables fallback tools. The separately published `-ebpf-tools` variant is the tools-capable superset for the paths that genuinely shell out (the Ambient UDP capture lifecycle and `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`). The rest of the mesh data plane (slice apply, `mesh_authz`, `workload_metrics`, HBONE) is unaffected. Operators with a mix of supported and unsupported kernels should:
+Mesh ambient mode requires Linux kernel >= 5.7 with cgroup v2 and bpffs for the per-pod eBPF capture path. The node agent fails fast on degraded nodes by default (`FERRUM_NODE_AGENT_FALLBACK_MODE=fail`), matching the published distroless `-ebpf` image: it includes `ip` and its runtime libraries for the supported capture path but deliberately omits a shell and the iptables fallback tools. The separately published `-ebpf-tools` variant is the tools-capable superset for the paths that genuinely shell out (the Ambient UDP capture lifecycle, and the stale-rule removal of the deprecated `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`). The rest of the mesh data plane (slice apply, `mesh_authz`, `workload_metrics`, HBONE) is unaffected. Operators with a mix of supported and unsupported kernels should:
 
 1. Alert on node-agent readiness/startup failures, `ferrum_node_agent_capture_state{state!="ready"} == 1`, and `ferrum_mesh_node_topology_degraded == 1` to track the degraded set.
-2. Label degraded nodes (e.g., `ferrum.io/capture-mode=iptables`) and configure the admission webhook (`FERRUM_MODE=injector`) to inject iptables init containers on those nodes.
-3. Upgrade kernels to >= 5.7 with cgroup v2 + bpffs as the long-term remediation.
+2. Keep workloads that require capture off degraded nodes (for example with node affinity). The admission webhook (`FERRUM_MODE=injector`) applies one cluster-wide `FERRUM_MESH_CAPTURE_MODE` and has no per-node selector, so it cannot give only pods on degraded nodes iptables init containers.
+3. Upgrade kernels to >= 5.7 with cgroup v2 + bpffs as the remediation.
 
-Set `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` only when running a custom node-agent image that includes `/bin/sh`, `iptables`, and `ip6tables` when IPv6 capture is enabled.
+`FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` is deprecated and no longer keeps a degraded node serving: the node-agent runs `hostNetwork: true`, and the host iptables capture it used to install redirected every host TCP connection (kubelet, runtime, loopback, the agent's own probes) to ports no host-netns listener serves (issue #7851). It now removes any Ferrum host capture rules an earlier release left behind and refuses startup like `fail`.
 
 ### Environment Variables
 
