@@ -198,11 +198,14 @@ chart renders `hostPID: true`, `runAsUser: 0`, and adds `SYS_ADMIN` and
 [`charts/ferrum-mesh/templates/ambient-daemonset.yaml`](../charts/ferrum-mesh/templates/ambient-daemonset.yaml)).
 This happens **even while UDP capture is off**, because the disabled-capture
 cleanup manager enters pod network namespaces to remove predecessor UDP rules.
-The one exception is the settled host-network UDP placement
-(`FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED=true` in the stable phase). There
-the steady-state proxy still runs as root but adds only `NET_ADMIN`/`NET_RAW`
-and gets no `hostPID`; `SYS_ADMIN`/`SYS_PTRACE` plus a read-only host `/proc`
-mount are confined to the one-shot `ferrum-udp-node-preflight` init container.
+The exception is the host-network UDP placement
+(`FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED=true`) in every phase except a
+`cleanup` migration away from `pod-netns` or `disabled` capture. There the
+steady-state proxy still runs as root but adds only `NET_ADMIN`/`NET_RAW` and
+gets no `hostPID`, `SYS_ADMIN`, or `SYS_PTRACE`. In the settled `stable` phase,
+`SYS_ADMIN`/`SYS_PTRACE` plus a read-only host `/proc` mount are confined to the
+one-shot `ferrum-udp-node-preflight` init container; the `finalize` phase
+renders no preflight.
 With the lifecycle, the chart's ambient image is the tools-capable
 `:<tag>-ebpf-tools` variant (shell, iproute2, iptables), because the lifecycle
 runs generated `sh -c` scripts.
@@ -515,7 +518,10 @@ Notes:
   `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` with an image that includes
   `/bin/sh` and iptables tools (the published `:<tag>-ebpf-tools` variant, or
   an equivalent), that fallback inherits the same uid/caps and does not need
-  to escalate.
+  to escalate. The Ambient topology has no iptables fallback at all: with the
+  per-pod registry configured, the node agent refuses to start on a node
+  without eBPF support even under `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`
+  (see [node_agent.md → Ambient UDP upgrade notes](node_agent.md#ambient-udp-upgrade-notes)).
 - The AppArmor annotation
   (`container.apparmor.security.beta.kubernetes.io/<container>`) shown
   above is the **deprecated** form (deprecated since Kubernetes 1.30).
@@ -886,7 +892,7 @@ under the `system:serviceaccount:<ns>:ferrum-node-agent` identity.
 | ServiceAccount token theft | Use projected tokens with short `expirationSeconds`; rotate via kubelet | Operator |
 | Excessive RBAC | Chart's ClusterRole is `pods get/list/watch`; it adds read-only `nodes get/list/watch` only when `nodeAgent.ingressRedirectIfaces` enables the bounded topology cache, or `nodes get` alone for the Ambient UDP lifecycle without an explicit `FERRUM_K8S_NODE_UID` — verify on fork | Operator + Gateway |
 | Audit blind spots | `auditd` rules above; agent emits structured tracing events for every attach | Operator |
-| Iptables fallback running on a bad kernel | Default `FERRUM_NODE_AGENT_FALLBACK_MODE=fail`; set `iptables` only on an image that carries the fallback tools (the published `:<tag>-ebpf-tools` variant via `nodeAgent.image.tag`, or an equivalent). The chart's default node-agent image is the distroless `-ebpf` variant, which does not | Operator |
+| Iptables fallback running on a bad kernel | Default `FERRUM_NODE_AGENT_FALLBACK_MODE=fail`; set `iptables` only on an image that carries the fallback tools (the published `:<tag>-ebpf-tools` variant via `nodeAgent.image.tag`, or an equivalent). The chart's default node-agent image is the distroless `-ebpf` variant, which does not. Not available for the Ambient topology, where the node agent refuses fallback | Operator |
 | AppArmor / SELinux misconfigured | Profile in this doc allows only the documented mounts and syscalls; load before enabling | Operator |
 | PSS misconfigured (restricted / baseline) | This doc explicitly states `privileged` is required; do not apply restricted/baseline to the namespace | Operator |
 | Pinned BPF maps left behind after crash | Cleanup path unpins on SIGTERM; stale pins are removed by `pin_map_at` on next start | Gateway |
