@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Mesh: DestinationRule `consistentHash.maglev`, `ringHash` and
+  `minimumRingSize` are reported as deferred (#7815).** Ferrum hashes onto its
+  own consistent-hash ring, so these keys were dropped while the rule reported
+  `Accepted` with no deferred field. Each key present at top-level,
+  `portLevelSettings[]` or subset scope is now listed in
+  `status.ferrum.translation.deferred_fields` and logged as a translator
+  warning. The rule stays accepted, and the hash key is applied as before.
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example
