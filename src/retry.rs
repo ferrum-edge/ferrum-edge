@@ -452,6 +452,22 @@ pub fn request_reached_wire(error_class: ErrorClass) -> bool {
     )
 }
 
+/// Whether a transport dispatch failure of this class put the request on the
+/// wire, for the dispatch-outcome record (`request_on_wire`).
+///
+/// [`request_reached_wire`] groups `DispatchPolicyRejected` with the post-wire
+/// classes so retry never bypasses `retry_on_methods` for it, and that stays
+/// the source of `connection_error`. As a transport failure, though, the class
+/// only ever comes from a gateway refusal before any dial (the backend egress
+/// policy denying the address a hostname resolved to while the connection was
+/// being set up), so the outcome record must say "not on the wire" or the
+/// request reads as an ambiguous backend failure (`X-Gateway-Error:
+/// backend_error`, issue #7645).
+#[inline]
+pub fn transport_failure_reached_wire(error_class: ErrorClass) -> bool {
+    request_reached_wire(error_class) && !matches!(error_class, ErrorClass::DispatchPolicyRejected)
+}
+
 /// Stable short label for an `ErrorClass`, used as the `error_kind` field on
 /// `tracing::error!` log lines emitted by every backend dispatcher (reqwest,
 /// direct H2 pool, gRPC pool, native H3 pool, H3 cross-protocol bridge).

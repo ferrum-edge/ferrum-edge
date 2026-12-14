@@ -676,6 +676,83 @@ async fn in_process_egress_policy_refusal_reads_connection_failure() {
     accept_task.abort();
 }
 
+// Issue #7645, WebSocket: an upgrade whose backend hostname resolves into a
+// range the egress policy forbids is refused before the dial (a literal
+// private `backend_host` is already refused at config load under `public`).
+// Its `502` carries the same `connection_failure` token as the HTTP refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_websocket_egress_policy_refusal_reads_connection_failure() {
+    let reservation = reserve_port().await.expect("port");
+    let backend_port = reservation.port;
+    let listener = reservation.into_listener();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept_counter = Arc::clone(&accepted);
+    let accept_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            accept_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let yaml = file_mode_yaml_for_backend_with(backend_port, json!({"backend_host": "localhost"}));
+    let harness = GatewayHarness::builder()
+        .mode_in_process()
+        .file_config(yaml)
+        .env("FERRUM_BACKEND_ALLOW_IPS", "public")
+        .spawn()
+        .await
+        .expect("spawn in-process gateway");
+    harness
+        .wait_healthy(Duration::from_secs(5))
+        .await
+        .expect("healthy");
+    let authority = harness
+        .proxy_base_url()
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let mut stream = TcpStream::connect(&authority).await.expect("connect");
+    let upgrade = format!(
+        "GET /api/ws HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    stream
+        .write_all(upgrade.as_bytes())
+        .await
+        .expect("send upgrade");
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf))
+            .await
+            .expect("response head before timeout")
+            .expect("read");
+        assert!(read > 0, "connection closed before a response head");
+        head.extend_from_slice(&buf[..read]);
+    }
+    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+    assert!(
+        head.starts_with("http/1.1 502"),
+        "egress-denied upgrade must be refused with 502: {head}"
+    );
+    let tokens: Vec<_> = head
+        .lines()
+        .filter_map(|line| line.strip_prefix("x-gateway-error:"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        tokens,
+        vec!["connection_failure"],
+        "an egress-denied upgrade never reached a backend: {head}"
+    );
+    assert_eq!(
+        accepted.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the egress policy must refuse before dialing the backend"
+    );
+    accept_task.abort();
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // Regression: `stop_and_collect_logs` on the in-process backend must signal
 // shutdown without aborting the inner join task — same no-abort contract as

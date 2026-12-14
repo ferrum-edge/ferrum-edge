@@ -1701,7 +1701,7 @@ impl PlainAttemptRecord {
     fn failed(class: ErrorClass) -> Self {
         Self {
             error_class: Some(class),
-            on_wire: crate::retry::request_reached_wire(class),
+            on_wire: crate::retry::transport_failure_reached_wire(class),
             status: None,
         }
     }

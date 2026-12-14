@@ -54254,7 +54254,7 @@ pub(crate) fn http_backend_dispatch_error_response(
         connection_error: !retry::request_reached_wire(error_class),
         backend_resolved_ip: resolved_ip,
         error_class: Some(error_class),
-        request_on_wire: retry::request_reached_wire(error_class),
+        request_on_wire: retry::transport_failure_reached_wire(error_class),
         buffered_trailers: None,
     }
 }
