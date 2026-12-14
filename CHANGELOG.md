@@ -35,6 +35,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **Undirected mesh stream connections name the real source (#7830).** A
+  stream accepted with no mesh direction (EgressGateway stream egress,
+  east-west passthrough, NodeWaypoint UDP) reported the gateway's own workload,
+  app and service as the source beside an mTLS client's principal, and the
+  gateway's own SPIFFE ID as `source_principal` for a client with no identity.
+  A verified peer now supplies every source label on any topology; on a
+  gateway or waypoint topology a client without an identity is `unknown`, with
+  no source principal. Sidecar and Ambient keep attributing a peerless
+  undirected stream to their own workload.
+
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
   `soap_ws_security` and the rate-limit plugins share one Redis config parser,

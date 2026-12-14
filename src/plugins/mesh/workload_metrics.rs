@@ -1222,6 +1222,16 @@ impl WorkloadMetrics {
         )
     }
 
+    /// Whether this instance's mesh topology is a gateway or waypoint whose
+    /// own workload is the proxy deployment, never an application that
+    /// originates the streams its listeners accept (issue #7830).
+    fn topology_serves_only_remote_stream_clients(&self) -> bool {
+        matches!(
+            self.topology.as_deref(),
+            Some("egress_gateway" | "east_west_gateway" | "node_waypoint" | "service_waypoint")
+        )
+    }
+
     fn insert_local_source_workload_labels<MS: std::hash::BuildHasher>(
         &self,
         metadata: &mut HashMap<String, String, MS>,
@@ -1752,11 +1762,31 @@ impl Plugin for WorkloadMetrics {
                 self.insert_proxy_destination_labels(metadata, &proxy_namespace, &proxy_name);
             }
             None => {
-                let source_identity = peer_identity.as_ref().or(self.workload_spiffe_id.as_ref());
-                if let Some(identity) = source_identity {
-                    insert_source_spiffe_labels(metadata, identity);
+                // An undirected stream listener accepts clients that dialed
+                // it. A verified peer other than this workload is the source
+                // on every topology: its SPIFFE and workload labels both come
+                // from the peer, as on the directed arms (issue #7830).
+                match peer_identity.as_ref() {
+                    Some(identity) if Some(identity) != self.workload_spiffe_id.as_ref() => {
+                        insert_source_spiffe_labels(metadata, identity);
+                        self.insert_remote_source_workload_labels(metadata, Some(identity));
+                    }
+                    // A gateway or waypoint never originates the streams it
+                    // accepts, so a client without an identity is `unknown`,
+                    // never this gateway's own workload or principal.
+                    None if self.topology_serves_only_remote_stream_clients() => {
+                        self.insert_remote_source_workload_labels(metadata, None);
+                    }
+                    // Sidecar / Ambient (or an unset topology): an undirected
+                    // stream without a peer is this workload's own traffic,
+                    // e.g. a client-side VirtualService L4 route.
+                    _ => {
+                        if let Some(identity) = self.workload_spiffe_id.as_ref() {
+                            insert_source_spiffe_labels(metadata, identity);
+                        }
+                        self.insert_local_source_workload_labels(metadata);
+                    }
                 }
-                self.insert_local_source_workload_labels(metadata);
                 self.insert_proxy_destination_labels(metadata, &proxy_namespace, &proxy_name);
             }
         }
