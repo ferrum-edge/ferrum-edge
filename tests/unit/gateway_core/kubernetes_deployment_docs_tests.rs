@@ -68,6 +68,12 @@ fn quickstart_blocks_run_as_pasted_on_a_clean_cluster() {
             && intro.contains("helm uninstall ferrum -n ferrum"),
         "the quickstarts must say they are alternatives sharing release `ferrum`"
     );
+    let text = normalized(&doc);
+    assert!(
+        text.contains("a database-backed CP delivers none")
+            && text.contains("`--set ports.proxyHttps=0`"),
+        "the CP + DP quickstart must say its DP HTTPS port needs a certificate"
+    );
     assert!(
         intro.contains("also need a PostgreSQL the pods can reach")
             && !intro.contains("runs as pasted"),
@@ -237,11 +243,15 @@ fn tls_only_health_note_keeps_certificate_verification_visible() {
     let start = doc
         .find("> **Auto-detection**:")
         .expect("the auto-detection note must stay");
-    let note: String = doc[start..].chars().take(600).collect();
+    let note: String = doc[start..].chars().take(900).collect();
     assert!(
         note.contains("Certificate verification still applies")
             && note.contains("keep `--tls-no-verify`"),
         "the auto-detection note must say verification still applies"
+    );
+    assert!(
+        note.contains("Auto-detection applies only when `-p` is omitted"),
+        "the auto-detection note must say an explicit -p turns it off"
     );
 }
 

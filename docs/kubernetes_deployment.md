@@ -143,6 +143,13 @@ CP under another release name or namespace, set `dp.cpGrpcUrls` to match (see
 [Control plane + data plane pair](../charts/ferrum-gateway/README.md#control-plane--data-plane-pair)
 in the chart README).
 
+The DP's proxy Service also publishes HTTPS (443), because a DP binds its HTTPS
+port whenever it is nonzero. It completes TLS handshakes only once it has a
+certificate, and a database-backed CP delivers none (CP-delivered frontend TLS
+comes from Kubernetes Gateway listeners). Until you configure `tls.frontend` on
+the DP release, HTTPS handshakes fail; add `--set ports.proxyHttps=0` to the DP
+install to serve plain HTTP only.
+
 The paired example explicitly opts into plaintext CP/DP gRPC on its ClusterIP
 for development. Remove that opt-in and configure `tls.cpGrpc`/`tls.dpGrpc` for
 production.
@@ -848,7 +855,7 @@ readinessProbe:
   periodSeconds: 10
 ```
 
-> **Auto-detection**: When `FERRUM_ADMIN_HTTP_PORT=0` is set in the container environment, `ferrum-edge health` automatically uses TLS + port 9443 without needing the `--tls` flag. Certificate verification still applies: with a private or self-signed admin certificate, keep `--tls-no-verify` as in the example above, or the probe always fails with a certificate-trust error.
+> **Auto-detection**: When `FERRUM_ADMIN_HTTP_PORT=0` is set in the container environment, `ferrum-edge health` automatically uses TLS + port 9443 without needing the `--tls` flag. Certificate verification still applies: with a private or self-signed admin certificate, keep `--tls-no-verify` as in the example above, or the probe always fails with a certificate-trust error. Auto-detection applies only when `-p` is omitted: with an explicit port (for example `-p 9443`), pass `--tls` as well, or the check speaks plaintext to the HTTPS listener.
 
 ## Appendix: Raw Manifests
 
