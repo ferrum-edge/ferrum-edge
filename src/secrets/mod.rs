@@ -749,9 +749,53 @@ static REDACTION_PLAN: std::sync::OnceLock<RedactionPlan> = std::sync::OnceLock:
 fn redaction_plan() -> Option<&'static RedactionPlan> {
     let keys = EXTERNAL_SECRET_KEYS.get()?;
     let plan = REDACTION_PLAN.get_or_init(|| {
-        RedactionPlan::build(keys.iter().filter_map(|key| std::env::var(key).ok()))
+        plan_from_resolved(
+            keys.iter()
+                .filter_map(|key| std::env::var(key).ok().map(|value| (key, value))),
+        )
     });
     (!plan.candidates.is_empty()).then_some(plan)
+}
+
+/// Build the textual redaction plan from resolved `(key, value)` pairs,
+/// skipping values from a public closed vocabulary (issue #7709).
+fn plan_from_resolved<K: AsRef<str>>(
+    resolved: impl IntoIterator<Item = (K, String)>,
+) -> RedactionPlan {
+    RedactionPlan::build(resolved.into_iter().filter_map(|(key, value)| {
+        (!is_public_closed_vocabulary_value(key.as_ref(), &value)).then_some(value)
+    }))
+}
+
+/// Settings whose admitted values form a closed, public vocabulary.
+///
+/// A value from one of these lists is a published word, not secret material,
+/// so it is never armed as a textual redaction candidate even when it was
+/// materialized from `_FILE`/`_VAULT`. Arming it does harm instead: the tracing
+/// fmt layer writes the level of every record as `"level":"INFO"`, so a
+/// `FERRUM_LOG_LEVEL_FILE` holding `info` rewrote the `level` value of every
+/// record at the configured level (issue #7709).
+///
+/// The exemption is per value, not per key: only a value that is, after
+/// `trim()` and ASCII case folding, exactly one of the listed words is skipped.
+/// Anything else that key holds (a typo, or a multi-directive filter such as
+/// `info,hyper=warn`) is still a candidate. Key-tied withholding
+/// ([`is_external_secret_key`], [`report_env_field`], [`quoted_env_value`]) is
+/// unchanged, so diagnostics that render the setting by key still withhold it.
+const PUBLIC_CLOSED_VOCABULARIES: &[(&str, &[&str])] = &[(
+    "FERRUM_LOG_LEVEL",
+    &["trace", "debug", "info", "warn", "error", "off"],
+)];
+
+/// True when `value` is one of the public words `key` admits, so it cannot be
+/// secret material and is not armed as a redaction candidate. See
+/// [`PUBLIC_CLOSED_VOCABULARIES`].
+pub fn is_public_closed_vocabulary_value(key: &str, value: &str) -> bool {
+    let value = value.trim();
+    PUBLIC_CLOSED_VOCABULARIES
+        .iter()
+        .find(|(name, _)| *name == key)
+        .is_some_and(|(_, words)| words.iter().any(|word| value.eq_ignore_ascii_case(word)))
 }
 
 /// Derived forms of one resolved value, ordered by nothing in particular —
@@ -1318,6 +1362,69 @@ pub use ca_bundle::hold_ca_bundle_reader_permit_for_test;
 #[cfg(test)]
 mod derivation_tests {
     use super::{derive_reference_forms, derive_scalar_forms};
+
+    /// Issue #7709: a `FERRUM_LOG_LEVEL_FILE` holding `info` armed `info` (and
+    /// its uppercase form) as a candidate, which rewrote the `level` value of
+    /// every INFO record. A public vocabulary word is not armed; the plan the
+    /// process would build from that key alone has no candidates, and a real
+    /// secret resolved alongside it is still redacted.
+    #[test]
+    fn a_public_log_level_word_is_not_armed_against_tracing_records() {
+        use super::{
+            EXTERNAL_SECRET_PLACEHOLDER, EnvelopePosition, RedactionPlan,
+            is_public_closed_vocabulary_value, plan_from_resolved,
+        };
+
+        for word in ["info", "INFO", " warn\n", "Debug", "trace", "error", "off"] {
+            assert!(
+                is_public_closed_vocabulary_value("FERRUM_LOG_LEVEL", word),
+                "{word:?}"
+            );
+        }
+        // Per value, not per key: anything outside the vocabulary stays armed.
+        for value in ["info,hyper=warn", "verbose", "info-secret", ""] {
+            assert!(
+                !is_public_closed_vocabulary_value("FERRUM_LOG_LEVEL", value),
+                "{value:?}"
+            );
+        }
+        // Per key: the same word under another setting is not exempt.
+        assert!(!is_public_closed_vocabulary_value(
+            "FERRUM_ADMIN_JWT_SECRET",
+            "info"
+        ));
+
+        let resolved = [
+            ("FERRUM_LOG_LEVEL", "info"),
+            ("FERRUM_ADMIN_JWT_SECRET", "real-secret-sentinel-7709"),
+        ];
+        let plan = plan_from_resolved(
+            resolved
+                .iter()
+                .map(|(key, value)| (*key, value.to_string())),
+        );
+        let record = r#"{"level":"INFO","fields":{"message":"started at info level with real-secret-sentinel-7709"},"target":"ferrum_edge"}"#;
+        let redacted = plan
+            .redact_json_record(record, EnvelopePosition::TracingRoot)
+            .expect("well-formed record");
+        assert!(redacted.contains(r#""level":"INFO""#), "{redacted}");
+        assert!(redacted.contains("started at info level"), "{redacted}");
+        assert!(
+            !redacted.contains("real-secret-sentinel-7709"),
+            "{redacted}"
+        );
+        assert!(redacted.contains(EXTERNAL_SECRET_PLACEHOLDER), "{redacted}");
+
+        // Without the exemption (main's behaviour) the level value is lost.
+        let armed = RedactionPlan::build(["info".to_string()]);
+        let lost = armed
+            .redact_json_record(
+                r#"{"level":"INFO","fields":{"message":"x"}}"#,
+                EnvelopePosition::TracingRoot,
+            )
+            .expect("well-formed record");
+        assert!(!lost.contains(r#""level":"INFO""#), "{lost}");
+    }
 
     #[test]
     fn provider_source_rendering_of_a_uri_is_derived() {

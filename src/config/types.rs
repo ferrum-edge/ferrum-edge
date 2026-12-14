@@ -116,6 +116,9 @@ pub const MAX_COUNTRY_MMDB_AGGREGATE_SIZE_BYTES: u64 = MAX_COUNTRY_MMDB_SIZE_BYT
 pub const MAX_OPENAPI_VALIDATOR_CONFIG_SIZE: usize = 14_680_064; // 14 MiB
 /// Maximum OpenAPI validator config JSON nesting depth.
 pub const MAX_OPENAPI_VALIDATOR_CONFIG_DEPTH: usize = 64;
+
+/// Maximum JSON nesting depth of an ordinary plugin `config` object.
+pub const MAX_PLUGIN_CONFIG_DEPTH: usize = 10;
 /// Default OpenAPI validator media types for generated and direct configs.
 pub const OPENAPI_VALIDATOR_DEFAULT_CONTENT_TYPES: &[&str] = &[
     "application/json",
@@ -6881,7 +6884,7 @@ pub fn validate_host_entry(host: &str) -> Result<(), String> {
     }
     if host.len() > MAX_HOST_LENGTH {
         return Err(format!(
-            "host {:?} must not exceed {} characters (got {})",
+            "host {:?} must not exceed {} bytes (UTF-8) (got {} bytes)",
             host,
             MAX_HOST_LENGTH,
             host.len()
@@ -7101,11 +7104,14 @@ fn contains_control_chars(s: &str) -> bool {
 }
 
 /// Validate a string field length and reject control characters.
-/// Returns `Err(message)` if the value exceeds `max_len` or contains control characters.
+/// Returns `Err(message)` if the value exceeds `max_len` UTF-8 bytes or
+/// contains control characters. The bound is in bytes (storage widths are
+/// byte-bounded), so the message says bytes: a 200-character non-ASCII value
+/// can exceed a 255 limit (issue #7666).
 fn validate_string_field(field_name: &str, value: &str, max_len: usize) -> Result<(), String> {
     if value.len() > max_len {
         return Err(format!(
-            "{} must not exceed {} characters (got {})",
+            "{} must not exceed {} bytes (UTF-8) (got {} bytes)",
             field_name,
             max_len,
             value.len()
@@ -9279,9 +9285,10 @@ impl Proxy {
         for host in &self.hosts {
             if host.len() > MAX_HOST_LENGTH {
                 errors.push(format!(
-                    "host entry {:?} (truncated) must not exceed {} characters",
+                    "host entry {:?} (truncated) must not exceed {} bytes (UTF-8) (got {} bytes)",
                     host.chars().take(40).collect::<String>(),
-                    MAX_HOST_LENGTH
+                    MAX_HOST_LENGTH,
+                    host.len()
                 ));
             }
         }
@@ -9314,7 +9321,7 @@ impl Proxy {
                 Some(path) => {
                     if path.len() > MAX_LISTEN_PATH_LENGTH {
                         errors.push(format!(
-                            "listen_path must not exceed {} characters (got {})",
+                            "listen_path must not exceed {} bytes (UTF-8) (got {} bytes)",
                             MAX_LISTEN_PATH_LENGTH,
                             path.len()
                         ));
@@ -9334,13 +9341,13 @@ impl Proxy {
                     } else if let Some(exact) = path.strip_prefix('=') {
                         if !exact.starts_with('/') {
                             errors.push(
-                                "exact listen_path must start with '=/' (for example, '=/api')"
+                                "exact listen_path must start with `=/` (for example, `=/api`)"
                                     .to_string(),
                             );
                         }
                     } else if !path.starts_with('/') {
                         errors.push(
-                            "listen_path must start with '/', '~' (regex), or '=/' (exact)"
+                            "listen_path must start with `/`, `~` (regex), or `=/` (exact)"
                                 .to_string(),
                         );
                     }
@@ -10749,13 +10756,13 @@ impl Upstream {
             for (key, val) in &target.tags {
                 if key.len() > MAX_TAG_LENGTH {
                     errors.push(format!(
-                        "targets[{}].tags key must not exceed {} characters",
+                        "targets[{}].tags key must not exceed {} bytes (UTF-8)",
                         i, MAX_TAG_LENGTH
                     ));
                 }
                 if val.len() > MAX_TAG_LENGTH {
                     errors.push(format!(
-                        "targets[{}].tags value must not exceed {} characters",
+                        "targets[{}].tags value must not exceed {} bytes (UTF-8)",
                         i, MAX_TAG_LENGTH
                     ));
                 }
@@ -10851,13 +10858,13 @@ impl Upstream {
                 for (key, val) in &subset.labels {
                     if key.len() > MAX_TAG_LENGTH {
                         errors.push(format!(
-                            "subsets[{}].labels key must not exceed {} characters",
+                            "subsets[{}].labels key must not exceed {} bytes (UTF-8)",
                             i, MAX_TAG_LENGTH
                         ));
                     }
                     if val.len() > MAX_TAG_LENGTH {
                         errors.push(format!(
-                            "subsets[{}].labels value must not exceed {} characters",
+                            "subsets[{}].labels value must not exceed {} bytes (UTF-8)",
                             i, MAX_TAG_LENGTH
                         ));
                     }
@@ -11407,9 +11414,32 @@ impl PluginConfig {
         let max_config_depth = if generated_openapi_config {
             MAX_OPENAPI_VALIDATOR_CONFIG_DEPTH
         } else {
-            10
+            MAX_PLUGIN_CONFIG_DEPTH
         };
-        if json_depth(&self.config) > max_config_depth {
+        if self.plugin_name == "body_validator"
+            && let Some(map) = self.config.as_object()
+        {
+            // `json_schema` / `response_json_schema` are bounded by the
+            // plugin's own documented schema audit (`MAX_SCHEMA_DEPTH`
+            // levels), which runs at construction. Every other field keeps the
+            // ordinary budget (issue #7670).
+            use crate::plugins::body_validator::{JSON_SCHEMA_CONFIG_KEYS, MAX_SCHEMA_DEPTH};
+            for (key, value) in map {
+                let (depth, max_depth) = if JSON_SCHEMA_CONFIG_KEYS.contains(&key.as_str()) {
+                    // The audit admits an (empty) container at schema depth
+                    // `MAX_SCHEMA_DEPTH`, i.e. `MAX_SCHEMA_DEPTH + 1` container
+                    // levels; the `config` object adds one more.
+                    (json_depth(value) + 1, MAX_SCHEMA_DEPTH + 2)
+                } else {
+                    (json_depth(value) + 1, max_config_depth)
+                };
+                if depth > max_depth {
+                    errors.push(format!(
+                        "config JSON nesting depth must not exceed {max_depth} (in `{key}`)"
+                    ));
+                }
+            }
+        } else if json_depth(&self.config) > max_config_depth {
             errors.push(format!(
                 "config JSON nesting depth must not exceed {}",
                 max_config_depth
