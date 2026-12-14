@@ -956,3 +956,180 @@ fn tls_no_verify_advertises_provider_schemes_and_warns() {
         logs.contents()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #7644: a collector restart must not swallow the next batch.
+// ---------------------------------------------------------------------------
+
+fn summary_with_path(path: &str) -> ferrum_edge::plugins::TransactionSummary {
+    let mut summary = create_test_transaction_summary();
+    summary.request_path = path.to_string();
+    summary
+}
+
+fn record_path(line: &str) -> String {
+    let record: serde_json::Value = serde_json::from_str(line).expect("NDJSON record");
+    record["request_path"]
+        .as_str()
+        .expect("request_path")
+        .to_string()
+}
+
+async fn next_line<R>(lines: &mut tokio::io::Lines<R>, context: &str) -> String
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+        .await
+        .unwrap_or_else(|_| panic!("{context}: timed out"))
+        .unwrap_or_else(|error| panic!("{context}: read failed: {error}"))
+        .unwrap_or_else(|| panic!("{context}: connection closed"))
+}
+
+/// The first batch after the collector closed the cached connection used to be
+/// written into the dead socket: the kernel accepted it locally, so it counted
+/// as delivered and was never retried. `max_retries: 0` proves the batch is
+/// delivered on its first attempt over a fresh connection, not by a retry.
+#[tokio::test]
+async fn test_tcp_logging_reconnects_when_collector_closed_cached_connection() {
+    use tokio::io::AsyncBufReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind collector");
+    let addr = listener.local_addr().expect("collector addr");
+    let plugin = TcpLogging::new(
+        &json!({
+            "host": "127.0.0.1",
+            "port": addr.port(),
+            "batch_size": 1,
+            "flush_interval_ms": 100,
+            "max_retries": 0
+        }),
+        default_client(),
+    )
+    .unwrap();
+    plugin.start_background_tasks().expect("live start");
+    plugin.commit_background_tasks();
+
+    plugin.log(&summary_with_path("/before-restart")).await;
+    let (first, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+        .await
+        .expect("first connection")
+        .expect("accept first connection");
+    let mut first_lines = tokio::io::BufReader::new(first).lines();
+    let line = next_line(&mut first_lines, "first batch").await;
+    assert_eq!(record_path(&line), "/before-restart");
+
+    // The collector restarts: it closes the connection the sink still caches.
+    drop(first_lines);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    plugin.log(&summary_with_path("/after-restart")).await;
+    let (second, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+        .await
+        .expect("the first batch after a collector restart must reconnect")
+        .expect("accept second connection");
+    let mut second_lines = tokio::io::BufReader::new(second).lines();
+    let line = next_line(&mut second_lines, "batch after restart").await;
+    assert_eq!(record_path(&line), "/after-restart");
+}
+
+/// Over TLS the probe reads through rustls: TLS 1.3 session tickets the
+/// collector sends after the handshake must not force a reconnect per batch,
+/// while a `close_notify` from a restarting collector must.
+#[tokio::test]
+async fn test_tcp_logging_tls_reuses_live_connection_and_reconnects_after_close_notify() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+
+    ensure_crypto_provider();
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("CA key");
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages.push(KeyUsagePurpose::KeyCertSign);
+    let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign CA");
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("leaf key");
+    let leaf_cert = CertificateParams::new(vec!["collector.test".to_string()])
+        .expect("leaf params")
+        .signed_by(&leaf_key, &issuer)
+        .expect("sign leaf");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, ca_cert.pem()).expect("write CA");
+    let certs = CertificateDer::pem_slice_iter(leaf_cert.pem().as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .expect("leaf chain");
+    let key = PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes()).expect("leaf key");
+    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("TLS 1.3")
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .expect("server config");
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind collector");
+    let addr = listener.local_addr().expect("collector addr");
+    let plugin = TcpLogging::new(
+        &json!({
+            "host": "127.0.0.1",
+            "port": addr.port(),
+            "tls": true,
+            "tls_server_name": "collector.test",
+            "batch_size": 1,
+            "flush_interval_ms": 100,
+            "max_retries": 0
+        }),
+        client_with_ca(ca_path.to_str().expect("utf-8 path")),
+    )
+    .unwrap();
+    plugin.start_background_tasks().expect("live start");
+    plugin.commit_background_tasks();
+
+    plugin.log(&summary_with_path("/tls-first")).await;
+    let (tcp, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+        .await
+        .expect("first TLS connection")
+        .expect("accept first TLS connection");
+    let tls = acceptor.accept(tcp).await.expect("TLS handshake");
+    let mut lines = tokio::io::BufReader::new(tls).lines();
+    let line = next_line(&mut lines, "first TLS batch").await;
+    assert_eq!(record_path(&line), "/tls-first");
+
+    // Session tickets are already queued on the client socket; the next batch
+    // must still ride the same connection.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    plugin.log(&summary_with_path("/tls-second")).await;
+    let line = next_line(&mut lines, "second TLS batch on the same connection").await;
+    assert_eq!(record_path(&line), "/tls-second");
+
+    // The collector restarts: orderly TLS close, then the socket goes away.
+    let mut tls = lines.into_inner().into_inner();
+    tls.shutdown().await.expect("send close_notify");
+    drop(tls);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    plugin.log(&summary_with_path("/tls-after-restart")).await;
+    let (tcp, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+        .await
+        .expect("the first TLS batch after a collector restart must reconnect")
+        .expect("accept second TLS connection");
+    let tls = acceptor
+        .accept(tcp)
+        .await
+        .expect("TLS handshake after restart");
+    let mut lines = tokio::io::BufReader::new(tls).lines();
+    let line = next_line(&mut lines, "TLS batch after restart").await;
+    assert_eq!(record_path(&line), "/tls-after-restart");
+}

@@ -21,10 +21,11 @@
 //! http_logging plugin's behavior.
 
 use async_trait::async_trait;
+use futures_util::FutureExt as _;
 use rustls::pki_types::{CertificateRevocationListDer, ServerName};
 use serde_json::{Map, Value};
 use std::sync::{Arc, Mutex};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Duration;
 use tracing::warn;
@@ -371,6 +372,36 @@ impl TcpWriter {
             TcpWriter::Tls(stream) => stream.flush().await,
         }
     }
+
+    /// Non-blocking liveness probe run before a cached connection is reused
+    /// (issue #7644).
+    ///
+    /// Nothing else ever reads from the collector socket, so a collector that
+    /// restarted (FIN / RST, or TLS `close_notify`) is invisible until a write
+    /// fails — and the first write into a peer-closed socket still succeeds
+    /// locally, so that whole batch would be counted as delivered and lost.
+    /// This polls one read without awaiting: `Pending` means the peer is still
+    /// open; EOF or any error means it closed. TLS is read through rustls, so
+    /// post-handshake records (TLS 1.3 `NewSessionTicket`) are consumed
+    /// internally and never count as a closed peer. Unsolicited application
+    /// bytes are drained (bounded) and ignored; a peer that keeps streaming is
+    /// treated as unusable.
+    fn peer_closed(&mut self) -> bool {
+        const MAX_DRAIN_READS: usize = 64;
+        let mut buf = [0u8; 1024];
+        for _ in 0..MAX_DRAIN_READS {
+            let polled = match self {
+                TcpWriter::Plain(stream) => stream.read(&mut buf).now_or_never(),
+                TcpWriter::Tls(stream) => stream.read(&mut buf).now_or_never(),
+            };
+            match polled {
+                None => return false,
+                Some(Ok(0)) | Some(Err(_)) => return true,
+                Some(Ok(_)) => continue,
+            }
+        }
+        true
+    }
 }
 
 async fn connect_tcp(cfg: &TcpFlushConfig) -> Result<TcpWriter, String> {
@@ -523,6 +554,12 @@ async fn send_batch(
         .lock()
         .map_err(|_| "TCP logging: writer state lock poisoned".to_string())?
         .take();
+
+    // A cached connection whose collector has since closed it would accept
+    // this batch locally and lose it; reconnect instead (issue #7644).
+    if connection.as_mut().is_some_and(TcpWriter::peer_closed) {
+        connection = None;
+    }
 
     if connection.is_none() {
         connection = Some(connect_tcp(cfg).await?);
