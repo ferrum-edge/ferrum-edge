@@ -398,9 +398,11 @@ cursor older than the retained change history, or repeated identical rejected
 deltas, `FERRUM_DB_REJECTED_DELTA_FULL_RELOAD_THRESHOLD`), so the flag can stay
 set indefinitely after the repair. If it does, restart the gateways one at a
 time, but only once the repair is confirmed, the database is reachable, and,
-if the repair was written on a failover database
-(`FERRUM_DB_FAILOVER_ALLOW_WRITES=true`), it has reached the primary:
-otherwise the restarted gateway reloads the unrepaired configuration.
+if any admin write was accepted on a failover database
+(`FERRUM_DB_FAILOVER_ALLOW_WRITES=true`), every such write has replicated to
+or been reconciled with the primary: a restart drops the in-process failback
+fence, so the restarted gateway would reload the primary's older
+configuration.
 For `migration_gate`, apply the pending migrations (`ferrum-edge run
 --mode migrate` with `FERRUM_MIGRATE_ACTION=up`, or
 `FERRUM_AUTO_APPLY_PLUGIN_MIGRATIONS` for custom plugin schema).
