@@ -3727,6 +3727,14 @@ fn canonical_authority(headers: &HashMap<String, String>) -> String {
 /// excluded. Any other client-supplied or rewritten value remains part of the
 /// operation, and a case-variant duplicate keeps every line of that field
 /// (the limiter's own included) bound, because egress folds them together.
+///
+/// A `correlation_id` instance configured with a custom `header_name` (for
+/// example `x-billing-id`) mints a fresh value per request when the client
+/// sent none, which `is_per_request_trace_header` cannot recognize by name.
+/// The exact value this request's instance generated is excluded under the
+/// same private-provenance rule as the limiter telemetry (issue #7621), via
+/// `RequestContext::is_gateway_minted_request_header`. A caller-supplied
+/// value in that field, or a value rewritten after generation, stays bound.
 fn request_headers_for_fingerprint<'a>(
     ctx: &RequestContext,
     headers: &'a HashMap<String, String>,
@@ -3742,7 +3750,7 @@ fn request_headers_for_fingerprint<'a>(
                 .iter()
                 .any(|excluded| normalized == *excluded)
             || is_per_request_trace_header(&normalized)
-            || ctx.is_gateway_published_rate_limit_header(headers, name, value)
+            || ctx.is_gateway_minted_request_header(headers, name, value)
         {
             continue;
         }
