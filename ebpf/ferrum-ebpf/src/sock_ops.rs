@@ -211,17 +211,26 @@ fn handle_sock_ops(ctx: &SockOpsContext) {
             emit_state_transition(old_state, new_state);
         }
         BPF_SOCK_OPS_RTT_CB => {
-            // Read the smoothed RTT from the `srtt_us` ctx field, never from the
-            // callback arguments (issue #7821). Only kernels that call
-            // `tcp_call_bpf_2arg(sk, RTT_CB, mrtt_us, tp->srtt_us >> 3)` (6.10+)
-            // pass it as args[1]; earlier kernels, inside the documented >= 5.7
-            // range, call `tcp_call_bpf(sk, RTT_CB, 0, NULL)`, so args[1] is 0
-            // and every sample was dropped. The ctx field (Linux 4.16+) holds
-            // `tp->srtt_us`, i.e. the smoothed RTT << 3 in microseconds, so
-            // `>> 3` yields the same value args[1] carries on newer kernels.
-            // The userspace metric is the smoothed RTT (`srtt_sample_*`); the
-            // measured sample (args[0] on 6.10+) would mislead dashboards.
-            let srtt_us = u64::from(read_ctx_u32(ctx, SK_OPS_SRTT_US_OFF) >> 3);
+            // Smoothed RTT, in the kernel's `<< 3` scale, from whichever source
+            // this kernel fills (issue #7821):
+            // - 6.10+ calls `tcp_bpf_rtt(sk, mrtt_us, srtt)` →
+            //   `tcp_call_bpf_2arg(sk, RTT_CB, mrtt, srtt)` with the UPDATED
+            //   scaled `srtt`, before storing it into `tp->srtt_us`. Use args[1].
+            // - Earlier kernels in the documented >= 5.7 range call
+            //   `tcp_call_bpf(sk, RTT_CB, 0, NULL)`, so args[1] is 0. Fall back to
+            //   the `srtt_us` ctx field (Linux 4.16+). The hook runs before the
+            //   kernel stores the new value, so the field is the PREVIOUS
+            //   smoothed RTT (zero on a connection's first sample, which is then
+            //   skipped): one update behind, but a real SRTT where there was none.
+            // Both are `srtt << 3`, so `>> 3` gives microseconds. The measured
+            // sample (args[0]) is not an SRTT and would mislead dashboards.
+            let updated_srtt_scaled = ctx.arg(1);
+            let srtt_scaled = if updated_srtt_scaled != 0 {
+                updated_srtt_scaled
+            } else {
+                read_ctx_u32(ctx, SK_OPS_SRTT_US_OFF)
+            };
+            let srtt_us = u64::from(srtt_scaled >> 3);
             if srtt_us > 0 {
                 emit(SockOpsRecord {
                     event_type: SOCK_OPS_EVENT_RTT_SAMPLE,
@@ -314,7 +323,8 @@ const SK_OPS_REMOTE_PORT_OFF: usize = 64;
 const SK_OPS_LOCAL_PORT_OFF: usize = 68;
 // `srtt_us` (smoothed RTT << 3, microseconds) follows `is_fullsock`@72 and
 // `snd_cwnd`@76. The kernel reads it from the full TCP socket; RTT_CB only
-// fires for one, and a non-full socket reads as 0 (no sample).
+// fires for one, and a non-full socket reads as 0 (no sample). RTT_CB's
+// fallback source on kernels before 6.10 (see the RTT_CB arm).
 const SK_OPS_SRTT_US_OFF: usize = 80;
 const _: () =
     assert!(core::mem::offset_of!(aya_ebpf::bindings::bpf_sock_ops, srtt_us) == SK_OPS_SRTT_US_OFF);

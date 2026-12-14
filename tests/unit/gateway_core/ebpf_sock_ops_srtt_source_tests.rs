@@ -1,8 +1,10 @@
-//! The SOCK_OPS program reads the smoothed RTT from the `bpf_sock_ops.srtt_us`
-//! ctx field, not from RTT_CB's args[1], which kernels before 6.10 pass as 0
-//! (issue #7821). The program only builds for the BPF target, so this pins the
-//! source contract on the host; `build-ebpf` checks the offset against aya's
-//! `bpf_sock_ops` bindings at compile time.
+//! The SOCK_OPS RTT_CB arm takes the smoothed RTT from args[1] when the kernel
+//! passes it (6.10+: the updated SRTT, `<< 3` scale) and otherwise from the
+//! `bpf_sock_ops.srtt_us` ctx field, which kernels before 6.10 fill while
+//! passing args[1] as 0 (issue #7821). Both are scaled, so the arm shifts by 3.
+//! The program only builds for the BPF target, so this pins the source contract
+//! on the host; `build-ebpf` checks the offset against aya's `bpf_sock_ops`
+//! bindings at compile time.
 
 const SOCK_OPS: &str = include_str!("../../../ebpf/ferrum-ebpf/src/sock_ops.rs");
 
@@ -16,17 +18,26 @@ fn rtt_cb_arm() -> &'static str {
 }
 
 #[test]
-fn rtt_samples_come_from_the_srtt_ctx_field() {
+fn rtt_samples_prefer_the_updated_arg_and_fall_back_to_the_ctx_field() {
     let arm = rtt_cb_arm();
+    let code: String = arm
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(str::split_whitespace)
+        .collect();
     assert!(
-        arm.contains("read_ctx_u32(ctx, SK_OPS_SRTT_US_OFF) >> 3"),
+        code.contains(
+            "letupdated_srtt_scaled=ctx.arg(1);letsrtt_scaled=ifupdated_srtt_scaled!=0{updated_srtt_scaled}else{read_ctx_u32(ctx,SK_OPS_SRTT_US_OFF)};letsrtt_us=u64::from(srtt_scaled>>3);"
+        ),
         "{arm}"
     );
+    // The measured sample is never an SRTT.
+    assert!(!code.contains("ctx.arg(0)"), "{arm}");
+    assert!(code.contains("SOCK_OPS_EVENT_RTT_SAMPLE"), "{arm}");
     assert!(
-        !arm.contains("ctx.arg("),
-        "RTT_CB must not read callback args: {arm}"
+        code.contains("ifsrtt_us>0{"),
+        "zero samples stay dropped: {arm}"
     );
-    assert!(arm.contains("SOCK_OPS_EVENT_RTT_SAMPLE"), "{arm}");
 }
 
 #[test]
