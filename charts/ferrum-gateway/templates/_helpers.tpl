@@ -1176,7 +1176,9 @@ Validation: fail render on missing/unsafe configuration.
 {{- range $i, $sp := .Values.streamPorts | default list -}}
 {{- $port := $sp.containerPort | toString -}}
 {{- $protocol := $sp.protocol | default "TCP" -}}
-{{- $name := $sp.name | toString -}}
+{{/* deployment.yaml renders the name unquoted, so YAML drops surrounding
+     whitespace: compare the trimmed name. */}}
+{{- $name := $sp.name | toString | trim -}}
 {{- $quicPort := and (eq $protocol "UDP") (eq $port (get $effective "proxyHttps")) -}}
 {{- if and $quicPort (hasKey $rendered "proxy-h3-udp") -}}
 {{- fail (printf "streamPorts[%d] declares %s/UDP, which the chart already renders as the proxy-h3-udp container port for HTTP/3; remove the entry" $i $port) -}}

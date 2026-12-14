@@ -38,6 +38,11 @@ fn validate_runs_the_stream_port_collision_check() {
     let helpers = read("templates/_helpers.tpl");
     let validate = define_block(&helpers, "ferrum-gateway.validate");
     assert!(
+        define_block(&helpers, "ferrum-gateway.validateStreamPorts")
+            .contains("{{- $name := $sp.name | toString | trim -}}"),
+        "names must be compared trimmed: the Deployment renders them unquoted"
+    );
+    assert!(
         validate.contains("{{- include \"ferrum-gateway.validateStreamPorts\" . -}}"),
         "ferrum-gateway.validate must run validateStreamPorts (issue #7803)"
     );
@@ -106,7 +111,10 @@ fn values_and_readme_document_the_collision_rule() {
         values.contains("# Each containerPort must differ from the chart's own ports"),
         "values.yaml must document that streamPorts cannot reuse built-in ports"
     );
-    let readme = read("README.md");
+    let readme = read("README.md")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
         readme.contains("The chart fails render on a collision and names the entry"),
         "README must document the streamPorts render refusal"
@@ -198,6 +206,15 @@ fn helm_refuses_repeated_stream_ports_and_names() {
         (
             "streamPorts:\n  - {name: admin-https, containerPort: 15432}\n",
             "streamPorts[0].name=\"admin-https\" is the name of a container port the chart already renders",
+        ),
+        (
+            // The Deployment renders names unquoted, so YAML trims them.
+            "streamPorts:\n  - {name: \"admin-https \", containerPort: 15432}\n",
+            "streamPorts[0].name=\"admin-https\" is the name of a container port the chart already renders",
+        ),
+        (
+            "streamPorts:\n  - {name: a, containerPort: 15432}\n  - {name: \" a\", containerPort: 15433}\n",
+            "streamPorts[1].name=\"a\" is already used by streamPorts[0]",
         ),
         (
             // An omitted/null ports.proxyHttp leaves the binary on its 8000
