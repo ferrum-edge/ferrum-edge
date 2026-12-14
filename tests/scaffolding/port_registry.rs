@@ -34,6 +34,20 @@ pub struct PortLease {
     release_on_drop: AtomicBool,
 }
 
+/// Name the registry path and operation in an error while keeping its kind, so
+/// a registry filesystem failure is distinguishable from a socket bind failure
+/// (issue #7642: a foreign-owned lease file surfaced as `bind proxy: Permission
+/// denied`).
+fn registry_error(operation: &str, path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!(
+            "test port registry: {operation} {}: {error}",
+            path.display()
+        ),
+    )
+}
+
 fn open_lock(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -43,8 +57,19 @@ fn open_lock(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Advisory locks need only a readable descriptor, so a lock file another user
+/// created (for example a live test run as root in a private network namespace
+/// against the same target directory) is opened read-only rather than refused.
+fn open_existing_lock(path: &Path) -> io::Result<File> {
+    match open_lock(path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => File::open(path),
+        result => result,
+    }
+}
+
 fn allocation_lock(root: &Path) -> io::Result<File> {
-    let file = open_lock(&root.join("allocation.lock"))?;
+    let path = root.join("allocation.lock");
+    let file = open_existing_lock(&path).map_err(|error| registry_error("open", &path, error))?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match file.try_lock() {
@@ -58,7 +83,9 @@ fn allocation_lock(root: &Path) -> io::Result<File> {
                     "timed out locking the test port registry",
                 ));
             }
-            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::Error(error)) => {
+                return Err(registry_error("lock", &path, error));
+            }
         }
     }
 }
@@ -78,12 +105,16 @@ impl PortRegistry {
         candidate_offset: usize,
     ) -> io::Result<Arc<Self>> {
         let root = root.into();
-        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&root).map_err(|error| registry_error("create", &root, error))?;
         let _allocation = allocation_lock(&root)?;
         let owner = root.join(format!("{}.ports", uuid::Uuid::new_v4()));
-        let owner_lock = File::create_new(owner.with_extension("owner"))?;
-        owner_lock.try_lock().map_err(io::Error::from)?;
-        fs::write(&owner, b"[]")?;
+        let owner_lock_path = owner.with_extension("owner");
+        let owner_lock = File::create_new(&owner_lock_path)
+            .map_err(|error| registry_error("create", &owner_lock_path, error))?;
+        owner_lock
+            .try_lock()
+            .map_err(|error| registry_error("lock", &owner_lock_path, io::Error::from(error)))?;
+        fs::write(&owner, b"[]").map_err(|error| registry_error("write", &owner, error))?;
         Ok(Arc::new(Self {
             root,
             owner,
@@ -105,15 +136,27 @@ impl PortRegistry {
     }
 
     fn read_ports(path: &Path) -> io::Result<BTreeSet<u16>> {
-        serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)
+        let bytes = fs::read(path).map_err(|error| registry_error("read", path, error))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|error| registry_error("parse", path, io::Error::other(error)))
     }
 
     // Called only under allocation.lock. Never infer liveness from a PID, which
     // can be reused, or unlink the permanent allocation lock (inode split race).
+    //
+    // Another owner's lock file is opened read-only: it may belong to a different
+    // user (issue #7642: a root-run live test in a private network namespace
+    // leaves root-owned 0644 tables in a shared target directory). A dead owner's
+    // ports are never occupied, so when its files cannot be unlinked they are
+    // skipped rather than failing every later allocation.
     fn occupied_ports(&self) -> io::Result<BTreeSet<u16>> {
         let mut occupied = BTreeSet::new();
-        for entry in fs::read_dir(&self.root)? {
-            let path = entry?.path();
+        let entries =
+            fs::read_dir(&self.root).map_err(|error| registry_error("list", &self.root, error))?;
+        for entry in entries {
+            let path = entry
+                .map_err(|error| registry_error("list", &self.root, error))?
+                .path();
             if path
                 .extension()
                 .is_none_or(|extension| extension != "ports")
@@ -122,16 +165,27 @@ impl PortRegistry {
             }
             if path != self.owner {
                 let owner_path = path.with_extension("owner");
-                let owner = open_lock(&owner_path)?;
+                let owner = match File::open(&owner_path) {
+                    Ok(owner) => owner,
+                    // An owner lock is created before its table and removed
+                    // after it, so a table without one has no live owner.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        Self::remove_dead_owner_file(&path)?;
+                        continue;
+                    }
+                    Err(error) => return Err(registry_error("open", &owner_path, error)),
+                };
                 match owner.try_lock() {
                     Ok(()) => {
-                        fs::remove_file(&path)?;
+                        Self::remove_dead_owner_file(&path)?;
                         drop(owner);
-                        fs::remove_file(owner_path)?;
+                        Self::remove_dead_owner_file(&owner_path)?;
                         continue;
                     }
                     Err(TryLockError::WouldBlock) => {}
-                    Err(TryLockError::Error(error)) => return Err(error),
+                    Err(TryLockError::Error(error)) => {
+                        return Err(registry_error("lock", &owner_path, error));
+                    }
                 }
             }
             occupied.extend(Self::read_ports(&path)?);
@@ -139,11 +193,29 @@ impl PortRegistry {
         Ok(occupied)
     }
 
+    /// Reclaim one file of a dead owner. A file this user may not unlink stays
+    /// behind harmlessly: its owner is dead, so its ports are not counted.
+    fn remove_dead_owner_file(path: &Path) -> io::Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(registry_error("remove", path, error)),
+        }
+    }
+
     fn write_ports(&self, ports: &BTreeSet<u16>) -> io::Result<()> {
         fs::write(
             &self.owner,
             serde_json::to_vec(ports).map_err(io::Error::other)?,
         )
+        .map_err(|error| registry_error("write", &self.owner, error))
     }
 
     /// Lease the first available candidate, retaining its bound socket until the
@@ -251,6 +323,12 @@ pub fn process_registry() -> io::Result<&'static Arc<PortRegistry>> {
     static REGISTRY: OnceLock<Result<Arc<PortRegistry>, io::Error>> = OnceLock::new();
     REGISTRY
         .get_or_init(|| {
+            // A runner in a private network namespace shares no socket
+            // namespace with ordinary runs, so it can point at its own registry
+            // without changing where prebuilt artifacts are found (issue #7642).
+            if let Some(root) = std::env::var_os("FERRUM_TEST_PORT_REGISTRY_DIR") {
+                return PortRegistry::new(PathBuf::from(root));
+            }
             let target = std::env::var_os("CARGO_TARGET_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));

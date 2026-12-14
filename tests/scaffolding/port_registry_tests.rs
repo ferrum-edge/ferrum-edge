@@ -277,6 +277,68 @@ async fn udp_handoff_excludes_racing_owners_after_socket_release() {
     assert_eq!(lease.port, port);
 }
 
+/// Issue #7642: a live test run as another user (root in a private network
+/// namespace) against the same target directory leaves its tables behind with
+/// a mode this user cannot open read-write. A dead foreign owner must be
+/// reclaimed and a live one still honoured, instead of every later allocation
+/// failing with `Permission denied`.
+#[cfg(unix)]
+#[test]
+fn foreign_read_only_owner_tables_are_reclaimed_or_honoured() {
+    use std::fs::{File, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let write_foreign = |name: &str, ports: &str| {
+        let table = directory.path().join(format!("{name}.ports"));
+        let owner = table.with_extension("owner");
+        std::fs::write(&table, ports).unwrap();
+        std::fs::write(&owner, b"").unwrap();
+        for path in [&table, &owner] {
+            std::fs::set_permissions(path, Permissions::from_mode(0o444)).unwrap();
+        }
+        owner
+    };
+    write_foreign("dead-foreign", "[41000]");
+    let live_owner = write_foreign("live-foreign", "[41001]");
+    let live_lock = File::open(&live_owner).unwrap();
+    live_lock.try_lock().unwrap();
+
+    let registry = PortRegistry::new(directory.path()).unwrap();
+    let first = lease(&registry).expect("a foreign read-only table must not block allocation");
+    assert_eq!(
+        first.port, 41_000,
+        "the dead foreign owner's port is reclaimed"
+    );
+    let second = lease(&registry).unwrap();
+    assert_eq!(
+        second.port, 41_002,
+        "the live foreign owner's port stays leased"
+    );
+    assert!(
+        !directory.path().join("dead-foreign.ports").exists(),
+        "the dead foreign table is removed when the directory allows it"
+    );
+    drop(live_lock);
+}
+
+/// Registry filesystem failures name the registry path and operation, so they
+/// are distinguishable from a socket bind failure (issue #7642).
+#[test]
+fn registry_errors_name_the_registry_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let not_a_directory = directory.path().join("file");
+    std::fs::write(&not_a_directory, b"").unwrap();
+    let error = PortRegistry::new(not_a_directory.join("registry"))
+        .err()
+        .expect("a registry below a regular file cannot be created");
+    let message = error.to_string();
+    assert!(
+        message.contains("test port registry") && message.contains("registry"),
+        "registry errors must name the registry path, got {message}"
+    );
+}
+
 struct RegistryChild(Child);
 
 impl Drop for RegistryChild {
