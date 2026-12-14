@@ -52,11 +52,12 @@ server errors.
    attributing 5xx responses to overload. Go to
    [FerrumGatewayOverloadSheddingActive](#ferrumgatewayoverloadsheddingactive).
 3. `GET /health` (credentialed) — `config_rejected: true` means a full load
-   from the source of truth was rejected (or had to quarantine a plugin row)
-   and the gateway kept serving its last known-good configuration. The flag is
-   sticky: it clears only after a later accepted **full** reload with nothing
-   quarantined, so it can stay set after the source has been repaired (see
-   [FerrumGatewayDatabaseUnavailable](#ferrumgatewaydatabaseunavailable)).
+   from the source of truth was rejected, so the gateway kept its last
+   known-good configuration, or was applied with an invalid optional plugin
+   row quarantined (left out), so recent routing changes may be live. The flag
+   is sticky: it clears only after a later accepted **full** reload with
+   nothing quarantined, so it can stay set after the source has been repaired
+   (see [FerrumGatewayDatabaseUnavailable](#ferrumgatewaydatabaseunavailable)).
 4. `ferrum_circuit_breakers{state="open"}` and
    `ferrum_upstream_unhealthy_targets` — an open breaker returns 503 without
    contacting the upstream.
@@ -234,8 +235,10 @@ listener.
 
 1. `GET /metrics` — break the failures down by `reason`. `error` is the
    catch-all; other reasons are more specific and more actionable.
-2. `ferrum_tls_cert_expiry_seconds` for `surface="frontend_tls"` (`dtls` for
-   a DTLS listener) — an expired or not-yet-valid leaf fails every handshake.
+2. `ferrum_tls_cert_expiry_seconds` for `surface="frontend_tls"` — an expired
+   or not-yet-valid leaf fails every handshake. The failure counter also
+   covers the admin HTTPS and CP gRPC listeners, so check `admin_tls` and
+   `cp_grpc_tls` too; HTTP/3 (QUIC) and DTLS handshakes are not counted.
 3. `ferrum_tls_cert_rotations_total` by `outcome` — a failed rotation can leave
    a listener serving a stale or broken chain.
 4. `ferrum_tls_source_fetch_failures_total` — the certificate source (file,
@@ -382,14 +385,18 @@ to `1` and admin writes are accepted again — the poll loop recovers on its own
 and needs no gateway restart. For `validation_rejected`, find and repair the
 offending resource through the admin API (writes remain enabled precisely for
 this). The repair is applied by the next incremental poll, but `config_rejected`
-and the `degraded` `/health` status stay set: they clear only after an accepted
-**full** reload with nothing quarantined, and an incremental poll never clears
-them. SQL and replica-set MongoDB pollers fall back to a full reload only after
-a poll failure, a cursor older than the retained change history, or repeated
-identical rejected deltas (`FERRUM_DB_REJECTED_DELTA_FULL_RELOAD_THRESHOLD`); a
-standalone MongoDB poller reloads in full every time and clears the flag on its
-next poll. So on SQL and replica-set MongoDB, once the repair is confirmed and the database is
-reachable, a rolling restart is the way to clear the flag. For `migration_gate`, apply the pending migrations (`ferrum-edge run
+and the `degraded` `/health` status clear only after an accepted **full**
+reload with nothing quarantined; an incremental poll never clears them. In
+`cp` mode the poll loop schedules that full reload itself while the flag is
+set, so it clears after the repair without a restart. In `database` mode, SQL
+and replica-set MongoDB pollers reload in full only after a poll failure, a
+cursor older than the retained change history, repeated identical rejected
+deltas (`FERRUM_DB_REJECTED_DELTA_FULL_RELOAD_THRESHOLD`), or a change to a
+consumer with `hmac_auth` or `jwt` credentials; a standalone MongoDB poller
+reloads in full every time and clears the flag on its next poll. So in
+`database` mode on SQL or replica-set MongoDB, once the repair is confirmed
+and the database is reachable, a rolling restart is the way to clear the flag.
+For `migration_gate`, apply the pending migrations (`ferrum-edge run
 --mode migrate` with `FERRUM_MIGRATE_ACTION=up`, or
 `FERRUM_AUTO_APPLY_PLUGIN_MIGRATIONS` for custom plugin schema).
 
