@@ -2573,6 +2573,17 @@ pub(crate) fn check_cert_expiry_from_pem_bytes(
     warning_days: u64,
 ) -> Result<(), anyhow::Error> {
     let der_certs = parse_pem_certificate_bundle(pem_data, label, display_path)?;
+    check_cert_chain_expiry(&der_certs, label, display_path, warning_days)
+}
+
+/// [`check_cert_expiry_from_pem_bytes`] for a chain that is already parsed to
+/// DER — for example one this process accepted earlier and still holds.
+pub(crate) fn check_cert_chain_expiry(
+    der_certs: &[CertificateDer<'_>],
+    label: &str,
+    display_path: &str,
+    warning_days: u64,
+) -> Result<(), anyhow::Error> {
     let label = material_diagnostic_label(label);
 
     for (i, der) in der_certs.iter().enumerate() {

@@ -1432,6 +1432,68 @@ This prevents a scenario where a CP pushes config containing fields or structure
 
 You can verify versions via the authenticated `GET /admin/metrics` endpoint on any node — the `gateway.ferrum_version` field reports the running binary version.
 
+### Gateway API Listener Certificates Fail Per Listener
+
+A data plane serving Kubernetes Gateway API HTTPS or TLS-terminate listeners
+no longer refuses a whole configuration snapshot because one listener's
+certificate cannot be loaded. Previously, one unreadable, unparseable,
+mismatched or expired listener certificate rejected the snapshot and the data
+plane kept serving its previous configuration for every listener; while that
+lasted it applied no configuration change at all. Now only that listener is
+withdrawn: its declared hostname refuses TLS handshakes (and, if it was the
+fallback listener, handshakes without a matching SNI name are refused), while
+every other listener and the rest of the snapshot apply. A warning names the
+withdrawn listener.
+
+What to check before upgrading:
+
+- **Data plane Secret access.** Each data plane reads listener Secrets with its
+  own ServiceAccount, with `get` requests only. A data plane that cannot read a
+  Secret now withdraws that listener instead of freezing; grant `get` on the
+  referenced Secrets (see
+  [frontend_tls.md → Data plane Secret access](frontend_tls.md)). `list` and
+  `watch` are not needed for listener certificates.
+- **Expired certificates take their hostname offline.** An expired listener
+  certificate is withdrawn at the next snapshot rather than leaving the
+  previous configuration serving it. Rotate certificates before they expire.
+- **Transient read failures.** When a Secret re-read fails and the listener's
+  digest-pinned reference is unchanged, the certificate the data plane already
+  accepted keeps serving. A listener withdrawn because its certificate could
+  not be read (including one that was never accepted, such as on a new pod, or
+  one whose reference just changed with a certificate renewal) is retried in
+  the background: first after about 2 seconds, then backing off to once a
+  minute, until the read succeeds, and every configuration snapshot also tries it
+  again. A certificate that is not valid yet is retried the same way. Material that was
+  read but is invalid, expired or does not pair is not retried; it changes
+  only with a new snapshot. Retries run while the data plane is connected to a
+  control plane. A background retry never
+  withdraws a serving listener over a failed read.
+- **Readiness.** A data plane becomes Ready once it applies a snapshot, even
+  while a listener is withdrawn: one listener's unreadable Secret no longer
+  keeps a pod out of service. Until a retry succeeds, that listener's handshakes
+  are refused on a Ready pod. Watch data plane warnings for withdrawn listeners.
+- **Removing Secret access does not stop a served certificate.** Revoking the
+  data plane's RBAC on a Secret makes its reads fail, and a failed re-read of an
+  unchanged reference keeps the certificate already accepted. That certificate
+  is served until it expires or the control plane changes the reference (for
+  example by deleting the listener, its Secret or its ReferenceGrant). To stop
+  serving a certificate, change the Gateway configuration, not the RBAC.
+- **No fallback to operator certificates.** A snapshot that carries Gateway
+  certificates replaces any operator `FERRUM_FRONTEND_TLS_*` material. If every
+  Gateway certificate in it is withdrawn, its handshakes are refused; the
+  operator material is served again only when the control plane removes the
+  last Gateway certificate.
+- **Stapled OCSP.** With `FERRUM_FRONTEND_TLS_OCSP_RESPONSE_SOURCE` configured,
+  the staple is attached when exactly one Gateway certificate actually loads,
+  and bound to that certificate. If it cannot be read or does not belong to
+  that certificate, the certificate is served without a staple and a warning
+  is logged; this now also applies when the snapshot holds only one Gateway
+  certificate, which used to refuse the snapshot. If it is authenticated for
+  that certificate and reports it revoked, that listener is withdrawn.
+- **Status.** Gateway and listener status are written by the control plane and
+  still report `Programmed=True` for a listener a data plane withdrew; watch
+  data plane warnings for withdrawn listeners.
+
 ### Upgrade Order
 
 Always upgrade in this order: **CP first, then DPs.** The CP owns the

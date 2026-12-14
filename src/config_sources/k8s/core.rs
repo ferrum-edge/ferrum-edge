@@ -1137,11 +1137,11 @@ fn secret_tls_material_digest_for_object(secret: &K8sObject) -> Option<String> {
     let data = secret.spec.get("data").and_then(Value::as_object)?;
     let cert = data.get("tls.crt").and_then(Value::as_str)?;
     let key = data.get("tls.key").and_then(Value::as_str)?;
-    let mut digest = Sha256::new();
-    digest.update(cert.as_bytes());
-    digest.update([0]);
-    digest.update(key.as_bytes());
-    Some(hex::encode(digest.finalize()))
+    // One definition shared with the data plane, which checks the material it
+    // reads against this digest before it may retain it.
+    Some(crate::tls::multi_cert::tls_secret_material_digest(
+        cert, key,
+    ))
 }
 
 fn secret_ca_bundle_digest_for_object(secret: &K8sObject) -> Option<String> {

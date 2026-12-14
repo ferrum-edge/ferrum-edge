@@ -43,6 +43,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The message now starts with the calling plugin's name
   (`ai_semantic_cache: \`redis_url\` is required when \`sync_mode=redis\``).
 
+- **Security: a Gateway API listener whose certificate cannot be loaded no
+  longer freezes the data plane.** A data plane used to refuse a whole configuration
+  snapshot when any one HTTPS or TLS-terminate listener certificate could not
+  be read (for example a Secret its ServiceAccount may not read), parsed,
+  paired or was expired, and then applied no configuration change for any
+  listener, HTTP routes included. Behaviour change: such a certificate now
+  withdraws only its own listener and the rest of the snapshot applies. A
+  withdrawn listener's declared hostname refuses TLS handshakes and is never
+  answered with another listener's certificate. A failed Secret re-read for
+  an unchanged, digest-pinned reference keeps serving the certificate already
+  accepted for that listener when the material it was read from matched that
+  digest (an expired one is withdrawn), and failed reads in one snapshot share
+  a bounded time budget. A listener withdrawn because its certificate could
+  not be read is retried in the background (from 2 seconds, backing off to
+  once a minute) until it serves, so a pod that starts while the Kubernetes
+  API is briefly unreachable recovers on its own. The pod is Ready while a
+  listener is withdrawn. Material that was read but is invalid or expired is
+  not retried; only a new snapshot changes it. A configured stapled OCSP
+  response is attached when exactly one Gateway certificate actually loads; a
+  staple that cannot be read or does not belong to that certificate leaves it
+  served without a staple (it no longer refuses the snapshot), and a response
+  reporting that certificate revoked withdraws its listener. Removing a data
+  plane's access to a Secret does not stop a certificate it already accepted:
+  that certificate is served until it expires or the control plane changes
+  the reference. A snapshot whose every Gateway certificate is withdrawn
+  refuses those handshakes and does not fall back to `FERRUM_FRONTEND_TLS_*`
+  material. The data plane needs only `get` on the Secrets its listeners
+  reference. See the upgrade guide (Gateway API Listener Certificates Fail Per
+  Listener).
+
 - **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
 
 - **`ai_federation` / `ai_stream_router` diagnostics name the rule that failed
