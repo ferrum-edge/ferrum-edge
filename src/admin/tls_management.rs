@@ -962,31 +962,30 @@ pub(super) async fn handle_finalize_acme_order(
         // only when this order re-issues it (the order `/renew` creates, issue
         // #7689) or the caller sent `allow_overwrite`. Anything else is refused
         // here, before CA I/O, so a finalize that cannot publish never makes
-        // the CA issue (and count) a certificate. The one exception is a
-        // record this same CA order already produced: that finalize completed
-        // meanwhile and is answered as the success it was, after CA I/O below.
-        let reissues_existing_certificate = match certificate_store.get_certificate(&certificate_id)
-        {
-            Ok(existing) => {
-                let reissue = crate::tls::acme::order_reissues_certificate(
-                    &order,
-                    request.certificate_id.as_deref(),
-                    &existing,
-                );
-                let produced_by_this_order = order
-                    .order_url
-                    .as_deref()
-                    .is_some_and(|url| existing.order_url.as_deref() == Some(url));
-                if !request.allow_overwrite && !reissue && !produced_by_this_order {
-                    return Ok(acme_error_response(AcmeError::AlreadyExists(
-                        certificate_id,
-                    )));
-                }
-                reissue
-            }
-            Err(AcmeError::NotFound(_)) => false,
+        // the CA issue (and count) a certificate. A record this same CA order
+        // already published is answered as that success after CA I/O below.
+        let requested_certificate_id =
+            optional_resource_id(request.certificate_id.as_deref(), "certificate_id")
+                .ok()
+                .flatten();
+        let existing_certificate = match certificate_store.get_certificate(&certificate_id) {
+            Ok(existing) => Some(existing),
+            Err(AcmeError::NotFound(_)) => None,
             Err(error) => return Ok(acme_error_response(error)),
         };
+        let certificate_write = crate::tls::acme::acme_finalize_certificate_write(
+            &order,
+            requested_certificate_id.as_deref(),
+            request.allow_overwrite,
+            existing_certificate.as_ref(),
+        );
+        if certificate_write == crate::tls::acme::AcmeFinalizeCertificateWrite::Conflict {
+            return Ok(acme_error_response(AcmeError::AlreadyExists(
+                certificate_id,
+            )));
+        }
+        let reissues_existing_certificate =
+            certificate_write == crate::tls::acme::AcmeFinalizeCertificateWrite::Reissue;
         // Only consult the shared account store when the order does not already
         // carry credentials, and treat a store failure as a store failure: an
         // unreachable account store must not be reported as "this order has no
@@ -1130,7 +1129,7 @@ pub(super) async fn handle_finalize_acme_order(
         // Re-check the re-issue under the store's write lock: the record read
         // above may have been replaced or deleted during CA I/O.
         let implicit_reissue_check = (reissues_existing_certificate && !allow_overwrite)
-            .then(|| (order.clone(), request.certificate_id.clone()));
+            .then(|| (order.clone(), requested_certificate_id.clone()));
         let settlement_state = state.clone();
         let settlement_actor = actor.clone();
         let settlement = crate::admin::audit::spawn_with_request_slot(async move {
@@ -1144,22 +1143,20 @@ pub(super) async fn handle_finalize_acme_order(
                     match implicit_reissue_check {
                         Some((reissue_order, requested_certificate_id)) => certificate_store
                             .upsert_certificate_if(certificate, true, move |existing| {
-                                existing.is_none_or(|existing| {
-                                    // A record this same CA order already
-                                    // published (a renewal completed it during
-                                    // CA I/O) is left as it is and answered by
-                                    // the `AlreadyExists` path below.
-                                    let produced_by_this_order =
-                                        reissue_order.order_url.as_deref().is_some_and(|url| {
-                                            existing.order_url.as_deref() == Some(url)
-                                        });
-                                    !produced_by_this_order
-                                        && crate::tls::acme::order_reissues_certificate(
-                                            &reissue_order,
-                                            requested_certificate_id.as_deref(),
-                                            existing,
-                                        )
-                                })
+                                // Only a free id or a record this order still
+                                // re-issues; a record this same CA order
+                                // already published is left as it is and
+                                // answered by the `AlreadyExists` path below.
+                                matches!(
+                                    crate::tls::acme::acme_finalize_certificate_write(
+                                        &reissue_order,
+                                        requested_certificate_id.as_deref(),
+                                        false,
+                                        existing,
+                                    ),
+                                    crate::tls::acme::AcmeFinalizeCertificateWrite::Create
+                                        | crate::tls::acme::AcmeFinalizeCertificateWrite::Reissue
+                                )
                             })
                             .map_err(|error| match error {
                                 // The record is no longer one this order

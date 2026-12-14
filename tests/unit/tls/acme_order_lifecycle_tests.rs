@@ -13,10 +13,10 @@
 
 use ferrum_edge::tls::acme::{
     AcmeAccountStore, AcmeCertificateRecord, AcmeCertificateStore, AcmeError,
-    AcmeHttp01ChallengeRecord, AcmeIssuedCertificateInput, AcmeOrderFinalization, AcmeOrderInput,
-    AcmeOrderRecord, AcmeOrderStatus, AcmeOrderStore, completed_finalize,
-    order_produced_certificate, order_reissues_certificate, order_replacement_refusal,
-    renewal_account_credentials,
+    AcmeFinalizeCertificateWrite, AcmeHttp01ChallengeRecord, AcmeIssuedCertificateInput,
+    AcmeOrderFinalization, AcmeOrderInput, AcmeOrderRecord, AcmeOrderStatus, AcmeOrderStore,
+    acme_finalize_certificate_write, completed_finalize, order_produced_certificate,
+    order_reissues_certificate, order_replacement_refusal, renewal_account_credentials,
 };
 
 const DIRECTORY_URL: &str = "https://acme.example/directory";
@@ -1195,4 +1195,79 @@ fn a_renewal_finalize_replaces_the_existing_certificate_record() {
         }),
         Err(AcmeError::CertificatePreconditionFailed(_))
     ));
+}
+
+/// The finalize handler's whole write decision (issue #7689), taken before CA
+/// I/O and again under the store lock: a renewal order may replace its own
+/// record without `allow_overwrite`; anything else that is stored needs it,
+/// except a record this same CA order (same URL, directory and domains)
+/// already published.
+#[test]
+fn finalize_certificate_write_decision_covers_renewals_and_conflicts() {
+    use AcmeFinalizeCertificateWrite::{
+        Conflict, Create, Overwrite, PublishedByThisOrder, Reissue,
+    };
+    let renewal = order(
+        "renew-0001",
+        Some(CERTIFICATE_ID),
+        AcmeOrderStatus::Processing,
+    );
+    let original = issued_certificate(CERTIFICATE_ID, Some("https://acme.example/order/original"));
+
+    assert_eq!(
+        acme_finalize_certificate_write(&renewal, None, false, None),
+        Create
+    );
+    assert_eq!(
+        acme_finalize_certificate_write(&renewal, None, false, Some(&original)),
+        Reissue,
+        "the /renew order replaces its own record without allow_overwrite"
+    );
+    assert_eq!(
+        acme_finalize_certificate_write(&renewal, Some(CERTIFICATE_ID), false, Some(&original)),
+        Reissue
+    );
+    assert_eq!(
+        acme_finalize_certificate_write(&renewal, None, true, Some(&original)),
+        Overwrite
+    );
+
+    // A record this same CA order already published is left as it is.
+    let published = issued_certificate(CERTIFICATE_ID, renewal.order_url.as_deref());
+    assert_eq!(
+        acme_finalize_certificate_write(&renewal, None, false, Some(&published)),
+        PublishedByThisOrder
+    );
+    // The same order URL on a record for other domains is not that.
+    let mut imported = published.clone();
+    imported.domains = vec!["other.example".to_string()];
+    let unbound = order("free-order", None, AcmeOrderStatus::Ready);
+    let mut imported_for_unbound = issued_certificate("free-order", unbound.order_url.as_deref());
+    imported_for_unbound.domains = vec!["other.example".to_string()];
+    assert_eq!(
+        acme_finalize_certificate_write(&unbound, None, false, Some(&imported_for_unbound)),
+        Conflict
+    );
+
+    // Unrelated records still conflict without allow_overwrite.
+    let other = issued_certificate("other-cert", None);
+    assert_eq!(
+        acme_finalize_certificate_write(&renewal, Some("other-cert"), false, Some(&other)),
+        Conflict
+    );
+    assert_eq!(
+        acme_finalize_certificate_write(&unbound, None, false, Some(&original)),
+        Conflict
+    );
+    let mut elsewhere = original.clone();
+    elsewhere.directory_url = "https://other-ca.example/directory".to_string();
+    assert_eq!(
+        acme_finalize_certificate_write(&renewal, None, false, Some(&elsewhere)),
+        Conflict
+    );
+    assert_eq!(
+        acme_finalize_certificate_write(&renewal, None, false, Some(&imported)),
+        Conflict,
+        "same CA order URL but another domain set is neither published-by-this-order nor a re-issue"
+    );
 }
