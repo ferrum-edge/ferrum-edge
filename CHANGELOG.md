@@ -17,6 +17,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Backend DTLS (`backend_scheme: dtls`) and the `udp_logging` DTLS sink now
+  reach pion/dtls and wolfSSL servers (#7646).** The vendored `dimpl` client
+  offered DTLS-SRTP (`use_srtp`) in every ClientHello, which pion/dtls servers
+  without SRTP profiles reject (`insufficient_security`) and wolfSSL 5.7.2 with
+  library defaults does not complete (the gateway timed out). After a
+  HelloVerifyRequest or HelloRetryRequest its auto-sense client also re-sent a
+  different ClientHello (a narrower cipher-suite list), which pion/dtls v3.1.16
+  and v4 reject with `illegal_parameter` even when SRTP is configured. New vendored dimpl patch
+  002 adds `ConfigBuilder::offer_srtp`, which Ferrum's DTLS clients turn off, and
+  patch 001 now backports upstream
+  [algesten/dimpl#184](https://github.com/algesten/dimpl/pull/184) and
+  [#163](https://github.com/algesten/dimpl/pull/163) so a cookie retry re-sends
+  the original offer. Frontend DTLS listeners are unchanged.
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example

@@ -25,7 +25,7 @@ Full policy: `docs/dependency-policy.md`. These are the load-bearing rules.
 - Ferrum carries vendored upstream crates under `vendor/**`, wired via
   `[patch.crates-io]` in `Cargo.toml`: `sqlx-core 0.9.1`, `reqwest 0.13.4`,
   `h3 0.0.8`, `h3-quinn 0.0.10`, `tungstenite 0.29.0`,
-  `tokio-tungstenite 0.29.0`, `dimpl 0.6.1`, `hyper-util 0.1.21`
+  `tokio-tungstenite 0.29.0`, `dimpl 0.6.1` (patches 001–002), `hyper-util 0.1.21`
   (patches 001–002), `hyper 1.10.0` (patches 001–011), and `h2 0.4.20` (coalescing,
   assigned-send-capacity, and reset-origin patches).
 - Each patch has a retirement plan under `docs/upstream-*-patches/` and a row in
@@ -270,3 +270,13 @@ sections:
   `tests/functional/functional_destination_active_requests_h3_test.rs`. Without
   the watch, destination `http2MaxRequests` stays held until a slow backend
   answers after a client cancels one multiplexed stream.
+- dimpl ClientHello offer (issue #7646): the vendored `--test auto client_retry`
+  (backported upstream #184: a HelloVerifyRequest/HelloRetryRequest retry keeps
+  the first hello's offer) and `--test auto srtp_offer` (patch 002:
+  `offer_srtp(false)` omits `use_srtp`), run by the `test-vendor-patches` job,
+  plus `test_backend_dtls_client_hello_omits_use_srtp_and_keeps_offer_after_hello_verify_request`
+  (`tests/integration/dtls_integration_tests.rs`) and
+  `test_udp_logging_dtls_client_hello_does_not_offer_use_srtp`
+  (`tests/unit/plugins/udp_logging_tests.rs`). pion/dtls and wolfSSL servers
+  without SRTP profiles reject a `use_srtp` offer, and pion v3.1.16+/v4
+  rejects a cookie retry whose cipher suites changed.

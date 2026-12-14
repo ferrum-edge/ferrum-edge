@@ -1166,6 +1166,17 @@ fn policy_config_builder(
     }
 }
 
+/// Configure a dimpl builder for a gateway DTLS *client* (backend origination
+/// and `udp_logging`).
+///
+/// These clients relay datagrams and never export SRTP keying material, so
+/// they do not offer `use_srtp` (RFC 5764): non-WebRTC DTLS servers without
+/// SRTP profiles reject such a ClientHello (pion/dtls, wolfSSL defaults),
+/// issue #7646. dimpl's default stays the WebRTC behavior of offering it.
+pub fn dtls_client_config_builder(builder: dimpl::ConfigBuilder) -> dimpl::ConfigBuilder {
+    builder.offer_srtp(false)
+}
+
 /// Build a DTLS client config for backend connections (gateway → backend).
 ///
 /// Maps the proxy's `backend_tls_*` fields to dimpl `Config`:
@@ -1224,10 +1235,10 @@ pub fn build_backend_dtls_config(
     // `Config::default()` here would originate DTLS 1.2 with dimpl's full
     // default suite list under `FERRUM_TLS_MIN_VERSION=1.3`.
     let config = Arc::new(
-        policy_config_builder(
+        dtls_client_config_builder(policy_config_builder(
             tls_policy,
             &format!("backend DTLS client for proxy '{}'", proxy.id),
-        )?
+        )?)
         .build()
         .map_err(|e| anyhow::anyhow!("Failed to build backend DTLS config: {}", e))?,
     );
