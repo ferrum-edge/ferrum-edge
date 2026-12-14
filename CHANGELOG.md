@@ -62,8 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ferrum-edge run` logs the same message after `Configuration error:` and
   exits with status 1 before binding any listener. Before upgrading, remove
   the variable or set it to `false` (on the published images it never renewed
-  anything), or move to a build with `--features acme,cloud-secrets` if
-  Ferrum must renew the certificates. See
+  anything) and keep renewing `acme://` certificates out of band. A build
+  with `--features acme,cloud-secrets` starts with the flag on, but it renews
+  only certificates whose ACME account credentials Ferrum has stored, so keep
+  the external renewal until it has renewed each one. See
   [the upgrade guide](docs/upgrade_guide.md#acme-auto-renew-is-refused-on-a-build-without-the-acme-feature-7705).
 
 - **`ai_federation` / `ai_stream_router` diagnostics name the rule that failed

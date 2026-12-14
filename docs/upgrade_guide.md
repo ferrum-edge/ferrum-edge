@@ -73,10 +73,16 @@ above.
 **How to fix:** on a published image, remove `FERRUM_ACME_AUTO_RENEW_ENABLED`
 or set it to `false`. Nothing changes at runtime, because those images never
 renewed anything with it; keep renewing `acme://` certificates out of band and
-re-import them. To have Ferrum renew them, deploy a build with the feature
-instead (`docker build --build-arg FEATURES=acme,cloud-secrets .` or
+re-import them. A build with the feature
+(`docker build --build-arg FEATURES=acme,cloud-secrets .` or
 `cargo build --release --features acme,cloud-secrets`; see
-[configuration.md](configuration.md#tls-material-sources)).
+[configuration.md](configuration.md#tls-material-sources)) accepts the flag and
+runs the scheduler, but the scheduler renews only certificates that carry an
+ACME account whose credentials Ferrum has stored (in `acme-accounts.json` or on
+a previous order for that certificate) and skips the rest, for example
+certificates imported without their account. Keep the external renewal in
+place until the acme build has renewed each certificate (see
+[admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
 
 ## Upgrading to 1.1.1
 
