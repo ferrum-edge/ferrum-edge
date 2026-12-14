@@ -33,6 +33,56 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Upgrading to the next release (unreleased)
+
+These changes are on `main` and ship in the next 1.x release. Some refuse a
+configuration that 1.1.1 accepted; check each section before upgrading.
+
+### Invalid TLS store limits and instance ids stop startup (#7710)
+
+**Who is affected:** a deployment in any mode that sets one of these keys (in
+the environment, a chart value or `ferrum.conf`) to a value the documentation
+already called invalid. Up to 1.1.1 these keys were read only when the managed
+TLS store, the ACME store or a renewal lease was first used, so the bad value
+passed `ferrum-edge validate` and startup and failed later (ACME and
+managed-store requests failed, and renewal scans warned every interval and
+never renewed). They are now checked with the other settings, so the process
+**refuses to start**, even if it never uses those stores:
+
+| Key | Now refused |
+|-----|-------------|
+| `FERRUM_TLS_STORE_MAX_DOCUMENT_BYTES` | not a whole number (including empty or negative); below `1024` (including `0`) |
+| `FERRUM_TLS_MANAGED_MAX_RECORDS` | not a whole number (including empty or negative); `0` |
+| `FERRUM_TLS_ACME_MAX_CERTIFICATES` | not a whole number (including empty or negative); `0` |
+| `FERRUM_TLS_ACME_MAX_ACCOUNTS` | not a whole number (including empty or negative); `0` |
+| `FERRUM_TLS_ACME_TERMINAL_ORDER_HISTORY` | not a whole number (including empty or negative); `0` stays valid |
+| `FERRUM_TLS_STORE_INSTANCE_ID` | set but empty; longer than 128 characters; any character other than ASCII letters, digits, `-`, `_`, `.`, `:` |
+
+Values above a key's hard maximum still clamp down, and an unset key keeps its
+default. `ferrum-edge validate` exits non-zero with `Validation error: Settings
+validation failed:` followed by the reason, and `ferrum-edge run` logs the
+reason after `Configuration error:` and exits with status `1` before binding
+any listener. The reason names the key and never the value, for example:
+
+```text
+Validation error: Settings validation failed: FERRUM_TLS_MANAGED_MAX_RECORDS must be at least 1; 0 is not unlimited
+Validation error: Settings validation failed: FERRUM_TLS_ACME_MAX_ACCOUNTS must be a whole number; the configured value is not
+Validation error: Settings validation failed: FERRUM_TLS_STORE_INSTANCE_ID is invalid: must not be empty
+```
+
+**How to check before upgrading:** run the new binary's `ferrum-edge validate`
+with the production settings (same environment and `-s`/`FERRUM_CONF_PATH`
+file), or list where the keys are set and compare each value with the table:
+
+```bash
+env | grep -E 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERTIFICATES|ACME_MAX_ACCOUNTS|ACME_TERMINAL_ORDER_HISTORY|STORE_INSTANCE_ID)='
+grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERTIFICATES|ACME_MAX_ACCOUNTS|ACME_TERMINAL_ORDER_HISTORY|STORE_INSTANCE_ID)' /path/to/ferrum.conf
+```
+
+**How to fix:** remove the key to use its default, or set a valid value (see
+the rows in [configuration.md](configuration.md)). A set-but-empty variable
+counts as set: unset it rather than exporting it empty.
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database

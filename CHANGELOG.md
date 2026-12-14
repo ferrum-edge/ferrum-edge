@@ -81,6 +81,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   egress screen and gateway CRLs; the shared outbound client is unchanged. When the file is
   absent the previous trust store is used. Poll failures now log the transport
   cause chain without the request URL.
+
+- **Breaking: invalid TLS store limits and an invalid
+  `FERRUM_TLS_STORE_INSTANCE_ID` now stop `validate` and startup (#7710).**
+  `FERRUM_TLS_STORE_MAX_DOCUMENT_BYTES`, `FERRUM_TLS_MANAGED_MAX_RECORDS`,
+  `FERRUM_TLS_ACME_MAX_CERTIFICATES`, `FERRUM_TLS_ACME_MAX_ACCOUNTS`,
+  `FERRUM_TLS_ACME_TERMINAL_ORDER_HISTORY` and `FERRUM_TLS_STORE_INSTANCE_ID`
+  were read only when the managed TLS store, the ACME store or a renewal
+  lease was first used, so `ferrum-edge validate` printed `Validation
+  passed.`, the gateway started healthy, and the bad value surfaced later as
+  failing ACME/managed-store requests and renewal scans that warned every
+  interval and never renewed. **A deployment in any mode that sets one of
+  these keys, in the environment or in `ferrum.conf`, to a value the docs
+  already called invalid no longer starts after this upgrade**, even if it
+  never uses the managed TLS or ACME stores: a non-number, a negative number
+  or a set-but-empty value for any of the five limits; `0` (or, for
+  `FERRUM_TLS_STORE_MAX_DOCUMENT_BYTES`, anything below `1024`) for the four
+  limits other than `FERRUM_TLS_ACME_TERMINAL_ORDER_HISTORY` (where `0`
+  stays valid); and an instance id that is empty, longer than 128
+  characters, or contains characters other than ASCII letters, digits, `-`,
+  `_`, `.` and `:`. `ferrum-edge validate` fails with `Validation error:
+  Settings validation failed:` followed by the reason, and `ferrum-edge run`
+  logs the reason after `Configuration error:` and exits with status 1, for
+  example `FERRUM_TLS_MANAGED_MAX_RECORDS must be at least 1; 0 is not
+  unlimited`, `FERRUM_TLS_ACME_MAX_ACCOUNTS must be a whole number; the
+  configured value is not`, or `FERRUM_TLS_STORE_INSTANCE_ID is invalid: must
+  not be empty`. The configured value is never echoed. Values above a hard
+  maximum still clamp down. Before upgrading, run the new binary's
+  `ferrum-edge validate` against the production settings, and remove or
+  correct any value it names. See
+  [the upgrade guide](docs/upgrade_guide.md#invalid-tls-store-limits-and-instance-ids-stop-startup-7710).
+
 - **Every rate-limit plugin counts local-fallback decisions (#7663).**
   `ferrum_rate_limit_local_fallback_decisions_total` only counted
   `rate_limiting` decisions. `udp_rate_limiting`, `ws_rate_limiting`, the
