@@ -332,16 +332,19 @@ lifetime is under 24 hours, or when the issuer has stopped publishing.
 **Symptom.** `ferrum_database_config_source_connected == 0` for 5 minutes in
 `database` or `cp` mode. The configuration source is unreachable or unusable.
 
-**Detection latency.** A database that refuses connections flips the gauge on
-the next poll. In `database` mode, a database that stops answering without
-refusing (network partition, security-group drop, frozen host) holds the poll
-tick until the client-side pool timeouts expire, and the gauge flips only after both the
-primary reload and the failover reconnect have timed out. With the default
+**Detection latency.** The gauge flips only when a poll tick fails, and a
+tick can only fail as fast as its database calls do. In `database` mode on a
+SQL backend, when the database stops answering (network partition,
+security-group drop, frozen host) each call waits for the client-side pool
+timeouts, and the gauge flips only after both the primary reload and the
+failover reconnect have timed out. The SQL pool also retries a refused
+connection until its acquire timeout. Measured on PostgreSQL with
 `FERRUM_DB_POOL_ACQUIRE_TIMEOUT_SECONDS=30` and
-`FERRUM_DB_POOL_CONNECT_TIMEOUT_SECONDS=10` that takes about 100 seconds (about
-25 seconds with an acquire timeout of 5), so the 5-minute alert fires about
-6.5 minutes into such an outage. Lower the pool acquire timeout to detect it
-sooner.
+`FERRUM_DB_POOL_CONNECT_TIMEOUT_SECONDS=10` (the defaults) and a frozen
+database, that took about 100 seconds, so the 5-minute alert fired about 6.5
+minutes into the outage. With an acquire timeout of 5 it took about 25 seconds.
+Each additional unreachable `FERRUM_DB_FAILOVER_URLS` entry adds its own connect
+attempt. Lower the pool acquire timeout to detect such outages sooner.
 
 This alert is **critical** because it is silent from the client's point of
 view: the gateway keeps serving the last known-good configuration, so traffic
@@ -407,10 +410,9 @@ or the series is absent.
 **This alert detects poll-task death, not a database outage.** The freshness
 gauge advances on every *normally completed* poll tick — success, empty result,
 validation rejection, **and handled error** — so an unreachable database still
-advances it. A database that refuses connections advances it every poll
-interval; one that stops answering without refusing advances it once per tick,
-and each tick then waits out the client-side pool timeouts (about 100 seconds
-with the defaults; see
+advances it. It advances once per tick, though, not once per poll interval: on
+a SQL backend that stops answering, each tick waits out the client-side pool
+timeouts (about 100 seconds with the defaults; see
 [FerrumGatewayDatabaseUnavailable](#ferrumgatewaydatabaseunavailable)). Keep
 `metrics.alerts.databasePollStaleSeconds` well above that. Use
 [FerrumGatewayDatabaseUnavailable](#ferrumgatewaydatabaseunavailable) for
