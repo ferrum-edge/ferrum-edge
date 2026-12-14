@@ -333,9 +333,9 @@ lifetime is under 24 hours, or when the issuer has stopped publishing.
 `database` or `cp` mode. The configuration source is unreachable or unusable.
 
 **Detection latency.** In a `database`-mode connectivity outage on a SQL
-backend, the gauge flips when a poll tick has failed its primary reload and
-every failover reconnect, so it can flip no sooner than those database calls
-fail. When the database stops answering (network partition, security-group
+backend, the gauge flips when a poll tick's recovery fails: the primary reload
+fails, and then the failover reconnect or the reload after it fails too. It can
+flip no sooner than those database calls fail. When the database stops answering (network partition, security-group
 drop, frozen host), each new connection acquisition waits for the client-side
 pool timeouts. The SQL pool also retries a refused connection until its acquire
 timeout. Measured on PostgreSQL with a frozen database and the defaults
@@ -413,8 +413,9 @@ or the series is absent.
 gauge advances on every *normally completed* poll tick — success, empty result,
 validation rejection, **and handled error** — so an unreachable database still
 advances it. It advances once per tick, though, not once per poll interval: on
-a SQL backend that stops answering, each tick waits at least for the
-client-side pool timeouts (about 100 seconds with the defaults; see
+a SQL backend that stops answering, each tick waits on the client-side pool
+timeouts (about 100 seconds measured on the incremental-poll path with the
+defaults; the exact duration depends on the reload path; see
 [FerrumGatewayDatabaseUnavailable](#ferrumgatewaydatabaseunavailable)). Keep
 `metrics.alerts.databasePollStaleSeconds` well above that. Use
 [FerrumGatewayDatabaseUnavailable](#ferrumgatewaydatabaseunavailable) for
