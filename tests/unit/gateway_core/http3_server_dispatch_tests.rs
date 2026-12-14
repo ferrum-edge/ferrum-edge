@@ -6399,3 +6399,84 @@ fn h3_post_rewrite_rejections_log_the_original_request_path() {
         );
     }
 }
+
+/// Issues #7743 and #7857: the gateway's own HTTP/3 dispatch-failure terminals
+/// run the reject-path `after_proxy` decorators for every client flavor, before
+/// the authoritative `X-Gateway-Error` token is written, as HTTP/1.1 and
+/// HTTP/2 do. Functional coverage lives in
+/// `functional_h3_drain_refusal_hooks_test.rs`.
+#[test]
+fn h3_gateway_dispatch_failure_terminals_run_reject_path_decorators() {
+    let cross = include_str!("../../../src/http3/cross_protocol.rs");
+    let server = include_str!("../../../src/http3/server.rs");
+
+    // Plain bridge terminal: no gRPC-Web-only gate on the decorators.
+    let terminal = cross
+        .split("async fn write_plain_gateway_error_terminal<S>(")
+        .nth(1)
+        .expect("plain bridge gateway terminal")
+        .split("\n}\n")
+        .next()
+        .expect("bounded plain bridge gateway terminal");
+    let gate = terminal
+        .find("if !plugins.is_empty() {")
+        .expect("the decorators run whenever the route has plugins");
+    let hooks = terminal
+        .find("apply_after_proxy_hooks_to_gateway_error_terminal(")
+        .expect("the terminal runs the reject-path decorators");
+    let token = terminal
+        .find("apply_authoritative_gateway_error_header_for_response(")
+        .expect("the terminal writes the token");
+    assert!(gate < hooks && hooks < token);
+    assert!(
+        !terminal[..hooks].contains("client_uses_grpc_web(ctx)"),
+        "plain HTTP/3 clients must not be excluded from the decorators (#7743)"
+    );
+
+    // Plain bridge response-head timeout: written through the decorated
+    // terminal, never the plugin-free writer.
+    let timeout = cross
+        .split("async fn write_plain_backend_timeout_terminal<S>(")
+        .nth(1)
+        .expect("plain bridge backend timeout terminal")
+        .split("\n}\n")
+        .next()
+        .expect("bounded backend timeout terminal");
+    assert!(timeout.contains("write_plain_gateway_error_terminal("));
+    assert!(timeout.contains("args.plugins"));
+    assert!(!timeout.contains("write_plain_gateway_error("));
+
+    // Native HTTP/3 backend failure writer: decorators, then the token.
+    let native = server
+        .split("async fn send_h3_backend_failure_response(")
+        .nth(1)
+        .expect("native H3 backend failure writer")
+        .split("\n}\n")
+        .next()
+        .expect("bounded native H3 backend failure writer");
+    assert!(native.contains("plugins: &[Arc<dyn Plugin>],"));
+    let hooks = native
+        .find("apply_after_proxy_hooks_to_gateway_error_terminal(")
+        .expect("the native writer runs the reject-path decorators (#7857)");
+    let strip = native
+        .find("strip_gateway_owned_diagnostic_response_headers(")
+        .expect("decorator-authored gateway headers are stripped");
+    let token = native
+        .find("apply_authoritative_gateway_error_header_for_response(")
+        .expect("the native writer writes the token");
+    assert!(hooks < strip && strip < token);
+    assert!(
+        native.contains("elapsed_authorization()"),
+        "a credential elapsed after the hooks gets the authorization terminal"
+    );
+    assert!(
+        native.contains("timeout_at(deadline.at, write)"),
+        "a decorated terminal's write is bounded by the credential's lifetime"
+    );
+    // Every caller hands over the route's plugins and logs the written status.
+    assert_eq!(
+        server.matches("send_h3_backend_failure_response(").count(),
+        4,
+        "one definition and three callers"
+    );
+}
