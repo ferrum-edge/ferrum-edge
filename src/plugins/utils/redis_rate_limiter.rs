@@ -954,6 +954,25 @@ impl RedisConfig {
         redact_url_userinfo(&self.url)
     }
 
+    /// [`Self::from_plugin_config`] with diagnostics attributed to the calling
+    /// plugin.
+    ///
+    /// The shared parser's messages start with `redis rate limiter:`, which is
+    /// wrong for every Redis-backed plugin that is not a rate limiter (issue
+    /// #7665), and the validation pipeline redacts the plugin name and id from
+    /// the surrounding error, so the operator could not tell which plugin the
+    /// message referred to. Production plugins call this entry point so the
+    /// message names them instead (`ai_semantic_cache: \`redis_url\` is
+    /// required when \`sync_mode=redis\``).
+    pub fn from_plugin_config_for(
+        plugin_name: &str,
+        config: &serde_json::Value,
+        default_prefix: &str,
+    ) -> Result<Option<Self>, String> {
+        Self::from_plugin_config(config, default_prefix)
+            .map_err(|error| attribute_redis_config_error(plugin_name, error))
+    }
+
     /// Parse Redis configuration from a plugin's JSON config.
     ///
     /// Returns `Ok(None)` if `sync_mode` is absent or `"local"`, after
@@ -1240,6 +1259,18 @@ fn normalize_redis_url_scheme(raw_url: &str) -> String {
             url
         }
         None => raw_url.to_string(),
+    }
+}
+
+/// Replace the shared parser's leading `redis rate limiter` label with the
+/// calling plugin's name. Messages without that label are prefixed instead,
+/// so every diagnostic names the plugin exactly once.
+fn attribute_redis_config_error(plugin_name: &str, error: String) -> String {
+    const LABEL: &str = "redis rate limiter";
+    match error.strip_prefix(LABEL) {
+        Some(rest) if rest.starts_with(':') => format!("{plugin_name}{rest}"),
+        Some(rest) => format!("{plugin_name}: redis{rest}"),
+        None => format!("{plugin_name}: {error}"),
     }
 }
 
