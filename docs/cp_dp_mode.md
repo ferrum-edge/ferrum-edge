@@ -101,8 +101,13 @@ The `iss` claim must be a single JSON string equal to
 shapes are rejected even when they contain the expected issuer.
 
 For `ConfigSync.Subscribe`, the bearer token's `sub` must equal the request's
-`node_id` after trimming surrounding whitespace from `node_id`, as for native
-`MeshSubscribe`. Built-in DP token minting already sets `sub` to the DP node ID.
+`node_id`, as for native `MeshSubscribe`. The comparison ignores surrounding
+whitespace on both sides, but the `node_id` itself must also be non-empty
+printable ASCII (`0x21`–`0x7E`, so no whitespace anywhere) and at most
+`FERRUM_XDS_MAX_NODE_ID_BYTES` bytes. A padded `node_id` is therefore always
+refused: with `PERMISSION_DENIED` when its trimmed form does not match `sub`,
+otherwise with `INVALID_ARGUMENT`. Send the node ID without padding.
+Built-in DP token minting already sets `sub` to the DP node ID.
 Externally issued tokens must use that same identity. A mismatch returns
 `PERMISSION_DENIED` and emits a failed tenant-subscription audit record before
 allocating a stream or registering the node for `GET /cluster`.
@@ -180,6 +185,13 @@ missing, malformed, expired, unknown-key, wrong-signature, and wrong-algorithm
 credentials all remain the same non-disclosing `UNAUTHENTICATED` class. If key
 removal coincides with a deadline, removal takes precedence for an already
 admitted stream.
+A DP logs a ConfigSync stream closed at the maximum lifetime or at the
+credential deadline at INFO (`ConfigSync stream ended by the CP at its maximum
+stream lifetime` / `… at the credential lifetime`) and reconnects with a fresh
+credential; this is routine rotation, not an error. The other CP stream-end
+reasons (credential removal, trust staleness, transport closed) are logged at
+ERROR with their gRPC code and fixed reason, and any other stream error is
+logged at ERROR with its gRPC code and the CP message withheld.
 
 `FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH` is watched at
 `FERRUM_SECRET_REFRESH_INTERVAL_SECONDS`. A valid replacement is installed
@@ -307,7 +319,8 @@ Before a full snapshot or a delta can be accepted and broadcast, the CP runs the
 The gate mirrors `plugin_cache::try_create_plugin` exactly:
 
 - `OptionalFailOpen` plugins are **skipped** — a serving mode omits them from the published cache with a warning rather than rejecting the generation.
-- `FailClosed`, `KeepLastKnownGood`, and unknown or retired plugin names **reject** the snapshot/delta, which the CP surfaces as ``CP full config rejected: Plugin "<name>" (`id`="<id>"): <error>`` and refuses to broadcast. Admin writes stay enabled so the row can be repaired in-band.
+- `FailClosed`, `KeepLastKnownGood`, and unknown or retired plugin names **reject** the snapshot/delta, and the CP refuses to broadcast it. The rejection is logged at ERROR. The exact lines depend on where it is caught, for example `Config rejected: Plugin <redacted scalar> (plugin_config_id=<redacted scalar>, scope=<scope>, proxy_id=<redacted scalar>) config validation failed: <reason>` together with a `CP full config rejected …`, `CP incremental config rejected for namespace: …` or `Database config rejected …` line. Like other configuration values, the plugin name, the plugin-config id and the proxy id are withheld from these logs, as are quoted spans in the reason. Use `GET /plugins/config` to find the row; an Admin write refused because of it (see below) usually names the plugin and its `plugin_config_id` in its `400` body.
+- Admin writes stay available for in-band repair, but while the rejected row exists, other writes in the namespace can also be refused with `400` `"<n> plugin security composition error(s): …"` when admission re-validates a plugin graph that includes the row. A rejected global plugin, for example, can block an unrelated `POST /proxies`. Repair the row first, preferably by `PUT`ting a corrected config: `PUT /plugins/config/<id>?expected_proxy_ids=<comma-separated ids of the proxies that reference it, or empty for none>`. `DELETE /plugins/config/<id>?expected_proxy_ids=…` also unblocks the namespace, but it removes the policy: DPs are still enforcing the last-known-good version of a rejected security plugin (for example a global `jwt_auth`), and the next published snapshot drops it. The `expected_proxy_ids` parameter is required on every plugin-config `PUT` and `DELETE`; see [admin_api.md](admin_api.md#plugin-config-association-precondition-expected_proxy_ids). Blocked writes are admitted again once the row is gone or valid.
 
 Constructors that need node-local resources (the `geo_restriction` MaxMind database, `body_validator` / `ai_response_guard` / `ai_transcript_audit` descriptor sets, `udp_logging` DTLS material, `oidc_relying_party` discovery, the `transaction_log_schema` registry) are validated shape-only, so CP admission never requires a data-plane file to exist on the CP node. Backend egress policy is deliberately **not** applied here: it is node-local environment configuration the admitting CP does not own, and the serving mode still screens it when it builds the cache. Each DP instead reports its own policy to the CP (see [Backend egress policy attestation](#backend-egress-policy-attestation)).
 
@@ -926,7 +939,7 @@ DPs handle both types transparently: full snapshots replace the entire config; d
 
 By default a CP serves a single namespace. Every DP that connects MUST set `FERRUM_NAMESPACE` to a value the CP serves; the CP rejects `Subscribe` and `GetFullConfig` calls from DPs that advertise an unserved namespace with `FailedPrecondition` and a gRPC status message (on the wire) naming both namespaces.
 
-When the CP refuses a connect or `Subscribe` with a gRPC status, the DP logs `CP [i/n] connection error (<redacted scalar>): code: <gRPC code>, reason: <reason>`, where `i` is the CP's position in `FERRUM_DP_CP_GRPC_URLS`. The code distinguishes the common causes: `Unauthenticated` for a wrong secret or `kid`, `PermissionDenied` for a missing or non-matching `ns` claim, `FailedPrecondition` for an unserved namespace or a `FERRUM_REAL_IP_HEADER` mismatch. The reason is the CP's message when the DP recognises it as one of the CP's fixed, value-free refusals (for example `Invalid token: authentication failed`, or the `FERRUM_XDS_MAX_NODE_ID_BYTES` node_id length check); a refusal that names values, such as the unserved namespace and the CP's served set, is replaced by a fixed sentence, and any other message is withheld. On this `code: ..., reason: ...` line, namespace names and the CP URL never reach the DP log. For a tenant authorization refusal, such as an unserved namespace, the CP's `Tenant subscription rejected` audit record names the namespace when one is emitted; the CP rate-limits those records (at most one per RPC and reason per minute, across namespaces), so a burst of refusals from different DPs can show only the first namespace. Two refusals have their own log lines instead. A ConfigSync build mismatch logs `CP [i/n] refused ConfigSync Subscribe: ...` with the CP's message passed through the general [diagnostic redaction](cli.md#diagnostic-redaction) rules. A CP stream-admission (capacity/tenancy) refusal logs `CP [i/n] REFUSED the ConfigSync subscription for capacity/tenancy reasons ...` with the CP's message only when it is one of the known budget messages, and a generic description otherwise. A connection failure without a gRPC status (for example the CP is unreachable) is logged as before.
+When the CP refuses a connect or `Subscribe` with a gRPC status, the DP logs `CP [i/n] connection error (<redacted scalar>): code: <gRPC code>, reason: <reason>`, where `i` is the CP's position in `FERRUM_DP_CP_GRPC_URLS`. The code distinguishes the common causes: `Unauthenticated` for a wrong secret or `kid`, `PermissionDenied` for a missing or non-matching `ns` claim, `FailedPrecondition` for an unserved namespace or a `FERRUM_REAL_IP_HEADER` mismatch. The reason is the CP's message when the DP recognises it as one of the CP's fixed, value-free refusals (for example `Invalid token: authentication failed`, or the `FERRUM_XDS_MAX_NODE_ID_BYTES` node_id length check); a refusal that names values, such as the unserved namespace and the CP's served set, is replaced by a fixed sentence, and any other message is withheld. On this `code: ..., reason: ...` line, namespace names and the CP URL never reach the DP log. For a tenant authorization refusal, such as an unserved namespace, the CP's `Tenant subscription rejected` audit record names the namespace when one is emitted; the CP rate-limits those records (at most one per RPC and reason per minute, across namespaces), so a burst of refusals from different DPs can show only the first namespace. Two refusals have their own log lines instead. A ConfigSync build mismatch logs `CP [i/n] refused ConfigSync Subscribe: build mismatch, CP build is <cp> but DP build is <dp>. ...` with `cp_build` and `dp_build` fields, so both build identities are visible for the upgrade. The CP identity is taken from the CP's refusal only when it has the exact `<version>+configsync.r<revision>` shape; otherwise it is logged as `unknown`. The CP URL stays sanitized. A CP stream-admission (capacity/tenancy) refusal logs `CP [i/n] REFUSED the ConfigSync subscription for capacity/tenancy reasons ...` with the CP's message only when it is one of the known budget messages, and a generic description otherwise. A connection failure without a gRPC status (for example the CP is unreachable) is logged as before.
 
 This is a hard requirement, not a warning:
 

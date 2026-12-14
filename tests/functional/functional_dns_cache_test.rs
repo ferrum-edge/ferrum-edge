@@ -164,12 +164,24 @@ plugin_configs: []
         .build()
         .unwrap();
 
-    // Broken-DNS proxy should return a 5xx, NOT crash the gateway.
-    let (status, _body) = get_with_body(&client, gw.proxy_url("/broken")).await;
-    assert!(
-        (500..=599).contains(&status),
-        "unresolvable backend must return 5xx, got {status}"
-    );
+    // Broken-DNS proxy should return a 5xx, NOT crash the gateway. It is the
+    // documented 502 with the generic body and `connection_failure` token
+    // (docs/error_classification.md, issue #7691), like a refused connection.
+    let resp = client
+        .get(gw.proxy_url("/broken"))
+        .send()
+        .await
+        .expect("request to broken-DNS proxy");
+    let status = resp.status().as_u16();
+    let gateway_error = resp
+        .headers()
+        .get("x-gateway-error")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body = resp.text().await.unwrap_or_default();
+    assert_eq!(status, 502, "unresolvable backend must return 502: {body}");
+    assert_eq!(body, r#"{"error":"Backend unavailable"}"#);
+    assert_eq!(gateway_error.as_deref(), Some("connection_failure"));
 
     // Good proxy must still serve normally — proves DNS failure is isolated
     // to the affected proxy and does not poison the shared cache for others.

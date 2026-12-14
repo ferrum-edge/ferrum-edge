@@ -4601,6 +4601,23 @@ jobs:
             --set ambient.admin.bindAddress=0.0.0.0 \
             --set nodeAgent.admin.bindAddress=0.0.0.0 \
             > "$RUNNER_TEMP/ferrum-helm-results/mesh-prod-obs.yaml"
+          # Each scraped mesh Deployment keeps its own metrics Service (issue
+          # #7638): a trimmed `---` once glued the ServiceMonitor onto the last
+          # Service's `protocol: TCP`, so Kubernetes dropped that Service while
+          # `helm template` still succeeded. Parse documents, not lines.
+          python3 -I ./.github/scripts/check_mesh_metrics_services.py \
+            "$RUNNER_TEMP/ferrum-helm-results/mesh-prod-obs.yaml" \
+            ferrum-mesh-control-plane-metrics ferrum-mesh-east-west-metrics
+          helm template ferrum ./charts/ferrum-mesh --namespace ferrum \
+            -f ./charts/ferrum-mesh/examples/development-values.yaml \
+            --set observability.enabled=true \
+            --set-string 'observability.metrics.allowedCidrs=10.0.0.0/8\,127.0.0.1/32' \
+            --set controlPlane.admin.bindAddress=0.0.0.0 \
+            --set-string 'controlPlane.admin.allowedCidrs=10.0.0.0/8\,127.0.0.1/32' \
+            > "$RUNNER_TEMP/ferrum-helm-results/mesh-prod-obs-cp-only.yaml"
+          python3 -I ./.github/scripts/check_mesh_metrics_services.py \
+            "$RUNNER_TEMP/ferrum-helm-results/mesh-prod-obs-cp-only.yaml" \
+            ferrum-mesh-control-plane-metrics
           # A metrics bearer credential is only ever attached to a verified
           # HTTPS scrape (issue #4509): FERRUM_METRICS_BEARER_TOKEN also unlocks
           # full /health, /status and /overload detail, and both DaemonSets run

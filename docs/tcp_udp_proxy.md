@@ -1468,10 +1468,12 @@ Port conflicts are detected at multiple levels depending on the operating mode:
 |-------|---------------|-----------|---------|---------|
 | Port uniqueness across proxies | Admin API (DB query) | Config load | Admin API (DB query) | N/A (read-only) |
 | Gateway reserved port conflict | Admin API (reject) | Startup (fatal) | Skipped¹ | Startup (warn) |
-| OS-level port availability | Admin API (probe) | Startup (fatal) | Skipped¹ | Startup (warn) |
+| OS-level port availability | Admin API (probe; skipped² for a namespace this gateway does not serve) | Startup (fatal) | Skipped¹ | Startup (warn) |
 | Bind failure at listener start | Startup: fatal | Startup: fatal | N/A (no proxy) | Startup: warn, runtime: warn |
 
 ¹ In CP mode, stream proxies run on remote Data Plane nodes, not the CP host. The CP cannot probe DP ports, so local port checks are skipped. Port conflicts are caught when the DP attempts to bind.
+
+² A database-mode gateway also stores writes for namespaces it does not serve (`X-Ferrum-Namespace` other than `FERRUM_NAMESPACE`; the response carries `x-ferrum-namespace-unserved: true`). Those listeners are bound by that namespace's own gateways on their hosts, never here, so the Admin API (single writes and `POST /batch`) does not probe this host for them. Port uniqueness within the target namespace and the reserved-port check still apply.
 
 **Database mode** provides the strongest pre-flight validation: the Admin API rejects a stream proxy configuration if the port conflicts with a gateway reserved port or is already bound by another process on the host.
 
