@@ -1171,13 +1171,21 @@ pub fn execute_validate(args: &ValidateArgs) -> Result<(), String> {
             | OperatingMode::Database
             | OperatingMode::DataPlane
             | OperatingMode::Mesh
-    ) && crate::proxy::validate_gateway_svid_bundle(&env_config).map_err(|e| {
-        format!(
-            "Gateway SVID validation failed: {}",
-            render_startup_error(e, &[])
-        )
-    })? {
-        println!("Gateway SVID bundle: OK");
+    ) {
+        use crate::proxy::GatewaySvidValidation;
+        match crate::proxy::validate_gateway_svid_bundle(&env_config).map_err(|e| {
+            format!(
+                "Gateway SVID validation failed: {}",
+                render_startup_error(e, &[])
+            )
+        })? {
+            GatewaySvidValidation::Loaded => println!("Gateway SVID bundle: OK"),
+            GatewaySvidValidation::SkippedUriSource => println!(
+                "Gateway SVID bundle: not loaded (a source is a store or remote URI; \
+                 `run` loads it at startup)"
+            ),
+            GatewaySvidValidation::NotConfigured => {}
+        }
     }
 
     // Mesh runtime admission (stock xDS transport posture, protocol/CP

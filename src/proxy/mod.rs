@@ -8814,13 +8814,55 @@ fn empty_mesh_inbound_tls_policy_slot() -> SharedMeshInboundTlsPolicy {
     Arc::new(ArcSwap::new(Arc::new(MeshInboundTlsPolicy::default())))
 }
 
+/// What `ferrum-edge validate`'s gateway SVID check did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewaySvidValidation {
+    /// No `FERRUM_GATEWAY_SVID_*` source is set.
+    NotConfigured,
+    /// The bundle loaded exactly as `ProxyState` construction loads it.
+    Loaded,
+    /// A source is a URI (for example a `managed://` store reference). Loading
+    /// it can create store directories or reach a remote source, which
+    /// `validate` must not do, so it is left to `run`.
+    SkippedUriSource,
+}
+
 /// `ferrum-edge validate`'s gateway SVID check (issue #7766): load the
-/// configured `FERRUM_GATEWAY_SVID_*` file bundle exactly as `ProxyState`
+/// configured `FERRUM_GATEWAY_SVID_*` bundle exactly as `ProxyState`
 /// construction does, so a bundle `run` would refuse (expired or CA leaf, key
 /// that does not match the leaf, incomplete tuple) fails validation too. The
-/// loaded bundle is discarded. Returns whether a bundle was configured.
-pub fn validate_gateway_svid_bundle(env_config: &EnvConfig) -> Result<bool, anyhow::Error> {
-    Ok(load_gateway_svid_bundle(env_config)?.load().is_some())
+/// loaded bundle is discarded. Only local file paths and inline PEM are read;
+/// a URI source is skipped because loading it is not side-effect free.
+pub fn validate_gateway_svid_bundle(
+    env_config: &EnvConfig,
+) -> Result<GatewaySvidValidation, anyhow::Error> {
+    use crate::tls::source::{CertSource, MaterialKind};
+
+    let sources = [
+        (
+            env_config.gateway_svid_cert_path.as_deref(),
+            MaterialKind::Cert,
+        ),
+        (
+            env_config.gateway_svid_key_path.as_deref(),
+            MaterialKind::Key,
+        ),
+        (
+            env_config.gateway_svid_trust_bundle_path.as_deref(),
+            MaterialKind::CaBundle,
+        ),
+    ];
+    let has_uri_source = sources.into_iter().any(|(source, kind)| {
+        source.is_some_and(|value| matches!(CertSource::parse(value, kind), CertSource::Uri(_)))
+    });
+    if has_uri_source {
+        return Ok(GatewaySvidValidation::SkippedUriSource);
+    }
+    Ok(if load_gateway_svid_bundle(env_config)?.load().is_some() {
+        GatewaySvidValidation::Loaded
+    } else {
+        GatewaySvidValidation::NotConfigured
+    })
 }
 
 fn load_gateway_svid_bundle(env_config: &EnvConfig) -> Result<SharedSvidBundle, anyhow::Error> {
