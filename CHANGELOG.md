@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An empty `FERRUM_MODE=` environment variable no longer hides the
+  configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
+  set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode
+  default inferred from a spec path, and startup and `validate` failed with
+  "FERRUM_MODE is not set". An empty or whitespace-only value now configures
+  nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
+  empty `FERRUM_CONF_PATH` already did.
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example
