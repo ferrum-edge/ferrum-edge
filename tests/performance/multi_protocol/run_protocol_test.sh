@@ -72,6 +72,8 @@ GATEWAY_PID=""
 ENVOY_PID=""
 RESULTS_DIR=""
 ARTIFACTS_OWNED=false
+# Set when the Envoy comparison report fails so cleanup keeps its raw results.
+KEEP_RESULTS=false
 
 # Gracefully stop a PID this run started: TERM, bounded wait, then KILL.
 stop_pid() {
@@ -123,7 +125,9 @@ cleanup() {
     if $ARTIFACTS_OWNED; then
         rm -rf "$SCRIPT_DIR/certs" 2>/dev/null || true
         rm -f "$SCRIPT_DIR"/ferrum_runtime_*.yaml 2>/dev/null || true
-        [ -n "$RESULTS_DIR" ] && rm -rf "$RESULTS_DIR" 2>/dev/null || true
+        if [ -n "$RESULTS_DIR" ] && ! $KEEP_RESULTS; then
+            rm -rf "$RESULTS_DIR" 2>/dev/null || true
+        fi
     fi
     echo -e "${GREEN}Cleanup complete${NC}"
 }
@@ -757,7 +761,10 @@ if first:
 print("\033[1m" + "=" * 105 + "\033[0m")
 print()
 
-hdr = f"| {'Protocol':<14} | {'Ferrum RPS':>12} | {'Envoy RPS':>12} | {'\u0394 RPS':>8} | {'Winner':>7} | {'Ferrum P50':>11} | {'Envoy P50':>11} | {'Ferrum P99':>11} | {'Envoy P99':>11} | {'Ferrum Avg':>11} | {'Envoy Avg':>11} |"
+# Python < 3.12 rejects a backslash anywhere inside an f-string's {...}
+# expression, so escaped labels are bound to a name first (#7616).
+delta_rps = "\u0394 RPS"
+hdr = f"| {'Protocol':<14} | {'Ferrum RPS':>12} | {'Envoy RPS':>12} | {delta_rps:>8} | {'Winner':>7} | {'Ferrum P50':>11} | {'Envoy P50':>11} | {'Ferrum P99':>11} | {'Envoy P99':>11} | {'Ferrum Avg':>11} | {'Envoy Avg':>11} |"
 sep = f"|{'-'*16}|{'-'*14}|{'-'*14}|{'-'*10}|{'-'*9}|{'-'*13}|{'-'*13}|{'-'*13}|{'-'*13}|{'-'*13}|{'-'*13}|"
 
 print(hdr)
@@ -878,7 +885,13 @@ run_envoy_comparison() {
     done
 
     echo -e "\n\n"
-    print_comparison_table "${protos[@]}"
+    # The measurements are already done: if the report itself fails, keep the
+    # raw JSON instead of letting cleanup delete it, and fail the run (#7616).
+    if ! print_comparison_table "${protos[@]}"; then
+        KEEP_RESULTS=true
+        echo -e "${RED}Comparison report failed; raw results kept in $RESULTS_DIR${NC}"
+        exit 1
+    fi
 }
 
 # ── Main ──────────────────────────────────────────────────────────────────────

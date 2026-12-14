@@ -19,10 +19,11 @@ pub mod udp_amplification_policy;
 pub(crate) use core::secret_object_is_valid_tls_certificate;
 pub use core::{NodeWaypointInventory, POD_CLAIM_GRACE_WINDOW, PodClaimInventory};
 pub(crate) use gateway_api::{
-    allowed_route_namespaces as parse_gateway_listener_allowed_route_namespaces,
+    TlsListenerMode, allowed_route_namespaces as parse_gateway_listener_allowed_route_namespaces,
     backend_lb_policy_conflict_losers, backend_lb_policy_status, gateway_api_section_name_is_valid,
-    merge_backend_lb_policy_status, namespace_selector_matches, parse_gateway_api_duration_ms,
-    parse_reference_grant_permissions,
+    listener_protocol_mode_is_supported, merge_backend_lb_policy_status,
+    namespace_selector_matches, parse_gateway_api_duration_ms, parse_reference_grant_permissions,
+    parse_tls_listener_mode,
 };
 pub use gateway_class::{
     FERRUM_GATEWAY_CONTROLLER_NAME, FERRUM_MESH_CONTROLLER_NAME, GatewayClassAuthority,
@@ -88,7 +89,7 @@ pub(crate) use istio::service_entry_port_protocol_is_udp;
 // `endpoints[]` is skipped by the stream-family materialization branch (HTTP
 // dispatch concretizes the target per request instead), so the status writer
 // reports it as deferred through the SAME predicate rather than re-deriving it.
-pub(crate) use istio::service_entry_spec_has_unresolvable_stream_wildcard_host;
+pub(crate) use istio::service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count;
 // Same contract for address-less `endpoints[]` that name a `network`: skipped by
 // the translator and reported as deferred by the status writer.
 pub(crate) use istio::service_entry_endpoint_is_network_gateway_only;
@@ -2127,6 +2128,7 @@ fn collect_gateway_api_status_context(objects: &[K8sObject], acc: &mut K8sAccumu
     // pass (ListenerSet precedence + same-port physical refusal), or a
     // route's status would arbitrate against a listener the data plane refused.
     gateway_api::refuse_incompatible_same_port_listeners(acc);
+    listenerset::finalize_listenerset_hostname_conflicts(acc);
     // Certificate ownership is decided only after every listener admission
     // gate above has become authoritative.
     gateway_api::finalize_frontend_tls_certificates(acc);
@@ -2351,9 +2353,11 @@ where
     // resolution can prefer parent Gateway listeners.
     listenerset::collect_listenersets_from_snapshot(&mut acc, &included_objects);
     // Every listener policy is now known, so same-port physical compatibility
-    // can be decided before any route arbitrates or materializes against a
-    // listener that could never have been bound.
+    // can be decided before hostname arbitration and before any route
+    // arbitrates or materializes against a listener that could never have been
+    // bound.
     gateway_api::refuse_incompatible_same_port_listeners(&mut acc);
+    listenerset::finalize_listenerset_hostname_conflicts(&mut acc);
     // Resolve frontend TLS over the WHOLE admitted listener snapshot before
     // any route is translated. Hostname collisions and the resident-source
     // cap withdraw listener traffic atomically and cannot depend on object
@@ -2459,6 +2463,14 @@ where
     // GAMMA precedence (issue #7538) needs the complete snapshot: every
     // mesh-bound VirtualService binding and every Service-parent route.
     gateway_api::finalize_gamma_routes(&mut acc);
+
+    // Resolve `ServiceEntry.workloadSelector` unconditionally before
+    // `core::finalize` appends Service/identity-only Pod workloads into
+    // `acc.mesh.workloads`. When pod discovery is enabled this selects from
+    // both ready Pods (`acc.core.pods`) and Istio `WorkloadEntry`s
+    // (`acc.mesh.workloads`); when pod discovery is off it still selects from
+    // `WorkloadEntry`s.
+    core::resolve_service_entry_workload_selectors(&mut acc);
 
     if acc.options.pod_discovery_enabled {
         core::finalize(&mut acc)?;

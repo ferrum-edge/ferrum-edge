@@ -3385,6 +3385,7 @@ fn filter_config_to_namespace(config: &mut GatewayConfig, namespace: &str) -> us
         config.plugin_configs.len(),
         config.upstreams.len(),
         config.http_tls_listen_ports.len(),
+        config.stream_tls_alpn_disabled_ports.len(),
         config
             .mesh
             .as_ref()
@@ -3400,6 +3401,9 @@ fn filter_config_to_namespace(config: &mut GatewayConfig, namespace: &str) -> us
     // dropping keeps the published snapshot minimal and self-consistent.
     config
         .http_tls_listen_ports
+        .retain(|(entry_namespace, _)| entry_namespace == namespace);
+    config
+        .stream_tls_alpn_disabled_ports
         .retain(|(entry_namespace, _)| entry_namespace == namespace);
     let frontend_tls_filtered = filter_frontend_tls_sources_to_namespace(config, namespace);
     if let Some(mesh) = config.mesh.as_mut() {
@@ -3423,7 +3427,8 @@ fn filter_config_to_namespace(config: &mut GatewayConfig, namespace: &str) -> us
         + (pre.2 - config.plugin_configs.len())
         + (pre.3 - config.upstreams.len())
         + (pre.4 - config.http_tls_listen_ports.len())
-        + (pre.5 - current_mesh_cors_count)
+        + (pre.5 - config.stream_tls_alpn_disabled_ports.len())
+        + (pre.6 - current_mesh_cors_count)
         + frontend_tls_filtered
 }
 
@@ -4135,6 +4140,7 @@ mod tests {
             trust_bundles: None,
             mesh: None,
             http_tls_listen_ports: Default::default(),
+            stream_tls_alpn_disabled_ports: Default::default(),
             mesh_revision: None,
             node_waypoint_udp_steer_destinations: Vec::new(),
             node_waypoint_udp_destination_routes: Vec::new(),
@@ -4184,6 +4190,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            stream_tls_alpn_disabled_ports: Default::default(),
             mesh_revision: None,
             node_waypoint_udp_steer_destinations: Vec::new(),
             node_waypoint_udp_destination_routes: Vec::new(),
@@ -4225,6 +4232,7 @@ mod tests {
             trust_bundles: None,
             mesh: None,
             http_tls_listen_ports: Default::default(),
+            stream_tls_alpn_disabled_ports: Default::default(),
             mesh_revision: None,
             node_waypoint_udp_steer_destinations: Vec::new(),
             node_waypoint_udp_destination_routes: Vec::new(),

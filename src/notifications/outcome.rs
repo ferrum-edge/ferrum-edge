@@ -17,8 +17,16 @@ use reqwest::StatusCode;
 
 /// Fixed channel-type label set. Never derived from operator-chosen channel
 /// *names* — only from the compiled-in transport discriminant — so Prometheus
-/// cardinality stays bounded at five series per metric family.
-pub const CHANNEL_TYPES: &[&str] = &["slack", "teams", "discord", "webhook", "email"];
+/// cardinality stays bounded at seven series per metric family.
+pub const CHANNEL_TYPES: &[&str] = &[
+    "slack",
+    "teams",
+    "discord",
+    "webhook",
+    "email",
+    "pagerduty",
+    "opsgenie",
+];
 
 /// Why a delivery ended without a defined transport outcome.
 ///

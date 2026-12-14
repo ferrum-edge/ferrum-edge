@@ -417,6 +417,7 @@ fn unhealthy_pinned_backend_is_not_selected() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     assert!(

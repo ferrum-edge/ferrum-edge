@@ -634,6 +634,163 @@ pub(super) fn finalize(acc: &mut K8sAccumulator) -> Result<(), K8sTranslateError
     Ok(())
 }
 
+/// Resolve every `ServiceEntry` carrying a `workload_selector` into concrete
+/// `endpoints[]` selected from matching ready, non-terminal Kubernetes Pods in
+/// `acc.core.pods` and matching Istio `WorkloadEntry` objects in
+/// `acc.mesh.workloads`, scoped strictly to the `ServiceEntry`'s namespace.
+pub(super) fn resolve_service_entry_workload_selectors(acc: &mut K8sAccumulator) {
+    use crate::modes::mesh::config::{
+        Resolution, SelectedWorkloadEndpointInput, apply_resolved_service_entry_endpoints,
+        build_service_entry_endpoints_for_workload,
+    };
+
+    if !acc
+        .mesh
+        .service_entries
+        .iter()
+        .any(|se| se.workload_selector.is_some())
+    {
+        return;
+    }
+
+    let mut pod_keys: Vec<PodKey> = acc.core.pods.keys().cloned().collect();
+    pod_keys.sort();
+
+    let mut warnings = Vec::new();
+    for entry in &mut acc.mesh.service_entries {
+        let Some(selector) = entry.workload_selector.take() else {
+            continue;
+        };
+        if !entry.endpoints.is_empty() {
+            warnings.push(format!(
+                "Deprecated: ServiceEntry {:?}/{:?} specifies both spec.workloadSelector and \
+                 explicit spec.endpoints[]; keeping explicit endpoints[] as authoritative and \
+                 ignoring workloadSelector (remove one before the next major release)",
+                entry.namespace, entry.name
+            ));
+            continue;
+        }
+        if entry.resolution != Resolution::Static {
+            warnings.push(format!(
+                "ServiceEntry {:?}/{:?} declares spec.workloadSelector with resolution {:?}; \
+                 endpoint selection currently applies only to resolution: STATIC (no workload \
+                 endpoints were selected)",
+                entry.namespace, entry.name, entry.resolution
+            ));
+            continue;
+        }
+        if selector.labels.is_empty() {
+            warnings.push(format!(
+                "ServiceEntry {:?}/{:?} declares an empty spec.workloadSelector.labels; \
+                 selecting no endpoints (fail-closed)",
+                entry.namespace, entry.name
+            ));
+            continue;
+        }
+        let mut selected = Vec::new();
+        let mut refused_pod_ips = 0usize;
+        let mut skipped_non_ip_workloads = 0usize;
+
+        // 1. Matching ready, non-terminal Kubernetes Pods in the same namespace.
+        for pod_key in &pod_keys {
+            let Some(pod) = acc.core.pods.get(pod_key) else {
+                continue;
+            };
+            if pod.namespace != entry.namespace
+                || !pod.ready
+                || pod.terminal
+                || pod.node_waypoint_proxy
+                || pod.addresses.is_empty()
+            {
+                continue;
+            }
+            if !selector
+                .labels
+                .iter()
+                .all(|(k, v)| pod.labels.get(k) == Some(v))
+            {
+                continue;
+            }
+            let mut valid_addresses = Vec::with_capacity(pod.addresses.len());
+            for addr in &pod.addresses {
+                match attachable_workload_address(&acc.core, pod, addr) {
+                    Ok((_, own_addr)) => valid_addresses.push(own_addr.to_string()),
+                    Err(_) => refused_pod_ips += 1,
+                }
+            }
+            if !valid_addresses.is_empty() {
+                let locality = nonempty_node_name(pod.node_name.as_deref())
+                    .and_then(|node| acc.core.node_localities.get(node).map(String::as_str));
+                let (eps, non_ip) = build_service_entry_endpoints_for_workload(
+                    &entry.ports,
+                    &SelectedWorkloadEndpointInput {
+                        addresses: &valid_addresses,
+                        ports: &pod.ports,
+                        labels: &pod.labels,
+                        network: None,
+                        weight: None,
+                        locality,
+                        allow_unknown_port_protocol: false,
+                    },
+                );
+                skipped_non_ip_workloads += non_ip;
+                selected.extend(eps);
+            }
+        }
+
+        // 2. Matching Istio `WorkloadEntry` workloads in the same namespace.
+        for workload in &acc.mesh.workloads {
+            if workload.pod_uid.is_some()
+                || workload.namespace != entry.namespace
+                || workload.weight == Some(0)
+                || workload.addresses.is_empty()
+            {
+                continue;
+            }
+            if !selector
+                .labels
+                .iter()
+                .all(|(k, v)| workload.selector.labels.get(k) == Some(v))
+            {
+                continue;
+            }
+            let (eps, non_ip) = build_service_entry_endpoints_for_workload(
+                &entry.ports,
+                &SelectedWorkloadEndpointInput {
+                    addresses: &workload.addresses,
+                    ports: &workload.ports,
+                    labels: &workload.selector.labels,
+                    network: workload.network.as_deref(),
+                    weight: workload.weight,
+                    locality: workload.locality.as_deref(),
+                    allow_unknown_port_protocol: true,
+                },
+            );
+            skipped_non_ip_workloads += non_ip;
+            selected.extend(eps);
+        }
+
+        apply_resolved_service_entry_endpoints(entry, selected);
+
+        if refused_pod_ips > 0 {
+            warnings.push(format!(
+                "ServiceEntry {:?}/{:?} workloadSelector skipped {refused_pod_ips} pod address(es) refused by workload IP ownership/backend checks",
+                entry.namespace, entry.name
+            ));
+        }
+        if skipped_non_ip_workloads > 0 {
+            warnings.push(format!(
+                "ServiceEntry {:?}/{:?} STATIC workloadSelector skipped {skipped_non_ip_workloads} non-IP workload address(es)",
+                entry.namespace, entry.name
+            ));
+        }
+    }
+
+    for warning in warnings {
+        acc.push_warning_once(warning);
+    }
+}
+
 /// True when the Service declares the Kubernetes headless sentinel.
 fn service_spec_is_headless(spec: &Value) -> bool {
     let cluster_ips = spec.get("clusterIPs").and_then(Value::as_array);
@@ -2614,13 +2771,23 @@ fn pod_addresses(object: &K8sObject) -> Vec<String> {
 
 fn pod_ports(object: &K8sObject) -> Vec<WorkloadPort> {
     let mut ports = Vec::new();
-    for container in object
+    let app_containers = object
         .spec
         .get("containers")
         .and_then(Value::as_array)
         .into_iter()
+        .flatten();
+    // KEP-753 native sidecar init containers (`restartPolicy: Always`) run
+    // alongside app containers for the lifetime of the Pod and expose ports
+    // identically (matching Istio's `pod.go` port extraction).
+    let sidecar_init_containers = object
+        .spec
+        .get("initContainers")
+        .and_then(Value::as_array)
+        .into_iter()
         .flatten()
-    {
+        .filter(|container| string_field(container, "restartPolicy") == Some("Always"));
+    for container in app_containers.chain(sidecar_init_containers) {
         for port_entry in container
             .get("ports")
             .and_then(Value::as_array)

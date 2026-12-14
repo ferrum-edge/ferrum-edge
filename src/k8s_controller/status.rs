@@ -1550,15 +1550,14 @@ fn listener_is_terminating_tls(listener: &Value) -> bool {
     let Some(protocol) = listener.get("protocol").and_then(Value::as_str) else {
         return false;
     };
-    if !protocol.eq_ignore_ascii_case("HTTPS") && !protocol.eq_ignore_ascii_case("TLS") {
+    if !protocol.eq_ignore_ascii_case("HTTPS")
+        && !protocol.eq_ignore_ascii_case("GRPCS")
+        && !protocol.eq_ignore_ascii_case("TLS")
+    {
         return false;
     }
-    listener
-        .get("tls")
-        .and_then(|tls| tls.get("mode"))
-        .and_then(Value::as_str)
-        .unwrap_or("Terminate")
-        .eq_ignore_ascii_case("Terminate")
+    crate::config_sources::k8s::parse_tls_listener_mode(listener)
+        == crate::config_sources::k8s::TlsListenerMode::Terminate
 }
 
 fn reference_grant_allows_secret_indexed(
@@ -2242,7 +2241,7 @@ fn gateway_listener_statuses(
             let accepted_message = if !gateway_accepted {
                 "Ferrum rejected this Gateway"
             } else if !listener_protocol_mode_is_supported(listener) {
-                "Ferrum supports protocol TLS only with spec.listeners[].tls.mode=Passthrough"
+                "Ferrum supports protocol TLS only with spec.listeners[].tls.mode=Terminate or Passthrough"
             } else if !route_kinds.protocol_supported {
                 "Ferrum does not support this listener protocol"
             } else if let Some(conflict) = physical_conflict {
@@ -2517,16 +2516,7 @@ fn route_kind_allowed_by_listener(route: &K8sObject, listener: &Value) -> bool {
 }
 
 fn listener_protocol_mode_is_supported(listener: &Value) -> bool {
-    let is_tls = listener
-        .get("protocol")
-        .and_then(Value::as_str)
-        .is_some_and(|protocol| protocol.eq_ignore_ascii_case("TLS"));
-    !is_tls
-        || listener
-            .get("tls")
-            .and_then(|tls| tls.get("mode"))
-            .and_then(Value::as_str)
-            .is_some_and(|mode| mode.eq_ignore_ascii_case("Passthrough"))
+    crate::config_sources::k8s::listener_protocol_mode_is_supported(listener)
 }
 
 fn route_allowed_by_listener(
@@ -5577,23 +5567,33 @@ mod tests {
     }
 
     #[test]
-    fn tls_terminate_listener_and_tlsroute_are_rejected_fail_closed() {
+    fn tls_terminate_listener_without_certificate_refs_fails_closed_and_invalid_mode_is_unsupported()
+     {
         let gateway_class = ferrum_gateway_class();
         let gateway = object(
             "Gateway",
             "edge",
             json!({
                 "gatewayClassName": "ferrum",
-                "listeners": [{
-                    "name": "tls-terminate",
-                    "port": 15443,
-                    "protocol": "TLS",
-                    "tls": {"mode": "Terminate"},
-                    "allowedRoutes": {"kinds": [{"kind": "TLSRoute"}]}
-                }]
+                "listeners": [
+                    {
+                        "name": "tls-terminate",
+                        "port": 15443,
+                        "protocol": "TLS",
+                        "tls": {"mode": "Terminate"},
+                        "allowedRoutes": {"kinds": [{"kind": "TLSRoute"}]}
+                    },
+                    {
+                        "name": "tls-unsupported",
+                        "port": 15444,
+                        "protocol": "TLS",
+                        "tls": {"mode": "UnsupportedMode"},
+                        "allowedRoutes": {"kinds": [{"kind": "TLSRoute"}]}
+                    }
+                ]
             }),
         );
-        let route = object(
+        let route_term = object(
             "TLSRoute",
             "db",
             json!({
@@ -5602,33 +5602,59 @@ mod tests {
                 "rules": [{"backendRefs": [{"name": "db", "port": 5432}]}]
             }),
         );
+        let route_bad_mode = object(
+            "TLSRoute",
+            "db-bad",
+            json!({
+                "parentRefs": [{"name": "edge", "sectionName": "tls-unsupported"}],
+                "hostnames": ["bad.example.com"],
+                "rules": [{"backendRefs": [{"name": "db", "port": 5432}]}]
+            }),
+        );
 
-        let updates = plan_status_updates(&[gateway_class, gateway, route], options());
+        let updates = plan_status_updates(
+            &[gateway_class, gateway, route_term, route_bad_mode],
+            options(),
+        );
 
         let gateway_update = update_for(&updates, "Gateway", "edge");
-        let listener = listener_status_by_name(
+        let term_listener = listener_status_by_name(
             gateway_update.status["listeners"].as_array().unwrap(),
             "tls-terminate",
         );
-        assert_eq!(listener["attachedRoutes"].as_u64(), Some(0));
-        let listener_conditions = listener["conditions"].as_array().unwrap();
-        assert_condition(listener_conditions, "Accepted", "False");
+        assert_eq!(term_listener["attachedRoutes"].as_u64(), Some(1));
+        let term_conditions = term_listener["conditions"].as_array().unwrap();
+        assert_condition(term_conditions, "Accepted", "True");
+        assert_condition(term_conditions, "ResolvedRefs", "False");
         assert_eq!(
-            find_condition(listener_conditions, "Accepted")["reason"].as_str(),
+            find_condition(term_conditions, "ResolvedRefs")["reason"].as_str(),
+            Some("InvalidCertificateRef")
+        );
+        assert_condition(term_conditions, "Programmed", "False");
+
+        let bad_listener = listener_status_by_name(
+            gateway_update.status["listeners"].as_array().unwrap(),
+            "tls-unsupported",
+        );
+        assert_eq!(bad_listener["attachedRoutes"].as_u64(), Some(0));
+        let bad_conditions = bad_listener["conditions"].as_array().unwrap();
+        assert_condition(bad_conditions, "Accepted", "False");
+        assert_eq!(
+            find_condition(bad_conditions, "Accepted")["reason"].as_str(),
             Some("UnsupportedProtocol")
         );
-        assert_condition(listener_conditions, "Programmed", "False");
+        assert_condition(bad_conditions, "Programmed", "False");
 
-        let route_update = update_for(&updates, "TLSRoute", "db");
-        let route_conditions = route_update.status["parents"][0]["conditions"]
+        let bad_route_update = update_for(&updates, "TLSRoute", "db-bad");
+        let bad_route_conditions = bad_route_update.status["parents"][0]["conditions"]
             .as_array()
             .unwrap();
-        assert_condition(route_conditions, "Accepted", "False");
+        assert_condition(bad_route_conditions, "Accepted", "False");
         assert_eq!(
-            find_condition(route_conditions, "Accepted")["reason"].as_str(),
+            find_condition(bad_route_conditions, "Accepted")["reason"].as_str(),
             Some("NotAllowedByListeners")
         );
-        assert_condition(route_conditions, "Programmed", "False");
+        assert_condition(bad_route_conditions, "Programmed", "False");
     }
 
     #[test]
@@ -5742,11 +5768,11 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_tls_terminate_listener_cannot_claim_an_https_hostname() {
+    fn tls_terminate_listener_participates_in_hostname_arbitration_while_unsupported_mode_cannot() {
         let gateway_class = ferrum_gateway_class();
-        let mut unsupported = object(
+        let mut older_tls = object(
             "Gateway",
-            "edge-unsupported",
+            "edge-tls",
             json!({
                 "gatewayClassName": "ferrum",
                 "listeners": [{
@@ -5761,10 +5787,10 @@ mod tests {
                 }]
             }),
         );
-        unsupported.metadata.creation_timestamp = Some("2026-01-01T00:00:00Z".to_string());
-        let mut valid = object(
+        older_tls.metadata.creation_timestamp = Some("2026-01-01T00:00:00Z".to_string());
+        let mut newer_https = object(
             "Gateway",
-            "edge-valid",
+            "edge-https",
             json!({
                 "gatewayClassName": "ferrum",
                 "listeners": [{
@@ -5776,32 +5802,87 @@ mod tests {
                 }]
             }),
         );
-        valid.metadata.creation_timestamp = Some("2026-06-01T00:00:00Z".to_string());
+        newer_https.metadata.creation_timestamp = Some("2026-06-01T00:00:00Z".to_string());
         let secret_a = tls_secret("certificate-a", "default", true);
         let secret_b = tls_secret("certificate-b", "default", true);
 
         let updates = plan_status_updates(
-            &[gateway_class, unsupported, valid, secret_a, secret_b],
+            &[
+                gateway_class.clone(),
+                older_tls,
+                newer_https.clone(),
+                secret_a.clone(),
+                secret_b.clone(),
+            ],
             options(),
         );
 
-        let unsupported = update_for(&updates, "Gateway", "edge-unsupported");
-        let unsupported_listener = listener_status_by_name(
-            unsupported.status["listeners"].as_array().unwrap(),
+        let tls_gw = update_for(&updates, "Gateway", "edge-tls");
+        let tls_listener = listener_status_by_name(
+            tls_gw.status["listeners"].as_array().unwrap(),
             "tls-terminate",
         );
         assert_condition(
-            unsupported_listener["conditions"].as_array().unwrap(),
+            tls_listener["conditions"].as_array().unwrap(),
             "Accepted",
+            "True",
+        );
+        assert_condition(
+            tls_listener["conditions"].as_array().unwrap(),
+            "Conflicted",
             "False",
         );
 
-        let valid = update_for(&updates, "Gateway", "edge-valid");
+        let https_gw = update_for(&updates, "Gateway", "edge-https");
+        let https_listener =
+            listener_status_by_name(https_gw.status["listeners"].as_array().unwrap(), "https");
+        let https_conds = https_listener["conditions"].as_array().unwrap();
+        assert_condition(https_conds, "ResolvedRefs", "True");
+        assert_condition(https_conds, "Conflicted", "True");
+        assert_eq!(
+            find_condition(https_conds, "Conflicted")["reason"].as_str(),
+            Some("HostnameConflict")
+        );
+
+        // An unsupported `tls.mode` still cannot claim an HTTPS hostname.
+        let mut unsupported = object(
+            "Gateway",
+            "edge-unsupported",
+            json!({
+                "gatewayClassName": "ferrum",
+                "listeners": [{
+                    "name": "tls-bogus",
+                    "port": 443,
+                    "protocol": "TLS",
+                    "hostname": "shop.example.com",
+                    "tls": {
+                        "mode": "UnsupportedMode",
+                        "certificateRefs": [{"name": "certificate-a"}]
+                    }
+                }]
+            }),
+        );
+        unsupported.metadata.creation_timestamp = Some("2026-01-01T00:00:00Z".to_string());
+        let updates_bad = plan_status_updates(
+            &[gateway_class, unsupported, newer_https, secret_a, secret_b],
+            options(),
+        );
+        let bad_gw = update_for(&updates_bad, "Gateway", "edge-unsupported");
+        let bad_listener =
+            listener_status_by_name(bad_gw.status["listeners"].as_array().unwrap(), "tls-bogus");
+        assert_condition(
+            bad_listener["conditions"].as_array().unwrap(),
+            "Accepted",
+            "False",
+        );
+        let valid_https = update_for(&updates_bad, "Gateway", "edge-https");
         let valid_listener =
-            listener_status_by_name(valid.status["listeners"].as_array().unwrap(), "https");
-        let conditions = valid_listener["conditions"].as_array().unwrap();
-        assert_condition(conditions, "ResolvedRefs", "True");
-        assert_condition(conditions, "Conflicted", "False");
+            listener_status_by_name(valid_https.status["listeners"].as_array().unwrap(), "https");
+        assert_condition(
+            valid_listener["conditions"].as_array().unwrap(),
+            "Conflicted",
+            "False",
+        );
     }
 
     #[test]

@@ -1387,9 +1387,15 @@ pub(crate) fn dispatch_port_overrides_for_selected_subset(
                 passive.unhealthy_window_seconds = inherited.unhealthy_window_seconds;
                 passive.healthy_after_seconds = inherited.healthy_after_seconds;
                 passive.max_ejection_percent = inherited.max_ejection_percent;
+                passive.min_health_percent = inherited.min_health_percent;
                 passive.consecutive_error_mode = inherited.consecutive_error_mode;
                 passive.consecutive_5xx_ejection_disabled =
                     inherited.consecutive_5xx_ejection_disabled;
+                passive.consecutive_gateway_errors = inherited.consecutive_gateway_errors;
+                passive.consecutive_local_origin_failures =
+                    inherited.consecutive_local_origin_failures;
+                passive.split_external_local_origin_errors =
+                    inherited.split_external_local_origin_errors;
                 crate::modes::mesh::apply_outlier_detection_to_passive(&mut passive, outlier);
                 resolved.passive_health_check = Some(passive);
             }
@@ -1817,6 +1823,11 @@ fn default_healthy_status_codes() -> Vec<u16> {
 ///    (e.g., via the all-unhealthy fallback path), it is immediately
 ///    marked healthy.
 ///
+/// Maximum representable consecutive failure streak threshold in the packed
+/// 24-bit streak field of `TargetHealth`'s lock-free `AtomicU64` state.
+pub const MAX_CONSECUTIVE_OUTLIER_THRESHOLD: u32 = (1 << 24) - 1;
+
+/// Passive health check configuration for an upstream.
 /// Unknown keys are rejected (`deny_unknown_fields`) so a misspelled or
 /// removed field fails admission instead of being silently ignored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1841,6 +1852,15 @@ pub struct PassiveHealthCheck {
     /// `None` (default) = no cap (existing behavior).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ejection_percent: Option<u8>,
+    /// Minimum percentage of targets (0-100) that must remain healthy for
+    /// passive outlier detection to stay active (Envoy / Istio
+    /// `outlierDetection.minHealthPercent`). When applying passive ejections
+    /// would leave the pool's healthy percentage strictly below this floor,
+    /// passive outlier ejections are disabled for that selection and all
+    /// passive-only ejections are re-admitted. `None` or `Some(0)` disables
+    /// the floor (default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_health_percent: Option<u8>,
     /// Evaluate `unhealthy_threshold` against the target's CONSECUTIVE failure
     /// streak instead of the sliding-window failure count (issue #4292).
     ///
@@ -1856,14 +1876,33 @@ pub struct PassiveHealthCheck {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub consecutive_error_mode: bool,
     /// When true, the Istio consecutive-5xx detector is disabled
-    /// (`consecutive5xxErrors: 0`). Matching `unhealthy_status_codes` and
-    /// locally originated `connection_error` values are ignored (Envoy's
-    /// default `splitExternalLocalOriginErrors=false` puts those connection
-    /// failures in the same 5xx bucket; Ferrum has no split local-origin
-    /// bucket). Normally set by translated DestinationRules; direct native
-    /// configuration may opt into the same sentinel explicitly.
+    /// (`consecutive5xxErrors: 0`). Matching `unhealthy_status_codes` (and
+    /// locally originated `connection_error` values when
+    /// `split_external_local_origin_errors` is false) do not increment the 5xx
+    /// bucket. Gateway-error and split local-origin detectors, if configured,
+    /// remain independent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub consecutive_5xx_ejection_disabled: bool,
+    /// Number of consecutive gateway errors (`502`, `503`, `504`, plus locally
+    /// originated `connection_error` when `split_external_local_origin_errors`
+    /// is false) before ejecting a target (Istio `consecutiveGatewayErrors`).
+    /// `None` or `Some(0)` disables the gateway-error bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consecutive_gateway_errors: Option<u32>,
+    /// Number of consecutive locally originated transport failures
+    /// (`connection_error == true`) before ejecting a target when
+    /// `split_external_local_origin_errors` is true (Istio
+    /// `consecutiveLocalOriginFailures`). `None` or `Some(0)` disables the
+    /// local-origin bucket; ignored when `split_external_local_origin_errors`
+    /// is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consecutive_local_origin_failures: Option<u32>,
+    /// When true, locally originated failures (`connection_error == true`) are
+    /// tracked in the dedicated `consecutive_local_origin_failures` bucket and
+    /// excluded from the external `5xx` and `gateway` buckets (Istio
+    /// `splitExternalLocalOriginErrors`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split_external_local_origin_errors: bool,
 }
 
 impl Default for PassiveHealthCheck {
@@ -1874,8 +1913,12 @@ impl Default for PassiveHealthCheck {
             unhealthy_window_seconds: default_passive_window(),
             healthy_after_seconds: default_passive_healthy_after(),
             max_ejection_percent: None,
+            min_health_percent: None,
             consecutive_error_mode: false,
             consecutive_5xx_ejection_disabled: false,
+            consecutive_gateway_errors: None,
+            consecutive_local_origin_failures: None,
+            split_external_local_origin_errors: false,
         }
     }
 }
@@ -3844,6 +3887,15 @@ pub struct GatewayConfig {
     /// set is never consulted on the request path.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub http_tls_listen_ports: BTreeSet<(String, u16)>,
+    /// `(namespace, listen_port)` pairs whose terminating TCP/TLS stream
+    /// listener disables HTTP ALPN advertisement (populated for Gateway API
+    /// `TLSRoute` Terminate listeners so arbitrary non-HTTP protocols over TLS
+    /// succeed without depending on proxy ID naming conventions).
+    ///
+    /// Empty for non-Kubernetes / manually authored configs so pre-existing
+    /// native/mesh terminating TCP listeners preserve their exact ALPN list.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub stream_tls_alpn_disabled_ports: BTreeSet<(String, u16)>,
     /// Authoritative mesh config revision for this snapshot (issue #2473).
     ///
     /// DERIVED, CP-in-memory only: `#[serde(skip)]`, so it never rides the
@@ -6451,11 +6503,12 @@ impl GatewayConfig {
                 // silently inert — the operator believed the listener admitted
                 // one hostname while it actually admitted every connection on
                 // the port. Reject with a field-specific diagnostic instead.
-                if !proxy.hosts.is_empty() && !proxy.joins_opaque_tls_sni_plane() {
+                if !proxy.hosts.is_empty() && !proxy.joins_tls_sni_plane() {
                     errors.push(format!(
                         "Stream proxy {:?} (scheme {}) sets hosts but cannot route by SNI — \
-                         hosts is a TLS server_name predicate and requires an opaque listener \
-                         (passthrough: true, or backend_scheme tcp with frontend_tls: false)",
+                         hosts is a TLS server_name predicate and requires a TLS SNI listener \
+                         (passthrough: true, backend_scheme tcp with frontend_tls: false, or \
+                         backend_scheme tcp/tcps with frontend_tls: true)",
                         proxy.id,
                         proxy.scheme_display()
                     ));
@@ -6522,6 +6575,17 @@ impl GatewayConfig {
                     .iter()
                     .all(|p| !p.passthrough && p.joins_opaque_tls_sni_plane())
                 && proxies_on_port.iter().any(|p| !p.hosts.is_empty());
+            // Terminating-TLS SNI group (e.g. Gateway API TLSRoute Terminate):
+            // every candidate terminates frontend TLS (`frontend_tls: true`,
+            // `passthrough: false`) on `tcp`/`tcps` and at least one declares
+            // `hosts`. The listener peeks ClientHello SNI non-destructively to
+            // pick the route, terminates TLS via `TlsAcceptor`, verifies
+            // post-handshake `server_name()`, and relays to the backend.
+            let terminating_sni_group = !all_passthrough
+                && proxies_on_port
+                    .iter()
+                    .all(|p| p.joins_terminating_tls_sni_plane())
+                && proxies_on_port.iter().any(|p| !p.hosts.is_empty());
             let stream_match_group = proxies_on_port.iter().all(|p| {
                 !p.passthrough
                     && matches!(p.dispatch_kind, DispatchKind::TcpRaw | DispatchKind::TcpTls)
@@ -6548,7 +6612,11 @@ impl GatewayConfig {
                 continue;
             }
 
-            if !all_passthrough && !opaque_sni_group && !stream_match_group {
+            if !all_passthrough
+                && !opaque_sni_group
+                && !terminating_sni_group
+                && !stream_match_group
+            {
                 let mixed_passthrough = proxies_on_port.iter().any(|p| p.passthrough);
                 if mixed_passthrough {
                     errors.push(format!(
@@ -6560,16 +6628,28 @@ impl GatewayConfig {
                     ));
                     continue;
                 }
+                let mixed_frontend_tls = proxies_on_port.iter().any(|p| p.frontend_tls)
+                    && proxies_on_port.iter().any(|p| !p.frontend_tls);
+                if mixed_frontend_tls {
+                    errors.push(format!(
+                        "Duplicate listen_port \"{}\" mixes frontend_tls settings — every \
+                         candidate sharing a port must agree on frontend_tls before route \
+                         resolution",
+                        port
+                    ));
+                    continue;
+                }
                 let non_sni: Vec<&str> = proxies_on_port
                     .iter()
-                    .filter(|p| !p.joins_opaque_tls_sni_plane())
+                    .filter(|p| !p.joins_tls_sni_plane())
                     .map(|p| p.id.as_str())
                     .collect();
                 errors.push(format!(
                     "Duplicate listen_port \"{}\" — proxies sharing a port must form one shared \
                      listener: \
-                     all passthrough: true, all opaque tcp listeners with at least one declaring hosts \
-                     (SNI routing), or an L4 stream_match group. Offending: {}",
+                     all passthrough: true, all opaque tcp listeners with at least one declaring \
+                     hosts (SNI routing), all terminating tcp/tcps listeners (frontend_tls: true) \
+                     with at least one declaring hosts, or an L4 stream_match group. Offending: {}",
                     port,
                     if non_sni.is_empty() {
                         "no candidate declares hosts or stream_match".to_string()
@@ -6656,7 +6736,8 @@ impl GatewayConfig {
                 }
             }
 
-            if stream_match_group && !all_passthrough && !opaque_sni_group {
+            if stream_match_group && !all_passthrough && !opaque_sni_group && !terminating_sni_group
+            {
                 // Non-passthrough L4 match groups: at most one catch-all
                 // (empty / absent stream_match) so OR selection stays deterministic.
                 let catch_all = proxies_on_port
@@ -8853,6 +8934,29 @@ impl Proxy {
     #[inline]
     pub fn joins_opaque_tls_sni_plane(&self) -> bool {
         self.passthrough || (!self.frontend_tls && self.effective_scheme() == BackendScheme::Tcp)
+    }
+
+    /// Whether this stream proxy belongs to the **terminating-TLS SNI routing
+    /// plane** (e.g. Gateway API `TLSRoute` Terminate mode): it terminates
+    /// frontend TLS (`frontend_tls: true`, `passthrough: false`) on a TCP or
+    /// TCPS stream listener, peeks ClientHello SNI non-destructively to select
+    /// the route, verifies post-handshake `server_name()`, and relays decrypted
+    /// bytes to the backend.
+    #[inline]
+    pub fn joins_terminating_tls_sni_plane(&self) -> bool {
+        !self.passthrough
+            && self.frontend_tls
+            && matches!(
+                self.effective_scheme(),
+                BackendScheme::Tcp | BackendScheme::Tcps
+            )
+    }
+
+    /// Whether this stream proxy can route by TLS ClientHello SNI (`hosts`),
+    /// either on the opaque-TLS plane or the terminating-TLS plane.
+    #[inline]
+    pub fn joins_tls_sni_plane(&self) -> bool {
+        self.joins_opaque_tls_sni_plane() || self.joins_terminating_tls_sni_plane()
     }
 
     /// Whether this proxy belongs to the **NodeWaypoint UDP destination
@@ -11547,6 +11651,31 @@ impl HealthCheckConfig {
                 errors.push(format!(
                     "`passive.max_ejection_percent` must be between 0 and 100 (got \"{}\")",
                     pct
+                ));
+            }
+            // min_health_percent: 0-100
+            if let Some(pct) = passive.min_health_percent
+                && pct > 100
+            {
+                errors.push(format!(
+                    "`passive.min_health_percent` must be between 0 and 100 (got \"{}\")",
+                    pct
+                ));
+            }
+            if let Some(threshold) = passive.consecutive_gateway_errors
+                && threshold > MAX_CONSECUTIVE_OUTLIER_THRESHOLD
+            {
+                errors.push(format!(
+                    "`passive.consecutive_gateway_errors` must be between 0 and {} (got \"{}\")",
+                    MAX_CONSECUTIVE_OUTLIER_THRESHOLD, threshold
+                ));
+            }
+            if let Some(threshold) = passive.consecutive_local_origin_failures
+                && threshold > MAX_CONSECUTIVE_OUTLIER_THRESHOLD
+            {
+                errors.push(format!(
+                    "`passive.consecutive_local_origin_failures` must be between 0 and {} (got \"{}\")",
+                    MAX_CONSECUTIVE_OUTLIER_THRESHOLD, threshold
                 ));
             }
         }

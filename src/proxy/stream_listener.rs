@@ -268,6 +268,11 @@ struct ListenerHandle {
     scheme: BackendScheme,
     frontend_tls: bool,
     passthrough: bool,
+    /// Whether this terminating TCP/TLS listener uses the ALPN-free companion
+    /// `ServerConfig` (true for SNI-routed terminating listeners and Gateway
+    /// API `TLSRoute` Terminate listeners; false for legacy/mesh listeners so
+    /// their existing ALPN negotiation stays unchanged). Part of restart identity.
+    disable_alpn: bool,
     /// Whether this listener was spawned with the datagram client-address
     /// metadata gate engaged (issue #3289). Part of the restart key.
     datagram_client_address: bool,
@@ -802,15 +807,63 @@ struct StreamListenerKeyCandidate {
     node_waypoint_udp_destination_member: bool,
 }
 
-/// Whether a stream proxy belongs to the **opaque-TLS SNI routing plane**: it
-/// never terminates or re-originates TLS, so a client's ClientHello reaches the
-/// backend verbatim and `server_name` is a usable route predicate.
+/// Whether a stream proxy belongs to a **TLS SNI routing plane** (opaque-TLS
+/// passthrough/plain TCP, or terminating frontend-TLS TCP/TCPS such as Gateway
+/// API `TLSRoute` Terminate mode).
 ///
-/// Mirrors `Proxy::joins_opaque_tls_sni_plane` on the config type; both must
-/// stay in step or a listener would be grouped one way and validated another.
+/// Mirrors `Proxy::joins_tls_sni_plane` on the config type; both must stay in
+/// step or a listener would be grouped one way and validated another.
 #[inline]
 fn joins_sni_plane(passthrough: bool, scheme: BackendScheme, frontend_tls: bool) -> bool {
-    passthrough || (!frontend_tls && matches!(scheme, BackendScheme::Tcp))
+    passthrough
+        || (!frontend_tls && matches!(scheme, BackendScheme::Tcp))
+        || (!passthrough
+            && frontend_tls
+            && matches!(scheme, BackendScheme::Tcp | BackendScheme::Tcps))
+}
+
+/// Whether a terminating TCP/TLS stream listener should use the ALPN-free
+/// companion `rustls::ServerConfig` instead of the shared HTTP/mesh config.
+///
+/// Scoped to newly introduced terminating-TLS SNI groups (`sni_ids.is_some()`)
+/// and explicitly marked `(namespace, port)` listeners in
+/// `GatewayConfig::stream_tls_alpn_disabled_ports` (populated for Gateway API
+/// `TLSRoute` Terminate listeners). Pre-existing native TCP/TCPS and
+/// mesh-shared TLS listeners stay on their exact original `ServerConfig` and
+/// ALPN list regardless of proxy ID naming.
+#[inline]
+fn listener_disables_frontend_alpn(
+    frontend_tls: bool,
+    passthrough: bool,
+    config: &GatewayConfig,
+    identity: &NamespacedResourceId,
+    port: u16,
+    sni_ids: Option<&[NamespacedResourceId]>,
+) -> bool {
+    frontend_tls
+        && !passthrough
+        && (sni_ids.is_some()
+            || config
+                .stream_tls_alpn_disabled_ports
+                .iter()
+                .any(|(ns, p)| *p == port && ns == &identity.namespace))
+}
+
+/// Build the stream-listener companion `rustls::ServerConfig` with
+/// `alpn_protocols` cleared so terminating raw-TCP/TLS listeners (such as
+/// Gateway API `TLSRoute` Terminate mode) accept arbitrary non-HTTP client ALPN
+/// proposals instead of failing with `NoApplicationProtocol` against HTTP's
+/// `["h2", "http/1.1"]` list.
+fn stream_server_config_without_alpn(
+    tls_config: Option<&Arc<rustls::ServerConfig>>,
+) -> Option<Arc<rustls::ServerConfig>> {
+    let cfg = tls_config?;
+    if cfg.alpn_protocols.is_empty() {
+        return Some(Arc::clone(cfg));
+    }
+    let mut cloned = (**cfg).clone();
+    cloned.alpn_protocols.clear();
+    Some(Arc::new(cloned))
 }
 
 /// Whether a candidate is a member of its port's `__sni_{port}` group.
@@ -1053,6 +1106,7 @@ struct DesiredStreamListener {
     scheme: BackendScheme,
     frontend_tls: bool,
     passthrough: bool,
+    disable_alpn: bool,
     /// Whether this listener runs the datagram client-address metadata gate:
     /// `stream_proxy_protocol: true` on a udp/dtls proxy (issue #3289). Part of
     /// the restart key — the receive loop captures the gate at spawn, so a
@@ -1235,6 +1289,11 @@ pub struct StreamListenerManager {
     /// loaded after `ProxyState::new()` (e.g., file mode where TLS certs are
     /// validated after the proxy state is built).
     frontend_tls_config: Arc<arc_swap::ArcSwap<Option<Arc<rustls::ServerConfig>>>>,
+    /// Companion stream-listener `ServerConfig` with `alpn_protocols` cleared
+    /// (same `CertResolver`, client verifier, cipher suites, and TLS versions
+    /// as `frontend_tls_config`). Kept alongside `frontend_tls_config` so
+    /// `snapshot_frontend_tls_config()` preserves exact `Arc` pointer identity.
+    frontend_tls_stream_config: Arc<arc_swap::ArcSwap<Option<Arc<rustls::ServerConfig>>>>,
     /// DTLS frontend source identity for UDP stream proxies with
     /// `frontend_tls: true`. Stored as a single ArcSwap payload so cert/key
     /// and optional client-CA source strings are published atomically to
@@ -1613,6 +1672,9 @@ impl StreamListenerManager {
             request_epoch,
             circuit_breaker_cache,
             health_checker,
+            frontend_tls_stream_config: Arc::new(arc_swap::ArcSwap::new(Arc::new(
+                stream_server_config_without_alpn(frontend_tls_config.as_ref()),
+            ))),
             frontend_tls_config: Arc::new(arc_swap::ArcSwap::new(Arc::new(frontend_tls_config))),
             frontend_dtls_material: arc_swap::ArcSwap::new(Arc::new(None)),
             frontend_dtls_generation: Arc::new(arc_swap::ArcSwap::new(Arc::new(None))),
@@ -1969,6 +2031,9 @@ impl StreamListenerManager {
     /// a no-op when there are no stream proxies in the config yet.
     pub async fn set_frontend_tls_config(&self, tls_config: Option<Arc<rustls::ServerConfig>>) {
         let is_some = tls_config.is_some();
+        let stream_config = stream_server_config_without_alpn(tls_config.as_ref());
+        self.frontend_tls_stream_config
+            .store(Arc::new(stream_config));
         self.frontend_tls_config.store(Arc::new(tls_config));
         // Reconcile to start any listeners that were deferred due to missing TLS config.
         if is_some {
@@ -2054,6 +2119,9 @@ impl StreamListenerManager {
     /// (followed by a static lifetime — those modes do not call swap).
     /// Mesh reload never live-swaps dedicated `FERRUM_DTLS_*` servers.
     pub fn swap_frontend_tls_config(&self, tls_config: Option<Arc<rustls::ServerConfig>>) {
+        let stream_config = stream_server_config_without_alpn(tls_config.as_ref());
+        self.frontend_tls_stream_config
+            .store(Arc::new(stream_config));
         self.frontend_tls_config.store(Arc::new(tls_config));
     }
 
@@ -2816,6 +2884,14 @@ impl StreamListenerManager {
             } else {
                 Vec::new()
             };
+            let disable_alpn = listener_disables_frontend_alpn(
+                entry.frontend_tls,
+                entry.passthrough,
+                &current_config,
+                identity,
+                entry.port,
+                None,
+            );
             effective_desired.insert(
                 identity.runtime_key(),
                 DesiredStreamListener {
@@ -2825,6 +2901,7 @@ impl StreamListenerManager {
                     scheme: entry.scheme,
                     frontend_tls: entry.frontend_tls,
                     passthrough: entry.passthrough,
+                    disable_alpn,
                     datagram_client_address: entry.runs_datagram_client_address_gate(),
                     udp_amplification_restart_key,
                     backend_tls_reload_key: entry.backend_tls_reload_key.clone(),
@@ -2851,6 +2928,7 @@ impl StreamListenerManager {
                         scheme: entry.scheme,
                         frontend_tls: entry.frontend_tls,
                         passthrough: false,
+                        disable_alpn: false,
                         datagram_client_address: entry.runs_datagram_client_address_gate(),
                         udp_amplification_restart_key,
                         backend_tls_reload_key: entry.backend_tls_reload_key.clone(),
@@ -2879,6 +2957,14 @@ impl StreamListenerManager {
             if let Some(entry) = desired.get(representative) {
                 let udp_amplification_restart_key =
                     udp_amplification_restart_key_for_ids(ids, &desired);
+                let disable_alpn = listener_disables_frontend_alpn(
+                    entry.frontend_tls,
+                    entry.passthrough,
+                    &current_config,
+                    representative,
+                    entry.port,
+                    Some(ids.as_slice()),
+                );
                 effective_desired.insert(
                     key,
                     DesiredStreamListener {
@@ -2888,6 +2974,7 @@ impl StreamListenerManager {
                         scheme: entry.scheme,
                         frontend_tls: entry.frontend_tls,
                         passthrough: entry.passthrough,
+                        disable_alpn,
                         datagram_client_address: entry.runs_datagram_client_address_gate(),
                         udp_amplification_restart_key,
                         backend_tls_reload_key: entry.backend_tls_reload_key.clone(),
@@ -2904,6 +2991,14 @@ impl StreamListenerManager {
                 continue;
             };
             if let Some(entry) = desired.get(representative) {
+                let disable_alpn = listener_disables_frontend_alpn(
+                    entry.frontend_tls,
+                    false,
+                    &current_config,
+                    representative,
+                    entry.port,
+                    None,
+                );
                 effective_desired.insert(
                     key,
                     DesiredStreamListener {
@@ -2913,6 +3008,7 @@ impl StreamListenerManager {
                         scheme: entry.scheme,
                         frontend_tls: entry.frontend_tls,
                         passthrough: false,
+                        disable_alpn,
                         datagram_client_address: entry.runs_datagram_client_address_gate(),
                         udp_amplification_restart_key: Vec::new(),
                         backend_tls_reload_key: entry.backend_tls_reload_key.clone(),
@@ -3008,6 +3104,7 @@ impl StreamListenerManager {
                 scheme,
                 frontend_tls,
                 passthrough,
+                disable_alpn,
                 datagram_client_address,
                 udp_amplification_restart_key,
                 backend_tls_reload_key,
@@ -3034,6 +3131,7 @@ impl StreamListenerManager {
                 || handle.scheme != *scheme
                 || handle.frontend_tls != *frontend_tls
                 || handle.passthrough != *passthrough
+                || handle.disable_alpn != *disable_alpn
                 // The datagram client-address gate is captured at spawn, so
                 // enabling or disabling it must restart the listener.
                 || handle.datagram_client_address != *datagram_client_address
@@ -3197,6 +3295,7 @@ impl StreamListenerManager {
                 scheme,
                 frontend_tls,
                 passthrough,
+                disable_alpn,
                 datagram_client_address,
                 udp_amplification_restart_key,
                 backend_tls_reload_key,
@@ -3789,7 +3888,11 @@ impl StreamListenerManager {
                 // hand them a fresh per-listener empty slot so the listener task
                 // is unconditionally typed and we don't fork the call path.
                 let tls_slot = if *frontend_tls && !*passthrough {
-                    Arc::clone(&self.frontend_tls_config)
+                    if *disable_alpn {
+                        Arc::clone(&self.frontend_tls_stream_config)
+                    } else {
+                        Arc::clone(&self.frontend_tls_config)
+                    }
                 } else {
                     Arc::new(arc_swap::ArcSwap::new(Arc::new(None)))
                 };
@@ -3948,6 +4051,7 @@ impl StreamListenerManager {
                     scheme: *scheme,
                     frontend_tls: *frontend_tls,
                     passthrough: *passthrough,
+                    disable_alpn: *disable_alpn,
                     datagram_client_address: *datagram_client_address,
                     udp_amplification_restart_key: udp_amplification_restart_key.clone(),
                     backend_tls_reload_key: backend_tls_reload_key.clone(),

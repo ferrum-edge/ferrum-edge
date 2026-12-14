@@ -1962,6 +1962,12 @@ fn merge_http_tls_listen_ports(
     merged
         .http_tls_listen_ports
         .extend(k8s_config.http_tls_listen_ports.iter().cloned());
+    merged.stream_tls_alpn_disabled_ports.retain(|entry| {
+        !namespace_is_managed(&entry.0, managed_namespaces) && claimed.contains(entry)
+    });
+    merged
+        .stream_tls_alpn_disabled_ports
+        .extend(k8s_config.stream_tls_alpn_disabled_ports.iter().cloned());
 }
 
 fn merge_k8s_frontend_tls(merged: &mut GatewayConfig, k8s_config: &GatewayConfig) {
@@ -2007,6 +2013,7 @@ fn stable_config_value(config: &GatewayConfig) -> Value {
         // listener flipping HTTP<->HTTPS leaves every other field identical,
         // and a dedupe that ignored it would keep serving the old class.
         "http_tls_listen_ports": &config.http_tls_listen_ports,
+        "stream_tls_alpn_disabled_ports": &config.stream_tls_alpn_disabled_ports,
         "mesh": &config.mesh,
     });
     strip_volatile_timestamps(&mut value);

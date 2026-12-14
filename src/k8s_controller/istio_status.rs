@@ -103,9 +103,9 @@ use crate::config_sources::k8s::{
     K8sObject, K8sTranslateError, K8sTranslation, K8sTranslationOptions, SidecarOutboundPolicy,
     classify_sidecar_outbound_traffic_policy, refused_sidecar, route_local_fault_delay_for_rule,
     service_entry_endpoint_is_network_gateway_only, service_entry_port_protocol_is_udp,
-    service_entry_spec_has_unresolvable_stream_wildcard_host, sidecar_selector_from_istio,
-    translate_k8s_objects_collecting_skips, workload_entry_service_key_from_host,
-    workload_selector_from_istio,
+    service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count,
+    sidecar_selector_from_istio, translate_k8s_objects_collecting_skips,
+    workload_entry_service_key_from_host, workload_selector_from_istio,
 };
 use crate::k8s_controller::metrics::ControllerMetrics;
 use crate::k8s_controller::status::StatusTranslationReuse;
@@ -1098,10 +1098,10 @@ fn destination_rule_status(
             // connectionPool.tcp.connectTimeout (overrides backend_connect_timeout_ms
             // for subset-bound proxies), portLevelSettings[].tls (per-port backend
             // TLS projected onto the effective proxy's resolved_tls), and the full
-            // per-subset outlierDetection — both the *thresholds* (consecutive
-            // errors / interval / base-ejection / min-health) and the
-            // *maxEjectionPercent cap*, the latter resolved by
-            // `LoadBalancerCache::max_ejection_percent_resolved_from` with the
+            // per-subset outlierDetection — thresholds (consecutive 5xx / gateway /
+            // local-origin / splitExternalLocalOriginErrors / interval / base-ejection)
+            // plus both `maxEjectionPercent` and `minHealthPercent` bounds resolved by
+            // `LoadBalancerCache::passive_ejection_bounds_resolved_from` with the
             // same per-port > per-subset > upstream precedence as the thresholds.
             // `subsets[].trafficPolicy.portLevelSettings` remains deferred (not
             // applied; Istio's highest-precedence tier) — keep in sync with
@@ -1113,7 +1113,6 @@ fn destination_rule_status(
                 deferred.push(DEFERRED_SUBSET_PORT_LEVEL_SETTINGS);
             }
             deferred.extend(deferred_locality_lb_fields(&object.spec));
-            deferred.extend(deferred_outlier_detection_fields(&object.spec));
             let message = if deferred.is_empty() {
                 format!("Ferrum accepted this DestinationRule (host: {host})")
             } else {
@@ -1257,121 +1256,6 @@ fn has_failover_priority(locality: &Value) -> bool {
         .get("failoverPriority")
         .and_then(Value::as_array)
         .is_some_and(|entries| !entries.is_empty())
-}
-
-/// `outlierDetection` fields the translator parses past but never applies
-/// (issue #4292), across top-level, `portLevelSettings`, and subset policies.
-///
-/// Kept in sync with `DEFERRED_OUTLIER_DETECTION_FIELDS` and
-/// `SPLIT_EXTERNAL_LOCAL_ORIGIN_ERRORS_FIELD` in
-/// `src/config_sources/k8s/istio.rs`. Labels name the FIELD only, never the
-/// operator's configured value.
-fn deferred_outlier_detection_fields(spec: &Value) -> Vec<&'static str> {
-    let has_field = |field: &str| {
-        outlier_detection_blocks(spec)
-            .into_iter()
-            .any(|block| block.get(field).is_some())
-    };
-    let mut deferred = Vec::new();
-    if has_field("consecutiveGatewayErrors") {
-        deferred.push(
-            "trafficPolicy.outlierDetection.consecutiveGatewayErrors (not applied: gateway-error \
-             ejection is not tracked separately from consecutive5xxErrors)",
-        );
-    }
-    if has_field("consecutiveLocalOriginFailures") {
-        deferred.push(
-            "trafficPolicy.outlierDetection.consecutiveLocalOriginFailures (not applied: \
-             local-origin failures are not counted in a separate bucket)",
-        );
-    }
-    if has_field("minHealthPercent") {
-        deferred.push(
-            "trafficPolicy.outlierDetection.minHealthPercent (not applied: ejection is bounded by \
-             maxEjectionPercent only)",
-        );
-    }
-    deferred.extend(deferred_split_local_origin_fields(spec));
-    deferred
-}
-
-/// `outlierDetection.splitExternalLocalOriginErrors: true`, labelled with the
-/// policy tier that carries it. Only `true` is a gap: `false` (Istio's
-/// default) is the single shared bucket Ferrum always uses.
-///
-/// Covers exactly the tiers the translator inspects: top-level,
-/// top-level `portLevelSettings[]`, and `subsets[].trafficPolicy`. A subset's
-/// own `portLevelSettings` are never parsed and are reported as a whole by
-/// [`DEFERRED_SUBSET_PORT_LEVEL_SETTINGS`].
-fn deferred_split_local_origin_fields(spec: &Value) -> Vec<&'static str> {
-    fn split_enabled(policy: Option<&Value>) -> bool {
-        policy
-            .and_then(|policy| policy.get("outlierDetection"))
-            .and_then(|outlier| outlier.get("splitExternalLocalOriginErrors"))
-            .and_then(Value::as_bool)
-            == Some(true)
-    }
-
-    let mut deferred = Vec::new();
-    let top_level = spec.get("trafficPolicy");
-    if split_enabled(top_level) {
-        deferred.push(DEFERRED_SPLIT_LOCAL_ORIGIN_TOP_LEVEL);
-    }
-    if top_level
-        .and_then(|policy| policy.get("portLevelSettings"))
-        .and_then(Value::as_array)
-        .is_some_and(|ports| ports.iter().any(|port| split_enabled(Some(port))))
-    {
-        deferred.push(DEFERRED_SPLIT_LOCAL_ORIGIN_PORT_LEVEL);
-    }
-    if spec
-        .get("subsets")
-        .and_then(Value::as_array)
-        .is_some_and(|subsets| {
-            subsets
-                .iter()
-                .any(|subset| split_enabled(subset.get("trafficPolicy")))
-        })
-    {
-        deferred.push(DEFERRED_SPLIT_LOCAL_ORIGIN_SUBSET);
-    }
-    deferred
-}
-
-const DEFERRED_SPLIT_LOCAL_ORIGIN_TOP_LEVEL: &str = "trafficPolicy.outlierDetection.splitExternalLocalOriginErrors (not applied: local-origin \
-     failures share the consecutive5xxErrors bucket)";
-const DEFERRED_SPLIT_LOCAL_ORIGIN_PORT_LEVEL: &str = "trafficPolicy.portLevelSettings[].outlierDetection.splitExternalLocalOriginErrors (not \
-     applied: local-origin failures share the consecutive5xxErrors bucket)";
-const DEFERRED_SPLIT_LOCAL_ORIGIN_SUBSET: &str = "subsets[].trafficPolicy.outlierDetection.splitExternalLocalOriginErrors (not applied: \
-     local-origin failures share the consecutive5xxErrors bucket)";
-
-/// Every `outlierDetection` block in a DestinationRule spec: top-level,
-/// per-port, per-subset, and per-subset-per-port.
-fn outlier_detection_blocks(spec: &Value) -> Vec<&Value> {
-    fn push_policy<'a>(policy: Option<&'a Value>, policies: &mut Vec<&'a Value>) {
-        let Some(policy) = policy else {
-            return;
-        };
-        policies.push(policy);
-        if let Some(ports) = policy.get("portLevelSettings").and_then(Value::as_array) {
-            policies.extend(ports.iter());
-        }
-    }
-
-    let mut policies: Vec<&Value> = Vec::new();
-    push_policy(spec.get("trafficPolicy"), &mut policies);
-    for subset in spec
-        .get("subsets")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        push_policy(subset.get("trafficPolicy"), &mut policies);
-    }
-    policies
-        .into_iter()
-        .filter_map(|policy| policy.get("outlierDetection"))
-        .collect()
 }
 
 /// Collect the deferred `connectionPool.http.*` field labels.
@@ -1851,12 +1735,46 @@ fn service_entry_status(
         .and_then(Value::as_array)
         .map(|v| v.len())
         .unwrap_or(0);
-    let endpoint_count = object
+    let declared_endpoint_count = object
         .spec
         .get("endpoints")
         .and_then(Value::as_array)
         .map(|v| v.len())
         .unwrap_or(0);
+    let declared_active_endpoint_count = object
+        .spec
+        .get("endpoints")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|ep| ep.get("weight").and_then(Value::as_u64) != Some(0))
+                .count()
+        })
+        .unwrap_or(0);
+    // When `spec.workloadSelector` is present and translation succeeded, report
+    // the resolved endpoint count selected from matching Pods/WorkloadEntries
+    // rather than raw `spec.endpoints`. Wildcard stream admission checks count
+    // only non-drained (`weight != Some(0)`) endpoints.
+    let translated_entry = result
+        .ok()
+        .and_then(|translation| translation.config.mesh.as_deref())
+        .and_then(|mesh| {
+            mesh.service_entries.iter().find(|entry| {
+                entry.namespace == object.metadata.namespace && entry.name == object.metadata.name
+            })
+        });
+    let endpoint_count = translated_entry
+        .map(|entry| entry.endpoints.len())
+        .unwrap_or(declared_endpoint_count);
+    let active_endpoint_count = translated_entry
+        .map(|entry| {
+            entry
+                .endpoints
+                .iter()
+                .filter(|ep| ep.weight != Some(0))
+                .count()
+        })
+        .unwrap_or(declared_active_endpoint_count);
     let port_count = object
         .spec
         .get("ports")
@@ -1898,7 +1816,10 @@ fn service_entry_status(
     // host on its stream ports) exactly as the UDP lane does. HTTP-family
     // ports are exempt: dispatch replaces the wildcard target with the
     // matching request authority before DNS, SNI, and pool selection.
-    if service_entry_spec_has_unresolvable_stream_wildcard_host(&object.spec) {
+    if service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count(
+        &object.spec,
+        active_endpoint_count,
+    ) {
         deferred.push(
             "spec.hosts[]: wildcard host on a stream-family port — egress materialization \
              deferred (a stream-family wildcard host is only materializable with \
@@ -1924,15 +1845,40 @@ fn service_entry_status(
         );
     }
 
-    // `spec.workloadSelector` is translated onto `ServiceEntry.workload_selector`
-    // but nothing consumes it: Ferrum does not select the entry's endpoints from
-    // the matching Pods/WorkloadEntries (Istio's meaning), so the entry serves
-    // only its declared `endpoints[]` (issue #7243).
-    if object.spec.get("workloadSelector").is_some() {
-        deferred.push(
-            "spec.workloadSelector — endpoint selection from the selected workloads is \
-             not implemented; only the declared endpoints[] are used",
-        );
+    // `spec.workloadSelector` resolves matching same-namespace Pods and
+    // WorkloadEntries only when `resolution: STATIC`, `labels` is non-empty,
+    // and no explicit `spec.endpoints[]` are declared. Non-STATIC resolutions,
+    // empty label maps, and legacy combined `workloadSelector` + `endpoints[]`
+    // declarations remain accepted for Istio / 1.1.1 compatibility, so surface
+    // the deferred/deprecated behavior explicitly while keeping
+    // `FerrumAccepted=True`.
+    if let Some(ws) = object
+        .spec
+        .get("workloadSelector")
+        .and_then(Value::as_object)
+    {
+        if declared_endpoint_count > 0 {
+            deferred.push(
+                "spec.workloadSelector — deprecated when combined with explicit \
+                 spec.endpoints[] (explicit endpoints[] remain authoritative; remove one \
+                 before the next major release)",
+            );
+        } else {
+            if !resolution.eq_ignore_ascii_case("STATIC") {
+                deferred.push(
+                    "spec.workloadSelector — workload-selected endpoints are only materialized \
+                     for resolution: STATIC",
+                );
+            }
+            let has_labels = ws
+                .get("labels")
+                .and_then(Value::as_object)
+                .is_some_and(|labels| !labels.is_empty());
+            if !has_labels {
+                deferred
+                    .push("spec.workloadSelector.labels — empty label map selects no workloads");
+            }
+        }
     }
 
     match result {

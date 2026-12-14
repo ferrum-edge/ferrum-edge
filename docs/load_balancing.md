@@ -614,13 +614,18 @@ upstreams:
 | `unhealthy_window_seconds` | integer | `30` | Time window for windowed failure counting; not consulted in consecutive mode |
 | `healthy_after_seconds` | integer | `30` | Seconds before an unhealthy target is automatically restored (0 to disable) |
 | `max_ejection_percent` | integer/null | `null` | Maximum percentage of targets that may remain passively ejected; uses Envoy's integer prospective-ejection gate, which can permit zero ejections in a small pool; null is uncapped |
-| `consecutive_error_mode` | boolean | `false` | Evaluate the threshold against a consecutive failure streak; one success resets it |
-| `consecutive_5xx_ejection_disabled` | boolean | `false` | Ignore configured unhealthy status codes and connection errors for this detector (Istio `consecutive5xxErrors: 0` sentinel) |
+| `min_health_percent` | integer/null | `null` | Minimum percentage of targets (0–100) that must remain healthy for passive outlier detection to stay active (`0` or `null` disables). Evaluated priority-aware: if a healthy SRV or locality failover tier still satisfies the floor, traffic fails over instead of panic-readmitting failed primaries |
+| `consecutive_error_mode` | boolean | `false` | Evaluate `unhealthy_threshold` against a consecutive failure streak; one success resets it |
+| `consecutive_5xx_ejection_disabled` | boolean | `false` | Disable the 5xx detector (Istio `consecutive5xxErrors: 0` sentinel), leaving gateway and split local-origin detectors independent |
+| `consecutive_gateway_errors` | integer/null | `null` | Consecutive gateway errors (`502`, `503`, `504`, plus connection errors when `split_external_local_origin_errors=false`) before ejection (`0` or `null` disables; max `16777215`) |
+| `consecutive_local_origin_failures` | integer/null | `null` | Consecutive locally originated connection errors before ejection when `split_external_local_origin_errors=true` (`0` or `null` disables; max `16777215`) |
+| `split_external_local_origin_errors` | boolean | `false` | Track locally originated connection errors exclusively in `consecutive_local_origin_failures` instead of counting them in the external 5xx/gateway buckets |
 
 The `passive` object rejects unknown keys, so a misspelled field fails
-validation instead of being ignored. Passive health keeps one failure bucket:
-HTTP status failures and connection errors count together, and there is no
-separate gateway-error (`502`/`503`/`504`) detector or local-origin bucket.
+validation instead of being ignored. By default (`split_external_local_origin_errors=false`),
+HTTP status failures and connection errors share the external 5xx (and optional
+gateway-error) buckets; enabling `split_external_local_origin_errors=true`
+isolates connection errors into `consecutive_local_origin_failures`.
 
 **How it works:**
 

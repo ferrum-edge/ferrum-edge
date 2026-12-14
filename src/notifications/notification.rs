@@ -71,6 +71,27 @@ impl Severity {
             Self::Critical => 0xB71C1C,
         }
     }
+
+    /// PagerDuty Events API v2 `payload.severity`.
+    pub const fn pagerduty_severity(&self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Low | Self::Medium => "warning",
+            Self::High => "error",
+            Self::Critical => "critical",
+        }
+    }
+
+    /// Opsgenie Alert API v2 `priority` (`P1` highest .. `P5` lowest).
+    pub const fn opsgenie_priority(&self) -> &'static str {
+        match self {
+            Self::Critical => "P1",
+            Self::High => "P2",
+            Self::Medium => "P3",
+            Self::Low => "P4",
+            Self::Info => "P5",
+        }
+    }
 }
 
 impl std::fmt::Display for Severity {
@@ -156,6 +177,10 @@ pub struct Notification {
     /// Human-friendly subject the notification is about (e.g., proxy name).
     pub subject_id: Option<Arc<str>>,
     pub namespace: Option<Arc<str>>,
+    /// Stable receiver-side correlation / deduplication key (e.g., PagerDuty
+    /// `dedup_key`, Opsgenie `alias`) shared across Trigger, reminders, and
+    /// Resolve of the same incident.
+    pub dedup_key: Option<Arc<str>>,
     pub fired_at: UtcTimestamp,
     pub fields: Vec<NotificationField>,
 }
@@ -170,6 +195,7 @@ impl Notification {
             source: None,
             subject_id: None,
             namespace: None,
+            dedup_key: None,
             fired_at: UtcTimestamp::now(),
             fields: Vec::new(),
         }
@@ -185,6 +211,7 @@ pub struct NotificationBuilder {
     source: Option<Arc<str>>,
     subject_id: Option<Arc<str>>,
     namespace: Option<Arc<str>>,
+    dedup_key: Option<Arc<str>>,
     fired_at: UtcTimestamp,
     fields: Vec<NotificationField>,
 }
@@ -215,6 +242,10 @@ impl NotificationBuilder {
         self.namespace = Some(n.into());
         self
     }
+    pub fn dedup_key(mut self, key: impl Into<Arc<str>>) -> Self {
+        self.dedup_key = Some(key.into());
+        self
+    }
     pub fn fired_at(mut self, t: UtcTimestamp) -> Self {
         self.fired_at = t;
         self
@@ -240,6 +271,7 @@ impl NotificationBuilder {
             source: self.source,
             subject_id: self.subject_id,
             namespace: self.namespace,
+            dedup_key: self.dedup_key,
             fired_at: self.fired_at,
             fields: self.fields,
         }
