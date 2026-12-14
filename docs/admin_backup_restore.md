@@ -119,19 +119,19 @@ Replaces the entire gateway configuration with the provided backup payload. This
 6. **Rolls back** to the snapshot if the delete or any import persistence step fails
 
 **Availability during an unconditional restore.** Without `If-Match`, step 4
-commits on its own and step 5 imports in separate transactions (on SQL
-backends, chunks of up to 1,000 records; see
+commits on its own and step 5 imports resource families one after another in
+separate transactions (on SQL backends, chunks of up to 1,000 records; see
 [Memory and Performance](#memory-and-performance)). A gateway or control plane
-that polls the same database while the namespace is cleared or partly imported
-loads that state, and its routes answer `404` (even routes that exist both
-before and after the restore) until its next poll after the import has
-finished: up to one more `FERRUM_DB_POLL_INTERVAL` (default 30 s) beyond the
-import itself. A poller that happens not to read during that window sees no
-gap, so the outage varies by node. On a live fleet, use a
-[conditional restore](#conditional-snapshots-and-restore) instead: with
-`If-Match`, the clear and the whole import commit in one transaction, so
-pollers see either the old or the new configuration. An unconditional restore
-is fine for an empty or offline target.
+that reloads from the same database while that runs can load an intermediate
+state that is neither the old nor the new configuration: for example, routes
+answer `404` (even routes that exist both before and after the restore) while
+the namespace is empty. Each node keeps that state until its next successful
+configuration reload after the import has finished (normally its next poll,
+`FERRUM_DB_POLL_INTERVAL`, default 30 s), so how long it lasts varies by node.
+Use an unconditional restore only on a target that serves no live traffic. On
+a live fleet, use a [conditional restore](#conditional-snapshots-and-restore):
+with `If-Match`, the clear and the whole import commit in one transaction, so
+pollers see either the old or the new configuration.
 
 ### The restore envelope is closed
 
@@ -553,9 +553,9 @@ echo "Backed up $(cat backup.json | jq '.counts')"
 
 # 2. Restore to the target gateway. Run ONE of the two forms.
 
-# 2a. Empty or offline target only: unconditional restore (left commented
-#     out). On a live target this form takes the namespace's routes offline on
-#     every gateway that polls the target's database while the import runs.
+# 2a. Target serving no live traffic only: unconditional restore (left
+#     commented out). Gateways that reload from the target's database while
+#     it runs can serve an intermediate configuration (for example 404s).
 # curl -s -X POST "$TARGET/restore?confirm=true" \
 #   -H "Authorization: Bearer $TOKEN" \
 #   -H "Content-Type: application/json" \
