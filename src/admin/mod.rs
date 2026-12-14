@@ -9982,11 +9982,18 @@ async fn handle_append_credential(
         if let Value::Array(ref arr) = new_value
             && arr.len() > limit
         {
+            // `arr` already holds the appended entry; report the stored count
+            // the operator can see, not the refused post-append length
+            // (issue #7715).
+            let stored = arr.len().saturating_sub(1);
             return json_response(
                 StatusCode::BAD_REQUEST,
                 &json!({"error": format!(
-                    "Cannot exceed {} credentials per type (currently {})",
-                    limit, arr.len()
+                    "Cannot exceed {} credentials per type (currently {}; this append would \
+                     make {})",
+                    limit,
+                    stored,
+                    arr.len()
                 )}),
             );
         }
