@@ -8836,25 +8836,18 @@ pub enum GatewaySvidValidation {
 pub fn validate_gateway_svid_bundle(
     env_config: &EnvConfig,
 ) -> Result<GatewaySvidValidation, anyhow::Error> {
-    use crate::tls::source::{CertSource, MaterialKind};
-
-    let sources = [
-        (
-            env_config.gateway_svid_cert_path.as_deref(),
-            MaterialKind::Cert,
-        ),
-        (
-            env_config.gateway_svid_key_path.as_deref(),
-            MaterialKind::Key,
-        ),
-        (
-            env_config.gateway_svid_trust_bundle_path.as_deref(),
-            MaterialKind::CaBundle,
-        ),
-    ];
-    let has_uri_source = sources.into_iter().any(|(source, kind)| {
-        source.is_some_and(|value| matches!(CertSource::parse(value, kind), CertSource::Uri(_)))
-    });
+    // The all-or-nothing rule is checked first, so a URI source never hides an
+    // incomplete tuple `run` refuses.
+    let Some((cert, key, trust_bundle)) = configured_gateway_svid_sources(env_config)? else {
+        return Ok(GatewaySvidValidation::NotConfigured);
+    };
+    let has_uri_source = [
+        (cert, MaterialKind::Cert),
+        (key, MaterialKind::Key),
+        (trust_bundle, MaterialKind::CaBundle),
+    ]
+    .into_iter()
+    .any(|(value, kind)| matches!(CertSource::parse(value, kind), CertSource::Uri(_)));
     if has_uri_source {
         return Ok(GatewaySvidValidation::SkippedUriSource);
     }
@@ -8865,23 +8858,32 @@ pub fn validate_gateway_svid_bundle(
     })
 }
 
-fn load_gateway_svid_bundle(env_config: &EnvConfig) -> Result<SharedSvidBundle, anyhow::Error> {
-    let configured = (
+/// The configured gateway SVID `(cert, key, trust bundle)` sources: `None`
+/// when none is set, an error when only some are (they are all-or-nothing).
+fn configured_gateway_svid_sources(
+    env_config: &EnvConfig,
+) -> Result<Option<(&str, &str, &str)>, anyhow::Error> {
+    match (
         env_config.gateway_svid_cert_path.as_deref(),
         env_config.gateway_svid_key_path.as_deref(),
         env_config.gateway_svid_trust_bundle_path.as_deref(),
-    );
-    let (cert_path, key_path, trust_bundle_path) = match configured {
-        (None, None, None) => return Ok(empty_svid_bundle_slot()),
+    ) {
+        (None, None, None) => Ok(None),
         (Some(cert_path), Some(key_path), Some(trust_bundle_path)) => {
-            (cert_path, key_path, trust_bundle_path)
+            Ok(Some((cert_path, key_path, trust_bundle_path)))
         }
-        _ => {
-            return Err(anyhow::anyhow!(
-                "gateway SVID configuration requires FERRUM_GATEWAY_SVID_CERT_PATH, \
+        _ => Err(anyhow::anyhow!(
+            "gateway SVID configuration requires FERRUM_GATEWAY_SVID_CERT_PATH, \
              FERRUM_GATEWAY_SVID_KEY_PATH, and FERRUM_GATEWAY_SVID_TRUST_BUNDLE_PATH together"
-            ));
-        }
+        )),
+    }
+}
+
+fn load_gateway_svid_bundle(env_config: &EnvConfig) -> Result<SharedSvidBundle, anyhow::Error> {
+    let Some((cert_path, key_path, trust_bundle_path)) =
+        configured_gateway_svid_sources(env_config)?
+    else {
+        return Ok(empty_svid_bundle_slot());
     };
 
     let bundle = crate::identity::file_loader::load_svid_bundle_from_sources(
