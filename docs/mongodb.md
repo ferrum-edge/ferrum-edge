@@ -877,17 +877,18 @@ Admin API write: the write is acknowledged (`201` with an
 `x-ferrum-config-cursor` header) and stored, but not served until a restart or
 another full reload, and no poll-failure metric reports it.
 
-Reserve the sequence from the counter instead, and do it in the same
-transaction as the change record (and, ideally, as the resource write itself).
-The counter update then serializes with Ferrum's own writers, so records commit
-in sequence order and no poller moves its cursor past a sequence that has not
-committed yet:
+Reserve the sequence from the counter instead, in the same transaction as the
+resource write and the change record. The counter update then serializes with
+Ferrum's own writers, so records commit in sequence order, no poller moves its
+cursor past a sequence that has not committed yet, and a change record can
+never land after (and so override) a later Admin API write to the same
+resource:
 
 ```javascript
 const session = db.getMongo().startSession();
 session.withTransaction(() => {
   const ferrum = session.getDatabase("ferrum");
-  // ... write the resource document here ...
+  // Write the resource document here, inside this transaction.
   const { sequence } = ferrum.config_change_counters.findOneAndUpdate(
     { _id: "global" },
     { $inc: { sequence: NumberLong(1) } },
@@ -905,7 +906,7 @@ session.withTransaction(() => {
 session.endSession();
 ```
 
-If you cannot do that, write resources through the Admin API, or restart the
+If you cannot do all three in one transaction, write resources through the Admin API, or restart the
 gateways (or otherwise force a full reload) after a direct write instead of
 hand-writing a change record.
 
@@ -913,11 +914,13 @@ If change records were already written with hand-picked sequences, the counter
 may be behind them, and the recipe above (like the next Admin API write) would
 hand out one of those values again. Catch the counter up first, then restart
 the gateways (or force a full reload) so a change that already reused a
-sequence is served:
+sequence is served. Read from the primary, or a lagging secondary can miss the
+newest hand-written record:
 
 ```javascript
 const [top] = db.getSiblingDB("ferrum").config_changes
-  .find({}, { sequence: 1 }).sort({ sequence: -1 }).limit(1).toArray();
+  .find({}, { sequence: 1 }).readPref("primary")
+  .sort({ sequence: -1 }).limit(1).toArray();
 if (top) {
   db.getSiblingDB("ferrum").config_change_counters.updateOne(
     { _id: "global" },

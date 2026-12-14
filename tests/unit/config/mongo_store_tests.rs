@@ -905,18 +905,34 @@ fn hand_written_config_change_docs_reserve_the_sequence_from_the_counter() {
         "docs/mongodb.md must show reserving the post-increment sequence from the counter \
          in a transaction"
     );
-    // The change record takes exactly the reserved value, nothing hand-picked.
+    // Inside the one transaction example: the global counter is incremented
+    // and the change record takes exactly the value it returned.
     let recipe_start = MONGODB_DOC
-        .find("config_change_counters.findOneAndUpdate(")
-        .expect("recipe");
+        .find("session.withTransaction(")
+        .expect("transaction recipe");
     let recipe = &MONGODB_DOC[recipe_start..];
     let recipe = &recipe[..recipe.find("```").expect("recipe code block end")];
+    let counter = recipe
+        .find("const { sequence } = ferrum.config_change_counters.findOneAndUpdate(")
+        .expect("the transaction reserves the sequence from the counter");
+    let counter_call = &recipe[counter..];
+    let counter_call = &counter_call[..counter_call.find(");").expect("counter call end")];
     assert!(
-        recipe.contains("const { sequence } = ") || recipe.contains("sequence,"),
-        "the recipe must insert the sequence the counter returned"
+        counter_call.contains(r#"{ _id: "global" }"#)
+            && counter_call.contains("$inc: { sequence: NumberLong(1) }")
+            && counter_call.contains(r#"returnDocument: "after""#),
+        "the transaction must increment the global counter and use the post-increment value"
+    );
+    let insert = recipe
+        .find("ferrum.config_changes.insertOne(")
+        .expect("the transaction inserts the change record");
+    assert!(insert > counter, "the record is inserted after reserving");
+    assert!(
+        recipe[insert..].contains("\n    sequence,"),
+        "the change record must carry the reserved sequence"
     );
     assert!(
-        !recipe.contains("NumberLong(<n>)") && !recipe.contains("max("),
+        !recipe.contains("NumberLong(<n>)") && !recipe.contains("$max"),
         "the recipe must not insert a hand-picked sequence"
     );
     // Drift left by an earlier hand-picked record is repaired first.
