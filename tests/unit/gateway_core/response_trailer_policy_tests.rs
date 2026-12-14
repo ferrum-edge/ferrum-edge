@@ -1939,16 +1939,16 @@ fn buffered_grpc_web_recorded_status_matches_the_synced_frame_status() {
         }
     }
 
-    // Each buffered translated reframe site records the frame's status, and
-    // the direct gRPC and H3 bridge sites do so after the map refresh.
+    // The direct gRPC and H3 bridge buffered reframes record the frame's
+    // status, after the map refresh.
     let proxy = include_str!("../../../src/proxy/mod.rs");
     let bridge = include_str!("../../../src/http3/cross_protocol.rs");
     assert_eq!(
         proxy
             .matches("crate::plugins::grpc_web::translated_trailer_frame_grpc_status(")
             .count(),
-        2,
-        "direct gRPC and mesh translated reframes record the frame status"
+        1,
+        "the direct gRPC buffered reframe records the frame status"
     );
     assert_eq!(
         bridge

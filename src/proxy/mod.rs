@@ -49829,16 +49829,6 @@ async fn handle_proxy_request_inner(
                 initial_response_header_policy_plugins,
             );
             if let Some((synced_len, true)) = stored {
-                // Record the status of the trailer frame the body now carries,
-                // as the direct gRPC and H3 buffered paths do (#7811).
-                ctx.metadata.insert(
-                    "grpc_status".to_string(),
-                    crate::plugins::grpc_web::translated_trailer_frame_grpc_status(
-                        &trailers,
-                        http_status,
-                    )
-                    .to_string(),
-                );
                 response_headers.insert("content-length".to_string(), synced_len.to_string());
                 // Mirror H1/H2/H3: after body-framing trailers, retire
                 // trailer-only application metadata from initial headers while

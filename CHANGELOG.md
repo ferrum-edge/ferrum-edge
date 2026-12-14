@@ -42,8 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was logged as 13 while the client received 0. The recorded status now comes
   from the same check as the frame on streamed responses (including the HTTP/3
   relay's pristine latch) and on buffered ones (a route with retries,
-  `response_body_mode: buffer`, or a body plugin; HTTP/1.1, HTTP/2, the HTTP/3
-  bridge and the mesh path). `CUSTOM_PLUGINS.md` also documents `gates_request_admission()` and
+  `response_body_mode: buffer`, or a body plugin) on HTTP/1.1, HTTP/2 and the
+  HTTP/3 bridge. `CUSTOM_PLUGINS.md` also documents `gates_request_admission()` and
   that an HTTP-only policy plugin is skipped for gRPC and WebSocket requests.
 
 - **Redis configuration errors name the plugin that was configured (#7665).**
