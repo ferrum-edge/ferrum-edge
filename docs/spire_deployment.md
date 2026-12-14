@@ -166,7 +166,11 @@ community publishes:
   [SPIRE quick start for Kubernetes](https://spiffe.io/docs/latest/try/getting-started-k8s/),
   [SPIRE Helm chart](https://github.com/spiffe/helm-charts-hardened).
 
-A minimal `values.yaml` override for production:
+A minimal `values.yaml` override for production, written against the
+`spiffe/spire` chart **0.31.1** and its `spiffe/spire-crds` **0.6.1** CRDs. The
+chart's keys are camelCase; snake_case spellings such as `ca_key_type` are
+silently ignored and leave the chart defaults (`rsa-2048`, 4h X.509-SVIDs, 1h
+JWT-SVIDs) in place:
 
 ```yaml
 global:
@@ -177,18 +181,48 @@ global:
       enabled: true                            # turn on production defaults
 
 spire-server:
-  ca_key_type: ec-p256
-  ca_ttl: 24h                                  # CA cert lifetime
-  default_x509_svid_ttl: 1h                    # workload SVID lifetime
-  default_jwt_svid_ttl: 5m
+  caKeyType: ec-p256
+  caTTL: 24h                                   # CA cert lifetime
+  defaultX509SvidTTL: 1h                       # workload SVID lifetime
+  defaultJwtSvidTTL: 5m
+  caSubject:                                   # required with recommendations.enabled
+    country: US
+    organization: Example Corp
+    commonName: us-east-1.prod.example.com
   controllerManager:
     enabled: true                              # CRD-driven registration
+    className: ferrum-spire                    # ClusterSPIFFEIDs below set the same className
 
 spire-agent:
   socketPath: /run/spire/sockets/agent.sock    # Ferrum's default
   workloadAttestors:
     k8s:
       enabled: true                            # required for Ferrum pod attestation
+
+spiffe-csi-driver:
+  agentSocketPath: /run/spire/sockets/agent.sock   # keep the CSI driver on the same socket
+```
+
+`recommendations.enabled` makes the chart require `spire-server.caSubject`
+(`country`, `organization`, `commonName`); without it `helm template` fails
+with `caSubject.country must be set`. The chart's own default agent socket is
+`/run/spire/agent-sockets/spire-agent.sock`, for the agent and the SPIFFE CSI
+driver alike. This example moves both to `/run/spire/sockets/agent.sock`,
+Ferrum's `FERRUM_MESH_SPIRE_AGENT_SOCKET` default and the path the ferrum-mesh
+chart's `ambient.spire` values assume. If you change `spire-agent.socketPath`,
+change `spiffe-csi-driver.agentSocketPath` with it, or CSI-mounted workloads
+(Ferrum included) see no socket. The controller manager only acts on
+`ClusterSPIFFEID`s whose `className` matches its own (`watchClassless`
+defaults to `false`), so every `ClusterSPIFFEID` below sets
+`className: ferrum-spire`.
+
+```bash
+helm upgrade --install spire-crds spire-crds \
+  --repo https://spiffe.github.io/helm-charts-hardened/ --version 0.6.1 \
+  -n spire-server --create-namespace
+helm upgrade --install spire spire \
+  --repo https://spiffe.github.io/helm-charts-hardened/ --version 0.31.1 \
+  -n spire-server -f values.yaml
 ```
 
 Pin the chart version. CRDs in the controller-manager change between minor
@@ -201,8 +235,9 @@ The SPIRE Agent is bundled in the same chart (`spire-agent` sub-chart). It must
 run on every node where a Ferrum workload (mesh sidecar, ambient node-agent,
 waypoint, gateway, egress gateway) will be scheduled.
 
-The Agent exposes the Workload API socket at the path you set above (default
-`/run/spire/sockets/agent.sock`). Pods reach it via a `hostPath` mount or the
+The Agent exposes the Workload API socket at the path you set above
+(`/run/spire/sockets/agent.sock` in the example; the chart's own default is
+`/run/spire/agent-sockets/spire-agent.sock`). Pods reach it via a `hostPath` mount or the
 [SPIFFE CSI driver](https://github.com/spiffe/spiffe-csi); the CSI approach is
 preferred because it avoids granting `hostPath` to every Ferrum pod.
 
@@ -228,13 +263,16 @@ spec:
   workloadSelectorTemplates:
     - "k8s:ns:{{ .PodMeta.Namespace }}"
     - "k8s:sa:{{ .PodSpec.ServiceAccountName }}"
-  x509SVIDTTL: 1h                          # X.509-SVID lifetime
+  className: ferrum-spire                  # must match controllerManager.className
+  ttl: 1h                                  # X.509-SVID lifetime
   federatesWith: []                        # add federated trust domains here
 ```
 
-`x509SVIDTTL` is the current field on the SPIRE controller-manager
-`ClusterSPIFFEID` CRD. Older chart versions accept a deprecated `ttl` shorthand
-— prefer the explicit field name on any fresh install.
+`ttl` caps the X.509-SVID lifetime and `jwtTtl` the JWT-SVID lifetime on the
+`ClusterSPIFFEID` CRD (`spire-crds` 0.6.1). There is no `x509SVIDTTL` field on
+`ClusterSPIFFEID` (that name belongs to `ClusterStaticEntry`), and the API
+server rejects it as an unknown field. Without a matching `className` the
+controller manager ignores the entry and the pods never receive an SVID.
 
 For one-off gateways (no controller-manager), the equivalent CLI is:
 
@@ -273,7 +311,8 @@ spec:
   workloadSelectorTemplates:
     - "k8s:ns:{{ .PodMeta.Namespace }}"
     - "k8s:sa:{{ .PodSpec.ServiceAccountName }}"
-  x509SVIDTTL: 1h
+  className: ferrum-spire
+  ttl: 1h
 ```
 
 The Ferrum injector accepts two opt-in markers
@@ -360,7 +399,7 @@ FERRUM_MESH_SPIRE_AGENT_SOCKET=/run/spire/sockets/agent.sock
 FERRUM_MESH_WORKLOAD_SPIFFE_ID=spiffe://<trust-domain>/ns/<ns>/sa/<sa>   # required; the fetched SVID is pinned to it
 ```
 
-SPIRE controls SVID lifetime through its registration-entry TTL (`x509SVIDTTL` / `-ttl`), server defaults, and issuance policy; `FERRUM_MESH_CERT_TTL_SECONDS` applies only to Ferrum's `internal` CA.
+SPIRE controls SVID lifetime through its registration-entry TTL (`ClusterSPIFFEID` `ttl` / `entry create -ttl`), server defaults, and issuance policy; `FERRUM_MESH_CERT_TTL_SECONDS` applies only to Ferrum's `internal` CA.
 
 Mount the agent socket into the pod. Two equivalent options:
 
@@ -495,8 +534,8 @@ Ferrum's current SPIRE Agent client only consumes **X.509-SVIDs** — see
 which leaves `jwt_authorities: Vec::new()` on the bundle it returns. The
 `jwks_auth` plugin used by mesh `RequestAuthentication` does its own JWKS fetch
 via plugin HTTP, independent of SPIRE. There is therefore no JWT-SVID
-registration entry you need to add for Ferrum, and `default_jwt_svid_ttl` on
-the Server is irrelevant for Ferrum's identity consumption today.
+registration entry you need to add for Ferrum, and the Server's `defaultJwtSvidTTL`
+(`default_jwt_svid_ttl`) is irrelevant for Ferrum's identity consumption today.
 
 When Ferrum itself exposes the in-process SPIFFE Workload API server
 (`src/identity/workload_api/server.rs`), that surface can be served only on
