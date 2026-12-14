@@ -15,7 +15,8 @@ use ferrum_edge::tls::acme::{
     AcmeAccountStore, AcmeCertificateRecord, AcmeCertificateStore, AcmeError,
     AcmeHttp01ChallengeRecord, AcmeIssuedCertificateInput, AcmeOrderFinalization, AcmeOrderInput,
     AcmeOrderRecord, AcmeOrderStatus, AcmeOrderStore, completed_finalize,
-    order_produced_certificate, order_replacement_refusal, renewal_account_credentials,
+    order_produced_certificate, order_reissues_certificate, order_replacement_refusal,
+    renewal_account_credentials,
 };
 
 const DIRECTORY_URL: &str = "https://acme.example/directory";
@@ -1096,4 +1097,102 @@ fn replacement_precheck_agrees_with_the_store() {
             );
         }
     }
+}
+
+/// Issue #7689: the order `POST /admin/tls/acme/renew/{cert_id}` creates names
+/// the existing record as its own `certificate_id`, with the same directory and
+/// domain set. Admin finalize must treat that as a re-issue it may publish over
+/// the record without `allow_overwrite`; any other existing record still needs
+/// it.
+#[test]
+fn a_renewal_order_reissues_its_own_certificate_record() {
+    let existing = issued_certificate(CERTIFICATE_ID, Some("https://acme.example/order/original"));
+    let renewal = order(
+        "renew-0001",
+        Some(CERTIFICATE_ID),
+        AcmeOrderStatus::PendingChallenges,
+    );
+    assert!(order_reissues_certificate(&renewal, None, &existing));
+    assert!(order_reissues_certificate(
+        &renewal,
+        Some(CERTIFICATE_ID),
+        &existing
+    ));
+
+    // Domain order and ASCII case do not make it a different certificate.
+    let mut reordered = renewal.clone();
+    reordered.domains = vec!["EXAMPLE.com".to_string()];
+    assert!(order_reissues_certificate(&reordered, None, &existing));
+
+    // A finalize-time override, a different target, directory or domain set is
+    // not a re-issue.
+    let other = issued_certificate("other-cert", None);
+    assert!(!order_reissues_certificate(
+        &renewal,
+        Some("other-cert"),
+        &other
+    ));
+    assert!(!order_reissues_certificate(&renewal, None, &other));
+    let mut other_directory = renewal.clone();
+    other_directory.directory_url = "https://other-ca.example/directory".to_string();
+    assert!(!order_reissues_certificate(
+        &other_directory,
+        None,
+        &existing
+    ));
+    let mut more_domains = renewal.clone();
+    more_domains.domains = vec!["example.com".to_string(), "www.example.com".to_string()];
+    assert!(!order_reissues_certificate(&more_domains, None, &existing));
+    let unbound = order("free-order", None, AcmeOrderStatus::PendingChallenges);
+    assert!(!order_reissues_certificate(&unbound, None, &existing));
+}
+
+/// The store side of issue #7689: without `allow_overwrite` the renewal's
+/// certificate meets `AlreadyExists` (the reported `409`), while the re-issue
+/// write the finalize handler now makes replaces the record, and a record
+/// that stopped being one the order re-issues is refused under the lock.
+#[test]
+fn a_renewal_finalize_replaces_the_existing_certificate_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let certificates = open_certificates(&dir);
+    certificates
+        .upsert_certificate(
+            issued_certificate(CERTIFICATE_ID, Some("https://acme.example/order/original")),
+            false,
+        )
+        .expect("seed original certificate");
+    let renewal = order(
+        "renew-0001",
+        Some(CERTIFICATE_ID),
+        AcmeOrderStatus::Processing,
+    );
+    let renewed = issued_certificate(CERTIFICATE_ID, renewal.order_url.as_deref());
+
+    assert!(matches!(
+        certificates.upsert_certificate(renewed.clone(), false),
+        Err(AcmeError::AlreadyExists(_))
+    ));
+
+    let stored = certificates
+        .upsert_certificate_if(renewed.clone(), true, |existing| {
+            existing.is_none_or(|existing| order_reissues_certificate(&renewal, None, existing))
+        })
+        .expect("a renewal re-issue replaces the record");
+    assert_eq!(stored.order_url, renewal.order_url);
+    assert_eq!(
+        certificates
+            .get_certificate(CERTIFICATE_ID)
+            .expect("read back")
+            .order_url,
+        renewal.order_url
+    );
+
+    let mut elsewhere = renewal.clone();
+    elsewhere.directory_url = "https://other-ca.example/directory".to_string();
+    assert!(matches!(
+        certificates.upsert_certificate_if(renewed, true, |existing| {
+            existing.is_none_or(|existing| order_reissues_certificate(&elsewhere, None, existing))
+        }),
+        Err(AcmeError::CertificatePreconditionFailed(_))
+    ));
 }

@@ -2080,6 +2080,33 @@ pub fn order_produced_certificate(
         && certificate.order_url.as_deref() == Some(order_url)
 }
 
+/// Whether an Admin finalize of `order` re-issues the existing certificate
+/// record `existing`, and so may replace it without the caller's
+/// `allow_overwrite` (issue #7689).
+///
+/// That holds when the order names `existing` as its own `certificate_id`
+/// (and the finalize request does not redirect it to another id), and asks the
+/// same ACME directory for the same domain set. That is exactly the order
+/// `POST /admin/tls/acme/renew/{cert_id}` creates, so the documented forced
+/// renewal publishes its certificate. A finalize that would put the
+/// certificate over an unrelated record still needs `allow_overwrite`.
+pub fn order_reissues_certificate(
+    order: &AcmeOrderRecord,
+    requested_certificate_id: Option<&str>,
+    existing: &AcmeCertificateRecord,
+) -> bool {
+    fn domain_set(domains: &[String]) -> std::collections::BTreeSet<String> {
+        domains
+            .iter()
+            .map(|domain| domain.trim().to_ascii_lowercase())
+            .collect()
+    }
+    order.certificate_id.as_deref() == Some(existing.id.as_str())
+        && requested_certificate_id.is_none_or(|id| id == existing.id)
+        && order.directory_url == existing.directory_url
+        && domain_set(&order.domains) == domain_set(&existing.domains)
+}
+
 /// The stored `(order, certificate)` pair when a finalize of `order_id` into
 /// `certificate_id` has already completed, `Ok(None)` otherwise.
 ///
