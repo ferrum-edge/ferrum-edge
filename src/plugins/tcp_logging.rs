@@ -380,20 +380,30 @@ impl TcpWriter {
     /// restarted (FIN / RST, or TLS `close_notify`) is invisible until a write
     /// fails — and the first write into a peer-closed socket still succeeds
     /// locally, so that whole batch would be counted as delivered and lost.
-    /// This polls one read without awaiting and outside Tokio's cooperative
-    /// budget: `Pending` means the peer is still open; EOF or any error means it closed. TLS is read through rustls, so
-    /// post-handshake records (TLS 1.3 `NewSessionTicket`) are consumed
-    /// internally and never count as a closed peer. Unsolicited application
-    /// bytes are drained (bounded) and ignored; a peer that keeps streaming is
-    /// treated as unusable.
+    ///
+    /// The kernel is asked first, with a non-blocking `MSG_PEEK`: Tokio's
+    /// cached readiness can still say "not readable" for a socket whose FIN has
+    /// already arrived (the I/O driver has not processed that event yet), so a
+    /// Tokio read alone can report `Pending` for a closed peer. `WouldBlock`
+    /// from the kernel means nothing is buffered and the peer has not closed;
+    /// EOF or an error means it closed. Only when bytes are buffered is the
+    /// socket read through Tokio (and rustls for TLS, which consumes TLS 1.3
+    /// `NewSessionTicket` records internally and reports `close_notify` as
+    /// EOF). If that read cannot make progress on bytes the kernel holds, the
+    /// connection's state is unknown and it is treated as unusable — a spare
+    /// reconnect is cheap, a lost batch is not.
     fn peer_closed(&mut self) -> bool {
         const MAX_DRAIN_READS: usize = 64;
         let mut buf = [0u8; 1024];
         for _ in 0..MAX_DRAIN_READS {
+            match self.kernel_receive_state() {
+                KernelReceiveState::Empty => return false,
+                KernelReceiveState::Closed => return true,
+                KernelReceiveState::Buffered => {}
+            }
             // `unconstrained`: by the time a full batch is flushed, receiving
             // its records has usually spent this task's cooperative budget, and
-            // a budget-limited read would report `Pending` for a socket whose
-            // FIN has already arrived.
+            // a budget-limited read would report `Pending` without reading.
             let polled = match self {
                 TcpWriter::Plain(stream) => {
                     tokio::task::unconstrained(stream.read(&mut buf)).now_or_never()
@@ -403,13 +413,50 @@ impl TcpWriter {
                 }
             };
             match polled {
-                None => return false,
+                // rustls consumed post-handshake records (or a partial record)
+                // and the kernel buffer is now empty: still open. Bytes left in
+                // the kernel mean the read never reached them (stale
+                // readiness), so the peer's state is unknown.
+                None => {
+                    return !matches!(self.kernel_receive_state(), KernelReceiveState::Empty);
+                }
                 Some(Ok(0)) | Some(Err(_)) => return true,
                 Some(Ok(_)) => continue,
             }
         }
         true
     }
+
+    /// What the kernel holds for this socket, via a non-blocking `MSG_PEEK`
+    /// that bypasses Tokio's readiness cache.
+    fn kernel_receive_state(&self) -> KernelReceiveState {
+        let tcp = match self {
+            TcpWriter::Plain(stream) => stream,
+            TcpWriter::Tls(stream) => stream.get_ref().0,
+        };
+        let mut peek = [std::mem::MaybeUninit::<u8>::uninit(); 1];
+        loop {
+            return match socket2::SockRef::from(tcp).peek(&mut peek) {
+                Ok(0) => KernelReceiveState::Closed,
+                Ok(_) => KernelReceiveState::Buffered,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    KernelReceiveState::Empty
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => KernelReceiveState::Closed,
+            };
+        }
+    }
+}
+
+/// Receive-side state of a collector socket as the kernel reports it.
+enum KernelReceiveState {
+    /// Nothing buffered and no FIN: the peer has not closed.
+    Empty,
+    /// Bytes are buffered (application data, TLS records, or `close_notify`).
+    Buffered,
+    /// EOF or a socket error (FIN / RST received).
+    Closed,
 }
 
 async fn connect_tcp(cfg: &TcpFlushConfig) -> Result<TcpWriter, String> {

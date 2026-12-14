@@ -1035,6 +1035,57 @@ async fn test_tcp_logging_reconnects_when_collector_closed_cached_connection() {
     assert_eq!(record_path(&line), "/after-restart");
 }
 
+/// Tokio only learns that a socket became readable when its I/O driver
+/// processes the kernel event, and a busy runtime can run the worker first. The
+/// blocking sleep keeps this current-thread runtime from polling the driver
+/// while the collector's FIN arrives, so the worker's cached readiness still
+/// says "not readable": the probe must ask the kernel, not Tokio's cache.
+#[tokio::test]
+async fn test_tcp_logging_reconnects_before_the_io_driver_sees_the_fin() {
+    use tokio::io::AsyncBufReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind collector");
+    let addr = listener.local_addr().expect("collector addr");
+    let plugin = TcpLogging::new(
+        &json!({
+            "host": "127.0.0.1",
+            "port": addr.port(),
+            "batch_size": 1,
+            "flush_interval_ms": 60_000,
+            "max_retries": 0
+        }),
+        default_client(),
+    )
+    .unwrap();
+    plugin.start_background_tasks().expect("live start");
+    plugin.commit_background_tasks();
+
+    plugin.log(&summary_with_path("/before-restart")).await;
+    let (first, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+        .await
+        .expect("first connection")
+        .expect("accept first connection");
+    let mut first_lines = tokio::io::BufReader::new(first).lines();
+    let line = next_line(&mut first_lines, "first batch").await;
+    assert_eq!(record_path(&line), "/before-restart");
+
+    drop(first_lines);
+    // Blocking on purpose: the FIN reaches the kernel without this runtime
+    // polling its I/O driver.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    plugin.log(&summary_with_path("/after-restart")).await;
+    let (second, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+        .await
+        .expect("a FIN not yet seen by the I/O driver must still force a reconnect")
+        .expect("accept second connection");
+    let mut second_lines = tokio::io::BufReader::new(second).lines();
+    let line = next_line(&mut second_lines, "batch after restart").await;
+    assert_eq!(record_path(&line), "/after-restart");
+}
+
 /// A full batch is collected by one worker poll: each queued record consumes
 /// Tokio's cooperative budget (128 units), so by the time a 128-record batch is
 /// flushed the budget is spent. The liveness probe must still observe the
