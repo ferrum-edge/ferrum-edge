@@ -700,6 +700,8 @@ fn mesh_config_outbound_traffic_policy_is_translated_from_the_istio_config_map()
         "outboundTrafficPolicy: {mode: 1}",
         "outboundTrafficPolicy: REGISTRY_ONLY",
         "outboundTrafficPolicy: {mode: ALLOW_ANY, egressProxy: {host: egress.example}}",
+        "outboundTrafficPolicy: {mod: ALLOW_ANY}",
+        "base: &base {mode: REGISTRY_ONLY}\noutboundTrafficPolicy: {<<: *base}\n",
     ] {
         let (policy, warnings) = translated_outbound_policy(mesh);
         assert_eq!(policy, Some(OutboundTrafficPolicy::RegistryOnly), "{mesh}");
@@ -768,11 +770,19 @@ fn mesh_config_outbound_traffic_policy_is_ignored_when_mesh_config_is_not_a_sour
     let options = authoritative_options().with_mesh_config_outbound_policy_enabled(false);
     for mesh in [
         "outboundTrafficPolicy: {mode: ALLOW_ANY}",
+        "outboundTrafficPolicy: {mode: ALOW_ANY}",
         "defaultProviders: {tracing: zipkin}\noutboundTrafficPolicy: {mode: ALLOW_ANY}\n",
     ] {
         let (translation, _) =
             translate_k8s_objects_collecting_skips(&[istio_mesh_config_map(mesh)], options.clone())
                 .expect("translation completes");
+        assert!(
+            !translation
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("outboundTrafficPolicy")),
+            "{mesh}: an unconsumed policy must not be reported as enforced"
+        );
         assert_eq!(
             translation
                 .config
