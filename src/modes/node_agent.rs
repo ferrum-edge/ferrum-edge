@@ -1249,6 +1249,9 @@ pub async fn run(
         ambient_topology,
         config.node_waypoint_pod_registry_dir.is_some(),
     ) {
+        if matches!(config.fallback_mode, FallbackMode::Iptables) {
+            remove_stale_fallback_host_rules(&mut execute_owned_iptables_commands).await;
+        }
         metrics.set_topology_degraded(probe.degradation_reason().unwrap_or("unknown"));
         metrics.set_capture_state(NODE_AGENT_CAPTURE_STATE_UNAVAILABLE);
         shutdown_tx.shutdown();
@@ -1277,6 +1280,9 @@ pub async fn run(
     let result = if !probe.supports_ebpf() {
         handle_fallback(&config, &probe, metrics.as_ref()).await
     } else {
+        if matches!(config.fallback_mode, FallbackMode::Iptables) {
+            remove_stale_fallback_host_rules(&mut execute_owned_iptables_commands).await;
+        }
         // A backend failure takes the common tail below like every other exit,
         // so the admin listeners are shut down and joined (#2372, #3704).
         match create_backend(&config, &metrics) {
@@ -9642,10 +9648,69 @@ async fn handle_fallback(
     probe: &KernelProbeResult,
     metrics: &NodeAgentMetrics,
 ) -> Result<(), anyhow::Error> {
-    handle_fallback_with(config, probe, metrics, |cmds, phase| async move {
-        execute_iptables_commands(&cmds, phase).await
-    })
-    .await
+    handle_fallback_with(config, probe, metrics, execute_owned_iptables_commands).await
+}
+
+async fn execute_owned_iptables_commands(
+    commands: Vec<String>,
+    phase: &'static str,
+) -> Result<(), anyhow::Error> {
+    execute_iptables_commands(&commands, phase).await
+}
+
+/// Exact, best-effort removal of the Ferrum host capture rules that the
+/// iptables fallback of releases before issue #7851 installed. The shutdown
+/// cleanup of those releases removed them, so only an agent that crashed while
+/// in the fallback leaves them behind; this runs on every start with
+/// `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`, whatever the kernel probe says,
+/// so a node whose probe has since recovered is cleaned too.
+///
+/// Always includes IPv6: an earlier process/config may have created ip6tables
+/// chains even when the current config has none. Every command deletes exact
+/// Ferrum-owned state; nothing is installed. The TCP nat jumps are what cut a
+/// node off, so they go first and in their own batch (a batch stops at its
+/// first failure), and the batch ends by proving they are gone: the deletions
+/// are `|| true` so an absent chain is not an error, which would otherwise
+/// also hide a deletion that failed.
+async fn remove_stale_fallback_host_rules<F, Fut>(execute: &mut F)
+where
+    F: FnMut(Vec<String>, &'static str) -> Fut,
+    Fut: std::future::Future<Output = Result<(), anyhow::Error>>,
+{
+    let include_v6_cleanup = true;
+    let mut tcp_cleanup = cleanup_commands_for_plan(include_v6_cleanup);
+    tcp_cleanup.push(stale_fallback_jumps_absent_check().to_string());
+    for (commands, phase) in [
+        (tcp_cleanup, "stale TCP rule cleanup"),
+        (
+            udp_pre_setup_teardown_commands(include_v6_cleanup),
+            "stale UDP rule cleanup",
+        ),
+    ] {
+        if let Err(cleanup_err) = execute(commands, phase).await {
+            warn!(
+                error = %crate::startup::sanitize_startup_scalar(&cleanup_err),
+                phase,
+                "Failed to remove stale Ferrum host iptables capture rules; remove them \
+                 by hand if an earlier node-agent release ran the iptables fallback on \
+                 this node"
+            );
+        }
+    }
+}
+
+/// Fails (nonzero) when `iptables` is unavailable or either host capture jump
+/// the old fallback installed is still present, for either family whose tool
+/// exists.
+fn stale_fallback_jumps_absent_check() -> &'static str {
+    "command -v iptables >/dev/null 2>&1 || { echo \"iptables not found; cannot remove stale Ferrum host capture rules\" >&2; exit 1; }\n\
+     for tool in iptables ip6tables; do\n\
+       command -v \"$tool\" >/dev/null 2>&1 || continue\n\
+       if \"$tool\" -t nat -w 5 -C OUTPUT -p tcp -j FERRUM_MESH_OUTBOUND 2>/dev/null || \"$tool\" -t nat -w 5 -C PREROUTING -p tcp -j FERRUM_MESH_INBOUND 2>/dev/null; then\n\
+         echo \"$tool: a stale Ferrum host capture jump is still installed\" >&2\n\
+         exit 1\n\
+       fi\n\
+     done"
 }
 
 /// Test seam for [`handle_fallback`]. The production path passes
@@ -9702,34 +9767,7 @@ where
                  affinity) until it is upgraded."
             );
 
-            // Always include IPv6: an earlier process/config may have created
-            // ip6tables chains even when the current config has none. Every
-            // command is an exact, idempotent, best-effort deletion of
-            // Ferrum-owned state; nothing is installed. The TCP nat jumps are
-            // what cut a node off, so they go first and in their own batch: a
-            // failing UDP deletion (the batch stops at the first failure) must
-            // not leave them in place.
-            let include_v6_cleanup = true;
-            for (commands, phase) in [
-                (
-                    cleanup_commands_for_plan(include_v6_cleanup),
-                    "stale TCP rule cleanup",
-                ),
-                (
-                    udp_pre_setup_teardown_commands(include_v6_cleanup),
-                    "stale UDP rule cleanup",
-                ),
-            ] {
-                if let Err(cleanup_err) = execute(commands, phase).await {
-                    warn!(
-                        error = %crate::startup::sanitize_startup_scalar(&cleanup_err),
-                        phase,
-                        "Failed to remove stale Ferrum host iptables capture rules; remove them \
-                         by hand if an earlier node-agent release ran the iptables fallback on \
-                         this node"
-                    );
-                }
-            }
+            remove_stale_fallback_host_rules(&mut execute).await;
 
             anyhow::bail!(
                 "eBPF capture requires kernel >= 5.7 with cgroup v2 and bpffs. \
@@ -14035,6 +14073,13 @@ mod tests {
             }
         }
         let tcp_cleanup = &executed[0].1;
+        assert!(
+            tcp_cleanup.last().is_some_and(|check| check
+                .contains("-C OUTPUT -p tcp -j FERRUM_MESH_OUTBOUND")
+                && check.contains("exit 1")),
+            "the TCP batch must end by proving the stale jumps are gone, because the \
+             `|| true` deletions cannot report a failed delete: {tcp_cleanup:?}"
+        );
         for stale_jump in [
             "-D OUTPUT -p tcp -j FERRUM_MESH_OUTBOUND",
             "-D PREROUTING -p tcp -j FERRUM_MESH_INBOUND",
