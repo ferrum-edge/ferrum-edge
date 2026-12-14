@@ -77,9 +77,20 @@ A request is rejected only when a matched rule's effective action is `enforce`
 The built-in rule pack ships with every rule set to `monitor`. This is a safe
 default: deploy the WAF, watch what it flags, then enforce deliberately. It
 also means that with the default monitor-only pack and no other reachable
-enforcement path, `mode: enforce` is rejected at construction. Opt rules into
-enforcement, or configure one of the separately documented enforcement paths.
-There are four ways:
+enforcement path, `mode: enforce` is rejected at construction. Because `mode`
+itself defaults to `enforce`, a bare `config: {}` is refused (`ferrum-edge
+validate` fails, file-mode `run` exits, and a database-mode write is refused)
+with "waf: `mode` is `enforce` but no enabled enforcement path can block
+traffic". To start in watch-only mode, set `mode: monitor` explicitly:
+
+```yaml
+plugin_name: waf
+config:
+  mode: monitor
+```
+
+To block, opt rules into enforcement or configure one of the separately
+documented enforcement paths. There are four ways to make the rule pack block:
 
 1. **`default_rule_action`** — bulk-set the action of built-in rules that
    inherit it. `default_rule_action: "enforce"` enforces the low-false-positive
@@ -1676,7 +1687,7 @@ fire, then switch to `enforce`.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `mode` | string | `enforce` | Global mode: `enforce`, `monitor`, or `disabled`. Default rules remain monitor-only unless overridden with `rule_modes`. |
+| `mode` | string | `enforce` | Global mode: `enforce`, `monitor`, or `disabled`. Default rules remain monitor-only unless overridden with `rule_modes`. Because `enforce` needs at least one reachable enforcement path, a bare `config: {}` is refused; use `mode: monitor` to deploy watch-only (see [Default rules ship monitor-only](#default-rules-ship-monitor-only--and-how-to-enforce-them)). |
 | `paranoia_level` | u8 | `1` | Enables rules whose `paranoia_min` is less than or equal to this value. Must be 1-4. |
 | `detection_paranoia_level` | u8 | `paranoia_level` | Also compiles rules up to this level as **detection-only**: they never block, never score, never make a body policy enforcing, and report through `waf.detection_rule_hits` / `waf.detection_paranoia` instead of `waf.rule_hits`, so a higher paranoia level can be measured before it is enabled. Must be 1-4 and at least `paranoia_level`. Only an explicit `rule_modes: enforce` promotes a band rule to a normal enforcing rule; `rule_overrides.<id>.action` does not. A band body rule turns on inspection of its body direction, so `on_body_too_large: block` and `on_unlisted_content_type: block` then apply to it. See [Detection paranoia level](waf.md#detection-paranoia-level). |
 | `include_default_rules` | bool | `true` | Include Ferrum's built-in seed rules. |
