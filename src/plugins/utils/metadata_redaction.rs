@@ -472,6 +472,9 @@ pub const BUILTIN_SAFE_METADATA_KEYS: &[&str] = &[
     "mesh_route_dispatch.rule_index",
     "mesh_route_dispatch.rule_name",
     "mirror_error",
+    // `request_mirror` summary: the stable plugin-config id and byte counts.
+    "mirror_plugin_id",
+    "mirror_response_advertised_size_bytes",
     "namespace",
     "opa.decision",
     "opa.reason",
@@ -499,10 +502,17 @@ pub const BUILTIN_SAFE_METADATA_KEYS: &[&str] = &[
     "request_id",
     "request_path",
     "request_protocol",
+    // `request_size_limiting` refusal: fixed reason literal, the instance's
+    // plugin-config id, and byte counts.
+    "request_size_limiting.instance",
+    "request_size_limiting.limit_bytes",
+    "request_size_limiting.observed_bytes",
+    "request_size_limiting.reason",
     // Fixed, value-free reason literals (`template_unresolved`,
     // `non_json_content_type`, …); never request content.
     "request_transformer.body_skipped",
     "request_transformer.rule_skipped",
+    "response_size_bytes",
     "response_status_code",
     "route_request_timeout",
     "server_address",

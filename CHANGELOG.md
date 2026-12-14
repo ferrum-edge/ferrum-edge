@@ -66,6 +66,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (see the plugin's JSONEachRow wire contract). Service Integration CI now also
   runs the ClickHouse round trip against 26.8.
 
+- **`request_size_limiting` and `request_mirror` log metadata is no longer
+  redacted (#7654).** The value-free fields these plugins document for
+  transaction logs (`request_size_limiting.reason` / `.instance` /
+  `.limit_bytes` / `.observed_bytes`, `mirror_plugin_id`,
+  `response_size_bytes`, `mirror_response_advertised_size_bytes`) are now
+  reviewed built-in metadata names, so log sinks emit them instead of
+  `[REDACTED]`. `ai_token_metrics` with a non-default `metadata_prefix` is
+  documented to need `FERRUM_LOG_SAFE_METADATA_KEYS`.
+
 - **Helm audit-spool overlay no longer crash-loops on a root-owned claim
   (#7610).** `examples/audit-spool-values.yaml` now spools to
   `/var/lib/ferrum/audit-spool/state`, a child of the claim mount, because the

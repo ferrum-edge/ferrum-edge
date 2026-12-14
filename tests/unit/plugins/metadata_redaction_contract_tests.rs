@@ -1007,3 +1007,48 @@ fn builtin_safe_metadata_keys_stay_sorted_unique_and_found() {
     }
     assert!(!is_builtin_safe_metadata_name("a2a.unlisted_7150"));
 }
+
+/// Issue #7654: plugin-owned, value-free fields documented for transaction
+/// logs are reviewed built-in names, so log sinks emit their values instead of
+/// `[REDACTED]`. The request_size_limiting names come from the plugin's own
+/// constants so a renamed key cannot silently fall off the allowlist.
+#[test]
+fn documented_plugin_log_fields_are_reviewed_builtin_names() {
+    use ferrum_edge::plugins::request_size_limiting::{
+        REJECTION_INSTANCE_METADATA_KEY, REJECTION_LIMIT_METADATA_KEY,
+        REJECTION_OBSERVED_METADATA_KEY, REJECTION_REASON_METADATA_KEY,
+    };
+    use ferrum_edge::plugins::utils::metadata_redaction::metadata_value_is_redacted_with;
+
+    for key in [
+        REJECTION_REASON_METADATA_KEY,
+        REJECTION_INSTANCE_METADATA_KEY,
+        REJECTION_LIMIT_METADATA_KEY,
+        REJECTION_OBSERVED_METADATA_KEY,
+        // request_mirror summary keys (`mirror_error` was already reviewed).
+        "mirror_plugin_id",
+        "mirror_error",
+        "response_size_bytes",
+        "mirror_response_advertised_size_bytes",
+    ] {
+        assert!(
+            !metadata_value_is_redacted_with(key, &[], &[]),
+            "{key} must be emitted by default"
+        );
+        // The operator deny list still wins.
+        assert!(
+            metadata_value_is_redacted_with(key, &[], &[key.to_string()]),
+            "{key} must stay redactable by FERRUM_LOG_REDACT_METADATA_KEYS"
+        );
+    }
+
+    // ai_token_metrics keys under a non-default `metadata_prefix` are not
+    // built-in names; they need an operator allowlist entry, as documented.
+    for key in ["llm_model", "llm_total_tokens", "llm_provider"] {
+        assert!(metadata_value_is_redacted_with(key, &[], &[]), "{key}");
+        assert!(
+            !metadata_value_is_redacted_with(key, &["llm_*".to_string()], &[]),
+            "{key} must be admitted by a `llm_*` allowlist entry"
+        );
+    }
+}
