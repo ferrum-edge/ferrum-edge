@@ -122,7 +122,13 @@ enum BackendRefFaultReason {
     InvalidKind,
     BackendNotFound,
     UnsupportedProtocol,
+    /// A cross-namespace backendRef no ReferenceGrant permits.
     RefNotPermitted,
+    /// A backendRef Service whose EndpointSlice endpoints EndpointSlice
+    /// attribution refuses (issue #6108). Status shares the `RefNotPermitted`
+    /// reason, but no ReferenceGrant applies, so the client body names the
+    /// actual cause (issue #7806).
+    EndpointSliceRefused,
     NoServiceableBackend,
     InvalidBackendTlsPolicy,
 }
@@ -8541,6 +8547,10 @@ fn backend_ref_fault_value_with_percentage(
         BackendRefFaultReason::RefNotPermitted => {
             "Gateway API backendRef is not permitted by ReferenceGrant"
         }
+        BackendRefFaultReason::EndpointSliceRefused => {
+            "Gateway API backendRef Service endpoints are not permitted by EndpointSlice \
+             attribution"
+        }
         BackendRefFaultReason::NoServiceableBackend => {
             "Gateway API rule has no serviceable backendRefs"
         }
@@ -8957,6 +8967,11 @@ fn backend_ref_resolution_reason(error: &K8sTranslateError) -> BackendRefFaultRe
             if super::backend_ref::message_is_external_name_backend(message) =>
         {
             BackendRefFaultReason::UnsupportedProtocol
+        }
+        K8sTranslateError::InvalidResource { message, .. }
+            if super::backend_ref::message_is_endpoint_slice_refusal(message) =>
+        {
+            BackendRefFaultReason::EndpointSliceRefused
         }
         _ => BackendRefFaultReason::RefNotPermitted,
     }

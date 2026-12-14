@@ -668,6 +668,15 @@ fn producer_route_backend_in_another_namespace_needs_a_reference_grant() {
         "False",
         "RefNotPermitted",
     );
+    // The message names the backendRef and the missing grant (issue #7806).
+    let message = condition(mesh_parent(&parents), "ResolvedRefs")["message"]
+        .as_str()
+        .expect("ResolvedRefs message")
+        .to_string();
+    assert!(
+        message.contains("\"clients\"/\"proxy\"") && message.contains("no ReferenceGrant"),
+        "{message}"
+    );
 
     objects.push(object(
         "ReferenceGrant",

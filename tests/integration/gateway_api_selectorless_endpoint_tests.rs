@@ -1138,3 +1138,91 @@ fn without_pod_discovery_a_selector_service_is_admitted_with_a_warning() {
     assert_eq!(unverified, 1, "{:?}", translation.warnings);
     assert_eq!(resolved_refs(&objects, discovery_off_options()).0, "True");
 }
+
+// ---------------------------------------------------------------------------
+// Issue #7806: an EndpointSlice attribution refusal shares the
+// `RefNotPermitted` reason with a missing ReferenceGrant, but neither the
+// client body nor the condition message may blame a ReferenceGrant, which
+// cannot lift it.
+// ---------------------------------------------------------------------------
+
+/// The translated proxies and route plugins, which carry every fail-closed
+/// client body.
+fn fault_bodies(config: &GatewayConfig) -> String {
+    serde_json::to_string(&(&config.proxies, &config.plugin_configs))
+        .expect("route config serializes")
+}
+
+/// The HTTPRoute `store`'s `ResolvedRefs` condition message.
+fn resolved_refs_message(objects: &[K8sObject], options: K8sTranslationOptions) -> String {
+    let updates = plan_gateway_api_status_updates(objects, options, &[]);
+    let route = updates
+        .iter()
+        .find(|update| update.kind == "HTTPRoute" && update.name == "store")
+        .expect("HTTPRoute store status");
+    route.status["parents"][0]["conditions"]
+        .as_array()
+        .expect("route parent conditions")
+        .iter()
+        .find(|condition| condition["type"] == "ResolvedRefs")
+        .and_then(|condition| condition["message"].as_str())
+        .expect("ResolvedRefs message")
+        .to_string()
+}
+
+#[test]
+fn endpoint_slice_refusal_names_attribution_not_reference_grant() {
+    let objects = same_namespace_fixture(
+        json!([endpoint("10.2.0.20")]),
+        vec![pod("hr", "payroll-db-0", "10.2.0.20")],
+    );
+    assert_refused(&objects, options(), "10.2.0.20");
+
+    let translation = translate_k8s_objects(&objects, options()).expect("translation succeeds");
+    let bodies = fault_bodies(&translation.config);
+    assert!(
+        bodies.contains("not permitted by EndpointSlice attribution"),
+        "the client body must name EndpointSlice attribution: {bodies}"
+    );
+    assert!(
+        !bodies.contains("ReferenceGrant"),
+        "no ReferenceGrant applies to a same-namespace backendRef: {bodies}"
+    );
+
+    let message = resolved_refs_message(&objects, options());
+    assert!(message.contains("RefNotPermitted"), "{message}");
+    assert!(
+        message.contains(REFUSAL) && message.contains("\"tenant-a\"/\"payroll\""),
+        "the condition must name the backendRef and the attribution cause: {message}"
+    );
+    assert!(
+        message.contains("a ReferenceGrant does not apply"),
+        "{message}"
+    );
+}
+
+#[test]
+fn missing_reference_grant_keeps_its_body_and_names_the_backend_ref() {
+    let objects = vec![
+        gateway_class(),
+        gateway(),
+        http_route(json!({ "name": "payroll", "namespace": "tenant-b", "port": 8080 })),
+        selectorless_service("tenant-b"),
+        endpoint_slice("tenant-b", json!([endpoint("10.3.0.30")])),
+        pod("tenant-b", "payroll-0", "10.3.0.30"),
+    ];
+    let translation = translate_k8s_objects(&objects, options()).expect("translation succeeds");
+    let bodies = fault_bodies(&translation.config);
+    assert!(
+        bodies.contains("Gateway API backendRef is not permitted by ReferenceGrant"),
+        "{bodies}"
+    );
+    assert!(!bodies.contains("EndpointSlice attribution"), "{bodies}");
+
+    let message = resolved_refs_message(&objects, options());
+    assert!(message.contains("RefNotPermitted"), "{message}");
+    assert!(
+        message.contains("\"tenant-b\"/\"payroll\"") && message.contains("no ReferenceGrant"),
+        "the condition must name the backendRef and the missing grant: {message}"
+    );
+}
