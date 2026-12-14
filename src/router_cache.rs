@@ -2935,17 +2935,10 @@ impl RouterCache {
                             .map(|p| MeshInboundSibling {
                                 authority_port: *listener_port,
                                 authority_aliases: mesh
-                                    .local_ingress_listeners
-                                    .iter()
-                                    .filter(|listener| {
-                                        listener.is_http_family() && listener.port == *listener_port
-                                    })
-                                    .flat_map(|listener| {
-                                        crate::modes::mesh::mesh_ingress_listener_service_port_aliases(
-                                            mesh, listener,
-                                        )
-                                    })
-                                    .collect(),
+                                    .local_ingress_authority_aliases
+                                    .get(listener_port)
+                                    .cloned()
+                                    .unwrap_or_default(),
                                 orig_dst_match_port: *listener_port,
                                 route: Arc::new((*p).clone()),
                             })

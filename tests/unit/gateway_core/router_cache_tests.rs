@@ -2799,33 +2799,40 @@ fn host_route_rank_orders_host_tiers() {
 
 // ── Sidecar ingress[] listener port vs. Service port (issue #7813) ─────────
 
+const SRVA_SPIFFE: &str = "spiffe://cluster.local/ns/default/sa/srva";
+
+fn srva_workload(spiffe: &str, service_name: &str, http_port: u16) -> serde_json::Value {
+    serde_json::json!({
+        "spiffe_id": spiffe,
+        "service_name": service_name,
+        "namespace": MESH_NAMESPACE,
+        "trust_domain": "cluster.local",
+        "service_account": "srva",
+        "addresses": ["10.0.0.7"],
+        "ports": [{"port": http_port, "protocol": "http", "name": "http"}],
+        "selector": {"labels": {"app": service_name}, "namespace": MESH_NAMESPACE}
+    })
+}
+
 /// A Sidecar-ingress route table for local service `srva` in `default`:
-/// one HTTP `ingress[]` listener per `(listener_port, endpoint_port)` and a
-/// mesh block holding `srva` with `service_ports` (JSON `ServicePort`s) and a
-/// backing workload whose container port `http` is 8080.
-fn sidecar_ingress_config(
+/// one HTTP `ingress[]` listener per `(listener_port, endpoint_port)`, and a
+/// mesh block holding `srva` with `service_ports` (JSON `ServicePort`s) and
+/// `workloads`. The listener aliases are computed the way mesh preparation
+/// computes them, for the local identity [`SRVA_SPIFFE`].
+fn sidecar_ingress_cache_with(
     service_ports: serde_json::Value,
+    workloads: serde_json::Value,
     listeners: &[(u16, u16)],
 ) -> RouterCache {
     use ferrum_edge::modes::mesh::config::ResolvedIngressListener;
 
-    let spiffe = "spiffe://cluster.local/ns/default/sa/srva";
     let mut mesh: MeshConfig = serde_json::from_value(serde_json::json!({
-        "workloads": [{
-            "spiffe_id": spiffe,
-            "service_name": "srva",
-            "namespace": MESH_NAMESPACE,
-            "trust_domain": "cluster.local",
-            "service_account": "srva",
-            "addresses": ["10.0.0.7"],
-            "ports": [{"port": 8080, "protocol": "http", "name": "http"}],
-            "selector": {"labels": {"app": "srva"}, "namespace": MESH_NAMESPACE}
-        }],
+        "workloads": workloads,
         "services": [{
             "name": "srva",
             "namespace": MESH_NAMESPACE,
             "ports": service_ports,
-            "workloads": [{"spiffe_id": spiffe}]
+            "workloads": [{"spiffe_id": SRVA_SPIFFE}]
         }]
     }))
     .expect("mesh fixture deserializes");
@@ -2844,6 +2851,21 @@ fn sidecar_ingress_config(
         })
         .collect();
     mesh.declared_ingress_http_ports = listeners.len();
+    mesh.local_ingress_authority_aliases = mesh
+        .local_ingress_listeners
+        .iter()
+        .map(|listener| {
+            (
+                listener.port,
+                ferrum_edge::_test_support::mesh_ingress_listener_service_port_aliases_for_test(
+                    &mesh.services,
+                    &mesh.workloads,
+                    Some(SRVA_SPIFFE),
+                    listener,
+                ),
+            )
+        })
+        .collect();
     let proxies = listeners
         .iter()
         .map(|(port, endpoint_port)| {
@@ -2863,6 +2885,19 @@ fn sidecar_ingress_config(
         ..GatewayConfig::default()
     };
     RouterCache::new(&config, 100)
+}
+
+/// [`sidecar_ingress_cache_with`] with one local `srva` workload whose
+/// container port `http` is 8080.
+fn sidecar_ingress_config(
+    service_ports: serde_json::Value,
+    listeners: &[(u16, u16)],
+) -> RouterCache {
+    sidecar_ingress_cache_with(
+        service_ports,
+        serde_json::json!([srva_workload(SRVA_SPIFFE, "srva", 8080)]),
+        listeners,
+    )
 }
 
 fn inbound_signals(orig_dst_port: Option<u16>, authority_port: Option<u16>) -> MeshRouteScope {
@@ -2930,8 +2965,8 @@ fn sidecar_ingress_listener_accepts_the_service_port_that_targets_it() {
 
 #[test]
 fn sidecar_ingress_listener_resolves_a_named_target_port() {
-    // Service 8000 -> targetPort "http", which the backing workload declares
-    // as container port 8080.
+    // Service 8000 -> targetPort "http", which the local workload declares as
+    // container port 8080.
     let cache = sidecar_ingress_config(
         serde_json::json!([{"port": 8000, "protocol": "http", "name": "web", "target_port": "http"}]),
         &[(8080, 18080)],
@@ -2940,6 +2975,26 @@ fn sidecar_ingress_listener_resolves_a_named_target_port() {
     assert_eq!(routed_ingress_id(&cache, None, Some(8000)), listener);
     assert_eq!(routed_ingress_id(&cache, Some(8080), None), listener);
     assert_eq!(routed_ingress_id(&cache, None, Some(8001)), None);
+}
+
+#[test]
+fn sidecar_ingress_named_target_port_reads_only_the_local_workload() {
+    // Another Service's workload sharing the service account, and another
+    // identity attached to `srva`, both resolve `http` to 9090. Neither is the
+    // local workload of `srva`, so the alias still resolves to 8080.
+    let cache = sidecar_ingress_cache_with(
+        serde_json::json!([{"port": 8000, "protocol": "http", "name": "web", "target_port": "http"}]),
+        serde_json::json!([
+            srva_workload(SRVA_SPIFFE, "srva", 8080),
+            srva_workload(SRVA_SPIFFE, "other", 9090),
+            srva_workload("spiffe://cluster.local/ns/default/sa/peer", "srva", 9090)
+        ]),
+        &[(8080, 18080)],
+    );
+    assert_eq!(
+        routed_ingress_id(&cache, None, Some(8000)),
+        Some("__mesh-ingress-default-srva-8080".to_string())
+    );
 }
 
 #[test]
@@ -2955,6 +3010,17 @@ fn sidecar_ingress_listener_does_not_alias_a_service_port_without_target_port() 
         routed_ingress_id(&cache, None, Some(8080)),
         Some("__mesh-ingress-default-srva-8080".to_string())
     );
+}
+
+#[test]
+fn sidecar_ingress_listener_ignores_a_non_http_service_port() {
+    // A UDP Service port that targets the HTTP listener's container port is
+    // not an HTTP authority for it.
+    let cache = sidecar_ingress_config(
+        serde_json::json!([{"port": 80, "protocol": "udp", "name": "dns", "target_port": 8080}]),
+        &[(8080, 18080)],
+    );
+    assert_eq!(routed_ingress_id(&cache, None, Some(80)), None);
 }
 
 #[test]

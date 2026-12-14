@@ -1467,6 +1467,7 @@ fn mesh_config_fields_are_accounted_for_in_overlay_ownership() {
         local_ingress_listeners: _,
         sidecar_ingress_declared: _,
         declared_ingress_http_ports: _,
+        local_ingress_authority_aliases: _,
         local_inbound_tcp_routes: _,
         local_workload_addresses: _,
         sidecar_ingress_bind_overrides: _,
