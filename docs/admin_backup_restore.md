@@ -118,6 +118,18 @@ Replaces the entire gateway configuration with the provided backup payload. This
 5. **Imports** the provided resources in dependency order (consumers & upstreams → proxies → plugin configs → associations → API specs)
 6. **Rolls back** to the snapshot if the delete or any import persistence step fails
 
+**Availability during an unconditional restore.** Without `If-Match`, step 4
+commits on its own and step 5 imports in separate transactions (on SQL
+backends, chunks of up to 1,000 records; see
+[Memory and Performance](#memory-and-performance)). Every other gateway or
+control plane that polls the same database during that window can load the
+empty or partly imported namespace, and its routes then answer `404` until the
+import finishes, even routes that exist both before and after the restore. On
+a live fleet, use a [conditional restore](#conditional-snapshots-and-restore)
+instead: with `If-Match`, the clear and the whole import commit in one
+transaction, so pollers see either the old or the new configuration. An
+unconditional restore is fine for an empty or offline target.
+
 ### The restore envelope is closed
 
 Because every resource collection is optional and defaults to empty, a body that
@@ -536,10 +548,25 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 
 echo "Backed up $(cat backup.json | jq '.counts')"
 
-# 2. Restore to the target gateway
+# 2. Restore to the target gateway. This unconditional form takes the
+#    target namespace's routes offline on every gateway polling the target's
+#    database until the import finishes; on a live target use the conditional
+#    form below.
 curl -s -X POST "$TARGET/restore?confirm=true" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
+  -d @backup.json | jq .
+
+# 2b. Conditional form for a live target: take the namespace tag from the
+#     TARGET's current state, then send it as If-Match. The replacement
+#     commits in one transaction; a 412 means the target changed in between.
+#     Needs PostgreSQL, MySQL, SQLite or replica-set MongoDB on the target.
+TAG=$(curl -s -H "Authorization: Bearer $TOKEN" \
+  "$TARGET/backup?conditional=true" | jq -r '.conditional.namespace_etag')
+curl -s -X POST "$TARGET/restore?confirm=true" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "If-Match: $TAG" \
   -d @backup.json | jq .
 
 # Response:
