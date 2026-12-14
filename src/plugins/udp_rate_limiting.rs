@@ -619,9 +619,9 @@ impl Plugin for UdpRateLimiting {
         // is a few integer operations — no parse, no format, no allocation.
         let key = crate::util::client_identity::rate_limit_ip(ctx.client_ip_addr, self.ipv6_prefix);
 
-        let Some(outcome) = self
+        let decision = self
             .limiter
-            .check_with_redis_key_and_local_capacity(
+            .check_with_redis_key_and_local_capacity_attributed(
                 key,
                 || Self::redis_ip_key(key),
                 &UdpRateLimitOp {
@@ -629,8 +629,16 @@ impl Plugin for UdpRateLimiting {
                 },
                 MAX_STATE_ENTRIES,
             )
-            .await
-        else {
+            .await;
+        // Count every decision served on the per-process fallback budget,
+        // including a capacity refusal, exactly as `rate_limiting` does
+        // (issue #7663): the counter is the operator's signal that limits are
+        // per process instead of cluster-wide during a Redis outage.
+        if decision.served_on_local_fallback() {
+            super::prometheus_metrics::global_registry()
+                .record_rate_limit_local_fallback_decision();
+        }
+        let Some(outcome) = decision.outcome else {
             super::prometheus_metrics::global_registry().record_rate_limit_exceeded();
             return UdpDatagramVerdict::Drop;
         };

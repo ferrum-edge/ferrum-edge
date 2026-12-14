@@ -17120,10 +17120,20 @@ fn admin_metrics_openapi_accepts_typed_mode_breaker_and_health_fixtures() {
         .pointer("/components/schemas/AdminMetricsCircuitBreaker/properties/target")
         .expect("circuit breaker target property");
     assert!(breaker.get("type").is_some());
-    assert!(
-        docs.contains("per-target (upstream)") && docs.contains("direct-backend (per-proxy)"),
-        "docs must describe direct vs per-target breaker semantics"
-    );
+    // HTTP-family direct-backend breakers are keyed by the dispatched backend
+    // `host:port` and report it as `target`; only direct-backend stream
+    // proxies (and an upstream with no selected target) are per-proxy (#7695).
+    let target_description = breaker["description"]
+        .as_str()
+        .expect("circuit breaker target description");
+    for text in [docs, target_description] {
+        assert!(
+            text.contains("backend_host:backend_port")
+                && text.contains("direct-backend HTTP-family proxy")
+                && text.contains("direct-backend stream proxy"),
+            "docs and OpenAPI must describe HTTP-family vs stream direct-backend breaker targets"
+        );
+    }
 
     let unhealthy = spec
         .pointer("/components/schemas/AdminMetricsUnhealthyTarget")
