@@ -3297,10 +3297,14 @@ This framing is not specific to `Authorization`: it applies to every violation o
 Admin API writes may supply exactly one of `password` or `password_hash`; plaintext passwords are hashed and removed before persistence. File-mode configuration must supply only `password_hash` so plaintext credentials never enter observable runtime configuration. The hash is `hmac_sha256:` followed by the lowercase hex HMAC-SHA256 of the password's UTF-8 bytes (the message), keyed with the bytes of `FERRUM_BASIC_AUTH_HMAC_SECRET` exactly as the gateway sees it (the key). Compute it with the same secret the gateway runs with, for example:
 
 ```bash
-printf 'hmac_sha256:%s\n' "$(printf '%s' "$PASSWORD" | openssl dgst -sha256 -hmac "$FERRUM_BASIC_AUTH_HMAC_SECRET" | awk '{print $NF}')"
+# Reads the secret from the environment and the password from stdin, so neither
+# appears in a process listing.
+printf '%s' "$PASSWORD" | python3 -c 'import hashlib, hmac, os, sys
+key = os.environb[b"FERRUM_BASIC_AUTH_HMAC_SECRET"]
+print("hmac_sha256:" + hmac.new(key, sys.stdin.buffer.read(), hashlib.sha256).hexdigest())'
 ```
 
-`printf '%s'` matters: a trailing newline (as `echo` adds) would be hashed as part of the password.
+`printf '%s'` matters: a trailing newline (as `echo` adds) would be hashed as part of the password. (`openssl dgst -sha256 -hmac "$FERRUM_BASIC_AUTH_HMAC_SECRET"` computes the same digest, but puts the secret on the command line.)
 
 Ordinary Consumer API responses omit the entire `basicauth` credential type so the strict request/backup hash schema is never populated with a synthetic placeholder. The authenticated `/backup` endpoint remains intentionally unredacted for restoration.
 
@@ -5796,7 +5800,7 @@ Request-side validation buffers by **configured representation, never by request
 
 **Enforcement mode and outcome metadata.** `enforcement_mode: block` (default) rejects violations: `400` request, `415` unsupported request media type (see `reject_unsupported_media_types`), `502` response. `enforcement_mode: log_only` evaluates every configured rule but always continues, so a schema can be rolled out against live traffic and its would-reject rate measured before enforcing it. `log_only` never claims the shared request/response representation gates (it cannot refuse, so it has nothing to fail closed about); a content-coded body it was not handed decoded is recorded as `uninspected` rather than as a spurious UTF-8 violation, and an inspection-capacity refusal is recorded as `uninspected` instead of returning `503`. In both modes a violation is published in transaction metadata for logging plugins: `body_validator.request_outcome` / `body_validator.response_outcome` (`rejected`, `would_reject`, `uninspected`, or `capacity_refused`), `body_validator.request_status` / `body_validator.response_status` (the status the violation maps to), and `body_validator.request_detail` / `body_validator.response_detail` (the same payload-free, bounded diagnostic as the client-visible `details` field). These keys are on the built-in log-metadata allowlist. Nothing is written for a passing body; with several instances on one proxy the last violation recorded wins.
 
-**Strict media-type admission (`reject_unsupported_media_types`).** By default a request whose media type no configured rule inspects passes through untouched (see below). With `reject_unsupported_media_types: true`, such a request is refused with `415` when it carries a body: a missing, malformed, or comma-joined (duplicate) `Content-Type`, a media type outside `content_types`, an allowlisted type no configured rule can inspect, or a gRPC request when no protobuf request rule is configured. Whether a body is present is decided by `Content-Length` / `Transfer-Encoding` when present (only a well-formed `Content-Length: 0` proves there is none); otherwise the plugin buffers the request so the transport can prove it empty. `CONNECT` requests (including HTTP/2 extended CONNECT and mesh HBONE) and frontend-classified WebSocket handshakes open a tunnel and are unaffected; a bare client-supplied `Upgrade` header does not exempt an ordinary upload. The option requires at least one request validation rule. The same refusal applies in the final request-body hook when a later `before_proxy` plugin relabeled the request to an ungoverned type. Duplicate or list-valued `Content-Type` never reaches the plugin on client traffic: the gateway's frontend protocol guard (`check_protocol_headers()`, before routing and before any plugin) refuses two `Content-Type` field lines with HTTP 400 `{"error":"Request contains multiple Content-Type headers"}` and one comma-joined list of media types with HTTP 400 `{"error":"Content-Type header contains more than one media type"}`; the plugin's comma-joined check is defence in depth.
+**Strict media-type admission (`reject_unsupported_media_types`).** By default a request whose media type no configured rule inspects passes through untouched (see below). With `reject_unsupported_media_types: true`, such a request is refused with `415` when it carries a body: a missing, malformed, or comma-joined (duplicate) `Content-Type`, a media type outside `content_types`, an allowlisted type no configured rule can inspect, or a gRPC request when no protobuf request rule is configured. Whether a body is present is decided by `Content-Length` / `Transfer-Encoding` when present (only a well-formed `Content-Length: 0` proves there is none); otherwise the plugin buffers the request so the transport can prove it empty. `CONNECT` requests (including HTTP/2 extended CONNECT and mesh HBONE) and frontend-classified WebSocket handshakes open a tunnel and are unaffected; a bare client-supplied `Upgrade` header does not exempt an ordinary upload. The option requires at least one request validation rule. The same refusal applies in the final request-body hook when a later `before_proxy` plugin relabeled the request to an ungoverned type. Duplicate or list-valued `Content-Type` never reaches the plugin on client traffic: the gateway's frontend protocol guard (`check_protocol_headers()`, before routing and before any plugin) refuses two `Content-Type` field lines with HTTP 400 `{"error":"Request contains multiple Content-Type headers"}` and one comma-joined list of media types with HTTP 400 `{"error":"Content-Type header contains more than one media type"}` (native gRPC and gRPC-Web requests get the guard's gRPC framing instead: HTTP 200 with `grpc-status: 3`, see [`basic_auth`](#basic_auth)); the plugin's comma-joined check is defence in depth.
 
 **Fail-closed representation.** Once a configured rule applies, the plugin never degrades to "pass through" because the data was awkward:
 
@@ -6040,13 +6044,17 @@ agreed value (disagreeing members, a non-`1*DIGIT` member such as `+2048`, an
 empty member, or a value wider than `u64`) is refused **fail-closed** with HTTP
 400 and `{"error":"Request Content-Length is ambiguous"}` (no `limit` field)
 instead of being treated as an absent length.
-On client traffic this plugin answer is defence in depth: the gateway's frontend
-protocol guard (`check_protocol_headers()`, before routing and before any plugin)
-already refuses such a request with HTTP 400 and its own body — for example
-`{"error":"Multiple Content-Length headers with conflicting values"}` for
-disagreeing members or `{"error":"Content-Length header contains invalid non-numeric value"}`
-for a non-digit member — and on HTTP/1.1 Hyper's parser may refuse a malformed
-`Content-Length` such as `+2048` earlier still, with a bodyless 400.
+On client traffic this plugin answer is defence in depth: such a request is
+refused before any plugin runs. On HTTP/1.1 the gateway's frontend protocol
+guard (`check_protocol_headers()`, before routing) answers HTTP 400 with its own
+body — for example `{"error":"Multiple Content-Length headers with conflicting values"}`
+for disagreeing members or `{"error":"Content-Length header contains invalid non-numeric value"}`
+for a non-digit member — and the connection-level framing guard or Hyper's
+parser may refuse a malformed `Content-Length` such as `+2048` earlier still,
+with a parse-layer 400. On HTTP/2 the protocol stack resets a stream whose
+`Content-Length` values disagree or do not parse (`PROTOCOL_ERROR`) before the
+gateway handler runs, so the client gets a stream reset rather than an HTTP
+response.
 
 ### `response_size_limiting`
 
@@ -6112,10 +6120,13 @@ than failing to parse and skipping the check. A declared length that cannot be
 reduced to one agreed value is refused **fail-closed** with HTTP 502 and
 `{"error":"Response Content-Length is ambiguous"}` instead of being treated as an
 absent length. Bodyless semantics are exempt from both checks. A backend HTTP/1.1 response
-whose `Content-Length` lines disagree (`5` and `6`) does not reach the plugin:
-the backend HTTP client refuses it as a malformed response, and the client gets
-the gateway's ordinary backend-failure answer (HTTP 502
-`{"error":"Backend unavailable"}`), not the plugin body above.
+without `Transfer-Encoding` whose `Content-Length` lines disagree (`5` and `6`)
+does not reach the plugin: the backend HTTP client refuses it as a malformed
+response, and the client gets the gateway's ordinary backend-failure answer
+(HTTP 502 `{"error":"Backend unavailable"}`), not the plugin body above. When
+the response also carries `Transfer-Encoding`, the client frames it by that
+header and the conflicting `Content-Length` lines can reach the plugin, which
+then answers as described above.
 
 For streaming responses without `Content-Length` where buffering is disabled, the effective limit applies via the gateway's `SizeLimitedStreamingResponse` adapter (frame-by-frame enforcement, no buffering).
 
