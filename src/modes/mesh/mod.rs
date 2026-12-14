@@ -11538,6 +11538,18 @@ fn materialize_sidecar_inbound_proxies(
     // can straddle two distinct Services backing one workload.
     let mut http_inbound_backend_ports: std::collections::HashSet<u16> =
         std::collections::HashSet::new();
+    // Issue #7636: name the label keys when operator-supplied labels match none
+    // of this sidecar's own records. Scan the routing view too: a control plane
+    // that narrowed the local-inbound view with those labels sends it empty.
+    // An ambiguous (inferred-intersection) label set is not operator input.
+    if !mesh_slice.labels_ambiguous {
+        crate::modes::mesh::slice::warn_on_unmatched_local_workload_labels(
+            &[local_workload_src, mesh_slice.workloads.as_slice()],
+            local_spiffe,
+            sidecar_labels,
+            local_cluster,
+        );
+    }
     for workload in crate::modes::mesh::slice::resolve_local_workloads(
         local_workload_src,
         local_spiffe,
