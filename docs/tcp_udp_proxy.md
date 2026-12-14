@@ -548,7 +548,7 @@ TCP connections are monitored for idle activity. When no data is transferred in 
 - A watchdog compares the last activity timestamp against the timeout. It ticks every 1 second for sub-30s timeouts and every 5 seconds for 30s+ timeouts, reducing timer churn for production-length connections
 - When the timeout fires, the connection is closed gracefully and logged as a TCP idle timeout
 - Connections with active data flow in either direction are never affected
-- On Linux, plaintext TCP connections (no TLS on either side) use `splice(2)` zero-copy relay, eliminating userspace memory copies entirely, **for unauthenticated sessions**. A session admitted with an authorization deadline (an authenticated relay carrying authorization/revocation bounds) cannot hand its sockets to the kernel — the deadline must stay enforceable in userspace — so it always keeps the deadline-aware userspace relay instead (issue #3816). The splice loops enforce `tcp_idle_timeout_seconds`, the global half-close cap (`FERRUM_TCP_HALF_CLOSE_MAX_WAIT_SECONDS`), `backend_read_timeout_ms`, and `backend_write_timeout_ms` directly via per-direction watermarks, so configuring any of those does not demote the connection to a userspace copy. Frontend-TLS TCP connections use `splice(2)` too when — and only when — the TLS session can be handed to the kernel TLS ULP; see "Frontend-TLS kTLS splice" below. Every connection that cannot be handed off keeps the userspace rustls relay and reports `splice=false` in its stream transaction summary.
+- On Linux, plaintext TCP connections (no TLS on either side) use `splice(2)` zero-copy relay, eliminating userspace memory copies entirely, **for unauthenticated sessions**. A session admitted with an authorization deadline (an authenticated relay carrying authorization/revocation bounds) cannot hand its sockets to the kernel — the deadline must stay enforceable in userspace — so it always keeps the deadline-aware userspace relay instead (issue #3816). The splice loops enforce `tcp_idle_timeout_seconds`, the global half-close cap (`FERRUM_TCP_HALF_CLOSE_MAX_WAIT_SECONDS`), `backend_read_timeout_ms`, and `backend_write_timeout_ms` directly via per-direction watermarks, so configuring any of those does not demote the connection to a userspace copy. Frontend-TLS TCP connections use `splice(2)` too when — and only when — the TLS session can be handed to the kernel TLS ULP; see "Frontend-TLS kTLS splice" below. Every connection that cannot be handed off keeps the userspace rustls relay; the `debug`-level `TCP connection completed` log line reports `splice=false` for it (the stream transaction summary carries no `splice` field).
 - TLS userspace relays additionally collapse to `tokio::io::copy_bidirectional_with_sizes` (no per-direction tracking) when the TCP idle timeout, TCP half-close cap, `backend_read_timeout_ms`, and `backend_write_timeout_ms` are all disabled (`0`) **and no authorization deadline or revocation bound is armed**; any non-zero bound, an authorization deadline, or a revocation bound opts into the direction-tracking copy path so the bound stays enforceable.
 
 ```yaml
@@ -686,22 +686,35 @@ The stream transaction summary that the logging plugins export carries no
 `splice` (or kTLS) field on either path. Peer certificate identity (mTLS),
 SNI, `on_stream_connect` plugin ordering, `tcp_idle_timeout_seconds`,
 the global half-close cap (`FERRUM_TCP_HALF_CLOSE_MAX_WAIT_SECONDS`), `backend_read_timeout_ms`,
-`backend_write_timeout_ms`, byte accounting, and first-failure direction
-attribution are configured and enforced identically on both paths — the kTLS
-socket carries plaintext to userspace, so it feeds the same splice loops as a
-plain-to-plain relay — and are reported identically with one exception, below.
+and `backend_write_timeout_ms` are configured and enforced identically on both
+paths — the kTLS socket carries plaintext to userspace, so it feeds the same
+splice loops as a plain-to-plain relay. Byte accounting and first-failure
+attribution are **not** always identical: the cases below are classified
+differently, so the same client behaviour can produce different stream
+summaries on the two paths:
 
-**A client FIN without `close_notify` is attributed differently.** On the
-userspace (buffered rustls) path, a client that closes TCP without sending a
-TLS `close_notify` is treated as an ordinary teardown: the summary reports
-`disconnect_cause: "graceful_shutdown"` with no `connection_error`. On a
-handed-off kTLS connection the same close is a truncation (see "A bare FIN is a
-truncation, not an EOF" below), reported as `disconnect_cause: "recv_error"`
-with `connection_error: "kTLS receive side: peer closed without an
-authenticated close_notify (TLS truncation)"`. Many TLS clients skip
-`close_notify`, so enabling `FERRUM_KTLS_ENABLED` can raise the rate of
-`recv_error` stream summaries with no change in client behaviour; account for
-that in error-rate alerts.
+- **A client FIN without `close_notify`.** On the userspace (buffered rustls)
+  path, a client that closes TCP without sending a TLS `close_notify` is treated
+  as an ordinary teardown: the summary reports `disconnect_cause:
+  "graceful_shutdown"` with no `connection_error`. On a handed-off kTLS
+  connection the same close is a truncation (see "A bare FIN is a truncation,
+  not an EOF" below), reported as `disconnect_cause: "recv_error"` with
+  `connection_error: "kTLS receive side: peer closed without an authenticated
+  close_notify (TLS truncation)"`. Many TLS clients skip `close_notify`, so
+  enabling `FERRUM_KTLS_ENABLED` can raise the rate of `recv_error` stream
+  summaries with no change in client behaviour; account for that in error-rate
+  alerts.
+- **A write error after one direction closed cleanly.** When traffic has
+  flowed both ways and one direction has reached a clean EOF, the userspace
+  relay treats a `BrokenPipe`, `ConnectionReset`, or `WriteZero` on the
+  remaining direction as the tail of a graceful close; the kTLS splice drain
+  reports it as an attributed failure.
+- **All relay bounds disabled.** With `tcp_idle_timeout_seconds`, the
+  half-close cap, `backend_read_timeout_ms`, and `backend_write_timeout_ms` all
+  `0` and no authorization or revocation bound, the userspace relay uses a
+  plain bidirectional copy (see above): a failure there is reported with an
+  unknown direction and zero byte counts, and the missing-`close_notify`
+  normalization above does not apply.
 
 One deliberate difference remains inside `backend_write_timeout_ms`, and it is
 about *when the watermark disarms*, not about the timer's meaning or its
