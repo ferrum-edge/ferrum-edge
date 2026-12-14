@@ -1912,6 +1912,71 @@ fn a_udp_port_already_claimed_by_a_stream_proxy_is_refused() {
     );
 }
 
+/// Restores the empty published gateway-reserved port set on drop. Held only
+/// under `UdpListenerEnvGuard`, which serializes this file's preparation tests.
+struct GatewayReservedPortsGuard;
+
+impl GatewayReservedPortsGuard {
+    fn publish(ports: &[u16]) -> Self {
+        ferrum_edge::modes::mesh::publish_gateway_reserved_ports(ports.iter().copied().collect());
+        Self
+    }
+}
+
+impl Drop for GatewayReservedPortsGuard {
+    fn drop(&mut self) {
+        ferrum_edge::modes::mesh::publish_gateway_reserved_ports(Default::default());
+    }
+}
+
+/// Issue #7855: a UDP Service on a port the stream-proxy validator reserves for
+/// the gateway's own listeners (default proxy HTTPS 8443, admin HTTPS 9443, …)
+/// was materialized and then failed validation, rejecting the WHOLE slice. It
+/// must be skipped on its own so every other Service (and policy) still applies.
+#[test]
+fn a_udp_service_on_a_gateway_reserved_port_is_skipped_on_its_own() {
+    let _env = UdpListenerEnvGuard::set(Some("true"));
+    let runtime = node_waypoint_runtime();
+    let backend = workload_for("dns", DEFAULT_NAMESPACE, [("app", "udp")], ["10.244.3.11"]);
+    let services = || {
+        vec![
+            udp_service("poison-udp", 9443, AppProtocol::Udp, &[&backend]),
+            udp_service("dns", 5353, AppProtocol::Udp, &[&backend]),
+        ]
+    };
+    let listener_ports = |config: &GatewayConfig| {
+        let mut ports: Vec<Option<u16>> = udp_listeners(config)
+            .iter()
+            .map(|proxy| proxy.listen_port)
+            .collect();
+        ports.sort();
+        ports
+    };
+
+    // Before the fix's input is published, both ports materialize, which is
+    // what failed validation for the whole slice.
+    let unreserved = prepare(&runtime, services(), vec![backend.clone()]);
+    assert_eq!(listener_ports(&unreserved), vec![Some(5353), Some(9443)]);
+
+    let reserved: std::collections::HashSet<u16> = [8000, 8443, 9000, 9443].into_iter().collect();
+    let _reserved = GatewayReservedPortsGuard::publish(&[8000, 8443, 9000, 9443]);
+    let prepared = prepare(&runtime, services(), vec![backend.clone()]);
+    assert_eq!(
+        listener_ports(&prepared),
+        vec![Some(5353)],
+        "only the Service on the reserved port is skipped"
+    );
+    assert!(
+        !prepared.upstreams.iter().any(
+            |upstream| upstream.id == nw_udp_upstream_id(DEFAULT_NAMESPACE, "poison-udp", 9443)
+        ),
+        "the skipped Service leaves no upstream behind"
+    );
+    prepared
+        .validate_stream_proxy_port_conflicts(&reserved)
+        .expect("the prepared slice must pass the validator's reserved-port check");
+}
+
 #[test]
 fn preparation_attaches_desired_steering_metadata_without_publishing_the_live_plan() {
     use ferrum_edge::proxy::node_waypoint_udp_steering::{
