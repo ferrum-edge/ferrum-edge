@@ -866,6 +866,49 @@ If you insert `config_changes` documents by hand, write
 double is accepted for compatibility with that shell default, but `NumberLong`
 is the type Ferrum stores and the one to use.
 
+Never choose `<n>` yourself — not `max(sequence) + 1`, not any other value.
+Ferrum allocates every sequence from one counter document,
+`config_change_counters` `{_id: "global"}`, with an atomic `$inc`, and never
+checks `config_changes` for a value that is already used (the `sequence`
+indexes are not unique). A hand-picked value that the counter has not handed
+out is handed out again by the next Admin API write. Both records then share
+one sequence, and every gateway whose cursor already reached it never reads the
+Admin API write: the write is acknowledged (`201` with an
+`x-ferrum-config-cursor` header) and stored, but not served until a restart or
+another full reload, and no poll-failure metric reports it.
+
+Reserve the sequence from the counter instead, and do it in the same
+transaction as the change record (and, ideally, as the resource write itself).
+The counter update then serializes with Ferrum's own writers, so records commit
+in sequence order and no poller moves its cursor past a sequence that has not
+committed yet:
+
+```javascript
+const session = db.getMongo().startSession();
+session.withTransaction(() => {
+  const ferrum = session.getDatabase("ferrum");
+  // ... write the resource document here ...
+  const { sequence } = ferrum.config_change_counters.findOneAndUpdate(
+    { _id: "global" },
+    { $inc: { sequence: NumberLong(1) } },
+    { upsert: true, returnDocument: "after" },
+  );
+  ferrum.config_changes.insertOne({
+    sequence,                     // already a NumberLong
+    namespace: "ferrum",
+    resource_type: "proxy",       // proxy | consumer | plugin_config | upstream | ...
+    resource_id: "my-proxy",
+    operation: "upsert",          // upsert | delete
+    created_at: new Date().toISOString(),
+  });
+});
+session.endSession();
+```
+
+If you cannot do that, write resources through the Admin API, or restart the
+gateways (or otherwise force a full reload) after a direct write instead of
+hand-writing a change record.
+
 A `sequence` value that no reader can decode does not wedge the gateway: the
 full-reload fallback logs a warning and continues with a `0` watermark rather
 than aborting, so fresh config is still published; the next incremental poll

@@ -865,6 +865,35 @@ fn mongodb_doc_pins_exactly_one_tls_source_contract() {
     );
 }
 
+/// Issue #7687: a hand-written `config_changes` record must take its sequence
+/// from the same counter Ferrum allocates from. A hand-picked value
+/// (`max(sequence) + 1`) is handed out again by the next Admin API write, and
+/// pollers whose cursor already reached it never read that write. The doc's
+/// recipe stays pinned to the allocator it describes.
+#[test]
+fn hand_written_config_change_docs_reserve_the_sequence_from_the_counter() {
+    let allocator = mongo_fn_body("        async fn next_config_change_sequence(&self)");
+    assert!(
+        allocator.contains(".config_change_counters()")
+            && allocator.contains(r#"doc! { "_id": "global" }"#)
+            && allocator.contains(r#""$inc""#),
+        "allocator moved away from config_change_counters {{_id: \"global\"}} $inc; \
+         update the hand-written change-record recipe in docs/mongodb.md"
+    );
+    assert!(MONGO_STORE_SOURCE.contains(r#"self.collection("config_change_counters")"#));
+    assert!(
+        MONGODB_DOC.contains("Never choose `<n>` yourself"),
+        "docs/mongodb.md must forbid hand-picked config_changes sequences"
+    );
+    assert!(
+        MONGODB_DOC.contains("config_change_counters.findOneAndUpdate(")
+            && MONGODB_DOC.contains(r#"{ _id: "global" }"#)
+            && MONGODB_DOC.contains("$inc: { sequence: NumberLong(1) }")
+            && MONGODB_DOC.contains("withTransaction"),
+        "docs/mongodb.md must show reserving the sequence from the counter in a transaction"
+    );
+}
+
 /// MongoDB identity uniqueness is BSON string equality on
 /// `"{namespace}:{identity_value}"` — already byte-exact. Issue #2994's MySQL
 /// collation change must not invent Unicode normalization on this path.
