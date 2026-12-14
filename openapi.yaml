@@ -3932,7 +3932,8 @@ paths:
       description: |
         Tests whether a candidate destination is admitted by the current
         resolved Sidecar egress scope. Never mutates slice state and remains
-        available in read-only mesh and DP modes with standard JWT authentication.
+        available in read-only mesh and DP modes. Requires an `operator` or
+        `admin` JWT; a `viewer` token is refused with `403`.
 
         Useful to validate critical destinations before flipping
         `FERRUM_MESH_SIDECAR_ENFORCED=true` on the control plane.
