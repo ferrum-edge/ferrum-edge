@@ -1086,8 +1086,18 @@ pub(crate) fn record_request_detail(
     slot.record_detail(detail);
 }
 
-fn rfc3339_millis(at: UtcTimestamp) -> String {
-    at.to_rfc3339_opts(SecondsFormat::Millis, true)
+/// Serialize a record instant (`created_at` / `expires_at`) as RFC 3339 UTC
+/// without losing precision (issue #7619).
+///
+/// `AutoSi` writes 3, 6 or 9 fractional digits, whichever is exact, and none
+/// on a whole second. A consumer such as Alloy binds a record to a client's
+/// own microsecond capture window; truncating to milliseconds moved
+/// `created_at` up to 999 µs earlier than the real instant, before the client
+/// had even sent the request, and the record was rejected. The
+/// `ferrum.diagnostic_ref.v1` schema types both fields as `date-time`, so any
+/// RFC 3339 fraction is in contract.
+pub fn diagnostic_timestamp(at: UtcTimestamp) -> String {
+    at.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
 fn push_hex(out: &mut String, bytes: &[u8]) {
@@ -1550,8 +1560,8 @@ impl DiagnosticRefStore {
             reference: reference.to_string(),
             replica_id: self.replica.map(DiagnosticReplicaId::to_hex),
             namespace: self.namespace.to_string(),
-            created_at: rfc3339_millis(entry.created_at),
-            expires_at: rfc3339_millis(entry.expires_at_wall),
+            created_at: diagnostic_timestamp(entry.created_at),
+            expires_at: diagnostic_timestamp(entry.expires_at_wall),
             protocol: entry.protocol,
             status: entry.status,
             gateway_error: entry.gateway_error,
