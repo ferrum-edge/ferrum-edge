@@ -208,18 +208,44 @@ app.kubernetes.io/managed-by: {{ $ctx.Release.Service }}
 {{- if and (hasKey $ports "adminHttps") (ne ($ports.adminHttps | toString) "0") $adminTlsSet -}}true{{- end -}}
 {{- end -}}
 
-{{/* "true" when the pod points the binary at a ferrum.conf (FERRUM_CONF_PATH in
-     env or extraEnv). That file can set TLS paths the chart cannot read, so
-     the Deployment keeps declaring the HTTPS container ports there as it did
-     before issue #7787 (named probes or Services may target them). The
-     Services and Alt-Svc env keep following the listener predicates. */}}
+{{/* "true" when the pod may hand the binary a ferrum.conf. That file can set TLS
+     paths the chart cannot read, so the Deployment keeps declaring the HTTPS
+     container ports there as it did before issue #7787 (named probes or
+     Services may target them). It counts FERRUM_CONF_PATH in env or extraEnv,
+     its external-secret resolver suffixes (_VAULT/_AWS/_AZURE/_GCP/_FILE), a
+     secretFileMounts entry for it, and an extraVolumeMounts (or explicit
+     secretFileMounts mountPath) mount covering one of the paths the binary discovers on its own (src/cli.rs
+     resolve_settings_path: ./ferrum.conf, ./config/ferrum.conf under the image
+     WORKDIR /app, and /etc/ferrum/ferrum.conf). A ferrum.conf baked into a
+     custom image is invisible to Helm. The Services and Alt-Svc env keep
+     following the listener predicates. */}}
 {{- define "ferrum-gateway.confFileConfigured" -}}
 {{- $set := false -}}
-{{- $env := .Values.env | default dict -}}
-{{- if and (hasKey $env "FERRUM_CONF_PATH") (trim (toString (get $env "FERRUM_CONF_PATH"))) -}}{{- $set = true -}}{{- end -}}
+{{- $base := "FERRUM_CONF_PATH" -}}
+{{- $suffixed := list -}}
+{{- range $sfx := list "_VAULT" "_AWS" "_AZURE" "_GCP" "_FILE" -}}
+{{- $suffixed = append $suffixed (printf "%s%s" $base $sfx) -}}
+{{- end -}}
+{{- range $name, $value := .Values.env | default dict -}}
+{{- if has $name $suffixed -}}{{- $set = true -}}{{- end -}}
+{{- if and (eq $name $base) (trim (toString $value)) -}}{{- $set = true -}}{{- end -}}
+{{- end -}}
 {{- range $entry := .Values.extraEnv | default list -}}
-{{- if eq (toString $entry.name) "FERRUM_CONF_PATH" -}}
-{{- if or $entry.valueFrom (trim (toString ($entry.value | default ""))) -}}{{- $set = true -}}{{- end -}}
+{{- $name := toString $entry.name -}}
+{{- if has $name $suffixed -}}{{- $set = true -}}{{- end -}}
+{{- if and (eq $name $base) (or $entry.valueFrom (trim (toString ($entry.value | default "")))) -}}{{- $set = true -}}{{- end -}}
+{{- end -}}
+{{- range $mount := .Values.secretFileMounts | default list -}}
+{{- if eq (toString $mount.name) $base -}}{{- $set = true -}}{{- end -}}
+{{- end -}}
+{{- $discovered := list "/app/ferrum.conf" "/app/config/ferrum.conf" "/etc/ferrum/ferrum.conf" -}}
+{{- $mounts := concat (.Values.extraVolumeMounts | default list) (.Values.secretFileMounts | default list) -}}
+{{- range $mount := $mounts -}}
+{{- $path := clean (toString ($mount.mountPath | default "")) -}}
+{{- if hasPrefix "/" $path -}}
+{{- range $candidate := $discovered -}}
+{{- if or (eq $path "/") (eq $candidate $path) (hasPrefix (printf "%s/" $path) $candidate) -}}{{- $set = true -}}{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- if $set -}}true{{- end -}}

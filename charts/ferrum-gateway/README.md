@@ -388,9 +388,15 @@ The pod's container ports follow the same rules: `proxy-https` (and
 `proxy-h3-udp`) only when the HTTPS proxy listener runs, `admin-https` only with
 admin TLS, and no `proxy-http`/`proxy-https` or `streamPorts` in `cp` mode, which
 runs no proxy (the NetworkPolicy does not open `streamPorts` there either).
-When `FERRUM_CONF_PATH` is set (in `env` or `extraEnv`), `proxy-https`,
-`proxy-h3-udp` and `admin-https` stay declared whenever their port is nonzero,
-because a `ferrum.conf` can supply TLS the chart cannot read.
+When the pod may hand the binary a `ferrum.conf`, `proxy-https`, `proxy-h3-udp`
+and `admin-https` stay declared whenever their port is nonzero, because that
+file can supply TLS the chart cannot read. The chart counts `FERRUM_CONF_PATH`
+in `env` or `extraEnv` (or one of its `_VAULT`/`_AWS`/`_AZURE`/`_GCP`/`_FILE`
+resolver suffixes), a `secretFileMounts` entry for it, and an
+`extraVolumeMounts` (or `secretFileMounts`) mount covering a path the binary
+discovers by itself: `/app/ferrum.conf`, `/app/config/ferrum.conf` or
+`/etc/ferrum/ferrum.conf`. A `ferrum.conf` baked into a custom image is
+invisible to Helm; declare its ports through a TLS value or `FERRUM_CONF_PATH`.
 
 Enabling HTTP/3 through the supported env passthrough (`env.FERRUM_ENABLE_HTTP3:
 "true"`) starts a QUIC listener on the same `ports.proxyHttps` port over UDP. The

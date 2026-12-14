@@ -95,6 +95,40 @@ fn deployment_container_ports_use_the_listener_predicates() {
             "{helper} must be {listener} or a configured ferrum.conf"
         );
     }
+    // Every way the pod can hand the binary a ferrum.conf counts: the env var,
+    // its resolver suffixes, a secretFileMounts entry, and a mount covering a
+    // path `resolve_settings_path` (src/cli.rs) discovers on its own.
+    let conf = helpers
+        .split("{{- define \"ferrum-gateway.confFileConfigured\" -}}")
+        .nth(1)
+        .and_then(|rest| rest.split("{{/* Container-port predicates").next())
+        .expect("_helpers.tpl must define ferrum-gateway.confFileConfigured");
+    for needle in [
+        "\"FERRUM_CONF_PATH\"",
+        "\"_VAULT\" \"_AWS\" \"_AZURE\" \"_GCP\" \"_FILE\"",
+        ".Values.extraEnv",
+        ".Values.secretFileMounts",
+        ".Values.extraVolumeMounts",
+        "\"/app/ferrum.conf\" \"/app/config/ferrum.conf\" \"/etc/ferrum/ferrum.conf\"",
+    ] {
+        assert!(
+            conf.contains(needle),
+            "confFileConfigured must count every ferrum.conf source: {needle}"
+        );
+    }
+    let cli = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/cli.rs"))
+        .expect("read src/cli.rs");
+    for candidate in [
+        "\"./ferrum.conf\"",
+        "\"./config/ferrum.conf\"",
+        "\"/etc/ferrum/ferrum.conf\"",
+    ] {
+        assert!(
+            cli.contains(candidate),
+            "resolve_settings_path changed ({candidate} gone): update the chart's \
+             confFileConfigured discovery list to match"
+        );
+    }
 }
 
 #[test]
@@ -197,7 +231,7 @@ fn container_port_names(deployment: &str) -> Vec<String> {
 
 #[test]
 fn helm_omits_ports_whose_listener_does_not_start() {
-    let cases: [(&str, &[&str], &[&str]); 6] = [
+    let cases: [(&str, &[&str], &[&str]); 9] = [
         (
             // HTTP/3 requested, but no frontend or admin TLS: neither HTTPS
             // listener (nor QUIC) starts.
@@ -244,6 +278,37 @@ fn helm_omits_ports_whose_listener_does_not_start() {
                 "admin-http",
                 "admin-https",
             ],
+        ),
+        (
+            // So may one named through an external-secret resolver suffix.
+            "file-values.yaml",
+            &[
+                "extraEnv[0].name=FERRUM_CONF_PATH_FILE",
+                "extraEnv[0].value=/etc/ferrum/conf-path",
+            ],
+            &["proxy-http", "proxy-https", "admin-http", "admin-https"],
+        ),
+        (
+            // Or one mounted where the binary discovers it on its own.
+            "file-values.yaml",
+            &[
+                "extraVolumes[0].name=conf",
+                "extraVolumes[0].emptyDir.medium=",
+                "extraVolumeMounts[0].name=conf",
+                "extraVolumeMounts[0].mountPath=/etc/ferrum",
+            ],
+            &["proxy-http", "proxy-https", "admin-http", "admin-https"],
+        ),
+        (
+            // A mount elsewhere cannot supply a ferrum.conf.
+            "file-values.yaml",
+            &[
+                "extraVolumes[0].name=data",
+                "extraVolumes[0].emptyDir.medium=",
+                "extraVolumeMounts[0].name=data",
+                "extraVolumeMounts[0].mountPath=/var/data",
+            ],
+            &["proxy-http", "admin-http"],
         ),
         (
             // A dp binds HTTPS without local TLS (CP-delivered Gateway TLS).
