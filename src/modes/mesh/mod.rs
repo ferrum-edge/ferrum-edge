@@ -10424,9 +10424,7 @@ fn east_west_service_proxy(
         backend_write_timeout_ms: MESH_L4_RELAY_BACKEND_IO_TIMEOUT_MS,
         backend_tls_client_cert_path: None,
         backend_tls_client_key_path: None,
-        // The default. Inert on this plaintext scheme; `false` would trip the
-        // warn-only field validator on every re-apply (issue #7770).
-        backend_tls_verify_server_cert: true,
+        backend_tls_verify_server_cert: false,
         backend_tls_server_ca_cert_path: None,
         resolved_tls: BackendTlsConfig::default(),
         dispatch_port_overrides: None,
@@ -12644,9 +12642,7 @@ fn mesh_inbound_loopback_proxy_to(
         backend_write_timeout_ms: 30_000,
         backend_tls_client_cert_path: None,
         backend_tls_client_key_path: None,
-        // The default. Inert on this plaintext scheme; `false` would trip the
-        // warn-only field validator on every re-apply (issue #7770).
-        backend_tls_verify_server_cert: true,
+        backend_tls_verify_server_cert: false,
         backend_tls_server_ca_cert_path: None,
         resolved_tls: BackendTlsConfig::default(),
         dispatch_port_overrides: None,
@@ -12742,9 +12738,7 @@ pub(crate) fn mesh_inbound_tcp_relay_proxy(route: &MeshInboundTcpRoute) -> Proxy
         backend_write_timeout_ms: MESH_L4_RELAY_BACKEND_IO_TIMEOUT_MS,
         backend_tls_client_cert_path: None,
         backend_tls_client_key_path: None,
-        // The default. Inert on this plaintext scheme; `false` would trip the
-        // warn-only field validator on every re-apply (issue #7770).
-        backend_tls_verify_server_cert: true,
+        backend_tls_verify_server_cert: false,
         backend_tls_server_ca_cert_path: None,
         resolved_tls: BackendTlsConfig::default(),
         dispatch_port_overrides: None,
@@ -12875,9 +12869,7 @@ fn mesh_inbound_connect_relay_proxy(id: &str, host: &str, port: u16) -> Proxy {
         backend_write_timeout_ms: MESH_L4_RELAY_BACKEND_IO_TIMEOUT_MS,
         backend_tls_client_cert_path: None,
         backend_tls_client_key_path: None,
-        // The default. Inert on this plaintext scheme; `false` would trip the
-        // warn-only field validator on every re-apply (issue #7770).
-        backend_tls_verify_server_cert: true,
+        backend_tls_verify_server_cert: false,
         backend_tls_server_ca_cert_path: None,
         resolved_tls: BackendTlsConfig::default(),
         dispatch_port_overrides: None,
@@ -14285,9 +14277,7 @@ fn mesh_outbound_tcp_relay_proxy_with_id(
         backend_write_timeout_ms: MESH_L4_RELAY_BACKEND_IO_TIMEOUT_MS,
         backend_tls_client_cert_path: None,
         backend_tls_client_key_path: None,
-        // The default. Inert on this plaintext scheme; `false` would trip the
-        // warn-only field validator on every re-apply (issue #7770).
-        backend_tls_verify_server_cert: true,
+        backend_tls_verify_server_cert: false,
         backend_tls_server_ca_cert_path: None,
         resolved_tls: BackendTlsConfig::default(),
         dispatch_port_overrides: None,
@@ -15638,9 +15628,7 @@ fn mesh_outbound_route_proxy(
         backend_write_timeout_ms: 30_000,
         backend_tls_client_cert_path: None,
         backend_tls_client_key_path: None,
-        // The default. Inert on this plaintext scheme; `false` would trip the
-        // warn-only field validator on every re-apply (issue #7770).
-        backend_tls_verify_server_cert: true,
+        backend_tls_verify_server_cert: false,
         backend_tls_server_ca_cert_path: None,
         resolved_tls: BackendTlsConfig::default(),
         dispatch_port_overrides: None,

@@ -13984,9 +13984,17 @@ impl ProxyState {
         trusted_mesh_ids: Option<&TrustedMeshGeneratedResourceIds>,
     ) -> Result<(), Vec<String>> {
         // Warn-only — TLS field validation (cert paths, expiry, IP policy).
-        if let Err(errors) = config.validate_all_fields_with_ip_policy(
+        // Trusted mesh-generated plaintext proxies keep
+        // `backend_tls_verify_server_cert: false` on purpose, so that finding
+        // is not reported for them on every re-apply (issue #7770).
+        let generated = |proxy: &Proxy| {
+            trusted_mesh_ids
+                .is_some_and(|trusted| trusted.allows_proxy(&proxy.namespace, &proxy.id))
+        };
+        if let Err(errors) = config.validate_all_fields_with_ip_policy_for_generated(
             self.env_config.tls_cert_expiry_warning_days,
             &self.env_config.backend_allow_ips,
+            &generated,
         ) {
             for msg in &errors {
                 warn!("Config field validation: {}", msg);
