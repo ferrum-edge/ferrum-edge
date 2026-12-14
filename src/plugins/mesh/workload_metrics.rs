@@ -1088,8 +1088,12 @@ impl WorkloadMetrics {
         metadata: &HashMap<String, String, MS>,
         probe: &TraceHeaderProbe<'_>,
     ) -> bool {
+        // Any decision this request carries, "not sampled" included, gets a
+        // context: an unsampled hop must still forward `traceparent ...-00`
+        // (and `x-b3-sampled: 0`) so the next hop inherits the decision
+        // instead of drawing its own (issue #7779).
         self.trace_context_enabled()
-            && (trace_is_sampled(metadata)
+            && (metadata_has_sampling_decision(metadata)
                 || probe.has_valid_traceparent()
                 || probe.has_b3_trace_context())
     }

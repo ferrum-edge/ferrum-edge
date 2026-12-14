@@ -1088,3 +1088,108 @@ async fn metrics_only_instance_leaves_b3_headers_alone() {
     assert_eq!(b3_headers(&headers), b3_headers(&original));
     assert!(!headers.contains_key("traceparent"));
 }
+
+/// Issue #7779: a fresh root this hop decided not to sample still forwards
+/// its decision (`traceparent ...-00`, plus `x-b3-sampled: 0` for a Zipkin
+/// provider), so the next hop inherits it instead of sampling again and
+/// exporting an orphan SERVER span.
+#[tokio::test]
+async fn an_unsampled_root_forwards_its_decision_to_the_next_hop() {
+    let client_hop = WorkloadMetrics::new(&json!({
+        "sampling_percentage": 0.0,
+        "tracing_providers": [{
+            "kind": "zipkin",
+            "config": {"url": "http://127.0.0.1:9411/api/v2/spans"}
+        }]
+    }))
+    .expect("client hop workload metrics");
+    let mut ctx = RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+    let mut forwarded = HashMap::new();
+    client_hop.before_proxy(&mut ctx, &mut forwarded).await;
+
+    assert_eq!(
+        ctx.metadata.get("trace_sampled").map(String::as_str),
+        Some("false")
+    );
+    let traceparent = forwarded
+        .get("traceparent")
+        .expect("an unsampled root still forwards W3C context")
+        .clone();
+    let (trace_id, span_id, flags) = traceparent_parts(&traceparent);
+    assert_eq!(flags, "00");
+    assert_eq!(
+        b3_headers(&forwarded),
+        vec![
+            ("x-b3-sampled".to_string(), "0".to_string()),
+            ("x-b3-spanid".to_string(), span_id.clone()),
+            ("x-b3-traceid".to_string(), trace_id.clone()),
+        ]
+    );
+
+    // The destination hop would sample every root of its own; it inherits
+    // "not sampled" and continues the same trace instead.
+    let server_hop = WorkloadMetrics::new(&json!({"sampling_percentage": 100.0}))
+        .expect("server hop workload metrics");
+    let mut server_ctx =
+        RequestContext::new("10.0.0.3".to_string(), "GET".to_string(), "/".to_string());
+    server_ctx.headers = forwarded.clone();
+    let mut backend = forwarded.clone();
+    server_hop.before_proxy(&mut server_ctx, &mut backend).await;
+
+    assert_eq!(
+        server_ctx.metadata.get("trace_sampled").map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        server_ctx.metadata.get("trace_id").map(String::as_str),
+        Some(trace_id.as_str())
+    );
+    assert_eq!(
+        server_ctx
+            .metadata
+            .get("parent_span_id")
+            .map(String::as_str),
+        Some(span_id.as_str())
+    );
+    let (backend_trace_id, _, backend_flags) =
+        traceparent_parts(backend.get("traceparent").expect("context forwarded on"));
+    assert_eq!(backend_trace_id, trace_id);
+    assert_eq!(backend_flags, "00");
+}
+
+/// Issue #7779: the early stamp (`on_request_received`) and the backend stamp
+/// (`before_proxy`) share one unsampled root; the second stamp neither draws
+/// again nor mints a second trace.
+#[tokio::test]
+async fn an_unsampled_root_is_drawn_once_per_request() {
+    let plugin = WorkloadMetrics::new(&json!({"sampling_percentage": 0.0}))
+        .expect("unsampled workload metrics");
+    let mut ctx = RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+    plugin.on_request_received(&mut ctx).await;
+    let early = ctx
+        .metadata
+        .get("traceparent")
+        .cloned()
+        .expect("the early stamp records the unsampled root");
+    assert!(early.ends_with("-00"));
+
+    let mut headers = HashMap::new();
+    plugin.before_proxy(&mut ctx, &mut headers).await;
+    assert_eq!(headers.get("traceparent"), Some(&early));
+    assert_eq!(
+        ctx.metadata.get("trace_sampled").map(String::as_str),
+        Some("false")
+    );
+}
+
+/// Without a sampling decision or tracing provider the instance owns no trace
+/// context, and an unsampled request forwards nothing (control for #7779).
+#[tokio::test]
+async fn a_metrics_only_instance_forwards_no_trace_context() {
+    let plugin = WorkloadMetrics::new(&json!({})).expect("metrics-only workload metrics");
+    let mut ctx = RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+    let mut headers = HashMap::new();
+    plugin.before_proxy(&mut ctx, &mut headers).await;
+    assert!(!headers.contains_key("traceparent"));
+    assert!(!ctx.metadata.contains_key("trace_sampled"));
+}

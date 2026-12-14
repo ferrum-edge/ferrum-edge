@@ -35,6 +35,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **An unsampled mesh hop forwards its sampling decision (#7779).** With
+  `workload_metrics` tracing and `randomSamplingPercentage` below 100, a root
+  the client sidecar decided not to sample forwarded no trace context, so the
+  destination sidecar drew its own decision. Each hop sampled independently,
+  traces were cut, and orphan SERVER-only traces appeared. An unsampled root now
+  forwards `traceparent …-00` (and `x-b3-sampled: 0` where B3 is injected) and
+  the next hop inherits "not sampled". The forwarded context also appears on
+  the response `traceparent` and in transaction-log trace metadata for
+  unsampled requests.
+
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
   `soap_ws_security` and the rate-limit plugins share one Redis config parser,
