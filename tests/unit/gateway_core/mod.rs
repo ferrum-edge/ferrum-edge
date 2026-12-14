@@ -84,6 +84,7 @@ mod gateway_k8s_controller_helm_tests;
 mod gateway_listener_plan_tests;
 mod gateway_listener_status_tests;
 mod gateway_metrics_alerts_helm_tests;
+mod gateway_stream_ports_helm_tests;
 mod gateway_trust_runtime_publication_tests;
 mod gatewayclass_helm_tests;
 mod grpc_auth_iss_claim_tests;

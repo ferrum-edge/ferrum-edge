@@ -395,7 +395,12 @@ TLS with a Secret or complete cert/key SOURCE pair, or `dp` mode, and a nonzero
 `valueFrom`-sourced `FERRUM_ENABLE_HTTP3` can't be read at render, so those
 installs must hand-add the UDP port.
 Raw TCP/UDP stream proxy listeners are declared under `streamPorts` and, when
-`service: true`, are published on the proxy Service:
+`service: true`, are published on the proxy Service. A `containerPort` must not
+reuse one of the chart's own ports (`ports.proxyHttp`, `ports.proxyHttps`,
+`ports.adminHttp`, `ports.adminHttps`, and `ports.cpGrpc` in `cp` mode) for
+either protocol, because the gateway reserves those numbers for its own
+listeners; each `(containerPort, protocol)` pair and each `name` may appear
+once. The chart fails render on a collision and names the entry:
 
 ```yaml
 streamPorts:

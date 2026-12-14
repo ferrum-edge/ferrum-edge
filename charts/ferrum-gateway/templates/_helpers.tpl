@@ -1119,6 +1119,55 @@ Validation: fail render on missing/unsafe configuration.
 {{- fail (printf "terminationGracePeriodSeconds (%d) must be at least %d (preStop %ds + preDrain %ds + shutdown budget %ds, where the shutdown budget is drain %ds + transport pool 6s + background 5s + audit %ds + observability 2s + finalizer slack 5s); a null shutdownDrainSeconds uses the binary's 30s default" (int $grace) $minGrace $preStop $preDrain $shutdownBudget $effectiveDrain $auditBudget) -}}
 {{- end -}}
 {{- include "ferrum-gateway.validateMetrics" . -}}
+{{- include "ferrum-gateway.validateStreamPorts" . -}}
+{{- end -}}
+
+{{/* streamPorts[] must not collide with the chart's own container ports
+     (issue #7803). The API server rejects a Deployment whose container lists
+     the same (containerPort, protocol) or the same port name twice, but only
+     at apply time and with an error that does not mention streamPorts. Fail at
+     render and name the entry instead. A built-in port number is refused for
+     either protocol: the binary reserves the proxy/admin listener ports and,
+     in cp mode, the CP gRPC port for its own listeners
+     (EnvConfig::reserved_gateway_ports) and rejects a stream proxy whose
+     listen_port is one of them, so such an entry could never carry traffic. */}}
+{{- define "ferrum-gateway.validateStreamPorts" -}}
+{{- $ports := .Values.ports | default dict -}}
+{{- $builtinPorts := dict -}}
+{{- range $key := list "proxyHttp" "proxyHttps" "adminHttp" "adminHttps" -}}
+{{- if and (hasKey $ports $key) (ne (get $ports $key | toString) "0") -}}
+{{- $_ := set $builtinPorts (get $ports $key | toString) (printf "ports.%s" $key) -}}
+{{- end -}}
+{{- end -}}
+{{- if eq .Values.mode "cp" -}}
+{{- $grpcPort := include "ferrum-gateway.cpGrpcPort" . | toString -}}
+{{- if ne $grpcPort "0" -}}
+{{- $_ := set $builtinPorts $grpcPort "ports.cpGrpc" -}}
+{{- end -}}
+{{- end -}}
+{{- $builtinNames := list "proxy-http" "proxy-https" "proxy-h3-udp" "admin-http" "admin-https" "grpc" -}}
+{{- $seenPorts := dict -}}
+{{- $seenNames := dict -}}
+{{- range $i, $sp := .Values.streamPorts | default list -}}
+{{- $port := $sp.containerPort | toString -}}
+{{- $protocol := $sp.protocol | default "TCP" -}}
+{{- $name := $sp.name | toString -}}
+{{- if hasKey $builtinPorts $port -}}
+{{- fail (printf "streamPorts[%d].containerPort=%s collides with %s (%s), a port the gateway reserves for its own listener; the binary refuses a stream proxy on it and Kubernetes rejects the duplicate container port. Use a different port for the stream listener." $i $port (get $builtinPorts $port) $port) -}}
+{{- end -}}
+{{- $portKey := printf "%s/%s" $port $protocol -}}
+{{- if hasKey $seenPorts $portKey -}}
+{{- fail (printf "streamPorts[%d] repeats containerPort %s/%s already declared by streamPorts[%s]; each (containerPort, protocol) pair may appear once" $i $port $protocol (get $seenPorts $portKey)) -}}
+{{- end -}}
+{{- $_ := set $seenPorts $portKey (toString $i) -}}
+{{- if has $name $builtinNames -}}
+{{- fail (printf "streamPorts[%d].name=%q is a container port name the chart already uses (%s); choose another name" $i $name (join ", " $builtinNames)) -}}
+{{- end -}}
+{{- if hasKey $seenNames $name -}}
+{{- fail (printf "streamPorts[%d].name=%q is already used by streamPorts[%s]; container port names must be unique" $i $name (get $seenNames $name)) -}}
+{{- end -}}
+{{- $_ := set $seenNames $name (toString $i) -}}
+{{- end -}}
 {{- end -}}
 
 {{/* ---------------------------------------------------------------------------

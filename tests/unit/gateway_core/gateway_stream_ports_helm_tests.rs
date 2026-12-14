@@ -1,0 +1,222 @@
+//! Helm/chart contract coverage for issue #7803.
+//!
+//! `ferrum-gateway` appended every `streamPorts[]` entry to the container's
+//! ports without checking the chart's own ports. A Gateway listener declared on
+//! 9443 (or 9000, 8443, 8000) rendered a duplicate `containerPort`; `helm
+//! template` succeeded and the install failed later at the API server with an
+//! error that does not mention `streamPorts`. The chart now refuses such an
+//! entry at render, along with repeated `(containerPort, protocol)` pairs and
+//! repeated or built-in port names.
+
+use std::path::PathBuf;
+
+fn chart_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("charts/ferrum-gateway")
+}
+
+fn read(rel: &str) -> String {
+    std::fs::read_to_string(chart_root().join(rel)).unwrap_or_else(|e| {
+        panic!("failed to read charts/ferrum-gateway/{rel}: {e}");
+    })
+}
+
+fn define_block<'a>(helpers: &'a str, name: &str) -> &'a str {
+    let header = format!("{{{{- define \"{name}\" -}}}}");
+    let start = helpers
+        .find(&header)
+        .unwrap_or_else(|| panic!("_helpers.tpl must define {name}"));
+    let rest = &helpers[start..];
+    let end = rest[header.len()..]
+        .find("{{- define \"")
+        .map(|idx| idx + header.len())
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+#[test]
+fn validate_runs_the_stream_port_collision_check() {
+    let helpers = read("templates/_helpers.tpl");
+    let validate = define_block(&helpers, "ferrum-gateway.validate");
+    assert!(
+        validate.contains("{{- include \"ferrum-gateway.validateStreamPorts\" . -}}"),
+        "ferrum-gateway.validate must run validateStreamPorts (issue #7803)"
+    );
+    let deployment = read("templates/deployment.yaml");
+    assert!(
+        deployment.starts_with("{{- include \"ferrum-gateway.validate\" . -}}"),
+        "the Deployment must run ferrum-gateway.validate before rendering ports"
+    );
+}
+
+#[test]
+fn stream_port_check_covers_every_builtin_port_and_name() {
+    let helpers = read("templates/_helpers.tpl");
+    let block = define_block(&helpers, "ferrum-gateway.validateStreamPorts");
+    // Every built-in container port the Deployment can render, and the CP gRPC
+    // port the binary reserves in cp mode.
+    for needle in [
+        "\"proxyHttp\" \"proxyHttps\" \"adminHttp\" \"adminHttps\"",
+        "include \"ferrum-gateway.cpGrpcPort\"",
+        "\"ports.cpGrpc\"",
+    ] {
+        assert!(
+            block.contains(needle),
+            "validateStreamPorts must cover {needle}"
+        );
+    }
+    let deployment = read("templates/deployment.yaml");
+    for name in [
+        "proxy-http",
+        "proxy-https",
+        "proxy-h3-udp",
+        "admin-http",
+        "admin-https",
+        "grpc",
+    ] {
+        assert!(
+            deployment.contains(&format!("- name: {name}\n")),
+            "deployment.yaml no longer renders container port {name}; update this test"
+        );
+        assert!(
+            block.contains(&format!("\"{name}\"")),
+            "validateStreamPorts must reject streamPorts named {name}"
+        );
+    }
+    for message in [
+        "streamPorts[%d].containerPort=%s collides with %s",
+        "streamPorts[%d] repeats containerPort %s/%s",
+        "streamPorts[%d].name=%q is already used by streamPorts[%s]",
+    ] {
+        assert!(
+            block.contains(message),
+            "validateStreamPorts must report {message:?}"
+        );
+    }
+}
+
+#[test]
+fn values_and_readme_document_the_collision_rule() {
+    let values = read("values.yaml");
+    assert!(
+        values.contains("# Each containerPort must differ from the chart's own ports"),
+        "values.yaml must document that streamPorts cannot reuse built-in ports"
+    );
+    let readme = read("README.md");
+    assert!(
+        readme.contains("The chart fails render on a collision and names the entry"),
+        "README must document the streamPorts render refusal"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Render coverage through `helm template` whenever a Helm binary is available
+// (`FERRUM_TRUSTED_HELM`, else `helm` on PATH). Without one these skip with a
+// message: the unit-test runners are not guaranteed to ship Helm.
+// ---------------------------------------------------------------------------
+
+const DP_VALUES: &str = "mode: dp
+dp: {cpGrpcUrls: \"http://cp.example.svc:50051\"}
+grpc: {jwtSecret: {existingSecret: {name: creds, key: cp-dp-grpc-jwt-secret}}, allowPlaintext: true}
+admin: {jwtSecret: {existingSecret: {name: creds, key: admin-jwt-secret}}}
+";
+
+/// `Some(Ok(manifest))`, `Some(Err(stderr))`, or `None` when Helm is absent.
+fn helm_template(extra_values: &str) -> Option<Result<String, String>> {
+    let helm = std::env::var("FERRUM_TRUSTED_HELM").unwrap_or_else(|_| "helm".to_string());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let values = dir.path().join("values.yaml");
+    std::fs::write(&values, format!("{DP_VALUES}{extra_values}")).expect("write values");
+    let output = match std::process::Command::new(&helm)
+        .arg("template")
+        .arg("sp")
+        .arg(chart_root())
+        .arg("--namespace")
+        .arg("ferrum")
+        .arg("-f")
+        .arg(&values)
+        .output()
+    {
+        Ok(output) => output,
+        Err(e) => {
+            eprintln!("skipping helm render check: cannot run {helm:?}: {e}");
+            return None;
+        }
+    };
+    if output.status.success() {
+        Some(Ok(String::from_utf8_lossy(&output.stdout).into_owned()))
+    } else {
+        Some(Err(String::from_utf8_lossy(&output.stderr).into_owned()))
+    }
+}
+
+#[test]
+fn helm_refuses_stream_ports_on_builtin_ports() {
+    for (port, protocol, owner) in [
+        (9443, "TCP", "ports.adminHttps"),
+        (9000, "UDP", "ports.adminHttp"),
+        (8443, "TCP", "ports.proxyHttps"),
+        (8000, "TCP", "ports.proxyHttp"),
+    ] {
+        let values = format!(
+            "streamPorts:\n  - {{name: gw-listener, containerPort: {port}, protocol: {protocol}, service: true}}\n"
+        );
+        match helm_template(&values) {
+            None => return,
+            Some(Ok(_)) => panic!("streamPorts on {port}/{protocol} must fail render"),
+            Some(Err(stderr)) => assert!(
+                stderr.contains(&format!(
+                    "streamPorts[0].containerPort={port} collides with {owner}"
+                )),
+                "{port}/{protocol}: unexpected render error: {stderr}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn helm_refuses_repeated_stream_ports_and_names() {
+    let cases = [
+        (
+            "streamPorts:\n  - {name: a, containerPort: 15432}\n  - {name: b, containerPort: 15432}\n",
+            "streamPorts[1] repeats containerPort 15432/TCP",
+        ),
+        (
+            "streamPorts:\n  - {name: a, containerPort: 15432}\n  - {name: a, containerPort: 15433}\n",
+            "streamPorts[1].name=\"a\" is already used by streamPorts[0]",
+        ),
+        (
+            "streamPorts:\n  - {name: admin-https, containerPort: 15432}\n",
+            "streamPorts[0].name=\"admin-https\" is a container port name the chart already uses",
+        ),
+    ];
+    for (values, expected) in cases {
+        match helm_template(values) {
+            None => return,
+            Some(Ok(_)) => panic!("must fail render: {values}"),
+            Some(Err(stderr)) => assert!(
+                stderr.contains(expected),
+                "expected {expected:?}, got: {stderr}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn helm_renders_distinct_stream_ports() {
+    // A TCP and a UDP listener may share a number; a port the chart has
+    // disabled (ports.adminHttps=0) is free for a stream listener.
+    let values = "ports: {adminHttps: 0}
+streamPorts:
+  - {name: dns-tcp, containerPort: 15353, protocol: TCP, service: true}
+  - {name: dns-udp, containerPort: 15353, protocol: UDP, service: true}
+  - {name: gw-alt-https, containerPort: 9443, protocol: TCP, service: true}
+";
+    match helm_template(values) {
+        None => {}
+        Some(Err(stderr)) => panic!("distinct stream ports must render: {stderr}"),
+        Some(Ok(manifest)) => {
+            assert!(manifest.contains("- name: dns-udp\n"));
+            assert!(manifest.contains("- name: gw-alt-https\n"));
+        }
+    }
+}
