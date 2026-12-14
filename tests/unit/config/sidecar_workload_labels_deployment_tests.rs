@@ -8,12 +8,16 @@ use std::collections::{BTreeMap, HashMap};
 
 use ferrum_edge::_test_support::local_workload_label_gaps_for_test;
 use ferrum_edge::config::types::GatewayConfig;
+use ferrum_edge::config::{EnvConfig, OperatingMode};
 use ferrum_edge::identity::spiffe::{SpiffeId, TrustDomain};
 use ferrum_edge::modes::mesh::config::{
     AppProtocol, MeshConfig, MeshService, MeshSidecar, MeshSidecarEgress, ServicePort, Workload,
     WorkloadPort, WorkloadRef, WorkloadSelector,
 };
 use ferrum_edge::modes::mesh::slice::{MeshSlice, MeshSliceRequest};
+use ferrum_edge::modes::mesh::{
+    MeshRuntimeConfig, MeshTopology, prepare_gateway_config_from_mesh_slice,
+};
 
 const SPIFFE: &str = "spiffe://cluster.local/ns/gateway-conformance-infra/sa/readout-api";
 const NAMESPACE: &str = "gateway-conformance-infra";
@@ -341,4 +345,44 @@ fn unset_labels_during_a_rollout_emit_no_diagnostic() {
         BTreeMap::new(),
     );
     assert!(!logs.contains(DIAGNOSTIC), "{logs}");
+}
+
+/// The sidecar reports the gap itself, also when its Sidecar declares
+/// `ingress[]`: that branch returns before the default service-port routes and
+/// only logs that no listener resolved, which does not name the omitted key.
+#[test]
+fn sidecar_materializer_names_the_omitted_key_when_ingress_is_declared() {
+    let template_only = labels(&[("app", "readout-api"), ("version", "v1")]);
+    let mut slice = slice_with_labels(deployment_pod("7d4b9c5f6d"), template_only);
+    slice.sidecar_ingress_declared = true;
+    let _env = crate::unit::env_lock::EnvGuard::new(&[]);
+    let mut runtime = MeshRuntimeConfig::from_env_config(&EnvConfig {
+        mode: OperatingMode::Mesh,
+        dp_cp_grpc_urls: vec!["http://127.0.0.1:1".to_string()],
+        ..EnvConfig::default()
+    })
+    .expect("mesh runtime");
+    runtime.topology = MeshTopology::Sidecar;
+    runtime.namespace = NAMESPACE.to_string();
+    runtime.workload_spiffe_id = Some(SPIFFE.to_string());
+
+    let logs = CapturedLabelLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_target(false)
+        .without_time()
+        .with_writer(logs.clone())
+        .finish();
+    crate::diagnostic_test_interest::ensure_interest_floor();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let _prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime);
+    drop(guard);
+
+    let logs = logs.text();
+    let line = logs
+        .lines()
+        .find(|line| line.contains(DIAGNOSTIC))
+        .unwrap_or_else(|| panic!("the sidecar must report the omitted key, got {logs:?}"));
+    assert!(line.contains("pod-template-hash"), "{line}");
 }
