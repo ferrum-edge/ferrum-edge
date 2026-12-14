@@ -83,6 +83,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   regex routes now counts as a route-table change and is applied on reload
   (issue #7606). Reordering only prefix, exact, or host-only routes remains a
   no-op, since their precedence does not depend on configuration order.
+- **`serverless_function` `pre_proxy` no longer injects gateway-owned request
+  headers (#7650).** Headers a function returned were filtered only for
+  hop-by-hop names, so `Host`, `X-Forwarded-Host` / `-For` / `-Proto`, the
+  router's `x-path-param-*` captures and consumer assertions reached the
+  backend. They are now ignored with the same folded (`_` = `-`,
+  case-insensitive) ownership rules `request_transformer` applies to its rules.
+
 - **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
   inbound routes unmaterialized (#7636).** A workload is local only when every
   label on it (on Kubernetes, the Pod's complete label set) matches the
