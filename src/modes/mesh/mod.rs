@@ -19262,6 +19262,23 @@ fn build_egress_upstream_targets(
     named_target_port: bool,
 ) -> Vec<UpstreamTarget> {
     if entry.resolution == Resolution::Static {
+        // The empty-map fallback below needs an unambiguous lookup key. When
+        // two declared ports share it (for example a TCP and a UDP port with
+        // the same name), the workload-selector resolver deliberately leaves
+        // the key out of every selected endpoint, and an operator-authored
+        // empty map cannot say which port it meant either, so the endpoint
+        // stays unresolved instead of guessing the service port.
+        let lookup_key_is_unique = port_lookup_key.is_some_and(|key| {
+            entry
+                .ports
+                .iter()
+                .filter(|port| {
+                    crate::modes::mesh::config::service_port_endpoint_map_key(port) == Some(key)
+                })
+                .count()
+                == 1
+        });
+        let empty_map_dials_service_port = lookup_key_is_unique && !named_target_port;
         entry
             .endpoints
             .iter()
@@ -19278,14 +19295,17 @@ fn build_egress_upstream_targets(
                 // port is looked up in the endpoint's `ports` map. An endpoint
                 // with NO map at all dials the service port, as in Istio
                 // (`WorkloadEntry.ports` is optional; issue #7849). A map that
-                // lacks the key, or a named `targetPort` (unresolved for this
-                // endpoint), stays unresolved, so partial/unresolved maps never
-                // route to an unrelated port.
+                // lacks the key, a named `targetPort` (unresolved for this
+                // endpoint), or a key shared by two declared ports stays
+                // unresolved, so partial/unresolved maps never route to an
+                // unrelated port.
                 let target_port = match (numeric_target_port, port_lookup_key) {
                     (Some(numeric), _) => Some(numeric),
                     (None, Some(key)) => match ep.ports.get(key) {
                         Some(port) => Some(*port),
-                        None if ep.ports.is_empty() && !named_target_port => Some(backend_port),
+                        None if ep.ports.is_empty() && empty_map_dials_service_port => {
+                            Some(backend_port)
+                        }
                         None => None,
                     },
                     (None, None) => Some(backend_port),
@@ -48111,7 +48131,8 @@ mod tests {
         assert_eq!(upstreams.len(), 1);
 
         let upstream = &upstreams[0];
-        assert_eq!(upstream.targets.len(), 1);
+        // 10.0.0.2 has no ports map, so it dials the service port (#7849).
+        assert_eq!(upstream.targets.len(), 2);
 
         assert_eq!(upstream.targets[0].host, "10.0.0.1");
         assert_eq!(upstream.targets[0].port, 8080);
@@ -48119,6 +48140,8 @@ mod tests {
             upstream.targets[0].tags.get("az").map(String::as_str),
             Some("us-east-1a")
         );
+        assert_eq!(upstream.targets[1].host, "10.0.0.2");
+        assert_eq!(upstream.targets[1].port, 80);
     }
 
     #[test]

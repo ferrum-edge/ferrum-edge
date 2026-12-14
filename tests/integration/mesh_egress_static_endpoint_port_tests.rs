@@ -192,3 +192,42 @@ fn partial_maps_and_unresolved_named_target_ports_still_fail_closed() {
         ])
     );
 }
+
+#[test]
+fn a_port_name_shared_by_two_declared_ports_never_falls_back_to_the_service_port() {
+    // The workload-selector resolver leaves a key shared by two declared ports
+    // out of every selected endpoint's map. That empty map must not be read as
+    // "no ports map, dial the service port", and an operator-authored empty
+    // map is just as ambiguous.
+    let mut entry = static_entry(
+        "shared-name",
+        "shared-name.ext.test",
+        port(18085, AppProtocol::Http, Some("web")),
+        vec![endpoint("203.0.113.40", &[])],
+    );
+    entry.ports.push(port(18086, AppProtocol::Tcp, Some("web")));
+    let prepared = prepare_egress(vec![
+        entry,
+        static_entry(
+            "unique-name",
+            "unique-name.ext.test",
+            port(18087, AppProtocol::Tcp, Some("web")),
+            vec![endpoint("203.0.113.41", &[])],
+        ),
+    ]);
+    assert_eq!(egress_targets(&prepared, "shared-name.ext.test"), None);
+    assert!(
+        !prepared
+            .proxies
+            .iter()
+            .any(|proxy| proxy.listen_port == Some(18086)),
+        "an ambiguous port name must not materialize a stream listener"
+    );
+    assert!(
+        prepared
+            .proxies
+            .iter()
+            .any(|proxy| proxy.dispatch_kind.is_stream() && proxy.listen_port == Some(18087)),
+        "the same name on a single declared port still falls back"
+    );
+}
