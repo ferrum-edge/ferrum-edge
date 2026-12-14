@@ -513,9 +513,11 @@ refuses them too (issue #7679):
   `H3_MESSAGE_ERROR` before Ferrum sees it (h3 patch
   [006](upstream-h3-patches/006-reject-malformed-pseudo-header-sections/README.md),
   a backport of upstream h3 0.0.9). Nothing reaches routing, plugins, the
-  transaction log, or a backend. A request trailer section is checked the same
-  way; a malformed one is refused as a malformed upload (below), and the
-  upload never completes at the backend. The other header-section checks (an unknown
+  transaction log, or a backend. A request trailer section gets the pseudo-header
+  checks too (a repeated pseudo-header, or one after a regular field, is
+  refused as a malformed upload, below, and the upload never completes at the
+  backend); the single-`host` check applies to the request header section
+  only. The other header-section checks (an unknown
   pseudo-header, an `:authority` that disagrees with `host`, a missing
   `:authority` and `host`, invalid field names or values) were already in
   place.
