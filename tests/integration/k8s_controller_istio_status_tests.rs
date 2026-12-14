@@ -2329,7 +2329,8 @@ fn service_entry_refused_wildcard_shapes_are_reported_as_deferred() {
             "ports": [{"number": 80, "name": "http", "protocol": "HTTP"}],
             "resolution": "STATIC",
             "location": "MESH_EXTERNAL",
-            "endpoints": [{"address": "192.0.2.10", "weight": 0}]
+            // The map resolves the port, so the drain is the only reason.
+            "endpoints": [{"address": "192.0.2.10", "weight": 0, "ports": {"http": 80}}]
         }),
     );
     let udp_dns = object(
