@@ -1327,3 +1327,94 @@ async fn h3_grpc_shutdown_completes_trailers_after_goaway() {
         "drain must not drop gRPC trailers, got {trailers:?}"
     );
 }
+
+// #7825: a gRPC or gRPC-Web call that matches no route is answered with
+// `UNIMPLEMENTED` (12) on HTTP/3, as on HTTP/1.1 and HTTP/2 (the shared
+// gateway-authored 404 mapping), not `NOT_FOUND` (5). Run without and with a
+// global `correlation_id`, which selects the second route-miss writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_grpc_route_miss_is_unimplemented() {
+    let closed = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind closed backend port");
+    let backend_port = closed.local_addr().unwrap().port();
+    drop(closed);
+
+    for with_correlation in [false, true] {
+        let mut plugin_configs = Vec::new();
+        if with_correlation {
+            plugin_configs.push(json!({
+                "id": "h3-grpc-route-miss-correlation",
+                "plugin_name": "correlation_id",
+                "scope": "global",
+                "enabled": true,
+                "config": {"echo_downstream": true},
+            }));
+        }
+        let config = json!({
+            "version": "1",
+            "proxies": [{
+                "id": "h3-grpc-route-miss-known",
+                "listen_path": "/api",
+                "backend_scheme": "https",
+                "backend_host": "127.0.0.1",
+                "backend_port": backend_port,
+                "strip_listen_path": true,
+                "backend_tls_verify_server_cert": false,
+            }],
+            "consumers": [],
+            "upstreams": [],
+            "plugin_configs": plugin_configs,
+        });
+        let yaml = serde_yaml::to_string(&config).expect("yaml serialize");
+        let (_harness, https_port) = spawn_h3_grpc_gateway_with_yaml(yaml, &[]).await;
+        let client = Http3Client::insecure().expect("h3 client");
+        let url = format!("https://127.0.0.1:{https_port}/unrouted.Service/Method");
+
+        // Native gRPC: Trailers-Only status.
+        let mut stream = open_grpc_stream_with_retry(&client, &url).await;
+        stream.send_message(b"ping").await.expect("send message");
+        stream.finish().await.expect("finish");
+        let (status, headers) = stream.recv_response().await.expect("recv response");
+        let trailers = stream
+            .recv_body_and_trailers()
+            .await
+            .map(|(_, trailers)| trailers)
+            .unwrap_or_default();
+        assert_eq!(status.as_u16(), 200, "correlation={with_correlation}");
+        let sent = headers
+            .get("grpc-status")
+            .or_else(|| trailers.get("grpc-status"))
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        assert_eq!(
+            sent.as_deref(),
+            Some("12"),
+            "native gRPC route miss, correlation={with_correlation}"
+        );
+
+        // gRPC-Web: the status rides in the body trailer frame.
+        let mut stream = client
+            .open_grpc_web_stream(&url, "application/grpc-web+proto")
+            .await
+            .expect("open H3 gRPC-Web stream");
+        stream
+            .send_raw_data(Bytes::from(grpc_frame(b"ping")))
+            .await
+            .expect("send gRPC-Web request");
+        stream.finish().await.expect("finish gRPC-Web request");
+        let (status, _) = stream.recv_response().await.expect("gRPC-Web response");
+        let body = stream
+            .recv_body_and_trailers()
+            .await
+            .map(|(body, _)| body)
+            .unwrap_or_default();
+        assert_eq!(status.as_u16(), 200, "correlation={with_correlation}");
+        let body = String::from_utf8_lossy(&body).to_ascii_lowercase();
+        assert!(
+            body.contains("grpc-status: 12") || body.contains("grpc-status:12"),
+            "gRPC-Web route miss, correlation={with_correlation}: {body:?}"
+        );
+    }
+}
