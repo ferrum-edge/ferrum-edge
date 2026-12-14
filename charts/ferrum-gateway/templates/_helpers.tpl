@@ -1176,9 +1176,16 @@ Validation: fail render on missing/unsafe configuration.
 {{- range $i, $sp := .Values.streamPorts | default list -}}
 {{- $port := $sp.containerPort | toString -}}
 {{- $protocol := $sp.protocol | default "TCP" -}}
-{{/* deployment.yaml renders the name unquoted, so YAML drops surrounding
-     whitespace: compare the trimmed name. */}}
-{{- $name := $sp.name | toString | trim -}}
+{{- $name := $sp.name | toString -}}
+{{/* Kubernetes requires a container port name to be an IANA_SVC_NAME (at most
+     15 lowercase alphanumerics or '-', at least one letter, no leading,
+     trailing or doubled '-'). Checking it here also makes the name comparisons
+     below exact: deployment.yaml renders the name unquoted, so a value with
+     surrounding whitespace or quote characters would otherwise be rewritten by
+     YAML into a different (possibly colliding) name. */}}
+{{- if not (and (le (len $name) 15) (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" $name) (regexMatch "[a-z]" $name) (not (contains "--" $name))) -}}
+{{- fail (printf "streamPorts[%d].name=%q is not a valid Kubernetes port name: use at most 15 lowercase letters, digits and single '-' (not at the start or end), with at least one letter" $i $name) -}}
+{{- end -}}
 {{- $quicPort := and (eq $protocol "UDP") (eq $port (get $effective "proxyHttps")) -}}
 {{- if and $quicPort (hasKey $rendered "proxy-h3-udp") -}}
 {{- fail (printf "streamPorts[%d] declares %s/UDP, which the chart already renders as the proxy-h3-udp container port for HTTP/3; remove the entry" $i $port) -}}

@@ -39,8 +39,9 @@ fn validate_runs_the_stream_port_collision_check() {
     let validate = define_block(&helpers, "ferrum-gateway.validate");
     assert!(
         define_block(&helpers, "ferrum-gateway.validateStreamPorts")
-            .contains("{{- $name := $sp.name | toString | trim -}}"),
-        "names must be compared trimmed: the Deployment renders them unquoted"
+            .contains("regexMatch \"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$\" $name"),
+        "names must be validated as Kubernetes port names: the Deployment renders them \
+         unquoted, so a padded or quoted name would otherwise change under YAML"
     );
     assert!(
         validate.contains("{{- include \"ferrum-gateway.validateStreamPorts\" . -}}"),
@@ -208,13 +209,18 @@ fn helm_refuses_repeated_stream_ports_and_names() {
             "streamPorts[0].name=\"admin-https\" is the name of a container port the chart already renders",
         ),
         (
-            // The Deployment renders names unquoted, so YAML trims them.
+            // The Deployment renders names unquoted, so a padded or quoted name
+            // would become a different name under YAML; refuse it outright.
             "streamPorts:\n  - {name: \"admin-https \", containerPort: 15432}\n",
-            "streamPorts[0].name=\"admin-https\" is the name of a container port the chart already renders",
+            "streamPorts[0].name=\"admin-https \" is not a valid Kubernetes port name",
         ),
         (
-            "streamPorts:\n  - {name: a, containerPort: 15432}\n  - {name: \" a\", containerPort: 15433}\n",
-            "streamPorts[1].name=\"a\" is already used by streamPorts[0]",
+            "streamPorts:\n  - {name: '\"admin-https\"', containerPort: 15432}\n",
+            "streamPorts[0].name=\"\\\"admin-https\\\"\" is not a valid Kubernetes port name",
+        ),
+        (
+            "streamPorts:\n  - {name: postgres-primary-tcp, containerPort: 15432}\n",
+            "is not a valid Kubernetes port name",
         ),
         (
             // An omitted/null ports.proxyHttp leaves the binary on its 8000

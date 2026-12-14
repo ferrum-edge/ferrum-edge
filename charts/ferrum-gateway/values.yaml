@@ -149,8 +149,9 @@ ports:
 # through a valueFrom extraEnv (see extraEnv below). Each
 # (containerPort, protocol) pair and each name may appear once, and a name must
 # not repeat a built-in container port the chart renders (proxy-http,
-# proxy-https, proxy-h3-udp, admin-http, admin-https, grpc). The chart fails
-# render otherwise.
+# proxy-https, proxy-h3-udp, admin-http, admin-https, grpc). A name must be a
+# Kubernetes port name: at most 15 lowercase letters, digits and single '-',
+# with at least one letter. The chart fails render otherwise.
 #   - name: postgres-tcp
 #     containerPort: 15432
 #     protocol: TCP
