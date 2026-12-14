@@ -412,6 +412,14 @@ distinguishable both in the route table and on the wire:
   sockets. Two same-protocol listeners such as `:80` and `:8080` therefore both
   serve, and each request matches only the route attached to the listener it
   arrived on.
+- A route attaches to every listener its parentRef selects, and each listener
+  materializes it with **that listener's own** effective hostnames (the route
+  hostnames intersected with the listener hostname). A hostless route on a
+  Gateway with a hostname-less `plain` listener and a hostnamed `https`
+  listener is served on both: any host on `plain`, the listener hostname on
+  `https`. Where the route's catch-all claim and a hostnamed claim would share
+  one port, the single catch-all proxy serves both listeners on that socket
+  (issue #7845).
 - Two routes that share `(hostname, listen path)` on **different** listeners
   validate and serve independently. Overlapping host+path on the **same**
   listener still fails closed at config validation

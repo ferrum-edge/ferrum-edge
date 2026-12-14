@@ -3636,6 +3636,9 @@ fn route_conflict_key_set(object: &K8sObject, acc: Option<&K8sAccumulator>) -> R
     let mut parent_refs_by_hostname: HashMap<&str, Vec<String>> = HashMap::new();
     let mut listeners: BTreeMap<String, BTreeMap<String, BTreeSet<GatewayApiListenerKey>>> =
         BTreeMap::new();
+    let catch_all_slots = acc
+        .map(|acc| route_catch_all_listener_slots(object, acc, &requested_hostnames, None))
+        .unwrap_or_default();
     for hostname in &hostnames {
         let parent_refs = match acc {
             Some(acc) => {
@@ -3648,6 +3651,17 @@ fn route_conflict_key_set(object: &K8sObject, acc: Option<&K8sAccumulator>) -> R
                 );
                 let with_listeners: BTreeMap<String, BTreeSet<GatewayApiListenerKey>> = resolved
                     .into_iter()
+                    .map(|(parent_ref, listener_keys)| {
+                        (
+                            parent_ref,
+                            without_catch_all_slot_listeners(
+                                acc,
+                                hostname,
+                                listener_keys,
+                                &catch_all_slots,
+                            ),
+                        )
+                    })
                     .filter(|(_, listener_keys)| !listener_keys.is_empty())
                     .collect();
                 if with_listeners.is_empty() {
@@ -5094,6 +5108,72 @@ fn route_allowed_parent_listeners_for_hostname(
     refs
 }
 
+/// The physical `(serving namespace, port)` slots on which a route attaches to
+/// a hostname-less listener, i.e. where its effective hostname is the
+/// catch-all `*` (only a hostless route can intersect to `*`).
+///
+/// A hostless route attaches to EVERY listener of its parent, and each
+/// listener materializes it with that listener's own effective hostname: the
+/// catch-all on a hostname-less listener, the listener hostname on a hostnamed
+/// one (issue #7845). On a slot that already carries the route's catch-all
+/// claim, a hostnamed claim for the same route is redundant — the catch-all
+/// proxy answers that hostname on the shared socket — and emitting both would
+/// be an ambiguous catch-all/specific claim on one `(port, path)` slot that
+/// config validation refuses. Materialization and conflict keys both drop the
+/// hostnamed claims on these slots through
+/// [`without_catch_all_slot_listeners`], so arbitration and the emitted proxies
+/// agree. The slots are recorded from attachment, before conflict survival, so
+/// a port that had a catch-all attachment keeps exactly that one claim.
+fn route_catch_all_listener_slots(
+    object: &K8sObject,
+    acc: &K8sAccumulator,
+    requested_hostnames: &[String],
+    namespace_filter: Option<&str>,
+) -> HashSet<(String, u16)> {
+    route_allowed_parent_listeners_for_hostname(
+        object,
+        acc,
+        requested_hostnames,
+        namespace_filter,
+        "*",
+    )
+    .into_values()
+    .flatten()
+    .filter_map(|key| listener_catch_all_slot(acc, &key))
+    .collect()
+}
+
+fn listener_catch_all_slot(
+    acc: &K8sAccumulator,
+    key: &GatewayApiListenerKey,
+) -> Option<(String, u16)> {
+    let policy = acc.gateway_api_listener_policies.get(key)?;
+    let port = u16::try_from(policy.port?).ok()?;
+    Some((
+        gateway_frontend_tls_slot_namespace(key, policy).to_string(),
+        port,
+    ))
+}
+
+/// Drop the hostnamed listener claims that share a slot with the route's own
+/// catch-all claim (see [`route_catch_all_listener_slots`]).
+fn without_catch_all_slot_listeners(
+    acc: &K8sAccumulator,
+    conflict_hostname: &str,
+    listener_keys: BTreeSet<GatewayApiListenerKey>,
+    catch_all_slots: &HashSet<(String, u16)>,
+) -> BTreeSet<GatewayApiListenerKey> {
+    if conflict_hostname == "*" || catch_all_slots.is_empty() {
+        return listener_keys;
+    }
+    listener_keys
+        .into_iter()
+        .filter(|key| {
+            listener_catch_all_slot(acc, key).is_none_or(|slot| !catch_all_slots.contains(&slot))
+        })
+        .collect()
+}
+
 fn route_parent_ref_key_for_parent(object: &K8sObject, parent_ref: &Value) -> String {
     let group = string_field(parent_ref, "group").unwrap_or("gateway.networking.k8s.io");
     let kind = string_field(parent_ref, "kind").unwrap_or("Gateway");
@@ -5722,11 +5802,17 @@ fn route_effective_hostnames(
     if !saw_matching_listener {
         return Some(requested_hostnames.to_vec());
     }
-    if effective.iter().any(|hostname| hostname == "*") {
-        return Some(Vec::new());
-    }
     effective.sort();
     effective.dedup();
+    // A hostless route on a hostname-less listener intersects to `*`
+    // (catch-all). Keep it NEXT TO the hostnamed intersections instead of
+    // collapsing the whole set to catch-all: the route also attaches to every
+    // hostnamed listener of the parent, and each of those listeners must be
+    // materialized with its own effective hostname (issue #7845). A set that
+    // is exactly `[*]` stays the empty catch-all form callers already expect.
+    if effective.len() == 1 && effective[0] == "*" {
+        return Some(Vec::new());
+    }
     if effective.is_empty() {
         None
     } else {
@@ -7276,7 +7362,6 @@ fn http_route_resources(
                 let host_scopes = route_host_scopes_for_path(RouteHostScopeInputs {
                     object,
                     acc,
-                    spec_hostnames: &hostnames,
                     conflict_hostnames: &conflict_hostnames,
                     requested_hostnames: &requested_hostnames,
                     config_namespace,
@@ -7453,7 +7538,6 @@ fn http_route_resources(
 struct RouteHostScopeInputs<'a> {
     object: &'a K8sObject,
     acc: &'a K8sAccumulator,
-    spec_hostnames: &'a [String],
     conflict_hostnames: &'a [String],
     requested_hostnames: &'a [String],
     config_namespace: &'a str,
@@ -7466,7 +7550,6 @@ fn route_host_scopes_for_path(inputs: RouteHostScopeInputs<'_>) -> Vec<RouteHost
     let RouteHostScopeInputs {
         object,
         acc,
-        spec_hostnames,
         conflict_hostnames,
         requested_hostnames,
         config_namespace,
@@ -7475,6 +7558,8 @@ fn route_host_scopes_for_path(inputs: RouteHostScopeInputs<'_>) -> Vec<RouteHost
         losing_conflict_keys,
     } = inputs;
     let mut scopes = Vec::new();
+    let catch_all_slots =
+        route_catch_all_listener_slots(object, acc, requested_hostnames, Some(config_namespace));
     for (host_index, hostname) in conflict_hostnames.iter().enumerate() {
         // Keep only references that actually resolved a concrete listener.
         // An entry with an EMPTY listener set is not a materializable claim:
@@ -7490,6 +7575,17 @@ fn route_host_scopes_for_path(inputs: RouteHostScopeInputs<'_>) -> Vec<RouteHost
                 hostname,
             )
             .into_iter()
+            .map(|(parent_ref, listener_keys)| {
+                (
+                    parent_ref,
+                    without_catch_all_slot_listeners(
+                        acc,
+                        hostname,
+                        listener_keys,
+                        &catch_all_slots,
+                    ),
+                )
+            })
             .filter(|(_, listener_keys)| !listener_keys.is_empty())
             .collect();
         if resolved.is_empty() {
@@ -7531,7 +7627,7 @@ fn route_host_scopes_for_path(inputs: RouteHostScopeInputs<'_>) -> Vec<RouteHost
                 continue;
             }
             scopes.push(RouteHostScope {
-                proxy_hosts: proxy_hosts_for_conflict_hostname(spec_hostnames, hostname),
+                proxy_hosts: proxy_hosts_for_conflict_hostname(hostname),
                 conflict_hostname: hostname.clone(),
                 parent_refs,
                 listener: None,
@@ -7585,7 +7681,7 @@ fn route_host_scopes_for_path(inputs: RouteHostScopeInputs<'_>) -> Vec<RouteHost
             // a port-only suffix would collide their proxy IDs.
             let listener_suffix = listener_id_suffix(&listener_key);
             scopes.push(RouteHostScope {
-                proxy_hosts: proxy_hosts_for_conflict_hostname(spec_hostnames, hostname),
+                proxy_hosts: proxy_hosts_for_conflict_hostname(hostname),
                 conflict_hostname: hostname.clone(),
                 parent_refs,
                 listen_port: listener_policy_port(acc, &listener_key),
@@ -7638,8 +7734,11 @@ fn listener_id_suffix(key: &GatewayApiListenerKey) -> String {
     format!("listener-{}", &digest[..LISTENER_SUFFIX_LEN])
 }
 
-fn proxy_hosts_for_conflict_hostname(spec_hostnames: &[String], hostname: &str) -> Vec<String> {
-    if spec_hostnames.is_empty() && hostname == "*" {
+fn proxy_hosts_for_conflict_hostname(hostname: &str) -> Vec<String> {
+    // `*` is only ever the intersection of a hostless route with a
+    // hostname-less listener (Gateway API `Hostname` cannot be a bare `*`), so
+    // it always materializes as the catch-all proxy (no hosts).
+    if hostname == "*" {
         Vec::new()
     } else {
         vec![hostname.to_string()]
