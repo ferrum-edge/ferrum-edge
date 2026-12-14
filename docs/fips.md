@@ -136,7 +136,10 @@ found`), even for `--version`. `cargo run` hides this because it sets
 `dyld` at the directory that holds the dylib:
 
 ```bash
-D=$(dirname "$(find target/release/build -name 'libaws_lc_fips*_crypto.dylib' | head -1)")
+# the exact versioned name the binary links, so a dylib left over from an
+# older aws-lc-fips-sys build under target/ is not picked up instead
+LIB=$(otool -L target/release/ferrum-edge | awk '$1 ~ /^@rpath\/libaws_lc_fips/ {sub("@rpath/", "", $1); print $1}')
+D=$(dirname "$(find target/release/build -name "$LIB" | head -1)")
 DYLD_LIBRARY_PATH="$PWD/$D" target/release/ferrum-edge --version
 ```
 
