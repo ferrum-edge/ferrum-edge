@@ -12325,3 +12325,81 @@ async fn structurally_invalid_base64_images_are_refused_for_both_providers() {
         .is_some()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #7664: diagnostics name the rule that failed
+// ---------------------------------------------------------------------------
+
+#[test]
+fn model_patterns_diagnostics_name_the_failed_rule() {
+    let new_with = |patterns: Value| {
+        AiStreamRouter::new(
+            &single_provider(json!({
+                "name": "o", "provider_type": "openai",
+                "endpoint": "https://api.openai.com/v1/chat/completions",
+                "api_key": "k", "model_patterns": patterns
+            })),
+            http_client(),
+        )
+    };
+    let err = new_with(json!(["gpt-*", "gpt-?"]))
+        .err()
+        .expect("an invalid glob must be refused");
+    assert!(
+        err.contains("`model_patterns[1]` is not a valid model glob"),
+        "unexpected diagnostic: {err}"
+    );
+    assert!(!err.contains("at most"), "count rule blamed: {err}");
+
+    let too_many: Vec<String> = (0..129).map(|i| format!("m{i}-*")).collect();
+    let err = new_with(json!(too_many))
+        .err()
+        .expect("129 globs must be refused");
+    assert!(
+        err.contains("`model_patterns` must contain at most 128 model globs"),
+        "unexpected diagnostic: {err}"
+    );
+}
+
+#[tokio::test]
+async fn tool_call_id_diagnostics_distinguish_missing_from_invalid_length() {
+    let plugin = build(openai_and_anthropic_config());
+    let long_id = format!("call_{}", "x".repeat(200));
+    let cases = [
+        (
+            json!([
+                {"role": "assistant", "content": null, "tool_calls": [{"id": long_id, "type": "function", "function": {"name": "run", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": long_id, "content": "ok"}
+            ]),
+            "messages[0].tool_calls[0] id must be 1-128 bytes",
+        ),
+        (
+            json!([
+                {"role": "assistant", "content": null, "tool_calls": [{"type": "function", "function": {"name": "run", "arguments": "{}"}}]}
+            ]),
+            "messages[0].tool_calls[0] missing id",
+        ),
+        (
+            json!([
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "run", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": long_id, "content": "ok"}
+            ]),
+            "messages[1] tool_call_id must be 1-128 bytes",
+        ),
+    ];
+    for (messages, expected) in cases {
+        let body = json!({"model": "claude-3-5-sonnet", "stream": true, "messages": messages});
+        let mut ctx = post_ctx(&body);
+        let mut headers = json_headers();
+        match plugin.before_proxy(&mut ctx, &mut headers).await {
+            PluginResult::Reject {
+                status_code, body, ..
+            } => {
+                assert_eq!(status_code, 400, "{expected}: {body}");
+                assert!(body.contains(expected), "expected {expected:?} in {body}");
+                assert!(!body.contains(&long_id), "value echoed: {body}");
+            }
+            other => panic!("{expected}: expected a 400 rejection, got {other:?}"),
+        }
+    }
+}
