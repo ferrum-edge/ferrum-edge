@@ -101,10 +101,12 @@ The `iss` claim must be a single JSON string equal to
 shapes are rejected even when they contain the expected issuer.
 
 For `ConfigSync.Subscribe`, the bearer token's `sub` must equal the request's
-`node_id` exactly, as for native `MeshSubscribe`. `node_id` must be non-empty,
-printable ASCII (`0x21`–`0x7E`, so no whitespace anywhere), and at most
-`FERRUM_XDS_MAX_NODE_ID_BYTES` bytes; any other `node_id` is refused with
-`INVALID_ARGUMENT`, so surrounding whitespace is never trimmed into a match.
+`node_id`, as for native `MeshSubscribe`. The comparison ignores surrounding
+whitespace on both sides, but the `node_id` itself must also be non-empty
+printable ASCII (`0x21`–`0x7E`, so no whitespace anywhere) and at most
+`FERRUM_XDS_MAX_NODE_ID_BYTES` bytes. A padded `node_id` is therefore always
+refused: with `PERMISSION_DENIED` when its trimmed form does not match `sub`,
+otherwise with `INVALID_ARGUMENT`. Send the node ID without padding.
 Built-in DP token minting already sets `sub` to the DP node ID.
 Externally issued tokens must use that same identity. A mismatch returns
 `PERMISSION_DENIED` and emits a failed tenant-subscription audit record before
@@ -310,8 +312,8 @@ Before a full snapshot or a delta can be accepted and broadcast, the CP runs the
 The gate mirrors `plugin_cache::try_create_plugin` exactly:
 
 - `OptionalFailOpen` plugins are **skipped** — a serving mode omits them from the published cache with a warning rather than rejecting the generation.
-- `FailClosed`, `KeepLastKnownGood`, and unknown or retired plugin names **reject** the snapshot/delta, and the CP refuses to broadcast it. The CP logs an ERROR of the form `Config rejected: Plugin <redacted scalar> (plugin_config_id=<redacted scalar>, scope=<scope>, proxy_id=<redacted scalar>) config validation failed: <reason>`, followed by `CP full config rejected …`. Like other configuration values, the plugin name, the plugin-config id and the proxy id are withheld from these logs, as are quoted spans in the reason. To identify the row, use `GET /plugins/config` or the `400` body of an Admin write in that namespace (see below), which names the plugin and its `plugin_config_id`.
-- Admin writes stay available for in-band repair, but only writes that leave the namespace valid are admitted. Admission validates the whole candidate namespace, so while the rejected row exists every *other* write in that namespace (for example an unrelated `POST /proxies`) fails with `400` `"<n> plugin security composition error(s): …"`. Repair the row first: `DELETE /plugins/config/<id>?expected_proxy_ids=<comma-separated ids of the proxies that reference it, or empty for none>`, or `PUT` a corrected config with the same `expected_proxy_ids` parameter (required on every plugin-config `PUT` and `DELETE`; see [admin_api.md](admin_api.md#plugin-config-association-precondition-expected_proxy_ids)). Other writes are admitted again once the row is gone or valid.
+- `FailClosed`, `KeepLastKnownGood`, and unknown or retired plugin names **reject** the snapshot/delta, and the CP refuses to broadcast it. For a plugin whose constructor refuses the row, the CP logs an ERROR such as `Config rejected: Plugin <redacted scalar> (plugin_config_id=<redacted scalar>, scope=<scope>, proxy_id=<redacted scalar>) config validation failed: <reason>`, followed by a `CP full config rejected …` (or, for a delta, `CP incremental config rejected for namespace: …`) line. Like other configuration values, the plugin name, the plugin-config id and the proxy id are withheld from these logs, as are quoted spans in the reason. Use `GET /plugins/config` to find the row; an Admin write refused because of it (see below) names the plugin and its `plugin_config_id` in its `400` body.
+- Admin writes stay available for in-band repair, but a write is admitted only if the plugin graph it affects still validates. While the rejected row is part of that graph, other writes fail with `400` `"<n> plugin security composition error(s): …"`; for a rejected **global** plugin that is every proxy write in the namespace (for example an unrelated `POST /proxies`), while a proxy-scoped row blocks only writes whose candidate includes its proxy. Repair the row first: `DELETE /plugins/config/<id>?expected_proxy_ids=<comma-separated ids of the proxies that reference it, or empty for none>`, or `PUT` a corrected config with the same `expected_proxy_ids` parameter (required on every plugin-config `PUT` and `DELETE`; see [admin_api.md](admin_api.md#plugin-config-association-precondition-expected_proxy_ids)). Blocked writes are admitted again once the row is gone or valid.
 
 Constructors that need node-local resources (the `geo_restriction` MaxMind database, `body_validator` / `ai_response_guard` / `ai_transcript_audit` descriptor sets, `udp_logging` DTLS material, `oidc_relying_party` discovery, the `transaction_log_schema` registry) are validated shape-only, so CP admission never requires a data-plane file to exist on the CP node. Backend egress policy is deliberately **not** applied here: it is node-local environment configuration the admitting CP does not own, and the serving mode still screens it when it builds the cache. Each DP instead reports its own policy to the CP (see [Backend egress policy attestation](#backend-egress-policy-attestation)).
 
