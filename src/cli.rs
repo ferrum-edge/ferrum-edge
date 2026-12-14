@@ -72,7 +72,7 @@ pub struct RunArgs {
     pub spec: Option<PathBuf>,
 
     /// Operating mode (database, file, cp, dp, mesh, injector, node_agent, migrate).
-    #[arg(short = 'm', long = "mode")]
+    #[arg(short = 'm', long = "mode", value_parser = parse_mode_flag)]
     pub mode: Option<String>,
 
     /// FIPS deployment mode: `off` (default) or `enforce`.
@@ -101,7 +101,7 @@ pub struct ValidateArgs {
     pub spec: Option<PathBuf>,
 
     /// Operating mode (database, file, cp, dp, mesh, injector, node_agent, migrate).
-    #[arg(short = 'm', long = "mode")]
+    #[arg(short = 'm', long = "mode", value_parser = parse_mode_flag)]
     pub mode: Option<String>,
 
     /// FIPS deployment mode: `off` (default) or `enforce`.
@@ -295,6 +295,16 @@ fn externally_sourced(base_key: &str) -> bool {
 /// operator set this variable", and every judgment about the *value* stays with
 /// the resolver, which is the one place that can report it safely (the bytes
 /// are never echoed — the name is reduced to an ASCII skeleton).
+/// `--mode` must name a mode. A blank `FERRUM_MODE` reads as unset (issue
+/// #7914), so a blank flag would otherwise silently replace an exported mode
+/// with "none" and let the smart default pick file mode.
+fn parse_mode_flag(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        return Err("must not be empty".to_string());
+    }
+    Ok(value.to_string())
+}
+
 fn direct_env_var_is_set(key: &str) -> bool {
     std::env::var_os(key).is_some()
 }

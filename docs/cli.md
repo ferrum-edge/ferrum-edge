@@ -91,7 +91,7 @@ File mode is inferred as a smart default â€” the lowest-precedence mode source â
 2. Process environment `FERRUM_MODE` (including values materialized from `FERRUM_MODE_FILE` / `_VAULT` / `_AWS` / `_AZURE` / `_GCP`)
 3. `FERRUM_MODE` in the selected `ferrum.conf`
 
-So `ferrum-edge run --settings ferrum.conf --spec resources.yaml` with `FERRUM_MODE=database` (or `cp`, etc.) in that settings file stays in that mode: the spec path is installed at CLI precedence, but mode inference never promotes the smart default over the conf file. The same rule applies to `validate`. When no mode is configured anywhere, `ferrum-edge run --spec resources.yaml` still infers file mode so a zero-config file-mode start works.
+So `ferrum-edge run --settings ferrum.conf --spec resources.yaml` with `FERRUM_MODE=database` (or `cp`, etc.) in that settings file stays in that mode: the spec path is installed at CLI precedence, but mode inference never promotes the smart default over the conf file. The same rule applies to `validate`. When no mode is configured anywhere, `ferrum-edge run --spec resources.yaml` still infers file mode so a zero-config file-mode start works. An empty or whitespace-only `FERRUM_MODE`, exported or in `ferrum.conf`, configures no mode: an exported `FERRUM_MODE=` neither hides the settings file's mode nor blocks this inference. A blank `--mode` is refused when the arguments are parsed. A whitespace-only `FERRUM_MODE` next to a suffixed source such as `FERRUM_MODE_FILE` is still refused as two sources; an exported empty one is not.
 
 ## validate
 

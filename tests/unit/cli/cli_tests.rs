@@ -1047,6 +1047,22 @@ fn test_infer_file_mode_treats_blank_env_mode_as_unset() {
     );
 }
 
+/// An explicit `--mode` must name a mode: a blank flag is refused at parse
+/// time rather than overwriting an exported mode with a value that now reads
+/// as unset.
+#[test]
+fn test_blank_mode_flag_is_refused() {
+    for subcommand in ["run", "validate"] {
+        for blank in ["", " ", "\t"] {
+            assert!(
+                Cli::try_parse_from(["ferrum-edge", subcommand, "--mode", blank]).is_err(),
+                "{subcommand} --mode {blank:?} must be refused"
+            );
+        }
+        assert!(Cli::try_parse_from(["ferrum-edge", subcommand, "--mode", "file"]).is_ok());
+    }
+}
+
 /// A blank exported `FERRUM_MODE` does not hide the settings file's mode from
 /// the smart default either: the conf-file mode still wins.
 #[test]
