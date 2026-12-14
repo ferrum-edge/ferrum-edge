@@ -16411,6 +16411,36 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
             continue;
         };
 
+        // Every port owned by a per-port upstream of the destination this rule
+        // names, winning or not (issue #7763). A `portLevelSettings` entry for
+        // a port outside this set is a phantom (a typo, or a port the Service
+        // never declared): it is skipped with a warning, once per rule and
+        // port, instead of the sibling-upstream debug line that only fits a
+        // port some sibling per-port upstream actually owns.
+        let rule_destination_owner_ports: HashSet<u16> = if dr.port_level_settings.is_empty() {
+            HashSet::new()
+        } else {
+            config
+                .upstreams
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, upstream)| {
+                    let owner = outbound_upstream_owner_port.get(&NamespacedResourceId::new(
+                        upstream.namespace.as_str(),
+                        upstream.id.as_str(),
+                    ))?;
+                    upstream_destination_rule_match_hosts(
+                        upstream,
+                        logical_service_upstreams.get(idx).copied().unwrap_or(false),
+                    )
+                    .into_iter()
+                    .any(|host| host.specificity(dr).is_some())
+                    .then_some(*owner)
+                })
+                .collect()
+        };
+        let mut phantom_ports_warned: HashSet<u16> = HashSet::new();
+
         // Slice validation admitted this rule's local TLS files lexically.
         // This node is about to project them onto its upstreams, so re-check
         // and bind each reference to confined loading. Only rules that reach a local
@@ -16601,13 +16631,22 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
                     outbound_upstream_owner_port.get(&upstream_owner_key)
                 {
                     if port != owning_port {
-                        debug!(
-                            rule = %sanitize_startup_scalar(&dr.name),
-                            upstream = %sanitize_startup_scalar(upstream.id.to_string()),
-                            port = %sanitize_startup_scalar(port),
-                            owning_port = %sanitize_startup_scalar(owning_port),
-                            "DestinationRule portLevelSettings entry belongs to a sibling per-port upstream; skipping here"
-                        );
+                        if rule_destination_owner_ports.contains(port) {
+                            debug!(
+                                rule = %sanitize_startup_scalar(&dr.name),
+                                upstream = %sanitize_startup_scalar(upstream.id.to_string()),
+                                port = %sanitize_startup_scalar(port),
+                                owning_port = %sanitize_startup_scalar(owning_port),
+                                "DestinationRule portLevelSettings entry belongs to a sibling per-port upstream; skipping here"
+                            );
+                        } else if phantom_ports_warned.insert(*port) {
+                            warn!(
+                                rule = %sanitize_startup_scalar(dr.name.to_string()),
+                                upstream = %sanitize_startup_scalar(upstream.id.to_string()),
+                                port = %sanitize_startup_scalar(port.to_string()),
+                                "DestinationRule portLevelSettings entry references a port not used by any target; skipping"
+                            );
+                        }
                         continue;
                     }
                     vec![*port]
