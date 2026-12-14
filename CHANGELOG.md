@@ -60,6 +60,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matching 404/502 record. The `ferrum.diagnostic_ref.v1` schema already types
   both fields as `date-time`, so the shape is unchanged.
 
+- **Resource string limits are reported and documented in UTF-8 bytes
+  (#7666).** Names, paths, hosts, usernames, tags and similar fields are
+  enforced in UTF-8 bytes, but the error said "characters" and
+  `docs/size_limits.md` listed "chars", so a 200-character `é` username was
+  refused as "must not exceed 255 characters (got 400)". The diagnostics now
+  say `bytes (UTF-8)` and the size-limit tables say "UTF-8 bytes"; credential
+  values keep their character limits. No limit changed.
+
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
   client, whose trust store holds only the platform roots (or the operator's
