@@ -115,6 +115,7 @@ mod http3_shutdown_goaway_tests;
 mod http3_websocket_tests;
 mod https_to_plaintext_tests;
 mod injector_sidecar_image_tests;
+mod injector_workload_identity_tests;
 mod json_dup_keys_tests;
 mod k8s_client_defaults_tests;
 mod k8s_consumer_assertion_route_filter_tests;
