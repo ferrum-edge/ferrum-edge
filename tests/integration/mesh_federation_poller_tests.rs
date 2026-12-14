@@ -42,8 +42,18 @@ use tokio::sync::watch;
 
 const TEST_TRUST_DOMAIN: &str = "remote.example.com";
 
+/// A real self-signed CA root: the poller admits only authorities rustls
+/// accepts as trust roots (issue #7850).
 fn sample_cert_base64() -> String {
-    base64::engine::general_purpose::STANDARD.encode([0xde, 0xad, 0xbe, 0xef])
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("root key");
+    let mut params = CertificateParams::new(Vec::<String>::new()).expect("root params");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "federation test root");
+    let cert = params.self_signed(&key).expect("root cert");
+    base64::engine::general_purpose::STANDARD.encode(cert.der())
 }
 
 fn td(value: &str) -> TrustDomain {
@@ -126,6 +136,19 @@ async fn start_mock_federation_endpoint(
     body: String,
     extra_failures_before_success: usize,
 ) -> MockFederationEndpoint {
+    start_mock_federation_endpoint_serving(
+        Arc::new(std::sync::Mutex::new(body)),
+        extra_failures_before_success,
+    )
+    .await
+}
+
+/// Like [`start_mock_federation_endpoint`], but each response serves the
+/// current contents of `body`, so a test can change the answer between polls.
+async fn start_mock_federation_endpoint_serving(
+    body: Arc<std::sync::Mutex<String>>,
+    extra_failures_before_success: usize,
+) -> MockFederationEndpoint {
     let (ca_pem, cert_pem, key_pem) = generate_mock_federation_tls();
     let ca_dir = tempfile::tempdir().expect("tempdir");
     let ca_path = ca_dir.path().join("mock-federation-ca.pem");
@@ -147,7 +170,7 @@ async fn start_mock_federation_endpoint(
             tokio::select! {
                 accept = listener.accept() => {
                     let Ok((stream, _)) = accept else { return };
-                    let body = body.clone();
+                    let body = body.lock().expect("mock body lock").clone();
                     let counter = counter.clone();
                     let acceptor = acceptor.clone();
                     tokio::spawn(async move {
@@ -291,6 +314,123 @@ async fn federation_poller_keeps_last_good_after_transient_failure() {
         "expected at least 3 endpoint hits (2 fails + 1 success), saw {}",
         mock.request_count.load(Ordering::SeqCst)
     );
+
+    manager.shutdown();
+    let _ = mock.shutdown.send(true);
+}
+
+async fn wait_for_requests(mock: &MockFederationEndpoint, at_least: usize) {
+    for _ in 0..300 {
+        if mock.request_count.load(Ordering::SeqCst) >= at_least {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        mock.request_count.load(Ordering::SeqCst) >= at_least,
+        "federation endpoint saw fewer than {at_least} polls"
+    );
+    // Let the poller finish validating the response it just received.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// Issue #7850: an `x5c` that is valid base64 but not a certificate must fail
+/// the poll. The last-good bundle stays installed rather than being replaced by
+/// one that makes the merged trust set unusable for every later slice apply.
+#[tokio::test]
+async fn federation_poller_rejects_an_x5c_that_is_not_a_certificate() {
+    let good_root = sample_cert_base64();
+    let not_a_cert = base64::engine::general_purpose::STANDARD.encode(b"not-a-cert");
+    let jwks = |x5c: Vec<String>| {
+        json!({
+            "keys": x5c
+                .into_iter()
+                .map(|cert| json!({"use": "x509-svid", "kty": "EC", "x5c": [cert]}))
+                .collect::<Vec<_>>(),
+        })
+        .to_string()
+    };
+    let body = Arc::new(std::sync::Mutex::new(jwks(vec![good_root.clone()])));
+    let mock = start_mock_federation_endpoint_serving(body.clone(), 0).await;
+    let multi_cluster = MultiClusterConfig {
+        local_cluster: Some("local-cluster".to_string()),
+        federation_endpoint: None,
+        remote_clusters: vec![remote_cluster("remote", &mock.endpoint)],
+        east_west_gateways: Vec::new(),
+    };
+    let store = FederationStore::new();
+    // 1 s poll interval so the bad answer is polled within the test.
+    let mut manager = FederationPollerManager::new(
+        FederationPollerConfig::from_env_with_max_stale(1, 5, false, 3600),
+        mock.http_client.clone(),
+        store.clone(),
+    );
+    manager.reconcile(Some(&multi_cluster));
+    wait_for_first_success(&store, 100).await;
+    assert!(
+        store.has_first_success(),
+        "the valid bundle never installed"
+    );
+
+    *body.lock().expect("mock body lock") = jwks(vec![good_root.clone(), not_a_cert]);
+    // A poll already in flight may still read the valid answer; every poll
+    // after the next one reads the malformed answer.
+    let hits = mock.request_count.load(Ordering::SeqCst);
+    wait_for_requests(&mock, hits + 1).await;
+    let installed = |store: &FederationStore| {
+        let snapshot = store.snapshot();
+        let bundle = snapshot
+            .bundles
+            .get(&td(TEST_TRUST_DOMAIN))
+            .expect("last-good bundle must stay installed");
+        (
+            bundle.bundle.x509_authorities.clone(),
+            bundle.fetched_at_unix_seconds,
+        )
+    };
+    let before = installed(&store);
+    wait_for_requests(&mock, hits + 3).await;
+    let after = installed(&store);
+    assert_eq!(
+        after.0,
+        vec![good_root],
+        "a bundle with a non-certificate x5c must never replace the last-good one"
+    );
+    assert_eq!(
+        after, before,
+        "the rejected polls must not reinstall or refresh the bundle"
+    );
+
+    manager.shutdown();
+    let _ = mock.shutdown.send(true);
+}
+
+#[tokio::test]
+async fn federation_poller_never_installs_a_first_bundle_with_a_non_certificate_x5c() {
+    let not_a_cert = base64::engine::general_purpose::STANDARD.encode(b"not-a-cert");
+    let body = json!({
+        "trust_domain": TEST_TRUST_DOMAIN,
+        "x509_authorities": [not_a_cert],
+    })
+    .to_string();
+    let mock = start_mock_federation_endpoint(body, 0).await;
+    let multi_cluster = MultiClusterConfig {
+        local_cluster: Some("local-cluster".to_string()),
+        federation_endpoint: None,
+        remote_clusters: vec![remote_cluster("remote", &mock.endpoint)],
+        east_west_gateways: Vec::new(),
+    };
+    let store = FederationStore::new();
+    let mut manager = FederationPollerManager::new(
+        FederationPollerConfig::from_env_with_max_stale(1, 5, false, 3600),
+        mock.http_client.clone(),
+        store.clone(),
+    );
+    manager.reconcile(Some(&multi_cluster));
+    wait_for_requests(&mock, 1).await;
+
+    assert!(!store.has_first_success());
+    assert!(store.snapshot().bundles.is_empty());
 
     manager.shutdown();
     let _ = mock.shutdown.send(true);

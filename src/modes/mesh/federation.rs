@@ -579,6 +579,13 @@ pub(crate) fn parse_federation_document(
 /// Validate a federation-fetched bundle through the same invariants the slice
 /// validator applies to [`TrustBundleSet::federated`]. Centralised here so the
 /// poller stays in lock-step with `validate_mesh_config_internal`.
+///
+/// X.509 authorities must decode from base64 AND be usable as rustls trust
+/// roots: the same verifier build the slice path runs when it merges the
+/// effective trust set. A response carrying an `x5c` that is valid base64 but
+/// not a certificate is therefore rejected here, the last-good bundle stays,
+/// and a poll failure is counted, instead of the bundle being installed and
+/// every later slice apply being refused (issue #7850).
 pub(crate) fn validate_polled_bundle(bundle: &TrustBundle) -> Result<(), String> {
     if bundle.x509_authorities.is_empty() && bundle.jwt_authorities.is_empty() {
         return Err(format!(
@@ -586,10 +593,18 @@ pub(crate) fn validate_polled_bundle(bundle: &TrustBundle) -> Result<(), String>
             bundle.trust_domain
         ));
     }
-    bundle
-        .decode_x509_authorities()
-        .map(|_| ())
-        .map_err(|e| format!("federation bundle for {:?}: {}", bundle.trust_domain, e))
+    let runtime = bundle
+        .to_runtime()
+        .map_err(|e| format!("federation bundle for {:?}: {}", bundle.trust_domain, e))?;
+    if runtime.x509_authorities.is_empty() {
+        return Ok(());
+    }
+    crate::tls::spiffe::validate_trust_bundle(&runtime).map_err(|e| {
+        format!(
+            "federation bundle for {:?}: x509 authorities are not usable trust roots: {}",
+            bundle.trust_domain, e
+        )
+    })
 }
 
 /// One polling task per [`RemoteCluster.federation_endpoint`].
@@ -1433,11 +1448,25 @@ mod tests {
     }
 
     fn sample_cert_base64() -> String {
-        // Minimal valid base64 for a "DER" blob — the poller validator only
-        // checks that base64 decode succeeds, not that the inner bytes are a
-        // real X.509 cert. The slice validator behaves identically.
+        // A real self-signed CA: the poller validator admits only authorities
+        // rustls accepts as trust roots (issue #7850). Generated once so tests
+        // that compare two calls see the same value.
+        static SAMPLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        SAMPLE.get_or_init(generate_sample_cert_base64).clone()
+    }
+
+    fn generate_sample_cert_base64() -> String {
         use base64::Engine;
-        base64::engine::general_purpose::STANDARD.encode([0xde, 0xad, 0xbe, 0xef])
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("test CA key generates");
+        let mut params =
+            rcgen::CertificateParams::new(Vec::<String>::new()).expect("test CA params build");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "federation test root");
+        let cert = params.self_signed(&key).expect("test CA self-signs");
+        base64::engine::general_purpose::STANDARD.encode(cert.der())
     }
 
     #[test]
