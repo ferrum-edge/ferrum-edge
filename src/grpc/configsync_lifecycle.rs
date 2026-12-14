@@ -1195,49 +1195,66 @@ pub fn connection_error_outcome(delivered_config: bool) -> ConfigSyncAttemptOutc
     }
 }
 
-/// Failed connect/subscribe attempts in the current CP failover round
+/// The configured CP URLs that failed in the current failover round
 /// (issue #7829).
 ///
-/// A round starts when the DP leaves an authoritative stream: one that
-/// delivered config, or one it dropped on purpose (primary retry, TLS
-/// rotation). The reconnect loop then tries the configured CP URLs in order,
-/// starting with the primary. A failed attempt against one URL is not loss of
-/// authority while another URL is still untried in the round; treating it as
-/// one would latch the configured stale bound (and fail closed) for a backoff
-/// interval on every failover, primary retry and fallback stream rotation
-/// whenever the primary is down, although the fallback is healthy. Authority
-/// is lost once every configured URL has failed in the round, so a total CP
-/// outage is detected after one pass over the list.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// A round starts when an attempt delivers config: the DP then held an
+/// authoritative stream. The reconnect loop tries the configured CP URLs in
+/// order, starting with the primary, and a URL fails in the round when an
+/// attempt against it ends without delivering config: a failed
+/// connect/subscribe, or a stream that ended (including a deliberate primary
+/// retry or TLS rotation) before any config was accepted. An admission
+/// refusal does not fail its URL: that CP is alive and only refused this DP
+/// for capacity, which by design never latches the stale bound.
+///
+/// A failed connect is loss of authority only once every configured URL has
+/// failed in the round. Treating the first failure as loss latched the
+/// configured stale bound (and failed closed) for a backoff interval on every
+/// failover, primary retry and fallback stream rotation whenever the primary
+/// was down, although a fallback was healthy. A total CP outage is still
+/// detected, after one pass over the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpConnectFailureRound {
-    failed_connects: usize,
+    failed: Vec<bool>,
 }
 
 impl CpConnectFailureRound {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(cp_count: usize) -> Self {
+        Self {
+            failed: vec![false; cp_count],
+        }
     }
 
-    /// Record one failed connect/subscribe attempt and return whether the DP
-    /// keeps the authority it held: `true` while an untried CP URL remains in
-    /// this round. Keeping authority maps to `record_cp_reconnecting`, which
-    /// only moves a `Connected` DP; a DP that already lost authority, or never
-    /// held it (cold start), stays `Lost`.
-    pub fn connect_failed_retains_authority(&mut self, cp_count: usize) -> bool {
-        self.failed_connects = self.failed_connects.saturating_add(1);
-        cp_count > 1 && self.failed_connects < cp_count
+    /// Record a failed connect/subscribe attempt against the URL at
+    /// `cp_index` and return whether the DP keeps the authority it held:
+    /// `true` while another configured URL has not failed in this round.
+    /// Keeping authority maps to `record_cp_reconnecting`, which only moves a
+    /// `Connected` DP; a DP that already lost authority, or never held it
+    /// (cold start), stays `Lost`.
+    pub fn connect_failed_retains_authority(&mut self, cp_index: usize) -> bool {
+        self.mark_failed(cp_index);
+        self.failed.len() > 1 && self.failed.iter().any(|failed| !failed)
     }
 
-    /// Account for a finished attempt. An outcome that left an authoritative
-    /// stream starts a new round; any other outcome keeps counting.
-    pub fn finish_attempt(&mut self, outcome: ConfigSyncAttemptOutcome) {
-        if matches!(
-            outcome,
-            ConfigSyncAttemptOutcome::IntentionalDisconnect
-                | ConfigSyncAttemptOutcome::CleanCloseAfterConfig
-                | ConfigSyncAttemptOutcome::ConnectionErrorAfterConfig
-        ) {
-            self.failed_connects = 0;
+    /// Account for a finished attempt against the URL at `cp_index`. An
+    /// attempt that delivered config starts a new round; any other outcome
+    /// except an admission refusal fails that URL in the current round.
+    pub fn finish_attempt(
+        &mut self,
+        cp_index: usize,
+        delivered_config: bool,
+        outcome: ConfigSyncAttemptOutcome,
+    ) {
+        if delivered_config {
+            self.failed.fill(false);
+        } else if outcome != ConfigSyncAttemptOutcome::AdmissionRefused {
+            self.mark_failed(cp_index);
+        }
+    }
+
+    fn mark_failed(&mut self, cp_index: usize) {
+        if let Some(failed) = self.failed.get_mut(cp_index) {
+            *failed = true;
         }
     }
 }

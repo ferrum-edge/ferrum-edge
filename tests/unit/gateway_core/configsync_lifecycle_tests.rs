@@ -172,71 +172,78 @@ fn connection_error_after_accepted_config_resets_backoff() {
     assert_eq!(after.backoff_secs, BACKOFF_INITIAL_SECS);
 }
 
-/// Issue #7829: one failed connect is authority loss only once no configured
-/// CP URL is left untried since the DP left its last authoritative stream.
+/// Issue #7829: one failed connect is authority loss only once every
+/// configured CP URL has failed since an attempt last delivered config.
 #[test]
 fn connect_failure_round_keeps_authority_until_every_cp_url_failed() {
+    use ferrum_edge::grpc::configsync_lifecycle::ConfigSyncAttemptOutcome as Outcome;
     use ferrum_edge::grpc::configsync_lifecycle::CpConnectFailureRound;
 
     // A single CP: the first failure is authority loss, as before.
-    let mut single = CpConnectFailureRound::new();
-    assert!(!single.connect_failed_retains_authority(1));
+    let mut single = CpConnectFailureRound::new(1);
+    assert!(!single.connect_failed_retains_authority(0));
 
     // Two CPs: the dead primary is retried first; the fallback is untried.
-    let mut round = CpConnectFailureRound::new();
-    assert!(round.connect_failed_retains_authority(2));
+    let mut round = CpConnectFailureRound::new(2);
+    assert!(round.connect_failed_retains_authority(0));
+    round.finish_attempt(0, false, Outcome::ConnectionError);
+    // The same URL failing again does not exhaust the round.
+    assert!(round.connect_failed_retains_authority(0));
     assert!(
-        !round.connect_failed_retains_authority(2),
+        !round.connect_failed_retains_authority(1),
         "every configured CP URL failed: authority is lost"
     );
-    // Further failures in the same outage keep it lost.
-    round.finish_attempt(ConfigSyncAttemptOutcome::ConnectionError);
-    assert!(!round.connect_failed_retains_authority(2));
 
-    // Leaving an authoritative stream starts a new round.
+    // An attempt that delivered config starts a new round, whatever ended it.
     for outcome in [
-        ConfigSyncAttemptOutcome::IntentionalDisconnect,
-        ConfigSyncAttemptOutcome::CleanCloseAfterConfig,
-        ConfigSyncAttemptOutcome::ConnectionErrorAfterConfig,
+        Outcome::IntentionalDisconnect,
+        Outcome::CleanCloseAfterConfig,
+        Outcome::ConnectionErrorAfterConfig,
     ] {
-        let mut round = CpConnectFailureRound::new();
-        assert!(round.connect_failed_retains_authority(3));
-        assert!(round.connect_failed_retains_authority(3));
-        round.finish_attempt(outcome);
+        let mut round = CpConnectFailureRound::new(2);
+        assert!(round.connect_failed_retains_authority(0));
+        round.finish_attempt(1, true, outcome);
         assert!(
-            round.connect_failed_retains_authority(3),
-            "{outcome:?} must start a new failover round"
+            round.connect_failed_retains_authority(0),
+            "{outcome:?} after delivered config must start a new failover round"
         );
     }
 
-    // Failures that never held an authoritative stream do not.
+    // A stream that ended before delivering config fails its URL, including a
+    // deliberate primary retry away from a silent fallback.
     for outcome in [
-        ConfigSyncAttemptOutcome::ConnectionError,
-        ConfigSyncAttemptOutcome::AdmissionRefused,
-        ConfigSyncAttemptOutcome::BuildMismatch,
-        ConfigSyncAttemptOutcome::CleanCloseWithoutConfig,
-        ConfigSyncAttemptOutcome::StaleSnapshotFenced,
-        ConfigSyncAttemptOutcome::InvalidSubscriptionBase,
-        ConfigSyncAttemptOutcome::InvalidDeltaFreshness,
-        ConfigSyncAttemptOutcome::ResyncAfterAcceptedConfig,
+        Outcome::IntentionalDisconnect,
+        Outcome::CleanCloseWithoutConfig,
+        Outcome::ConnectionError,
+        Outcome::BuildMismatch,
+        Outcome::StaleSnapshotFenced,
+        Outcome::InvalidSubscriptionBase,
+        Outcome::InvalidDeltaFreshness,
+        Outcome::ResyncAfterAcceptedConfig,
     ] {
-        let mut round = CpConnectFailureRound::new();
-        assert!(round.connect_failed_retains_authority(2));
-        round.finish_attempt(outcome);
+        let mut round = CpConnectFailureRound::new(2);
+        round.finish_attempt(1, false, outcome);
         assert!(
-            !round.connect_failed_retains_authority(2),
-            "{outcome:?} must not reset the failover round"
+            !round.connect_failed_retains_authority(0),
+            "{outcome:?} without config must fail the fallback URL in the round"
         );
     }
+
+    // An admission refusal does not: that CP is alive (#4618).
+    let mut round = CpConnectFailureRound::new(2);
+    assert!(round.connect_failed_retains_authority(0));
+    round.finish_attempt(1, false, Outcome::AdmissionRefused);
+    assert!(round.connect_failed_retains_authority(0));
 }
 
 /// Issue #7829, end to end through the freshness tracker: with a dead primary
 /// and a healthy fallback, a primary-retry cycle on a snapshot older than the
-/// bound never latches stale; losing the fallback too still does, after one
-/// pass over the URL list.
+/// bound never latches stale; a fallback that stays connected but silent, or
+/// losing the fallback too, still does, after one pass over the URL list.
 #[test]
 fn failed_primary_retry_with_untried_fallback_never_latches_an_aged_snapshot() {
     use ferrum_edge::dp_config_freshness::{CpAuthority, DpConfigFreshness, StaleAction};
+    use ferrum_edge::grpc::configsync_lifecycle::ConfigSyncAttemptOutcome as Outcome;
     use ferrum_edge::grpc::configsync_lifecycle::CpConnectFailureRound;
     use std::time::{Duration, Instant};
 
@@ -244,9 +251,22 @@ fn failed_primary_retry_with_untried_fallback_never_latches_an_aged_snapshot() {
     let at = |seconds: u64| epoch + Duration::from_secs(seconds);
     let freshness =
         DpConfigFreshness::new_at(epoch, Duration::from_secs(4), StaleAction::FailClosed);
-    let mut backoff = MultiCpBackoffState::new();
-    let mut round = CpConnectFailureRound::new();
     let cp_count = 2;
+    let mut backoff = MultiCpBackoffState::new();
+    let mut round = CpConnectFailureRound::new(cp_count);
+    // The reconnect loop's handling of a failed connect against the URL the
+    // backoff state points at.
+    let connect_fails =
+        |round: &mut CpConnectFailureRound, backoff: &mut MultiCpBackoffState, now: Instant| {
+            let index = backoff.current_cp_index;
+            if round.connect_failed_retains_authority(index) {
+                freshness.record_cp_reconnecting_at(now);
+            } else {
+                freshness.record_cp_authority_lost_at(now);
+            }
+            round.finish_attempt(index, false, Outcome::ConnectionError);
+            advance_multi_cp_backoff(backoff, cp_count, Outcome::ConnectionError);
+        };
 
     // Serving from the fallback (index 1); the configuration is quiet, so the
     // applied snapshot grows far older than the 4 s bound.
@@ -256,28 +276,14 @@ fn failed_primary_retry_with_untried_fallback_never_latches_an_aged_snapshot() {
 
     for cycle in 0..3u64 {
         let t = 10 + cycle * 10;
-        // Primary retry: the healthy fallback stream is dropped on purpose.
+        // Primary retry: the healthy fallback stream, which delivered config,
+        // is dropped on purpose.
         freshness.record_cp_reconnecting_at(at(t));
+        round.finish_attempt(1, true, Outcome::IntentionalDisconnect);
         backoff.current_cp_index = 0;
-        round.finish_attempt(ConfigSyncAttemptOutcome::IntentionalDisconnect);
-        advance_multi_cp_backoff(
-            &mut backoff,
-            cp_count,
-            ConfigSyncAttemptOutcome::IntentionalDisconnect,
-        );
 
         // The dead primary refuses the connect. The fallback is untried.
-        assert_eq!(backoff.current_cp_index, 0);
-        if round.connect_failed_retains_authority(cp_count) {
-            freshness.record_cp_reconnecting_at(at(t));
-        } else {
-            freshness.record_cp_authority_lost_at(at(t));
-        }
-        advance_multi_cp_backoff(
-            &mut backoff,
-            cp_count,
-            ConfigSyncAttemptOutcome::ConnectionError,
-        );
+        connect_fails(&mut round, &mut backoff, at(t));
         let window = freshness.evaluate_at(at(t + 1));
         assert!(
             !window.stale && !window.new_traffic_blocked,
@@ -285,31 +291,29 @@ fn failed_primary_retry_with_untried_fallback_never_latches_an_aged_snapshot() {
         );
         assert_eq!(freshness.cp_authority(), CpAuthority::Reconnecting);
 
-        // The fallback answers; its snapshot is identical, so the applied
-        // snapshot keeps its age (only an applied snapshot resets it, and a
-        // quiet config re-applies the same one).
+        // The fallback answers and re-delivers the same (quiet) config.
         assert_eq!(backoff.current_cp_index, 1);
         freshness.record_cp_connected_at(at(t + 1));
     }
     assert_eq!(freshness.evaluate_at(at(41)).stale_transitions_total, 0);
 
-    // Total CP loss: the fallback stream fails, then both URLs fail.
+    // The fallback now connects but stays silent: the primary retry ends a
+    // stream that delivered nothing, which fails the fallback URL, so the next
+    // dead-primary attempt exhausts the round.
     freshness.record_cp_reconnecting_at(at(50));
-    round.finish_attempt(ConfigSyncAttemptOutcome::ConnectionErrorAfterConfig);
+    round.finish_attempt(1, false, Outcome::IntentionalDisconnect);
     backoff.current_cp_index = 0;
-    assert!(round.connect_failed_retains_authority(cp_count));
-    freshness.record_cp_reconnecting_at(at(50));
-    assert!(!freshness.evaluate_at(at(50)).stale);
-    assert!(!round.connect_failed_retains_authority(cp_count));
-    freshness.record_cp_authority_lost_at(at(51));
+    connect_fails(&mut round, &mut backoff, at(51));
+    assert_eq!(freshness.cp_authority(), CpAuthority::Lost);
     assert!(
         freshness.evaluate_at(at(51)).stale,
-        "every configured CP failed: the aged snapshot latches at once"
+        "a silent fallback must not keep an aged snapshot serving"
     );
 }
 
 /// Issue #7829: the generic connect-failure arm consults the failover round,
-/// and every attempt outcome is accounted to it before backoff advances.
+/// every attempt is accounted to it before backoff advances, and the wait for
+/// the Subscribe response is bounded by the stream silence budget.
 #[test]
 fn dp_client_connect_failure_arm_consults_the_failover_round() {
     let compact: String = DP_CLIENT_SOURCE
@@ -318,7 +322,9 @@ fn dp_client_connect_failure_arm_consults_the_failover_round() {
         .collect();
     assert_eq!(
         compact
-            .matches("connect_failure_round.connect_failed_retains_authority(cp_count)")
+            .matches(
+                "connect_failure_round.connect_failed_retains_authority(backoff.current_cp_index)"
+            )
             .count(),
         1
     );
@@ -326,12 +332,18 @@ fn dp_client_connect_failure_arm_consults_the_failover_round() {
         "update_state_disconnected(&connection_state,cp_url,is_primary,authority_retained,)"
     ));
     let finish = compact
-        .find("connect_failure_round.finish_attempt(attempt_outcome);")
+        .find(
+            "connect_failure_round.finish_attempt(attempt_cp_index,attempt_delivered_config,attempt_outcome,);",
+        )
         .expect("every attempt outcome is accounted to the failover round");
     let advance = compact
         .find("letshould_sleep=advance_multi_cp_backoff(&mutbackoff,cp_count,attempt_outcome);")
         .expect("backoff advances after each attempt");
     assert!(finish < advance);
+    assert!(
+        compact.contains("tokio::time::timeout(timings.max_silence,client.subscribe(request))"),
+        "a CP that never answers Subscribe must not hold the DP in reconnecting"
+    );
 }
 
 #[test]

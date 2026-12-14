@@ -1071,8 +1071,9 @@ pub async fn start_dp_client_with_stream_timings(
     // primary-retry timer waits for readiness without a busy-poll (nit N2).
     let readiness_signal = Arc::new(Notify::new());
     // A failed connect is authority loss only once every configured CP URL
-    // has failed since the DP left its last authoritative stream (#7829).
-    let mut connect_failure_round = super::configsync_lifecycle::CpConnectFailureRound::new();
+    // has failed since an attempt last delivered config (#7829).
+    let mut connect_failure_round =
+        super::configsync_lifecycle::CpConnectFailureRound::new(cp_count);
 
     loop {
         if let Some(ref rx) = shutdown_rx
@@ -1150,12 +1151,14 @@ pub async fn start_dp_client_with_stream_timings(
         )
         .await;
 
+        let attempt_cp_index = backoff.current_cp_index;
+        let attempt_delivered_config = result.as_ref().is_ok_and(DpStreamEnd::delivered_config);
         let attempt_outcome = match result {
             Ok(DpStreamEnd::Shutdown) => {
                 info!("DP client shutting down");
                 return;
             }
-            Ok(DpStreamEnd::PrimaryRetry) => {
+            Ok(DpStreamEnd::PrimaryRetry { .. }) => {
                 info!(
                     "Primary CP retry interval ({}s) elapsed; disconnecting from \
                      fallback CP [{}/{}] to retry primary",
@@ -1169,7 +1172,7 @@ pub async fn start_dp_client_with_stream_timings(
                 backoff.current_cp_index = 0;
                 ConfigSyncAttemptOutcome::IntentionalDisconnect
             }
-            Ok(DpStreamEnd::TlsReload) => {
+            Ok(DpStreamEnd::TlsReload { .. }) => {
                 info!(
                     "{} gRPC TLS source changed; reconnecting CP stream",
                     tls_reload
@@ -1346,8 +1349,8 @@ pub async fn start_dp_client_with_stream_timings(
                     // left untried in this failover round. The loop always
                     // tries the primary first, so a dead primary ahead of a
                     // healthy fallback must not latch the bound (#7829).
-                    let authority_retained =
-                        connect_failure_round.connect_failed_retains_authority(cp_count);
+                    let authority_retained = connect_failure_round
+                        .connect_failed_retains_authority(backoff.current_cp_index);
                     update_state_disconnected(
                         &connection_state,
                         cp_url,
@@ -1360,7 +1363,11 @@ pub async fn start_dp_client_with_stream_timings(
             }
         };
 
-        connect_failure_round.finish_attempt(attempt_outcome);
+        connect_failure_round.finish_attempt(
+            attempt_cp_index,
+            attempt_delivered_config,
+            attempt_outcome,
+        );
         let should_sleep = advance_multi_cp_backoff(&mut backoff, cp_count, attempt_outcome);
         if !should_sleep {
             continue;
@@ -1458,15 +1465,34 @@ pub async fn start_dp_client_with_stream_timings(
     }
 }
 
+impl DpStreamEnd {
+    /// The session accepted config before it ended, so the DP held an
+    /// authoritative stream and a new CP failover round starts (#7829).
+    fn delivered_config(&self) -> bool {
+        matches!(
+            self,
+            Self::Clean {
+                received_config: true
+            } | Self::PrimaryRetry {
+                received_config: true
+            } | Self::TlsReload {
+                received_config: true
+            } | Self::TransportFailure {
+                received_config: true
+            }
+        )
+    }
+}
+
 /// How a ConfigSync stream session ended when the connection itself succeeded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DpStreamEnd {
     /// Stream closed cleanly (EOF).
     Clean { received_config: bool },
     /// Fallback primary-retry timer fired between messages.
-    PrimaryRetry,
+    PrimaryRetry { received_config: bool },
     /// CP/DP TLS material changed; reconnect with rotated material.
-    TlsReload,
+    TlsReload { received_config: bool },
     /// Process shutdown observed while connected.
     Shutdown,
     /// A cross-source FULL_SNAPSHOT was fenced as stale/unorderable, so the DP
@@ -2316,7 +2342,7 @@ pub async fn connect_and_subscribe(
     .await?
     {
         DpStreamEnd::Shutdown | DpStreamEnd::Clean { .. } => Ok(()),
-        DpStreamEnd::PrimaryRetry | DpStreamEnd::TlsReload => Ok(()),
+        DpStreamEnd::PrimaryRetry { .. } | DpStreamEnd::TlsReload { .. } => Ok(()),
         DpStreamEnd::StaleSnapshotFenced
         | DpStreamEnd::InvalidDeltaFreshness
         | DpStreamEnd::InvalidSubscriptionBase
@@ -2453,7 +2479,19 @@ async fn connect_and_subscribe_with_startup_ready_inner(
         backend_egress_policy: Some(report_for_policy(&proxy_state.env_config.backend_allow_ips)),
     });
 
-    let mut stream = client.subscribe(request).await?.into_inner();
+    // Bound the wait for the Subscribe response headers by the same silence
+    // budget as the stream itself: a CP that accepts the connection but never
+    // answers must end this attempt like a silent stream, not hold the DP in
+    // `reconnecting` forever (issue #7829).
+    let mut stream = tokio::time::timeout(timings.max_silence, client.subscribe(request))
+        .await
+        .map_err(|_elapsed| {
+            anyhow::anyhow!(
+                "ConfigSync Subscribe was not answered within {}s",
+                timings.max_silence.as_secs()
+            )
+        })??
+        .into_inner();
     // Startup readiness is independent of subscription base gating: callers with
     // `startup_ready = None` may skip startup-only wait/capability work, but every
     // new subscription still requires an accepted FULL_SNAPSHOT before any DELTA.
@@ -2511,10 +2549,10 @@ async fn connect_and_subscribe_with_startup_ready_inner(
                 return Ok(DpStreamEnd::Shutdown);
             }
             _ = &mut tls_reload_fut => {
-                return Ok(DpStreamEnd::TlsReload);
+                return Ok(DpStreamEnd::TlsReload { received_config });
             }
             _ = &mut primary_retry_fut, if enable_primary_retry => {
-                return Ok(DpStreamEnd::PrimaryRetry);
+                return Ok(DpStreamEnd::PrimaryRetry { received_config });
             }
             msg = stream.message() => {
                 match msg {
