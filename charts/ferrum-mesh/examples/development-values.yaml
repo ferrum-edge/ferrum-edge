@@ -13,7 +13,11 @@
 #
 # GatewayClass is cluster-scoped (default name `ferrum`). A second independent
 # ferrum-mesh release in the same cluster must set a unique gatewayClass.name;
-# Helm will not import another release's GatewayClass.
+# Helm will not import another release's GatewayClass. A unique name does not
+# isolate releases: every Ferrum control plane programs the Gateways of every
+# ferrum.io/gateway-controller class in the namespaces it watches, so give each
+# release's control plane non-overlapping watch namespaces
+# (FERRUM_CP_NAMESPACES / FERRUM_K8S_WATCH_NAMESPACES).
 #
 # Create the referenced Secret with random values before installing:
 #   kubectl -n ferrum create secret generic ferrum-mesh-dev-credentials \
