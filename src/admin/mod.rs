@@ -822,8 +822,8 @@ impl AdminState {
     /// after a fixed-cardinality warning and counter, and the pipeline stops
     /// claiming durable audit coverage on `/health` and `/metrics`.
     async fn prepare_audit_intent(&self) -> Option<Response<Full<Bytes>>> {
+        // `prepare_request_intent` counts the refusal itself.
         let reason = audit::prepare_request_intent(self.admin_audit_enabled).await?;
-        audit::note_fail_closed_rejection();
         Some(json_response(
             StatusCode::SERVICE_UNAVAILABLE,
             &json!({
