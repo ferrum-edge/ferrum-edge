@@ -35,6 +35,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **EgressGateway mTLS listeners require a client certificate under
+  PERMISSIVE.** EgressGateway resolves PeerAuthentication PERMISSIVE with a
+  trust anchor to required client authentication, but the SPIFFE client
+  verifier was built from the raw PERMISSIVE mode and so admitted clients that
+  presented no certificate on the `:15090` listener and the stream egress
+  listeners. The verifier is now built from the topology-effective (STRICT)
+  mode, and the mesh TLS builder refuses a required-client-auth listener whose
+  verifier does not mandate a client certificate.
+  Upgrade note: a client that connected to an EgressGateway without a
+  certificate under PERMISSIVE is now refused at the TLS handshake, as
+  `docs/mesh.md` already described.
+
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
   `soap_ws_security` and the rate-limit plugins share one Redis config parser,

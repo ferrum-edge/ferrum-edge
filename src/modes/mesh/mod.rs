@@ -25944,8 +25944,16 @@ fn load_mesh_frontend_tls(
     // gateway CRLs are threaded in so inbound mesh peers get the same
     // end-entity revocation enforcement the operator-CA path already applies
     // (empty CRLs => no revocation checking, unchanged behavior).
+    //
+    // The verifier is built from the topology-EFFECTIVE mode: EgressGateway
+    // escalates PERMISSIVE to a required client certificate (see
+    // `resolve_mesh_inbound_client_auth`), and the installed verifier is what
+    // rustls enforces. Building it from the raw PERMISSIVE mode made it
+    // optional, so a cert-less client completed the egress handshake while the
+    // resolver reported `Required`.
     let admission = Arc::clone(mesh_inbound_admission);
-    let spiffe_verifier = mesh_inbound_spiffe_verifier(spiffe_bundle_slot, mtls_mode, admission);
+    let peer_mode = effective_inbound_mtls_mode_for_topology(mtls_mode, topology);
+    let spiffe_verifier = mesh_inbound_spiffe_verifier(spiffe_bundle_slot, peer_mode, admission);
 
     let client_ca_bundle_path = client_ca_bundle
         .map(|bundle| bundle.path.as_str())
@@ -46314,6 +46322,89 @@ mod tests {
         assert!(
             tls_config.alpn_protocols.contains(&b"h2".to_vec()),
             "mesh frontend TLS must advertise h2"
+        );
+    }
+
+    #[test]
+    fn egress_gateway_permissive_with_spiffe_slot_installs_a_mandatory_client_verifier() {
+        // EgressGateway escalates PERMISSIVE to a required client certificate.
+        // The SPIFFE verifier rustls enforces must carry that escalation: one
+        // built from the raw PERMISSIVE mode admits cert-less clients while the
+        // resolver reports `Required`. `load_mesh_tls_config_*` refuses that
+        // mismatch, so a successful build here proves the verifier is mandatory.
+        ensure_crypto_provider();
+        let env = EnvConfig {
+            frontend_tls_cert_path: Some("tests/certs/server.crt".to_string()),
+            frontend_tls_key_path: Some("tests/certs/server.key".to_string()),
+            frontend_tls_client_ca_bundle_path: None,
+            ..EnvConfig::default()
+        };
+        let tls_policy = TlsPolicy::from_env_config(&env).expect("tls policy");
+        let mesh_frontend_identity =
+            load_mesh_frontend_server_identity(&env, &test_svid_slot_from_env(&env))
+                .expect("mesh frontend identity");
+        let slot = populated_spiffe_slot();
+
+        assert_eq!(
+            resolve_mesh_inbound_client_auth(
+                config::MtlsMode::Permissive,
+                false,
+                true,
+                MeshTopology::EgressGateway
+            ),
+            MeshClientAuthDecision::Resolved(tls::MeshClientAuth::Required),
+            "EgressGateway PERMISSIVE with a SPIFFE trust anchor must require a client cert"
+        );
+
+        let verifier = mesh_inbound_spiffe_verifier(
+            Some(&slot),
+            effective_inbound_mtls_mode_for_topology(
+                config::MtlsMode::Permissive,
+                MeshTopology::EgressGateway,
+            ),
+            no_enforced_crls(),
+        )
+        .expect("EgressGateway PERMISSIVE with an SVID slot must yield a verifier");
+        assert!(
+            rustls::server::danger::ClientCertVerifier::client_auth_mandatory(verifier.as_ref()),
+            "the EgressGateway verifier must reject clients that present no certificate"
+        );
+
+        let tls_config = load_mesh_frontend_tls(
+            &env,
+            &tls_policy,
+            &[],
+            &no_enforced_crls(),
+            config::MtlsMode::Permissive,
+            MeshTopology::EgressGateway,
+            mesh_frontend_identity.as_deref(),
+            None,
+            Some(&slot),
+        )
+        .expect("EgressGateway PERMISSIVE with an SVID slot must build a required-mTLS config")
+        .expect("TLS config present (server TLS + required SPIFFE client auth)");
+        assert!(
+            tls_config.alpn_protocols.contains(&b"h2".to_vec()),
+            "mesh frontend TLS must advertise h2"
+        );
+
+        // The per-port builder (stream egress listeners, live reload) goes
+        // through the same path.
+        let by_port = load_mesh_frontend_tls_by_port(
+            &env,
+            &tls_policy,
+            &[],
+            &no_enforced_crls(),
+            &std::collections::BTreeMap::from([(19000u16, config::MtlsMode::Permissive)]),
+            MeshTopology::EgressGateway,
+            mesh_frontend_identity.as_deref(),
+            None,
+            Some(&slot),
+        )
+        .expect("per-port EgressGateway PERMISSIVE must build a required-mTLS config");
+        assert!(
+            matches!(by_port.get(&19000), Some(Some(_))),
+            "the egress app port must get a TLS config"
         );
     }
 
