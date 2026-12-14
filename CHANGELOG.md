@@ -175,6 +175,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plugin's own schema audit; other `body_validator` fields keep the 10-level
   limit.
 
+- **Security: a hostless and a hostname Gateway API route on one path no
+  longer stop every data plane from taking new configuration.** An HTTPRoute
+  or GRPCRoute with no hostnames (a default site) and another with a hostname
+  on the same listen path and port of one Gateway namespace were both
+  published, but the data plane refuses a snapshot holding a catch-all and a
+  specific host on one path, so every data plane on the Gateway kept its last
+  configuration while status reported both routes programmed. The controller
+  now applies the data plane's overlap rule when it resolves route conflicts,
+  per serving namespace: the older route (oldest `creationTimestamp`, then
+  namespace/name) keeps the path, and the newer one is reported
+  `Conflicted=True` on that parent and not served there; its other claims keep
+  serving. A final check over the published route proxies also withdraws a
+  route proxy that overlaps an older one or an Istio `VirtualService` proxy on
+  the same path. Such a pair was never served before (the configuration froze), but
+  operators should know that a hostless default route and a hostname route on
+  the same path and port are not both served.
+
 - **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
   `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
   named in the process-global `Alt-Svc: h3=":<port>"` header, for deployments

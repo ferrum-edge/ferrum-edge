@@ -413,10 +413,24 @@ distinguishable both in the route table and on the wire:
   serve, and each request matches only the route attached to the listener it
   arrived on.
 - Two routes that share `(hostname, listen path)` on **different** listeners
-  validate and serve independently. Overlapping host+path on the **same**
-  listener still fails closed at config validation
-  (`Overlapping host+listen_path`) with field-specific Gateway API status
-  diagnostics.
+  validate and serve independently. Routes whose hosts overlap on the same
+  listen path and port in one serving namespace (one data-plane route table)
+  are arbitrated by the controller with the data plane's own
+  `Overlapping host+listen_path` rule: the older route (oldest
+  `creationTimestamp`, then `{namespace}/{name}`) keeps the path, and the newer
+  route is reported `Conflicted=True` on that parent and not served there,
+  while its other claims keep serving. Two different specific hostnames do not
+  overlap and both serve. A hostless (catch-all) default route and a hostname
+  route on the same path and port are **not** both served, although the
+  Gateway API would serve both with hostname precedence; only the older one
+  serves that path. The claims are derived per serving namespace, so a route
+  whose parents span several namespaces is arbitrated in each of them. After
+  materialization the translator re-checks the published route proxies with the
+  same rule; a route proxy that still overlaps an older route proxy, or a proxy
+  of another source such as an Istio `VirtualService` or a GAMMA Service route
+  (which keeps serving), is withdrawn and reported `Conflicted`, so two Gateway
+  API route proxies, or a route proxy and a proxy of another source, are never
+  published as an overlapping pair.
 - A Route that loses cross-kind arbitration on one listener retains healthy
   sibling claims on other listeners. The arbitration domain is the resolved
   `GatewayApiListenerKey`, not the numeric port, so sibling listeners that

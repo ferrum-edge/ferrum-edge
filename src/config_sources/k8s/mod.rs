@@ -2464,6 +2464,11 @@ where
     // mesh-bound VirtualService binding and every Service-parent route.
     gateway_api::finalize_gamma_routes(&mut acc);
 
+    // Every HTTPRoute / GRPCRoute proxy (and every GAMMA proxy beside it) is
+    // now published: re-check the route tables with the data plane's own
+    // host-overlap rule so no overlapping pair can reach a data plane.
+    gateway_api::refuse_overlapping_route_table_proxies(&mut acc, &included_objects);
+
     // Resolve `ServiceEntry.workloadSelector` unconditionally before
     // `core::finalize` appends Service/identity-only Pod workloads into
     // `acc.mesh.workloads`. When pod discovery is enabled this selects from

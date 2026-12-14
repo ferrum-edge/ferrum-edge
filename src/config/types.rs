@@ -7050,7 +7050,13 @@ pub fn hosts_overlap(a: &[String], b: &[String]) -> bool {
     false
 }
 
-fn ambiguous_path_host_overlap(a: &[String], b: &[String]) -> bool {
+/// Whether two same-path proxies' host lists overlap in a way
+/// [`GatewayConfig::validate_unique_listen_paths`] refuses.
+///
+/// Translators that materialize several source objects into one route table
+/// must arbitrate with THIS predicate: a data plane
+/// refuses the whole snapshot on any pair it returns `true` for.
+pub(crate) fn ambiguous_path_host_overlap(a: &[String], b: &[String]) -> bool {
     // Empty = catch-all. The catch-all tier sits behind exact and wildcard
     // routes, but two same-path catch-all/specific routes are still ambiguous
     // for configuration ownership and should fail closed.
