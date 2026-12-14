@@ -233,13 +233,14 @@ use tracing::debug;
 use url::{Host, Url};
 
 use super::utils::ai_model_glob::{
-    MAX_MODEL_PATTERNS_PER_PROVIDER, is_valid_model_pattern, matches_model_glob,
+    MAX_MODEL_PATTERN_BYTES, MAX_MODEL_PATTERNS_PER_PROVIDER, is_valid_model_pattern,
+    matches_model_glob,
 };
 use super::utils::ai_translation::{
-    MAX_TOOL_ARGUMENTS_BYTES, ParsedToolCall, ToolArgumentsField, openai_max_output_tokens,
-    openai_sampling_number, parse_openai_tool_calls, parse_tool_arguments_object,
-    present_tool_calls, screen_gemini_strict_schema_document, tool_result_text, valid_tool_call_id,
-    valid_tool_name,
+    MAX_TOOL_ARGUMENTS_BYTES, MAX_TOOL_CALL_ID_BYTES, ParsedToolCall, ToolArgumentsField,
+    ToolCallIdError, openai_max_output_tokens, openai_sampling_number, parse_openai_tool_calls,
+    parse_tool_arguments_object, present_tool_calls, read_tool_call_id,
+    screen_gemini_strict_schema_document, tool_result_text, valid_tool_name,
 };
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
 use super::utils::content_encoding::{
@@ -972,13 +973,21 @@ impl AiStreamRouter {
                     "ai_stream_router: provider {name:?} requires a non-empty `model_patterns` array"
                 ));
             }
-            if model_patterns.len() > MAX_MODEL_PATTERNS_PER_PROVIDER
-                || model_patterns
-                    .iter()
-                    .any(|pattern| !is_valid_model_pattern(pattern))
+            if model_patterns.len() > MAX_MODEL_PATTERNS_PER_PROVIDER {
+                return Err(format!(
+                    "ai_stream_router: provider {name:?} `model_patterns` must contain at most {MAX_MODEL_PATTERNS_PER_PROVIDER} model globs"
+                ));
+            }
+            // Report an invalid entry by index (never by value) so the
+            // diagnostic names the rule that failed rather than the count.
+            if let Some(index) = model_patterns
+                .iter()
+                .position(|pattern| !is_valid_model_pattern(pattern))
             {
                 return Err(format!(
-                    "ai_stream_router: provider {name:?} `model_patterns` must contain at most {MAX_MODEL_PATTERNS_PER_PROVIDER} bounded model globs"
+                    "ai_stream_router: provider {name:?} `model_patterns[{index}]` is not a valid model glob: \
+                     1-{MAX_MODEL_PATTERN_BYTES} ASCII bytes of letters, digits, `.`, `_`, `:`, \
+                     `/`, `+`, `-` and the `*` wildcard, with no `..`"
                 ));
             }
 
@@ -2063,11 +2072,16 @@ fn validate_openai_tool_history(messages: &[Value]) -> Result<(), String> {
         }
 
         if role == "tool" {
-            let tool_call_id = message_object
-                .get("tool_call_id")
-                .and_then(Value::as_str)
-                .filter(|value| valid_tool_call_id(value))
-                .ok_or_else(|| format!("messages[{index}] tool message missing tool_call_id"))?;
+            let tool_call_id = read_tool_call_id(message_object.get("tool_call_id")).map_err(
+                |error| match error {
+                    ToolCallIdError::Missing => {
+                        format!("messages[{index}] tool message missing tool_call_id")
+                    }
+                    ToolCallIdError::InvalidLength => format!(
+                        "messages[{index}] tool_call_id must be 1-{MAX_TOOL_CALL_ID_BYTES} bytes"
+                    ),
+                },
+            )?;
             if !pending_tool_results.remove(tool_call_id) {
                 return Err(format!(
                     "messages[{index}] tool_call_id has no unmatched preceding assistant tool call"

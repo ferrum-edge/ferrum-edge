@@ -1834,11 +1834,9 @@ pub(crate) fn cross_protocol_classified_error_response(
     error_class: crate::retry::ErrorClass,
     backend_resolved_ip: Option<String>,
 ) -> crate::retry::BackendResponse {
-    let (status_code, body) = if error_class == crate::retry::ErrorClass::DnsLookupError {
-        (502, r#"{"error":"DNS resolution for backend failed"}"#)
-    } else {
-        crate::proxy::http_backend_failure_status_and_body(error_class)
-    };
+    // DNS failures use the documented generic 502 body like every other
+    // HTTP-family dispatch path (issue #7691).
+    let (status_code, body) = crate::proxy::http_backend_failure_status_and_body(error_class);
     crate::retry::BackendResponse {
         status_code,
         body: crate::retry::ResponseBody::buffered(body.as_bytes().to_vec()),
