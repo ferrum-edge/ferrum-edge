@@ -716,7 +716,7 @@ spec:
           image: docker.io/ferrumedge/ferrum-edge:1.1.1
           ports:
             - containerPort: 8000  # Proxy
-            - containerPort: 9000  # Admin API
+            # No admin port: admin binds 127.0.0.1 inside the pod by default.
           env:
             - name: FERRUM_MODE
               value: database
@@ -739,6 +739,15 @@ spec:
             - name: FERRUM_LOG_LEVEL
               value: info
 ```
+
+The Admin API listens on loopback inside the pod by default, so the example
+declares no admin `containerPort` and a Service could not reach one. Use
+`kubectl port-forward deploy/ferrum-edge 9000:9000` (which connects to the
+pod's loopback) for operator access and an exec probe
+(`["/app/ferrum-edge","health","-p","9000","--host","127.0.0.1"]`) for health
+checks. To reach admin from other pods, set `FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0`
+together with admin TLS, `FERRUM_ADMIN_ALLOWED_CIDRS`, or the NetworkPolicy-backed
+opt-in described in [Kubernetes Deployment: Port Layout](kubernetes_deployment.md#port-layout).
 
 For MongoDB itself, consider using the [MongoDB Community Kubernetes Operator](https://github.com/mongodb/mongodb-kubernetes-operator) to manage replica sets.
 
