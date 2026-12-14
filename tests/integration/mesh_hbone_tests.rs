@@ -1925,6 +1925,136 @@ async fn peerless_connect_refused_at_synthesis_gets_unauthenticated_peer_termina
     assert_eq!(hits, Some(0), "a refused CONNECT must dial nothing");
 }
 
+/// A proxy-scoped `mesh_authz` instance carrying one mesh-wide ALLOW policy
+/// that admits only `spiffe://cluster.local/ns/default/sa/someone-else`, so
+/// every other request on the route is an implicit deny (issue #7756).
+fn allow_someone_else_mesh_authz_config(proxy_id: &str) -> PluginConfig {
+    PluginConfig {
+        labels: Default::default(),
+        id: "mesh-authz-allow-someone-else".to_string(),
+        plugin_name: "mesh_authz".to_string(),
+        namespace: ferrum_edge::config::types::default_namespace(),
+        config: json!({
+            "mesh_policies": [{
+                "name": "allow-someone-else",
+                "namespace": "default",
+                "scope": { "kind": "mesh_wide" },
+                "rules": [{
+                    "action": "allow",
+                    "from": [{
+                        "spiffe_id_pattern": "spiffe://cluster.local/ns/default/sa/someone-else"
+                    }],
+                }],
+            }],
+        }),
+        scope: PluginScope::Proxy,
+        proxy_id: Some(proxy_id.to_string()),
+        enabled: true,
+        priority_override: None,
+        trigger: None,
+        api_spec_id: None,
+        created_at: UtcTimestamp::now(),
+        updated_at: UtcTimestamp::now(),
+    }
+}
+
+/// Send one CONNECT for `authority` and return its status and body text.
+async fn connect_status_and_body(
+    sender: &mut h2::client::SendRequest<Bytes>,
+    request: Request<()>,
+) -> (StatusCode, String) {
+    let (response_fut, _request_body) = sender.send_request(request, false).expect("send CONNECT");
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), response_fut)
+        .await
+        .expect("CONNECT response")
+        .expect("CONNECT response");
+    let status = resp.status();
+    (status, refusal_body_text(resp.into_body()).await)
+}
+
+/// Issue #7756: a peerless CONNECT on a route whose `mesh_authz` carries an
+/// ALLOW policy gets the unauthenticated-peer terminal, not the policy's
+/// implicit deny. The peerless check runs before the plugin chain, so the
+/// answer does not depend on (and does not reveal) the destination's policy.
+/// The authenticated control proves the policy is live on this route: a
+/// verified peer it does not admit is refused by `mesh_authz` itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn peerless_connect_under_an_allow_policy_gets_unauthenticated_peer_terminal() {
+    let certs = generate_hbone_mtls_certs("spiffe://cluster.local/ns/default/sa/client");
+    let (backend_addr, mut hit_rx, backend) =
+        start_counting_tcp_backend(IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
+    let build_state = || {
+        let mut proxy = create_mesh_proxy(backend_addr.port());
+        let spiffe_plugin = spiffe_identity_plugin_config(&proxy.id);
+        let authz_plugin = allow_someone_else_mesh_authz_config(&proxy.id);
+        proxy.plugins.push(PluginAssociation {
+            plugin_config_id: spiffe_plugin.id.clone(),
+        });
+        proxy.plugins.push(PluginAssociation {
+            plugin_config_id: authz_plugin.id.clone(),
+        });
+        create_mesh_proxy_state_with_config(proxy, vec![], vec![spiffe_plugin, authz_plugin])
+    };
+    let connect = || {
+        Request::builder()
+            .method(Method::CONNECT)
+            .uri("orders.default.svc.cluster.local:8080")
+            .body(())
+            .expect("byte-stream CONNECT")
+    };
+
+    // Control: an authenticated peer the policy does not admit.
+    let (mtls_addr, mtls_shutdown) =
+        start_egress_udp_gateway(build_state(), hbone_server_config(&certs)).await;
+    let (mut mtls_sender, mtls_conn) =
+        connect_hbone_h2_mtls(mtls_addr, hbone_client_config(&certs)).await;
+    let (authed_status, authed_text) = connect_status_and_body(&mut mtls_sender, connect()).await;
+
+    // Peerless: a plaintext listener, so no client certificate at all.
+    let (plain_addr, plain_shutdown) = start_plaintext_inbound_gateway(build_state()).await;
+    let stream = tokio::net::TcpStream::connect(plain_addr)
+        .await
+        .expect("connect gateway");
+    let _ = stream.set_nodelay(true);
+    let (mut plain_sender, conn) = h2::client::handshake(stream).await.expect("h2 handshake");
+    let plain_conn = tokio::spawn(conn);
+    let (status, text) = connect_status_and_body(&mut plain_sender, connect()).await;
+    let (udp_status, udp_text) = connect_status_and_body(
+        &mut plain_sender,
+        udp_connect_request("orders.default.svc.cluster.local:8080"),
+    )
+    .await;
+    let hits = observe_backend_hits(&mut hit_rx, std::time::Duration::from_millis(500)).await;
+
+    mtls_shutdown.send(true).expect("shutdown mTLS gateway");
+    plain_shutdown
+        .send(true)
+        .expect("shutdown plaintext gateway");
+    backend.abort();
+    mtls_conn.abort();
+    plain_conn.abort();
+
+    assert_eq!(authed_status, StatusCode::FORBIDDEN, "body={authed_text}");
+    assert!(
+        authed_text.contains("Mesh authorization denied"),
+        "the ALLOW policy must be live on this route for the test to mean anything. \
+         body={authed_text}"
+    );
+    assert_eq!(status, StatusCode::FORBIDDEN, "body={text}");
+    assert!(
+        text.contains("HBONE tunnel requires an authenticated mesh peer"),
+        "a peerless CONNECT must get the unauthenticated-peer terminal whatever the \
+         policy, never the policy's implicit deny. body={text}"
+    );
+    assert_eq!(udp_status, StatusCode::FORBIDDEN, "body={udp_text}");
+    assert!(
+        udp_text.contains("HBONE UDP tunnel requires an authenticated mesh peer"),
+        "a peerless datagram CONNECT must get its unauthenticated-peer terminal. \
+         body={udp_text}"
+    );
+    assert_eq!(hits, Some(0), "a refused CONNECT must dial nothing");
+}
+
 /// Issue #5763: before its first mesh slice is applied a terminator cannot
 /// decide destination ownership at all. That is a readiness condition,
 /// answered `503` with the `hbone_relay_not_ready` body rather than the `403`
