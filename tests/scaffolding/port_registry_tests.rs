@@ -299,8 +299,12 @@ fn foreign_read_only_owner_tables_are_reclaimed_or_honoured() {
         }
         owner
     };
-    write_foreign("dead-foreign", "[41000]");
-    let live_owner = write_foreign("live-foreign", "[41001]");
+    let dead_name = uuid::Uuid::new_v4().to_string();
+    write_foreign(&dead_name, "[41000]");
+    let live_owner = write_foreign(&uuid::Uuid::new_v4().to_string(), "[41001]");
+    // Not a registry table: never counted, never deleted.
+    let unrelated = directory.path().join("service.ports");
+    std::fs::write(&unrelated, "[41002]").unwrap();
     let live_lock = File::open(&live_owner).unwrap();
     live_lock.try_lock().unwrap();
 
@@ -313,11 +317,15 @@ fn foreign_read_only_owner_tables_are_reclaimed_or_honoured() {
     let second = lease(&registry).unwrap();
     assert_eq!(
         second.port, 41_002,
-        "the live foreign owner's port stays leased"
+        "the live foreign owner's port stays leased, and an unrelated *.ports file is not a lease"
     );
     assert!(
-        !directory.path().join("dead-foreign.ports").exists(),
+        !directory.path().join(format!("{dead_name}.ports")).exists(),
         "the dead foreign table is removed when the directory allows it"
+    );
+    assert!(
+        unrelated.exists(),
+        "a non-registry *.ports file in the registry directory is left alone"
     );
     drop(live_lock);
 }

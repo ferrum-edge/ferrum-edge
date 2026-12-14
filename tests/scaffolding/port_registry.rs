@@ -57,14 +57,37 @@ fn open_lock(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Advisory locks need only a readable descriptor, so a lock file another user
-/// created (for example a live test run as root in a private network namespace
-/// against the same target directory) is opened read-only rather than refused.
+/// Advisory locks on a local filesystem need only a readable descriptor, so a
+/// lock file another user created (for example a live test run as root in a
+/// private network namespace against the same target directory) falls back to
+/// a read-only open rather than being refused. Read-write is still tried first:
+/// on NFS an exclusive `flock` is emulated with a write lock and needs a
+/// writable descriptor.
 fn open_existing_lock(path: &Path) -> io::Result<File> {
     match open_lock(path) {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => File::open(path),
         result => result,
     }
+}
+
+/// [`open_existing_lock`] for another owner's lock, without `create`: a missing
+/// owner lock means its table has no live owner and must not be recreated.
+fn open_owner_lock(path: &Path) -> io::Result<File> {
+    match OpenOptions::new().read(true).write(true).open(path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => File::open(path),
+        result => result,
+    }
+}
+
+/// Only `<uuid>.ports` files are registry tables, so a registry pointed at a
+/// shared directory never counts or deletes an unrelated `*.ports` file.
+fn is_registry_table(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "ports")
+        && path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| uuid::Uuid::parse_str(stem).is_ok())
 }
 
 fn allocation_lock(root: &Path) -> io::Result<File> {
@@ -144,8 +167,8 @@ impl PortRegistry {
     // Called only under allocation.lock. Never infer liveness from a PID, which
     // can be reused, or unlink the permanent allocation lock (inode split race).
     //
-    // Another owner's lock file is opened read-only: it may belong to a different
-    // user (issue #7642: a root-run live test in a private network namespace
+    // Another owner's lock file falls back to a read-only open: it may belong to
+    // a different user (issue #7642: a root-run live test in a private network namespace
     // leaves root-owned 0644 tables in a shared target directory). A dead owner's
     // ports are never occupied, so when its files cannot be unlinked they are
     // skipped rather than failing every later allocation.
@@ -157,15 +180,12 @@ impl PortRegistry {
             let path = entry
                 .map_err(|error| registry_error("list", &self.root, error))?
                 .path();
-            if path
-                .extension()
-                .is_none_or(|extension| extension != "ports")
-            {
+            if !is_registry_table(&path) {
                 continue;
             }
             if path != self.owner {
                 let owner_path = path.with_extension("owner");
-                let owner = match File::open(&owner_path) {
+                let owner = match open_owner_lock(&owner_path) {
                     Ok(owner) => owner,
                     // An owner lock is created before its table and removed
                     // after it, so a table without one has no live owner.
