@@ -151,7 +151,7 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\", status_code=~\"5..\"}[5m])) / clamp_min(sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\"}[5m])), 1)",
+          "expr": "sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\", status_code=~\"5..\"}[5m])) / (sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\"}[5m])) > 0)",
           "legendFormat": "5xx ratio",
           "refId": "A"
         }
@@ -206,7 +206,7 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\", status_code=~\"4..\"}[5m])) / clamp_min(sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\"}[5m])), 1)",
+          "expr": "sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\", status_code=~\"4..\"}[5m])) / (sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\"}[5m])) > 0)",
           "legendFormat": "4xx ratio",
           "refId": "A"
         }
@@ -638,7 +638,7 @@
       },
       "targets": [
         {
-          "expr": "max by (upstream_id, upstream_namespace) ((ferrum_upstream_targets{namespace=~\"$namespace\"} > 0) and (ferrum_upstream_unhealthy_targets{namespace=~\"$namespace\"} / ferrum_upstream_targets{namespace=~\"$namespace\"}))",
+          "expr": "max by (upstream_id, upstream_namespace) (ferrum_upstream_unhealthy_targets{namespace=~\"$namespace\"} / (ferrum_upstream_targets{namespace=~\"$namespace\"} > 0))",
           "legendFormat": "{{upstream_id}}/{{upstream_namespace}}",
           "refId": "A"
         }

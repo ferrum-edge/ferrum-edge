@@ -107,7 +107,7 @@
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
       "targets": [
         {
-          "expr": "sum by (destination_workload) (rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", response_code!~\"2..\"}[5m])) / clamp_min(sum by (destination_workload) (rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\"}[5m])), 1)",
+          "expr": "sum by (destination_workload) (rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", response_code!~\"2..\"}[5m])) / (sum by (destination_workload) (rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\"}[5m])) > 0)",
           "legendFormat": "{{destination_workload}}",
           "refId": "A"
         }
@@ -196,7 +196,7 @@
       "gridPos": {"h": 6, "w": 6, "x": 12, "y": 16},
       "targets": [
         {
-          "expr": "sum(rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", connection_security_policy=\"mutual_tls\"}[5m])) / clamp_min(sum(rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\"}[5m])), 1)",
+          "expr": "sum(rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", connection_security_policy=\"mutual_tls\"}[5m])) / (sum(rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\"}[5m])) > 0)",
           "legendFormat": "mTLS coverage",
           "refId": "A"
         }

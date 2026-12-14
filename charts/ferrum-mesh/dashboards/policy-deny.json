@@ -92,7 +92,7 @@
       "gridPos": {"h": 8, "w": 6, "x": 12, "y": 0},
       "targets": [
         {
-          "expr": "sum(rate(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m])) / clamp_min(sum(rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m])), 1)",
+          "expr": "sum(rate(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m])) / (sum(rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m])) > 0)",
           "legendFormat": "deny ratio",
           "refId": "A"
         }
