@@ -1025,11 +1025,7 @@ fn documented_plugin_log_fields_are_reviewed_builtin_names() {
         REJECTION_INSTANCE_METADATA_KEY,
         REJECTION_LIMIT_METADATA_KEY,
         REJECTION_OBSERVED_METADATA_KEY,
-        // request_mirror summary keys (`mirror_error` was already reviewed).
-        "mirror_plugin_id",
         "mirror_error",
-        "response_size_bytes",
-        "mirror_response_advertised_size_bytes",
     ] {
         assert!(
             !metadata_value_is_redacted_with(key, &[], &[]),
@@ -1042,15 +1038,36 @@ fn documented_plugin_log_fields_are_reviewed_builtin_names() {
         );
     }
 
-    // The request_mirror summary names are logged but not reserved: a
-    // `workload_metrics` custom tag named like one stays valid.
+    // The request_mirror summary names are reviewed only on the mirror's own
+    // summary, which request_mirror rebuilds from gateway-derived values. On
+    // any other record the same name may hold an operator-chosen value (a
+    // `workload_metrics` custom tag), which keeps needing the allowlist, and
+    // the name stays usable in operator config.
     use ferrum_edge::plugins::utils::metadata_redaction::{
-        BUILTIN_LOG_ONLY_SAFE_METADATA_KEYS, is_gateway_published_metadata_name,
+        MIRROR_SUMMARY_SAFE_METADATA_KEYS, is_gateway_published_metadata_name,
+        metadata_value_is_redacted_for_summary_with,
     };
-    for pair in BUILTIN_LOG_ONLY_SAFE_METADATA_KEYS.windows(2) {
+    for pair in MIRROR_SUMMARY_SAFE_METADATA_KEYS.windows(2) {
         assert!(pair[0] < pair[1], "{pair:?} must be sorted and unique");
     }
-    for key in BUILTIN_LOG_ONLY_SAFE_METADATA_KEYS {
+    for key in MIRROR_SUMMARY_SAFE_METADATA_KEYS {
+        assert!(
+            !metadata_value_is_redacted_for_summary_with(key, true, &[], &[]),
+            "{key}"
+        );
+        assert!(
+            metadata_value_is_redacted_for_summary_with(key, true, &[], &[key.to_string()]),
+            "{key} must stay redactable on a mirror summary"
+        );
+        assert!(
+            metadata_value_is_redacted_for_summary_with(key, false, &[], &[]),
+            "{key}"
+        );
+        assert!(metadata_value_is_redacted_with(key, &[], &[]), "{key}");
+        assert!(
+            !metadata_value_is_redacted_for_summary_with(key, false, &[key.to_string()], &[]),
+            "{key} must be admitted on other records by an allowlist entry"
+        );
         assert!(!is_gateway_published_metadata_name(key), "{key}");
         assert!(
             ferrum_edge::plugins::mesh::workload_metrics::WorkloadMetrics::new(
@@ -1058,6 +1075,40 @@ fn documented_plugin_log_fields_are_reviewed_builtin_names() {
             )
             .is_ok(),
             "a workload_metrics custom tag named {key} must stay valid"
+        );
+    }
+
+    // End to end through the native serializer and a flattening schema.
+    let metadata: HashMap<String, String> = MIRROR_SUMMARY_SAFE_METADATA_KEYS
+        .iter()
+        .map(|key| (key.to_string(), "operator-value-7654".to_string()))
+        .collect();
+    let primary = summary_with(metadata.clone());
+    let mut mirror = summary_with(metadata);
+    mirror.mirror = true;
+    let flatten = json!({
+        "summary_type": "http",
+        "metadata": { "mode": "flatten", "prefix": "meta_" }
+    });
+    for key in MIRROR_SUMMARY_SAFE_METADATA_KEYS {
+        assert_eq!(
+            serialize_native(&primary)["metadata"][key],
+            REDACTED_PLACEHOLDER,
+            "{key} on a primary summary"
+        );
+        assert_eq!(
+            serialize_native(&mirror)["metadata"][key],
+            "operator-value-7654",
+            "{key} on a mirror summary"
+        );
+        let flat_key = format!("meta_{key}");
+        assert_eq!(
+            serialize_schema(&primary, flatten.clone())[&flat_key],
+            REDACTED_PLACEHOLDER
+        );
+        assert_eq!(
+            serialize_schema(&mirror, flatten.clone())[&flat_key],
+            "operator-value-7654"
         );
     }
 

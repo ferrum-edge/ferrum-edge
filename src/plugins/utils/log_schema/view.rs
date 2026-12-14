@@ -16,7 +16,8 @@ use super::{
     SummarySchema, TimestampFormat,
 };
 use crate::plugins::utils::metadata_redaction::{
-    REDACTED_PLACEHOLDER, is_internal_only_metadata_key, metadata_value_is_redacted,
+    REDACTED_PLACEHOLDER, RedactedSummaryMetadata, is_internal_only_metadata_key,
+    metadata_value_is_redacted_for_summary,
 };
 use crate::plugins::{StreamTransactionSummary, TransactionSummary};
 
@@ -119,6 +120,12 @@ pub trait SchemaSerializable {
     /// a metadata map keep the default `None`.
     fn metadata_value(&self, _key: &str) -> Option<&str> {
         None
+    }
+
+    /// `true` for a `request_mirror` shadow summary, whose own
+    /// `MIRROR_SUMMARY_SAFE_METADATA_KEYS` values are reviewed for logging.
+    fn is_mirror_summary(&self) -> bool {
+        false
     }
 
     /// Emit metadata according to `policy`. Sensitive keys must be
@@ -373,11 +380,13 @@ fn flatten_overwrite_value<'v, T: SchemaSerializable>(
         return None;
     }
     let value = summary.metadata_value(key)?;
-    Some(if metadata_value_is_redacted(key) {
-        REDACTED_PLACEHOLDER
-    } else {
-        value
-    })
+    Some(
+        if metadata_value_is_redacted_for_summary(key, summary.is_mirror_summary()) {
+            REDACTED_PLACEHOLDER
+        } else {
+            value
+        },
+    )
 }
 
 /// The flattened output key; borrows `key` when there is no prefix, so an
@@ -417,6 +426,10 @@ impl SchemaSerializable for TransactionSummary {
 
     fn metadata_value(&self, key: &str) -> Option<&str> {
         self.metadata.get(key).map(String::as_str)
+    }
+
+    fn is_mirror_summary(&self) -> bool {
+        self.mirror
     }
 
     fn serialize_native<S>(
@@ -554,7 +567,13 @@ impl SchemaSerializable for TransactionSummary {
             // `skip_serializing_if = "HashMap::is_empty"` and so guards
             // empty maps explicitly. Keep both branches aligned with
             // their native struct attributes.
-            "metadata" => map.serialize_entry(out_key, &MetadataNested(&self.metadata)),
+            "metadata" => map.serialize_entry(
+                out_key,
+                &RedactedSummaryMetadata {
+                    metadata: &self.metadata,
+                    mirror: self.mirror,
+                },
+            ),
             // Unknown / stream-only sources are silently skipped — compile()
             // already validated names against the registry for the schema's
             // summary_type. SummaryType::Both schemas legitimately include
@@ -609,7 +628,7 @@ impl SchemaSerializable for TransactionSummary {
     where
         S: SerializeMap,
     {
-        serialize_schema_metadata(&self.metadata, policy, emitted, map)
+        serialize_summary_schema_metadata(&self.metadata, self.mirror, policy, emitted, map)
     }
 }
 
@@ -779,6 +798,7 @@ impl<MS: std::hash::BuildHasher> Serialize for MetadataNested<'_, MS> {
 
 fn flatten_metadata<MS: std::hash::BuildHasher, S>(
     metadata: &std::collections::HashMap<String, String, MS>,
+    mirror_summary: bool,
     prefix: Option<&str>,
     emitted: &EmittedKeys<'_>,
     map: &mut S,
@@ -801,7 +821,7 @@ where
         if emitted.contains(&out_key) {
             continue;
         }
-        if metadata_value_is_redacted(key) {
+        if metadata_value_is_redacted_for_summary(key, mirror_summary) {
             map.serialize_entry(&out_key, REDACTED_PLACEHOLDER)?;
         } else {
             map.serialize_entry(&out_key, value)?;
@@ -824,12 +844,27 @@ pub(crate) fn serialize_schema_metadata<MS: std::hash::BuildHasher, S>(
 where
     S: SerializeMap,
 {
+    serialize_summary_schema_metadata(metadata, false, policy, emitted, map)
+}
+
+/// [`serialize_schema_metadata`] for a transaction summary that may be a
+/// `request_mirror` shadow summary (`mirror_summary`).
+fn serialize_summary_schema_metadata<MS: std::hash::BuildHasher, S>(
+    metadata: &std::collections::HashMap<String, String, MS>,
+    mirror_summary: bool,
+    policy: &MetadataPolicy,
+    emitted: &EmittedKeys<'_>,
+    map: &mut S,
+) -> Result<(), S::Error>
+where
+    S: SerializeMap,
+{
     match policy {
         MetadataPolicy::Nested | MetadataPolicy::Omit => Ok(()),
         MetadataPolicy::Flatten {
             prefix,
             on_collision: _,
-        } => flatten_metadata(metadata, prefix.as_deref(), emitted, map),
+        } => flatten_metadata(metadata, mirror_summary, prefix.as_deref(), emitted, map),
     }
 }
 

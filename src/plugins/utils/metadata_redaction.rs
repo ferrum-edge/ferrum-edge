@@ -715,14 +715,15 @@ pub fn parse_safe_metadata_keys(resolved: Option<String>) -> ParsedSafeMetadataK
     parsed
 }
 
-/// Value-free names reviewed for logging that are NOT reserved against
-/// operator-chosen metadata names. `request_mirror` writes them only into its
-/// own shadow transaction summaries (`mirror: true`), never into the primary
-/// request's metadata other plugins read, and before they were reviewed an
-/// operator config (for example a `workload_metrics` custom tag) could already
-/// use these names, so [`is_gateway_published_metadata_name`] keeps accepting
-/// them (issue #7654). Sorted for binary search.
-pub const BUILTIN_LOG_ONLY_SAFE_METADATA_KEYS: &[&str] = &[
+/// Value-free names `request_mirror` writes into its own shadow transaction
+/// summaries (`mirror: true`) after clearing the copies inherited from the
+/// primary request. They are reviewed for logging ONLY on mirror summaries:
+/// on any other record the same name can carry an operator-chosen value (for
+/// example a `workload_metrics` custom tag, which predates this review), so
+/// there it still needs `FERRUM_LOG_SAFE_METADATA_KEYS`, and
+/// [`is_gateway_published_metadata_name`] keeps accepting these names for
+/// operator config (issue #7654). Sorted for binary search.
+pub const MIRROR_SUMMARY_SAFE_METADATA_KEYS: &[&str] = &[
     "mirror_plugin_id",
     "mirror_response_advertised_size_bytes",
     "response_size_bytes",
@@ -733,9 +734,6 @@ pub const BUILTIN_LOG_ONLY_SAFE_METADATA_KEYS: &[&str] = &[
 pub fn is_builtin_safe_metadata_name(key: &str) -> bool {
     !is_payload_metadata_key(key)
         && (BUILTIN_SAFE_METADATA_KEYS.binary_search(&key).is_ok()
-            || BUILTIN_LOG_ONLY_SAFE_METADATA_KEYS
-                .binary_search(&key)
-                .is_ok()
             || is_builtin_metadata_key_family(key))
 }
 
@@ -811,6 +809,39 @@ pub fn metadata_value_is_redacted(key: &str) -> bool {
         || is_sensitive_metadata_key(key)
         || !(is_builtin_safe_metadata_name(key)
             || matches_safe_metadata_entries(key, operator_safe_metadata_keys()))
+}
+
+/// [`metadata_value_is_redacted_with`] for a transaction summary: on a
+/// `request_mirror` shadow summary (`mirror_summary`) the
+/// [`MIRROR_SUMMARY_SAFE_METADATA_KEYS`] are reviewed built-in names too. The
+/// deny layer still applies.
+pub fn metadata_value_is_redacted_for_summary_with(
+    key: &str,
+    mirror_summary: bool,
+    safe_entries: &[String],
+    redact_extras: &[String],
+) -> bool {
+    if mirror_summary
+        && MIRROR_SUMMARY_SAFE_METADATA_KEYS
+            .binary_search(&key)
+            .is_ok()
+    {
+        return is_sensitive_metadata_key_with_extras(key, redact_extras);
+    }
+    metadata_value_is_redacted_with(key, safe_entries, redact_extras)
+}
+
+/// [`metadata_value_is_redacted`] for a transaction summary; see
+/// [`metadata_value_is_redacted_for_summary_with`].
+pub fn metadata_value_is_redacted_for_summary(key: &str, mirror_summary: bool) -> bool {
+    if mirror_summary
+        && MIRROR_SUMMARY_SAFE_METADATA_KEYS
+            .binary_search(&key)
+            .is_ok()
+    {
+        return is_sensitive_metadata_key(key);
+    }
+    metadata_value_is_redacted(key)
 }
 
 /// Operator-supplied extras parsed once from `FERRUM_LOG_REDACT_METADATA_KEYS`.
@@ -1807,7 +1838,28 @@ impl<MS: std::hash::BuildHasher> Serialize for RedactedMetadata<'_, MS> {
     where
         S: Serializer,
     {
-        let metadata = self.0;
+        RedactedSummaryMetadata {
+            metadata: self.0,
+            mirror: false,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// [`RedactedMetadata`] for a transaction summary's own metadata map, which on
+/// a `request_mirror` shadow summary (`mirror`) also admits the
+/// [`MIRROR_SUMMARY_SAFE_METADATA_KEYS`].
+pub struct RedactedSummaryMetadata<'a, MS = std::collections::hash_map::RandomState> {
+    pub metadata: &'a HashMap<String, String, MS>,
+    pub mirror: bool,
+}
+
+impl<MS: std::hash::BuildHasher> Serialize for RedactedSummaryMetadata<'_, MS> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let metadata = self.metadata;
         let emit_count = metadata
             .keys()
             .filter(|key| !is_internal_only_metadata_key(key))
@@ -1817,7 +1869,7 @@ impl<MS: std::hash::BuildHasher> Serialize for RedactedMetadata<'_, MS> {
             if is_internal_only_metadata_key(key) {
                 continue;
             }
-            if metadata_value_is_redacted(key) {
+            if metadata_value_is_redacted_for_summary(key, self.mirror) {
                 map.serialize_entry(key, REDACTED_PLACEHOLDER)?;
             } else {
                 map.serialize_entry(key, value)?;

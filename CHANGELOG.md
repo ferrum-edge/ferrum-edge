@@ -72,7 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.limit_bytes` / `.observed_bytes`, `mirror_plugin_id`,
   `response_size_bytes`, `mirror_response_advertised_size_bytes`) are now
   reviewed built-in metadata names, so log sinks emit them instead of
-  `[REDACTED]`. `ai_token_metrics` with a non-default `metadata_prefix` is
+  `[REDACTED]`; the three `request_mirror` names only on the mirror's own
+  summary. `ai_token_metrics` with a non-default `metadata_prefix` is
   documented to need `FERRUM_LOG_SAFE_METADATA_KEYS`.
 
 - **Helm audit-spool overlay no longer crash-loops on a root-owned claim
