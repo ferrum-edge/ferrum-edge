@@ -5899,15 +5899,23 @@ impl GatewayConfig {
     /// If two consumers share the same credential, the ConsumerIndex silently
     /// overwrites one, causing the wrong consumer to be authenticated.
     pub fn validate_unique_consumer_credentials(&self) -> Result<(), Vec<String>> {
-        let mut seen_keyauth: HashMap<&str, &str> = HashMap::new();
+        // keyauth key -> (index of the owning consumer, its id). The index, not
+        // the id, decides "same consumer": ids are only unique per namespace.
+        let mut seen_keyauth: HashMap<&str, (usize, &str)> = HashMap::new();
         let mut seen_basicauth: HashMap<&str, &str> = HashMap::new();
         let mut duplicates = Vec::new();
 
-        for consumer in &self.consumers {
-            // Check all keyauth entries.
+        for (consumer_index, consumer) in self.consumers.iter().enumerate() {
+            // Check all keyauth entries. A key repeated inside one consumer's
+            // own array is harmless (both copies authenticate the same
+            // consumer), and the Admin API stores it, so it is not a conflict:
+            // refusing it here would make that namespace's own `GET /backup`
+            // unrestorable (issue #7688). The same rule as hmac_auth / jwt.
             for entry in consumer.credential_entries("keyauth") {
                 if let Some(key) = entry.get("key").and_then(|s| s.as_str())
-                    && let Some(existing_id) = seen_keyauth.insert(key, &consumer.id)
+                    && let Some((existing_index, existing_id)) =
+                        seen_keyauth.insert(key, (consumer_index, consumer.id.as_str()))
+                    && existing_index != consumer_index
                 {
                     // Do NOT include the API key value in the error message for security
                     duplicates.push(format!(
