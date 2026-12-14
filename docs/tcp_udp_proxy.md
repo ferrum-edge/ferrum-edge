@@ -719,10 +719,12 @@ summaries on the two paths:
 - **A short half-close cap next to long timeouts.** The userspace relay picks
   its watchdog tick from the half-close cap as well as the idle and backend
   timeouts; the kTLS relay picks it from the idle and backend timeouts only.
-  With a cap under 30 s and all other active bounds at 30 s or more, the kTLS
-  path checks the cap every 5 s instead of every second, so a half-closed
-  connection can outlive the cap by a few seconds there and finish normally
-  where the userspace relay would have timed it out.
+  During a kTLS half-close drain, if the idle timeout or the remaining
+  direction's backend timeout is active, the cap is checked on that tick (every
+  5 s when those bounds are all 30 s or more); only when neither is active is
+  the cap timed directly. So with a cap under 30 s next to 30 s-or-longer
+  timeouts, a half-closed kTLS connection can outlive the cap by a few seconds
+  and finish normally where the userspace relay would have timed it out.
 
 One deliberate difference remains inside `backend_write_timeout_ms`, and it is
 about *when the watermark disarms*, not about the timer's meaning or its
