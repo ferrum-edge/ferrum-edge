@@ -9282,9 +9282,10 @@ impl Proxy {
         for host in &self.hosts {
             if host.len() > MAX_HOST_LENGTH {
                 errors.push(format!(
-                    "host entry {:?} (truncated) must not exceed {} characters",
+                    "host entry {:?} (truncated) must not exceed {} bytes (UTF-8) (got {} bytes)",
                     host.chars().take(40).collect::<String>(),
-                    MAX_HOST_LENGTH
+                    MAX_HOST_LENGTH,
+                    host.len()
                 ));
             }
         }

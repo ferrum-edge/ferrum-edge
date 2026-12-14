@@ -792,6 +792,20 @@ fn test_consumer_username_limit_is_reported_in_utf8_bytes() {
     // Exactly at the byte bound is accepted, whatever the character count.
     let at_bound = "\u{e9}".repeat(MAX_USERNAME_LENGTH / 2);
     assert!(make_consumer("test", &at_bound).validate_fields().is_ok());
+
+    // Proxy host entries: 90 x `€` is 90 characters but 270 UTF-8 bytes.
+    let mut proxy = make_proxy("test", "/api");
+    proxy.hosts = vec!["\u{20ac}".repeat(90)];
+    let errs = proxy.validate_fields().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.starts_with("host entry") && e.ends_with("bytes (UTF-8) (got 270 bytes)")),
+        "unexpected diagnostics: {errs:?}"
+    );
+    assert!(
+        !errs.iter().any(|e| e.contains("characters")),
+        "a byte bound must not be reported as characters: {errs:?}"
+    );
 }
 
 #[test]
