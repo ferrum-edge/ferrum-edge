@@ -59,12 +59,20 @@ GATEWAY_BIN="$REPO_ROOT/target/release/ferrum-edge"
 BACKEND_BIN="$SCRIPT_DIR/target/release/payload_backend"
 BENCH_BIN="$SCRIPT_DIR/target/release/payload_bench"
 CONFIGS_DIR="$SCRIPT_DIR/configs"
+# Report arithmetic (latency units, overhead, winner). Python 3 is already
+# required; `bc` is not (#7615).
+REPORT_PY="$SCRIPT_DIR/payload_report.py"
 ENVOY_CONFIGS_DIR="$SCRIPT_DIR/configs/envoy"
 
 # PIDs to clean up
 BACKEND_PID=""
 GATEWAY_PID=""
 ENVOY_PID=""
+
+# Selected measurements that produced no samples (no report, or zero completed
+# requests). Their rows and JSON are still written; the run then exits 1 so an
+# automated caller cannot mistake a missing measurement for success (#7617).
+MISSING_MEASUREMENTS=()
 
 # ── Parse args ────────────────────────────────────────────────────────────────
 
@@ -340,7 +348,14 @@ start_gateway() {
     local config="$1"
     echo "[server] Starting gateway with config: $config"
 
+    # The HTTP/3 listener is off by default; the HTTP/3 config is the only one
+    # that needs it. Set it explicitly either way so an inherited
+    # FERRUM_ENABLE_HTTP3 cannot change what a row measures (#7617).
+    local enable_http3=false
+    [ "$config" = "http3_perf.yaml" ] && enable_http3=true
+
     FERRUM_MODE=file \
+    FERRUM_ENABLE_HTTP3="$enable_http3" \
     FERRUM_FILE_CONFIG_PATH="$CONFIGS_DIR/$config" \
     FERRUM_LOG_LEVEL=error \
     FERRUM_PROXY_HTTP_PORT=8000 \
@@ -384,7 +399,27 @@ start_gateway() {
         ../../../target/release/ferrum-edge run > /dev/null 2>&1 &
     GATEWAY_PID=$!
     wait_for_health "http://127.0.0.1:9000/health" "Gateway"
+    if [ "$enable_http3" = true ]; then
+        wait_for_udp_listener "$GATEWAY_PID" 8443 "Gateway HTTP/3 (QUIC)"
+    fi
     echo "[server] Gateway ready (PID: $GATEWAY_PID)"
+}
+
+# Readiness over the measured transport: the admin /health check is TCP, so
+# also require that this gateway process holds the QUIC UDP socket.
+wait_for_udp_listener() {
+    local pid="$1"
+    local port="$2"
+    local name="$3"
+    local retry
+    for retry in $(seq 1 20); do
+        if lsof -nP -a -p "$pid" -iUDP:"$port" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    echo "[ERROR] $name is not listening on UDP port $port (PID $pid)"
+    return 1
 }
 
 stop_gateway() {
@@ -424,6 +459,21 @@ run_bench() {
     fi
 }
 
+# Whether a bench report holds any completed request (prints true/false). The
+# no-report placeholder has no total_requests and counts as no samples.
+bench_has_samples() {
+    echo "$1" | python3 -c "import sys,json; print(str(json.load(sys.stdin).get('total_requests', 0) > 0).lower())" 2>/dev/null || echo "false"
+}
+
+# Record a selected measurement that produced no samples.
+note_missing_samples() {
+    local label="$1"
+    local result="$2"
+    if [ "$(bench_has_samples "$result")" != true ]; then
+        MISSING_MEASUREMENTS+=("$label")
+    fi
+}
+
 # Whether a bench report is a valid measurement (prints true/false).
 bench_valid() {
     echo "$1" | python3 -c "import sys,json; print(str(json.load(sys.stdin).get('valid', False)).lower())" 2>/dev/null || echo "false"
@@ -435,15 +485,21 @@ format_rps() {
     printf "%'.0f" "$1" 2>/dev/null || echo "$1"
 }
 
+# These fail (non-zero, message on stderr) on a malformed value instead of
+# printing a plausible zero. Assign their output to a variable before use so
+# `set -e` stops the run.
 format_latency_us() {
-    local us="$1"
-    if [ "$us" -ge 1000000 ] 2>/dev/null; then
-        printf "%.2fs" "$(echo "$us / 1000000" | bc -l)"
-    elif [ "$us" -ge 1000 ] 2>/dev/null; then
-        printf "%.2fms" "$(echo "$us / 1000" | bc -l)"
-    else
-        printf "%sus" "$us"
-    fi
+    python3 "$REPORT_PY" latency "$1"
+}
+
+# Prints the gateway's throughput loss vs the direct baseline, or N/A.
+direct_overhead() {
+    python3 "$REPORT_PY" overhead "$1" "$2"
+}
+
+# Prints WINNER|OVERHEAD for two valid runs; TIE only for equal RPS.
+compare_rps() {
+    python3 "$REPORT_PY" compare "$1" "$2"
 }
 
 format_throughput() {
@@ -552,6 +608,7 @@ run_standard_test() {
         for size in "${sizes[@]}"; do
             local gw_result
             gw_result=$(run_bench "$ct_spec" "$size" "$gw_target" "$extra_flags")
+            note_missing_samples "$ct_spec $size gateway" "$gw_result"
 
             local gw_rps gw_p50 gw_p99 gw_throughput gw_errors
             gw_rps=$(extract_json_field "$gw_result" "rps")
@@ -566,11 +623,9 @@ run_standard_test() {
             if [ "$SKIP_DIRECT" != true ]; then
                 local direct_result
                 direct_result=$(run_bench "$ct_spec" "$size" "$direct_target" "$extra_flags")
+                note_missing_samples "$ct_spec $size direct" "$direct_result"
                 direct_rps=$(extract_json_field "$direct_result" "rps")
-
-                if [ "$(echo "$direct_rps > 0" | bc -l 2>/dev/null || echo 0)" = "1" ]; then
-                    overhead=$(printf "%.1f%%" "$(echo "((($direct_rps - $gw_rps) / $direct_rps) * 100)" | bc -l 2>/dev/null || echo 0)")
-                fi
+                overhead=$(direct_overhead "$direct_rps" "$gw_rps")
                 direct_rps=$(format_rps "$direct_rps")
             fi
 
@@ -578,15 +633,24 @@ run_standard_test() {
                 local result_name="${ct}"
                 [ -n "$proto_override" ] && result_name="${ct}_${proto_override}"
                 echo "$gw_result" > "$RESULTS_DIR/${result_name}_${size}_gateway.json"
+                # Keep the baseline leg's report too, so a direct leg that fails
+                # the run still has its invalid_reasons on disk (#7617).
+                if [ "$SKIP_DIRECT" != true ]; then
+                    echo "$direct_result" > "$RESULTS_DIR/${result_name}_${size}_direct.json"
+                fi
             fi
+
+            local gw_p50_fmt gw_p99_fmt
+            gw_p50_fmt=$(format_latency_us "$gw_p50")
+            gw_p99_fmt=$(format_latency_us "$gw_p99")
 
             print_table_row \
                 "$size" \
                 "$(format_rps "$gw_rps")" \
                 "$direct_rps" \
                 "$overhead" \
-                "$(format_latency_us "${gw_p50%.*}")" \
-                "$(format_latency_us "${gw_p99%.*}")" \
+                "$gw_p50_fmt" \
+                "$gw_p99_fmt" \
                 "$(format_throughput "$gw_throughput")" \
                 "$gw_errors"
         done
@@ -638,6 +702,7 @@ run_envoy_comparison() {
 
             local fe_result
             fe_result=$(run_bench "$ct_spec" "$size" "$gw_target" "$extra_flags")
+            note_missing_samples "$ct_spec $size ferrum" "$fe_result"
 
             local fe_rps fe_p50 fe_p99 fe_tp
             fe_rps=$(extract_json_field "$fe_result" "rps")
@@ -652,6 +717,7 @@ run_envoy_comparison() {
 
             local ev_result
             ev_result=$(run_bench "$ct_spec" "$size" "$gw_target" "$extra_flags")
+            note_missing_samples "$ct_spec $size envoy" "$ev_result"
 
             local ev_rps ev_p50 ev_p99 ev_tp
             ev_rps=$(extract_json_field "$ev_result" "rps")
@@ -662,21 +728,14 @@ run_envoy_comparison() {
             stop_envoy
 
             # ── Compare ──
-            local winner="TIE"
-            local overhead="0.0%"
+            local winner overhead comparison
             if [ "$(bench_valid "$fe_result")" != true ] || [ "$(bench_valid "$ev_result")" != true ]; then
                 winner="INVALID"
                 overhead="N/A"
-            elif [ "$(echo "$fe_rps > $ev_rps" | bc -l 2>/dev/null || echo 0)" = "1" ]; then
-                winner="FERRUM"
-                if [ "$(echo "$ev_rps > 0" | bc -l 2>/dev/null || echo 0)" = "1" ]; then
-                    overhead=$(printf "+%.1f%%" "$(echo "(($fe_rps - $ev_rps) / $ev_rps) * 100" | bc -l 2>/dev/null || echo 0)")
-                fi
-            elif [ "$(echo "$ev_rps > $fe_rps" | bc -l 2>/dev/null || echo 0)" = "1" ]; then
-                winner="ENVOY"
-                if [ "$(echo "$fe_rps > 0" | bc -l 2>/dev/null || echo 0)" = "1" ]; then
-                    overhead=$(printf -- "-%.1f%%" "$(echo "(($ev_rps - $fe_rps) / $fe_rps) * 100" | bc -l 2>/dev/null || echo 0)")
-                fi
+            else
+                comparison=$(compare_rps "$fe_rps" "$ev_rps")
+                winner="${comparison%%|*}"
+                overhead="${comparison#*|}"
             fi
 
             # Save results
@@ -687,15 +746,21 @@ run_envoy_comparison() {
                 echo "$ev_result" > "$RESULTS_DIR/${result_name}_${size}_envoy.json"
             fi
 
+            local fe_p50_fmt fe_p99_fmt ev_p50_fmt ev_p99_fmt
+            fe_p50_fmt=$(format_latency_us "$fe_p50")
+            fe_p99_fmt=$(format_latency_us "$fe_p99")
+            ev_p50_fmt=$(format_latency_us "$ev_p50")
+            ev_p99_fmt=$(format_latency_us "$ev_p99")
+
             print_envoy_row \
                 "$size" \
                 "$(format_rps "$fe_rps")" \
-                "$(format_latency_us "${fe_p50%.*}")" \
-                "$(format_latency_us "${fe_p99%.*}")" \
+                "$fe_p50_fmt" \
+                "$fe_p99_fmt" \
                 "$(format_throughput "$fe_tp")" \
                 "$(format_rps "$ev_rps")" \
-                "$(format_latency_us "${ev_p50%.*}")" \
-                "$(format_latency_us "${ev_p99%.*}")" \
+                "$ev_p50_fmt" \
+                "$ev_p99_fmt" \
                 "$(format_throughput "$ev_tp")" \
                 "$winner" \
                 "$overhead"
@@ -769,6 +834,12 @@ main() {
     fi
 
     echo ""
+    if [ "${#MISSING_MEASUREMENTS[@]}" -gt 0 ]; then
+        echo "[ERROR] ${#MISSING_MEASUREMENTS[@]} selected measurement(s) produced no samples:"
+        printf '  - %s\n' "${MISSING_MEASUREMENTS[@]}"
+        echo "[done] Results (including the failed rows) in $RESULTS_DIR/"
+        exit 1
+    fi
     echo "[done] All tests complete. Results in $RESULTS_DIR/"
 }
 
