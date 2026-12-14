@@ -821,3 +821,61 @@ fn pinned_cluster_ip_expansion_uses_the_tcp_service_port() {
     assert_eq!(result.config.upstreams.len(), 1);
     assert_eq!(sorted_targets(&result.config.upstreams[0]), pod_targets());
 }
+
+#[test]
+fn pinned_cluster_ip_expansion_skips_an_sctp_port_of_the_same_number() {
+    // `80/SCTP` listed before `80/TCP`: SCTP has no mesh transport model, but
+    // the HTTP backendRef must still take the TCP port's slice port.
+    let mut objects = cluster_ip_service_objects();
+    objects[0] = cluster_ip_service(
+        "echo",
+        json!([
+            {"name": "sig", "port": 80, "protocol": "SCTP", "targetPort": 9090},
+            {"name": "http", "port": 80, "protocol": "TCP", "targetPort": 8080}
+        ]),
+    );
+    objects[0].spec["selector"] = json!({"app": "echo"});
+    objects[1].spec["ports"] = json!([
+        {"name": "sig", "port": 9090, "protocol": "SCTP"},
+        {"name": "http", "port": 8080, "protocol": "TCP"}
+    ]);
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    assert_eq!(sorted_targets(&result.config.upstreams[0]), pod_targets());
+}
+
+#[test]
+fn pinned_cluster_ip_expansion_ignores_a_stale_udp_slice_port_of_the_same_name() {
+    // The Service port `http` moved from UDP to TCP; a stale slice still
+    // carries `http` as UDP. Only the TCP slice port supplies the dial port.
+    let mut objects = cluster_ip_service_objects();
+    let mut stale = object(
+        "EndpointSlice",
+        "discovery.k8s.io/v1",
+        "echo-stale",
+        json!({
+            "addressType": "IPv4",
+            "ports": [{"name": "http", "port": 5353, "protocol": "UDP"}],
+            "endpoints": CLUSTER_IP_POD_IPS
+                .iter()
+                .map(|ip| json!({"addresses": [ip], "conditions": {"ready": true}}))
+                .collect::<Vec<_>>()
+        }),
+    );
+    stale
+        .metadata
+        .labels
+        .insert("kubernetes.io/service-name".to_string(), "echo".to_string());
+    objects.push(stale);
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    assert_eq!(sorted_targets(&result.config.upstreams[0]), pod_targets());
+}

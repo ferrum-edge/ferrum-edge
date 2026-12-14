@@ -76,6 +76,10 @@ impl PodKey {
 #[derive(Debug)]
 struct CoreService {
     ports: Vec<ServicePort>,
+    /// Whether each entry of `ports` (same index) is an L4 `protocol: TCP`
+    /// port. `ServicePort.protocol` folds SCTP into `Unknown`, which cannot
+    /// tell a TCP port from an SCTP one sharing its number.
+    port_is_tcp: Vec<bool>,
     has_selector: bool,
     /// Explicit headless declaration (`spec.clusterIP: "None"` or
     /// `spec.clusterIPs` containing `"None"`). Empty VIP lists alone are not
@@ -252,6 +256,8 @@ enum EndpointSliceBackendKind {
 struct CoreEndpointSlicePort {
     name: Option<String>,
     port: Option<u16>,
+    /// `protocol` is TCP (the Kubernetes default when omitted).
+    tcp: bool,
 }
 
 #[derive(Debug)]
@@ -823,6 +829,7 @@ fn collect_service(acc: &mut K8sAccumulator, object: &K8sObject) -> Result<(), K
         .map(|ports| ports.as_slice())
         .unwrap_or(&[]);
     let mut service_ports = Vec::new();
+    let mut port_is_tcp = Vec::new();
     for port_entry in ports {
         let Some(raw_port) = port_entry.get("port").and_then(Value::as_u64) else {
             continue;
@@ -845,6 +852,7 @@ fn collect_service(acc: &mut K8sAccumulator, object: &K8sObject) -> Result<(), K
             name,
             target_port,
         });
+        port_is_tcp.push(l4_protocol_is_tcp(port_entry));
     }
     // Ports that share one number and L4 transport (e.g. `3868/TCP` plus
     // `3868/SCTP`, which has no mesh transport model) would share one
@@ -878,6 +886,7 @@ fn collect_service(acc: &mut K8sAccumulator, object: &K8sObject) -> Result<(), K
         key,
         CoreService {
             ports: service_ports,
+            port_is_tcp,
             has_selector: super::backend_ref::service_object_has_selector(object),
             is_headless: service_spec_is_headless(&object.spec),
             cluster_ips,
@@ -1004,6 +1013,7 @@ fn collect_endpoint_slice(acc: &mut K8sAccumulator, object: &K8sObject) {
         .into_iter()
         .flatten()
         .filter_map(|port| {
+            let tcp = l4_protocol_is_tcp(port);
             let name = string_field(port, "name")
                 .filter(|name| !name.is_empty())
                 .map(ToOwned::to_owned);
@@ -1015,7 +1025,7 @@ fn collect_endpoint_slice(acc: &mut K8sAccumulator, object: &K8sObject) {
             if name.is_none() && port.is_none() {
                 None
             } else {
-                Some(CoreEndpointSlicePort { name, port })
+                Some(CoreEndpointSlicePort { name, port, tcp })
             }
         })
         .collect();
@@ -1297,11 +1307,13 @@ pub(super) fn endpoint_route_backends_for_service(
     }
 
     // An HTTP-family backendRef is TCP: prefer the TCP Service port of that
-    // number over a UDP/DTLS port sharing it (`443/UDP` beside `443/TCP`).
-    let tcp_port_spec = service.ports.iter().find(|candidate| {
-        candidate.port == service_port
-            && !matches!(candidate.protocol, AppProtocol::Udp | AppProtocol::Dtls)
-    });
+    // number over a UDP or SCTP port sharing it (`443/UDP` beside `443/TCP`).
+    let tcp_port_spec = service
+        .ports
+        .iter()
+        .zip(&service.port_is_tcp)
+        .find(|(candidate, is_tcp)| candidate.port == service_port && **is_tcp)
+        .map(|(candidate, _)| candidate);
     let service_port_spec = if pinned_cluster_ip {
         // kube-proxy forwards a ClusterIP Service port only to the slice port
         // of the same name, so the pinned expansion takes exactly that and
@@ -1324,7 +1336,7 @@ pub(super) fn endpoint_route_backends_for_service(
         slice.service_key == service_key && slice.backend_kind == EndpointSliceBackendKind::Service
     }) {
         let target_port = if pinned_cluster_ip {
-            controller_slice_endpoint_port(service_port_spec, slice)
+            controller_slice_endpoint_port(service_port_spec, slice, true)
         } else {
             endpoint_backend_port(service_port_spec, service_port, slice)
         };
@@ -2083,10 +2095,16 @@ fn service_import_endpoint_port(
 /// The slice port that carries one Service port: the slice port of the same
 /// name, or a single unnamed slice port for an unnamed Service port. This is
 /// exactly what the EndpointSlice controller writes and what kube-proxy reads.
+///
+/// With `tcp_only`, a slice port of another transport never matches: a stale
+/// UDP slice left over from a Service that changed the port's protocol but
+/// kept its name must not supply the TCP dial port.
 fn controller_slice_endpoint_port(
     service_port_spec: Option<&ServicePort>,
     slice: &CoreEndpointSlice,
+    tcp_only: bool,
 ) -> Option<u16> {
+    let transport_matches = |port: &CoreEndpointSlicePort| !tcp_only || port.tcp;
     // EndpointSlice port names correspond to Service port names, not named
     // targetPorts (which name container ports). The slice already resolved
     // the container number and is authoritative for direct endpoint dials.
@@ -2098,13 +2116,20 @@ fn controller_slice_endpoint_port(
             .ports
             .iter()
             .find(|port| port.name.as_deref() == Some(name))
+            .filter(|port| transport_matches(port))
             .and_then(|port| port.port)
     } else {
         match slice.ports.as_slice() {
-            [only] if only.name.is_none() => only.port,
+            [only] if only.name.is_none() && transport_matches(only) => only.port,
             _ => None,
         }
     }
+}
+
+/// Whether a Service or EndpointSlice port entry's L4 `protocol` is TCP
+/// (Kubernetes defaults an omitted protocol to TCP).
+fn l4_protocol_is_tcp(port_entry: &Value) -> bool {
+    string_field(port_entry, "protocol").is_none_or(|protocol| protocol.eq_ignore_ascii_case("TCP"))
 }
 
 fn endpoint_backend_port(
@@ -2112,7 +2137,7 @@ fn endpoint_backend_port(
     service_port: u16,
     slice: &CoreEndpointSlice,
 ) -> Option<u16> {
-    let endpoint_port = controller_slice_endpoint_port(service_port_spec, slice);
+    let endpoint_port = controller_slice_endpoint_port(service_port_spec, slice, false);
     match service_port_spec.and_then(|port| port.target_port.as_ref()) {
         // Kubernetes also defaults targetPort to the Service port; neither
         // that default nor an explicit number overrides a matching slice.
