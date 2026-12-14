@@ -202,6 +202,10 @@ docker run -e FERRUM_ADMIN_AUDIT_ENABLED=true \
   -v ferrum_audit_spool:/var/lib/ferrum/audit-spool ferrum-edge:latest
 ```
 
+Like the `/data` example above, this shows only the audit settings and the
+mount: add the database and admin settings from Basic Usage
+(`FERRUM_DB_TYPE`, `FERRUM_DB_URL`, `FERRUM_ADMIN_JWT_SECRET`, ...).
+
 A volume created by an older image at that path, or a bind mount, keeps its
 own ownership: chown it to `65532:65532` first. Alternatively keep the spool
 on the existing `/data` volume with
