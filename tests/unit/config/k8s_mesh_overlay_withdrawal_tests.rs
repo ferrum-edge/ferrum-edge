@@ -679,6 +679,25 @@ fn mesh_config_outbound_traffic_policy_is_translated_from_the_istio_config_map()
     assert_eq!(policy, Some(OutboundTrafficPolicy::AllowAny));
     assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
 
+    // A policy supplied through a top-level YAML merge key is still read: the
+    // decoder keeps `<<` as a literal key rather than applying the merge.
+    for mesh in [
+        "<<: {outboundTrafficPolicy: {mode: REGISTRY_ONLY}}",
+        "defaults: &defaults {outboundTrafficPolicy: {mode: REGISTRY_ONLY}}\n<<: [*defaults]\n",
+    ] {
+        let (policy, warnings) = translated_outbound_policy(mesh);
+        assert_eq!(policy, Some(OutboundTrafficPolicy::RegistryOnly), "{mesh}");
+        assert!(
+            warnings.is_empty(),
+            "{mesh}: unexpected warnings: {warnings:?}"
+        );
+    }
+    // An explicit key wins over a merged one.
+    let (policy, _) = translated_outbound_policy(
+        "<<: {outboundTrafficPolicy: {mode: REGISTRY_ONLY}}\noutboundTrafficPolicy: {mode: ALLOW_ANY}\n",
+    );
+    assert_eq!(policy, Some(OutboundTrafficPolicy::AllowAny));
+
     // No declared mode leaves the mesh-wide tier to other sources.
     for mesh in [
         "defaultProviders: {}",
@@ -735,6 +754,31 @@ fn a_refused_mesh_config_map_keeps_its_outbound_traffic_policy() {
             .as_deref()
             .and_then(|mesh| mesh.outbound_traffic_policy),
         Some(OutboundTrafficPolicy::RegistryOnly)
+    );
+
+    // A refused ConfigMap's fail-closed policy still reports why.
+    let (translation, _) = translate_k8s_objects_collecting_skips(
+        &[istio_mesh_config_map(
+            "defaultProviders: {tracing: zipkin}\noutboundTrafficPolicy: {mode: ALOW_ANY}\n",
+        )],
+        authoritative_options(),
+    )
+    .expect("translation completes");
+    assert_eq!(
+        translation
+            .config
+            .mesh
+            .as_deref()
+            .and_then(|mesh| mesh.outbound_traffic_policy),
+        Some(OutboundTrafficPolicy::RegistryOnly)
+    );
+    assert!(
+        translation
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("meshConfig.outboundTrafficPolicy")),
+        "the fail-closed reason of a refused ConfigMap must be reported: {:?}",
+        translation.warnings
     );
 
     // A refused ConfigMap that declares ALLOW_ANY keeps ALLOW_ANY, and one
@@ -1659,7 +1703,9 @@ fn mesh_config_fields_are_accounted_for_in_overlay_ownership() {
         // Mesh-global blocks: not namespaced collections, so the Kubernetes
         // overlay never layers or withdraws them by object identity.
         // `ext_authz_providers` is root-namespace meshConfig state (issue
-        // #3235); the rest are never produced by the Kubernetes translator.
+        // #3235), and `outbound_traffic_policy` is read from the same
+        // ConfigMap and layered by `merge_k8s_mesh_overlay` itself (issue
+        // #7808); the rest are never produced by the Kubernetes translator.
         trust_bundles: _,
         multi_cluster: _,
         outbound_traffic_policy: _,

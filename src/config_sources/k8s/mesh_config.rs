@@ -170,8 +170,12 @@ fn parse_mesh_config_with(
 /// accepted ConfigMap. When it does not decode but mentions
 /// `outboundTrafficPolicy`, the declared mode cannot be known, so the result
 /// fails closed to `REGISTRY_ONLY`. Otherwise there is no policy to keep.
-pub(crate) fn refused_outbound_traffic_policy(object: &K8sObject) -> Option<OutboundTrafficPolicy> {
-    let raw = mesh_config_yaml(object)?;
+pub(crate) fn refused_outbound_traffic_policy(
+    object: &K8sObject,
+) -> (Option<OutboundTrafficPolicy>, Vec<String>) {
+    let Some(raw) = mesh_config_yaml(object) else {
+        return (None, Vec::new());
+    };
     let decoded = admit_yaml_alias_expansion(raw)
         .ok()
         .and_then(|()| crate::util::deserialization::from_yaml_str::<Value>(raw).ok());
@@ -179,12 +183,42 @@ pub(crate) fn refused_outbound_traffic_policy(object: &K8sObject) -> Option<Outb
         Some(value) => {
             let mut parsed = ParsedMeshConfig::default();
             collect_outbound_traffic_policy(&value, &mut parsed);
-            parsed.outbound_traffic_policy
+            (parsed.outbound_traffic_policy, parsed.warnings)
         }
-        None => raw
-            .contains("outboundTrafficPolicy")
-            .then_some(OutboundTrafficPolicy::RegistryOnly),
+        None if raw.contains("outboundTrafficPolicy") => (
+            Some(OutboundTrafficPolicy::RegistryOnly),
+            vec![
+                "meshConfig.outboundTrafficPolicy could not be read from a ConfigMap that does \
+                 not decode; enforcing REGISTRY_ONLY (fail closed)"
+                    .to_string(),
+            ],
+        ),
+        None => (None, Vec::new()),
     }
+}
+
+/// A top-level meshConfig field, following YAML merge keys (`<<`).
+///
+/// The YAML decoder keeps `<<` as a literal key instead of applying the
+/// merge, so a field supplied only through a merged mapping would otherwise
+/// be invisible (issue #7808). An explicit key wins over a merged one; within
+/// a merge sequence the first mapping that has the key wins, as YAML defines.
+/// Merge chains are followed to a small fixed depth.
+fn top_level_field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    fn lookup<'a>(value: &'a Value, key: &str, depth: usize) -> Option<&'a Value> {
+        if let Some(found) = value.get(key) {
+            return Some(found);
+        }
+        if depth == 0 {
+            return None;
+        }
+        match value.get("<<")? {
+            merged @ Value::Object(_) => lookup(merged, key, depth - 1),
+            Value::Array(items) => items.iter().find_map(|item| lookup(item, key, depth - 1)),
+            _ => None,
+        }
+    }
+    lookup(value, key, 4)
 }
 
 /// Read `meshConfig.outboundTrafficPolicy.mode` (issue #7808).
@@ -199,7 +233,7 @@ pub(crate) fn refused_outbound_traffic_policy(object: &K8sObject) -> Option<Outb
 /// named destination, so the registry gate stays on). The raw value is never
 /// echoed into the warning.
 fn collect_outbound_traffic_policy(value: &Value, parsed: &mut ParsedMeshConfig) {
-    let Some(raw) = value.get("outboundTrafficPolicy") else {
+    let Some(raw) = top_level_field(value, "outboundTrafficPolicy") else {
         return;
     };
     if raw.is_null() {

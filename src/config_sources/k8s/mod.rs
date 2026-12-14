@@ -2737,7 +2737,9 @@ fn carry_refused_mesh_config_outbound_policy(
     }) else {
         return;
     };
-    let Some(policy) = mesh_config::refused_outbound_traffic_policy(object) else {
+    let (policy, warnings) = mesh_config::refused_outbound_traffic_policy(object);
+    translation.warnings.extend(warnings);
+    let Some(policy) = policy else {
         return;
     };
     let mesh = translation.config.mesh.get_or_insert_with(|| {
