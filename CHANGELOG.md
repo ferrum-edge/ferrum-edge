@@ -32,7 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   preparation fails (such as a DestinationRule `ISTIO_MUTUAL` with
   `FERRUM_MESH_CA_BACKEND`). It now runs the same SVID loader (in every
   proxy-serving mode), UDP capture parser and slice preparation as `run`,
-  without binding anything.
+  without binding anything. **Upgrade note:** `validate` now exits `1` where
+  it used to pass for these configurations, including a pipeline that runs
+  `validate` without the gateway SVID files mounted; mount them, or leave the
+  SVID variables unset in that step, as for frontend TLS paths.
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example
