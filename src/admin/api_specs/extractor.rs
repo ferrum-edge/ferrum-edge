@@ -846,7 +846,24 @@ pub(crate) fn admit_stored_spec_extensions(
     namespace: &str,
 ) -> Result<(), ExtractError> {
     let (root, _) = parse_root_document(body, Some(declared_format))?;
-    let (proxy, _upstream, _plugins) = admit_spec_resource_extensions(&root, namespace)?;
+    let (proxy, upstream, _plugins) = admit_spec_resource_extensions(&root, namespace)?;
+    // Submission refuses a backend path that is not a path prefix through
+    // `Proxy::validate_fields` / `Upstream::validate_operator_provided_fields`,
+    // so a stored document carrying one is refused here too (issue #7678).
+    if let Some(error) = proxy.backend_path_admission_error() {
+        return Err(ExtractError::MalformedExtension {
+            which: "x-ferrum-proxy",
+            error,
+        });
+    }
+    if let Some(upstream) = upstream.as_ref()
+        && let Err(errors) = upstream.validate_operator_provided_fields()
+    {
+        return Err(ExtractError::MalformedExtension {
+            which: "x-ferrum-upstream",
+            error: errors.join("; "),
+        });
+    }
     let validate_ext = parse_x_ferrum_validate_extension(&root)?;
     let validate_enabled = validate_ext.is_some();
     if let Some(validate_ext) = validate_ext {

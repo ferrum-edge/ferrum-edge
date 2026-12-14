@@ -7100,8 +7100,6 @@ fn contains_control_chars(s: &str) -> bool {
         .any(|b| b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r')
 }
 
-/// Validate a string field length and reject control characters.
-/// Returns `Err(message)` if the value exceeds `max_len` or contains control characters.
 /// Admission-only check for a backend path prefix (`backend_path`, an upstream
 /// target's `path`). The proxy appends the forwarded path to it as text, so a
 /// `?`, `#` or whitespace would put the forwarded path into the backend query,
@@ -7118,6 +7116,8 @@ pub(crate) fn backend_path_prefix_error(field_name: &str, value: &str) -> Option
     }
 }
 
+/// Validate a string field length and reject control characters.
+/// Returns `Err(message)` if the value exceeds `max_len` or contains control characters.
 fn validate_string_field(field_name: &str, value: &str, max_len: usize) -> Result<(), String> {
     if value.len() > max_len {
         return Err(format!(

@@ -369,6 +369,17 @@ fn test_backend_path_must_be_a_path_prefix_on_operator_entry_points() {
             "{good:?}"
         );
     }
+
+    // Restore and `validate --backup` re-admit each stored API spec document;
+    // its embedded proxy and upstream get the same checks as a submission.
+    let extractor = include_str!("../../../src/admin/api_specs/extractor.rs");
+    let stored = extractor
+        .split("pub(crate) fn admit_stored_spec_extensions(")
+        .nth(1)
+        .and_then(|tail| tail.split("\n}\n").next())
+        .expect("stored-spec admission");
+    assert!(stored.contains("proxy.backend_path_admission_error()"));
+    assert!(stored.contains("upstream.validate_operator_provided_fields()"));
 }
 
 #[test]
