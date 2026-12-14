@@ -128,6 +128,12 @@ sink sets them itself from `clickhouse.database` and its fixed
 would leave the executed statement to ClickHouse's duplicate-parameter
 handling.
 
+Put ClickHouse settings in `insert_query_params`, not in `clickhouse.url`: the
+sink replaces the URL's query string with its own INSERT parameters, so a query
+string or fragment in `clickhouse.url` never reaches ClickHouse. Such a URL is
+still accepted for compatibility, with a configuration-load warning; it is
+deprecated and a future release will refuse it.
+
 Parameter *values* remain arbitrary bounded strings (ClickHouse settings are
 operator tuning), so the sink never renders the INSERT query string. Every
 diagnostic path — literal-IP egress denial, DNS/TLS/connect failure, retry,
@@ -436,7 +442,9 @@ cumulative inter-attempt delay budget, and
 `snapshot.stale_entry_ttl_secs >= snapshot.interval_secs` — plus shape checks
 that need no I/O: ClickHouse egress screening of a literal-IP `clickhouse.url`,
 that a nonempty `password_ref` *is spelled* `FERRUM_*`, that `spool.dir` is a
-nonempty NUL-free path when spooling is enabled, that
+nonempty NUL-free path with no `.` or `..` component when spooling is enabled
+(an absolute path is recommended; a plain relative path such as `spool` resolves
+against the gateway's working directory), that
 `clickhouse.tls.client_cert_file` and `client_key_file` are either both set or
 both absent, that `currency` and `pricing_version` are non-blank and at most
 512 UTF-8 bytes, and that `wait_for_async_insert` falsy values require

@@ -15,6 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gateway API `TLSRoute` Terminate mode (`TLSRouteModeTerminate`).** Added end-to-end support for `protocol: TLS` listeners with `tls.mode: Terminate` (and omitted mode, the Gateway API default) across Gateway and ListenerSet admission, multi-certificate `SniCertResolver` frontend TLS collection (including stream-only DP ingestion when `FERRUM_PROXY_HTTPS_PORT=0` and cross-namespace ListenerSet serving alignment with the owning Gateway's namespace), incremental GEP-1713 same-port `ProtocolConflict` / cross-namespace credential conflict arbitration, `TLSRoute` materialization (`frontend_tls: true, passthrough: false`, including catch-all `hosts: []` normalization), homogeneous terminating-TLS SNI stream proxy validation and grouping (`Proxy::joins_terminating_tls_sni_plane`), a scoped ALPN-free stream `rustls::ServerConfig` in `StreamListenerManager` (preserving existing ALPN negotiation on legacy/mesh terminating TCP listeners), fail-closed transport-posture enforcement across live `Passthrough <-> Terminate` reloads, non-destructive ClientHello SNI routing with plaintext-fallback disabled on terminating listeners, and buffered rustls post-handshake `server_name()` verification before backend relay (declining kTLS handoff on SNI-routed terminating listeners). Bumps `CONFIG_SYNC_PROTOCOL_REVISION` from `10` to `11` for `GatewayConfig.stream_tls_alpn_disabled_ports` (CP and DP peers must run matching builds). Removes the `TLSRoute` Terminate mode entry from `docs/known_limitations.md`.
 - **DestinationRule `outlierDetection` extended fields (`consecutiveGatewayErrors`, `consecutiveLocalOriginFailures`, `splitExternalLocalOriginErrors`, `minHealthPercent`).** Passive health checks and Istio `DestinationRule` translation (top-level, `portLevelSettings`, and `subsets`) now enforce independent consecutive gateway-error (`502`/`503`/`504`) and split local-origin connection-failure buckets alongside `consecutive5xxErrors`, plus Envoy-compatible `minHealthPercent` panic-floor re-admission across both bitset (`<= 128`) and vector (`> 128`) load-balancer paths. Native `PassiveHealthCheck` configuration and `openapi.yaml` expose the matching fields, and these fields are no longer reported in `status.ferrum.translation.deferred_fields`.
 
+### Deprecated
+
+- **A query string or fragment in `api_chargeback_sink` `clickhouse.url`
+  (#7660).** The sink replaces the URL query with its own INSERT parameters,
+  so settings written there never reached ClickHouse. Such a URL is still
+  accepted but now logs a configuration warning; set them in
+  `clickhouse.insert_query_params`. A future release will refuse them. In the
+  same fix, a `spool.dir` with a leading `.` or any `..` component — which
+  always aborted `run` with "managed spool path ... is outside root" — is now
+  refused by `validate` with a message that names the problem.
+
 ### Fixed
 
 - **`request_deduplication` no longer refuses a byte-identical retry when a

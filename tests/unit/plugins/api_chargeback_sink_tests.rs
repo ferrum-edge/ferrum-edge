@@ -16068,3 +16068,67 @@ async fn snapshot_rows_bill_consumer_and_two_jwks_providers_to_three_consumer_id
     );
     drop(plugin);
 }
+
+/// Issue #7660: a `spool.dir` with a leading `.` or any `..` component can
+/// never pass the run-time managed-path containment check, so cold validation
+/// refuses it with a message that names the problem. Absolute and plain
+/// relative paths stay accepted.
+#[test]
+fn spool_dir_with_dot_components_is_refused_at_validation() {
+    for dir in [
+        "./spool",
+        "../spool",
+        "spool/../other",
+        "/var/spool/../tmp/spool",
+    ] {
+        let mut config = valid_config(Path::new("unused"));
+        config["spool"]["dir"] = json!(dir);
+        let error = ApiChargebackSink::new(&config, PluginHttpClient::default(), "ferrum")
+            .err()
+            .unwrap_or_else(|| panic!("{dir:?} must be refused at validation"));
+        assert!(
+            error.contains("`spool.dir` must not contain `.` or `..` path components"),
+            "{dir:?}: {error}"
+        );
+    }
+    for dir in ["spool", "nested/spool", "/var/lib/ferrum/spool"] {
+        let mut config = valid_config(Path::new("unused"));
+        config["spool"]["dir"] = json!(dir);
+        assert!(
+            ApiChargebackSink::new(&config, PluginHttpClient::default(), "ferrum").is_ok(),
+            "{dir:?} must stay accepted"
+        );
+    }
+}
+
+/// Issue #7660: a query string in `clickhouse.url` is replaced by the sink's
+/// own INSERT parameters. It stays accepted for compatibility but warns,
+/// without logging the query (it can carry credentials).
+#[test]
+fn clickhouse_url_query_string_is_ignored_with_a_warning() {
+    let mut config = valid_config(Path::new("unused"));
+    config["clickhouse"]["url"] =
+        json!("http://localhost:8123/?async_insert=1&custom_setting=SECRETVALUE");
+    let (logs, guard) = super::plugin_utils::capture_logs();
+    let built = ApiChargebackSink::new(&config, PluginHttpClient::default(), "ferrum");
+    drop(guard);
+    assert!(built.is_ok(), "{:?}", built.err());
+    let logs = logs.contents();
+    assert!(
+        logs.contains("`clickhouse.url` are ignored")
+            && logs.contains("clickhouse.insert_query_params"),
+        "{logs}"
+    );
+    assert!(!logs.contains("SECRETVALUE"), "{logs}");
+
+    let parsed: ApiChargebackSinkConfig = serde_json::from_value(config.clone()).unwrap();
+    let insert_url = clickhouse_insert_url_for_tests(&parsed).unwrap();
+    assert!(!insert_url.contains("custom_setting"), "{insert_url}");
+
+    // A URL without a query does not warn.
+    let config = valid_config(Path::new("unused"));
+    let (logs, guard) = super::plugin_utils::capture_logs();
+    ApiChargebackSink::new(&config, PluginHttpClient::default(), "ferrum").unwrap();
+    drop(guard);
+    assert!(!logs.contents().contains("are ignored"));
+}
