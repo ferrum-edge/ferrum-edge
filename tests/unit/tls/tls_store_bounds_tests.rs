@@ -868,11 +868,14 @@ fn tls_store_settings_are_refused_at_settings_time() {
                 "{key}: the configured value must be withheld: {error}"
             );
         }
-        // The rule survives the startup diagnostic sanitizer.
-        let rendered = ferrum_edge::startup::sanitize_startup_cause(&error, &[]);
-        assert!(
-            !rendered.contains("<redacted"),
-            "{key}={value:?}: the rule must survive rendering: {rendered}"
+        // The rule survives the startup diagnostic sanitizer's quoted-span
+        // withholding. Its external-secret pass is not applied here: it scrubs
+        // whatever values other tests in this process registered, so it is
+        // not deterministic in a shared test binary.
+        let rendered = ferrum_edge::util::deserialization::sanitize_custom_message(&error);
+        assert_eq!(
+            rendered, error,
+            "{key}={value:?}: the rule must survive rendering"
         );
     }
 }
