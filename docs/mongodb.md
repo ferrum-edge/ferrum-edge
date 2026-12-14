@@ -746,8 +746,12 @@ declares no admin `containerPort` and a Service could not reach one. Use
 pod's loopback) for operator access and an exec probe
 (`["/app/ferrum-edge","health","-p","9000","--host","127.0.0.1"]`) for health
 checks. To reach admin from other pods, set `FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0`
-together with admin TLS, `FERRUM_ADMIN_ALLOWED_CIDRS`, or the NetworkPolicy-backed
-opt-in described in [Kubernetes Deployment: Port Layout](kubernetes_deployment.md#port-layout).
+together with one of the protections described in
+[Kubernetes Deployment: Port Layout](kubernetes_deployment.md#port-layout):
+admin TLS with plaintext disabled (`FERRUM_ADMIN_HTTP_PORT=0`),
+`FERRUM_ADMIN_ALLOWED_CIDRS`, or the NetworkPolicy-backed
+`FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true` opt-in. Without one of them the gateway
+refuses to start.
 
 For MongoDB itself, consider using the [MongoDB Community Kubernetes Operator](https://github.com/mongodb/mongodb-kubernetes-operator) to manage replica sets.
 
