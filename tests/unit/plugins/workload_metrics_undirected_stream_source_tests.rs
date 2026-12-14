@@ -4,8 +4,8 @@
 //! EgressGateway stream egress listeners, east-west passthrough, NodeWaypoint
 //! UDP, client-side VirtualService L4 routes) reach `on_stream_connect` with
 //! no `mesh_direction`. A verified peer is the source there on every
-//! topology; a gateway or waypoint never reports itself as the source of a
-//! stream it accepted.
+//! topology; a gateway, a waypoint, or a listener bound to a named gateway
+//! never reports itself as the source of a stream it accepted.
 
 use std::sync::Arc;
 
@@ -186,4 +186,79 @@ async fn an_application_workload_keeps_its_own_undirected_streams() {
     // A gateway's own identity on the peer side is still this workload.
     let ctx = labels(&plugin(Some("egress_gateway")), Some(GATEWAY_ID)).await;
     assert_eq!(get(&ctx, "mesh.source.workload"), Some("egress-gateway"));
+}
+
+fn assert_anonymous_source(ctx: &StreamConnectionContext, case: &str) {
+    for key in [
+        "mesh.source.principal",
+        "mesh.source.trust_domain",
+        "mesh.source.namespace",
+        "mesh.source.service_account",
+    ] {
+        assert_eq!(get(ctx, key), None, "{case}: {key} names nobody");
+    }
+    for key in [
+        "mesh.source.workload",
+        "mesh.source.app",
+        "mesh.source.service",
+    ] {
+        assert_eq!(get(ctx, key), Some("unknown"), "{case}: {key}");
+    }
+}
+
+/// A Sidecar or Ambient process whose stream listener is bound to a named
+/// gateway (`FERRUM_STREAM_GATEWAY_REF=edge/ingress`) serves remote clients:
+/// an anonymous one is `unknown`, not this workload. The implicit `mesh`
+/// binding is the workload's own client-side routes and keeps local
+/// attribution.
+#[tokio::test]
+async fn a_named_gateway_listener_never_attributes_anonymous_clients_to_itself() {
+    for topology in [Some("sidecar"), Some("ambient"), None] {
+        let plugin = plugin(topology);
+        let mut named = stream(None);
+        named.trusted_gateway_ref = Some(Arc::from("edge/ingress"));
+        assert!(matches!(
+            plugin.on_stream_connect(&mut named).await,
+            PluginResult::Continue
+        ));
+        let case = format!("{topology:?} edge/ingress");
+        assert_anonymous_source(&named, &case);
+        assert_destination_is_the_route(&named, &case);
+
+        let mut mesh = stream(None);
+        mesh.trusted_gateway_ref = Some(Arc::from("mesh"));
+        assert!(matches!(
+            plugin.on_stream_connect(&mut mesh).await,
+            PluginResult::Continue
+        ));
+        assert_eq!(
+            get(&mesh, "mesh.source.principal"),
+            Some(GATEWAY_ID),
+            "{topology:?} mesh"
+        );
+        assert_eq!(
+            get(&mesh, "mesh.source.workload"),
+            Some("egress-gateway"),
+            "{topology:?} mesh"
+        );
+    }
+}
+
+/// Two effective instances: an earlier one with no topology stamps this
+/// workload's principal; a later gateway instance must not leave that
+/// principal beside `unknown` workload labels.
+#[tokio::test]
+async fn a_gateway_instance_clears_an_earlier_local_principal() {
+    let earlier = plugin(None);
+    for topology in GATEWAY_TOPOLOGIES {
+        let later = plugin(Some(topology));
+        let mut ctx = stream(None);
+        for instance in [&earlier, &later] {
+            assert!(matches!(
+                instance.on_stream_connect(&mut ctx).await,
+                PluginResult::Continue
+            ));
+        }
+        assert_anonymous_source(&ctx, topology);
+    }
 }

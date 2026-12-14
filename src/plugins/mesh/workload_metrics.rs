@@ -1655,6 +1655,13 @@ impl Plugin for WorkloadMetrics {
 
     async fn on_stream_connect(&self, ctx: &mut StreamConnectionContext) -> PluginResult {
         let stamped_direction = ctx.mesh_direction;
+        // A listener bound to a named gateway (`FERRUM_STREAM_GATEWAY_REF` =
+        // `namespace/name`) serves remote clients whatever the topology; only
+        // the implicit `mesh` binding carries this workload's own streams.
+        let serves_named_gateway = ctx
+            .trusted_gateway_ref
+            .as_deref()
+            .is_some_and(|gateway| gateway != crate::proxy::stream_match::MESH_GATEWAY_TOKEN);
         let peer_identity = ctx
             .authenticated_identity
             .as_deref()
@@ -1771,10 +1778,15 @@ impl Plugin for WorkloadMetrics {
                         insert_source_spiffe_labels(metadata, identity);
                         self.insert_remote_source_workload_labels(metadata, Some(identity));
                     }
-                    // A gateway or waypoint never originates the streams it
-                    // accepts, so a client without an identity is `unknown`,
-                    // never this gateway's own workload or principal.
-                    None if self.topology_serves_only_remote_stream_clients() => {
+                    // A gateway, a waypoint, or a named-gateway listener never
+                    // originates the streams it accepts, so a client without an
+                    // identity is `unknown`, never this gateway's own workload
+                    // or principal. An earlier instance's source principal is
+                    // cleared with it.
+                    None if serves_named_gateway
+                        || self.topology_serves_only_remote_stream_clients() =>
+                    {
+                        clear_source_spiffe_labels(metadata);
                         self.insert_remote_source_workload_labels(metadata, None);
                     }
                     // Sidecar / Ambient (or an unset topology): an undirected

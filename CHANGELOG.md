@@ -41,9 +41,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   app and service as the source beside an mTLS client's principal, and the
   gateway's own SPIFFE ID as `source_principal` for a client with no identity.
   A verified peer now supplies every source label on any topology; on a
-  gateway or waypoint topology a client without an identity is `unknown`, with
-  no source principal. Sidecar and Ambient keep attributing a peerless
-  undirected stream to their own workload.
+  gateway or waypoint topology, and on a listener bound to a named gateway
+  (`FERRUM_STREAM_GATEWAY_REF=namespace/name`), a client without an identity
+  is `unknown`, with no source principal. Sidecar and Ambient keep attributing
+  a peerless undirected stream on the implicit `mesh` binding to their own
+  workload.
 
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
