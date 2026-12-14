@@ -12085,6 +12085,34 @@ async fn build_consistent_api_specs_backup(
     }
 }
 
+/// Whether the cached config can stand in for a full backup of `namespace`
+/// when its database export cannot run (issue #7684): the namespace this
+/// process's data plane loads, or one the cache holds resources for. A cache
+/// that never loaded `namespace` would export it as empty.
+fn cached_config_covers_backup_namespace(state: &AdminState, namespace: &str) -> bool {
+    if active_data_plane_namespace(state) == Some(namespace) {
+        return state.cached_gateway_config().is_some();
+    }
+    state.cached_gateway_config().is_some_and(|config| {
+        config
+            .proxies
+            .iter()
+            .any(|item| item.namespace == namespace)
+            || config
+                .consumers
+                .iter()
+                .any(|item| item.namespace == namespace)
+            || config
+                .plugin_configs
+                .iter()
+                .any(|item| item.namespace == namespace)
+            || config
+                .upstreams
+                .iter()
+                .any(|item| item.namespace == namespace)
+    })
+}
+
 /// Export the current gateway config as a JSON backup payload.
 async fn handle_backup(
     state: &AdminState,
@@ -12203,13 +12231,15 @@ async fn handle_backup(
     // below when a cached config exists, as every other admin read does during
     // an outage (issue #7684). That export omits `api_specs` and clears
     // ownership tags, so it claims no config↔document generation and needs no
-    // lease. Contention, or a failure with nothing cached, still fails closed.
+    // lease. Contention, or a failure whose namespace the cache does not hold,
+    // still fails closed: an empty "successful" export of a namespace this
+    // process never loaded would wipe it when restored.
     let admission = if include_api_specs && let Some(ref db) = state.db {
         match crud::lock_namespace_config_admission(db.clone(), namespace).await {
             Ok(guard) => Some((db, guard)),
             Err(error)
                 if !crud::is_namespace_config_admission_lease_busy(&error)
-                    && state.cached_gateway_config().is_some() =>
+                    && cached_config_covers_backup_namespace(state, namespace) =>
             {
                 warn_persistence_failure_redacted("backup_namespace_admission_acquire");
                 None

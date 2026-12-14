@@ -926,6 +926,25 @@ async fn full_backup_falls_back_to_cached_config_when_the_database_is_unreachabl
         .expect("the outage export is audited to the local fallback sink");
     assert_eq!(outage.outcome, audit::outcome::SUCCESS.as_str());
     assert_eq!(outage.diff["data_source"], "cached");
+
+    // A namespace the cache never loaded is not exported as an empty
+    // "successful" backup (restoring that would wipe it): it still fails
+    // closed.
+    let (status, body, source) = get_backup_with_headers(
+        &base,
+        "/backup",
+        &admin,
+        Some("outage-backup-2"),
+        None,
+        Some("tenant-unloaded"),
+    )
+    .await;
+    assert_eq!(
+        status, 503,
+        "an uncached namespace must not be exported from the cache: {body:?}"
+    );
+    assert_ne!(source.as_deref(), Some("cached"));
+    assert!(body.get("proxies").is_none(), "no backup body: {body:?}");
 }
 
 /// Issue #2422: credentials/tokens/cookies/payload fragments must never appear
