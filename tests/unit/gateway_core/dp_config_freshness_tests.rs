@@ -957,6 +957,26 @@ fn a_cp_source_sync_older_than_the_process_keeps_its_age() {
     assert!(freshness.evaluate_at(at(epoch, 6)).stale);
 }
 
+/// A restarted DP applies a snapshot from a CP whose source has been down for
+/// 500 s of a 600 s bound, then loses every CP. The applied stamp cannot
+/// predate the process, so the CP's sync age decides: the DP latches 100 s
+/// later, not 600 s later (review of #7639).
+#[test]
+fn losing_every_cp_after_a_pre_start_source_stale_apply_keeps_the_sync_age() {
+    let epoch = epoch();
+    let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_cp_source_status_at(at(epoch, 1), secs(500));
+    freshness.record_snapshot_applied_at(at(epoch, 1));
+    freshness.record_cp_authority_lost_at(at(epoch, 2));
+    assert_eq!(
+        freshness.next_stale_deadline_at(at(epoch, 2)),
+        Some(at(epoch, 101))
+    );
+    assert!(!freshness.evaluate_at(at(epoch, 100)).stale);
+    assert!(freshness.evaluate_at(at(epoch, 101)).stale);
+}
+
 /// Before the bound, a source age that predates the process schedules the
 /// latch from the CP's real sync, not from the DP's start.
 #[test]

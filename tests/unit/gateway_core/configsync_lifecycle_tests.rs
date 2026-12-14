@@ -1941,26 +1941,45 @@ fn source_failover_tries_every_cp_once_then_stays() {
     // Three CPs, all of them without their source: leave the first two, stay
     // on the third rather than churning.
     let mut state = CpSourceFailoverState::new();
+    state.note_attempt(0);
     assert!(state.should_leave(3));
-    state.record_left();
+    state.note_attempt(1);
     assert!(state.should_leave(3));
-    state.record_left();
-    assert!(
-        !state.should_leave(3),
-        "every CP reported an unavailable source"
-    );
-    assert_eq!(state.consecutive_source_unavailable(), 2);
+    state.note_attempt(2);
+    assert!(!state.should_leave(3), "every CP has been tried this round");
+    assert_eq!(state.tried_count(), 3);
 
-    // The re-probe interval (or any CP reporting a reachable source) starts a
-    // fresh round.
+    // The re-probe interval (or usable config from a CP whose source is
+    // reachable) starts a fresh round.
     state.reset();
+    state.note_attempt(0);
     assert!(state.should_leave(3));
 
     // Two CPs: leave the first, stay on the second.
     let mut two = CpSourceFailoverState::new();
+    two.note_attempt(0);
     assert!(two.should_leave(2));
-    two.record_left();
+    two.note_attempt(1);
     assert!(!two.should_leave(2));
+}
+
+/// Four CPs: one serves cached config without its source, the other three are
+/// unreachable. Unreachable CPs count as tried, so after one round the DP
+/// settles on the only usable CP instead of abandoning it on every pass
+/// (review of #7639).
+#[test]
+fn source_failover_counts_unreachable_cps_as_tried() {
+    let mut state = CpSourceFailoverState::new();
+    state.note_attempt(0);
+    assert!(state.should_leave(4), "untried CPs remain");
+    for unreachable in 1..4 {
+        state.note_attempt(unreachable);
+    }
+    state.note_attempt(0);
+    assert!(
+        !state.should_leave(4),
+        "back on the source-stale CP after every other CP failed: stay"
+    );
 }
 
 #[test]

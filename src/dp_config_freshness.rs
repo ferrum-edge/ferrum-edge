@@ -731,6 +731,17 @@ impl DpConfigFreshness {
                 .checked_add(Duration::from_millis(stamp.saturating_sub(1)))?,
         };
         let deadline = base.checked_add(self.max_stale)?;
+        // Lost after a CP served the configuration without its source: that
+        // CP's sync age may reach the bound first (see `evaluate_at`).
+        let deadline = match self.cp_source_synced_ms.load(Ordering::Acquire) {
+            0 => deadline,
+            synced => {
+                let remaining = self
+                    .max_stale
+                    .saturating_sub(self.cp_source_age(synced, now));
+                deadline.min(now.checked_add(remaining)?)
+            }
+        };
         Some(deadline.max(now))
     }
 
@@ -791,7 +802,17 @@ impl DpConfigFreshness {
             let applied = self.last_applied_ms.load(Ordering::Acquire);
             let should_latch = self.enabled()
                 && match self.cp_authority() {
-                    CpAuthority::Lost => self.age_from(applied, now) >= self.max_stale,
+                    // The applied snapshot's age; and if the last CP served
+                    // it without its source, that CP's sync age, which a
+                    // snapshot applied before this process started can
+                    // exceed (the applied stamp cannot predate the process).
+                    CpAuthority::Lost => {
+                        self.age_from(applied, now) >= self.max_stale
+                            || match self.cp_source_synced_ms.load(Ordering::Acquire) {
+                                0 => false,
+                                synced => self.cp_source_age(synced, now) >= self.max_stale,
+                            }
+                    }
                     // Connected (or handing off) to a CP that cannot reach its
                     // own source: measure from that CP's last successful
                     // source sync (issue #7639).

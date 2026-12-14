@@ -1108,6 +1108,7 @@ pub async fn start_dp_client_with_stream_timings(
 
         let cp_url = &cp_urls[backoff.current_cp_index];
         let is_primary = backoff.current_cp_index == 0;
+        source_failover.note_attempt(backoff.current_cp_index);
         let is_fallback = !is_primary && cp_count > 1;
 
         if is_fallback {
@@ -1296,7 +1297,6 @@ pub async fn start_dp_client_with_stream_timings(
                         cp_count,
                         sanitize_startup_cause(format!("{cp_url:?}"), &[])
                     );
-                    source_failover.record_left();
                 }
                 update_state_disconnected(&connection_state, cp_url, is_primary, true);
                 ConfigSyncAttemptOutcome::CpSourceUnavailable

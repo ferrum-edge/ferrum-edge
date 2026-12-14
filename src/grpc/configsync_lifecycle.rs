@@ -1203,14 +1203,19 @@ pub fn advance_multi_cp_backoff(
 /// A CP that has lost its database keeps its ConfigSync streams up and serves
 /// cached configuration by design, so a single-CP deployment keeps working.
 /// With several CPs, a DP should instead be attached to one that can still read
-/// the source, because only that one delivers revocations. This counts the
-/// consecutive CPs that reported an unavailable source: the DP leaves such a
-/// CP while untried CPs remain, and once every CP has reported the same it
-/// stays where it is (the stale-config bound still applies) and re-probes on
-/// [`ConfigSyncStreamTimings::source_reprobe`].
+/// the source, because only that one delivers revocations. This records which
+/// CPs the DP has tried since its configuration last came from a CP with a
+/// reachable source, whatever the attempt's outcome (an unreachable CP counts
+/// as tried): the DP leaves a CP that reports an unavailable source while some
+/// CP is still untried, and once every CP has been tried it stays where it is
+/// (the stale-config bound still applies) and re-probes on
+/// [`ConfigSyncStreamTimings::source_reprobe`]. Counting only CPs that
+/// reported an unavailable source would make a DP whose other CPs are down
+/// abandon the one usable CP forever.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CpSourceFailoverState {
-    consecutive_source_unavailable: usize,
+    /// Indexes of the CPs attempted in this round.
+    tried: std::collections::BTreeSet<usize>,
 }
 
 impl CpSourceFailoverState {
@@ -1218,27 +1223,27 @@ impl CpSourceFailoverState {
         Self::default()
     }
 
+    /// The DP is about to attempt the CP at `index`.
+    pub fn note_attempt(&mut self, index: usize) {
+        self.tried.insert(index);
+    }
+
     /// Whether the DP should leave a CP that reports an unavailable source for
-    /// the next configured CP. Never with a single CP, and not once every
-    /// other CP in this round has already reported an unavailable source.
+    /// the next configured CP. Never with a single CP, and not once every CP
+    /// has been tried in this round.
     pub fn should_leave(&self, cp_count: usize) -> bool {
-        cp_count > 1 && self.consecutive_source_unavailable.saturating_add(1) < cp_count
+        cp_count > 1 && self.tried.len() < cp_count
     }
 
-    /// The DP left a CP because its source was unavailable.
-    pub fn record_left(&mut self) {
-        self.consecutive_source_unavailable = self.consecutive_source_unavailable.saturating_add(1);
-    }
-
-    /// A CP reported a reachable source, or the re-probe interval elapsed:
-    /// start a fresh round.
+    /// A CP with a reachable source delivered usable configuration, or the
+    /// re-probe interval elapsed: start a fresh round.
     pub fn reset(&mut self) {
-        self.consecutive_source_unavailable = 0;
+        self.tried.clear();
     }
 
-    /// CPs that reported an unavailable source since the last reset.
-    pub fn consecutive_source_unavailable(&self) -> usize {
-        self.consecutive_source_unavailable
+    /// CPs attempted in this round.
+    pub fn tried_count(&self) -> usize {
+        self.tried.len()
     }
 }
 
