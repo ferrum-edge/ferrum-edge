@@ -18802,7 +18802,9 @@ async fn handle_websocket_request_authenticated(
     // passive-health success and a least-latency sample for the target that
     // answered it (#7823). The breaker was settled when the handshake
     // returned; a session deadline that expired meanwhile is gateway-side and
-    // reports nothing here.
+    // reports nothing here. The status is the backend's own answer (`101`, or
+    // a `2xx` from an h2c backend); a mesh tunnel does not retain its
+    // handshake status and reports `101`.
     backend_dispatch::record_backend_outcome_no_conn_end(
         &state,
         &proxy,
@@ -18810,7 +18812,9 @@ async fn handle_websocket_request_authenticated(
         upstream_balancer.as_ref(),
         current_target.as_deref(),
         current_cb_target_key.as_deref(),
-        StatusCode::SWITCHING_PROTOCOLS.as_u16(),
+        backend_handshake
+            .backend_upgrade_status()
+            .unwrap_or(StatusCode::SWITCHING_PROTOCOLS.as_u16()),
         false,
         None,
         BreakerSettlement::none(),

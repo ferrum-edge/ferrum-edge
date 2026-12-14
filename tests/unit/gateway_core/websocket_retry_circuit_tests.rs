@@ -250,7 +250,7 @@ fn websocket_handshake_outcomes_reach_passive_health() {
         source.chars().filter(|c| !c.is_whitespace()).collect()
     }
     let failure_args = "&epoch.load_balancer,upstream_balancer.as_ref(),current_target.as_deref(),current_cb_target_key.as_deref(),ws_failure_status.as_u16(),ws_is_pre_wire,ws_outcome_error_class,";
-    let success_args = "&epoch.load_balancer,upstream_balancer.as_ref(),current_target.as_deref(),current_cb_target_key.as_deref(),StatusCode::SWITCHING_PROTOCOLS.as_u16(),false,None,";
+    let success_args = "&epoch.load_balancer,upstream_balancer.as_ref(),current_target.as_deref(),current_cb_target_key.as_deref(),backend_handshake.backend_upgrade_status().unwrap_or(StatusCode::SWITCHING_PROTOCOLS.as_u16()),false,None,";
     for (label, source) in [
         ("H1/H2", compact(include_str!("../../../src/proxy/mod.rs"))),
         (
