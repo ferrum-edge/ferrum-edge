@@ -1314,6 +1314,18 @@ pub(crate) fn annotate_gateway_mesh_metadata(
                 ctx.metadata.insert(metadata_key.to_string(), value.clone());
             }
         }
+        // The selected target pins the destination workload: report it, not
+        // the generated route the request matched (issue #7768).
+        if let Some((workload, app)) =
+            crate::plugins::mesh::telemetry_facts::pinned_destination_workload_labels(&target.tags)
+        {
+            ctx.metadata.insert(
+                "mesh.destination.workload".to_string(),
+                workload.into_owned(),
+            );
+            ctx.metadata
+                .insert("mesh.destination.app".to_string(), app.into_owned());
+        }
     }
     // Keep the typed label projection in step with the keys an eager request
     // carries, so mesh metrics built from it report the dispatched peer
