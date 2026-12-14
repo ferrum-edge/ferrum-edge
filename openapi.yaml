@@ -8348,7 +8348,9 @@ paths:
         derived from resource tables (proxies, consumers, plugin configs,
         upstreams, gateway trust bundles). Empty registry tenants appear even
         when they have zero resources. In file mode, returns the namespaces
-        captured at file load time (before namespace filtering).
+        captured at file load time (before namespace filtering). A DP returns
+        the namespace its control plane serves it, and a mesh data plane the
+        namespace of its mesh slice.
 
         The envelope carries name strings only, so it exposes no timestamps.
         Detail records for derived-only names are synthesized — see
