@@ -318,7 +318,13 @@ helm install ferrum-dp ./charts/ferrum-gateway -n ferrum \
 The CP example release renders the gRPC Service
 `ferrum-cp-ferrum-gateway-grpc:50051`; the paired DP example targets that exact
 DNS name. In general the name is `<chart-fullname>-grpc`, truncated as one DNS
-label. The quickstart pair explicitly opts into plaintext ClusterIP gRPC for
+label. The DP example's `dp.cpGrpcUrls`
+(`http://ferrum-cp-ferrum-gateway-grpc.ferrum.svc:50051`) embeds both the CP
+release name and its namespace: if you install the CP under another release
+name or in another namespace, set `dp.cpGrpcUrls` to
+`http://<cp-release>-ferrum-gateway-grpc.<cp-namespace>.svc:50051` (the CP
+release's install NOTES print it), or the DP never receives config and stays
+NotReady. The quickstart pair explicitly opts into plaintext ClusterIP gRPC for
 development. Production control planes should remove that opt-in, serve gRPC
 over TLS (`tls.cpGrpc` or a complete CP cert/key SOURCE pair), and have DPs pin
 CP trust (`tls.dpGrpc`).

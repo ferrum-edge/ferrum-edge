@@ -9,12 +9,21 @@
 #   helm install ferrum-dp ./charts/ferrum-gateway -n ferrum \
 #     --set image.tag=<published-tag> \
 #     -f charts/ferrum-gateway/examples/dp-values.yaml
+#
+# dp.cpGrpcUrls below assumes the CP was installed exactly as in cp-values.yaml:
+# release `ferrum-cp` in namespace `ferrum`. For any other CP release name or
+# namespace, edit it (or pass --set dp.cpGrpcUrls=...). The CP release's
+# install NOTES print the URL to use.
 mode: dp
 
 replicaCount: 3
 
 dp:
   # Single CP (simple) or comma-separated list for multi-CP failover.
+  # Form: http://<cp-release>-ferrum-gateway-grpc.<cp-namespace>.svc:50051
+  # (the CP's gRPC Service, `<chart-fullname>-grpc`). EDIT BOTH PARTS if the CP
+  # is not release `ferrum-cp` in namespace `ferrum`, or the DP never receives
+  # config and stays NotReady.
   cpGrpcUrls: "http://ferrum-cp-ferrum-gateway-grpc.ferrum.svc:50051"
   # failoverPrimaryRetrySeconds: "300"
   # Maximum applied-snapshot age while every CP is unreachable
