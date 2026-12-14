@@ -51,8 +51,12 @@ server errors.
    keepalives without rejecting requests; check the active actions before
    attributing 5xx responses to overload. Go to
    [FerrumGatewayOverloadSheddingActive](#ferrumgatewayoverloadsheddingactive).
-3. `GET /health` (credentialed) — `config_rejected: true` means the gateway is
-   serving an older configuration than the source of truth.
+3. `GET /health` (credentialed) — `config_rejected: true` means a full load
+   from the source of truth was rejected (or had to quarantine a plugin row)
+   and the gateway kept serving its last known-good configuration. The flag is
+   sticky: it clears only after a later accepted **full** reload with nothing
+   quarantined, so it can stay set after the source has been repaired (see
+   [FerrumGatewayDatabaseUnavailable](#ferrumgatewaydatabaseunavailable)).
 4. `ferrum_circuit_breakers{state="open"}` and
    `ferrum_upstream_unhealthy_targets` — an open breaker returns 503 without
    contacting the upstream.
@@ -230,8 +234,8 @@ listener.
 
 1. `GET /metrics` — break the failures down by `reason`. `error` is the
    catch-all; other reasons are more specific and more actionable.
-2. `ferrum_tls_cert_expiry_seconds` for `surface="frontend"` — an expired or
-   not-yet-valid leaf fails every handshake.
+2. `ferrum_tls_cert_expiry_seconds` for `surface="frontend_tls"` (`dtls` for
+   a DTLS listener) — an expired or not-yet-valid leaf fails every handshake.
 3. `ferrum_tls_cert_rotations_total` by `outcome` — a failed rotation can leave
    a listener serving a stale or broken chain.
 4. `ferrum_tls_source_fetch_failures_total` — the certificate source (file,
@@ -340,9 +344,11 @@ rejected for the duration.
 
 **First checks.**
 
-1. `GET /health` (credentialed) — `database.available` mirrors this gauge
-   exactly (they are the same in-process flag), and the block also carries the
-   DB type and pool statistics.
+1. `GET /health` (credentialed) — `database.status` (`connected` /
+   `disconnected`; type and pool statistics only while connected) is a
+   separate live probe, cached for 15 s with a 5 s timeout. It is not the
+   gauge's flag, which changes only when a poll completes, so during an outage
+   `/health` can report `disconnected` well before the gauge drops to `0`.
 2. `ferrum_database_poll_failures_total{reason}` — the reason tells you what
    kind of failure this is:
    - `connectivity` — the backend cannot be reached, or a reload against a
@@ -375,7 +381,15 @@ pool; TLS expiry on the database connection; an invalid configuration mutation
 to `1` and admin writes are accepted again — the poll loop recovers on its own
 and needs no gateway restart. For `validation_rejected`, find and repair the
 offending resource through the admin API (writes remain enabled precisely for
-this). For `migration_gate`, apply the pending migrations (`ferrum-edge run
+this). The repair is applied by the next incremental poll, but `config_rejected`
+and the `degraded` `/health` status stay set: they clear only after an accepted
+**full** reload with nothing quarantined, and an incremental poll never clears
+them. SQL and replica-set MongoDB pollers fall back to a full reload only after
+a poll failure, a cursor older than the retained change history, or repeated
+identical rejected deltas (`FERRUM_DB_REJECTED_DELTA_FULL_RELOAD_THRESHOLD`); a
+standalone MongoDB poller reloads in full every time and clears the flag on its
+next poll. So on SQL and replica-set MongoDB, once the repair is confirmed and the database is
+reachable, a rolling restart is the way to clear the flag. For `migration_gate`, apply the pending migrations (`ferrum-edge run
 --mode migrate` with `FERRUM_MIGRATE_ACTION=up`, or
 `FERRUM_AUTO_APPLY_PLUGIN_MIGRATIONS` for custom plugin schema).
 

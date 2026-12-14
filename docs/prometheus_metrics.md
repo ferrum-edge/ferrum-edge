@@ -282,6 +282,30 @@ Label sets are bounded by *configuration*, never by traffic or endpoint churn:
 
 **Suggested alert:** `increase(ferrum_backend_tls_reload_validation_failures_total[15m]) > 0` after a certificate rotation. The per-destination `WARN` lines name the proxy or plugin; the metric deliberately carries no destination label.
 
+### TLS certificate gauge `surface` values
+
+`ferrum_tls_cert_expiry_seconds` and `ferrum_tls_cert_not_before_seconds` take
+`surface` from the TLS inventory's usage records, a closed set (each `_PATH`
+setting below also covers its `_SOURCE` form):
+
+| `surface` | Material |
+|-----------|----------|
+| `frontend_tls` | `FERRUM_FRONTEND_TLS_CERT_PATH`, `FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH` |
+| `admin_tls` | `FERRUM_ADMIN_TLS_CERT_PATH`, `FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH` |
+| `dtls` | `FERRUM_DTLS_CERT_PATH`, `FERRUM_DTLS_CLIENT_CA_CERT_PATH` |
+| `backend_tls` | `FERRUM_TLS_CA_BUNDLE_PATH`, `FERRUM_BACKEND_TLS_CLIENT_CERT_PATH`, and proxy/upstream `backend_tls_client_cert_path` / `backend_tls_server_ca_cert_path` |
+| `mesh_route_dispatch` | `destination.backend_tls` client certificate and server CA of `mesh_route_dispatch` rules |
+| `gateway_svid` | `FERRUM_GATEWAY_SVID_CERT_PATH`, `FERRUM_GATEWAY_SVID_TRUST_BUNDLE_PATH` |
+| `database_tls` | `FERRUM_DB_TLS_CA_CERT_PATH`, `FERRUM_DB_TLS_CLIENT_CERT_PATH` |
+| `cp_grpc_tls` | `FERRUM_CP_GRPC_TLS_CERT_PATH`, `FERRUM_CP_GRPC_TLS_CLIENT_CA_PATH` |
+| `dp_grpc_tls` | `FERRUM_DP_GRPC_TLS_CA_CERT_PATH`, `FERRUM_DP_GRPC_TLS_CLIENT_CERT_PATH` |
+| `unknown` | Defensive fallback for an inventory entry with no usage record |
+
+A CA bundle reports its first certificate. A certificate used on several
+surfaces gets one series per surface. Keys, CRLs, OCSP responses and JWKS
+sources carry no certificate validity and produce no series here (revocation
+deadlines are `ferrum_tls_revocation_expiry_seconds`).
+
 ### `error_class` on request and stream counters
 
 `ferrum_requests_total{error_class}` is optional and closed. When an
