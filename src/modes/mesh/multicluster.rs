@@ -1623,6 +1623,7 @@ fn poll_targets_for_multi_cluster(
     poll_targets_for_multi_cluster_with_posture(multi_cluster, trust_bundle_domains, false)
 }
 
+#[cfg(test)]
 fn poll_targets_for_multi_cluster_with_posture(
     multi_cluster: &MultiClusterConfig,
     trust_bundle_domains: &std::collections::HashSet<TrustDomain>,
@@ -1637,9 +1638,9 @@ fn poll_targets_for_multi_cluster_with_posture(
     .0
 }
 
-/// [`poll_targets_for_multi_cluster_with_posture`] that also returns every
-/// refusal it observed. A refusal already in `already_warned` is logged at
-/// DEBUG instead of WARN.
+/// The remote clusters eligible for endpoint discovery under the given
+/// production posture, plus every refusal observed on the way. A refusal
+/// already in `already_warned` is logged at DEBUG instead of WARN.
 fn poll_targets_for_multi_cluster_reporting(
     multi_cluster: &MultiClusterConfig,
     trust_bundle_domains: &std::collections::HashSet<TrustDomain>,
