@@ -105,6 +105,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `response_committed` observers (releasing pre-wire `request_deduplication`
   in-flight ownership on the two pre-wire refusals).
 
+- **`body_validator` accepts JSON Schemas up to its documented 32-level depth
+  (#7670).** The generic 10-level plugin-config depth check ran first, so any
+  `json_schema` / `response_json_schema` deeper than 9 levels (a payload only
+  five objects deep) was refused. Those two fields are now bounded by the
+  plugin's own schema audit; other `body_validator` fields keep the 10-level
+  limit.
+
 - **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
   `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
   named in the process-global `Alt-Svc: h3=":<port>"` header, for deployments
