@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Gateway API `TLSRoute` Terminate mode (`TLSRouteModeTerminate`).** Added end-to-end support for `protocol: TLS` listeners with `tls.mode: Terminate` (and omitted mode, the Gateway API default) across Gateway and ListenerSet admission, multi-certificate `SniCertResolver` frontend TLS collection (including stream-only DP ingestion when `FERRUM_PROXY_HTTPS_PORT=0` and cross-namespace ListenerSet serving alignment with the owning Gateway's namespace), incremental GEP-1713 same-port `ProtocolConflict` / cross-namespace credential conflict arbitration, `TLSRoute` materialization (`frontend_tls: true, passthrough: false`, including catch-all `hosts: []` normalization), homogeneous terminating-TLS SNI stream proxy validation and grouping (`Proxy::joins_terminating_tls_sni_plane`), a scoped ALPN-free stream `rustls::ServerConfig` in `StreamListenerManager` (preserving existing ALPN negotiation on legacy/mesh terminating TCP listeners), fail-closed transport-posture enforcement across live `Passthrough <-> Terminate` reloads, non-destructive ClientHello SNI routing with plaintext-fallback disabled on terminating listeners, and buffered rustls post-handshake `server_name()` verification before backend relay (declining kTLS handoff on SNI-routed terminating listeners). Bumps `CONFIG_SYNC_PROTOCOL_REVISION` from `10` to `11` for `GatewayConfig.stream_tls_alpn_disabled_ports` (CP and DP peers must run matching builds). Removes the `TLSRoute` Terminate mode entry from `docs/known_limitations.md`.
 - **DestinationRule `outlierDetection` extended fields (`consecutiveGatewayErrors`, `consecutiveLocalOriginFailures`, `splitExternalLocalOriginErrors`, `minHealthPercent`).** Passive health checks and Istio `DestinationRule` translation (top-level, `portLevelSettings`, and `subsets`) now enforce independent consecutive gateway-error (`502`/`503`/`504`) and split local-origin connection-failure buckets alongside `consecutive5xxErrors`, plus Envoy-compatible `minHealthPercent` panic-floor re-admission across both bitset (`<= 128`) and vector (`> 128`) load-balancer paths. Native `PassiveHealthCheck` configuration and `openapi.yaml` expose the matching fields, and these fields are no longer reported in `status.ferrum.translation.deferred_fields`.
 
+### Deprecated
+
+- **A query string or fragment in `api_chargeback_sink` `clickhouse.url`
+  (#7660).** The sink replaces the URL query with its own INSERT parameters,
+  so settings written there never reached ClickHouse. Such a URL is still
+  accepted but now logs a configuration warning; set them in
+  `clickhouse.insert_query_params`. A future release will refuse them.
+
 ### Fixed
 
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
@@ -35,6 +43,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **The egress-scope diagnostics apply Sidecar identity narrowing (#7841).**
+  With Sidecar enforcement and `FERRUM_MESH_SIDECAR_IDENTITY_NARROWING` on,
+  `GET /mesh/egress-scope` listed, and `POST /mesh/egress-scope/test` admitted,
+  the workload address of a service outside the Sidecar's egress scope, which
+  the live `REGISTRY_ONLY` registry refuses. The snapshot now keeps only the
+  workloads of admitted services, as the slice does, and the dry-run preview
+  shows the narrowing enforcement would apply.
+
 - **EgressGateway mTLS listeners require a client certificate under
   PERMISSIVE.** EgressGateway resolves PeerAuthentication PERMISSIVE with a
   trust anchor to required client authentication, but the SPIFFE client
@@ -54,6 +70,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `sync_mode: redis` and no `redis_url` reported a rate-limiter problem.
   The message now starts with the calling plugin's name
   (`ai_semantic_cache: \`redis_url\` is required when \`sync_mode=redis\``).
+
+- **`ferrum-gateway` chart declares only the container ports a listener binds
+  (#7787).** The Deployment declared `proxy-https` (and `proxy-h3-udp` with
+  HTTP/3) without frontend TLS, `admin-https` without admin TLS, and
+  `proxy-http`/`proxy-https` (and any `streamPorts`) in `cp` mode, which runs no
+  proxy; the gateway listens on none of them there. The Deployment and the proxy
+  and admin Services now share one set of listener predicates in
+  `_helpers.tpl`, so the pod no longer advertises refused ports, and a `cp`
+  release's NetworkPolicy no longer opens `streamPorts`. Services render as
+  before. When the pod may hand the binary a `ferrum.conf` (`FERRUM_CONF_PATH` or
+  one of its resolver suffixes, a `secretFileMounts` entry for it, or a mount
+  covering `/etc/ferrum/ferrum.conf` or `/app/ferrum.conf`), the HTTPS container
+  ports stay declared as before, since that file can supply TLS the chart
+  cannot read.
 
 - **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
 
@@ -123,6 +153,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Releases already spooling at the mount root should keep that path or migrate
   while stopped, as documented in the chart README.
 
+- **`api_chargeback_sink` refuses an unusable `spool.dir` at admission
+  (#7660).** A `spool.dir` that starts with a `.` component or contains any
+  `..` component passed `validate` and the Admin API, then always aborted
+  `run` with "managed spool path ... is outside root", because the managed-path
+  containment check compares lexically normalized paths with `spool.dir` as
+  written. Such a path is now refused by `validate` and plugin-config
+  create/update with a message that names the problem; absolute paths and
+  plain relative paths such as `spool` are unchanged.
+
 - **Rebuild the route table when a reload only reorders regex routes.**
   Regex listen paths match first-wins in configuration order, but a file-mode
   reload that only permuted proxies with fixed `updated_at` values produced an
@@ -159,6 +198,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still succeeded. Helm CI now parses the rendered documents and requires one
   metrics Service per scraped Deployment.
 
+- **`request_size_limiting` and `request_mirror` log metadata is no longer
+  redacted (#7654).** The value-free fields these plugins document for
+  transaction logs (`request_size_limiting.reason` / `.instance` /
+  `.limit_bytes` / `.observed_bytes`, `mirror_plugin_id`,
+  `response_size_bytes`, `mirror_response_advertised_size_bytes`) are now
+  reviewed built-in metadata names, so log sinks emit them instead of
+  `[REDACTED]`; the three `request_mirror` names only on the mirror's own
+  summary. `ai_token_metrics` with a non-default `metadata_prefix` is
+  documented to need `FERRUM_LOG_SAFE_METADATA_KEYS`.
+
 - **`tcp_logging` no longer loses the first batch after the collector restarts
   (#7644).** Nothing read from the cached collector connection, so after the
   collector closed it (restart, crash, rolling deploy) the next batch was
@@ -186,6 +235,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   five objects deep) was refused. Those two fields are now bounded by the
   plugin's own schema audit; other `body_validator` fields keep the 10-level
   limit.
+
+- **`GET /api-specs` rejects malformed percent-encoding in its filters
+  (#7657).** A recognized filter value (`proxy_id`, `spec_version`,
+  `title_contains`, `has_tag`, `limit`, ...) with a `%` that is not followed by
+  two hex digits (`%ZZ`, `%`, `a%2`) was decoded leniently and silently matched
+  nothing; it now gets the documented `400`, like invalid UTF-8 already did.
+  Malformed unknown parameter names are still ignored.
 
 - **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
   `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
