@@ -1405,6 +1405,25 @@ fn injected_shape_matches(
     if sidecar != &sidecar_container(config, pod, namespace.as_str(), &app_probes) {
         return Ok(false);
     }
+    // The SPIRE Agent socket volume is part of the injected shape (issue #7860):
+    // a reinvocation after another mutation replaced or removed it must not be
+    // admitted as already injected, or the sidecar would start with a mount that
+    // carries no Workload API socket.
+    if let Some(spire) = &config.spire_agent_socket {
+        let expected = spire_agent_socket_volume(spire);
+        let present = pod
+            .pointer("/spec/volumes")
+            .and_then(Value::as_array)
+            .and_then(|volumes| {
+                volumes.iter().find(|volume| {
+                    volume.get("name").and_then(Value::as_str)
+                        == Some(SPIRE_AGENT_SOCKET_VOLUME_NAME)
+                })
+            });
+        if present != Some(&expected) {
+            return Ok(false);
+        }
+    }
 
     if config.capture_mode != CaptureMode::Iptables {
         return Ok(true);
@@ -1845,7 +1864,10 @@ fn sidecar_env(
     // over the Workload API from the volume `sidecar_container` mounts.
     if let Some(spire) = &config.spire_agent_socket {
         env.push(json!({"name": "FERRUM_MESH_CA_BACKEND", "value": "spire_agent"}));
-        env.push(json!({"name": "FERRUM_MESH_SPIRE_AGENT_SOCKET", "value": spire.socket_path()}));
+        env.push(json!({
+            "name": "FERRUM_MESH_SPIRE_AGENT_SOCKET",
+            "value": escape_kubernetes_env_value(&spire.socket_path())
+        }));
     }
     // Sidecar UDP capture is ENABLED (#1808): the init container installs the UDP
     // TPROXY rules (see `capture_config`) and the mesh runtime binds the UDP
@@ -1912,7 +1934,10 @@ fn sidecar_env(
     // verifying credential by `kid` and refuses a token without one.
     match &config.jwt_key_id {
         Some(JwtKeyIdSource::Static(kid)) => {
-            env.push(json!({"name": "FERRUM_CP_DP_GRPC_JWT_KEY_ID", "value": kid}));
+            env.push(json!({
+                "name": "FERRUM_CP_DP_GRPC_JWT_KEY_ID",
+                "value": escape_kubernetes_env_value(kid)
+            }));
         }
         Some(JwtKeyIdSource::SecretKey(secret_ref)) => {
             env.push(json!({
@@ -2001,6 +2026,13 @@ fn sidecar_container(
         );
     }
     container
+}
+
+/// Escape a literal for a container `env[].value`. Kubernetes expands
+/// `$(VAR)` references in that field and reduces `$$` to `$`, so a literal `$`
+/// is written as `$$` to reach the process unchanged.
+fn escape_kubernetes_env_value(value: &str) -> String {
+    value.replace('$', "$$")
 }
 
 /// The pod volume that carries the SPIRE Agent socket (issue #7860).

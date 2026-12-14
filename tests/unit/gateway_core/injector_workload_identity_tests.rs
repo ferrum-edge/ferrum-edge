@@ -412,3 +412,62 @@ fn invalid_identity_and_key_id_settings_fail_injector_startup() {
         assert!(err.contains(expected), "{vars:?}: {err}");
     }
 }
+
+#[test]
+fn reinvocation_refuses_an_injected_pod_whose_socket_volume_was_replaced() {
+    let config = parse(&[(
+        "FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH",
+        "/run/spire/sockets",
+    )])
+    .expect("config");
+    let original = pod();
+    let mut injected = apply(&original, &patch_ops(&admit(&config, &original)));
+    // Another mutating webhook swaps the socket volume for an empty directory.
+    injected["spec"]["volumes"] = json!([{"name": SPIRE_AGENT_SOCKET_VOLUME_NAME, "emptyDir": {}}]);
+    let response = admit(&config, &injected);
+    assert_eq!(
+        response.pointer("/response/allowed"),
+        Some(&json!(false)),
+        "a socket mount with no Workload API socket must not be admitted: {response}"
+    );
+
+    // Dropping the volume entirely is refused as well (the sidecar is present).
+    injected["spec"]
+        .as_object_mut()
+        .expect("spec")
+        .remove("volumes");
+    let response = admit(&config, &injected);
+    assert_eq!(response.pointer("/response/allowed"), Some(&json!(false)));
+}
+
+#[test]
+fn dollar_signs_reach_the_sidecar_literally() {
+    // Kubernetes expands `$(VAR)` in `env[].value` and reduces `$$` to `$`.
+    let config = parse(&[
+        ("FERRUM_INJECTOR_JWT_KEY_ID", "tenant$$key$(HOME)"),
+        (
+            "FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH",
+            "/run/spire/sockets",
+        ),
+        (
+            "FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_MOUNT_PATH",
+            "/run/$spire",
+        ),
+    ])
+    .expect("config");
+    let injected = apply(&pod(), &patch_ops(&admit(&config, &pod())));
+    let sidecar = sidecar(&injected);
+    assert_eq!(
+        env_entry(sidecar, "FERRUM_CP_DP_GRPC_JWT_KEY_ID").and_then(|e| e.get("value")),
+        Some(&json!("tenant$$$$key$$(HOME)"))
+    );
+    assert_eq!(
+        env_entry(sidecar, "FERRUM_MESH_SPIRE_AGENT_SOCKET").and_then(|e| e.get("value")),
+        Some(&json!("/run/$$spire/agent.sock"))
+    );
+    // `mountPath` is not subject to expansion and stays literal.
+    assert_eq!(
+        sidecar["volumeMounts"][0]["mountPath"],
+        json!("/run/$spire")
+    );
+}
