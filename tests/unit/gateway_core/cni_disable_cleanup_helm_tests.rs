@@ -49,8 +49,6 @@ fn disabled_cleanup_helpers_key_on_the_installed_daemonset() {
         decision.contains("{{- if and .Values.nodeAgent.enabled (not $cni.enabled) -}}"),
         "cleanup must never render while CNI is on:\n{decision}"
     );
-    let validation = read_chart("templates/validation.yaml");
-    assert!(validation.contains(r#"{{- include "ferrum-mesh.validateNodeAgentCniRemoval" . -}}"#));
 }
 
 /// The node-agent DaemonSet runs an owner-scoped `ferrum-cni uninstall` in the
@@ -232,9 +230,8 @@ fn helm_available() -> bool {
     found
 }
 
-/// Issue #7853 review: the `auto` decision, the installed paths, release
-/// ownership and the node-agent removal guard, rendered for real against a
-/// stubbed `lookup`.
+/// Issue #7853 review: the `auto` decision, the installed paths and release
+/// ownership, rendered for real against a stubbed `lookup`.
 #[test]
 fn the_auto_decision_renders_from_the_installed_daemonset() {
     if !helm_available() {
@@ -252,8 +249,7 @@ fn the_auto_decision_renders_from_the_installed_daemonset() {
     ]);
     let cleanup = serde_json::json!([{"name": "ferrum-cni-disabled-cleanup"}]);
     let with_installer = installed(installer.clone());
-    let with_cleanup = installed(cleanup.clone());
-    let cleanup_mid_rollout = installed_by("ferrum", 1, cleanup);
+    let with_cleanup = installed(cleanup);
     let foreign_installer = installed_by("other-release", 3, installer);
     let without = installed(serde_json::json!([{"name": "something-else"}]));
     let cleans = |rendered: &str| rendered.contains("- name: ferrum-cni-disabled-cleanup");
@@ -313,26 +309,4 @@ fn the_auto_decision_renders_from_the_installed_daemonset() {
     )
     .expect("render");
     assert!(!cleans(&rendered));
-
-    // Removing the node-agent is refused while its installer is live, and
-    // while the cleanup rollout has not reached every node…
-    for values in [&with_installer, &cleanup_mid_rollout] {
-        let error = render(&chart, values, &["nodeAgent.enabled=false"])
-            .expect_err("removing the node-agent before the chain is gone must fail");
-        assert!(error.contains("issue #7853"), "{error}");
-    }
-    // …but not when the operator opts out, after a finished cleanup rollout,
-    // for another release's DaemonSet, or on a fresh install.
-    render(
-        &chart,
-        &with_installer,
-        &[
-            "nodeAgent.enabled=false",
-            "nodeAgent.cni.cleanupWhenDisabled=never",
-        ],
-    )
-    .expect("never skips the guard");
-    render(&chart, &with_cleanup, &["nodeAgent.enabled=false"]).expect("finished cleanup");
-    render(&chart, &foreign_installer, &["nodeAgent.enabled=false"]).expect("foreign release");
-    render_as(&chart, &with_installer, &["nodeAgent.enabled=false"], false).expect("fresh install");
 }

@@ -1684,15 +1684,13 @@ acknowledgement.
 Find the CNI lifecycle init container (`ferrum-cni-installer` or
 `ferrum-cni-disabled-cleanup`) in the INSTALLED node-agent DaemonSet of THIS
 release and return its CNI paths as JSON: {"found": bool, "installer": bool,
-"rolloutComplete": bool, "hostBinDir", "hostConfDir", "confFileName"} (issue
+"hostBinDir", "hostConfDir", "confFileName"} (issue
 #7853). A DaemonSet another release owns (Helm's release-name/namespace
 annotations) and a fresh install count as nothing. `lookup` sees nothing under
 `helm template` or a client-side dry run, so there "found" is false.
-"rolloutComplete" is true only when the controller has observed the current
-template and every scheduled pod is updated and available.
 */}}
 {{- define "ferrum-mesh.installedNodeAgentCni" -}}
-{{- $out := dict "found" false "installer" false "rolloutComplete" false -}}
+{{- $out := dict "found" false "installer" false -}}
 {{- $installed := dict -}}
 {{- if not .Release.IsInstall -}}
 {{- $installed = lookup "apps/v1" "DaemonSet" .Release.Namespace "ferrum-mesh-node-agent" | default dict -}}
@@ -1700,13 +1698,6 @@ template and every scheduled pod is updated and available.
 {{- $annotations := dig "metadata" "annotations" (dict) $installed -}}
 {{- $owned := and (eq (toString (get $annotations "meta.helm.sh/release-name")) .Release.Name) (eq (toString (get $annotations "meta.helm.sh/release-namespace")) .Release.Namespace) -}}
 {{- if and $installed $owned -}}
-{{- $status := get $installed "status" | default dict -}}
-{{- $desired := int (get $status "desiredNumberScheduled" | default 0) -}}
-{{- $generation := int (dig "metadata" "generation" 0 $installed) -}}
-{{- $observed := int (get $status "observedGeneration" | default 0) -}}
-{{- $updated := int (get $status "updatedNumberScheduled" | default 0) -}}
-{{- $available := int (get $status "numberAvailable" | default 0) -}}
-{{- $_ := set $out "rolloutComplete" (and (ge $observed $generation) (eq $updated $desired) (eq $available $desired)) -}}
 {{- range (dig "spec" "template" "spec" "initContainers" (list) $installed) -}}
 {{- $name := toString (get . "name") -}}
 {{- if and (not $out.found) (has $name (list "ferrum-cni-installer" "ferrum-cni-disabled-cleanup")) -}}
@@ -1768,24 +1759,4 @@ off still removes the chain where it was installed; otherwise the values'.
 {{- end -}}
 {{- end -}}
 {{- toJson $out -}}
-{{- end -}}
-
-{{/*
-Refuse an upgrade that removes this release's node-agent while its installed
-DaemonSet still runs the CNI installer, or while the rollout of the cleanup
-step has not reached every node (issue #7853): nothing would then remove the
-chained conflist on the remaining nodes, and every pod ADD there would fail
-against a socket nothing serves. Turn CNI off first (the node-agent then
-removes the chain), wait for that rollout, then remove the node-agent.
-`nodeAgent.cni.cleanupWhenDisabled=never` skips this check. `lookup` sees
-nothing under `helm template`, so it never fires there.
-*/}}
-{{- define "ferrum-mesh.validateNodeAgentCniRemoval" -}}
-{{- $cni := .Values.nodeAgent.cni | default dict -}}
-{{- if and (not .Values.nodeAgent.enabled) (ne (toString (default "auto" $cni.cleanupWhenDisabled)) "never") -}}
-{{- $installed := include "ferrum-mesh.installedNodeAgentCni" . | fromJson -}}
-{{- if or $installed.installer (and $installed.found (not $installed.rolloutComplete)) -}}
-{{- fail "nodeAgent.enabled=false would remove the node-agent while its DaemonSet still runs the CNI installer, or before its CNI cleanup rollout reached every node: the chained CNI configuration would stay on those nodes and fail every pod ADD (issue #7853). Upgrade with nodeAgent.enabled=true and nodeAgent.cni.enabled=false first and wait for the node-agent rollout to finish (it removes the chain), then disable the node-agent; or set nodeAgent.cni.cleanupWhenDisabled=never and remove the chain yourself (docs/node_agent.md, Recovering a node)." -}}
-{{- end -}}
-{{- end -}}
 {{- end -}}

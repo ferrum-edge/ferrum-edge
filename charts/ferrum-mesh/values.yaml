@@ -954,10 +954,9 @@ nodeAgent:
     # `helm uninstall` cleanup hook below is rendered too. Both use the paths
     # of the installed installer when `lookup` finds it, so changing
     # hostBinDir/hostConfDir/confFileName in the same upgrade is safe.
-    # Unless this is `never`, an upgrade that sets nodeAgent.enabled=false while
-    # this release's node-agent still runs the CNI installer, or before its
-    # cleanup rollout reached every node, is refused: turn CNI off first, let
-    # the node-agent roll out, then disable it.
+    # Only the node-agent can remove the chain: turn CNI off first, let the
+    # node-agent roll out to every node, and only then set
+    # nodeAgent.enabled=false.
     cleanupWhenDisabled: auto
     # Primary CNI to chain behind. The installer finds an existing config
     # whose plugin list contains this `type` (calico, cilium-cni, bridge,
