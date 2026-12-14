@@ -862,7 +862,7 @@ impl<'a> GatewayApiStatusIndexes<'a> {
 
 /// Backend Service `(namespace, name)` targets named by an HTTP-family route.
 ///
-/// Mirrors [`route_unresolved_backend_ref_reason`]'s traversal: core-group
+/// Mirrors [`route_unresolved_backend_ref`]'s traversal: core-group
 /// `Service` kind only, zero-weight refs skipped (they receive no traffic, so a
 /// policy on them is not effective for this Gateway).
 fn route_backend_service_targets(route: &K8sObject) -> Vec<(&str, &str)> {
@@ -2805,10 +2805,21 @@ fn route_status(
                     // which would report a well-formed object as malformed.
                     // Reference resolution is independent of the unsupported
                     // field, so it is still reported on its own terms.
-                    let unresolved_refs_reason =
-                        route_unresolved_backend_ref_reason(object, indexes);
-                    let resolved_refs = unresolved_refs_reason.is_none();
-                    let resolved_refs_reason = unresolved_refs_reason.unwrap_or("ResolvedRefs");
+                    let unresolved_ref = route_unresolved_backend_ref(object, indexes);
+                    let resolved_refs = unresolved_ref.is_none();
+                    let resolved_refs_reason = unresolved_ref
+                        .as_ref()
+                        .map_or("ResolvedRefs", |unresolved| unresolved.reason);
+                    // Name the unresolved backendRef's cause too (issue #7806).
+                    let unresolved_detail = unresolved_ref
+                        .and_then(|unresolved| unresolved.detail)
+                        .map(|detail| {
+                            format!(
+                                "; could not resolve all backendRefs: \
+                                 {resolved_refs_reason}: {detail}"
+                            )
+                        })
+                        .unwrap_or_default();
                     (
                         false,
                         resolved_refs,
@@ -2819,7 +2830,9 @@ fn route_status(
                             "UnsupportedValue"
                         },
                         resolved_refs_reason,
-                        format!("Ferrum does not implement this route shape: {error}"),
+                        format!(
+                            "Ferrum does not implement this route shape: {error}{unresolved_detail}"
+                        ),
                     )
                 } else {
                     (
@@ -4340,15 +4353,9 @@ fn gateway_listener_programmed(
     )
 }
 
-fn route_unresolved_backend_ref_reason(
-    route: &K8sObject,
-    indexes: &GatewayApiStatusIndexes<'_>,
-) -> Option<&'static str> {
-    route_unresolved_backend_ref(route, indexes).map(|unresolved| unresolved.reason)
-}
-
-/// [`route_unresolved_backend_ref_reason`] with the first unresolved
-/// backendRef's cause, for the condition message (issue #7806).
+/// The first unresolved non-zero-weight backendRef of a route, with its
+/// `ResolvedRefs` reason and, where the reason alone cannot tell causes apart,
+/// a detail for the condition message (issue #7806).
 fn route_unresolved_backend_ref(
     route: &K8sObject,
     indexes: &GatewayApiStatusIndexes<'_>,

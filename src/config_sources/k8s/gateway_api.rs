@@ -17713,6 +17713,11 @@ mod tests {
             err.to_string()
                 .contains("requires a matching ReferenceGrant")
         );
+        // The refusal names the backendRef it refused (issue #7806).
+        assert!(
+            err.to_string().contains("Service \"backend\"/\"db\""),
+            "{err}"
+        );
     }
 
     #[test]

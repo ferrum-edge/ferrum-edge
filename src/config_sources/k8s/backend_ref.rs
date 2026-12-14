@@ -229,9 +229,10 @@ pub(crate) fn checked_backend_namespace_with_grant_policy(
         return Err(invalid_resource(
             object,
             format!(
-                "{from_kind} backendRef to {} in namespace {backend_namespace:?} requires a \
-                 matching ReferenceGrant",
-                backend_kind.kind()
+                "{from_kind} backendRef to {} {backend_namespace:?}/{:?} in another namespace \
+                 requires a matching ReferenceGrant",
+                backend_kind.kind(),
+                backend_name.unwrap_or_default()
             ),
         ));
     }

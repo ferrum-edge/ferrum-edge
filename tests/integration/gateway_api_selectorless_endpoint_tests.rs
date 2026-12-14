@@ -1226,3 +1226,42 @@ fn missing_reference_grant_keeps_its_body_and_names_the_backend_ref() {
         "the condition must name the backendRef and the missing grant: {message}"
     );
 }
+
+#[test]
+fn unsupported_route_shape_still_names_the_attribution_refusal() {
+    // A route Ferrum refuses for an unimplemented filter still reports its
+    // backendRefs on their own terms, and the message names the cause.
+    let mut objects = same_namespace_fixture(
+        json!([endpoint("10.2.0.20")]),
+        vec![pod("hr", "payroll-db-0", "10.2.0.20")],
+    );
+    objects[2] = object(
+        "HTTPRoute",
+        "store",
+        "tenant-a",
+        "gateway.networking.k8s.io/v1",
+        json!({
+            "parentRefs": [{ "name": "shared" }],
+            "hostnames": ["store.example.com"],
+            "rules": [{
+                "matches": [{ "path": { "type": "PathPrefix", "value": "/" } }],
+                "filters": [{
+                    "type": "RequestRedirect",
+                    "requestRedirect": { "path": { "type": "ReplaceQuery" } }
+                }],
+                "backendRefs": [{ "name": "payroll", "port": 8080 }]
+            }]
+        }),
+    );
+    let (accepted, accepted_reason) =
+        route_condition(&objects, options(), "HTTPRoute", "store", "Accepted");
+    assert_eq!(accepted, "False");
+    assert_eq!(accepted_reason.as_deref(), Some("UnsupportedValue"));
+    let (_, resolved_reason) = resolved_refs(&objects, options());
+    assert_eq!(resolved_reason.as_deref(), Some("RefNotPermitted"));
+    let message = resolved_refs_message(&objects, options());
+    assert!(
+        message.contains(REFUSAL) && message.contains("a ReferenceGrant does not apply"),
+        "{message}"
+    );
+}
