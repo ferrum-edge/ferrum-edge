@@ -18699,23 +18699,6 @@ async fn handle_websocket_request_authenticated(
     ) {
         cb.settle(cb_probe.take_slot(), BreakerOutcome::Success);
     }
-    // The successful handshake is also a passive-health success and a
-    // least-latency sample for the target that answered it (#7823); the
-    // breaker was settled just above.
-    backend_dispatch::record_backend_outcome_no_conn_end(
-        &state,
-        &proxy,
-        &epoch.load_balancer,
-        upstream_balancer.as_ref(),
-        current_target.as_deref(),
-        current_cb_target_key.as_deref(),
-        StatusCode::SWITCHING_PROTOCOLS.as_u16(),
-        false,
-        None,
-        BreakerSettlement::none(),
-        true,
-        backend_admission_start.elapsed(),
-    );
 
     if ws_session_deadline.at <= tokio::time::Instant::now() {
         let (status, body, phase) = match ws_session_deadline.reason {
@@ -18779,6 +18762,22 @@ async fn handle_websocket_request_authenticated(
                         backend_elapsed: backend_admission_start.elapsed(),
                     });
                 }
+                // The same fault reaches passive health and least-latency as a
+                // failed handshake (#7823); the breaker already saw a success.
+                backend_dispatch::record_backend_outcome_no_conn_end(
+                    &state,
+                    &proxy,
+                    &epoch.load_balancer,
+                    upstream_balancer.as_ref(),
+                    current_target.as_deref(),
+                    current_cb_target_key.as_deref(),
+                    502,
+                    false,
+                    Some(retry::ErrorClass::ProtocolError),
+                    BreakerSettlement::none(),
+                    true,
+                    backend_admission_start.elapsed(),
+                );
                 log_rejected_request_with_path(
                     &plugins,
                     &ctx,
@@ -18799,6 +18798,25 @@ async fn handle_websocket_request_authenticated(
             }
         },
     };
+    // A completed handshake whose extension answer was accepted is a
+    // passive-health success and a least-latency sample for the target that
+    // answered it (#7823). The breaker was settled when the handshake
+    // returned; a session deadline that expired meanwhile is gateway-side and
+    // reports nothing here.
+    backend_dispatch::record_backend_outcome_no_conn_end(
+        &state,
+        &proxy,
+        &epoch.load_balancer,
+        upstream_balancer.as_ref(),
+        current_target.as_deref(),
+        current_cb_target_key.as_deref(),
+        StatusCode::SWITCHING_PROTOCOLS.as_u16(),
+        false,
+        None,
+        BreakerSettlement::none(),
+        true,
+        backend_admission_start.elapsed(),
+    );
 
     let ws_lb_guard =
         LoadBalancerConnectionGuard::new(current_target.as_deref(), upstream_balancer.as_deref());

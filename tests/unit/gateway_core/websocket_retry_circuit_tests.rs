@@ -241,7 +241,8 @@ fn h3_websocket_retry_maps_helper_none_to_current_target_fallthrough() {
 /// Issue #7823: both WebSocket handlers report every dispatched handshake
 /// attempt (failed, retried or final) and the successful handshake to passive
 /// health and least-latency, with the breaker skipped because each site
-/// settles it separately. The H1/H2 path is also covered end to end by the
+/// settles it separately. The success is reported only after the backend's
+/// permessage-deflate answer is accepted. The H1/H2 path is also covered end to end by the
 /// functional test `test_websocket_upgrade_failures_reach_passive_health`.
 #[test]
 fn websocket_handshake_outcomes_reach_passive_health() {
@@ -274,12 +275,21 @@ fn websocket_handshake_outcomes_reach_passive_health() {
         let success = source
             .find(success_args)
             .unwrap_or_else(|| panic!("{label}: the successful handshake is reported"));
-        let settled = source[..success]
-            .rfind("BreakerOutcome::Success")
-            .unwrap_or_else(|| panic!("{label}: the breaker success precedes the report"));
+        assert_eq!(
+            source.matches(success_args).count(),
+            1,
+            "{label}: one success report per handshake"
+        );
+        // Reported only once the backend's permessage-deflate answer has been
+        // accepted; an invalid answer is reported as a protocol failure.
+        let deflate = source[..success]
+            .rfind("letws_deflate_negotiation=matchws_deflate_termination{")
+            .unwrap_or_else(|| panic!("{label}: the success follows the deflate negotiation"));
         assert!(
-            success - settled < 600,
-            "{label}: reported beside the breaker success"
+            source[deflate..success].contains(
+                "current_cb_target_key.as_deref(),502,false,Some(retry::ErrorClass::ProtocolError),"
+            ),
+            "{label}: an invalid extension answer is reported as a failed handshake"
         );
     }
 }

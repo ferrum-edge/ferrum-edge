@@ -43,7 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sample nor a failure penalty, and a successful upgrade could not clear a
   passive mark. Every dispatched handshake attempt (including one a retry
   rotates away from) and every successful upgrade is now reported, as for
-  plain HTTP; gateway-side refusals that dialed nothing stay neutral.
+  plain HTTP. An upgrade whose backend `permessage-deflate` answer the gateway
+  rejects counts as a failure, and gateway-side refusals that dialed nothing
+  stay neutral.
 
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,

@@ -1635,23 +1635,6 @@ pub(crate) async fn handle_h3_websocket(
             crate::circuit_breaker::BreakerOutcome::Success,
         );
     }
-    // The successful handshake is also a passive-health success and a
-    // least-latency sample for the target that answered it (#7823); the
-    // breaker was settled just above.
-    crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
-        &state,
-        &proxy,
-        &epoch.load_balancer,
-        upstream_balancer.as_ref(),
-        current_target.as_deref(),
-        current_cb_target_key.as_deref(),
-        StatusCode::SWITCHING_PROTOCOLS.as_u16(),
-        false,
-        None,
-        crate::proxy::BreakerSettlement::none(),
-        true,
-        backend_admission_start.elapsed(),
-    );
 
     if ws_session_deadline.at <= tokio::time::Instant::now() {
         let (status, body, phase) = h3_websocket_deadline_rejection(ws_session_deadline.reason);
@@ -1706,6 +1689,22 @@ pub(crate) async fn handle_h3_websocket(
                         backend_elapsed: backend_admission_start.elapsed(),
                     });
                 }
+                // The same fault reaches passive health and least-latency as a
+                // failed handshake (#7823); the breaker already saw a success.
+                crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
+                    &state,
+                    &proxy,
+                    &epoch.load_balancer,
+                    upstream_balancer.as_ref(),
+                    current_target.as_deref(),
+                    current_cb_target_key.as_deref(),
+                    502,
+                    false,
+                    Some(retry::ErrorClass::ProtocolError),
+                    crate::proxy::BreakerSettlement::none(),
+                    true,
+                    backend_admission_start.elapsed(),
+                );
                 // Boxed: this future is polled inside `handle_h3_request`'s
                 // stack budget, so the reject ladder must not add inline slots.
                 Box::pin(async {
@@ -1733,6 +1732,25 @@ pub(crate) async fn handle_h3_websocket(
             }
         },
     };
+    // A completed handshake whose extension answer was accepted is a
+    // passive-health success and a least-latency sample for the target that
+    // answered it (#7823). The breaker was settled when the handshake
+    // returned; a session deadline that expired meanwhile is gateway-side and
+    // reports nothing here.
+    crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
+        &state,
+        &proxy,
+        &epoch.load_balancer,
+        upstream_balancer.as_ref(),
+        current_target.as_deref(),
+        current_cb_target_key.as_deref(),
+        StatusCode::SWITCHING_PROTOCOLS.as_u16(),
+        false,
+        None,
+        crate::proxy::BreakerSettlement::none(),
+        true,
+        backend_admission_start.elapsed(),
+    );
 
     // Capture the LB connection guard NOW — before the 200 is sent — so
     // a panic anywhere below still releases the per-target connection
