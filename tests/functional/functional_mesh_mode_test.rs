@@ -5088,7 +5088,24 @@ async fn observe_mesh_exporter(
     admin_port: u16,
     source_outbound_port: u16,
 ) -> Result<MeshExporterObservation, String> {
-    let before = mesh_red_sample(&scrape_mesh_admin_metrics(admin_port).await?);
+    // The convergence calls before this point record asynchronously: take the
+    // baseline only once two scrapes a render interval apart agree, so a late
+    // convergence sample is never counted as an observed call.
+    let settle_deadline = Instant::now() + Duration::from_secs(10);
+    let mut before = mesh_red_sample(&scrape_mesh_admin_metrics(admin_port).await?);
+    loop {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let next = mesh_red_sample(&scrape_mesh_admin_metrics(admin_port).await?);
+        if next == before {
+            break;
+        }
+        if Instant::now() >= settle_deadline {
+            return Err(format!(
+                "mesh RED baseline never settled: {before:?} then {next:?}"
+            ));
+        }
+        before = next;
+    }
     for call in 0..MESH_EXPORTER_OBSERVED_CALLS {
         let (status, body) =
             plaintext_http_get(source_outbound_port, "svc-b.ferrum.svc.cluster.local", "/")

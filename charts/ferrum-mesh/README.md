@@ -378,7 +378,10 @@ config sources cannot carry. Set `observability.metrics.meshExporter.enabled=tru
 to render `FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=true` on the ambient and
 east-west workloads and on the injector (which forwards it to injected
 sidecars); mesh preparation then installs one exporter. It is off by default
-and independent of `observability.enabled`.
+and independent of `observability.enabled`. Injected sidecars record the
+families too, but the chart renders no scrape target for application pods and
+a sidecar's admin listener stays on loopback, so the bundled dashboards see the
+ambient and east-west data planes the chart's monitors scrape.
 
 A **bearer credential is only ever attached to a verified HTTPS scrape.**
 `FERRUM_METRICS_BEARER_TOKEN` is not scrape-only: a match also unlocks full
