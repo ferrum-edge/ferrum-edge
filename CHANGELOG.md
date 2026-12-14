@@ -103,6 +103,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (see the plugin's JSONEachRow wire contract). Service Integration CI now also
   runs the ClickHouse round trip against 26.8.
 
+- **An unconditional `POST /restore` no longer publishes routes without their
+  plugins.** Proxies were committed before their plugin configs and
+  proxy↔plugin associations, in separate transactions, so a database-mode
+  gateway or control plane that reloaded in between served those routes
+  without their authentication and access-control plugins until its next
+  reload (data planes received the same intermediate delta). Proxies, plugin
+  configs and associations now commit in one transaction on PostgreSQL,
+  MySQL, SQLite and replica-set MongoDB, in the import and in its rollback
+  replay. Standalone MongoDB has no multi-document transactions, so an
+  unconditional restore there is now refused with `409` before anything is
+  deleted unless the request passes the new `?confirm_non_atomic=true` query
+  parameter. With it, restore keeps the per-family writes, but its clear
+  deletes proxies before plugin configs and its import writes global and
+  proxy-group plugin configs before proxies. That narrows the window but does
+  not close it; a route's proxy-scoped plugins can still trail it. Pass the flag only while no live node polls the
+  database, as `docs/admin_backup_restore.md` describes.
+
 - **Helm audit-spool overlay no longer crash-loops on a root-owned claim
   (#7610).** `examples/audit-spool-values.yaml` now spools to
   `/var/lib/ferrum/audit-spool/state`, a child of the claim mount, because the

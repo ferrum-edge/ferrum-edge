@@ -826,6 +826,19 @@ pub mod _test_support {
         crate::admin::restore_envelope_admission_for_test(body)
     }
 
+    /// The `409` body an unconditional `POST /restore` returns on a store that
+    /// cannot commit it atomically, or `None` when the restore may proceed.
+    pub fn non_atomic_restore_refusal_body_for_test(
+        atomic_supported: bool,
+        query: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        crate::admin::non_atomic_restore_refusal_body_for_test(atomic_supported, query)
+    }
+
+    /// The error text of that `409`.
+    pub const NON_ATOMIC_RESTORE_REFUSAL_MESSAGE: &str =
+        crate::admin::NON_ATOMIC_RESTORE_REFUSAL_MESSAGE;
+
     /// Database-independent `POST /restore` admission errors for `candidate`,
     /// in the order the restore response reports them. Runs on the calling
     /// thread (production runs it on the blocking pool) so a test can capture
