@@ -391,3 +391,50 @@ fn scripted_control_plane_renders_satisfy_the_cp_grpc_guard() {
         "expected the NodeWaypoint live suite and the Gateway API scripts to render the control plane"
     );
 }
+
+/// A `-}}` right before a `---` line trims the newline the separator needs, so
+/// the next document starts inside the previous document's last scalar (issue
+/// #7638: `protocol: TCP---` silently dropped the last metrics Service while
+/// `helm template` still succeeded). No template may end an action with
+/// right-trim immediately before a document separator.
+#[test]
+fn document_separators_are_never_glued_to_the_previous_document() {
+    let charts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("charts");
+    let mut checked = 0;
+    let mut offenders = Vec::new();
+    for chart in std::fs::read_dir(&charts).expect("charts/ must be readable") {
+        let templates = chart.expect("chart entry").path().join("templates");
+        let Ok(entries) = std::fs::read_dir(&templates) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.expect("template entry").path();
+            let is_template = path
+                .extension()
+                .is_some_and(|ext| ext == "yaml" || ext == "tpl");
+            if !is_template {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            checked += 1;
+            let mut previous: Option<&str> = None;
+            for (index, line) in text.lines().enumerate() {
+                if line.trim_end() == "---"
+                    && let Some(prev) = previous
+                    && prev.trim_end().ends_with("-}}")
+                {
+                    offenders.push(format!("{}:{}", path.display(), index + 1));
+                }
+                if !line.trim().is_empty() {
+                    previous = Some(line);
+                }
+            }
+        }
+    }
+    assert!(checked > 0, "no chart templates were scanned");
+    assert!(
+        offenders.is_empty(),
+        "a right-trimmed action directly before `---` glues documents together: {offenders:?}"
+    );
+}
