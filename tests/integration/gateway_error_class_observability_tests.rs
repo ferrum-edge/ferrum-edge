@@ -101,6 +101,18 @@ fn header_stays_coarse_while_metrics_and_logs_stay_granular() {
     );
     registry.record(&refused);
 
+    // A dispatch-policy refusal (backend egress policy) is gateway-side and
+    // taken before any dial: its typical 5xx reads `connection_failure`
+    // (issue #7645), while metrics and logs keep the granular class.
+    assert_eq!(
+        x_gateway_error_token_for_class(ErrorClass::DispatchPolicyRejected),
+        OBS_CONNECTION_FAILURE
+    );
+    assert_eq!(
+        http_metrics_error_class(Some(ErrorClass::DispatchPolicyRejected), 502, None),
+        Some("dispatch_policy_rejected")
+    );
+
     let dns = http_summary(502, Some(ErrorClass::DnsLookupError), None);
     assert_eq!(
         x_gateway_error_token_for_class(ErrorClass::DnsLookupError),

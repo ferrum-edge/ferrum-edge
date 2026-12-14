@@ -3384,6 +3384,83 @@ pub mod _test_support {
         crate::http3::cross_protocol::plain_pool_client_failure_headers(&ctx)
     }
 
+    /// Classified cross-protocol `BackendResponse` for a reqwest failure class
+    /// on the HTTP/3 -> HTTP/1.1+2 plain bridge.
+    pub fn h3_cross_protocol_classified_error_response_for_test(
+        error_class: crate::retry::ErrorClass,
+        resolved_ip: Option<String>,
+    ) -> crate::retry::BackendResponse {
+        crate::http3::cross_protocol::cross_protocol_classified_error_response(
+            error_class,
+            resolved_ip,
+        )
+    }
+
+    /// Record a failed plain-bridge attempt (`PlainAttemptRecord::failed`) on a
+    /// fresh context and return the `X-Gateway-Error` token resolved for
+    /// `status` with `connection_error = !request_reached_wire(class)`.
+    pub fn h3_plain_attempt_failed_x_gateway_error_for_test(
+        class: crate::retry::ErrorClass,
+        status: u16,
+    ) -> Option<&'static str> {
+        let mut ctx = crate::plugins::RequestContext::new(
+            "127.0.0.1".to_string(),
+            "GET".to_string(),
+            "/".to_string(),
+        );
+        crate::http3::cross_protocol::PlainAttemptRecord::failed(class).record(&mut ctx);
+        crate::proxy::x_gateway_error_for_response(
+            &ctx,
+            !crate::retry::request_reached_wire(class),
+            status,
+        )
+    }
+
+    /// Headers of `write_plain_gateway_error` for a fresh (or pre-dial
+    /// `DispatchPolicyRejected`) context.
+    pub fn h3_plain_gateway_error_headers_for_test(
+        record_pre_dial_dispatch_policy: bool,
+        status: u16,
+        extra_header: Option<(&'static str, &'static str)>,
+    ) -> HashMap<String, String> {
+        let mut ctx = crate::plugins::RequestContext::new(
+            "127.0.0.1".to_string(),
+            "GET".to_string(),
+            "/".to_string(),
+        );
+        if record_pre_dial_dispatch_policy {
+            ctx.record_backend_dispatch_outcome(
+                Some(crate::retry::ErrorClass::DispatchPolicyRejected),
+                false,
+            );
+        }
+        crate::http3::cross_protocol::plain_gateway_error_headers(
+            &ctx,
+            hyper::StatusCode::from_u16(status).expect("valid status"),
+            extra_header,
+        )
+    }
+
+    /// Headers of the pre-dial HTTP/3 literal-IP / `dns_override` egress-policy
+    /// refusal for Plain (`websocket == false`) or WebSocket (`websocket == true`).
+    pub fn h3_egress_policy_refusal_headers_for_test(websocket: bool) -> HashMap<String, String> {
+        let mut ctx = crate::plugins::RequestContext::new(
+            "127.0.0.1".to_string(),
+            "GET".to_string(),
+            "/".to_string(),
+        );
+        ctx.record_backend_dispatch_outcome(
+            Some(crate::retry::ErrorClass::DispatchPolicyRejected),
+            false,
+        );
+        let flavor = if websocket {
+            crate::config::types::HttpFlavor::WebSocket
+        } else {
+            crate::config::types::HttpFlavor::Plain
+        };
+        crate::http3::server::finalize_h3_egress_policy_refusal_headers(&ctx, flavor, &[])
+    }
+
     /// A plugin pre-writes `route_request_timeout` metadata (`plugin_value`),
     /// then the HTTP/3 route-deadline code records `phase` ("dispatch",
     /// "before_dispatch", or "retry_backoff") only if none was recorded yet.
