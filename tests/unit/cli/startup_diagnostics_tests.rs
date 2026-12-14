@@ -296,7 +296,8 @@ fn identifier_helpers_show_only_grammar_valid_identifiers() {
     assert_eq!(sanitize_k8s_identifier(&max_label), max_label);
 
     // Config-sourced variants match the plain helpers for a variable that was
-    // not externally resolved (this process registers no external secrets).
+    // not externally resolved. The secret-sourced case is in
+    // `secrets::redaction_tests`, which owns this binary's one registration.
     use ferrum_edge::startup::{sanitize_config_interface_name, sanitize_config_k8s_identifier};
     assert_eq!(
         sanitize_config_k8s_identifier("FERRUM_NODE_AGENT_NODE_NAME", "worker-1"),
