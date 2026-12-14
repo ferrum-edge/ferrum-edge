@@ -101,6 +101,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a different length. With body rules configured, `HEAD` now omits
   `Content-Length`.
 
+- **`ferrum-mesh` chart keeps every metrics Service when observability scrapes
+  the control plane or east-west gateway (#7638).** The `---` before the
+  `ServiceMonitor` in `metrics-servicemonitor.yaml` followed a right-trimmed
+  `{{- end -}}`, so it was glued onto the last Service's `protocol: TCP` and
+  Kubernetes dropped that Service (no Prometheus target) while `helm template`
+  still succeeded. Helm CI now parses the rendered documents and requires one
+  metrics Service per scraped Deployment.
+
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
   The HTTP/3 cross-protocol plain bridge's three remaining direct request-side
   error terminals — `413` for an oversized declared `Content-Length` on a
