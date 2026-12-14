@@ -4484,7 +4484,9 @@ capture chain (Sidecar, both Ambient placements, and their fail-closed guards) l
 destination port 53 through uncaptured, so pods keep resolving names through cluster DNS
 (issue #7852). Sidecar also lets the conntrack-established replies through its inbound
 catch-all. To mesh a UDP Service on port 53, set `FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED=true` on the
-Ambient proxy or the injector.
+Ambient proxy or the injector. The Ambient node-agent's BPF UDP-not-ready gate is not an
+iptables chain: until a pod's UDP capture is ready it still drops all of that pod's UDP,
+DNS included ([UDP capture](mesh_udp_capture.md)).
 
 **Fail-closed guarantees.**
 

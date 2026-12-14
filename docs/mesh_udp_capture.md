@@ -401,7 +401,9 @@ per-datagram recoverable original address, and there is no UDP equivalent of
   Service on port 53); the injector reads it too. The Sidecar inbound catch-all
   RETURNs conntrack-established replies from
   every UDP-excluded port, so the reply to an uncaptured query is not TPROXY'd into
-  the app's own socket and dropped.
+  the app's own socket and dropped. This does not reach the node-agent's BPF
+  UDP-not-ready gate above: until the pod's UDP capture is ready, its DNS is dropped
+  with the rest of its UDP.
   **Scoped policy:** the registry-derived source workload SPIFFE ID and pod UID are
   fixed per capture manager and stamped into the already-authenticated HBONE baggage
   on every `udp` CONNECT. Destination `mesh_authz` evaluates the `udp` CONNECT against
