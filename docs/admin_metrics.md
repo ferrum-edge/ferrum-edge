@@ -482,7 +482,7 @@ Present only in `database` and `cp` modes, once the database poll loop has regis
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `config_source_connected` | boolean | Whether the config database is currently reachable. Same flag as `/health` `database.available` and the `ferrum_database_config_source_connected` gauge |
+| `config_source_connected` | boolean | Whether the config database is currently reachable. Not the `/health` `database.status` probe (a separate 15 s cached check); same flag as the `ferrum_database_config_source_connected` gauge |
 | `poll_failures_by_reason` | object | Poll failure counts keyed by `connectivity`, `validation_rejected`, `migration_gate` (every key always present) |
 | `rejected_deltas_total` | integer | Incremental config deltas rejected by validation |
 | `rejected_deltas_by_resource_category` | object | Rejections keyed by `none`, `proxy`, `consumer`, `plugin_config`, `upstream`, `mixed` |
