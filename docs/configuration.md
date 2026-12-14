@@ -1469,19 +1469,25 @@ proxies it has three roles:
   still making progress; increase the value for legitimate slow buffered
   uploads.
 
-On a native gRPC request whose upload and response are both streamed (no
-retry, no request or response body buffering), a client RPC deadline replaces
-the first two roles instead of being capped by them: the `grpc-timeout` the
-client sends (or the budget a `grpc_deadline` policy sets) bounds the upload,
-the header wait and the response body together, and no per-frame idle bound
-applies. The deadline covers the upload, so a client that budgeted time for a
-large upload is not cut at `backend_read_timeout_ms`. Buffered gRPC takes the
-earlier of the client deadline and `backend_read_timeout_ms`. As a result, a
-client that sends a very long `grpc-timeout` (the wire format allows up to
-`99999999H`) keeps a stalled backend stream open until that deadline. To keep
-an operator ceiling on streamed gRPC, configure the `grpc_deadline` plugin
-with `max_deadline_ms` (and `default_deadline_ms` for clients that send no
-deadline); authenticated streams are also bounded by
+On native gRPC, a client RPC deadline (the `grpc-timeout` the client sends, or
+the budget a `grpc_deadline` policy sets) is not capped by
+`backend_read_timeout_ms` in two places:
+
+- When the request upload is streamed (no retry and no request body
+  buffering), the deadline alone bounds the upload and the header wait
+  together, so a client that budgeted time for a large upload is not cut at
+  `backend_read_timeout_ms`. A buffered request's header wait takes the
+  earlier of the two.
+- Whenever the response body is streamed, the deadline replaces the
+  per-frame idle bound: no idle bound applies, whether the request was
+  streamed or buffered. Only a buffered response collects its body under the
+  earlier of the two.
+
+As a result, a client that sends a very long `grpc-timeout` (the wire format
+allows up to `99999999H`) keeps a stalled backend stream open until that
+deadline. To keep an operator ceiling on gRPC, configure the `grpc_deadline`
+plugin with `max_deadline_ms` (and `default_deadline_ms` for clients that send
+no deadline); authenticated streams are also bounded by
 `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`.
 
 `backend_write_timeout_ms` defaults to `30000` (30 seconds) and is the

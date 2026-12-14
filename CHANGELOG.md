@@ -36,9 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   private provenance; a caller-supplied or rewritten value stays bound.
 
 - **Documented that a client `grpc-timeout` replaces `backend_read_timeout_ms`
-  on fully streamed native gRPC (#7810).** On that path the client deadline
-  bounds the header wait and the response body, with no per-frame idle bound,
-  so a very long client deadline keeps a stalled backend stream open.
+  on streamed native gRPC (#7810).** The client deadline alone bounds a
+  streamed upload's header wait, and a streamed response has no per-frame idle
+  bound under it, so a very long client deadline keeps a stalled backend
+  stream open.
   `docs/configuration.md` and the `grpc_deadline` section of `docs/plugins.md`
   now say so and name `max_deadline_ms` as the operator ceiling. Behaviour is
   unchanged.
