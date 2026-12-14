@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **One non-numeric MongoDB `config_changes.sequence` no longer fails every
+  Admin write with `503 sequence_unavailable` (#7727).** BSON sorts a string
+  (or any non-numeric value) above every number, so a single hand-written row
+  became the "newest" change on every read. Each committed Admin write then
+  failed its live-apply watermark, and the list revision, deployment snapshot
+  and CP boundaries failed the same way. Every newest/oldest `sequence` reader
+  now considers numeric rows only; an out-of-contract numeric value still fails
+  closed.
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example
