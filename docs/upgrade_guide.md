@@ -1015,19 +1015,22 @@ plugin shape. In particular, config load is rejected when:
   it includes at least one TCP/TCP+TLS proxy)
 - a proxy- or proxy-group-scoped throttle is attached to a non-TCP protocol
 - the plugin `config` contains fields other than `max_connections_per_key` and
-  `cleanup_interval_seconds`
-- `cleanup_interval_seconds` exceeds 86400 seconds
+  `ipv6_prefix` (an obsolete `cleanup_interval_seconds` key is rejected as an
+  unknown configuration key)
+- `max_connections_per_key` is missing or `0`, or `ipv6_prefix` is outside
+  `1..=128`
 
 This is intentional fail-closed behavior; the upgrade does not ignore unknown
 fields or preserve unsupported attachments through a compatibility shim.
 Database, control-plane, and data-plane publication rejects invalid attachment
 graphs, and a DP keeps its last accepted snapshot. Runtime plugin-cache staging
-also rejects the invalid plugin shape or cleanup interval. File-mode startup or
+also rejects the invalid plugin shape. File-mode startup or
 reload likewise rejects the invalid file.
 
 Before cutover, inspect every enabled `tcp_connection_throttle` in the cloned
-database or staging config. Remove misspelled/obsolete fields, set the cleanup
-interval to `0..=86400`, and either attach scoped policies only to TCP/TCP+TLS
+database or staging config. Remove misspelled/obsolete fields (including
+`cleanup_interval_seconds`), keep `ipv6_prefix` within `1..=128` if set, and
+either attach scoped policies only to TCP/TCP+TLS
 proxies or add a supported TCP target for an enabled global policy. If the new
 binary cannot accept the initial database snapshot, repair the row through the
 old version's Admin API (preferably against the cloned database first), then

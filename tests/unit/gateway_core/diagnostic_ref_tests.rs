@@ -2260,3 +2260,42 @@ fn replica_info_metric_is_exported_only_when_tagged() {
         assert!(tagged.lines().any(|l| l == line), "missing `{line}`");
     }
 }
+
+/// Issue #7690: a missing-credential `401` names the authentication plugin in
+/// the reference detail when exactly one authentication plugin applied, in
+/// either auth mode; with several applicable mechanisms no single plugin
+/// refused the request, so none is named.
+#[tokio::test]
+async fn missing_credential_401_names_the_sole_applicable_auth_plugin() {
+    use ferrum_edge::ConsumerIndex;
+    use ferrum_edge::config::types::AuthMode;
+    use ferrum_edge::plugins::{Plugin, jwt_auth::JwtAuth, key_auth::KeyAuth};
+    use ferrum_edge::proxy::run_authentication_phase;
+    use std::sync::Arc;
+
+    let index = ConsumerIndex::new(&[]);
+    let key_auth_only: Vec<Arc<dyn Plugin>> =
+        vec![Arc::new(KeyAuth::new(&serde_json::json!({})).unwrap())];
+    let key_and_jwt: Vec<Arc<dyn Plugin>> = vec![
+        Arc::new(KeyAuth::new(&serde_json::json!({})).unwrap()),
+        Arc::new(JwtAuth::new(&serde_json::json!({})).unwrap()),
+    ];
+    for mode in [AuthMode::Single, AuthMode::Multi] {
+        let slot = DiagnosticSlot::shared();
+        let mut ctx = context_with_slot(&slot);
+        let outcome =
+            run_authentication_phase(mode.clone(), &key_auth_only, &mut ctx, &index).await;
+        assert_eq!(outcome.map(|reject| reject.0), Some(401), "{mode:?}");
+        assert_eq!(slot.rejecting_plugin(), Some("key_auth"), "{mode:?}");
+
+        let slot = DiagnosticSlot::shared();
+        let mut ctx = context_with_slot(&slot);
+        let outcome = run_authentication_phase(mode.clone(), &key_and_jwt, &mut ctx, &index).await;
+        assert_eq!(outcome.map(|reject| reject.0), Some(401), "{mode:?}");
+        assert_eq!(
+            slot.rejecting_plugin(),
+            None,
+            "{mode:?}: several applicable mechanisms name no single plugin"
+        );
+    }
+}
