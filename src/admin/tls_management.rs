@@ -1155,24 +1155,16 @@ pub(super) async fn handle_finalize_acme_order(
                         Some((reissue_order, requested_certificate_id, preflight_revision)) => {
                             certificate_store
                                 .upsert_certificate_if(certificate, true, move |existing| {
-                                    // Only a free id or the very record this order
-                                    // re-issues, unchanged since the pre-flight
-                                    // read; a record this same CA order already
-                                    // published, or one rewritten meanwhile, is
-                                    // left as it is and answered by the
+                                    // A record this same CA order already
+                                    // published, or one rewritten meanwhile,
+                                    // is left as it is and answered by the
                                     // `AlreadyExists` path below.
-                                    existing.is_none_or(|existing| {
-                                        Some(existing.revision) == preflight_revision
-                                    }) && matches!(
-                                    crate::tls::acme::acme_finalize_certificate_write(
+                                    crate::tls::acme::acme_finalize_reissue_write_allowed(
                                         &reissue_order,
                                         requested_certificate_id.as_deref(),
-                                        false,
+                                        preflight_revision,
                                         existing,
-                                    ),
-                                    crate::tls::acme::AcmeFinalizeCertificateWrite::Create
-                                        | crate::tls::acme::AcmeFinalizeCertificateWrite::Reissue
-                                )
+                                    )
                                 })
                                 .map_err(|error| match error {
                                     // The record is no longer one this order

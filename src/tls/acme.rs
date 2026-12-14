@@ -2098,6 +2098,28 @@ pub fn order_reissues_certificate(
     order.certificate_id.as_deref() == Some(existing.id.as_str())
         && requested_certificate_id.is_none_or(|id| id == existing.id)
         && order_matches_certificate_identity(order, existing)
+        // The record the order was created to replace, not one written after
+        // it: a stale order (say, retried after a newer renewal published)
+        // must never put an older certificate over a newer one.
+        && existing.updated_at <= order.created_at
+}
+
+/// The check the finalize handler runs under the certificate store's lock
+/// before an implicit re-issue write (no `allow_overwrite`): the id is free,
+/// or it still holds the record this order re-issues at exactly the revision
+/// read before CA I/O. A record rewritten meanwhile (another renewal, an
+/// operator) or one this same CA order already published is left alone.
+pub fn acme_finalize_reissue_write_allowed(
+    order: &AcmeOrderRecord,
+    requested_certificate_id: Option<&str>,
+    preflight_revision: Option<u64>,
+    existing: Option<&AcmeCertificateRecord>,
+) -> bool {
+    existing.is_none_or(|existing| Some(existing.revision) == preflight_revision)
+        && matches!(
+            acme_finalize_certificate_write(order, requested_certificate_id, false, existing),
+            AcmeFinalizeCertificateWrite::Create | AcmeFinalizeCertificateWrite::Reissue
+        )
 }
 
 /// Same ACME directory and same domain set (ASCII case and order ignored).

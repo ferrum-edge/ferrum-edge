@@ -15,8 +15,9 @@ use ferrum_edge::tls::acme::{
     AcmeAccountStore, AcmeCertificateRecord, AcmeCertificateStore, AcmeError,
     AcmeFinalizeCertificateWrite, AcmeHttp01ChallengeRecord, AcmeIssuedCertificateInput,
     AcmeOrderFinalization, AcmeOrderInput, AcmeOrderRecord, AcmeOrderStatus, AcmeOrderStore,
-    acme_finalize_certificate_write, completed_finalize, order_produced_certificate,
-    order_reissues_certificate, order_replacement_refusal, renewal_account_credentials,
+    acme_finalize_certificate_write, acme_finalize_reissue_write_allowed, completed_finalize,
+    order_produced_certificate, order_reissues_certificate, order_replacement_refusal,
+    renewal_account_credentials,
 };
 
 const DIRECTORY_URL: &str = "https://acme.example/directory";
@@ -1207,12 +1208,13 @@ fn finalize_certificate_write_decision_covers_renewals_and_conflicts() {
     use AcmeFinalizeCertificateWrite::{
         Conflict, Create, Overwrite, PublishedByThisOrder, Reissue,
     };
+    // The record exists before the renewal order is created, as with `/renew`.
+    let original = issued_certificate(CERTIFICATE_ID, Some("https://acme.example/order/original"));
     let renewal = order(
         "renew-0001",
         Some(CERTIFICATE_ID),
         AcmeOrderStatus::Processing,
     );
-    let original = issued_certificate(CERTIFICATE_ID, Some("https://acme.example/order/original"));
 
     assert_eq!(
         acme_finalize_certificate_write(&renewal, None, false, None),
@@ -1270,4 +1272,79 @@ fn finalize_certificate_write_decision_covers_renewals_and_conflicts() {
         Conflict,
         "same CA order URL but another domain set is neither published-by-this-order nor a re-issue"
     );
+}
+
+/// A stale order must never put an older certificate over a newer one: a
+/// record written after the order was created (another renewal published it,
+/// or an operator replaced it) is not one this order re-issues.
+#[test]
+fn a_stale_renewal_order_does_not_reissue_a_newer_certificate() {
+    let stale = order(
+        "renew-0001",
+        Some(CERTIFICATE_ID),
+        AcmeOrderStatus::Processing,
+    );
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let newer = issued_certificate(
+        CERTIFICATE_ID,
+        Some("https://acme.example/order/renew-0002"),
+    );
+    assert!(!order_reissues_certificate(&stale, None, &newer));
+    assert_eq!(
+        acme_finalize_certificate_write(&stale, None, false, Some(&newer)),
+        AcmeFinalizeCertificateWrite::Conflict
+    );
+    // `allow_overwrite` remains the explicit way to replace it.
+    assert_eq!(
+        acme_finalize_certificate_write(&stale, None, true, Some(&newer)),
+        AcmeFinalizeCertificateWrite::Overwrite
+    );
+}
+
+/// The predicate the finalize handler runs under the store lock for an
+/// implicit re-issue: the record must still be at the revision read before CA
+/// I/O.
+#[test]
+fn the_locked_reissue_check_requires_the_preflight_revision() {
+    let mut original =
+        issued_certificate(CERTIFICATE_ID, Some("https://acme.example/order/original"));
+    original.revision = 7;
+    let renewal = order(
+        "renew-0001",
+        Some(CERTIFICATE_ID),
+        AcmeOrderStatus::Processing,
+    );
+    assert!(acme_finalize_reissue_write_allowed(
+        &renewal,
+        None,
+        Some(7),
+        Some(&original)
+    ));
+    // Deleted meanwhile: the id is free and the certificate is created.
+    assert!(acme_finalize_reissue_write_allowed(
+        &renewal,
+        None,
+        Some(7),
+        None
+    ));
+
+    // Rewritten meanwhile with the same identity (another renewal published).
+    let mut rewritten = original.clone();
+    rewritten.revision = 8;
+    assert!(!acme_finalize_reissue_write_allowed(
+        &renewal,
+        None,
+        Some(7),
+        Some(&rewritten)
+    ));
+
+    // This same CA order already published it: left as it is.
+    let mut published = issued_certificate(CERTIFICATE_ID, renewal.order_url.as_deref());
+    published.revision = 7;
+    assert!(!acme_finalize_reissue_write_allowed(
+        &renewal,
+        None,
+        Some(7),
+        Some(&published)
+    ));
 }
