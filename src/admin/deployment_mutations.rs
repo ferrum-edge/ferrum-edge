@@ -187,11 +187,21 @@ pub(super) fn store_error(error: &anyhow::Error) -> Response<Full<Bytes>> {
     )
 }
 
+/// Map a failed snapshot read (`GET /deployment-snapshot` or the
+/// pre-transaction check of a mutation). No mutation transaction has opened,
+/// so every refusal here reports `durable: not_started` (issue #7718).
 pub(super) fn read_error(error: &anyhow::Error) -> Response<Full<Bytes>> {
     if is_namespace_snapshot_too_large(error) {
         snapshot_too_large(&NamespaceSnapshotTooLarge.to_string(), "not_started")
     } else if crate::config::db_backend::atomic_batch_unsupported(error).is_some() {
-        store_error(error)
+        json_response(
+            StatusCode::NOT_IMPLEMENTED,
+            &json!({
+                "error": "Deployment authority or dependency graph is unsupported",
+                "durable": "not_started", "live": "unconfirmed",
+                "recovery_cleanup_authorized": false,
+            }),
+        )
     } else {
         unavailable("not_started")
     }

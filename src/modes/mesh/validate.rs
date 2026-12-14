@@ -16,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::conf_file::resolve_ferrum_var;
+use crate::config::conf_file::{resolve_ferrum_mode_var, resolve_ferrum_var};
 use crate::modes::mesh::MeshConfigProtocol;
 use crate::modes::mesh::config_consumer::file_source::probe_localized_mesh_file_document;
 
@@ -64,7 +64,7 @@ fn native_or_xds_spec_conflict(protocol: MeshConfigProtocol) -> String {
 }
 
 fn mode_is_mesh() -> bool {
-    resolve_ferrum_var("FERRUM_MODE").is_some_and(|mode| mode.trim().eq_ignore_ascii_case("mesh"))
+    resolve_ferrum_mode_var().is_some_and(|mode| mode.trim().eq_ignore_ascii_case("mesh"))
 }
 
 fn explicit_mesh_config_protocol() -> Result<Option<MeshConfigProtocol>, String> {

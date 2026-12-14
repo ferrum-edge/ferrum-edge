@@ -544,6 +544,15 @@ fn fail_closed_blocks_mutations_once_the_handoff_fails() {
         "the write gate refuses further audited mutations"
     );
     assert!(!pipeline.is_available());
+    // Issue #7696: the refused mutation never ran, so it is no audit gap;
+    // `events_dropped_total{reason="durable_handoff_failed"}` stays 0.
+    assert_eq!(
+        pipeline
+            .status()
+            .metrics
+            .dropped_durable_handoff_failed_total,
+        0
+    );
 
     let mut finalized = event_with(&first_id, json!({"finalized": true}));
     finalized.outcome = AuditOutcome::Success.as_str().to_string();
@@ -692,7 +701,10 @@ fn fail_open_accounts_for_a_mutation_that_proceeded_unaudited() {
         "fail_open stops claiming durable audit coverage"
     );
     assert_eq!(status.policy, "fail_open");
-    assert_eq!(status.metrics.dropped_durable_handoff_failed_total, 1);
+    // A failed pre-mutation intent is not a dropped event: the write gate
+    // accounts for the mutation that proceeds through
+    // `fail_open_unaudited_mutations_total` (issue #7696).
+    assert_eq!(status.metrics.dropped_durable_handoff_failed_total, 0);
 }
 
 /// Issue #7200: under `fail_open` a saturated `prepare` lets the mutation run,
@@ -2167,4 +2179,47 @@ fn mesh_config_revision_reset_fail_closed_prepare_contract_matches_admit_path() 
         .prepare_intent(event())
         .expect_err("second prepare is refused when the spool is saturated");
     assert_eq!(reason, AuditUnavailableReason::SpoolSaturated);
+}
+
+/// Issue #7696: a failed pre-mutation intent is no dropped event, so the
+/// fail-closed refusal must be counted where it is decided, once, and not by a
+/// later availability re-check that a concurrent delivery could already have
+/// cleared. Pinned on source: the refusal path needs a live request context.
+#[test]
+fn fail_closed_prepare_refusal_is_counted_once_at_the_decision() {
+    let audit = include_str!("../../../src/admin/audit.rs");
+    let prepare = audit
+        .split("pub async fn prepare_request_intent(")
+        .nth(1)
+        .expect("prepare_request_intent")
+        .split("\nfn note_prepare_context_failure(")
+        .next()
+        .unwrap();
+    let fail_closed_arm = prepare
+        .split("Err(reason) => {")
+        .nth(1)
+        .expect("prepare error arm")
+        .split("return Some(reason.as_str());")
+        .next()
+        .unwrap();
+    assert!(
+        fail_closed_arm.contains("AuditUnavailablePolicy::FailClosed")
+            && fail_closed_arm.contains(".fail_closed_rejections"),
+        "the fail-closed arm must count the refusal:\n{fail_closed_arm}"
+    );
+    assert!(
+        !audit.contains("fn note_fail_closed_rejection"),
+        "a separate availability re-check must not count refusals"
+    );
+    let admin = include_str!("../../../src/admin/mod.rs");
+    assert!(!admin.contains("note_fail_closed_rejection"));
+    // Neither prepare-failure path counts a dropped event any more.
+    let prepare_intent = audit
+        .split("pub fn prepare_intent(")
+        .nth(1)
+        .expect("prepare_intent")
+        .split("\n    pub fn ")
+        .next()
+        .unwrap();
+    assert!(!prepare_intent.contains(".dropped_handoff"));
 }

@@ -149,3 +149,74 @@ async fn full_load_late_query_failure_rejects_candidate() {
         "error should identify the failed late table query: {error}"
     );
 }
+
+/// PostgreSQL rows that keep the V001 schema's `DEFAULT CURRENT_TIMESTAMP`
+/// store text such as `2026-12-14 07:20:16.878023+00`. The loader must decode
+/// it instead of substituting "now" on every load: a substituted timestamp
+/// changes the resource on each poll, so a rejected delta never repeats its
+/// fingerprint and never backs off or escalates (issue #7686).
+#[tokio::test(flavor = "multi_thread")]
+async fn full_load_decodes_postgres_current_timestamp_text() {
+    let (store, _temp_dir) = sqlite_store().await;
+    let pool = store.pool();
+    for (id, created, updated, expected_created, expected_updated) in [
+        (
+            "pg-utc",
+            "2026-12-14 07:20:16.878023+00",
+            "2026-12-14 07:20:17+00",
+            "2026-12-14T07:20:16.878023Z",
+            "2026-12-14T07:20:17Z",
+        ),
+        (
+            "pg-offset",
+            "2026-12-14 09:20:16.5+02",
+            "2026-12-14 02:20:16-05:00",
+            "2026-12-14T07:20:16.500Z",
+            "2026-12-14T07:20:16Z",
+        ),
+        (
+            "sqlite-default",
+            "2026-12-14 07:20:16",
+            "2026-12-14T07:20:16Z",
+            "2026-12-14T07:20:16Z",
+            "2026-12-14T07:20:16Z",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO proxies \
+             (id, namespace, name, hosts, listen_path, backend_scheme, backend_host, backend_port, created_at, updated_at) \
+             VALUES (?, 'ferrum', ?, '[]', ?, 'http', '127.0.0.1', 8080, ?, ?)",
+        )
+        .bind(id)
+        .bind(id)
+        .bind(format!("/{id}"))
+        .bind(created)
+        .bind(updated)
+        .execute(&pool)
+        .await
+        .expect("proxy insert must succeed");
+
+        let config = store
+            .load_full_config("ferrum")
+            .await
+            .expect("full load must succeed");
+        let proxy = config
+            .proxies
+            .iter()
+            .find(|proxy| proxy.id == id)
+            .expect("seeded proxy must load");
+        let expected_created: UtcTimestamp = expected_created.parse().unwrap();
+        let expected_updated: UtcTimestamp = expected_updated.parse().unwrap();
+        assert_eq!(proxy.created_at, expected_created, "{id} created_at");
+        assert_eq!(proxy.updated_at, expected_updated, "{id} updated_at");
+
+        // A second load must see the same instants, not a fresh "now".
+        let again = store
+            .load_full_config("ferrum")
+            .await
+            .expect("second full load must succeed");
+        let reloaded = again.proxies.iter().find(|proxy| proxy.id == id).unwrap();
+        assert_eq!(reloaded.created_at, proxy.created_at, "{id} stable");
+        assert_eq!(reloaded.updated_at, proxy.updated_at, "{id} stable");
+    }
+}
