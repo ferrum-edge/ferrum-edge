@@ -412,6 +412,17 @@ impl ResponseTransformer {
         {
             return;
         }
+        // Synthetic and short-circuit responses (a `serverless_function`
+        // terminate response, a cache replay, a plugin rejection) carry the
+        // length the gateway itself derived from the body it holds; the
+        // synthetic wire finalizer would turn a removed field into
+        // `Content-Length: 0`. Only a backend response's length is stale.
+        if ctx
+            .metadata
+            .contains_key(crate::proxy::REJECTION_RESPONSE_METADATA_KEY)
+        {
+            return;
+        }
         response_headers.retain(|name, _| !name.eq_ignore_ascii_case("content-length"));
     }
 

@@ -3553,6 +3553,22 @@ async fn head_drops_backend_content_length_when_body_rules_apply() {
         "{headers:?}"
     );
 
+    // A synthetic / short-circuit response (serverless terminate, cache
+    // replay, plugin rejection) keeps the length the gateway derived from the
+    // body it holds; removing it would make the synthetic finalizer send 0.
+    let mut ctx = make_head_ctx();
+    ctx.metadata
+        .insert("ferrum:rejection_response".to_string(), "true".to_string());
+    let mut headers = HashMap::from([
+        ("content-length".to_string(), "61".to_string()),
+        ("content-type".to_string(), "application/json".to_string()),
+    ]);
+    plugin.after_proxy(&mut ctx, 200, &mut headers).await;
+    assert_eq!(
+        headers.get("content-length").map(String::as_str),
+        Some("61")
+    );
+
     // GET is untouched by the header hook: the body path recomputes it.
     let mut ctx = make_ctx();
     let mut headers = HashMap::from([
