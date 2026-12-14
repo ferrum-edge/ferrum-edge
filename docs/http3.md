@@ -332,6 +332,10 @@ Use this path when the backend is known to speak QUIC. When startup or backgroun
 
 Retry-enabled requests normally keep native-H3 responses buffered so status-based retries and body plugins run before downstream commitment. A response plugin may explicitly declare that an inherently streaming response can be released after headers under retries (for example, `mcp_gateway` for `text/event-stream`). The native H3 header-first path applies the shared retry-marked content-type decision before draining the body, while retryable statuses and pre-header dispatch failures remain buffered for the retry loop.
 
+### Backend request head: `:authority`, not `Host` (issue #7827)
+
+Every native HTTP/3 backend request (buffered, streaming, H1/H2-frontend streaming upload, native gRPC drain-then-read and full-duplex) carries the outbound `Host` value as the `:authority` pseudo-header, with `:scheme: https`, and does not repeat it as a `host` field. RFC 9114 §4.3.1 says a client that generates HTTP/3 requests directly SHOULD use `:authority`, and Envoy and aioquic / hypercorn origins reject a request that has `host` and no `:authority` (`H3_FRAME_ERROR` / `H3_MESSAGE_ERROR`). The value is the one the dispatch path already computed (the selected target's authority, or the client's under `preserve_host_header`). A `Host` that is not exactly one usable authority (repeated, empty, or carrying userinfo) keeps the older path-only target and travels as a `host` field.
+
 ### Stale capability recovery
 
 A backend that was H3-capable at refresh time may later lose its QUIC listener — rollback, UDP block, infrastructure change. Without live invalidation, every request keeps taking the native H3 path and 502s until the next periodic refresh (default 24 h).
