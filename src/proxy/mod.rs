@@ -54228,8 +54228,9 @@ fn buffered_backend_response_from_eager_collect(
 /// * Genuine connect-refused / DNS / TLS / pool / protocol failures stay 502
 ///   with the generic unavailable body.
 ///
-/// Path-specific overlays (DNS wording, H3 "request failed") may replace the
-/// 502 body; they must not override the 503/504 pairs.
+/// Path-specific overlays (H3 "request failed") may replace the 502 body;
+/// they must not override the 503/504 pairs. The backend DNS preflight uses
+/// the generic body (issue #7691).
 ///
 /// gRPC keeps its protocol-appropriate Trailers-Only / `DEADLINE_EXCEEDED`
 /// shape and does not use this mapper.
@@ -54547,7 +54548,10 @@ fn backend_dns_resolution_failed_response(
     );
     retry::BackendResponse {
         status_code: 502,
-        body: ResponseBody::buffered(br#"{"error":"Backend DNS resolution failed"}"#.to_vec()),
+        // The documented generic body for the refused/DNS/TLS/pool/protocol
+        // classes (docs/error_classification.md, issue #7691). The DNS class
+        // stays visible in logs, metrics and diagnostic references.
+        body: ResponseBody::buffered(br#"{"error":"Backend unavailable"}"#.to_vec()),
         headers: HashMap::new(),
         connection_error: !policy_rejected,
         backend_resolved_ip: None,
