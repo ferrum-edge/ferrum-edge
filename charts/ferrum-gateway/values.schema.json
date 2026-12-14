@@ -115,6 +115,10 @@
           "description": "Comma-separated admin source allowlist using strict bare IP/CIDR syntax; malformed entries, empty comma segments, and bracketed IPv6 are rejected. Lists covering a whole family (including /0, mapped IPv6 /96 to IPv4 /0, and full-coverage unions) do not protect plaintext; computed exec probes require an entry containing their observed TCP source (for example 127.0.0.0/8, 127.0.0.1/32, or bare 127.0.0.1)."
         },
         "allowInsecureHttp": { "type": "boolean" },
+        "externalNetworkPolicy": {
+          "type": "boolean",
+          "description": "Acknowledges that a NetworkPolicy managed outside this chart restricts admin ingress, so admin.allowInsecureHttp=true may render in database/cp mode without networkPolicy.enabled=true."
+        },
         "requireNamespaceClaim": { "type": "boolean" },
         "jwtSecret": {
           "type": "object",
