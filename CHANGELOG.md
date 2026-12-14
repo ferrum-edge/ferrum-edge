@@ -137,9 +137,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [docs/mesh.md](docs/mesh.md#materialization-rules).
   **Upgrade note:** an `HTTPS` ServiceEntry port with no DestinationRule, or
   with `tls.mode: DISABLE`, now gets TLS to the destination instead of
-  plaintext. To send plaintext to a port, declare it `protocol: HTTP`. A
-  workload that originates its own TLS on such a port must declare it
-  `protocol: TLS` with SNI, as before.
+  plaintext. To send plaintext to a port, declare it `protocol: HTTP`.
+  Clients still send plain HTTP to the gateway inside the mesh mTLS hop: the
+  gateway has no opaque SNI passthrough on `HTTPS` or `TLS` ports, so a
+  workload that originates its own TLS is not relayed through it, as before.
 
 - **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
   inbound routes unmaterialized (#7636).** A workload is local only when every
