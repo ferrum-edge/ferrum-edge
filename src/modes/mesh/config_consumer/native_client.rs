@@ -368,15 +368,22 @@ pub async fn start_native_mesh_client_with_shutdown(
                          workload) or add CP replicas"
                     );
                 }
-                // An `UNAUTHENTICATED` / `PERMISSION_DENIED` subscribe status is
-                // the CP refusing this data plane's credential (issue #7760):
-                // the CP is alive and answering, so it is not a transport
-                // failure. Only the gRPC code is logged — the status message is
-                // the peer's free text and is withheld.
+                // An `UNAUTHENTICATED` / `PERMISSION_DENIED` status answering
+                // the subscribe OPEN is the CP refusing this data plane's
+                // credential (issue #7760): the CP is alive and answering, so
+                // it is not a transport failure. Only a refusal before the
+                // stream opened counts: the CP also ends an ESTABLISHED stream
+                // with those codes when its authorization lease expires or the
+                // server maximum lifetime is reached (`StreamAuthEndReason`),
+                // which is routine rotation, not a bad credential. Only the
+                // gRPC code is logged — the status message is the peer's free
+                // text and is withheld.
                 let auth_refusal = e
                     .downcast_ref::<tonic::Status>()
                     .map(tonic::Status::code)
-                    .filter(|code| subscribe_status_is_credential_refusal(*code));
+                    .filter(|code| {
+                        !stream_established && subscribe_status_is_credential_refusal(*code)
+                    });
                 if let Some(code) = auth_refusal {
                     error!(
                         cp_url = %crate::startup::sanitize_startup_cause(

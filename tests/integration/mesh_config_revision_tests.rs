@@ -1739,10 +1739,14 @@ async fn live_stale_primary_is_quarantined_and_the_client_converges_on_the_fresh
 }
 
 /// An in-process control plane that refuses every `MeshSubscribe` with a fixed
-/// status, the way a CP refuses a data plane whose token it cannot verify.
+/// status, the way a CP refuses a data plane whose token it cannot verify. With
+/// `after_open`, it instead opens the stream and then ends it with that status,
+/// the way a CP retires an established stream whose authorization lease
+/// expired (`StreamAuthEndReason`).
 #[derive(Clone)]
 struct RefusingMeshCp {
     code: tonic::Code,
+    after_open: bool,
 }
 
 #[tonic::async_trait]
@@ -1754,10 +1758,20 @@ impl MeshConfigSync for RefusingMeshCp {
         &self,
         _request: Request<MeshSubscribeRequest>,
     ) -> Result<Response<Self::MeshSubscribeStream>, Status> {
-        Err(Status::new(
-            self.code,
-            "Invalid token: authentication failed",
-        ))
+        if !self.after_open {
+            return Err(Status::new(
+                self.code,
+                "Invalid token: authentication failed",
+            ));
+        }
+        let code = self.code;
+        // The delay lets the response headers reach the client first, so the
+        // stream is observably established before the status ends it.
+        let ended = futures::stream::once(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Err::<MeshConfigUpdate, Status>(Status::new(code, "Stream authorization expired"))
+        });
+        Ok(Response::new(Box::pin(ended)))
     }
 
     async fn report_mesh_slice_status(
@@ -1770,13 +1784,25 @@ impl MeshConfigSync for RefusingMeshCp {
     }
 }
 
-/// Issue #7760: a live native client whose control plane answers
-/// `UNAUTHENTICATED` / `PERMISSION_DENIED` records `auth_rejected` (on the
-/// `/health` stream status and the attempts counter), never
-/// `transport_failure`: the CP is alive and refusing the credential.
+/// Issue #7760: a live native client whose control plane answers the
+/// subscribe open with `UNAUTHENTICATED` / `PERMISSION_DENIED` records
+/// `auth_rejected` (on the `/health` stream status and the attempts counter),
+/// never `transport_failure`: the CP is alive and refusing the credential. The
+/// same codes ending an ESTABLISHED stream (routine lease expiry) are not a
+/// credential refusal and keep their established-stream label.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_credential_refusal_is_auth_rejected_not_transport_failure() {
-    for code in [tonic::Code::Unauthenticated, tonic::Code::PermissionDenied] {
+    let auth_rejected_series =
+        "ferrum_mesh_config_stream_attempts_total{protocol=\"native\",outcome=\"auth_rejected\"}";
+    for (code, after_open, expected) in [
+        (tonic::Code::Unauthenticated, false, "auth_rejected"),
+        (tonic::Code::PermissionDenied, false, "auth_rejected"),
+        (
+            tonic::Code::Unauthenticated,
+            true,
+            "established_transport_failure",
+        ),
+    ] {
         let listener = TcpListener::bind_test("127.0.0.1:0")
             .await
             .expect("bind refusing CP");
@@ -1785,15 +1811,16 @@ async fn live_credential_refusal_is_auth_rejected_not_transport_failure() {
         let incoming = TcpListenerStream::new(listener);
         let cp_task = tokio::spawn(async move {
             Server::builder()
-                .add_service(MeshConfigSyncServer::new(RefusingMeshCp { code }))
+                .add_service(MeshConfigSyncServer::new(RefusingMeshCp {
+                    code,
+                    after_open,
+                }))
                 .serve_with_incoming_shutdown(incoming, async {
                     let _ = cp_shutdown_rx.await;
                 })
                 .await
         });
-        let before = rendered_counter(
-            "ferrum_mesh_config_stream_attempts_total{protocol=\"native\",outcome=\"auth_rejected\"}",
-        );
+        let before = rendered_counter(auth_rejected_series);
 
         let state = MeshRuntimeState::new();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1812,34 +1839,40 @@ async fn live_credential_refusal_is_auth_rejected_not_transport_failure() {
             let outcome = state
                 .config_stream_status()
                 .map(|status| status.last_attempt_outcome);
-            if outcome == Some("auth_rejected") {
+            if outcome == Some(expected) {
                 break;
             }
+            let wrong = if after_open {
+                "auth_rejected"
+            } else {
+                "transport_failure"
+            };
             assert_ne!(
                 outcome,
-                Some("transport_failure"),
-                "{code:?}: an answered credential refusal is not a transport failure"
+                Some(wrong),
+                "{code:?} (after_open={after_open}): the attempt must be {expected}"
             );
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "{code:?}: the refused attempt must be recorded as auth_rejected; last={outcome:?}"
+                "{code:?} (after_open={after_open}): the attempt must be recorded as \
+                 {expected}; last={outcome:?}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let after = rendered_counter(
-            "ferrum_mesh_config_stream_attempts_total{protocol=\"native\",outcome=\"auth_rejected\"}",
-        );
+        let after = rendered_counter(auth_rejected_series);
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         let _ = cp_shutdown_tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), cp_task).await;
 
-        assert!(
-            after > before,
-            "{code:?}: the attempts counter must count the auth_rejected outcome \
-             (before={before}, after={after})"
-        );
+        if !after_open {
+            assert!(
+                after > before,
+                "{code:?}: the attempts counter must count the auth_rejected outcome \
+                 (before={before}, after={after})"
+            );
+        }
     }
 }
 
