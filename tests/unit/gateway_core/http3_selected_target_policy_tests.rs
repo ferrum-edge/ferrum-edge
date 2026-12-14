@@ -1278,11 +1278,7 @@ fn h3_flavor_aware_reject_metrics_match_the_http_wire_status() {
     assert!(helper.contains("matches!(flavor, HttpFlavor::Grpc)"));
     assert!(helper.contains("StatusCode::OK.as_u16()"));
 
-    for (status, phase) in [
-        (404, "route miss"),
-        (405, "method reject"),
-        (413, "body reject"),
-    ] {
+    for (status, phase) in [(404, "route miss"), (405, "method reject")] {
         assert!(
             source.contains(&format!(
                 "record_h3_flavor_aware_reject(&state, http_flavor, {status})"
@@ -1290,6 +1286,25 @@ fn h3_flavor_aware_reject_metrics_match_the_http_wire_status() {
             "H3 {phase} must record its normalized gRPC/gRPC-Web wire status"
         );
     }
+
+    // The pre-dispatch 413 body refusals are committed through the shared
+    // terminal finalizer (#7744), which counts the normalized wire status
+    // from `h3_reject_log_status_and_metadata`.
+    let finalizer = source
+        .split("async fn finalize_h3_terminal_body_rejection_with_headers(")
+        .nth(1)
+        .expect("shared H3 terminal body finalizer")
+        .split("\n}\n")
+        .next()
+        .expect("bounded shared H3 terminal body finalizer");
+    let normalized = finalizer
+        .find("h3_reject_log_status_and_metadata(ctx, http_flavor, http_status, &body, &headers)")
+        .expect("the finalizer normalizes the gRPC wire status");
+    let counted = finalizer
+        .find("record_request(state, log_status);")
+        .expect("the finalizer counts the normalized status");
+    assert!(normalized < counted);
+    assert!(source.contains("H3_REQUEST_BODY_TOO_LARGE_REFUSAL"));
 }
 
 #[test]

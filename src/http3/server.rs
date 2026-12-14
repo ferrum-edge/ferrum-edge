@@ -5361,6 +5361,10 @@ async fn handle_h3_request(
 
         if let Some(body_data) = prebuffered_body_data.as_ref() {
             if body_limit > 0 && body_data.len() > body_limit {
+                // The reused body and its request-buffer charge are released before
+                // the rejection hooks run, as on the plugin rejections (#6008, #6009).
+                drop(prebuffered_body_data.take());
+                drop(retained_request_charge.take());
                 // Logged, counted and decorated as on HTTP/1.1 and HTTP/2 (#7744).
                 boxed_finalize_h3_request_body_too_large_before_dispatch(
                     &mut stream,
@@ -5671,6 +5675,10 @@ async fn handle_h3_request(
         && let Some(body_data) = prebuffered_body_data.as_ref()
     {
         if before_proxy_body_limit > 0 && body_data.len() > before_proxy_body_limit {
+            // The reused body and its request-buffer charge are released before
+            // the rejection hooks run, as on the plugin rejections (#6008, #6009).
+            drop(prebuffered_body_data.take());
+            drop(retained_request_charge.take());
             // Logged, counted and decorated as on HTTP/1.1 and HTTP/2 (#7744).
             boxed_finalize_h3_request_body_too_large_before_dispatch(
                 &mut stream,

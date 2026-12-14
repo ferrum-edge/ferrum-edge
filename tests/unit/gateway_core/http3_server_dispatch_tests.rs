@@ -6456,4 +6456,27 @@ fn h3_pre_dispatch_request_body_413s_are_logged_and_decorated() {
             "the buffered pre-plugin 413s log under {phase}"
         );
     }
+
+    // A reused early body over a later phase's smaller limit releases the
+    // body and its request-buffer charge before the awaited rejection hooks.
+    for limit in [
+        "ifbody_limit>0&&body_data.len()>body_limit{",
+        "ifbefore_proxy_body_limit>0&&body_data.len()>before_proxy_body_limit{",
+    ] {
+        let compact: String = server.chars().filter(|c| !c.is_whitespace()).collect();
+        let branch = compact
+            .split(limit)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing reused-body limit {limit}"))
+            .split("returnOk(());")
+            .next()
+            .expect("bounded reused-body refusal");
+        let released = branch
+            .find("drop(prebuffered_body_data.take());drop(retained_request_charge.take());")
+            .expect("the reused body and its charge are released");
+        let finalized = branch
+            .find("boxed_finalize_h3_request_body_too_large_before_dispatch(")
+            .expect("the reused-body refusal is committed");
+        assert!(released < finalized, "{limit}");
+    }
 }
