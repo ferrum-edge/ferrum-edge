@@ -18206,13 +18206,15 @@ mod tests {
         }
 
         /// A plain client's pool-failure terminal is the fixed `502` with the
-        /// `connection_failure` token; only a gRPC-Web terminal runs the hooks.
+        /// `connection_failure` token. Like the gRPC-Web terminal, it runs the
+        /// reject-path `after_proxy` hooks first (#7743), and they never see
+        /// the gateway token.
         #[tokio::test]
         async fn plain_pool_client_failure_writes_the_connection_failure_502() {
             let state = minimal_proxy_state();
             let mut proxy = minimal_proxy();
             proxy.id = "h3-pool-client-fault-plain".to_string();
-            let (plugins, ran, _) = probe();
+            let (plugins, ran, saw_token) = probe();
             let mut ctx = RequestContext::new(
                 "127.0.0.1".to_string(),
                 "POST".to_string(),
@@ -18232,7 +18234,14 @@ mod tests {
 
             assert!(outcome.connection_error);
             assert_eq!(outcome.response_status, 502);
-            assert!(!ran.load(Ordering::Acquire));
+            assert!(
+                ran.load(Ordering::Acquire),
+                "a plain terminal runs the after_proxy hooks"
+            );
+            assert!(
+                !saw_token.load(Ordering::Acquire),
+                "the hooks must run before the gateway token is written"
+            );
             assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
             assert_eq!(gateway_tokens(&response), ["connection_failure"]);
             assert_eq!(

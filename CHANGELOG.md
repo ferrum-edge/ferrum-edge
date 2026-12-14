@@ -38,7 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The gateway's own `502` / `504` to an HTTP/3 client carry the reject-path
   decorators (#7743, #7857).** A backend dispatch failure answered by the
   gateway (backend refused, backend read timeout, backend closed the
-  connection) now runs the reject-path `after_proxy` decorators for plain HTTP
+  connection), and the native HTTP/3 path's `502` for a backend response whose
+  declared `Content-Length` exceeds the response ceiling, now runs the reject-path `after_proxy` decorators for plain HTTP
   clients on the HTTP/3 frontend, as on HTTP/1.1 and HTTP/2: `cors`,
   `correlation_id` and `security_headers` decorate it on the bridge to
   HTTP/1.1 and HTTP/2 backends and on the native HTTP/3 backend path. Before,
