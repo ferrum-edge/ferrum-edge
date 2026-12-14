@@ -4801,6 +4801,10 @@ struct MeshExporterObservation {
 
 const MESH_EXPORTER_OBSERVED_CALLS: u32 = 3;
 
+/// Longer than the exporter's default render cache (5 s TTL, no invalidation
+/// in the first 500 ms), so two scrapes this far apart are both fresh renders.
+const MESH_EXPORTER_FRESH_RENDER_INTERVAL: Duration = Duration::from_secs(6);
+
 /// Scrape a gateway's admin `/metrics` over loopback.
 async fn scrape_mesh_admin_metrics(admin_port: u16) -> Result<String, String> {
     let (status, text) = plaintext_http_get(admin_port, "127.0.0.1", "/metrics")
@@ -5089,12 +5093,12 @@ async fn observe_mesh_exporter(
     source_outbound_port: u16,
 ) -> Result<MeshExporterObservation, String> {
     // The convergence calls before this point record asynchronously: take the
-    // baseline only once two scrapes a render interval apart agree, so a late
-    // convergence sample is never counted as an observed call.
-    let settle_deadline = Instant::now() + Duration::from_secs(10);
+    // baseline only once two fresh renders agree, so a late convergence sample
+    // is never counted as an observed call.
+    let settle_deadline = Instant::now() + Duration::from_secs(30);
     let mut before = mesh_red_sample(&scrape_mesh_admin_metrics(admin_port).await?);
     loop {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tokio::time::sleep(MESH_EXPORTER_FRESH_RENDER_INTERVAL).await;
         let next = mesh_red_sample(&scrape_mesh_admin_metrics(admin_port).await?);
         if next == before {
             break;
@@ -5119,15 +5123,15 @@ async fn observe_mesh_exporter(
     // poll until both families reach the expected delta (or the deadline
     // passes) and report the last scrape, so an over-count still fails.
     let calls = f64::from(MESH_EXPORTER_OBSERVED_CALLS);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let exposition = scrape_mesh_admin_metrics(admin_port).await?;
         let after = mesh_red_sample(&exposition);
         let settled = after.requests >= before.requests + calls
             && after.duration_observations >= before.duration_observations + calls;
         if settled {
-            // One more render interval, so a late duplicate still shows up.
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            // One more fresh render, so a late duplicate still shows up.
+            tokio::time::sleep(MESH_EXPORTER_FRESH_RENDER_INTERVAL).await;
             let exposition = scrape_mesh_admin_metrics(admin_port).await?;
             let after = mesh_red_sample(&exposition);
             return Ok(MeshExporterObservation {
