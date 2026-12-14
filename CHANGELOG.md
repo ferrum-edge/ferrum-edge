@@ -60,6 +60,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matching 404/502 record. The `ferrum.diagnostic_ref.v1` schema already types
   both fields as `date-time`, so the shape is unchanged.
 
+- **Security: gRPC-Web translation no longer relays a trailer frame the backend wrote
+  into its message stream.** When `grpc_web` translated a native gRPC
+  response, backend DATA bytes were forwarded as-is ahead of the gateway's
+  own trailer frame. A backend that put a gRPC-Web trailer frame (flag bit
+  `0x80`) into its DATA stream therefore handed gRPC-Web clients, which stop
+  at the first such frame, a status and metadata that `response_transformer`,
+  WAF trailer rules, the forbidden-name filter and the trailer governor never
+  saw. Native gRPC never carries that frame in the body. The streaming
+  translators (HTTP/1.1, HTTP/2 and the HTTP/3 cross-protocol relay) now
+  relay only the whole frames ahead of it and end the response with a
+  gateway `grpc-status: 13` (`INTERNAL`) terminal; the buffered translator
+  refuses the body through its existing fail-closed path. Other flag values
+  and partial frames are relayed as before.
+  Upgrade note: a backend that answers a translated (native gRPC) request
+  with gRPC-Web framing now ends in `INTERNAL` after the frames ahead of its
+  trailer frame, and the streaming paths count that as a backend failure.
+
 - **Resource string limits are reported and documented in UTF-8 bytes
   (#7666).** Names, paths, hosts, usernames, tags and similar fields are
   enforced in UTF-8 bytes, but the error said "characters" and
