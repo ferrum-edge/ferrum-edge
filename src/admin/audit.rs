@@ -1544,8 +1544,13 @@ impl AuditPipeline {
                 Ok(id)
             }
             Err(error) => {
+                // Not an audit drop: the mutation has not run. The caller
+                // either refuses it (`fail_closed_rejections_total`) or lets
+                // it proceed unaudited (`fail_open_unaudited_mutations_total`),
+                // and that counter is the record of it. `dropped_handoff` is
+                // reserved for a finalize that fails after the action ran
+                // (issue #7696).
                 let reason = AuditUnavailableReason::from_spool_error(&error);
-                self.metrics.dropped_handoff.fetch_add(1, Ordering::Relaxed);
                 self.mark_unavailable(reason);
                 Err(reason)
             }
@@ -2322,10 +2327,8 @@ pub async fn prepare_request_intent(enabled: bool) -> Option<&'static str> {
 /// reason to turn a `fail_closed` deployment into fail-open behavior.
 fn note_prepare_context_failure(pipeline: &Arc<AuditPipeline>) -> Option<&'static str> {
     let reason = AuditUnavailableReason::PrepareFailed;
-    pipeline
-        .metrics
-        .dropped_handoff
-        .fetch_add(1, Ordering::Relaxed);
+    // Counted once, by the policy outcome below, never as a dropped event:
+    // nothing has run yet (issue #7696).
     if pipeline.config.policy == AuditUnavailablePolicy::FailClosed {
         pipeline
             .metrics

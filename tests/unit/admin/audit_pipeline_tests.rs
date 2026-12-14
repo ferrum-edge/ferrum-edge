@@ -544,6 +544,15 @@ fn fail_closed_blocks_mutations_once_the_handoff_fails() {
         "the write gate refuses further audited mutations"
     );
     assert!(!pipeline.is_available());
+    // Issue #7696: the refused mutation never ran, so it is no audit gap;
+    // `events_dropped_total{reason="durable_handoff_failed"}` stays 0.
+    assert_eq!(
+        pipeline
+            .status()
+            .metrics
+            .dropped_durable_handoff_failed_total,
+        0
+    );
 
     let mut finalized = event_with(&first_id, json!({"finalized": true}));
     finalized.outcome = AuditOutcome::Success.as_str().to_string();
@@ -692,7 +701,10 @@ fn fail_open_accounts_for_a_mutation_that_proceeded_unaudited() {
         "fail_open stops claiming durable audit coverage"
     );
     assert_eq!(status.policy, "fail_open");
-    assert_eq!(status.metrics.dropped_durable_handoff_failed_total, 1);
+    // A failed pre-mutation intent is not a dropped event: the write gate
+    // accounts for the mutation that proceeds through
+    // `fail_open_unaudited_mutations_total` (issue #7696).
+    assert_eq!(status.metrics.dropped_durable_handoff_failed_total, 0);
 }
 
 /// Issue #7200: under `fail_open` a saturated `prepare` lets the mutation run,
