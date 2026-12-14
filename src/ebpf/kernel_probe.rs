@@ -1,7 +1,7 @@
 //! Runtime kernel detection for eBPF capability probing.
 //!
-//! The node agent checks kernel version and cgroup v2 availability before
-//! attempting BPF program loading. On kernels < 5.7 (or when cgroup v2 is
+//! The node agent checks kernel version, cgroup v2 availability and a mounted
+//! bpffs before attempting BPF program loading. On kernels < 5.7 (or when cgroup v2 is
 //! unavailable) the agent falls back to iptables or exits, depending on
 //! `FERRUM_NODE_AGENT_FALLBACK_MODE`.
 
@@ -54,7 +54,7 @@ pub fn probe_kernel(cgroup_root: &str, bpf_fs_path: &str) -> KernelProbeResult {
     let kernel_release = read_kernel_release();
     let meets_version_requirement = check_kernel_version(&kernel_release);
     let cgroup_v2_available = check_cgroup_v2(cgroup_root);
-    let bpf_fs_available = check_bpf_fs(bpf_fs_path);
+    let bpf_fs_available = is_bpf_fs_mount(bpf_fs_path);
 
     KernelProbeResult {
         kernel_release,
@@ -87,8 +87,43 @@ fn check_cgroup_v2(cgroup_root: &str) -> bool {
     cgroup_type_path.exists() || cgroup_controllers_path.exists()
 }
 
-fn check_bpf_fs(bpf_fs_path: &str) -> bool {
-    Path::new(bpf_fs_path).is_dir()
+/// `BPF_FS_MAGIC` from `<linux/magic.h>`: the `statfs` `f_type` of bpffs.
+pub const BPF_FS_MAGIC: u32 = 0xcafe_4a11;
+
+/// Whether `bpf_fs_path` is on a mounted bpffs (issue #7817).
+///
+/// A directory alone proves nothing: where bpffs is not mounted,
+/// `/sys/fs/bpf` is still an ordinary sysfs directory (and the chart mounts it
+/// as a hostPath), so maps pinned there fail later under a misleading error.
+/// The filesystem type is the only reliable answer. A missing path, a path
+/// with an interior NUL, any `statfs` error, or any other filesystem type is
+/// `false`, so the probe reports `bpffs_missing`. Always `false` off Linux.
+pub fn is_bpf_fs_mount(bpf_fs_path: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(cpath) = std::ffi::CString::new(bpf_fs_path) else {
+            return false;
+        };
+        let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: `cpath` is a valid NUL-terminated string and `buf` points to
+        // writable storage for one `statfs`, which the call fills on success.
+        let rc = unsafe { libc::statfs(cpath.as_ptr(), buf.as_mut_ptr()) };
+        if rc != 0 {
+            return false;
+        }
+        // SAFETY: `statfs` returned 0, so it initialized `buf`.
+        let buf = unsafe { buf.assume_init() };
+        // `f_type`'s integer type differs by libc and word size; the magic is
+        // a 32-bit value, so compare the low 32 bits.
+        #[allow(clippy::unnecessary_cast)]
+        let f_type = buf.f_type as u32;
+        f_type == BPF_FS_MAGIC
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = bpf_fs_path;
+        false
+    }
 }
 
 #[cfg(test)]
@@ -164,8 +199,8 @@ mod tests {
     }
 
     #[test]
-    fn check_bpf_fs_nonexistent_path() {
-        assert!(!check_bpf_fs("/nonexistent/bpf/path"));
+    fn bpf_fs_probe_rejects_a_nonexistent_path() {
+        assert!(!is_bpf_fs_mount("/nonexistent/bpf/path"));
     }
 
     #[test]

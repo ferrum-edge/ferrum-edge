@@ -1852,7 +1852,7 @@ The node agent probes the kernel once at startup (see `KernelProbeResult::suppor
 
 1. Linux kernel version >= 5.7 (required for cgroup_sockaddr BPF programs).
 2. cgroup v2 mounted at `FERRUM_NODE_AGENT_CGROUP_ROOT` (default `/sys/fs/cgroup`).
-3. bpffs mounted at `FERRUM_NODE_AGENT_BPF_FS_PATH` (`/sys/fs/bpf`; any other value is refused at startup because pins live at fixed `/sys/fs/bpf/ferrum/*` paths).
+3. bpffs mounted at `FERRUM_NODE_AGENT_BPF_FS_PATH` (`/sys/fs/bpf`; any other value is refused at startup because pins live at fixed `/sys/fs/bpf/ferrum/*` paths). The probe checks the filesystem type (`statfs` magic `BPF_FS_MAGIC`), not just that the directory exists: where bpffs is not mounted, `/sys/fs/bpf` is still a plain sysfs directory, and the probe reports `bpffs_missing` (issue #7817).
 
 If any prerequisite is missing, the node agent fails fast by default. It logs the first-failing prerequisite as `degradation_reason`, sets `ferrum_mesh_node_topology_degraded{reason="<...>"}` to `1`, sets `ferrum_node_agent_capture_state{state="unavailable"}` to `1`, and exits. `FERRUM_NODE_AGENT_FALLBACK_MODE` controls the behaviour:
 

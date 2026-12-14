@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Node-agent kernel probe: an unmounted `/sys/fs/bpf` now reports `bpffs_missing`.** The probe treated any directory at the bpffs path as bpffs. Where bpffs is not mounted, `/sys/fs/bpf` is still a sysfs directory, so `bpffs_missing` was never reported and startup failed later with a misleading load/attach error (or, in `local_pod`, ran without its pinned maps). The probe now checks the filesystem type (`statfs` `f_type` = `BPF_FS_MAGIC`). (#7817)
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example
