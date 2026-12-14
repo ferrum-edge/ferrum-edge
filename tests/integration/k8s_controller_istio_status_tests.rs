@@ -2355,7 +2355,34 @@ fn destination_rule_consistent_hash_ring_tuning_is_reported_as_deferred() {
             "trafficPolicy": {"loadBalancer": {"consistentHash": {"httpHeaderName": "x-user"}}}
         }),
     );
-    let updates = plan_istio_status_updates(&[maglev, ring_hash, min_ring, plain], options());
+    let objects = [maglev, ring_hash, min_ring, plain];
+
+    // The translator logs the same gap, one warning per DestinationRule key.
+    let translation =
+        translate_k8s_objects(&objects, options()).expect("DestinationRules translate");
+    for (name, key) in [
+        ("dr-maglev", "consistentHash.maglev"),
+        ("dr-ringhash", "consistentHash.ringHash"),
+        ("dr-minring", "consistentHash.minimumRingSize"),
+    ] {
+        let matching: Vec<&String> = translation
+            .warnings
+            .iter()
+            .filter(|warning| warning.contains(name) && warning.contains("not applied"))
+            .collect();
+        assert_eq!(matching.len(), 1, "{name}: {:?}", translation.warnings);
+        assert!(matching[0].contains(key), "{name}: {matching:?}");
+    }
+    assert!(
+        !translation
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("dr-plain-hash")),
+        "a consistentHash without ring tuning warns about nothing: {:?}",
+        translation.warnings
+    );
+
+    let updates = plan_istio_status_updates(&objects, options());
 
     for (name, key) in [
         ("dr-maglev", "consistentHash.maglev"),
