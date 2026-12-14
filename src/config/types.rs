@@ -7102,6 +7102,22 @@ fn contains_control_chars(s: &str) -> bool {
 
 /// Validate a string field length and reject control characters.
 /// Returns `Err(message)` if the value exceeds `max_len` or contains control characters.
+/// Admission-only check for a backend path prefix (`backend_path`, an upstream
+/// target's `path`). The proxy appends the forwarded path to it as text, so a
+/// `?`, `#` or whitespace would put the forwarded path into the backend query,
+/// drop it, or break the request line (issue #7678). Operator entry points
+/// refuse such a value; database/CP/DP loads keep loading stored rows.
+pub(crate) fn backend_path_prefix_error(field_name: &str, value: &str) -> Option<String> {
+    if value.contains(['?', '#']) || value.chars().any(char::is_whitespace) {
+        Some(format!(
+            "{field_name} must be a path prefix: it must not contain '?', '#' or whitespace \
+             (query strings and fragments are not supported)"
+        ))
+    } else {
+        None
+    }
+}
+
 fn validate_string_field(field_name: &str, value: &str, max_len: usize) -> Result<(), String> {
     if value.len() > max_len {
         return Err(format!(
@@ -9171,11 +9187,21 @@ impl Proxy {
                 Err(errors) => errors,
             };
         errors.extend(self.allowed_ws_origins_admission_errors());
+        errors.extend(self.backend_path_admission_error());
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors)
         }
+    }
+
+    /// Admission-only `backend_path` check (issue #7678): refused by Admin API
+    /// writes, restore and file-mode loads; database/CP/DP loads keep loading
+    /// a stored value.
+    pub fn backend_path_admission_error(&self) -> Option<String> {
+        self.backend_path
+            .as_deref()
+            .and_then(|path| backend_path_prefix_error("backend_path", path))
     }
 
     /// Validate fields with a shared cache of already-validated TLS file paths.
@@ -10986,6 +11012,11 @@ impl Upstream {
         let mut errors = Vec::new();
 
         for (target_index, target) in self.targets.iter().enumerate() {
+            if let Some(error) = target.path.as_deref().and_then(|path| {
+                backend_path_prefix_error(&format!("targets[{target_index}].path"), path)
+            }) {
+                errors.push(error);
+            }
             if target.tags.keys().any(|key| key.starts_with("mesh.")) {
                 errors.push(format!(
                     "targets[{target_index}].tags contains a key in the reserved mesh.* namespace \
@@ -12130,8 +12161,17 @@ impl GatewayConfig {
     /// path legitimately PROJECTS these fields and must keep applying clean, so
     /// only operator entry points call this — file mode here, the admin API per
     /// resource on POST/PUT/import/restore.
+    ///
+    /// It also refuses a proxy `backend_path` that is not a path prefix
+    /// ([`Proxy::backend_path_admission_error`], issue #7678); the admin API
+    /// applies that check through [`Proxy::validate_fields`] and restore.
     pub fn validate_operator_provided_fields(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+        for proxy in &self.proxies {
+            if let Some(error) = proxy.backend_path_admission_error() {
+                errors.push(format!("Proxy {:?}: {}", proxy.id, error));
+            }
+        }
         for upstream in &self.upstreams {
             if let Err(errs) = upstream.validate_operator_provided_fields() {
                 for e in errs {

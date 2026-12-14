@@ -12130,7 +12130,7 @@ components:
         backend_path:
           type: [string, "null"]
 
-          description: Optional path prefix prepended to forwarded requests. It is joined to the forwarded path with exactly one slash, so a trailing slash here and the forwarded path's leading slash collapse to one (/base/ + /x forwards /base/x); a fully stripped request forwards the prefix with its configured trailing slash kept (and a leading slash added if missing, so base/ forwards /base/).
+          description: Optional path prefix prepended to forwarded requests. It is joined to the forwarded path with exactly one slash, so a trailing slash here and the forwarded path's leading slash collapse to one (/base/ + /x forwards /base/x); a fully stripped request forwards the prefix with its configured trailing slash kept (and a leading slash added if missing, so base/ forwards /base/). It is a path only: a value containing ?, # or whitespace is refused on write (percent-encode them inside a segment).
         strip_listen_path:
           type: boolean
           default: true
@@ -16543,7 +16543,8 @@ components:
           description: >-
             Optional path prefix that overrides the proxy's backend_path when
             this target is selected by the load balancer. If omitted or null,
-            the proxy's backend_path is used.
+            the proxy's backend_path is used. Like backend_path it is a path
+            only: a value containing ?, # or whitespace is refused on write.
 
     SubsetDefinition:
       type: object

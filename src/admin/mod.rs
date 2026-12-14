@@ -12590,6 +12590,12 @@ fn restore_candidate_validation_errors(
     // `allowed_ws_origins` the same way `POST /proxies` does. Load snapshots
     // warn instead of failing (issue #5454).
     errors.extend(candidate.allowed_ws_origins_admission_errors());
+    // Same for a `backend_path` that is not a path prefix (issue #7678).
+    for proxy in &candidate.proxies {
+        if let Some(error) = proxy.backend_path_admission_error() {
+            errors.push(format!("Proxy '{}': {}", proxy.id, error));
+        }
+    }
     errors
 }
 

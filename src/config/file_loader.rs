@@ -469,10 +469,13 @@ fn decode_and_validate_document(
     // validation pipeline (which also runs on the mesh slice-apply path, where the
     // mesh layer legitimately projects these fields); only operator entry points
     // call it. Fatal in file mode, matching the rest of file-mode validation.
+    // It also refuses a `backend_path` / target `path` carrying `?`, `#` or
+    // whitespace (issue #7678), which stored database rows keep loading.
     if let Err(errors) = config.validate_operator_provided_fields() {
         anyhow::bail!(
-            "Configuration validation failed: {} mesh-projected upstream field(s) \
-             cannot be set in file config: {}",
+            "Configuration validation failed: {} field(s) cannot be set in file config \
+             (mesh-projected upstream fields, or a backend path that is not a path \
+             prefix): {}",
             errors.len(),
             errors.join("; ")
         );

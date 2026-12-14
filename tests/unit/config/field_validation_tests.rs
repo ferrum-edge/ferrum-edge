@@ -311,6 +311,66 @@ fn test_proxy_backend_host_contains_scheme() {
     assert!(errs.iter().any(|e| e.contains("scheme")));
 }
 
+/// Issue #7678: the proxy appends the forwarded path to `backend_path` as
+/// text, so `?`, `#` or whitespace would move the forwarded path into the
+/// backend query, drop it, or break the request line. Operator entry points
+/// refuse such a value; database/CP/DP loads keep loading a stored one.
+#[test]
+fn test_backend_path_must_be_a_path_prefix_on_operator_entry_points() {
+    for bad in [
+        "/base?k=v",
+        "/base#frag",
+        "/ba se",
+        "/base\u{a0}x",
+        "?",
+        "#",
+    ] {
+        let mut proxy = make_proxy("p", "/p");
+        proxy.backend_path = Some(bad.to_string());
+        let errs = proxy.validate_fields().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("backend_path must be a path prefix")),
+            "{bad:?}: {errs:?}"
+        );
+        // Stored-row loads are not refused.
+        let loaded = GatewayConfig {
+            proxies: vec![proxy.clone()],
+            ..Default::default()
+        };
+        assert!(loaded.validate_all_fields(30).is_ok(), "{bad:?}");
+        // File mode refuses it through the operator-provided pass.
+        let errs = loaded.validate_operator_provided_fields().unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.starts_with("Proxy \"p\":")
+                && e.contains("backend_path must be a path prefix")),
+            "{bad:?}: {errs:?}"
+        );
+
+        let mut upstream = make_upstream("u");
+        upstream.targets[0].path = Some(bad.to_string());
+        assert!(upstream.validate_fields().is_ok(), "{bad:?}");
+        let errs = upstream.validate_operator_provided_fields().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("targets[0].path must be a path prefix")),
+            "{bad:?}: {errs:?}"
+        );
+    }
+
+    for good in ["/base", "/base/", "base", "/a/b%3Fc", "/"] {
+        let mut proxy = make_proxy("p", "/p");
+        proxy.backend_path = Some(good.to_string());
+        assert!(proxy.validate_fields().is_ok(), "{good:?}");
+        let mut upstream = make_upstream("u");
+        upstream.targets[0].path = Some(good.to_string());
+        assert!(
+            upstream.validate_operator_provided_fields().is_ok(),
+            "{good:?}"
+        );
+    }
+}
+
 #[test]
 fn test_proxy_backend_path_too_long() {
     let mut proxy = make_proxy("test", "/api");
