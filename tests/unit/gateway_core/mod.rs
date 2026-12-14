@@ -242,6 +242,7 @@ mod service_discovery_lifecycle_tests;
 mod service_discovery_tests;
 mod service_waypoint_l7_reachability_tests;
 mod shared_invariant_parity_tests;
+mod shutdown_audit_budget_docs_tests;
 mod sni_tests;
 mod socket_opts_tests;
 mod spiffe_identity_listener_wiring_tests;

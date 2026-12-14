@@ -1154,14 +1154,16 @@ Validation: fail render on missing/unsafe configuration.
 {{- fail (printf "admin.allowedCidrs must include %s (or bare %s) while the default exec probes are enabled; the computed exec probes dial admin host %s from source %s and the admin TCP allowlist otherwise drops the in-pod health checks. Add the exact probe source (or a covering CIDR) or override/disable every computed probe handler." $probeCidr $probeSource $probeHost $probeSource) -}}
 {{- end -}}
 {{- end -}}
-{{/* Graceful shutdown budget (database/cp proxy path, src/modes/database.rs):
+{{/* Graceful shutdown budget (proxy path in src/modes/database.rs; the other
+     modes run the same steps or a subset, and every mode has the audit step):
      FERRUM_SHUTDOWN_DRAIN_SECONDS wait (default 30; 0 skips the wait). The
        HTTP/3 listener drain/close and the global drain run one after the
        other but share the absolute deadline published by ShutdownSender with
        the shutdown broadcast, so the drain budget is counted once.
      + unix transport-pool tail (DRIVER_DRAIN 5s + REAP 1s in unix_backend_pool.rs)
      + background task join (5s)
-     + audit flush (clamp(drain, 5, 60)s; database/cp only)
+     + audit flush (clamp(drain, 5, 60)s; every mode: database/cp drain to the
+       database, file/dp deliver locally retained events)
      + observability delivery (FERRUM_LOG_SHUTDOWN_DRAIN_TIMEOUT_MS default 2s)
      + 5s slack for plugin finalizers (chargeback/kafka)
      Default total: 30+6+5+30+2+5 = 78s. Use presence (not truthiness) checks so

@@ -175,7 +175,7 @@ and operator-controlled `up` / `config` workflows.
 - **Graceful shutdown** wires `terminationGracePeriodSeconds` to the WHOLE
   termination sequence (enforced at render): `preStop + preDrain + shutdown
   budget`, where the shutdown budget sums in-flight drain, transport pool tail
-  (6s), background join (5s), audit flush `clamp(drain, 5, 60)` (database/cp),
+  (6s), background join (5s), audit flush `clamp(drain, 5, 60)` (every mode),
   observability delivery (2s default), and 5s finalizer slack. With default
   `shutdownDrainSeconds: 30` that budget is `30 + 6 + 5 + 30 + 2 + 5 = 78s`,
   and the default 30s `preStop` window brings the minimum grace to `108s`; the
@@ -232,7 +232,8 @@ terminationGracePeriodSeconds >= shutdownPreStopSeconds
 
 The post-SIGTERM budget is more than `shutdownDrainSeconds`: after the in-flight
 drain the binary still releases transport pools, joins background tasks, flushes
-the admin audit spool (`database`/`cp`), drains observability delivery, and
+admin audit delivery (to the database in `database`/`cp`, from local retention
+in `file`/`dp`), drains observability delivery, and
 finalizes plugin generations — roughly **78s** at the defaults. See
 [docs/graceful_shutdown.md](../../docs/graceful_shutdown.md). The chart default
 of `110` covers the full sequence plus the 30s `preStop` window.
