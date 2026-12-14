@@ -1070,6 +1070,9 @@ pub async fn start_dp_client_with_stream_timings(
     // Paired with `startup_ready` (the source-of-truth flag) so the fallback
     // primary-retry timer waits for readiness without a busy-poll (nit N2).
     let readiness_signal = Arc::new(Notify::new());
+    // A failed connect is authority loss only once every configured CP URL
+    // has failed since the DP left its last authoritative stream (#7829).
+    let mut connect_failure_round = super::configsync_lifecycle::CpConnectFailureRound::new();
 
     loop {
         if let Some(ref rx) = shutdown_rx
@@ -1339,14 +1342,25 @@ pub async fn start_dp_client_with_stream_timings(
                         render_configsync_connect_error(&e, cp_url.as_str())
                     );
                     // A failed connect/subscribe attempt is the authority-loss
-                    // signal the bound latches on.
-                    update_state_disconnected(&connection_state, cp_url, is_primary, false);
+                    // signal the bound latches on, once no configured CP URL is
+                    // left untried in this failover round. The loop always
+                    // tries the primary first, so a dead primary ahead of a
+                    // healthy fallback must not latch the bound (#7829).
+                    let authority_retained =
+                        connect_failure_round.connect_failed_retains_authority(cp_count);
+                    update_state_disconnected(
+                        &connection_state,
+                        cp_url,
+                        is_primary,
+                        authority_retained,
+                    );
                     // Pre-stream connect/subscribe failures never delivered config.
                     ConfigSyncAttemptOutcome::ConnectionError
                 }
             }
         };
 
+        connect_failure_round.finish_attempt(attempt_outcome);
         let should_sleep = advance_multi_cp_backoff(&mut backoff, cp_count, attempt_outcome);
         if !should_sleep {
             continue;

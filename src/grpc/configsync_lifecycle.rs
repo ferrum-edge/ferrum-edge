@@ -1194,3 +1194,50 @@ pub fn connection_error_outcome(delivered_config: bool) -> ConfigSyncAttemptOutc
         ConfigSyncAttemptOutcome::ConnectionError
     }
 }
+
+/// Failed connect/subscribe attempts in the current CP failover round
+/// (issue #7829).
+///
+/// A round starts when the DP leaves an authoritative stream: one that
+/// delivered config, or one it dropped on purpose (primary retry, TLS
+/// rotation). The reconnect loop then tries the configured CP URLs in order,
+/// starting with the primary. A failed attempt against one URL is not loss of
+/// authority while another URL is still untried in the round; treating it as
+/// one would latch the configured stale bound (and fail closed) for a backoff
+/// interval on every failover, primary retry and fallback stream rotation
+/// whenever the primary is down, although the fallback is healthy. Authority
+/// is lost once every configured URL has failed in the round, so a total CP
+/// outage is detected after one pass over the list.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CpConnectFailureRound {
+    failed_connects: usize,
+}
+
+impl CpConnectFailureRound {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one failed connect/subscribe attempt and return whether the DP
+    /// keeps the authority it held: `true` while an untried CP URL remains in
+    /// this round. Keeping authority maps to `record_cp_reconnecting`, which
+    /// only moves a `Connected` DP; a DP that already lost authority, or never
+    /// held it (cold start), stays `Lost`.
+    pub fn connect_failed_retains_authority(&mut self, cp_count: usize) -> bool {
+        self.failed_connects = self.failed_connects.saturating_add(1);
+        cp_count > 1 && self.failed_connects < cp_count
+    }
+
+    /// Account for a finished attempt. An outcome that left an authoritative
+    /// stream starts a new round; any other outcome keeps counting.
+    pub fn finish_attempt(&mut self, outcome: ConfigSyncAttemptOutcome) {
+        if matches!(
+            outcome,
+            ConfigSyncAttemptOutcome::IntentionalDisconnect
+                | ConfigSyncAttemptOutcome::CleanCloseAfterConfig
+                | ConfigSyncAttemptOutcome::ConnectionErrorAfterConfig
+        ) {
+            self.failed_connects = 0;
+        }
+    }
+}
