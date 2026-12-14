@@ -3627,7 +3627,11 @@ pub struct PluginConfig {
     /// Namespace this resource belongs to. Defaults to "ferrum".
     #[serde(default = "default_namespace")]
     pub namespace: String,
-    #[serde(default)]
+    /// Plugin-specific configuration. An omitted `config` is the empty object
+    /// `{}`, the documented OpenAPI default (#7745); an explicit JSON `null`
+    /// is kept as `null`, so stored rows and bodies that carry `null` load and
+    /// admit exactly as before.
+    #[serde(default = "default_plugin_config_object")]
     pub config: serde_json::Value,
     pub scope: PluginScope,
     #[serde(default)]
@@ -6852,6 +6856,12 @@ impl GatewayConfig {
 
 fn default_true() -> bool {
     true
+}
+
+/// The default for an omitted [`PluginConfig::config`]: an empty object, as
+/// `openapi.yaml` documents (`PluginConfigBase.properties.config.default`).
+fn default_plugin_config_object() -> serde_json::Value {
+    serde_json::Value::Object(serde_json::Map::new())
 }
 
 fn default_connect_timeout() -> u64 {
