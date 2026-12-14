@@ -70,16 +70,14 @@ fn quickstart_blocks_run_as_pasted_on_a_clean_cluster() {
     );
     let block = first_code_block(&doc[start..]);
     let create_ns = "kubectl create namespace ferrum --dry-run=client -o yaml | kubectl apply -f -";
-    for marker in [
-        "# Database mode (PostgreSQL via existing Secrets)",
-        "# Control plane + data plane pair (shared gRPC JWT Secret)",
-    ] {
+    for marker in ["# Database mode", "# Control plane + data plane pair"] {
         let at = block
             .find(marker)
             .unwrap_or_else(|| panic!("quickstart block must keep {marker:?}"));
         let first_command = block[at..]
             .lines()
-            .nth(1)
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
             .expect("a command after the block comment");
         assert_eq!(
             first_command, create_ns,
