@@ -105,6 +105,7 @@ fn dp_stream_errors_keep_the_grpc_code_and_withhold_unknown_messages() {
         assert!(logs.contains(&format!("{:?}", status.code())), "{logs}");
         assert!(logs.contains(reason.label()), "{logs}");
         assert!(logs.contains(status.message()), "{logs}");
+        assert!(logs.contains("grpc_message"), "{logs}");
     }
 
     let forged = tonic::Status::unavailable("UNREGISTERED_PEER_7723 detail");

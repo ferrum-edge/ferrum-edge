@@ -1730,7 +1730,9 @@ fn log_configsync_stream_error(status: &tonic::Status, received_config: bool) {
         Some(reason) => error!(
             code = ?status.code(),
             reason = reason.label(),
-            message = status.message(),
+            // Not `message`: that key is the event's own text in the JSON
+            // record, and a duplicate key breaks strict consumers.
+            grpc_message = status.message(),
             received_config,
             "ConfigSync stream ended by the CP; reconnecting"
         ),
