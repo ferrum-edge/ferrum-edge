@@ -332,32 +332,6 @@ Use this path when the backend is known to speak QUIC. When startup or backgroun
 
 Retry-enabled requests normally keep native-H3 responses buffered so status-based retries and body plugins run before downstream commitment. A response plugin may explicitly declare that an inherently streaming response can be released after headers under retries (for example, `mcp_gateway` for `text/event-stream`). The native H3 header-first path applies the shared retry-marked content-type decision before draining the body, while retryable statuses and pre-header dispatch failures remain buffered for the retry loop.
 
-### Backend QUIC keep-alive (issue #7856)
-
-QUIC's idle timer runs on packets, not on open streams (RFC 9000 §10.1). A
-backend connection whose only stream is waiting for a slow response head, or for
-the next event of a quiet streamed body such as SSE, sends nothing; without
-keep-alive both ends would close it as idle after the smaller of the two
-endpoints' idle timeouts (30 s by default), and the request would fail as a 504
-whatever `backend_read_timeout_ms` allowed. Backend connections therefore send a
-QUIC PING every `min(FERRUM_HTTP3_IDLE_TIMEOUT / 3, 5 s)`. The 5 s cap keeps a
-connection alive when the backend negotiates a shorter idle timeout than the
-gateway; when `FERRUM_HTTP3_IDLE_TIMEOUT=0` the interval is 5 s, since the
-backend may still run its own timer. The response-head and body waits stay
-bounded by `backend_read_timeout_ms`. The interval is fixed when the
-connection is built (quinn does not expose the negotiated idle timeout), so a
-backend that advertises an idle timeout of 5 s or less can still close a
-silent connection between PINGs; raise that backend's idle timeout.
-The standalone `Http3Client` (a test and diagnostic client with no read
-deadline) does not send keep-alives, so the QUIC idle timer still ends its
-waits.
-
-Keep-alive also holds unused pooled connections open, so they are no longer
-closed by the QUIC idle timer after 30 s. They are retired by the pool's idle
-eviction (`FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS`, default 120 s), and a
-backend that drops a connection is still detected and the connection replaced.
-The frontend listener is unchanged.
-
 ### Stale capability recovery
 
 A backend that was H3-capable at refresh time may later lose its QUIC listener — rollback, UDP block, infrastructure change. Without live invalidation, every request keeps taking the native H3 path and 502s until the next periodic refresh (default 24 h).
@@ -425,6 +399,32 @@ When the stream FIN and the connection-level frame coalesce into the same UDP da
 The two H3 streaming forwarders in `http3/server.rs` (`handle_h3_request`, `proxy_to_backend_h3_streaming`) apply the same predicates inline. Both count received bytes unconditionally, so the `received == content_length` completeness check still works when `FERRUM_MAX_RESPONSE_BODY_SIZE_BYTES=0` disables the size limit.
 
 Tests: `h3_buffered_response_survives_graceful_close_race`, `h3_goaway_after_complete_body_is_treated_as_graceful`, `h3_stream_reset_after_partial_body_is_not_treated_as_graceful` (`tests/integration/http3_integration_tests.rs`). The scripted backend skips `stream.finish()` and emits `CloseConnectionWithCode(0x100)` / `SendGoaway(0)` / `SendStreamReset(0x100)` directly so the recovery path is deterministic on every platform — no FIN/close race to win.
+
+### Backend QUIC keep-alive (issue #7856)
+
+QUIC's idle timer runs on packets, not on open streams (RFC 9000 §10.1). A
+backend connection whose only stream is waiting for a slow response head, or for
+the next event of a quiet streamed body such as SSE, sends nothing; without
+keep-alive both ends would close it as idle after the smaller of the two
+endpoints' idle timeouts (30 s by default), and the request would fail as a 504
+whatever `backend_read_timeout_ms` allowed. Backend connections therefore send a
+QUIC PING every `min(FERRUM_HTTP3_IDLE_TIMEOUT / 3, 5 s)`. The 5 s cap keeps a
+connection alive when the backend negotiates a shorter idle timeout than the
+gateway; when `FERRUM_HTTP3_IDLE_TIMEOUT=0` the interval is 5 s, since the
+backend may still run its own timer. The response-head and body waits stay
+bounded by `backend_read_timeout_ms`. The interval is fixed when the
+connection is built (quinn does not expose the negotiated idle timeout), so a
+backend that advertises an idle timeout of 5 s or less can still close a
+silent connection between PINGs; raise that backend's idle timeout.
+The standalone `Http3Client` (a test and diagnostic client with no read
+deadline) does not send keep-alives, so the QUIC idle timer still ends its
+waits.
+
+Keep-alive also holds unused pooled connections open, so they are no longer
+closed by the QUIC idle timer after 30 s. They are retired by the pool's idle
+eviction (`FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS`, default 120 s), and a
+backend that drops a connection is still detected and the connection replaced.
+The frontend listener is unchanged.
 
 ## Cross-protocol bridge
 
