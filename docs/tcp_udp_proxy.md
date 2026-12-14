@@ -678,14 +678,30 @@ install on this socket, leaving ENOMEM-class kernel failure.
 
 ### Observability and semantics
 
-A handed-off connection reports `splice=true` in its stream transaction
-summary; a fallback reports `splice=false`. Peer certificate identity (mTLS),
+Which path a connection took is visible only in `debug`-level logs: the
+`TCP connection completed` line (enable `debug` for `ferrum_edge::proxy`, e.g. `FERRUM_LOG_LEVEL=info,ferrum_edge::proxy=debug`) carries
+`splice=true` for a handed-off connection and `splice=false` for a fallback, and
+a handoff also logs `kTLS: kernel TLS installed from the unbuffered handshake`.
+The stream transaction summary that the logging plugins export carries no
+`splice` (or kTLS) field on either path. Peer certificate identity (mTLS),
 SNI, `on_stream_connect` plugin ordering, `tcp_idle_timeout_seconds`,
 the global half-close cap (`FERRUM_TCP_HALF_CLOSE_MAX_WAIT_SECONDS`), `backend_read_timeout_ms`,
 `backend_write_timeout_ms`, byte accounting, and first-failure direction
-attribution are configured, enforced and reported identically on both paths —
-the kTLS socket carries plaintext to userspace, so it feeds the same splice
-loops as a plain-to-plain relay.
+attribution are configured and enforced identically on both paths — the kTLS
+socket carries plaintext to userspace, so it feeds the same splice loops as a
+plain-to-plain relay — and are reported identically with one exception, below.
+
+**A client FIN without `close_notify` is attributed differently.** On the
+userspace (buffered rustls) path, a client that closes TCP without sending a
+TLS `close_notify` is treated as an ordinary teardown: the summary reports
+`disconnect_cause: "graceful_shutdown"` with no `connection_error`. On a
+handed-off kTLS connection the same close is a truncation (see "A bare FIN is a
+truncation, not an EOF" below), reported as `disconnect_cause: "recv_error"`
+with `connection_error: "kTLS receive side: peer closed without an
+authenticated close_notify (TLS truncation)"`. Many TLS clients skip
+`close_notify`, so enabling `FERRUM_KTLS_ENABLED` can raise the rate of
+`recv_error` stream summaries with no change in client behaviour; account for
+that in error-rate alerts.
 
 One deliberate difference remains inside `backend_write_timeout_ms`, and it is
 about *when the watermark disarms*, not about the timer's meaning or its
