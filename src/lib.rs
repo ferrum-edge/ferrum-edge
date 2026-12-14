@@ -2012,6 +2012,9 @@ pub mod _test_support {
         /// The backend answered with this status.
         Response(u16),
         HeaderTimeout,
+        /// A response-header bound that fired while the client had not
+        /// finished its own streamed upload.
+        ClientUploadStall,
         WriteWatermark,
         /// A gRPC-Web deadline that fired after the attempt was handed to the
         /// backend, or before.
@@ -2029,6 +2032,7 @@ pub mod _test_support {
         end: PlainBridgeAttemptEndForTest,
     ) {
         use crate::http3::cross_protocol::PlainAttemptEnd;
+        let client_upload_stalled = matches!(end, PlainBridgeAttemptEndForTest::ClientUploadStall);
         let end: PlainAttemptEnd<reqwest::Result<reqwest::Response>, ()> = match end {
             PlainBridgeAttemptEndForTest::Response(status) => {
                 let mut response = http::Response::new(reqwest::Body::from(Vec::<u8>::new()));
@@ -2036,7 +2040,8 @@ pub mod _test_support {
                     http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::OK);
                 PlainAttemptEnd::Settled(Ok(reqwest::Response::from(response)))
             }
-            PlainBridgeAttemptEndForTest::HeaderTimeout => PlainAttemptEnd::HeaderTimeout,
+            PlainBridgeAttemptEndForTest::HeaderTimeout
+            | PlainBridgeAttemptEndForTest::ClientUploadStall => PlainAttemptEnd::HeaderTimeout,
             PlainBridgeAttemptEndForTest::WriteWatermark => PlainAttemptEnd::WriteWatermark,
             PlainBridgeAttemptEndForTest::GrpcWebDeadline { handed_off } => {
                 PlainAttemptEnd::GrpcWebDeadline { handed_off }
@@ -2044,7 +2049,7 @@ pub mod _test_support {
             PlainBridgeAttemptEndForTest::PeerGone => PlainAttemptEnd::PeerGone,
             PlainBridgeAttemptEndForTest::UploadTooLarge => PlainAttemptEnd::UploadTooLarge(()),
         };
-        end.record(ctx);
+        end.record_after_header_bound(ctx, client_upload_stalled);
     }
 
     /// The gateway-local refusal of a direct WebSocket dial, as the WebSocket
@@ -16023,6 +16028,8 @@ pub mod _test_support {
             upload_observer: None,
             grpc_messages: None,
             grpc_scanner: None,
+            // A pump carries this upload and keeps the stall evidence itself.
+            client_wait: None,
             trailer_credential_header_names: None,
         });
         let first = std::future::poll_fn(|cx| http_body::Body::poll_frame(body.as_mut(), cx)).await;

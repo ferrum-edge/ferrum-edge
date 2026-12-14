@@ -6817,3 +6817,530 @@ async fn grpc_buffered_upload_client_reset_is_logged_as_a_client_disconnect() {
     backend.abort();
     let _ = backend.await;
 }
+
+// ────────────────────────────────────────────────────────────────────────────
+// A client that stalls its own streamed upload is not charged to the backend.
+//
+// The backend below is healthy: it reads the stalled stream's first DATA frame
+// and then waits for the rest of the request, as a server that answers only
+// after the complete request does. The response-header bound that fires is the
+// client's timeout (`408`, gRPC: client-deadline `DEADLINE_EXCEEDED`) and
+// settles health-neutral, so a `failure_threshold: 1` breaker stays closed and
+// the next request still reaches the backend. `AwaitTestSignal` is the barrier
+// that holds the stalled stream open; releasing it lets the fixture's script
+// move on to the follow-up stream.
+// ────────────────────────────────────────────────────────────────────────────
+
+/// A breaker that one charged `504` (or connection failure) would open.
+fn one_failure_circuit_breaker() -> Value {
+    json!({
+        "failure_threshold": 1,
+        "success_threshold": 1,
+        "timeout_seconds": 60,
+        "failure_status_codes": [500, 502, 503, 504],
+        "trip_on_connection_errors": true,
+    })
+}
+
+/// A breaker one charged failure leaves closed with a streak of one, and a
+/// second would open: a neutral outcome leaves that streak as it was, a
+/// success resets it to zero.
+fn two_failure_circuit_breaker() -> Value {
+    json!({
+        "failure_threshold": 2,
+        "success_threshold": 1,
+        "timeout_seconds": 60,
+        "failure_status_codes": [500, 502, 503, 504],
+        "trip_on_connection_errors": true,
+    })
+}
+
+/// [`stalled_or_answer_script`] plus a `/fail` path the backend answers `503`
+/// after draining its body, used to seed one charged breaker failure.
+fn stalled_failing_or_answer_script(stall_path: &'static str, answer: Vec<H2Step>) -> Vec<H2Step> {
+    vec![
+        H2Step::ExpectHeaders(MatchHeaders::any()),
+        H2Step::SelectStreamScript(vec![
+            (
+                MatchHeaders::path(stall_path),
+                vec![H2Step::ReadRequestData, H2Step::AwaitTestSignal],
+            ),
+            (
+                MatchHeaders::path("/fail"),
+                vec![
+                    H2Step::DrainRequestBody,
+                    H2Step::RespondHeaders(vec![
+                        (":status", "503".into()),
+                        ("content-type", "text/plain".into()),
+                    ]),
+                    H2Step::RespondData {
+                        data: Bytes::from_static(b"failing"),
+                        end_stream: true,
+                    },
+                ],
+            ),
+            (
+                MatchHeaders::custom(move |stream| {
+                    stream.path != stall_path && stream.path != "/fail"
+                }),
+                answer,
+            ),
+        ]),
+    ]
+}
+
+/// One stream per pass: the stalled path reads one DATA frame and holds the
+/// stream until the test releases it; every other path (the follow-up, and any
+/// probe the gateway sends) gets `answer`.
+fn stalled_or_answer_script(stall_path: &'static str, answer: Vec<H2Step>) -> Vec<H2Step> {
+    vec![
+        H2Step::ExpectHeaders(MatchHeaders::any()),
+        H2Step::SelectStreamScript(vec![
+            (
+                MatchHeaders::path(stall_path),
+                vec![H2Step::ReadRequestData, H2Step::AwaitTestSignal],
+            ),
+            (
+                MatchHeaders::custom(move |stream| stream.path != stall_path),
+                answer,
+            ),
+        ]),
+    ]
+}
+
+/// Barrier: the backend has read the stalled stream's DATA and is holding it.
+async fn wait_for_backend_holding_stalled_stream(backend: &ScriptedH2Backend) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while backend.awaiting_test_signal() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the backend never received the stalled upload's first DATA frame"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The named proxy's breaker entry. Fails the test when the admin metrics list
+/// no breaker for the proxy: every caller has already sent a request through
+/// it, which creates the breaker.
+async fn proxy_breaker_entry(harness: &GatewayHarness, proxy_id: &str) -> Value {
+    let metrics = harness
+        .get_admin_json("/admin/metrics")
+        .await
+        .expect("admin metrics");
+    metrics["circuit_breakers"]
+        .as_array()
+        .expect("admin metrics must carry a circuit_breakers array")
+        .iter()
+        .find(|breaker| breaker["proxy_id"] == proxy_id)
+        .unwrap_or_else(|| panic!("no circuit-breaker entry for {proxy_id}: {metrics}"))
+        .clone()
+}
+
+/// The named proxy's breaker state (see [`proxy_breaker_entry`]).
+async fn proxy_breaker_state(harness: &GatewayHarness, proxy_id: &str) -> String {
+    proxy_breaker_entry(harness, proxy_id).await["state"]
+        .as_str()
+        .expect("circuit-breaker state must be a string")
+        .to_owned()
+}
+
+/// The named proxy's breaker state and closed-state failure streak.
+async fn proxy_breaker_streak(harness: &GatewayHarness, proxy_id: &str) -> (String, u64) {
+    let entry = proxy_breaker_entry(harness, proxy_id).await;
+    (
+        entry["state"]
+            .as_str()
+            .expect("circuit-breaker state must be a string")
+            .to_owned(),
+        entry["failure_count"]
+            .as_u64()
+            .expect("circuit-breaker failure_count must be a number"),
+    )
+}
+
+fn grpc_message_frame(message: &[u8]) -> Bytes {
+    let mut framed = Vec::with_capacity(message.len() + 5);
+    framed.push(0);
+    framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
+    framed.extend_from_slice(message);
+    Bytes::from(framed)
+}
+
+async fn direct_h2_client_stalled_upload_is_not_charged_to_the_backend(
+    size_limited: bool,
+    write_timeout_ms: u64,
+) {
+    let case = format!("size_limited={size_limited} write_timeout_ms={write_timeout_ms}");
+    let ca = TestCa::new("h2-upload-client-stall").expect("ca");
+    let (cert, key) = ca.valid().expect("leaf");
+    let reservation = reserve_port().await.expect("reserve port");
+    let backend_port = reservation.port;
+    let backend = ScriptedH2Backend::builder_tls(reservation.into_listener(), &cert, &key)
+        .expect("h2 tls backend")
+        .repeat_script(true)
+        .steps(stalled_failing_or_answer_script(
+            "/stall",
+            vec![
+                H2Step::DrainRequestBody,
+                H2Step::RespondHeaders(vec![
+                    (":status", "200".into()),
+                    ("content-type", "text/plain".into()),
+                ]),
+                H2Step::RespondData {
+                    data: Bytes::from_static(b"ok"),
+                    end_stream: true,
+                },
+            ],
+        ))
+        .spawn()
+        .expect("spawn backend");
+
+    let yaml = file_mode_yaml_for_backend_with(
+        backend_port,
+        json!({
+            "backend_scheme": "https",
+            "backend_host": "localhost",
+            "backend_tls_verify_server_cert": false,
+            "pool_enable_http2": true,
+            "backend_read_timeout_ms": 1000,
+            "backend_write_timeout_ms": write_timeout_ms,
+            "circuit_breaker": two_failure_circuit_breaker(),
+        }),
+    );
+    let max_request_body_bytes = if size_limited { "1048576" } else { "0" };
+    let harness = GatewayHarness::builder()
+        .file_config(yaml)
+        .log_level("warn")
+        .capture_output()
+        .pool_warmup_enabled(true)
+        .env("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", max_request_body_bytes)
+        .spawn()
+        .await
+        .expect("spawn gateway");
+    let _ = wait_for_h2_tls_supported(&harness, Duration::from_secs(15))
+        .await
+        .expect("backend must be classified h2_tls=supported for the direct-H2 arm");
+
+    // One charged failure: the breaker stays closed with a streak of one.
+    let seeded = Http2Client::h2c_prior_knowledge()
+        .expect("h2c client")
+        .as_reqwest()
+        .post(format!("{}/api/fail", harness.proxy_base_url()))
+        .body("0123456789")
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("{case}: seeded failing request: {error}"));
+    assert_eq!(
+        seeded.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{case}: seeded failure"
+    );
+    assert_eq!(
+        proxy_breaker_streak(&harness, "scripted").await,
+        ("closed".to_owned(), 1),
+        "{case}: the seeded 503 is one charged failure"
+    );
+
+    let port = reqwest::Url::parse(harness.proxy_base_url())
+        .expect("frontend URL")
+        .port()
+        .expect("frontend port");
+    let socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("h2c socket");
+    let (client, connection) = h2::client::handshake(socket).await.expect("frontend h2");
+    let driver = tokio::spawn(connection);
+    let mut client = client.ready().await.expect("client ready");
+    let request = http::Request::builder()
+        .method("POST")
+        .uri(format!("http://localhost:{port}/api/stall"))
+        .header("content-type", "application/octet-stream")
+        .body(())
+        .expect("request");
+    let (response, mut upload) = client.send_request(request, false).expect("open upload");
+    upload
+        .send_data(Bytes::from_static(b"partial upload"), false)
+        .expect("initial DATA");
+    wait_for_backend_holding_stalled_stream(&backend).await;
+
+    let response = tokio::time::timeout(Duration::from_secs(10), response)
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the stalled upload must get a bounded response"))
+        .unwrap_or_else(|error| panic!("{case}: response head: {error}"));
+    assert_eq!(
+        response.status(),
+        408,
+        "{case}: a client-stalled upload is the client's timeout, not a backend 504"
+    );
+    upload.send_reset(h2::Reason::CANCEL);
+    drop(response);
+
+    // Neutral: neither a failure (which would open the breaker) nor a success
+    // (which would reset the streak).
+    assert_eq!(
+        proxy_breaker_streak(&harness, "scripted").await,
+        ("closed".to_owned(), 1),
+        "{case}: a client-stalled upload must neither open the breaker nor count as a backend success"
+    );
+    backend.release_test_signal();
+
+    let follow_up = Http2Client::h2c_prior_knowledge()
+        .expect("h2c client")
+        .as_reqwest()
+        .post(format!("{}/api/ok", harness.proxy_base_url()))
+        .body("0123456789")
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("{case}: follow-up request: {error}"));
+    assert_eq!(
+        follow_up.status(),
+        StatusCode::OK,
+        "{case}: the healthy backend must keep serving after a client-stalled upload"
+    );
+    assert!(
+        backend
+            .received_streams()
+            .await
+            .iter()
+            .any(|stream| stream.path == "/ok" && stream.body == b"0123456789"),
+        "{case}: the follow-up request must reach the backend"
+    );
+    drop(client);
+    driver.abort();
+}
+
+/// Direct HTTP/2 passthrough arm (no request-size limit): no pump; the
+/// evidence rides the arm's per-request bytes latch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn direct_h2_passthrough_client_stalled_upload_is_not_charged_to_the_backend() {
+    direct_h2_client_stalled_upload_is_not_charged_to_the_backend(false, 0).await;
+}
+
+/// Direct HTTP/2 size-limited arm with a live write timeout: the gateway-owned
+/// upload pump carries the upload and its evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn direct_h2_pumped_client_stalled_upload_is_not_charged_to_the_backend() {
+    direct_h2_client_stalled_upload_is_not_charged_to_the_backend(true, 5_000).await;
+}
+
+/// Direct HTTP/2 size-limited arm with `backend_write_timeout_ms: 0`: no pump;
+/// the size-limit adapter carries the evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn direct_h2_unpumped_client_stalled_upload_is_not_charged_to_the_backend() {
+    direct_h2_client_stalled_upload_is_not_charged_to_the_backend(true, 0).await;
+}
+
+/// Native gRPC RPC whose request stream is still OPEN when the response-header
+/// bound fires: the client sends one complete message without END_STREAM and
+/// waits, the backend reads it and never answers. The gateway cannot tell a
+/// client that stopped mid-stream from a client correctly waiting on a backend
+/// that hung (a bidirectional or client-streaming RPC), and it treats the
+/// timeout as the client's: client-deadline `DEADLINE_EXCEEDED`, not charged.
+/// `native_grpc_unary_header_timeout_is_charged_to_the_backend` pins the other
+/// side of that line. Unauthenticated, so hyper's HTTP/2 pipe bounds the write
+/// and no pump exists: the streaming body's own evidence decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn native_grpc_client_stalled_stream_is_not_charged_to_the_backend() {
+    let reservation = reserve_port().await.expect("reserve port");
+    let backend_port = reservation.port;
+    let backend = ScriptedH2Backend::builder_plain(reservation.into_listener())
+        .repeat_script(true)
+        .steps(stalled_or_answer_script(
+            "/ferrum.Echo/Stall",
+            vec![
+                H2Step::DrainRequestBody,
+                H2Step::RespondHeaders(vec![
+                    (":status", "200".into()),
+                    ("content-type", "application/grpc".into()),
+                ]),
+                H2Step::RespondData {
+                    data: grpc_message_frame(b"pong"),
+                    end_stream: false,
+                },
+                H2Step::RespondTrailers(vec![("grpc-status", "0".into())]),
+            ],
+        ))
+        .spawn()
+        .expect("spawn backend");
+    let harness = spawn_grpc_harness(grpc_file_config(
+        backend_port,
+        json!({
+            "backend_read_timeout_ms": 1000,
+            "circuit_breaker": one_failure_circuit_breaker(),
+        }),
+    ))
+    .await;
+    let gw_port = harness
+        .proxy_base_url()
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .expect("gateway port");
+
+    let socket = tokio::net::TcpStream::connect(("127.0.0.1", gw_port))
+        .await
+        .expect("h2c socket");
+    let (client, connection) = h2::client::handshake(socket).await.expect("frontend h2");
+    let driver = tokio::spawn(connection);
+    let mut client = client.ready().await.expect("client ready");
+    let request = http::Request::builder()
+        .method("POST")
+        .uri(format!("http://127.0.0.1:{gw_port}/grpc/ferrum.Echo/Stall"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .expect("request");
+    let (response, mut upload) = client
+        .send_request(request, false)
+        .expect("open client-streaming RPC");
+    upload
+        .send_data(grpc_message_frame(b"first"), false)
+        .expect("first message");
+    wait_for_backend_holding_stalled_stream(&backend).await;
+
+    let response = tokio::time::timeout(Duration::from_secs(10), response)
+        .await
+        .expect("the stalled RPC must get a bounded response")
+        .expect("response head");
+    let (head, mut body) = response.into_parts();
+    let mut grpc_status = head
+        .headers
+        .get("grpc-status")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    if grpc_status.is_none() {
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), body.data())
+            .await
+            .expect("response body")
+        {
+            if chunk.is_err() {
+                break;
+            }
+        }
+        grpc_status = tokio::time::timeout(Duration::from_secs(5), body.trailers())
+            .await
+            .expect("response trailers")
+            .ok()
+            .flatten()
+            .and_then(|trailers| {
+                trailers
+                    .get("grpc-status")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned)
+            });
+    }
+    assert_eq!(
+        grpc_status.as_deref(),
+        Some("4"),
+        "a header timeout on an open request stream ends as the client's DEADLINE_EXCEEDED"
+    );
+    upload.send_reset(h2::Reason::CANCEL);
+
+    assert_eq!(
+        proxy_breaker_state(&harness, "grpc-scripted").await,
+        "closed",
+        "a header timeout on an open request stream must not open the breaker"
+    );
+    backend.release_test_signal();
+
+    let follow_up = GrpcClient::h2c(format!("127.0.0.1:{gw_port}"))
+        .unary("/grpc/ferrum.Echo/Ping", Bytes::from_static(b"ping"))
+        .await
+        .expect("follow-up RPC");
+    assert_eq!(
+        follow_up.grpc_status(),
+        Some(0),
+        "the healthy backend must keep serving after a client-stalled stream: {follow_up:?}"
+    );
+    assert!(
+        backend
+            .received_streams()
+            .await
+            .iter()
+            .any(|stream| stream.path == "/ferrum.Echo/Ping"),
+        "the follow-up RPC must reach the backend"
+    );
+    drop(client);
+    driver.abort();
+}
+
+/// The other side of the line the open-stream test above draws: a unary RPC
+/// (the client half-closes its request) against the same silent backend IS
+/// the backend's timeout. The request body has ended, so the gateway has no
+/// evidence of a client still sending; the backend `DEADLINE_EXCEEDED` is
+/// charged and a `failure_threshold: 1` breaker opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn native_grpc_unary_header_timeout_is_charged_to_the_backend() {
+    let reservation = reserve_port().await.expect("reserve port");
+    let backend_port = reservation.port;
+    let backend = ScriptedH2Backend::builder_plain(reservation.into_listener())
+        .repeat_script(true)
+        .steps(stalled_or_answer_script(
+            "/ferrum.Echo/Stall",
+            vec![
+                H2Step::DrainRequestBody,
+                H2Step::RespondHeaders(vec![
+                    (":status", "200".into()),
+                    ("content-type", "application/grpc".into()),
+                ]),
+                H2Step::RespondData {
+                    data: grpc_message_frame(b"pong"),
+                    end_stream: false,
+                },
+                H2Step::RespondTrailers(vec![("grpc-status", "0".into())]),
+            ],
+        ))
+        .spawn()
+        .expect("spawn backend");
+    let harness = spawn_grpc_harness(grpc_file_config(
+        backend_port,
+        json!({
+            "backend_read_timeout_ms": 1000,
+            "circuit_breaker": one_failure_circuit_breaker(),
+        }),
+    ))
+    .await;
+    let gw_port = harness
+        .proxy_base_url()
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .expect("gateway port");
+    let grpc = GrpcClient::h2c(format!("127.0.0.1:{gw_port}"));
+
+    // A served RPC first: it creates the breaker and proves the route is live.
+    let ready = grpc
+        .unary("/grpc/ferrum.Echo/Ping", Bytes::from_static(b"ping"))
+        .await
+        .expect("readiness RPC");
+    assert_eq!(ready.grpc_status(), Some(0), "readiness RPC: {ready:?}");
+    assert_eq!(
+        proxy_breaker_state(&harness, "grpc-scripted").await,
+        "closed"
+    );
+
+    // One complete message with END_STREAM; the backend reads it and holds.
+    let hung = grpc
+        .unary("/grpc/ferrum.Echo/Stall", Bytes::from_static(b"first"))
+        .await
+        .expect("hung unary RPC must get a bounded response");
+    assert_eq!(
+        hung.grpc_status(),
+        Some(4),
+        "a backend that never answers a unary RPC times out as DEADLINE_EXCEEDED: {hung:?}"
+    );
+    assert!(
+        backend.awaiting_test_signal() > 0,
+        "the backend must have read the unary request and be holding it"
+    );
+    assert_eq!(
+        proxy_breaker_state(&harness, "grpc-scripted").await,
+        "open",
+        "a header timeout after the client half-closed is the backend's and must open the breaker"
+    );
+    backend.release_test_signal();
+}

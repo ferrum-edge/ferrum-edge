@@ -168,6 +168,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `response_committed` observers (releasing pre-wire `request_deduplication`
   in-flight ownership on the two pre-wire refusals).
 
+- **Security: a response-header timeout on a request whose upload the client
+  has not finished is no longer charged to the backend.** When
+  `backend_read_timeout_ms` expires before response headers while the backend
+  transport has taken everything the client sent and is waiting for the
+  client's next body frame, the HTTP/1.1 (direct pool and reqwest), direct
+  HTTP/2 (including the unlimited passthrough arm), native gRPC, sidecar
+  mesh-mTLS, HBONE, and Unix-socket dispatchers and the HTTP/3 streaming
+  bridges now answer `408` (gRPC: client-deadline `DEADLINE_EXCEEDED`) with the
+  `client_disconnect` class instead of `504` / `read_write_timeout`, with or
+  without `backend_write_timeout_ms` and with or without an authorization
+  lifetime on the request. Previously that wait was counted as a backend
+  failure by the circuit breaker, passive health checks, adaptive concurrency
+  and least-latency, although the backend was correctly waiting for the rest of
+  the request; it is now neutral to all four.
+  - **Routes with open request streams need active health checks.** The
+    gateway cannot tell a client that stopped mid-upload from a client that is
+    correctly waiting, request stream still open, on a backend that has hung.
+    Both are treated as the client's timeout. On routes carrying bidirectional
+    or client-streaming gRPC, or full-duplex HTTP uploads, a backend that
+    accepts streams and never answers is therefore no longer detected by the
+    circuit breaker, passive health, adaptive concurrency or least-latency;
+    configure active health checks for those routes. Requests whose body has
+    ended are still charged on a response-header timeout (ordinary requests,
+    unary and server-streaming gRPC), and so are connect failures, backend
+    resets, and backend write-timeout expiries.
+  - A backend that stops reading the upload is still charged (`504`) once it
+    has stopped the gateway from sending: its HTTP/2 flow-control window
+    (stream or connection) is exhausted, or, over HTTP/1.1, the gateway's
+    write buffer and the socket buffers are full. Until then the gateway's
+    sample at the bound shows a transport waiting on the client if the client
+    has also paused. See
+    `backend_read_timeout_ms` in `docs/configuration.md` for how the
+    attribution is sampled.
+  - Logging and tracing: the HTTP dispatchers and the HTTP/3-to-HTTP bridge
+    log this case at DEBUG instead of the WARN "watermark expired before
+    response headers" line, and the HTTP/3-to-HTTP bridge's `otel_tracing`
+    backend attempt span records it as `client_disconnect` instead of
+    `read_write_timeout`.
+
 - **`body_validator` accepts JSON Schemas up to its documented 32-level depth
   (#7670).** The generic 10-level plugin-config depth check ran first, so any
   `json_schema` / `response_json_schema` deeper than 9 levels (a payload only
