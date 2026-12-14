@@ -126,6 +126,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   router's `x-path-param-*` captures and consumer assertions reached the
   backend. They are now ignored with the same folded (`_` = `-`,
   case-insensitive) ownership rules `request_transformer` applies to its rules.
+- **An Istio `ServiceEntry` port declared `protocol: HTTPS` gets TLS at the
+  EgressGateway.** The Kubernetes Istio translator classified `HTTPS` as an
+  unrecognized protocol, so the EgressGateway dialed such a port in plaintext
+  unless a DestinationRule `tls.mode` originated TLS. `HTTPS` now translates
+  like `TLS`, as Kubernetes Service `appProtocol: https` and Gateway API
+  `HTTPS` already did: the gateway always originates verified TLS to the
+  destination, and a DestinationRule still supplies its CA, client
+  certificate, SNI and SAN settings. See
+  [docs/mesh.md](docs/mesh.md#materialization-rules).
+  **Upgrade note:** an `HTTPS` ServiceEntry port with no DestinationRule, or
+  with `tls.mode: DISABLE`, now gets TLS to the destination instead of
+  plaintext. To send plaintext to a port, declare it `protocol: HTTP`. A
+  workload that originates its own TLS on such a port must declare it
+  `protocol: TLS` with SNI, as before.
 
 - **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
   inbound routes unmaterialized (#7636).** A workload is local only when every
