@@ -172,6 +172,7 @@ fn stale_fallback_jump_removal_script_handles_backends_and_exit_statuses() {
     let dir = tempfile::tempdir().unwrap();
     fake_tool(dir.path(), "iptables", None, false, false);
     fake_tool(dir.path(), "iptables-legacy", None, false, true);
+    fake_tool(dir.path(), "ip6tables", None, false, false);
     fake_tool(
         dir.path(),
         "ip6tables-legacy",
@@ -220,6 +221,7 @@ fn stale_fallback_jump_removal_script_handles_backends_and_exit_statuses() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         fake_tool(dir.path(), "iptables", None, false, false);
+        fake_tool(dir.path(), "ip6tables", None, false, false);
         fake_tool(dir.path(), "iptables-nft", check, delete_fails, present);
         let output = run_script(dir.path());
         assert!(
@@ -229,9 +231,20 @@ fn stale_fallback_jump_removal_script_handles_backends_and_exit_statuses() {
         );
     }
 
-    // No iptables at all cannot prove anything.
+    // No iptables at all cannot prove anything, and neither can an image
+    // with IPv4 tools only: IPv6 jumps an earlier image installed would go
+    // unchecked.
     let dir = tempfile::tempdir().unwrap();
     assert!(!run_script(dir.path()).status.success());
+    let dir = tempfile::tempdir().unwrap();
+    fake_tool(dir.path(), "iptables", None, false, false);
+    let output = run_script(dir.path());
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("ip6tables not found"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[cfg(unix)]

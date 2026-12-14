@@ -9704,7 +9704,8 @@ where
 /// exit 3 saying the table does not exist (a backend whose kernel side is
 /// absent). Anything else, such as exit 4 for a held xtables lock or a
 /// permission error, fails the script, as do a failed delete, a jump that
-/// survives 16 deletions, and no iptables tool at all.
+/// survives 16 deletions, and a family (`iptables` or `ip6tables`) with no
+/// tool at all, since its rules then cannot be checked.
 fn stale_fallback_jumps_removal_script() -> &'static str {
     r#"remove_jump() {
   n=0
@@ -9733,18 +9734,20 @@ fn stale_fallback_jumps_removal_script() -> &'static str {
     }
   done
 }
-found=0
 status=0
-for tool in iptables iptables-legacy iptables-nft ip6tables ip6tables-legacy ip6tables-nft; do
-  command -v "$tool" >/dev/null 2>&1 || continue
-  found=1
-  remove_jump "$tool" OUTPUT FERRUM_MESH_OUTBOUND || status=1
-  remove_jump "$tool" PREROUTING FERRUM_MESH_INBOUND || status=1
+for family in iptables ip6tables; do
+  found=0
+  for tool in "$family" "$family-legacy" "$family-nft"; do
+    command -v "$tool" >/dev/null 2>&1 || continue
+    found=1
+    remove_jump "$tool" OUTPUT FERRUM_MESH_OUTBOUND || status=1
+    remove_jump "$tool" PREROUTING FERRUM_MESH_INBOUND || status=1
+  done
+  if [ "$found" != 1 ]; then
+    echo "$family not found; cannot check for stale Ferrum host capture rules" >&2
+    status=1
+  fi
 done
-if [ "$found" != 1 ]; then
-  echo "iptables not found; cannot remove stale Ferrum host capture rules" >&2
-  exit 1
-fi
 exit "$status""#
 }
 
@@ -9786,8 +9789,9 @@ async fn handle_fallback(
                 "Kernel does not support eBPF capture; FERRUM_NODE_AGENT_FALLBACK_MODE=iptables \
                  no longer installs node-global host iptables capture (it redirected every host \
                  TCP connection to ports no host-netns listener serves) and now refuses startup \
-                 like fallback_mode=fail. Startup already removed any Ferrum host capture \
-                 rules an earlier release left behind. Remediation: upgrade the node to kernel >= 5.7 with \
+                 like fallback_mode=fail. Startup already tried to remove any Ferrum host \
+                 capture rules an earlier release left behind (a failure is logged as a \
+                 warning). Remediation: upgrade the node to kernel >= 5.7 with \
                  cgroup v2 + bpffs mounted. The injector applies one cluster-wide capture mode, \
                  so keep workloads that require capture off this node (for example with node \
                  affinity) until it is upgraded."
