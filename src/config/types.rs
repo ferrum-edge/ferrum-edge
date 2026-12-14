@@ -12254,6 +12254,31 @@ impl GatewayConfig {
         }
     }
 
+    /// Every proxy `backend_path` and upstream target `path` that is not a
+    /// path prefix (issue #7678), one error per offending field. File mode
+    /// refuses these before the validation pipeline runs, because the
+    /// pipeline's load-path field validators emit the stored-row warning
+    /// ("the stored value is still loaded"), which would be false for a
+    /// refused file (the same ordering as `allowed_ws_origins`, #7218).
+    pub fn backend_path_admission_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for proxy in &self.proxies {
+            if let Some(error) = proxy.backend_path_admission_error() {
+                errors.push(format!("Proxy {:?}: {}", proxy.id, error));
+            }
+        }
+        for upstream in &self.upstreams {
+            for (target_index, target) in upstream.targets.iter().enumerate() {
+                if let Some(error) = target.path.as_deref().and_then(|path| {
+                    backend_path_prefix_error(&format!("targets[{target_index}].path"), path)
+                }) {
+                    errors.push(format!("Upstream {:?}: {}", upstream.id, error));
+                }
+            }
+        }
+        errors
+    }
+
     /// Reject mesh-PROJECTED upstream fields on operator-PROVIDED config loads.
     ///
     /// Reserved `mesh.*` and `ferrum.srv.*` target tags / subset labels,

@@ -59,27 +59,31 @@ value never worked as a base path:
 - `#`: everything after it, including the forwarded path and the client's
   query string, is a fragment and is not sent. `backend_path: /base#frag`
   sends `/base`.
-- Whitespace: the HTTP/1.1 backend client percent-encodes it; the direct
-  HTTP/2 and Unix-socket backend clients cannot parse the URL and answer
-  `502`.
+- Whitespace: the HTTP/1.1 backend client percent-encodes a space (and
+  non-ASCII whitespace) and removes an ASCII tab, CR or LF (`/a<TAB>b` sends
+  `/ab/...`); the direct HTTP/2 and Unix-socket backend clients cannot parse
+  the URL and answer `502`.
 
 **What changes on upgrade.**
 
 - File mode: startup, SIGHUP reload and `ferrum-edge validate` fail with
-  ``Configuration validation failed: N field(s) cannot be set in file config
-  (mesh-projected upstream fields, or a backend path that is not a path
-  prefix): Proxy <redacted scalar>: backend_path must be a path prefix: it must
-  not contain `?`, `#` or whitespace (query strings and fragments are not
+  ``Configuration validation failed: N backend path(s) are not a path prefix:
+  Proxy <redacted scalar>: backend_path must be a path prefix: it must not
+  contain `?`, `#` or whitespace (query strings and fragments are not
   supported)`` (for a target: ``Upstream <redacted scalar>: targets[N].path
   must be a path prefix: ...``). The startup diagnostic withholds the resource
   id; the field name and rule are shown. A failed SIGHUP reload keeps serving
-  the previous config.
-- Admin API: `POST` / `PUT` of a proxy or upstream, `POST /batch` and
-  `POST /api-specs` return `400` with ``Invalid proxy fields: backend_path must
-  be a path prefix: ...`` or ``Invalid upstream fields: targets[N].path must be
-  a path prefix: ...``. A `PUT` of an existing row that still carries such a
-  path is refused even when it changes another field, so fix the path in the
-  same request.
+  the previous config. No stored-row warning is logged for a refused file.
+- Admin API: `POST` / `PUT` of a proxy or upstream return `400` with
+  ``Invalid proxy fields: backend_path must be a path prefix: ...`` or
+  ``Invalid upstream fields: targets[N].path must be a path prefix: ...``.
+  A `PUT` of an existing row that still carries such a path is refused even
+  when it changes another field, so fix the path in the same request.
+  `POST /batch` returns `400` with `"error": "Batch validation failed"` and
+  the same text, prefixed ``Proxy '<id>':`` or ``Upstream '<id>':``, in
+  `validation_errors`. `POST /api-specs` and `PUT /api-specs/{id}` return
+  `422` with `"error": "Spec validation failed"` and the refusal in
+  `failures`.
 - `POST /restore` and `ferrum-edge validate -m database --backup <file>` (or
   `-m cp`) refuse a backup that carries such a path, including inside a stored
   API spec document.
@@ -99,9 +103,12 @@ value never worked as a base path:
   file>` with the deployment's settings (`-s`) or environment.
 - Database and CP modes: take a `GET /backup` export and run the new binary's
   `ferrum-edge validate -m database --backup backup.json` (`-m cp` on a control
-  plane) with the deployment's environment. This applies exactly the
-  `POST /restore` checks, so it also covers stored API specs and non-ASCII
-  whitespace.
+  plane) with the deployment's environment. This applies the `POST /restore`
+  admission checks that do not need the target database, which include this
+  one for proxies, upstream targets and stored API spec documents, with any
+  whitespace. Take the export while the database is reachable and without a
+  `resources` filter: an export served from the cached config during a
+  database outage has no `api_specs` section, so it cannot check stored specs.
 - Or query the database directly. These find `?`, `#` and ASCII whitespace
   (space, tab, CR, LF):
 
@@ -142,12 +149,18 @@ value never worked as a base path:
   ```
 
 **How to fix.** A base path is a path only. If the character belongs to a path
-segment, percent-encode it (`%3F`, `%23`, `%20`). If you relied on a query
-string in the base path, add the parameter to the request instead (for
-example with a `request_transformer` query rule) and keep only the path in
-`backend_path` / `path`. Drop a fragment: it was never sent. Update the row
-with `PUT` (database/CP) or edit the file (file mode) before you upgrade, or
-right after it; a stored row keeps routing as before until you change it.
+segment, percent-encode it (`%3F`, `%23`; `%20` for a space, which is what the
+HTTP/1.1 client already sent). Remove a tab, CR or LF: the HTTP/1.1 client
+already dropped it. If you relied on a query string in the base path, add the
+parameter to the request instead (for example with a `request_transformer`
+query rule) and keep only the path in `backend_path` / `path`. Drop a
+fragment: it was never sent. Update the row with `PUT` (database/CP) or edit
+the file (file mode) before you upgrade, or right after it; a stored row keeps
+routing as before until you change it. A proxy or upstream created from an
+API spec (`api_spec_id` set) is fixed in the spec document's `x-ferrum-proxy`
+/ `x-ferrum-upstream` with `PUT /api-specs/{id}`, which recreates the
+spec-owned resources; fixing only the resource leaves the stored spec
+document, which `POST /restore` and `validate --backup` still refuse.
 
 ## Upgrading to 1.1.1
 

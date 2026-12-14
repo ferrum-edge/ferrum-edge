@@ -382,6 +382,58 @@ fn test_backend_path_must_be_a_path_prefix_on_operator_entry_points() {
     assert!(stored.contains("upstream.validate_operator_provided_fields()"));
 }
 
+/// Issue #7678: file mode refuses a backend path that is not a path prefix
+/// before the validation pipeline runs, so a refused document never logs the
+/// stored-row warning ("the stored value is still loaded"), on load or reload.
+#[test]
+fn test_file_mode_refusal_of_backend_path_does_not_log_stored_row_warning() {
+    use std::io::Write;
+
+    let document = serde_json::json!({
+        "version": "1",
+        "proxies": [{
+            "id": "path-proxy",
+            "listen_path": "/p",
+            "backend_scheme": "http",
+            "backend_host": "localhost",
+            "backend_port": 3000,
+            "backend_path": "/base?token=zz9"
+        }],
+        "upstreams": [{
+            "id": "path-upstream",
+            "targets": [{"host": "localhost", "port": 3001, "path": "/x#frg"}]
+        }],
+        "consumers": [],
+        "plugin_configs": []
+    });
+    let mut file = tempfile::NamedTempFile::with_suffix(".json").unwrap();
+    write!(file, "{}", serde_json::to_string(&document).unwrap()).unwrap();
+    let path = file.path().to_str().unwrap();
+    let policy = ferrum_edge::config::BackendEgressPolicy::unrestricted();
+
+    let (logs, guard) = capture_ws_origin_logs();
+    let load = ferrum_edge::config::file_loader::load_config_from_file(path, 30, &policy, "ferrum");
+    let reload =
+        ferrum_edge::config::file_loader::reload_config_from_file(path, 30, &policy, "ferrum");
+    drop(guard);
+    for (operation, result) in [("load", load), ("reload", reload)] {
+        let error = format!("{:#}", result.expect_err(operation));
+        assert!(
+            error.contains("2 backend path(s) are not a path prefix")
+                && error.contains("backend_path must be a path prefix")
+                && error.contains("targets[0].path must be a path prefix"),
+            "{operation}: {error}"
+        );
+    }
+    let output = logs.contents();
+    assert!(
+        !output.contains("stored proxy `backend_path`")
+            && !output.contains("stored upstream target `path`")
+            && !output.contains("still loaded"),
+        "a refused file-mode document must not log the stored-row warning: {output}"
+    );
+}
+
 /// Issue #7678: the refusal's rule text must survive the startup / `validate`
 /// diagnostic sanitizer, which withholds every quoted span (issue #7720).
 #[test]

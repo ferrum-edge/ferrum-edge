@@ -134,15 +134,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`/base?k=v` sent `/q/x?c=1` as path `/base`, query `k=v/x?c=1`) and a `#`
   dropped the forwarded path and the client's query (`/base#frag` sent
   `/base`). Now refused: file-mode configs (startup, SIGHUP reload and
-  `ferrum-edge validate` fail with ``backend_path must be a path prefix: it
-  must not contain `?`, `#` or whitespace (query strings and fragments are not
-  supported)``, or ``targets[N].path must be a path prefix: ...`` for a
-  target; a failed SIGHUP reload keeps the previous config); Admin API
-  `POST`/`PUT` of proxies and upstreams, `POST /batch` and `POST /api-specs`
-  (`400` ``Invalid proxy fields: backend_path must be a path prefix: ...`` /
-  ``Invalid upstream fields: targets[N].path must be a path prefix: ...``; a
-  `PUT` of an existing row that carries such a path is refused until the path
-  is fixed, whatever else it changes); and `POST /restore` /
+  `ferrum-edge validate` fail with ``Configuration validation failed: N
+  backend path(s) are not a path prefix: ... backend_path must be a path
+  prefix: it must not contain `?`, `#` or whitespace (query strings and
+  fragments are not supported)``, or ``targets[N].path must be a path prefix:
+  ...`` for a target; a failed SIGHUP reload keeps the previous config); Admin
+  API `POST`/`PUT` of proxies and upstreams (`400` ``Invalid proxy fields:
+  backend_path must be a path prefix: ...`` / ``Invalid upstream fields:
+  targets[N].path must be a path prefix: ...``; a `PUT` of an existing row
+  that carries such a path is refused until the path is fixed, whatever else
+  it changes), `POST /batch` (`400` `Batch validation failed` with the same
+  text in `validation_errors`), `POST`/`PUT /api-specs` (`422`
+  `Spec validation failed`); and `POST /restore` /
   `ferrum-edge validate --backup` of a backup that carries one, including in a
   stored API spec document. Rows already stored in a database or received from
   a CP still load and route exactly as on 1.1.1; database, CP and DP loads now
@@ -151,9 +154,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `upstream_id`, `namespace` and `field`; the path value is never logged).
   Before upgrading, run the new binary's `ferrum-edge validate` against
   file-mode configs and `ferrum-edge validate -m database --backup <file>`
-  against a `GET /backup` export, then percent-encode the character (`%3F`,
-  `%23`, `%20`) when it belongs to a path segment, or move a query string into
-  the request (for example with a `request_transformer` query rule). See
+  against a `GET /backup` export taken from the database, then percent-encode
+  the character (`%3F`, `%23`, `%20`) when it belongs to a path segment, or
+  move a query string into the request (for example with a
+  `request_transformer` query rule); fix a resource created from an API spec
+  with `PUT /api-specs/{id}`. See
   [docs/upgrade_guide.md](docs/upgrade_guide.md#backend-path-with-a-query-fragment-or-whitespace-is-refused-7678).
 
 - **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
