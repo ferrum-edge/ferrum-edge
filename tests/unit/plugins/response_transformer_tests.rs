@@ -3500,7 +3500,7 @@ async fn ambiguous_inspection_replacement_is_refused_on_both_funnels() {
 /// Issue #7652: body rules never run on a `HEAD` response, so the backend's
 /// `Content-Length` describes the untransformed document while a `GET`
 /// returns the rewritten one. The header hook drops the field on `HEAD`
-/// whenever the body rules cover the declared media type.
+/// whenever body rules are configured.
 #[tokio::test]
 async fn head_drops_backend_content_length_when_body_rules_apply() {
     let plugin = ResponseTransformer::new(&json!({
@@ -3536,16 +3536,21 @@ async fn head_drops_backend_content_length_when_body_rules_apply() {
         assert!(!simulated.contains_key("content-length"), "{simulated:?}");
     }
 
-    // A media type the body rules never rewrite keeps its length.
+    // A declared non-JSON type is dropped too: a later instance or the route
+    // override can still rewrite `Content-Type` to JSON before a GET's body
+    // rules run, so the length is not predictable from this hook. The field
+    // name is matched case-insensitively.
     let mut ctx = make_head_ctx();
     let mut headers = HashMap::from([
-        ("content-length".to_string(), "25".to_string()),
-        ("content-type".to_string(), "image/png".to_string()),
+        ("Content-Length".to_string(), "25".to_string()),
+        ("content-type".to_string(), "text/plain".to_string()),
     ]);
     plugin.after_proxy(&mut ctx, 200, &mut headers).await;
-    assert_eq!(
-        headers.get("content-length").map(String::as_str),
-        Some("25")
+    assert!(
+        !headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("content-length")),
+        "{headers:?}"
     );
 
     // GET is untouched by the header hook: the body path recomputes it.

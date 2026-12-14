@@ -394,10 +394,13 @@ impl ResponseTransformer {
     /// it describes the representation a `GET` would return. Body rules only
     /// run on a body, so on `HEAD` that field still carries the backend's
     /// untransformed length while a `GET` returns the rewritten document with a
-    /// recomputed one (issue #7652). When this instance's body rules would
-    /// apply to the declared media type, the transformed length is unknown
-    /// without the body, so the field is dropped (RFC 9110 §9.3.2 lets a
-    /// `HEAD` response omit it).
+    /// recomputed one (issue #7652). The transformed length is unknown without
+    /// the body, so with body rules configured the field is dropped (RFC 9110
+    /// §9.3.2 lets a `HEAD` response omit it). This does not try to predict
+    /// whether the rules would fire: the declared `Content-Type` seen here can
+    /// still be rewritten by a later `response_transformer` instance or the
+    /// route-level header override before a `GET`'s body phase decides, so a
+    /// media-type guess could leave the stale length in place.
     fn drop_head_content_length_under_body_rules(
         &self,
         ctx: &RequestContext,
@@ -409,16 +412,7 @@ impl ResponseTransformer {
         {
             return;
         }
-        // Same media-type scope as `transform_response_body`: an absent
-        // `Content-Type` is treated as JSON; declared non-JSON and framed gRPC
-        // representations are never rewritten.
-        let transformable = response_headers.get("content-type").is_none_or(|ct| {
-            body_transform::is_json_content_type(ct)
-                && !body_transform::is_framed_grpc_content_type(ct)
-        });
-        if transformable {
-            response_headers.remove("content-length");
-        }
+        response_headers.retain(|name, _| !name.eq_ignore_ascii_case("content-length"));
     }
 
     /// `fired_write_keys`, when `Some`, collects every key this rule set wrote
