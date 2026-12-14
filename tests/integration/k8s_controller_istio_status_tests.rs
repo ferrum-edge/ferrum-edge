@@ -2340,7 +2340,13 @@ fn refused_target_refs_authorization_policy_names_its_namespace_wide_reach() {
 
 #[test]
 fn refused_root_namespace_target_refs_policy_names_its_mesh_wide_reach() {
-    let options = options().with_istio_root_namespace("istio-system".to_string());
+    // Scoped to the root namespace, so the policy is translated (and refused)
+    // rather than skipped as out of scope.
+    let options = K8sTranslationOptions::new(
+        "istio-system".to_string(),
+        TrustDomain::new("cluster.local").expect("test trust domain"),
+    )
+    .with_istio_root_namespace("istio-system".to_string());
     let policy = object_in(
         "security.istio.io/v1",
         "AuthorizationPolicy",
