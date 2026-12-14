@@ -127,6 +127,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backend. They are now ignored with the same folded (`_` = `-`,
   case-insensitive) ownership rules `request_transformer` applies to its rules.
 
+- **Security: client-sent underscore spellings of the forwarding headers no longer reach
+  the backend.** The always-on strip of `X-Forwarded-For`,
+  `X-Forwarded-Proto` and `X-Forwarded-Host` (and of an untrusted peer's
+  `X-Real-IP`) compared exact names, so a client `X_Forwarded_For`,
+  `X_Forwarded_Host`, `X_Forwarded_Proto` or `X_Real_IP` was forwarded beside
+  the gateway's regenerated values. A backend that folds `_` onto `-`
+  (Rack, WSGI, PHP-FPM read both as `HTTP_X_FORWARDED_FOR`) could then read
+  the client's value for the client address, host or scheme. These names are
+  now matched the way such backends read them (ASCII case-insensitive, `_` as
+  `-`) on HTTP/1.1, HTTP/2, HTTP/3, gRPC, WebSocket, the HTTP/3 bridges,
+  request trailers and the `request_mirror` / `load_testing` secondaries.
+  Non-exact `X-Real-IP` spellings are stripped from trusted peers too; the
+  exact `X-Real-IP` from a trusted peer still passes. **Upgrade note:** a
+  backend that relied on receiving an underscore spelling of these headers
+  from a client or trusted proxy no longer gets it; this includes a
+  `FERRUM_REAL_IP_HEADER` configured as an underscore spelling of `X-Real-IP`
+  (client-address resolution still reads it, but it is no longer forwarded).
+  A gRPC-Web trailer block naming one of these spellings is now refused like
+  the exact names.
+
 - **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
   inbound routes unmaterialized (#7636).** A workload is local only when every
   label on it (on Kubernetes, the Pod's complete label set) matches the

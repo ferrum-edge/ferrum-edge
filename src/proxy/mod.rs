@@ -7102,12 +7102,11 @@ pub(crate) fn apply_effective_backend_scheme_headers(
     let forwarded = add_forwarded_header
         .then(|| build_forwarded_value(client_ip, scheme, headers.get("host").map(String::as_str)));
     let peer_trusted = forwarding_peer_is_trusted(peer_ip, trusted_proxies);
+    // Same predicates as the canonical HTTP builders, so backend-equivalent
+    // `_` spellings of the regenerated family are removed here too.
     headers.retain(|name, _| {
-        !name.eq_ignore_ascii_case("x-forwarded-for")
-            && !name.eq_ignore_ascii_case("x-forwarded-proto")
-            && !name.eq_ignore_ascii_case("x-forwarded-host")
-            && (!add_forwarded_header || !name.eq_ignore_ascii_case("forwarded"))
-            && (peer_trusted || !name.eq_ignore_ascii_case("x-real-ip"))
+        !headers_mod::is_proxy_owned_forwarding_header(name, add_forwarded_header)
+            && !headers_mod::is_untrusted_real_ip_header(name, peer_trusted)
     });
     headers.insert("x-forwarded-for".to_string(), xff_val);
     headers.insert("x-forwarded-proto".to_string(), scheme.to_string());
@@ -7161,11 +7160,8 @@ impl SealedBackendForwardingHeaders {
 
     fn reapply(&self, headers: &mut HashMap<String, String>) {
         headers.retain(|name, _| {
-            !name.eq_ignore_ascii_case("x-forwarded-for")
-                && !name.eq_ignore_ascii_case("x-forwarded-proto")
-                && !name.eq_ignore_ascii_case("x-forwarded-host")
-                && (!self.add_forwarded_header || !name.eq_ignore_ascii_case("forwarded"))
-                && (self.peer_trusted || !name.eq_ignore_ascii_case("x-real-ip"))
+            !headers_mod::is_proxy_owned_forwarding_header(name, self.add_forwarded_header)
+                && !headers_mod::is_untrusted_real_ip_header(name, self.peer_trusted)
                 && self.rejected_real_ip.as_deref().is_none_or(|rejected| {
                     !headers_mod::field_names_equivalent_for_backends(name, rejected)
                 })
