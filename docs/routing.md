@@ -90,6 +90,19 @@ After scanning, the result is cached for future O(1) lookups:
    first match in config order wins
 ```
 
+**Same `listen_path` across host tiers.** The host tiers decide between routes
+with **different** `listen_path` values, and between an exact host and a
+wildcard host on the **same** path (for example `api.example.com` and
+`*.example.com`, both at `/api`). A catch-all proxy (no `hosts`) cannot share a
+`listen_path` with any host-scoped proxy: validation refuses the pair with
+`Overlapping host+listen_path` (two catch-alls on one path are refused as
+`Duplicate listen_path`), because the shared path is ambiguous for
+configuration ownership. Two exact-host lists that share a host, or two
+wildcards that overlap, are refused the same way. To give one host its own
+handling of a shared path, scope the default route with a wildcard host (for
+example `*.example.com`) instead of leaving `hosts` empty, or use a different
+path.
+
 ### Example
 
 Given these proxy routes:
