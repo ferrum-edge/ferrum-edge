@@ -399,9 +399,15 @@ parked at the peer's limit, and by the request's authorization lifetime and
 client deadline. On expiry the request fails with the typed read timeout
 (`504`, `ReadWriteTimeout`). It is counted as on the wire, so it is never
 replayed on another connection, and it does not downgrade the target's HTTP/3
-capability. `backend_read_timeout_ms: 0` leaves the wait unbounded. Once the
-stream opens, the response-head wait starts its own `backend_read_timeout_ms`
-bound, so a request can wait up to twice the read timeout in total.
+capability. The connection stays pooled: it is healthy, only busy.
+`backend_read_timeout_ms: 0` leaves the wait unbounded.
+
+The bound covers only the wait for credit. Once QUIC grants the stream, the
+request's HEADERS frame is being written, and cancelling then would end the
+stream after a truncated frame, which the backend treats as a connection
+error for every request on it. So the write is allowed to finish. The
+response-head wait then starts its own `backend_read_timeout_ms` bound, so a
+request can wait up to twice the read timeout in total.
 
 The pool does not yet steer requests away from a connection that is out of
 stream credit. Size the per-backend connection count against the backend's

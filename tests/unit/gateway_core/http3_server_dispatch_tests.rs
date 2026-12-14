@@ -6399,3 +6399,76 @@ fn h3_post_rewrite_rejections_log_the_original_request_path() {
         );
     }
 }
+
+/// Issue #7866: the stream-credit bound covers only the wait for QUIC to
+/// grant a request stream. Once h3 holds the stream it is writing HEADERS,
+/// and dropping it then would finish the stream after a truncated frame (a
+/// connection error for every request on it), so the open runs to completion.
+#[test]
+fn h3_stream_credit_bound_never_cancels_an_opened_request_stream() {
+    let client = include_str!("../../../src/http3/client.rs");
+    let opener = compact_code(source_region(
+        client,
+        "async fn open_h3_backend_request_stream(",
+        "\n}\n",
+    ));
+    let timed = opener
+        .find("tokio::time::timeout_at(credit_deadline,open.as_mut()).await")
+        .expect("the credit wait is bounded");
+    let opened = opener
+        .find(".take_value().is_some_and(AtomicBool::into_inner)=>{open.await}")
+        .expect("an opened stream finishes its HEADERS write");
+    let expired = opener
+        .find("Err(_)=>Err(H3PoolError::read_timeout(H3StreamCreditTimeout{")
+        .expect("an unopened stream ends in the typed credit timeout");
+    assert!(timed < opened && opened < expired);
+    assert!(opener.contains("H3_REQUEST_STREAM_OPENED.scope(AtomicBool::new(false),"));
+
+    let poll_open = compact_code(source_region(
+        client,
+        "impl h3::quic::OpenStreams<bytes::Bytes> for H3BackendOpenStreams {",
+        "\n}\n",
+    ));
+    assert!(
+        poll_open.contains("ifopened.is_ok(){")
+            && poll_open.contains(
+                "H3_REQUEST_STREAM_OPENED.try_with(|flag|flag.store(true,Ordering::Relaxed));"
+            ),
+        "the pooled opener must report each granted request stream"
+    );
+    assert_eq!(
+        client
+            .matches("builder.build(H3BackendQuicConnection::new(connection))")
+            .count(),
+        2,
+        "both pooled constructors build sessions on the reporting connection"
+    );
+}
+
+/// Issue #7866: a stream-credit timeout means the cached connection is healthy
+/// and only at the backend's concurrent-stream limit. The streaming-body entry
+/// points evict a cached connection on other failures; they must keep this
+/// one, or a `maxConnections`-capped destination loses its only shard while
+/// the streams holding it stay open.
+#[test]
+fn h3_streaming_body_entry_points_keep_a_connection_after_a_credit_timeout() {
+    let client = include_str!("../../../src/http3/client.rs");
+    for entry in [
+        "pub(crate) async fn request_streaming_body_under_authorization<TlsFut>(",
+        "pub(crate) async fn request_streaming_incoming_body_under_authorization<TlsFut>(",
+        "pub(crate) async fn request_with_target_streaming_body_under_authorization<TlsFut>(",
+        "pub(crate) async fn request_with_target_streaming_incoming_body_under_authorization<TlsFut>(",
+    ] {
+        let body = compact_code(source_region(client, entry, "\n    }\n"));
+        let kept = body
+            .find("e.lifetime_expired()||e.is_stream_credit_timeout()")
+            .unwrap_or_else(|| panic!("{entry} must return a credit timeout unevicted"));
+        let evicted = body
+            .find("self.pool.invalidate(&key);")
+            .unwrap_or_else(|| panic!("{entry} evicts other cached failures"));
+        assert!(
+            kept < evicted,
+            "{entry}: the credit-timeout return must precede the eviction"
+        );
+    }
+}

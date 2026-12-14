@@ -891,7 +891,119 @@ pub(crate) fn is_response_body_complete_after_fin(
 }
 
 /// Type alias for the h3 send request handle.
-type H3SendRequest = h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>;
+type H3SendRequest = h3::client::SendRequest<H3BackendOpenStreams, bytes::Bytes>;
+
+tokio::task_local! {
+    /// Raised by [`H3BackendOpenStreams`] the moment QUIC grants a request
+    /// stream, while [`open_h3_backend_request_stream`] scopes it (issue
+    /// #7866). h3's `send_request` opens the stream and then writes HEADERS in
+    /// one future. The stream-credit bound must not cancel that write, because
+    /// dropping the QUIC stream mid-frame finishes it after a truncated
+    /// HEADERS frame, which the backend treats as a connection error.
+    static H3_REQUEST_STREAM_OPENED: AtomicBool;
+}
+
+/// The `h3_quinn` connection for pooled backend sessions: identical, except
+/// that its stream opener reports each opened request stream to the
+/// stream-credit bound (issue #7866).
+pub struct H3BackendQuicConnection {
+    inner: h3_quinn::Connection,
+}
+
+impl H3BackendQuicConnection {
+    /// Wrap an established QUIC connection for an h3 client session.
+    pub fn new(connection: quinn::Connection) -> Self {
+        Self {
+            inner: h3_quinn::Connection::new(connection),
+        }
+    }
+}
+
+impl h3::quic::OpenStreams<bytes::Bytes> for H3BackendQuicConnection {
+    type BidiStream = h3_quinn::BidiStream<bytes::Bytes>;
+    type SendStream = h3_quinn::SendStream<bytes::Bytes>;
+
+    fn poll_open_bidi(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Self::BidiStream, h3::quic::StreamErrorIncoming>> {
+        h3::quic::OpenStreams::<bytes::Bytes>::poll_open_bidi(&mut self.inner, cx)
+    }
+
+    fn poll_open_send(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Self::SendStream, h3::quic::StreamErrorIncoming>> {
+        h3::quic::OpenStreams::<bytes::Bytes>::poll_open_send(&mut self.inner, cx)
+    }
+
+    fn close(&mut self, code: h3::error::Code, reason: &[u8]) {
+        h3::quic::OpenStreams::<bytes::Bytes>::close(&mut self.inner, code, reason);
+    }
+}
+
+impl h3::quic::Connection<bytes::Bytes> for H3BackendQuicConnection {
+    type RecvStream = h3_quinn::RecvStream;
+    type OpenStreams = H3BackendOpenStreams;
+
+    fn poll_accept_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Self::RecvStream, h3::quic::ConnectionErrorIncoming>> {
+        h3::quic::Connection::<bytes::Bytes>::poll_accept_recv(&mut self.inner, cx)
+    }
+
+    fn poll_accept_bidi(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Self::BidiStream, h3::quic::ConnectionErrorIncoming>> {
+        h3::quic::Connection::<bytes::Bytes>::poll_accept_bidi(&mut self.inner, cx)
+    }
+
+    fn opener(&self) -> H3BackendOpenStreams {
+        H3BackendOpenStreams {
+            inner: h3::quic::Connection::<bytes::Bytes>::opener(&self.inner),
+        }
+    }
+}
+
+/// The request-stream opener of an [`H3BackendQuicConnection`].
+#[derive(Clone)]
+pub struct H3BackendOpenStreams {
+    inner: h3_quinn::OpenStreams,
+}
+
+impl h3::quic::OpenStreams<bytes::Bytes> for H3BackendOpenStreams {
+    type BidiStream = h3_quinn::BidiStream<bytes::Bytes>;
+    type SendStream = h3_quinn::SendStream<bytes::Bytes>;
+
+    fn poll_open_bidi(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Self::BidiStream, h3::quic::StreamErrorIncoming>> {
+        let opened = std::task::ready!(h3::quic::OpenStreams::<bytes::Bytes>::poll_open_bidi(
+            &mut self.inner,
+            cx
+        ));
+        if opened.is_ok() {
+            // Outside `open_h3_backend_request_stream` (the full-duplex
+            // opener, or after the bound took the flag) nothing listens.
+            let _ = H3_REQUEST_STREAM_OPENED.try_with(|flag| flag.store(true, Ordering::Relaxed));
+        }
+        std::task::Poll::Ready(opened)
+    }
+
+    fn poll_open_send(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Self::SendStream, h3::quic::StreamErrorIncoming>> {
+        h3::quic::OpenStreams::<bytes::Bytes>::poll_open_send(&mut self.inner, cx)
+    }
+
+    fn close(&mut self, code: h3::error::Code, reason: &[u8]) {
+        h3::quic::OpenStreams::<bytes::Bytes>::close(&mut self.inner, code, reason);
+    }
+}
 
 /// Pool entry bundling an `H3SendRequest` with the underlying `quinn::Connection`.
 ///
@@ -1496,7 +1608,34 @@ impl H3PoolError {
     pub fn is_read_timeout(&self) -> bool {
         self.read_timeout
     }
+
+    /// The read timeout that ended a wait for backend stream credit (issue
+    /// #7866): the cached connection is healthy, only at the backend's
+    /// concurrent-stream limit, so callers keep it pooled.
+    pub fn is_stream_credit_timeout(&self) -> bool {
+        self.read_timeout && self.inner.downcast_ref::<H3StreamCreditTimeout>().is_some()
+    }
 }
+
+/// A request waited longer than its bound for the backend to allow a new
+/// request stream (issue #7866).
+#[derive(Debug)]
+struct H3StreamCreditTimeout {
+    timeout_ms: u64,
+}
+
+impl std::fmt::Display for H3StreamCreditTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "timed out after {}ms waiting for the HTTP/3 backend to allow a new request \
+             stream (the pooled connection is at the backend's concurrent-stream limit)",
+            self.timeout_ms
+        )
+    }
+}
+
+impl std::error::Error for H3StreamCreditTimeout {}
 
 impl std::fmt::Display for H3PoolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1917,44 +2056,59 @@ where
 /// further request here. The response-header bound
 /// (`backend_read_timeout_ms`, `0` = unbounded) caps that wait the way it caps
 /// a pooled HTTP/1.1 checkout and an HTTP/2 stream parked at the peer's
-/// concurrent-stream limit, composed with the request's authorization
-/// lifetime and client deadline. Expiry is the typed read timeout (`504`,
-/// `ReadWriteTimeout`), conservatively counted as on the wire so it is never
-/// replayed on another connection, and it does not downgrade the target's
-/// HTTP/3 capability. The header wait that follows starts its own bound once
-/// the stream is open. The full-duplex gRPC opener is bounded by its caller's
-/// absolute dispatch deadline instead.
+/// concurrent-stream limit. The request's authorization lifetime and client
+/// deadline still bound the whole open. Expiry is the typed read timeout
+/// (`504`, `ReadWriteTimeout`), conservatively counted as on the wire so it is
+/// never replayed on another connection, and it does not downgrade the
+/// target's HTTP/3 capability.
+///
+/// The bound covers only the credit wait. Once QUIC grants the stream, h3 is
+/// writing the HEADERS frame, and cancelling then would finish the stream
+/// after a truncated frame (a connection error for every request on it), so
+/// the open runs to completion and the request proceeds under its own
+/// write and header-wait bounds. The full-duplex gRPC opener is bounded by its
+/// caller's absolute dispatch deadline instead.
 async fn open_h3_backend_request_stream(
     send_request: &mut H3SendRequest,
     req: Request<()>,
     stream_open_timeout_ms: u64,
     auth: H3Authorization<'_>,
 ) -> H3PoolResult<H3RequestStream> {
-    let protocol_at = if stream_open_timeout_ms > 0 {
+    let credit_deadline = if stream_open_timeout_ms > 0 {
         tokio::time::Instant::now().checked_add(Duration::from_millis(stream_open_timeout_ms))
     } else {
         None
     };
-    let opened = await_h3_dispatch(auth, false, protocol_at, async {
-        send_request
-            .send_request(req)
-            .await
-            .map(|stream| H3BackendStream::new(stream, send_request.clone()))
-            .map_err(|e| H3PoolError::pre_wire(anyhow::anyhow!("send_request failed: {}", e)))
-    })
-    .await;
-    match opened {
-        // Only the protocol bound produces a read timeout here: the open
-        // itself fails pre-wire, and lifetime expiries keep their own type.
-        Err(error) if error.is_read_timeout() && !error.lifetime_expired() => {
-            Err(H3PoolError::read_timeout(anyhow::anyhow!(
-                "timed out after {stream_open_timeout_ms}ms waiting for the HTTP/3 backend to \
-                 allow a new request stream (the pooled connection is at the backend's \
-                 concurrent-stream limit)"
-            )))
+    await_h3_dispatch(auth, false, None, async {
+        let open = H3_REQUEST_STREAM_OPENED.scope(AtomicBool::new(false), async {
+            send_request
+                .send_request(req)
+                .await
+                .map(|stream| H3BackendStream::new(stream, send_request.clone()))
+                .map_err(|e| H3PoolError::pre_wire(anyhow::anyhow!("send_request failed: {}", e)))
+        });
+        tokio::pin!(open);
+        let Some(credit_deadline) = credit_deadline else {
+            return open.await;
+        };
+        match tokio::time::timeout_at(credit_deadline, open.as_mut()).await {
+            Ok(opened) => opened,
+            // The stream is open and its HEADERS write is in progress: let it
+            // finish rather than truncate the frame.
+            Err(_)
+                if open
+                    .as_mut()
+                    .take_value()
+                    .is_some_and(AtomicBool::into_inner) =>
+            {
+                open.await
+            }
+            Err(_) => Err(H3PoolError::read_timeout(H3StreamCreditTimeout {
+                timeout_ms: stream_open_timeout_ms,
+            })),
         }
-        other => other,
-    }
+    })
+    .await
 }
 
 async fn recv_h3_response_under_authorization(
@@ -3406,7 +3560,7 @@ impl Http3ConnectionPool {
                         .max_field_section_size(h3_backend_response_max_field_section_size)
                         .max_buffered_frame_len(h3_max_buffered_frame_len);
                     let (mut driver, send_request) =
-                        boxed_h3_future(|| builder.build(h3_quinn::Connection::new(connection)))
+                        boxed_h3_future(|| builder.build(H3BackendQuicConnection::new(connection)))
                             .await
                             .map_err(|e| anyhow::anyhow!("HTTP/3 handshake failed: {}", e))?;
 
@@ -3563,7 +3717,7 @@ impl Http3ConnectionPool {
                         .max_field_section_size(h3_backend_response_max_field_section_size)
                         .max_buffered_frame_len(h3_max_buffered_frame_len);
                     let (mut driver, send_request) =
-                        boxed_h3_future(|| builder.build(h3_quinn::Connection::new(connection)))
+                        boxed_h3_future(|| builder.build(H3BackendQuicConnection::new(connection)))
                             .await
                             .map_err(|e| anyhow::anyhow!("HTTP/3 handshake failed: {}", e))?;
 
@@ -4569,7 +4723,9 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) => {
-                    if e.lifetime_expired() {
+                    // A stream-credit timeout leaves a healthy connection
+                    // that other requests still use (issue #7866).
+                    if e.lifetime_expired() || e.is_stream_credit_timeout() {
                         return Err(e);
                     }
                     debug!(
@@ -4692,7 +4848,11 @@ impl Http3ConnectionPool {
             .await
             {
                 Ok(result) => return Ok(result),
-                Err((e, _)) if e.lifetime_expired() => return Err(e),
+                // A stream-credit timeout leaves a healthy connection that
+                // other requests still use (issue #7866).
+                Err((e, _)) if e.lifetime_expired() || e.is_stream_credit_timeout() => {
+                    return Err(e);
+                }
                 Err((e, recovered_body)) => {
                     debug!(
                         "HTTP/3 streaming body from Incoming: cached connection failed, evicting: {}",
@@ -4849,7 +5009,9 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) => {
-                    if e.lifetime_expired() {
+                    // A stream-credit timeout leaves a healthy connection
+                    // that other requests still use (issue #7866).
+                    if e.lifetime_expired() || e.is_stream_credit_timeout() {
                         return Err(e);
                     }
                     debug!(
@@ -4993,7 +5155,11 @@ impl Http3ConnectionPool {
             .await
             {
                 Ok(result) => return Ok(result),
-                Err((e, _)) if e.lifetime_expired() => return Err(e),
+                // A stream-credit timeout leaves a healthy connection that
+                // other requests still use (issue #7866).
+                Err((e, _)) if e.lifetime_expired() || e.is_stream_credit_timeout() => {
+                    return Err(e);
+                }
                 Err((e, recovered_body)) => {
                     debug!(
                         "HTTP/3 streaming body from Incoming: cached connection to {}:{} failed, evicting: {}",
@@ -6285,7 +6451,7 @@ mod h3_pool_health_tests {
         // The `_driver` task processes h3 control frames; we don't need
         // to drive it because is_healthy() inspects only the QUIC
         // close_reason — h3 protocol state is irrelevant.
-        let h3_conn = h3_quinn::Connection::new(client_conn.clone());
+        let h3_conn = H3BackendQuicConnection::new(client_conn.clone());
         let (mut driver, send_request) =
             h3::client::new(h3_conn).await.expect("h3 client handshake");
         let driver_handle = tokio::spawn(async move {
@@ -6307,7 +6473,7 @@ mod h3_pool_health_tests {
     async fn pool_manager_reports_closed_connection_unhealthy() {
         let (client_conn, _server_conn, _client_ep, _server_ep) = handshake_pair().await;
 
-        let h3_conn = h3_quinn::Connection::new(client_conn.clone());
+        let h3_conn = H3BackendQuicConnection::new(client_conn.clone());
         let (mut driver, send_request) =
             h3::client::new(h3_conn).await.expect("h3 client handshake");
         let driver_handle = tokio::spawn(async move {
@@ -6376,7 +6542,7 @@ mod h3_pool_health_tests {
 
         let (client_conn, _server_conn, _client_ep, _server_ep) = handshake_pair().await;
 
-        let h3_conn = h3_quinn::Connection::new(client_conn.clone());
+        let h3_conn = H3BackendQuicConnection::new(client_conn.clone());
         let (mut driver, send_request) =
             h3::client::new(h3_conn).await.expect("h3 client handshake");
         let driver_handle = tokio::spawn(async move {
