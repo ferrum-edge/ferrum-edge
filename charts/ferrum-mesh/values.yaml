@@ -955,8 +955,9 @@ nodeAgent:
     # of the installed installer when `lookup` finds it, so changing
     # hostBinDir/hostConfDir/confFileName in the same upgrade is safe.
     # Unless this is `never`, an upgrade that sets nodeAgent.enabled=false while
-    # the installed node-agent still runs the CNI installer is refused: turn
-    # CNI off first, let the node-agent roll out, then disable it.
+    # this release's node-agent still runs the CNI installer, or before its
+    # cleanup rollout reached every node, is refused: turn CNI off first, let
+    # the node-agent roll out, then disable it.
     cleanupWhenDisabled: auto
     # Primary CNI to chain behind. The installer finds an existing config
     # whose plugin list contains this `type` (calico, cilium-cni, bridge,

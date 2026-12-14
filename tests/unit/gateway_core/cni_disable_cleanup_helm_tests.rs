@@ -153,20 +153,54 @@ fn stubbed_chart(root: &Path) -> PathBuf {
     chart
 }
 
-fn installed(init_containers: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({"fakeInstalledDs": {"spec": {"template": {"spec": {
-        "initContainers": init_containers
-    }}}}})
+/// The installed DaemonSet `lookup` returns: owned by `release` (Helm's
+/// ownership annotations), with `updated` of 3 scheduled pods on the current
+/// template.
+fn installed_by(
+    release: &str,
+    updated: u32,
+    init_containers: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({"fakeInstalledDs": {
+        "metadata": {
+            "generation": 4,
+            "annotations": {
+                "meta.helm.sh/release-name": release,
+                "meta.helm.sh/release-namespace": "ferrum"
+            }
+        },
+        "spec": {"template": {"spec": {"initContainers": init_containers}}},
+        "status": {
+            "observedGeneration": 4,
+            "desiredNumberScheduled": 3,
+            "updatedNumberScheduled": updated,
+            "numberAvailable": updated
+        }
+    }})
 }
 
-fn render(chart: &Path, values: &serde_json::Value, sets: &[&str]) -> Result<String, String> {
-    let file = chart.with_file_name(format!("values-{}.json", sets.join("_").replace('/', "-")));
+fn installed(init_containers: serde_json::Value) -> serde_json::Value {
+    installed_by("ferrum", 3, init_containers)
+}
+
+/// `helm template --is-upgrade` (the chart reads the installed DaemonSet only
+/// on an upgrade), or a fresh install when `upgrade` is false.
+fn render_as(
+    chart: &Path,
+    values: &serde_json::Value,
+    sets: &[&str],
+    upgrade: bool,
+) -> Result<String, String> {
+    let file = chart.with_file_name("values-under-test.json");
     std::fs::write(&file, values.to_string()).expect("write values");
     let mut cmd = Command::new("helm");
     cmd.args(["template", "ferrum"])
         .arg(chart)
         .args(["--namespace", "ferrum", "-f"])
         .arg(&file);
+    if upgrade {
+        cmd.arg("--is-upgrade");
+    }
     for set in sets {
         cmd.args(["--set", set]);
     }
@@ -176,6 +210,10 @@ fn render(chart: &Path, values: &serde_json::Value, sets: &[&str]) -> Result<Str
     } else {
         Err(String::from_utf8_lossy(&out.stderr).into_owned())
     }
+}
+
+fn render(chart: &Path, values: &serde_json::Value, sets: &[&str]) -> Result<String, String> {
+    render_as(chart, values, sets, true)
 }
 
 fn helm_available() -> bool {
@@ -194,8 +232,9 @@ fn helm_available() -> bool {
     found
 }
 
-/// Issue #7853 review: the `auto` decision, the installed paths and the
-/// node-agent removal guard, rendered for real against a stubbed `lookup`.
+/// Issue #7853 review: the `auto` decision, the installed paths, release
+/// ownership and the node-agent removal guard, rendered for real against a
+/// stubbed `lookup`.
 #[test]
 fn the_auto_decision_renders_from_the_installed_daemonset() {
     if !helm_available() {
@@ -203,23 +242,31 @@ fn the_auto_decision_renders_from_the_installed_daemonset() {
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     let chart = stubbed_chart(tmp.path());
-    let with_installer = installed(serde_json::json!([
+    let installer = serde_json::json!([
         {"name": "ferrum-cni-rollback", "env": [{"name": "HOST_BIN_DIR", "value": "/wrong"}]},
         {"name": "ferrum-cni-installer", "env": [
             {"name": "HOST_BIN_DIR", "value": "/custom/bin"},
             {"name": "HOST_CONF_DIR", "value": "/custom/net.d"},
             {"name": "CONF_FILE_NAME", "value": "05-custom.conflist"}
         ]}
-    ]));
-    let with_cleanup = installed(serde_json::json!([{"name": "ferrum-cni-disabled-cleanup"}]));
+    ]);
+    let cleanup = serde_json::json!([{"name": "ferrum-cni-disabled-cleanup"}]);
+    let with_installer = installed(installer.clone());
+    let with_cleanup = installed(cleanup.clone());
+    let cleanup_mid_rollout = installed_by("ferrum", 1, cleanup);
+    let foreign_installer = installed_by("other-release", 3, installer);
     let without = installed(serde_json::json!([{"name": "something-else"}]));
     let cleans = |rendered: &str| rendered.contains("- name: ferrum-cni-disabled-cleanup");
-    let hook = |rendered: &str| rendered.contains("name: ferrum-mesh-cni-cleanup\n");
+    // The hook DaemonSet itself, not its ServiceAccount or wait Job.
+    let hook = |rendered: &str| {
+        rendered.contains("kind: DaemonSet\nmetadata:\n  name: ferrum-mesh-cni-cleanup\n")
+    };
 
     for (values, mode, expected) in [
         (&with_installer, "auto", true),
         (&with_cleanup, "auto", true),
         (&without, "auto", false),
+        (&foreign_installer, "auto", false),
         (&without, "always", true),
         (&with_installer, "never", false),
     ] {
@@ -234,11 +281,27 @@ fn the_auto_decision_renders_from_the_installed_daemonset() {
         );
     }
 
-    // The cleanup and the hook use the installed paths, never the rollback's.
+    // A fresh install never reads (or trusts) an existing DaemonSet.
+    let rendered = render_as(&chart, &with_installer, &["nodeAgent.enabled=true"], false)
+        .expect("render install");
+    assert!(!cleans(&rendered) && !hook(&rendered));
+
+    // The node-agent's cleanup AND the uninstall hook use the installed paths,
+    // never the rollback container's or the values'.
     let rendered = render(&chart, &with_installer, &["nodeAgent.enabled=true"]).expect("render");
-    assert!(rendered.contains("value: \"/custom/bin\""));
-    assert!(rendered.contains("value: \"05-custom.conflist\""));
-    assert!(rendered.contains("path: /custom/net.d"));
+    for (needle, count) in [
+        ("value: \"/custom/bin\"", 2),
+        ("value: \"/custom/net.d\"", 2),
+        ("value: \"05-custom.conflist\"", 2),
+        ("path: /custom/bin\n", 2),
+        ("path: /custom/net.d\n", 2),
+    ] {
+        assert_eq!(
+            rendered.matches(needle).count(),
+            count,
+            "{needle}:\n{rendered}"
+        );
+    }
     assert!(!rendered.contains("/wrong"));
     assert!(!rendered.contains("00-ferrum.conflist"));
 
@@ -251,11 +314,15 @@ fn the_auto_decision_renders_from_the_installed_daemonset() {
     .expect("render");
     assert!(!cleans(&rendered));
 
-    // Removing the node-agent while its installer is live is refused…
-    let error = render(&chart, &with_installer, &["nodeAgent.enabled=false"])
-        .expect_err("removing the node-agent with a live CNI installer must fail");
-    assert!(error.contains("issue #7853"), "{error}");
-    // …unless the operator opts out, or the chain was already being removed.
+    // Removing the node-agent is refused while its installer is live, and
+    // while the cleanup rollout has not reached every node…
+    for values in [&with_installer, &cleanup_mid_rollout] {
+        let error = render(&chart, values, &["nodeAgent.enabled=false"])
+            .expect_err("removing the node-agent before the chain is gone must fail");
+        assert!(error.contains("issue #7853"), "{error}");
+    }
+    // …but not when the operator opts out, after a finished cleanup rollout,
+    // for another release's DaemonSet, or on a fresh install.
     render(
         &chart,
         &with_installer,
@@ -265,5 +332,7 @@ fn the_auto_decision_renders_from_the_installed_daemonset() {
         ],
     )
     .expect("never skips the guard");
-    render(&chart, &with_cleanup, &["nodeAgent.enabled=false"]).expect("cleanup-only is fine");
+    render(&chart, &with_cleanup, &["nodeAgent.enabled=false"]).expect("finished cleanup");
+    render(&chart, &foreign_installer, &["nodeAgent.enabled=false"]).expect("foreign release");
+    render_as(&chart, &with_installer, &["nodeAgent.enabled=false"], false).expect("fresh install");
 }
