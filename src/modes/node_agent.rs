@@ -402,6 +402,41 @@ fn node_agent_mesh_topology() -> Result<crate::modes::mesh::MeshTopology, String
     )
 }
 
+/// Set when a non-Ambient node-agent could not remove a node identity or
+/// registry-sync proof an earlier Ambient incarnation left (issue #7820); the
+/// maintenance tick retries until both are gone.
+static STALE_AMBIENT_NODE_PUBLICATIONS_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Remove the node-bound publications an earlier Ambient node-agent may have
+/// left in the shared registry, in `publish_node_identity`'s order: the
+/// registry-sync proof first, then the identity. A topology that does not
+/// publish them must not let a predecessor's proof outlive the registry
+/// contents it vouched for, or a later rollback to Ambient could let the
+/// preflight accept it before the new agent relists. Returns whether both are
+/// gone.
+fn retract_stale_ambient_node_publications(registry_dir: &std::path::Path) -> bool {
+    let mut retracted = true;
+    if let Err(error) =
+        crate::proxy::udp_placement_migration::clear_registry_sync_marker(registry_dir)
+    {
+        warn!(
+            error = %crate::startup::sanitize_startup_scalar(&error),
+            "could not remove an Ambient UDP registry proof left by an earlier Ambient \
+             node-agent; retrying on the maintenance cadence"
+        );
+        retracted = false;
+    }
+    if let Err(error) = crate::proxy::udp_placement_migration::retract_node_identity(registry_dir) {
+        warn!(
+            error = %crate::startup::sanitize_startup_scalar(&error),
+            "could not remove a node identity left by an earlier Ambient node-agent; \
+             retrying on the maintenance cadence"
+        );
+        retracted = false;
+    }
+    retracted
+}
+
 /// Whether this node-agent resolves and publishes its Node UID (issue #7820).
 fn node_identity_lookup_enabled(config: &NodeAgentConfig) -> bool {
     node_identity_lookup_enabled_for(
@@ -1952,28 +1987,8 @@ async fn run_with_backend(
             publish_node_identity(&client, config.node_name.as_str(), registry_dir).await
         }
         Some(registry_dir) => {
-            // Same order as `publish_node_identity`: the registry-sync proof
-            // first, then the identity. A marker an earlier Ambient incarnation
-            // bound to this node's UID must not outlive the registry contents
-            // it vouched for, or a later rollback to Ambient could let the
-            // preflight accept it before the new agent relists.
-            if let Err(error) =
-                crate::proxy::udp_placement_migration::clear_registry_sync_marker(registry_dir)
-            {
-                warn!(
-                    error = %crate::startup::sanitize_startup_scalar(&error),
-                    "could not remove an Ambient UDP registry proof left by an earlier \
-                     Ambient node-agent; this topology does not publish a node-bound one"
-                );
-            }
-            if let Err(error) =
-                crate::proxy::udp_placement_migration::retract_node_identity(registry_dir)
-            {
-                warn!(
-                    error = %crate::startup::sanitize_startup_scalar(&error),
-                    "could not remove a node identity left by an earlier Ambient node-agent; \
-                     this topology does not publish one"
-                );
+            if !retract_stale_ambient_node_publications(registry_dir) {
+                STALE_AMBIENT_NODE_PUBLICATIONS_PENDING.store(true, Ordering::Relaxed);
             }
             None
         }
@@ -2981,6 +2996,14 @@ where
                 }
             }
             _ = retry_interval.tick() => {
+                // A non-Ambient topology retries removing a predecessor's
+                // node-bound publications until they are gone (issue #7820).
+                if STALE_AMBIENT_NODE_PUBLICATIONS_PENDING.load(Ordering::Relaxed)
+                    && let Some(registry_dir) = config.node_waypoint_pod_registry_dir.as_deref()
+                    && retract_stale_ambient_node_publications(registry_dir)
+                {
+                    STALE_AMBIENT_NODE_PUBLICATIONS_PENDING.store(false, Ordering::Relaxed);
+                }
                 // Start the next node-identity revalidation in the background
                 // (see `node_uid_lookup`); at most one is in flight.
                 if node_uid_lookup.is_none()
