@@ -562,6 +562,8 @@ diagnosable.
 
 In database **and control-plane** mode, if a **full** config load is rejected by the runtime-config validation contract (a reachable backend served a semantically-invalid snapshot — e.g. a partial/direct-DB write) **or by typed SQL row decoding** (a reachable backend served an undecodable row — e.g. malformed JSON in a column) the gateway keeps serving the last known-good config **and keeps the admin API writable**: `db_available` stays true because admin writes are the in-band repair path for the offending resource. Re-enabling writes is gated on any deferred schema migration applying first, so a reachable backend whose schema is still pending keeps writes blocked while `config_rejected` stays set. The rejection also skips failover (the same invalid snapshot lives on every replica). The authenticated `/health` detail then carries `config_rejected: true` and `status: "degraded"` (the boolean detail is authenticated-only; the coarse `degraded` status is also visible unauthenticated). The flag is sticky and clears only after an accepted authoritative **full** reload (an accepted incremental poll does not clear it). While the backend is later unreachable (`admin_writes_enabled` false) the `config_rejected` detail is suppressed so it never advertises the writable repair path during an outage, even though the underlying flag remains set. A genuine connectivity failure is unaffected and still flips `admin_writes_enabled` to false. Startup still fails loudly for undecodable rows (backup bootstrap is not eligible), matching the non-transient decode policy.
 
+While `admin_writes_enabled` is false because a database poll failed, every config-database mutation (CRUD, API specs, `POST /batch`, `POST /restore`) is refused before its handler runs with `503 {"error": "Database is currently unavailable — admin API is temporarily read-only", "failure_class": "connectivity"}`. Nothing was written; retry once a poll succeeds. `failure_class` is the same retryable class restore uses for its own connectivity aborts ([admin_backup_restore.md](admin_backup_restore.md)).
+
 In **database** mode a stored `plugin_configs` row that the shared plugin **construction** gate refuses (unknown key, bad regex, out-of-range value) is **quarantined** rather than fatal **only when the plugin's failure policy is `OptionalFailOpen`** (metrics, tracing, alerting and other instrumentation; log sinks are `KeepLastKnownGood` and are never quarantined): the serving-mode full load drops that row, logs one `error!` naming the plugin, its config id, and the constructor error, omits it from the plugin cache, and raises `config_rejected`. The process therefore reaches its admin listener with the offending row still visible through `GET /plugins/config/{id}` and deletable through `DELETE /plugins/config/{id}`, which is the in-band repair path. `config_rejected` is *not* cleared by a later accepted reload that still had to quarantine a row. A refused `FailClosed` or `KeepLastKnownGood` row, and any unknown or retired plugin name, is **never** quarantined: the serving-mode load rejects the whole snapshot and the process refuses to start, because silently omitting an authentication, authorization or traffic-policy plugin would serve requests without the control the operator configured. Repair those rows out of band (directly in the database) before restarting. Control-plane mode **rejects** every unconstructible snapshot outright, so such a row is never broadcast to the data-plane fleet.
 
 A malformed `FailClosed` / `KeepLastKnownGood` row therefore never yields a serving snapshot with that plugin omitted, on any path: a cold start without `FERRUM_DB_CONFIG_BACKUP_PATH` exits before any proxy or admin listener binds; a cold start with a usable backup serves the backup generation — security plugins included — with `config_rejected` raised and admin writes available for in-band repair; and a hot reload whose authoritative full load contains such a row never reaches `update_config`, so the complete previous runtime generation keeps serving. End-to-end coverage lives in `tests/functional/functional_plugin_quarantine_test.rs`.
@@ -1486,7 +1488,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 The Admin API validates `listen_port` at creation and update time:
 - **409 Conflict** if the port is already used by another stream proxy
 - **409 Conflict** if the port conflicts with a gateway reserved port (proxy HTTP/HTTPS, admin HTTP/HTTPS, or CP gRPC)
-- **409 Conflict** if the port is already bound by another process on the host (OS-level probe)
+- **409 Conflict** if the port is already bound by another process on the host (OS-level probe). The probe is skipped in CP mode and for a namespace this gateway does not serve (`x-ferrum-namespace-unserved`), whose listeners run on other hosts
 
 In **CP mode**, the gateway reserved port and OS-level checks are skipped since stream proxies run on remote Data Plane nodes.
 
@@ -2321,7 +2323,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 The backup output can be passed unchanged to `POST /batch` (additive) or `POST /restore` (full replacement). Backup resources always include `id`s; restore requires them, while batch generates them if a caller strips them. [admin_backup_restore.md](admin_backup_restore.md) is the full reference; in summary:
 
 - **Backup is audited unconditionally**, independent of `FERRUM_ADMIN_AUDIT_ENABLED`; if no audit sink accepts the success record, the export returns `503` with no attachment. See [Audit Log](#audit-log).
-- **Strict `resources` filter.** Malformed, duplicate, or unknown filter tokens fail closed with `400`.
+- **Strict `resources` filter.** A malformed `resources` parameter (key-only, repeated, or not strictly percent-decodable) and unknown filter tokens fail closed with `400`. Inside the one `resources=` value, empty segments and a token listed twice are ignored, so `resources=proxies,proxies` and `resources=proxies,` select the same classes as `resources=proxies`; neither can widen the export.
 - **Closed restore envelope.** `POST /restore` rejects unknown top-level keys with `400` before anything is deleted.
 - **Validate, snapshot, then replace.** Restore validates the payload and snapshots the current namespace under a persistent namespace guard before the destructive clear; if the snapshot cannot be taken it aborts with `503` before deleting anything.
 
@@ -2755,8 +2757,11 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:9000/cluster
 
 Returns all currently connected Data Plane nodes and Mesh nodes. Each registry is independent: a node that subscribes to both `ConfigSync.Subscribe` (DP) and `MeshConfigSync.MeshSubscribe` (mesh) appears in both arrays with separate `connected_at` timestamps.
 
-Both subscription services require the request's trimmed `node_id` to equal the
-authenticated bearer JWT's `sub`. A mismatched identity is rejected before
+Both subscription services require the request's `node_id` to equal the
+authenticated bearer JWT's `sub` (surrounding whitespace is ignored in the
+comparison). The `node_id` must also be non-empty printable ASCII, so one with
+surrounding whitespace is still refused, with `INVALID_ARGUMENT` when it
+otherwise matches. A mismatched identity is rejected before
 registration and cannot replace another node's `GET /cluster` entry. Built-in
 DP token minting uses the node ID as `sub`; external issuers must do the same.
 

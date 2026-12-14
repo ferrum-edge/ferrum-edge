@@ -1451,22 +1451,14 @@ impl AuditPipeline {
     /// Whether the admin write gate must refuse audited mutations right now.
     ///
     /// Observationally pure: `/health` calls the same gate, so counting a
-    /// rejection here would inflate the counter on every probe. Real admission
-    /// attempts call [`Self::note_fail_closed_rejection`] instead.
+    /// rejection here would inflate the counter on every probe. A refused
+    /// admission is counted where the refusal is decided, in
+    /// [`prepare_request_intent`].
     pub fn fail_closed_block_reason(&self) -> Option<&'static str> {
         if self.config.policy != AuditUnavailablePolicy::FailClosed || self.is_available() {
             return None;
         }
         Some(self.last_unavailable_reason().as_str())
-    }
-
-    /// Count one refused admin mutation. Called only from the admission paths.
-    pub fn note_fail_closed_rejection(&self) {
-        if self.fail_closed_block_reason().is_some() {
-            self.metrics
-                .fail_closed_rejections
-                .fetch_add(1, Ordering::Relaxed);
-        }
     }
 
     /// Copy the spool's O(1) counters into the exported gauges.
@@ -1544,8 +1536,13 @@ impl AuditPipeline {
                 Ok(id)
             }
             Err(error) => {
+                // Not an audit drop: the mutation has not run. The caller
+                // either refuses it (`fail_closed_rejections_total`) or lets
+                // it proceed unaudited (`fail_open_unaudited_mutations_total`),
+                // and that counter is the record of it. `dropped_handoff` is
+                // reserved for a finalize that fails after the action ran
+                // (issue #7696).
                 let reason = AuditUnavailableReason::from_spool_error(&error);
-                self.metrics.dropped_handoff.fetch_add(1, Ordering::Relaxed);
                 self.mark_unavailable(reason);
                 Err(reason)
             }
@@ -1916,11 +1913,6 @@ pub fn pipeline() -> Arc<AuditPipeline> {
 /// Pure: safe to call from `/health` as well as from the admission path.
 pub fn fail_closed_block_reason() -> Option<&'static str> {
     pipeline().fail_closed_block_reason()
-}
-
-/// Count one admin mutation refused by the fail-closed policy.
-pub fn note_fail_closed_rejection() {
-    pipeline().note_fail_closed_rejection();
 }
 
 /// Sanitized request fields for read-only rejection logging.
@@ -2299,6 +2291,14 @@ pub async fn prepare_request_intent(enabled: bool) -> Option<&'static str> {
         Ok(_) => None,
         Err(reason) => {
             if pipeline.config.policy == AuditUnavailablePolicy::FailClosed {
+                // Count the refusal here, exactly once per refused mutation.
+                // A failed prepare is no longer a dropped event (#7696), and
+                // re-checking availability later would miss a refusal when a
+                // concurrent delivery has already freed spool capacity.
+                pipeline
+                    .metrics
+                    .fail_closed_rejections
+                    .fetch_add(1, Ordering::Relaxed);
                 return Some(reason.as_str());
             }
             pipeline
@@ -2322,10 +2322,8 @@ pub async fn prepare_request_intent(enabled: bool) -> Option<&'static str> {
 /// reason to turn a `fail_closed` deployment into fail-open behavior.
 fn note_prepare_context_failure(pipeline: &Arc<AuditPipeline>) -> Option<&'static str> {
     let reason = AuditUnavailableReason::PrepareFailed;
-    pipeline
-        .metrics
-        .dropped_handoff
-        .fetch_add(1, Ordering::Relaxed);
+    // Counted once, by the policy outcome below, never as a dropped event:
+    // nothing has run yet (issue #7696).
     if pipeline.config.policy == AuditUnavailablePolicy::FailClosed {
         pipeline
             .metrics

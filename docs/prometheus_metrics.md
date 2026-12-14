@@ -35,7 +35,7 @@ Ferrum accepts exactly one enabled, process-global `prometheus_metrics` plugin. 
 | `ferrum_database_delta_forced_full_reloads_total` | counter | `namespace` | Authoritative full reloads triggered by repeated rejections. Correlate with recoveries. |
 | `ferrum_database_delta_recoveries_total` | counter | `namespace` | Recovery after an accepted incremental apply or full reload. |
 | `ferrum_database_poll_last_completed_timestamp_seconds` | gauge | `namespace` | Poll-**task** freshness. Advances on every normally completed poll outcome, *including a handled error*, so it detects poll-task death (panic/abort/cancel/wedge) and **not** a database outage. Alert when `time() - metric` exceeds your poll SLO. |
-| `ferrum_database_config_source_connected` | gauge | `namespace` | `1` when the configuration database (database mode) or the CP's backing database (cp mode) is reachable and usable, `0` otherwise. This is the outage signal: it is the same shared flag the admin API uses to gate writes and `/health` reports as `database.available`. Alert on `min by (namespace) (…) == 0` for 5m (`FerrumGatewayDatabaseUnavailable`). |
+| `ferrum_database_config_source_connected` | gauge | `namespace` | `1` when the configuration database (database mode) or the CP's backing database (cp mode) is reachable and usable, `0` otherwise. This is the outage signal: it is the same shared flag the admin API uses to gate writes. `/health` `database.status` is a separate cached live probe (15 s) and can change before this gauge does. Alert on `min by (namespace) (…) == 0` for 5m (`FerrumGatewayDatabaseUnavailable`). |
 | `ferrum_database_poll_failures_total` | counter | `reason`, `namespace` | Poll failures recorded by emitting paths, using the closed reason set `connectivity`, `validation_rejected`, `migration_gate`. Reasons are compile-time labels, never derived from a backend error string. `migration_gate` is not incremented by every migration-reconciliation failure: CP reconnect/failover reconciliation can mark the source unavailable without recording that reason. Read this alongside `ferrum_database_config_source_connected`; absence of a reason does not mean recovery succeeded. |
 
 **Detection latency on SQL backends.** In a database-mode connectivity outage, `ferrum_database_config_source_connected` flips to `0` when a poll tick's recovery fails (the primary reload fails, and then the failover reconnect or the reload after it fails too), and `ferrum_database_poll_last_completed_timestamp_seconds` advances only when a tick finishes. Both therefore move no faster than the tick's database calls fail. When a SQL configuration database stops answering (network partition, security-group drop, frozen host), each new connection acquisition waits for the client-side pool timeouts. The SQL pool also retries a refused connection until its acquire timeout. Measured on PostgreSQL with a frozen database (incremental-poll path; other reload paths differ), the flag flipped after about 100 s with the default `FERRUM_DB_POOL_ACQUIRE_TIMEOUT_SECONDS=30` and `FERRUM_DB_POOL_CONNECT_TIMEOUT_SECONDS=10`, and after about 25 s with an acquire timeout of 5. During that time the freshness gauge advanced once per tick rather than once per poll interval. A query already in flight on an open connection is not bounded by those timeouts and can stretch a tick further. Each additional unreachable `FERRUM_DB_FAILOVER_URLS` entry adds its own connect attempt. A `== 0 for 5m` alert therefore fires that much later than the outage start. Lower the pool acquire timeout to shorten detection, and keep a poll-staleness threshold above the tick duration.
@@ -86,7 +86,7 @@ Ferrum accepts exactly one enabled, process-global `prometheus_metrics` plugin. 
 | `ferrum_admin_audit_unknown_outcome_total` | counter | `namespace` | Intents whose trustworthy outcome observer was lost because a prior process exited or a request/settlement task was cancelled before an outcome was observed. The mutation may or may not have taken effect; the event is stored with `outcome = unknown_outcome` and must be reconciled by hand. |
 | `ferrum_admin_audit_destination_mismatch_total` | counter | `namespace` | Durable records bound to a different audit destination (database/namespace) were quarantined rather than delivered. Expect this after repointing a gateway at a new database while a backlog existed. |
 | `ferrum_admin_audit_fail_open_unaudited_mutations_total` | counter | `namespace` | Mutations that proceeded with no durable pre-mutation evidence under `fail_open`. Any non-zero value is an audit gap by policy choice. |
-| `ferrum_admin_audit_events_dropped_total` | counter | `reason`, `namespace` | Any non-zero value is an audit gap. `durable_handoff_failed` = the spool write failed; `no_durable_spool` = the deployment runs memory-only; `retained_capacity` = retained storage is full. Foreign-destination records are still durable in quarantine and are reported only by `ferrum_admin_audit_destination_mismatch_total`, not as dropped. |
+| `ferrum_admin_audit_events_dropped_total` | counter | `reason`, `namespace` | Any non-zero value is an audit gap. `durable_handoff_failed` = the spool write of a finalized event failed after its action ran (a failed pre-mutation intent is not counted here: under `fail_closed` the mutation is refused and counted by `ferrum_admin_audit_fail_closed_rejections_total`, under `fail_open` it proceeds and is counted by `ferrum_admin_audit_fail_open_unaudited_mutations_total`); `no_durable_spool` = the deployment runs memory-only; `retained_capacity` = retained storage is full. Foreign-destination records are still durable in quarantine and are reported only by `ferrum_admin_audit_destination_mismatch_total`, not as dropped. |
 
 **Suggested alerts:** `min_over_time(ferrum_admin_audit_available[5m]) == 0`;
 `ferrum_admin_audit_degraded == 1`;
@@ -283,6 +283,30 @@ Label sets are bounded by *configuration*, never by traffic or endpoint churn:
 | `ferrum_backend_tls_reload_validation_failures_total` | counter | `kind`, `namespace` | Destinations skipped by a backend TLS live reload (`FERRUM_BACKEND_TLS_LIVE_RELOAD_ENABLED`) because their material no longer builds. `kind` is the closed set `proxy` (a TLS-scheme proxy), `route_dispatch_rule` (a `mesh_route_dispatch` rule-level `destination.backend_tls`), and `route_dispatch_config` (a `mesh_route_dispatch` config that did not parse, so none of its rules were validated). Refused destinations are not counted here. Every other destination still reloads; a skipped destination fails closed until its material is fixed (see [backend_mtls.md](backend_mtls.md#operational-contract-for-backend-tls-sources)). Rendered in every mode; it stays at zero where no backend TLS live reload runs. |
 
 **Suggested alert:** `increase(ferrum_backend_tls_reload_validation_failures_total[15m]) > 0` after a certificate rotation. The per-destination `WARN` lines name the proxy or plugin; the metric deliberately carries no destination label.
+
+### TLS certificate gauge `surface` values
+
+`ferrum_tls_cert_expiry_seconds` and `ferrum_tls_cert_not_before_seconds` take
+`surface` from the TLS inventory's usage records, a closed set (each `_PATH`
+setting below also covers its `_SOURCE` form):
+
+| `surface` | Material |
+|-----------|----------|
+| `frontend_tls` | `FERRUM_FRONTEND_TLS_CERT_PATH`, `FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH` |
+| `admin_tls` | `FERRUM_ADMIN_TLS_CERT_PATH`, `FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH` |
+| `dtls` | `FERRUM_DTLS_CERT_PATH`, `FERRUM_DTLS_CLIENT_CA_CERT_PATH` |
+| `backend_tls` | `FERRUM_TLS_CA_BUNDLE_PATH`, `FERRUM_BACKEND_TLS_CLIENT_CERT_PATH`, and proxy/upstream `backend_tls_client_cert_path` / `backend_tls_server_ca_cert_path` |
+| `mesh_route_dispatch` | `destination.backend_tls` client certificate and server CA of `mesh_route_dispatch` rules |
+| `gateway_svid` | `FERRUM_GATEWAY_SVID_CERT_PATH`, `FERRUM_GATEWAY_SVID_TRUST_BUNDLE_PATH` |
+| `database_tls` | `FERRUM_DB_TLS_CA_CERT_PATH`, `FERRUM_DB_TLS_CLIENT_CERT_PATH` |
+| `cp_grpc_tls` | `FERRUM_CP_GRPC_TLS_CERT_PATH`, `FERRUM_CP_GRPC_TLS_CLIENT_CA_PATH` |
+| `dp_grpc_tls` | `FERRUM_DP_GRPC_TLS_CA_CERT_PATH`, `FERRUM_DP_GRPC_TLS_CLIENT_CERT_PATH` |
+| `unknown` | Defensive fallback for an inventory entry with no usage record |
+
+A CA bundle reports its first certificate. A certificate used on several
+surfaces gets one series per surface. Keys, CRLs, OCSP responses and JWKS
+sources carry no certificate validity and produce no series here (revocation
+deadlines are `ferrum_tls_revocation_expiry_seconds`).
 
 ### `error_class` on request and stream counters
 

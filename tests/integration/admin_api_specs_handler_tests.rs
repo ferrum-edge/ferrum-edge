@@ -1124,13 +1124,11 @@ async fn api_spec_post_and_put_reject_client_supplied_ownership_tags() {
 }
 
 #[tokio::test]
-async fn post_same_proxy_id_twice_returns_conflict_or_validation_error() {
-    // When the same spec (same proxy_id + listen_path) is submitted twice,
-    // the second attempt fails because the listen_path uniqueness check at
-    // validation time detects the conflict.  The response is either:
-    //   422 Unprocessable Entity — detected during validation (listen_path conflict)
-    //   409 Conflict             — detected during DB insert (UNIQUE constraint)
-    // Both are correct rejections; this test asserts one of the two.
+async fn post_same_proxy_id_twice_returns_conflict() {
+    // Issue #7712: a second spec for a proxy that already has one is the
+    // documented 409 "already exists", whether the resubmission is unchanged
+    // (whose listen_path overlaps the stored spec's own proxy) or moves the
+    // listen_path. It is never a 422 resource-validation failure.
     let dir = TempDir::new().unwrap();
     let store = make_store(&dir).await;
     let (base, _shutdown) = start_admin(make_admin_state(store, 25)).await;
@@ -1142,11 +1140,22 @@ async fn post_same_proxy_id_twice_returns_conflict_or_validation_error() {
     let (s1, _) = client.post_json("/api-specs", &spec).await;
     assert_eq!(s1, reqwest::StatusCode::CREATED);
 
-    let (s2, body2) = client.post_json("/api-specs", &spec).await;
-    assert!(
-        s2 == reqwest::StatusCode::CONFLICT || s2 == reqwest::StatusCode::UNPROCESSABLE_ENTITY,
-        "expected 409 or 422 on duplicate submit, got {s2}; body: {body2}"
-    );
+    let mut moved = spec.clone();
+    moved["x-ferrum-proxy"]["listen_path"] = json!(format!("/{proxy_id}-v2"));
+    for resubmitted in [&spec, &moved] {
+        let (s2, body2) = client.post_json("/api-specs", resubmitted).await;
+        assert_eq!(
+            s2,
+            reqwest::StatusCode::CONFLICT,
+            "a second spec for the same proxy must be 409; body: {body2}"
+        );
+        assert!(
+            body2["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("already exists for this proxy")),
+            "the 409 must say a spec already exists: {body2}"
+        );
+    }
 }
 
 /// P1 regression: 409 Conflict responses must NOT expose raw DB error strings

@@ -1,7 +1,9 @@
 //! Concurrency coverage for the single-flight DB health cache behind
 //! `/health` and `/status`: many simultaneous cold/expired-cache callers must
 //! collapse to one backend probe per refresh window, fresh-cache hits must not
-//! probe at all, and a hung probe must be abandoned at the explicit timeout.
+//! probe at all, a hung probe must be abandoned at the explicit timeout, and
+//! an expired entry is served stale while a detached probe refreshes it
+//! (issue #7698).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -17,7 +19,15 @@ use ferrum_edge::admin::{CachedDbHealthResult, cached_db_health_connected};
 const TTL: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
-type HealthCache = ArcSwap<Option<CachedDbHealthResult>>;
+type HealthCache = Arc<ArcSwap<Option<CachedDbHealthResult>>>;
+type RefreshLock = Arc<tokio::sync::Mutex<()>>;
+
+fn new_cache() -> (HealthCache, RefreshLock) {
+    (
+        Arc::new(ArcSwap::new(Arc::new(None))),
+        Arc::new(tokio::sync::Mutex::new(())),
+    )
+}
 
 struct DropFlag(Arc<AtomicBool>);
 
@@ -33,9 +43,15 @@ async fn ok_probe(probe_calls: Arc<AtomicUsize>, latency: Duration) -> Result<()
     Ok(())
 }
 
+/// Wait until no refresh is in flight. The detached refresh task holds the
+/// single-flight lock until it has stored its result.
+async fn wait_for_refresh(refresh_lock: &RefreshLock) {
+    drop(refresh_lock.lock().await);
+}
+
 async fn burst(
     cache: &HealthCache,
-    refresh_lock: &tokio::sync::Mutex<()>,
+    refresh_lock: &RefreshLock,
     factory_calls: &Arc<AtomicUsize>,
     probe_calls: &Arc<AtomicUsize>,
 ) {
@@ -53,8 +69,7 @@ async fn burst(
 
 #[tokio::test]
 async fn concurrent_cold_cache_callers_share_one_probe() {
-    let cache: HealthCache = ArcSwap::new(Arc::new(None));
-    let refresh_lock = tokio::sync::Mutex::new(());
+    let (cache, refresh_lock) = new_cache();
     let factory_calls = Arc::new(AtomicUsize::new(0));
     let probe_calls = Arc::new(AtomicUsize::new(0));
 
@@ -106,8 +121,7 @@ async fn concurrent_cold_cache_callers_share_one_probe() {
 
 #[tokio::test]
 async fn expired_cache_refreshes_once_per_window() {
-    let cache: HealthCache = ArcSwap::new(Arc::new(None));
-    let refresh_lock = tokio::sync::Mutex::new(());
+    let (cache, refresh_lock) = new_cache();
     let factory_calls = Arc::new(AtomicUsize::new(0));
     let probe_calls = Arc::new(AtomicUsize::new(0));
 
@@ -116,11 +130,12 @@ async fn expired_cache_refreshes_once_per_window() {
     assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
     assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
 
-    // Let the entry expire, then confirm the next burst runs exactly one
-    // refresh for the new window.
+    // Let the entry expire, then confirm the next burst (served stale) starts
+    // exactly one refresh for the new window.
     tokio::time::sleep(TTL * 2).await;
     burst(&cache, &refresh_lock, &factory_calls, &probe_calls).await;
     assert_eq!(factory_calls.load(Ordering::SeqCst), 2);
+    wait_for_refresh(&refresh_lock).await;
     assert_eq!(
         probe_calls.load(Ordering::SeqCst),
         2,
@@ -135,8 +150,7 @@ async fn expired_cache_refreshes_once_per_window() {
 
 #[tokio::test]
 async fn failed_probe_caches_failure_for_the_window() {
-    let cache: HealthCache = ArcSwap::new(Arc::new(None));
-    let refresh_lock = tokio::sync::Mutex::new(());
+    let (cache, refresh_lock) = new_cache();
     let probe_calls = Arc::new(AtomicUsize::new(0));
 
     let failing_probe = |probe_calls: Arc<AtomicUsize>| async move {
@@ -169,8 +183,7 @@ async fn failed_probe_caches_failure_for_the_window() {
 
 #[tokio::test(start_paused = true)]
 async fn hung_probe_is_abandoned_at_the_timeout() {
-    let cache: HealthCache = ArcSwap::new(Arc::new(None));
-    let refresh_lock = tokio::sync::Mutex::new(());
+    let (cache, refresh_lock) = new_cache();
     let probe_calls = Arc::new(AtomicUsize::new(0));
     let probe_cancelled = Arc::new(AtomicBool::new(false));
     let probe_timeout = Duration::from_millis(100);
@@ -211,4 +224,110 @@ async fn hung_probe_is_abandoned_at_the_timeout() {
     .await;
     assert!(!connected);
     assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+}
+
+/// Issue #7698: once the entry expires, callers get the stale value at once
+/// while one detached probe refreshes it. A hung database must not stall the
+/// readiness answer for the probe timeout.
+#[tokio::test]
+async fn expired_entry_is_served_stale_while_a_hung_probe_refreshes() {
+    let (cache, refresh_lock) = new_cache();
+    let ttl = Duration::from_millis(50);
+    let probe_timeout = Duration::from_millis(400);
+
+    assert!(
+        cached_db_health_connected(&cache, &refresh_lock, ttl, probe_timeout, || async {
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+    );
+    tokio::time::sleep(ttl * 2).await;
+
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let started = std::time::Instant::now();
+    let results = futures::future::join_all((0..8).map(|_| {
+        let factory_calls = Arc::clone(&factory_calls);
+        cached_db_health_connected(&cache, &refresh_lock, ttl, probe_timeout, move || {
+            factory_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<Result<(), std::io::Error>>()
+        })
+    }))
+    .await;
+    assert!(
+        started.elapsed() < probe_timeout / 2,
+        "stale-cache callers must not wait for the hung probe (took {:?})",
+        started.elapsed()
+    );
+    assert!(
+        results.iter().all(|connected| *connected),
+        "the stale connected value is served while the refresh runs"
+    );
+    assert_eq!(
+        factory_calls.load(Ordering::SeqCst),
+        1,
+        "exactly one background refresh starts for the expired window"
+    );
+
+    // While the refresh is still in flight, further callers keep getting the
+    // stale value without starting another probe.
+    assert!(
+        cached_db_health_connected(&cache, &refresh_lock, ttl, probe_timeout, || {
+            factory_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<Result<(), std::io::Error>>()
+        })
+        .await
+    );
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+
+    // The detached refresh times out and stores `false` for the next caller.
+    wait_for_refresh(&refresh_lock).await;
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    assert!(
+        !cached_db_health_connected(&cache, &refresh_lock, ttl, probe_timeout, || {
+            ok_probe(Arc::clone(&probe_calls), Duration::ZERO)
+        })
+        .await,
+        "the timed-out refresh caches not-connected"
+    );
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+}
+
+/// Issue #7698: a caller that is dropped while it waits for the cold-cache
+/// probe (for example a probe client that hit its own deadline) must not
+/// cancel the refresh; the next caller is answered from its stored result.
+#[tokio::test]
+async fn dropped_cold_cache_caller_does_not_cancel_the_refresh() {
+    let (cache, refresh_lock) = new_cache();
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+
+    let probe_calls_for_factory = Arc::clone(&probe_calls);
+    let abandoned = tokio::time::timeout(
+        Duration::from_millis(20),
+        cached_db_health_connected(&cache, &refresh_lock, TTL, PROBE_TIMEOUT, move || {
+            ok_probe(probe_calls_for_factory, Duration::from_millis(200))
+        }),
+    )
+    .await;
+    assert!(
+        abandoned.is_err(),
+        "the caller gives up before the probe ends"
+    );
+
+    wait_for_refresh(&refresh_lock).await;
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let factory_calls_for_factory = Arc::clone(&factory_calls);
+    assert!(
+        cached_db_health_connected(&cache, &refresh_lock, TTL, PROBE_TIMEOUT, move || {
+            factory_calls_for_factory.fetch_add(1, Ordering::SeqCst);
+            ok_probe(Arc::new(AtomicUsize::new(0)), Duration::ZERO)
+        })
+        .await,
+        "the refresh started by the dropped caller stored its result"
+    );
+    assert_eq!(
+        factory_calls.load(Ordering::SeqCst),
+        0,
+        "the stored result is fresh, so no second probe runs"
+    );
 }
