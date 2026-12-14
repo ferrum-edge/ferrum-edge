@@ -237,7 +237,7 @@ With a wildcard admin bind, `ferrum-edge health` connects to loopback: `127.0.0.
 -e FERRUM_ADMIN_ALLOWED_CIDRS=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32
 ```
 
-For a wildcard bind the gateway logs a startup warning when the allowlist does not admit the loopback address the health command uses. The built-in health check is a separate `ferrum-edge health` process: it reads the container environment and `FERRUM_CONF_PATH` (or the default `ferrum.conf` locations), not a settings file passed to `run -s`. If you configure the admin bind or allowlist in a settings file, point `FERRUM_CONF_PATH` at it instead of using `-s`, so the probe and the gateway agree. The release image sets `FERRUM_ADMIN_HTTP_PORT` and `FERRUM_ADMIN_HTTPS_PORT` in its environment, which take precedence over file values for both, so change admin ports with container environment variables.
+For a wildcard bind the gateway logs a startup warning when the allowlist does not admit the loopback address the health command uses. The built-in health check is a separate `ferrum-edge health` process: it reads the container environment and `FERRUM_CONF_PATH` (or the default `ferrum.conf` locations), not a settings file passed to `run -s`. If you configure the admin bind or allowlist in a settings file, point `FERRUM_CONF_PATH` at it instead of using `-s`, so the probe and the gateway agree. The images do not preset the admin ports, so a port set in the `FERRUM_CONF_PATH` file is seen by both the probe and the gateway. Container environment variables still take precedence over file values for both.
 
 When the plaintext admin listener is disabled (`FERRUM_ADMIN_HTTP_PORT=0`), the health command automatically detects this and connects via TLS instead. For self-signed certificates, add `--tls-no-verify`:
 
@@ -444,6 +444,30 @@ FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret
 > `docker build -f Dockerfile .` therefore reproduces the published default.
 > Override with `-e FERRUM_LOG_LEVEL=<level>` for quieter (`error`) or more
 > verbose (`info`/`debug`/`trace`) logging.
+
+### Variables the image presets
+
+Every published image family presets two Ferrum settings in its environment:
+`FERRUM_MODE=database` and `FERRUM_LOG_LEVEL=warn`. (The `-ebpf` images also set
+`FERRUM_NODE_AGENT_BPF_ELF_PATH`.) Listener ports are not preset. They take the
+binary defaults (`8000`, `8443`, `9000`, `9443`), so a port in `ferrum.conf`, a
+`FERRUM_<PORT>_FILE` source and the node-agent rule for an inherited
+`FERRUM_ADMIN_HTTPS_PORT` behave as documented.
+
+A preset is a process-environment variable. It conflicts with a suffixed
+source for the same key, and it outranks the same key in `ferrum.conf`:
+
+| What you want | What happens with the preset | Do this instead |
+|---|---|---|
+| `FERRUM_MODE_FILE` / `FERRUM_LOG_LEVEL_FILE` (or `_VAULT` / `_AWS` / `_AZURE` / `_GCP`) | `Multiple secret sources configured for FERRUM_<KEY>` | Also pass `-e FERRUM_<KEY>=` (empty), which the resolver treats as unset |
+| `FERRUM_MODE` or `FERRUM_LOG_LEVEL` in a mounted `ferrum.conf` | Ignored: the environment outranks the settings file | Pass `-e FERRUM_MODE=<mode>` (or `run --mode <mode>`) and `-e FERRUM_LOG_LEVEL=<level>` |
+| [File-mode inference](cli.md#mode-inference) from a spec path alone | Never happens: the container stays in `database` mode | Pass `-e FERRUM_MODE=file` or `run --mode file` |
+
+An empty `-e FERRUM_MODE=` only clears the conflict with a suffixed source. It
+does not let `ferrum.conf` or inference supply the mode: the variable is still
+set, so startup reports `FERRUM_MODE is not set`. The same applies to
+`ferrum-edge validate` inside the image, for example the
+[deployment check](hardening.md#verifying-a-deployment).
 
 ### Setting Variables in Docker
 

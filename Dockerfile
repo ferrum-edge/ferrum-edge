@@ -174,16 +174,15 @@ COPY --from=builder --chown=65532:65532 /build/ferrum-edge /app/ferrum-edge
 COPY --from=builder --chown=65532:65532 /build/ferrum-cni /app/ferrum-cni
 COPY --from=builder --chown=65532:65532 /data/ /data/
 
-# Set environment variables. `FERRUM_LOG_LEVEL` defaults to `warn` so the startup
-# operability warnings stay visible; every published runtime stage must agree with
-# `Dockerfile.release` and `docs/configuration.md`. See `docs/docker.md`.
+# `FERRUM_LOG_LEVEL` defaults to `warn` so the startup operability warnings stay
+# visible; every published runtime stage must agree with `Dockerfile.release`
+# and `docs/configuration.md`. Listener ports are NOT preset: they equal the
+# binary defaults (8000/8443/9000/9443), and a preset would break
+# `FERRUM_<PORT>_FILE`, `ferrum.conf` ports and the node-agent "inherited 9443"
+# rule (#7676). See docs/docker.md, "Variables the image presets".
 ENV PATH="/app:${PATH}" \
     FERRUM_MODE=database \
-    FERRUM_LOG_LEVEL=warn \
-    FERRUM_PROXY_HTTP_PORT=8000 \
-    FERRUM_PROXY_HTTPS_PORT=8443 \
-    FERRUM_ADMIN_HTTP_PORT=9000 \
-    FERRUM_ADMIN_HTTPS_PORT=9443
+    FERRUM_LOG_LEVEL=warn
 
 # Expose ports
 EXPOSE 8000 8443 9000 9443 50051
@@ -279,14 +278,13 @@ COPY --from=ebpf-builder \
 
 # `FERRUM_LOG_LEVEL` defaults to `warn` so the startup operability warnings stay
 # visible; every published runtime stage must agree with `Dockerfile.release`
-# and `docs/configuration.md`. See `docs/docker.md`.
+# and `docs/configuration.md`. Listener ports are NOT preset: they equal the
+# binary defaults (8000/8443/9000/9443), and a preset would break
+# `FERRUM_<PORT>_FILE`, `ferrum.conf` ports and the node-agent "inherited 9443"
+# rule (#7676). See docs/docker.md, "Variables the image presets".
 ENV PATH="/app:${PATH}" \
     FERRUM_MODE=database \
     FERRUM_LOG_LEVEL=warn \
-    FERRUM_PROXY_HTTP_PORT=8000 \
-    FERRUM_PROXY_HTTPS_PORT=8443 \
-    FERRUM_ADMIN_HTTP_PORT=9000 \
-    FERRUM_ADMIN_HTTPS_PORT=9443 \
     FERRUM_NODE_AGENT_BPF_ELF_PATH=/app/bpf/ferrum-ebpf
 
 EXPOSE 8000 8443 9000 9443 50051
