@@ -24,7 +24,7 @@
 
 /// Admission bounds shared by federation and streaming provider routing.
 pub const MAX_MODEL_PATTERNS_PER_PROVIDER: usize = 128;
-const MAX_MODEL_PATTERN_BYTES: usize = 256;
+pub const MAX_MODEL_PATTERN_BYTES: usize = 256;
 
 /// Restricted operator-configured model glob; only `*` is a wildcard.
 pub fn is_valid_model_pattern(pattern: &str) -> bool {

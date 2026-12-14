@@ -12090,3 +12090,114 @@ fn weighted_selection_gives_no_share_to_a_multimodal_reject_provider() {
         ["rejects", "accepts"]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #7664: diagnostics name the rule that failed
+// ---------------------------------------------------------------------------
+
+#[test]
+fn model_pattern_and_mapping_diagnostics_name_the_failed_rule() {
+    let new_with = |extra: Value| {
+        ai_federation::AiFederation::new(
+            &json!({"providers": [openai_provider(extra)]}),
+            create_test_http_client(),
+        )
+    };
+
+    for patterns in [json!(["gpt-?"]), json!(["gpt-*", "gpt..4"])] {
+        let index = patterns.as_array().unwrap().len() - 1;
+        let err = new_with(json!({"model_patterns": patterns}))
+            .err()
+            .expect("an invalid glob must be refused");
+        assert!(
+            err.contains(&format!(
+                "`model_patterns[{index}]` is not a valid model glob"
+            )),
+            "unexpected diagnostic: {err}"
+        );
+        assert!(!err.contains("at most"), "count rule blamed: {err}");
+        assert!(!err.contains("gpt"), "value echoed: {err}");
+    }
+
+    let too_many: Vec<String> = (0..129).map(|i| format!("m{i}-*")).collect();
+    let err = new_with(json!({"model_patterns": too_many}))
+        .err()
+        .expect("129 globs must be refused");
+    assert!(
+        err.contains("`model_patterns` must contain at most 128 model globs"),
+        "unexpected diagnostic: {err}"
+    );
+
+    let err = new_with(json!({"model_mapping": {"bad model!": "gpt-4o"}}))
+        .err()
+        .expect("an invalid mapping key must be refused");
+    assert!(
+        err.contains("`model_mapping` has a key that is not a valid client model identifier"),
+        "unexpected diagnostic: {err}"
+    );
+    assert!(!err.contains("at most"), "count rule blamed: {err}");
+}
+
+#[test]
+fn tool_call_id_diagnostics_distinguish_missing_from_invalid_length() {
+    let request = |call_id: Option<Value>, tool_call_id: Value| {
+        let mut call = json!({
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": "{}"}
+        });
+        if let Some(id) = call_id {
+            call["id"] = id;
+        }
+        json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": null, "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": tool_call_id, "content": "sunny"}
+            ]
+        })
+    };
+    let long_id = format!("call_{}", "x".repeat(200));
+
+    // Present but over 128 bytes (and empty): a length error, not "missing".
+    for id in [json!(long_id), json!("")] {
+        let err = test_helpers::validate_openai_request_test(&request(Some(id), json!("call_1")))
+            .unwrap_err();
+        assert!(
+            err.contains("messages[1].tool_calls[0] id must be 1-128 bytes"),
+            "unexpected diagnostic: {err}"
+        );
+        assert!(!err.contains("missing id"), "reported as missing: {err}");
+    }
+
+    // Absent or non-string: still "missing id".
+    for id in [None, Some(json!(7))] {
+        let err =
+            test_helpers::validate_openai_request_test(&request(id, json!("call_1"))).unwrap_err();
+        assert!(
+            err.contains("messages[1].tool_calls[0] missing id"),
+            "unexpected diagnostic: {err}"
+        );
+    }
+
+    // The same split on the tool message's `tool_call_id`.
+    let err =
+        test_helpers::validate_openai_request_test(&request(Some(json!("call_1")), json!(long_id)))
+            .unwrap_err();
+    assert!(
+        err.contains("messages[2] tool_call_id must be 1-128 bytes"),
+        "unexpected diagnostic: {err}"
+    );
+    assert!(!err.contains(&long_id), "value echoed: {err}");
+    let err =
+        test_helpers::validate_openai_request_test(&request(Some(json!("call_1")), json!(null)))
+            .unwrap_err();
+    assert!(
+        err.contains("messages[2] tool message missing tool_call_id"),
+        "unexpected diagnostic: {err}"
+    );
+
+    // A valid id still passes.
+    test_helpers::validate_openai_request_test(&request(Some(json!("call_1")), json!("call_1")))
+        .unwrap();
+}
