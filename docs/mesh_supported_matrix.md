@@ -245,17 +245,6 @@ section is canonical for the detail.
   translate-time warning; only top-level `trafficPolicy.portLevelSettings` is
   honored. Express per-port policy at top level or via subset `connectionPool`
   fields.
-- **DR `outlierDetection.consecutiveGatewayErrors` /
-  `consecutiveLocalOriginFailures` / `minHealthPercent` /
-  `splitExternalLocalOriginErrors: true`** — **Deferred** with a
-  translate-time warning (issue #4292): passive health keeps one failure bucket
-  and bounds ejection with `maxEjectionPercent` alone. `consecutive5xxErrors`
-  IS applied with Istio's consecutive-streak semantics. Omitting both
-  `consecutive5xxErrors` and `consecutiveErrors` inherits Istio's default of 5,
-  and omitting `maxEjectionPercent` inherits Istio's 10%, only when no
-  lower-precedence outlier tier supplied that value; explicit `0` disables the
-  consecutive-5xx detector. See the
-  [DestinationRule support matrix](mesh.md#meshdestinationrule).
 - **`RequestAuthentication` / `Telemetry` `targetRef` / `targetRefs`** —
   **Rejected** (`FerrumAccepted=False` / `Invalid`, issue #4305): admitting
   either would read as "no selector" and widen the resource to namespace scope,

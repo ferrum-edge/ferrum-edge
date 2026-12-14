@@ -41,6 +41,7 @@ fn fixed_notification() -> Notification {
         source: None,
         subject_id: None,
         namespace: None,
+        dedup_key: None,
         fired_at: ferrum_edge::time_compat::UtcTimestamp::now(),
         fields: vec![NotificationField::new("k", "v")],
     }
@@ -265,7 +266,15 @@ fn http_status_classification_is_bounded_and_stable() {
 #[test]
 fn prometheus_contract_emits_fixed_channel_type_series() {
     let text = ferrum_edge::notifications::render_delivery_prometheus();
-    for kind in ["slack", "teams", "discord", "webhook", "email"] {
+    for kind in [
+        "slack",
+        "teams",
+        "discord",
+        "webhook",
+        "email",
+        "pagerduty",
+        "opsgenie",
+    ] {
         assert!(
             text.contains(&format!(
                 "ferrum_notification_delivery_attempted_total{{channel_type=\"{kind}\"}}"
@@ -296,7 +305,15 @@ fn prometheus_contract_emits_fixed_channel_type_series() {
     // The reason taxonomy is fixed and fully materialized from the first
     // scrape, and the two families are disjoint: a pre-body rejection reason
     // must never appear on the abandoned family and vice versa.
-    for kind in ["slack", "teams", "discord", "webhook", "email"] {
+    for kind in [
+        "slack",
+        "teams",
+        "discord",
+        "webhook",
+        "email",
+        "pagerduty",
+        "opsgenie",
+    ] {
         for reason in REJECT_REASONS {
             let reason = reason.as_str();
             assert!(
@@ -331,16 +348,16 @@ fn prometheus_contract_emits_fixed_channel_type_series() {
     // Backpressure keeps its own dedicated family and is never double counted
     // into the rejection taxonomy.
     assert!(!text.contains("reason=\"backpressure\""));
-    // Exactly the fixed cardinality: 5 channel types x each reason set.
+    // Exactly the fixed cardinality: 7 channel types x each reason set.
     assert_eq!(
         text.matches("ferrum_notification_delivery_rejected_total{")
             .count(),
-        5 * REJECT_REASONS.len()
+        7 * REJECT_REASONS.len()
     );
     assert_eq!(
         text.matches("ferrum_notification_delivery_abandoned_total{")
             .count(),
-        5 * ABANDON_REASONS.len()
+        7 * ABANDON_REASONS.len()
     );
 }
 

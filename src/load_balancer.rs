@@ -853,38 +853,63 @@ pub struct HealthContext<'a> {
     /// includes allowing zero ejections for small pools. `None` = no cap
     /// (default behavior).
     pub max_ejection_percent: Option<u8>,
+    /// Minimum percentage of targets (0-100) that must remain healthy for
+    /// passive outlier detection to remain active (Envoy / Istio
+    /// `outlierDetection.minHealthPercent`). When applying passive ejections
+    /// (after any `max_ejection_percent` cap) would leave the pool's healthy
+    /// percentage strictly below this floor, passive outlier detection is
+    /// disabled for this selection and all passive-only ejections are
+    /// re-admitted. `None` or `Some(0)` disables the floor (default).
+    pub min_health_percent: Option<u8>,
 }
 
-/// How many of `ejected_in_scope` passive-only ejections the max-ejection cap
-/// forces back into rotation for a candidate pool of `total_targets`.
+/// How many of `ejected_in_scope` passive-only ejections the `max_ejection_percent`
+/// cap forces back into rotation for a candidate pool of `total_targets`.
 ///
 /// Callers re-admit that many ejections in ascending `(ejected_at_tick_ms,
 /// index)` order — earliest first, matching outlier-detection recovery
 /// intuition (targets that have waited longest get the first chance), with
 /// the index tie-break making the readmitted set deterministic.
-fn passive_readmit_count(
+fn passive_readmit_count_by_max(
     ejected_in_scope: usize,
     total_targets: usize,
     max_ejection_percent: Option<u8>,
 ) -> usize {
-    let Some(max_pct) = max_ejection_percent else {
-        return 0;
-    };
     if ejected_in_scope == 0 || total_targets == 0 {
         return 0;
     }
+    match max_ejection_percent {
+        None => 0,
+        Some(max_pct) => {
+            // Envoy admits a prospective ejection when
+            // `(currently_ejected + 1) * 100 / host_count <= max_ejection_percent`.
+            // The largest retained count satisfying that integer gate is
+            // `floor((n * (pct + 1) - 1) / 100)`; unlike `floor(n * pct / 100)`,
+            // this also preserves boundary cases such as one of three hosts at 33%.
+            let max_ejected = ((total_targets as u64)
+                .saturating_mul(u64::from(max_pct).saturating_add(1))
+                .saturating_sub(1)
+                / 100) as usize;
+            let max_ejected = max_ejected.min(total_targets);
+            ejected_in_scope.saturating_sub(max_ejected)
+        }
+    }
+}
 
-    // Envoy admits a prospective ejection when
-    // `(currently_ejected + 1) * 100 / host_count <= max_ejection_percent`.
-    // The largest retained count satisfying that integer gate is
-    // `floor((n * (pct + 1) - 1) / 100)`; unlike `floor(n * pct / 100)`, this
-    // also preserves boundary cases such as one of three hosts at 33%.
-    let max_ejected = ((total_targets as u64)
-        .saturating_mul(u64::from(max_pct).saturating_add(1))
-        .saturating_sub(1)
-        / 100) as usize;
-    let max_ejected = max_ejected.min(total_targets);
-    ejected_in_scope.saturating_sub(max_ejected)
+/// Envoy outlier-detection panic floor:
+/// `floor(healthy * 100 / total) < min_health_percent`, which is exact
+/// integer-equivalent to `healthy * 100 < total * min_health_percent`.
+/// Returns `false` when `min_health_percent` is `None`, `Some(0)`, or
+/// `total == 0`.
+#[inline]
+fn below_min_health_floor(healthy: usize, total: usize, min_health_percent: Option<u8>) -> bool {
+    let Some(min_pct) = min_health_percent.filter(|&p| p > 0) else {
+        return false;
+    };
+    if total == 0 {
+        return false;
+    }
+    (healthy as u64).saturating_mul(100) < (total as u64).saturating_mul(u64::from(min_pct))
 }
 
 /// Sentinel generation that never matches a live [`ActiveUnhealthyTargets`]
@@ -2105,11 +2130,64 @@ impl LoadBalancerCache {
         namespace: &str,
         upstream_id: &str,
     ) -> Option<u8> {
+        Self::passive_ejection_bounds_from(snapshot, namespace, upstream_id).0
+    }
+
+    #[inline]
+    pub fn passive_ejection_bounds_from(
+        snapshot: &LoadBalancerCacheInner,
+        namespace: &str,
+        upstream_id: &str,
+    ) -> (Option<u8>, Option<u8>) {
         snapshot
             .upstream(namespace, upstream_id)
             .and_then(|u| u.health_checks.as_ref())
             .and_then(|hc| hc.passive.as_ref())
-            .and_then(|p| p.max_ejection_percent)
+            .map(|p| (p.max_ejection_percent, p.min_health_percent))
+            .unwrap_or((None, None))
+    }
+
+    /// Resolve both passive-health pool bounds (`(max_ejection_percent,
+    /// min_health_percent)`) for a dispatch using the SAME wholesale tier
+    /// precedence as `backend_dispatch::passive_health_for_target`:
+    ///
+    /// per-port override (`portLevelSettings[].outlierDetection`) > per-subset
+    /// (`subsets[].trafficPolicy.outlierDetection`) > upstream-level.
+    #[inline]
+    pub fn passive_ejection_bounds_resolved_from(
+        snapshot: &LoadBalancerCacheInner,
+        namespace: &str,
+        upstream_id: &str,
+        proxy: &Proxy,
+        port: Option<u16>,
+    ) -> (Option<u8>, Option<u8>) {
+        if let Some(port) = port
+            && Self::has_port_override_state_from(snapshot, namespace, upstream_id, port)
+            && let Some(port_passive) = proxy
+                .dispatch_port_overrides
+                .as_ref()
+                .and_then(|overrides| overrides.get(&port))
+                .and_then(|override_config| override_config.passive_health_check.as_ref())
+        {
+            return (
+                port_passive.max_ejection_percent,
+                port_passive.min_health_percent,
+            );
+        }
+
+        if let Some(subset) = proxy.upstream_subset.as_deref()
+            && let Some(subset_passive) = snapshot
+                .upstream(namespace, upstream_id)
+                .and_then(|u| u.resolved_subset_tls.get(subset))
+                .and_then(|resolved| resolved.passive_health_check.as_ref())
+        {
+            return (
+                subset_passive.max_ejection_percent,
+                subset_passive.min_health_percent,
+            );
+        }
+
+        Self::passive_ejection_bounds_from(snapshot, namespace, upstream_id)
     }
 
     /// Resolve the passive-health `maxEjectionPercent` cap for a dispatch using
@@ -2160,34 +2238,7 @@ impl LoadBalancerCache {
         proxy: &Proxy,
         port: Option<u16>,
     ) -> Option<u8> {
-        // Per-port tier: a live override lane whose `passive_health_check` is
-        // present wins wholesale (its cap may be `None`).
-        if let Some(port) = port
-            && Self::has_port_override_state_from(snapshot, namespace, upstream_id, port)
-            && let Some(port_passive) = proxy
-                .dispatch_port_overrides
-                .as_ref()
-                .and_then(|overrides| overrides.get(&port))
-                .and_then(|override_config| override_config.passive_health_check.as_ref())
-        {
-            return port_passive.max_ejection_percent;
-        }
-
-        // Per-subset tier: a subset-bound proxy whose subset resolved an
-        // `outlierDetection` overlay wins wholesale over the upstream level
-        // (mirrors how `passive_health_for_target` reaches the subset overlay
-        // via `resolved_subset_tls`).
-        if let Some(subset) = proxy.upstream_subset.as_deref()
-            && let Some(subset_passive) = snapshot
-                .upstream(namespace, upstream_id)
-                .and_then(|u| u.resolved_subset_tls.get(subset))
-                .and_then(|resolved| resolved.passive_health_check.as_ref())
-        {
-            return subset_passive.max_ejection_percent;
-        }
-
-        // Upstream tier.
-        Self::max_ejection_percent_from(snapshot, namespace, upstream_id)
+        Self::passive_ejection_bounds_resolved_from(snapshot, namespace, upstream_id, proxy, port).0
     }
 
     /// Snapshot of active connection counts per upstream for metrics. Only
@@ -4478,6 +4529,489 @@ impl LoadBalancer {
     /// max-ejection cap (sized to `candidate_count`) requires. Callers apply
     /// the SRV tier filter to the result. Allocation-free.
     ///
+    /// Check whether a healthy failover tier (SRV priority or locality /
+    /// `failoverPriority` / cross-cluster failover) already meets
+    /// `min_health_percent` within `non_panic`, so panic-floor readmission
+    /// must NOT restore dead primary-tier targets and defeat healthy failover.
+    fn non_panic_satisfies_min_health_bitset(
+        &self,
+        non_panic: HealthBitset,
+        scope: HealthBitset,
+        locality_lb: Option<&LocalityLbState>,
+        failover_enabled: bool,
+        min_pct: u8,
+    ) -> bool {
+        if non_panic.is_empty() {
+            return false;
+        }
+
+        // Step 1: SRV priority tiering (runs before locality selection).
+        let (tier_healthy, tier_scope) = if !self.srv_priorities.is_empty() {
+            let srv_healthy = self.filter_srv_priority_bitset(non_panic);
+            let mut winning_prio = SRV_PRIORITY_NONE;
+            for idx in 0..self.targets.len() {
+                if srv_healthy.contains(idx) {
+                    let prio = self
+                        .srv_priorities
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(SRV_PRIORITY_NONE);
+                    if prio < winning_prio {
+                        winning_prio = prio;
+                    }
+                }
+            }
+            let mut srv_scope = HealthBitset::empty();
+            for idx in 0..self.targets.len() {
+                if scope.contains(idx) {
+                    let prio = self
+                        .srv_priorities
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(SRV_PRIORITY_NONE);
+                    if prio == winning_prio || prio == SRV_PRIORITY_NONE {
+                        srv_scope.set(idx);
+                    }
+                }
+            }
+            if !below_min_health_floor(srv_healthy.count(), srv_scope.count(), Some(min_pct)) {
+                return true;
+            }
+            (srv_healthy, srv_scope)
+        } else {
+            (non_panic, scope)
+        };
+
+        // Step 2: Locality / failoverPriority / cross-cluster failover tiers.
+        if let Some((loc_healthy, loc_total)) = self.locality_winning_tier_counts_bitset(
+            tier_healthy,
+            tier_scope,
+            locality_lb,
+            failover_enabled,
+        ) && loc_healthy > 0
+            && !below_min_health_floor(loc_healthy, loc_total, Some(min_pct))
+        {
+            return true;
+        }
+
+        false
+    }
+
+    /// Return `(healthy_count, total_scope_count)` for the winning non-degraded
+    /// locality / failover tier in `preferred_locality_bitset`, or `None` when
+    /// locality tiering is inactive/flat or in strict degraded fallback.
+    fn locality_winning_tier_counts_bitset(
+        &self,
+        mut healthy: HealthBitset,
+        mut scope: HealthBitset,
+        locality_lb: Option<&LocalityLbState>,
+        failover_enabled: bool,
+    ) -> Option<(usize, usize)> {
+        if self.cross_cluster_failover_present {
+            let mut healthy_local = HealthBitset::empty();
+            let mut scope_local = HealthBitset::empty();
+            let mut scope_remote = HealthBitset::empty();
+            for idx in 0..self.targets.len() {
+                let is_local = self.local_locality_mask.get(idx).copied().unwrap_or(true);
+                if scope.contains(idx) {
+                    if is_local {
+                        scope_local.set(idx);
+                    } else {
+                        scope_remote.set(idx);
+                    }
+                }
+                if healthy.contains(idx) && is_local {
+                    healthy_local.set(idx);
+                }
+            }
+            if !healthy_local.is_empty() {
+                healthy = healthy_local;
+                scope = scope_local;
+            } else if !scope_remote.is_empty() {
+                // Local tier exhausted; failing over to remote cross-cluster
+                // gateway tier — evaluate availability against remote targets.
+                scope = scope_remote;
+            }
+        }
+
+        if locality_lb.is_some_and(|state| !state.enabled) {
+            return if self.cross_cluster_failover_present {
+                Some((healthy.count(), scope.count()))
+            } else {
+                None
+            };
+        }
+
+        if let Some(weights) = locality_lb.and_then(|state| state.distribute_weights.as_ref()) {
+            let mut h_cnt = 0usize;
+            let mut s_cnt = 0usize;
+            for idx in 0..self.targets.len() {
+                if weights.get(idx).copied().unwrap_or(0) > 0 {
+                    if scope.contains(idx) {
+                        s_cnt += 1;
+                    }
+                    if healthy.contains(idx) {
+                        h_cnt += 1;
+                    }
+                }
+            }
+            if h_cnt > 0 {
+                return Some((h_cnt, s_cnt));
+            }
+        }
+
+        if failover_enabled
+            && let Some(ranks) =
+                locality_lb.and_then(|state| state.failover_priority_ranks.as_ref())
+        {
+            let mut best_rank = usize::MAX;
+            for idx in 0..self.targets.len() {
+                if healthy.contains(idx) {
+                    let rank = ranks.get(idx).copied().unwrap_or(usize::MAX);
+                    if rank < best_rank {
+                        best_rank = rank;
+                    }
+                }
+            }
+            if best_rank != usize::MAX {
+                let mut h_cnt = 0usize;
+                let mut s_cnt = 0usize;
+                for idx in 0..self.targets.len() {
+                    if ranks.get(idx).copied().unwrap_or(usize::MAX) == best_rank {
+                        if scope.contains(idx) {
+                            s_cnt += 1;
+                        }
+                        if healthy.contains(idx) {
+                            h_cnt += 1;
+                        }
+                    }
+                }
+                return Some((h_cnt, s_cnt));
+            }
+            return Some((healthy.count(), scope.count()));
+        }
+
+        if self.target_locality_ranks.is_empty() {
+            if self.locality_lb_strict {
+                let mut h_local = 0usize;
+                let mut s_local = 0usize;
+                for idx in 0..self.targets.len() {
+                    if self.local_locality_mask.get(idx).copied().unwrap_or(true) {
+                        if scope.contains(idx) {
+                            s_local += 1;
+                        }
+                        if healthy.contains(idx) {
+                            h_local += 1;
+                        }
+                    }
+                }
+                return (h_local > 0).then_some((h_local, s_local));
+            }
+            return if self.cross_cluster_failover_present {
+                Some((healthy.count(), scope.count()))
+            } else {
+                None
+            };
+        }
+
+        let mut best_rank = 3u8;
+        for idx in 0..self.targets.len() {
+            if healthy.contains(idx) {
+                let rank = self.locality_rank(idx);
+                if rank < best_rank {
+                    best_rank = rank;
+                }
+            }
+        }
+        if best_rank < 3 {
+            let mut h_cnt = 0usize;
+            let mut s_cnt = 0usize;
+            for idx in 0..self.targets.len() {
+                if self.locality_rank(idx) == best_rank {
+                    if scope.contains(idx) {
+                        s_cnt += 1;
+                    }
+                    if healthy.contains(idx) {
+                        h_cnt += 1;
+                    }
+                }
+            }
+            return Some((h_cnt, s_cnt));
+        }
+
+        if let Some(matches) = locality_lb.and_then(|state| state.failover_target_matches.as_ref())
+        {
+            let mut h_cnt = 0usize;
+            let mut s_cnt = 0usize;
+            for idx in 0..self.targets.len() {
+                if matches.get(idx).copied().unwrap_or(false) {
+                    if scope.contains(idx) {
+                        s_cnt += 1;
+                    }
+                    if healthy.contains(idx) {
+                        h_cnt += 1;
+                    }
+                }
+            }
+            if h_cnt > 0 {
+                return Some((h_cnt, s_cnt));
+            }
+        }
+
+        // Residual targets outside region/failover tiers.
+        let mut h_cnt = 0usize;
+        let mut s_cnt = 0usize;
+        for idx in 0..self.targets.len() {
+            let is_failover_match = locality_lb
+                .and_then(|state| state.failover_target_matches.as_ref())
+                .is_some_and(|matches| matches.get(idx).copied().unwrap_or(false));
+            if self.locality_rank(idx) >= 3 && !is_failover_match {
+                if scope.contains(idx) {
+                    s_cnt += 1;
+                }
+                if healthy.contains(idx) {
+                    h_cnt += 1;
+                }
+            }
+        }
+        (h_cnt > 0).then_some((h_cnt, s_cnt))
+    }
+
+    /// Vec-path counterpart of [`Self::non_panic_satisfies_min_health_bitset`].
+    fn non_panic_satisfies_min_health_vec(
+        &self,
+        non_panic: &[(usize, &Arc<UpstreamTarget>)],
+        scope_indices: Option<&[usize]>,
+        locality_lb: Option<&LocalityLbState>,
+        failover_enabled: bool,
+        min_pct: u8,
+    ) -> bool {
+        if non_panic.is_empty() {
+            return false;
+        }
+
+        let in_scope_iter = || -> Box<dyn Iterator<Item = usize> + '_> {
+            match scope_indices {
+                Some(indices) => Box::new(indices.iter().copied()),
+                None => Box::new(0..self.targets.len()),
+            }
+        };
+
+        // Step 1: SRV priority tiering.
+        let (tier_healthy_indices, tier_scope_indices): (Vec<usize>, Option<Vec<usize>>) =
+            if !self.srv_priorities.is_empty() {
+                let mut srv_healthy = non_panic.to_vec();
+                self.filter_srv_priority_vec(&mut srv_healthy);
+                let mut winning_prio = SRV_PRIORITY_NONE;
+                for &(idx, _) in &srv_healthy {
+                    let prio = self
+                        .srv_priorities
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(SRV_PRIORITY_NONE);
+                    if prio < winning_prio {
+                        winning_prio = prio;
+                    }
+                }
+                let srv_scope: Vec<usize> = in_scope_iter()
+                    .filter(|&idx| {
+                        let prio = self
+                            .srv_priorities
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(SRV_PRIORITY_NONE);
+                        prio == winning_prio || prio == SRV_PRIORITY_NONE
+                    })
+                    .collect();
+                if !below_min_health_floor(srv_healthy.len(), srv_scope.len(), Some(min_pct)) {
+                    return true;
+                }
+                (
+                    srv_healthy.into_iter().map(|(i, _)| i).collect(),
+                    Some(srv_scope),
+                )
+            } else {
+                (non_panic.iter().map(|&(i, _)| i).collect(), None)
+            };
+
+        let effective_scope = tier_scope_indices.as_deref().or(scope_indices);
+
+        // Step 2: Locality / failoverPriority / cross-cluster failover tiers.
+        if let Some((loc_healthy, loc_total)) = self.locality_winning_tier_counts_vec(
+            &tier_healthy_indices,
+            effective_scope,
+            locality_lb,
+            failover_enabled,
+        ) && loc_healthy > 0
+            && !below_min_health_floor(loc_healthy, loc_total, Some(min_pct))
+        {
+            return true;
+        }
+
+        false
+    }
+
+    /// Vec-path counterpart of [`Self::locality_winning_tier_counts_bitset`].
+    fn locality_winning_tier_counts_vec(
+        &self,
+        healthy_in: &[usize],
+        scope_in: Option<&[usize]>,
+        locality_lb: Option<&LocalityLbState>,
+        failover_enabled: bool,
+    ) -> Option<(usize, usize)> {
+        let mut owned_healthy: Option<Vec<usize>> = None;
+        let mut owned_scope: Option<Vec<usize>> = None;
+
+        if self.cross_cluster_failover_present {
+            let healthy_local: Vec<usize> = healthy_in
+                .iter()
+                .copied()
+                .filter(|&idx| self.local_locality_mask.get(idx).copied().unwrap_or(true))
+                .collect();
+            let scope_iter = |keep_local: bool| -> Vec<usize> {
+                match scope_in {
+                    Some(indices) => indices
+                        .iter()
+                        .copied()
+                        .filter(|&idx| {
+                            self.local_locality_mask.get(idx).copied().unwrap_or(true) == keep_local
+                        })
+                        .collect(),
+                    None => (0..self.targets.len())
+                        .filter(|&idx| {
+                            self.local_locality_mask.get(idx).copied().unwrap_or(true) == keep_local
+                        })
+                        .collect(),
+                }
+            };
+            if !healthy_local.is_empty() {
+                owned_healthy = Some(healthy_local);
+                owned_scope = Some(scope_iter(true));
+            } else {
+                let remote = scope_iter(false);
+                if !remote.is_empty() {
+                    owned_scope = Some(remote);
+                }
+            }
+        }
+
+        let healthy = owned_healthy.as_deref().unwrap_or(healthy_in);
+        let scope = owned_scope.as_deref().or(scope_in);
+        let scope_len = || scope.map_or(self.targets.len(), <[usize]>::len);
+        let count_scope = |pred: &dyn Fn(usize) -> bool| -> usize {
+            match scope {
+                Some(indices) => indices.iter().copied().filter(|&idx| pred(idx)).count(),
+                None => (0..self.targets.len()).filter(|&idx| pred(idx)).count(),
+            }
+        };
+
+        if locality_lb.is_some_and(|state| !state.enabled) {
+            return if self.cross_cluster_failover_present {
+                Some((healthy.len(), scope_len()))
+            } else {
+                None
+            };
+        }
+
+        if let Some(weights) = locality_lb.and_then(|state| state.distribute_weights.as_ref()) {
+            let h_cnt = healthy
+                .iter()
+                .copied()
+                .filter(|&idx| weights.get(idx).copied().unwrap_or(0) > 0)
+                .count();
+            if h_cnt > 0 {
+                let s_cnt = count_scope(&|idx| weights.get(idx).copied().unwrap_or(0) > 0);
+                return Some((h_cnt, s_cnt));
+            }
+        }
+
+        if failover_enabled
+            && let Some(ranks) =
+                locality_lb.and_then(|state| state.failover_priority_ranks.as_ref())
+        {
+            let best_rank = healthy
+                .iter()
+                .copied()
+                .map(|idx| ranks.get(idx).copied().unwrap_or(usize::MAX))
+                .min()
+                .unwrap_or(usize::MAX);
+            if best_rank != usize::MAX {
+                let h_cnt = healthy
+                    .iter()
+                    .copied()
+                    .filter(|&idx| ranks.get(idx).copied().unwrap_or(usize::MAX) == best_rank)
+                    .count();
+                let s_cnt =
+                    count_scope(&|idx| ranks.get(idx).copied().unwrap_or(usize::MAX) == best_rank);
+                return Some((h_cnt, s_cnt));
+            }
+            return Some((healthy.len(), scope_len()));
+        }
+
+        if self.target_locality_ranks.is_empty() {
+            if self.locality_lb_strict {
+                let h_local = healthy
+                    .iter()
+                    .copied()
+                    .filter(|&idx| self.local_locality_mask.get(idx).copied().unwrap_or(true))
+                    .count();
+                if h_local == 0 {
+                    return None;
+                }
+                let s_local =
+                    count_scope(&|idx| self.local_locality_mask.get(idx).copied().unwrap_or(true));
+                return Some((h_local, s_local));
+            }
+            return if self.cross_cluster_failover_present {
+                Some((healthy.len(), scope_len()))
+            } else {
+                None
+            };
+        }
+
+        let best_rank = healthy
+            .iter()
+            .copied()
+            .map(|idx| self.locality_rank(idx))
+            .min()
+            .unwrap_or(3);
+        if best_rank < 3 {
+            let h_cnt = healthy
+                .iter()
+                .copied()
+                .filter(|&idx| self.locality_rank(idx) == best_rank)
+                .count();
+            let s_cnt = count_scope(&|idx| self.locality_rank(idx) == best_rank);
+            return Some((h_cnt, s_cnt));
+        }
+
+        if let Some(matches) = locality_lb.and_then(|state| state.failover_target_matches.as_ref())
+        {
+            let h_cnt = healthy
+                .iter()
+                .copied()
+                .filter(|&idx| matches.get(idx).copied().unwrap_or(false))
+                .count();
+            if h_cnt > 0 {
+                let s_cnt = count_scope(&|idx| matches.get(idx).copied().unwrap_or(false));
+                return Some((h_cnt, s_cnt));
+            }
+        }
+
+        let is_residual = |idx: usize| {
+            let is_failover_match = locality_lb
+                .and_then(|state| state.failover_target_matches.as_ref())
+                .is_some_and(|matches| matches.get(idx).copied().unwrap_or(false));
+            self.locality_rank(idx) >= 3 && !is_failover_match
+        };
+        let h_cnt = healthy
+            .iter()
+            .copied()
+            .filter(|&idx| is_residual(idx))
+            .count();
+        (h_cnt > 0).then(|| (h_cnt, count_scope(&is_residual)))
+    }
+
     /// Requires `self.targets.len() <= MAX_BITSET_TARGETS`.
     #[inline]
     fn apply_health_to_mask(
@@ -4485,6 +5019,8 @@ impl LoadBalancer {
         h: &HealthContext<'_>,
         mask: HealthBitset,
         candidate_count: usize,
+        locality_lb: Option<&LocalityLbState>,
+        failover_enabled: bool,
     ) -> HealthBitset {
         let active = self.active_eligibility(h);
         let passive_len = h.proxy_passive.as_ref().map_or(0, |ps| ps.unhealthy.len());
@@ -4512,23 +5048,38 @@ impl LoadBalancer {
         if passive_only == 0 {
             return bitset;
         }
-        let to_readmit = passive_readmit_count(
-            passive_only.count_ones() as usize,
-            candidate_count,
-            h.max_ejection_percent,
-        );
-        if to_readmit == 0 {
-            return bitset;
+        let ejected_in_scope = passive_only.count_ones() as usize;
+        let active_healthy_count = eligible.count_ones() as usize;
+        let readmit_by_max =
+            passive_readmit_count_by_max(ejected_in_scope, candidate_count, h.max_ejection_percent);
+        if readmit_by_max >= ejected_in_scope {
+            return HealthBitset::from_bits(eligible);
         }
-        let mut readmitted = 0usize;
-        for &(idx, _) in passive.ejected_by_age.iter() {
-            if readmitted == to_readmit {
-                break;
+        if readmit_by_max > 0 {
+            let mut readmitted = 0usize;
+            for &(idx, _) in passive.ejected_by_age.iter() {
+                if readmitted == readmit_by_max {
+                    break;
+                }
+                if idx < MAX_BITSET_TARGETS && passive_only & (1u128 << idx) != 0 {
+                    bitset.set(idx);
+                    readmitted += 1;
+                }
             }
-            if idx < MAX_BITSET_TARGETS && passive_only & (1u128 << idx) != 0 {
-                bitset.set(idx);
-                readmitted += 1;
-            }
+        }
+        let retained_ejected = ejected_in_scope.saturating_sub(readmit_by_max);
+        let healthy_after_max = active_healthy_count.saturating_sub(retained_ejected);
+        if let Some(min_pct) = h.min_health_percent.filter(|&p| p > 0)
+            && below_min_health_floor(healthy_after_max, candidate_count, Some(min_pct))
+            && !self.non_panic_satisfies_min_health_bitset(
+                bitset,
+                mask,
+                locality_lb,
+                failover_enabled,
+                min_pct,
+            )
+        {
+            return HealthBitset::from_bits(eligible);
         }
         bitset
     }
@@ -4537,15 +5088,25 @@ impl LoadBalancer {
     /// already excludes active-unhealthy targets; ejected candidates the cap
     /// does not re-admit are removed in place so the ordering invariant holds
     /// without a re-sort. Allocates only when a cap actually re-admits.
+    #[allow(clippy::too_many_arguments)]
     fn apply_passive_ejections_vec(
         &self,
         h: &HealthContext<'_>,
         ps: &ProxyHealthState,
         candidate_count: usize,
+        scope_indices: Option<&[usize]>,
+        locality_lb: Option<&LocalityLbState>,
+        failover_enabled: bool,
         healthy: &mut Vec<(usize, &Arc<UpstreamTarget>)>,
     ) {
         let passive = self.passive_eligibility(ps);
         if passive.ejected_by_age.is_empty() {
+            return;
+        }
+        if h.max_ejection_percent.is_none()
+            && !h.min_health_percent.is_some_and(|min_pct| min_pct > 0)
+        {
+            healthy.retain(|(idx, _)| !passive.is_ejected(*idx));
             return;
         }
         let in_scope = |idx: usize| {
@@ -4553,33 +5114,63 @@ impl LoadBalancer {
                 .binary_search_by_key(&idx, |(candidate, _)| *candidate)
                 .is_ok()
         };
-        let to_readmit = match h.max_ejection_percent {
-            None => 0,
-            Some(_) => {
-                let ejected_in_scope = passive
-                    .ejected_by_age
-                    .iter()
-                    .filter(|(idx, _)| in_scope(*idx))
-                    .count();
-                passive_readmit_count(ejected_in_scope, candidate_count, h.max_ejection_percent)
-            }
-        };
-        if to_readmit == 0 {
-            healthy.retain(|(idx, _)| !passive.is_ejected(*idx));
+        let ejected_in_scope = passive
+            .ejected_by_age
+            .iter()
+            .filter(|(idx, _)| in_scope(*idx))
+            .count();
+        let active_healthy_count = healthy.len();
+        let readmit_by_max =
+            passive_readmit_count_by_max(ejected_in_scope, candidate_count, h.max_ejection_percent);
+        if readmit_by_max >= ejected_in_scope {
             return;
         }
-        // Keep the `to_readmit` earliest in-scope ejections; drop the rest.
-        let mut keep: Vec<usize> = Vec::with_capacity(to_readmit);
-        for &(idx, _) in passive.ejected_by_age.iter() {
-            if keep.len() == to_readmit {
-                break;
+        let retained_ejected = ejected_in_scope.saturating_sub(readmit_by_max);
+        let healthy_after_max = active_healthy_count.saturating_sub(retained_ejected);
+
+        let keep: Vec<usize> = if readmit_by_max > 0 {
+            let mut keep = Vec::with_capacity(readmit_by_max);
+            for &(idx, _) in passive.ejected_by_age.iter() {
+                if keep.len() == readmit_by_max {
+                    break;
+                }
+                if in_scope(idx) {
+                    keep.push(idx);
+                }
             }
-            if in_scope(idx) {
-                keep.push(idx);
+            keep.sort_unstable();
+            keep
+        } else {
+            Vec::new()
+        };
+
+        if let Some(min_pct) = h.min_health_percent.filter(|&p| p > 0)
+            && below_min_health_floor(healthy_after_max, candidate_count, Some(min_pct))
+        {
+            let non_panic: Vec<(usize, &Arc<UpstreamTarget>)> = healthy
+                .iter()
+                .copied()
+                .filter(|(idx, _)| !passive.is_ejected(*idx) || keep.binary_search(idx).is_ok())
+                .collect();
+            if self.non_panic_satisfies_min_health_vec(
+                &non_panic,
+                scope_indices,
+                locality_lb,
+                failover_enabled,
+                min_pct,
+            ) {
+                *healthy = non_panic;
             }
+            // Otherwise panic triggers: leave `healthy` (all active-healthy
+            // candidates, with all passive-only ejections re-admitted) intact.
+            return;
         }
-        keep.sort_unstable();
-        healthy.retain(|(idx, _)| !passive.is_ejected(*idx) || keep.binary_search(idx).is_ok());
+
+        if keep.is_empty() {
+            healthy.retain(|(idx, _)| !passive.is_ejected(*idx));
+        } else {
+            healthy.retain(|(idx, _)| !passive.is_ejected(*idx) || keep.binary_search(idx).is_ok());
+        }
     }
 
     /// Compute a stack-allocated bitset of healthy target indices. Active
@@ -4595,18 +5186,26 @@ impl LoadBalancer {
         let Some(h) = health else {
             return self.filter_srv_priority_bitset(HealthBitset::all(n));
         };
-        self.filter_srv_priority_bitset(self.apply_health_to_mask(h, HealthBitset::all(n), n))
+        self.filter_srv_priority_bitset(self.apply_health_to_mask(
+            h,
+            HealthBitset::all(n),
+            n,
+            self.locality_lb.as_ref(),
+            self.failover_enabled,
+        ))
     }
 
     /// Compute healthy indices for a pre-filtered target set. This keeps
-    /// passive max-ejection caps scoped to the actual candidate pool, such as a
-    /// DestinationRule port-level override, instead of diluting the cap across
-    /// unrelated targets on other ports.
+    /// passive max-ejection caps and priority-aware panic floors scoped to the
+    /// actual candidate pool, such as a DestinationRule port-level override,
+    /// instead of diluting them across unrelated targets on other ports.
     #[inline]
-    fn compute_health_bitset_for_indices(
+    fn compute_health_bitset_for_indices_with_locality(
         &self,
         health: Option<&HealthContext<'_>>,
         indices: &[usize],
+        locality_lb: Option<&LocalityLbState>,
+        failover_enabled: bool,
     ) -> HealthBitset {
         // RFC 2782 tier selection is not a health filter: it must run on the
         // `None`-health, all-healthy, and post-ejection paths alike, or an
@@ -4621,7 +5220,13 @@ impl LoadBalancer {
         let mask = HealthBitset::from_bits(
             bitset_for_indices(indices).bits & HealthBitset::all(self.targets.len()).bits,
         );
-        self.filter_srv_priority_bitset(self.apply_health_to_mask(h, mask, indices.len()))
+        self.filter_srv_priority_bitset(self.apply_health_to_mask(
+            h,
+            mask,
+            indices.len(),
+            locality_lb,
+            failover_enabled,
+        ))
     }
 
     /// Alloc-free analogue of [`Self::compute_health_bitset_for_indices`] that
@@ -4637,13 +5242,35 @@ impl LoadBalancer {
         health: Option<&HealthContext<'_>>,
         mask: &HealthBitset,
     ) -> HealthBitset {
+        self.compute_health_bitset_for_mask_with_locality(
+            health,
+            mask,
+            self.locality_lb.as_ref(),
+            self.failover_enabled,
+        )
+    }
+
+    #[inline]
+    fn compute_health_bitset_for_mask_with_locality(
+        &self,
+        health: Option<&HealthContext<'_>>,
+        mask: &HealthBitset,
+        locality_lb: Option<&LocalityLbState>,
+        failover_enabled: bool,
+    ) -> HealthBitset {
         let Some(h) = health else {
             return self.filter_srv_priority_bitset(*mask);
         };
         let candidate_count = mask.count();
         let in_range =
             HealthBitset::from_bits(mask.bits & HealthBitset::all(self.targets.len()).bits);
-        self.filter_srv_priority_bitset(self.apply_health_to_mask(h, in_range, candidate_count))
+        self.filter_srv_priority_bitset(self.apply_health_to_mask(
+            h,
+            in_range,
+            candidate_count,
+            locality_lb,
+            failover_enabled,
+        ))
     }
 
     /// Collect healthy targets into a Vec — fallback for upstreams with >128
@@ -4684,7 +5311,15 @@ impl LoadBalancer {
         if passive_len > 0
             && let Some(ps) = h.proxy_passive.as_ref()
         {
-            self.apply_passive_ejections_vec(h, ps, n, &mut healthy);
+            self.apply_passive_ejections_vec(
+                h,
+                ps,
+                n,
+                None,
+                self.locality_lb.as_ref(),
+                self.failover_enabled,
+                &mut healthy,
+            );
         }
 
         self.filter_srv_priority_vec(&mut healthy);
@@ -4700,6 +5335,21 @@ impl LoadBalancer {
         &self,
         health: Option<&HealthContext<'_>>,
         indices: &[usize],
+    ) -> Vec<(usize, &Arc<UpstreamTarget>)> {
+        self.healthy_targets_vec_for_indices_with_locality(
+            health,
+            indices,
+            self.locality_lb.as_ref(),
+            self.failover_enabled,
+        )
+    }
+
+    fn healthy_targets_vec_for_indices_with_locality(
+        &self,
+        health: Option<&HealthContext<'_>>,
+        indices: &[usize],
+        locality_lb: Option<&LocalityLbState>,
+        failover_enabled: bool,
     ) -> Vec<(usize, &Arc<UpstreamTarget>)> {
         let Some(h) = health else {
             let mut all: Vec<(usize, &Arc<UpstreamTarget>)> = indices
@@ -4728,7 +5378,15 @@ impl LoadBalancer {
         if passive_len > 0
             && let Some(ps) = h.proxy_passive.as_ref()
         {
-            self.apply_passive_ejections_vec(h, ps, indices.len(), &mut healthy);
+            self.apply_passive_ejections_vec(
+                h,
+                ps,
+                indices.len(),
+                Some(indices),
+                locality_lb,
+                failover_enabled,
+                &mut healthy,
+            );
         }
 
         self.filter_srv_priority_vec(&mut healthy);
@@ -5489,7 +6147,13 @@ impl LoadBalancer {
         // not the full upstream (which would dilute the cap and let a
         // small-subset/large-upstream combination keep the whole subset ejected).
         // The returned bitset is already subset-scoped; no post-hoc intersect.
-        let subset_healthy = self.compute_health_bitset_for_indices(health, subset_target_indices);
+        let subset_failover = self.failover_enabled_for_subset(subset_name);
+        let subset_healthy = self.compute_health_bitset_for_indices_with_locality(
+            health,
+            subset_target_indices,
+            self.locality_lb.as_ref(),
+            subset_failover,
+        );
 
         if subset_healthy.is_empty() {
             return None;
@@ -5500,7 +6164,7 @@ impl LoadBalancer {
             &subset_healthy,
             &subset_scope,
             self.locality_lb.as_ref(),
-            self.failover_enabled_for_subset(subset_name),
+            subset_failover,
         );
         self.select_with_bitset_using(
             ctx_key,
@@ -5537,12 +6201,16 @@ impl LoadBalancer {
             return self.select_port_vec_fallback(ctx_key, port_state, health);
         }
 
-        let port_healthy =
-            self.compute_health_bitset_for_indices(health, &port_state.target_indices);
         let port_locality = port_state
             .locality_lb
             .as_ref()
             .or(self.locality_lb.as_ref());
+        let port_healthy = self.compute_health_bitset_for_indices_with_locality(
+            health,
+            &port_state.target_indices,
+            port_locality,
+            port_state.failover_enabled,
+        );
 
         let port_scope = bitset_for_indices(&port_state.target_indices);
         if port_healthy.is_empty() {
@@ -5629,11 +6297,16 @@ impl LoadBalancer {
             return None;
         }
 
-        let port_healthy = self.compute_health_bitset_for_mask(health, &scope);
         let port_locality = port_state
             .locality_lb
             .as_ref()
             .or(self.locality_lb.as_ref());
+        let port_healthy = self.compute_health_bitset_for_mask_with_locality(
+            health,
+            &scope,
+            port_locality,
+            port_state.failover_enabled,
+        );
 
         if port_healthy.is_empty() {
             let (all_port_targets, _) = self.preferred_locality_bitset(
@@ -5722,21 +6395,27 @@ impl LoadBalancer {
         if intersection.is_empty() {
             return None;
         }
-        let port_subset_healthy = self.compute_health_bitset_for_mask(health, &intersection);
+        let port_locality = port_state
+            .locality_lb
+            .as_ref()
+            .or(self.locality_lb.as_ref());
+        let port_subset_failover = self.failover_enabled_for_port_subset(port_state, subset_name);
+        let port_subset_healthy = self.compute_health_bitset_for_mask_with_locality(
+            health,
+            &intersection,
+            port_locality,
+            port_subset_failover,
+        );
 
         if port_subset_healthy.is_empty() {
             return None;
         }
 
-        let port_locality = port_state
-            .locality_lb
-            .as_ref()
-            .or(self.locality_lb.as_ref());
         let (port_subset_healthy, degraded) = self.preferred_locality_bitset(
             &port_subset_healthy,
             &intersection,
             port_locality,
-            self.failover_enabled_for_port_subset(port_state, subset_name),
+            port_subset_failover,
         );
         self.select_with_bitset_using(
             ctx_key,
@@ -5759,8 +6438,16 @@ impl LoadBalancer {
         port_state: &PortLbState,
         health: Option<&HealthContext<'_>>,
     ) -> Option<TargetSelection> {
-        let mut candidates =
-            self.healthy_targets_vec_for_indices(health, &port_state.target_indices);
+        let port_locality = port_state
+            .locality_lb
+            .as_ref()
+            .or(self.locality_lb.as_ref());
+        let mut candidates = self.healthy_targets_vec_for_indices_with_locality(
+            health,
+            &port_state.target_indices,
+            port_locality,
+            port_state.failover_enabled,
+        );
         let is_fallback = candidates.is_empty();
         if is_fallback {
             candidates = port_state
@@ -5769,10 +6456,6 @@ impl LoadBalancer {
                 .map(|&idx| (idx, &self.targets[idx]))
                 .collect();
         }
-        let port_locality = port_state
-            .locality_lb
-            .as_ref()
-            .or(self.locality_lb.as_ref());
         let (candidates, degraded) = self.preferred_locality_candidates(
             candidates,
             &port_state.target_indices,
@@ -5854,7 +6537,16 @@ impl LoadBalancer {
         if scope_indices.is_empty() {
             return None;
         }
-        let mut candidates = self.healthy_targets_vec_for_indices(health, &scope_indices);
+        let port_locality = port_state
+            .locality_lb
+            .as_ref()
+            .or(self.locality_lb.as_ref());
+        let mut candidates = self.healthy_targets_vec_for_indices_with_locality(
+            health,
+            &scope_indices,
+            port_locality,
+            port_state.failover_enabled,
+        );
         let is_fallback = candidates.is_empty();
         if is_fallback {
             candidates = scope_indices
@@ -5863,10 +6555,6 @@ impl LoadBalancer {
                 .filter_map(|idx| self.targets.get(idx).map(|target| (idx, target)))
                 .collect();
         }
-        let port_locality = port_state
-            .locality_lb
-            .as_ref()
-            .or(self.locality_lb.as_ref());
         let (candidates, degraded) = self.preferred_locality_candidates(
             candidates,
             &scope_indices,
@@ -5903,19 +6591,25 @@ impl LoadBalancer {
         if intersection.is_empty() {
             return None;
         }
-        let candidates = self.healthy_targets_vec_for_indices(health, &intersection);
-        if candidates.is_empty() {
-            return None;
-        }
         let port_locality = port_state
             .locality_lb
             .as_ref()
             .or(self.locality_lb.as_ref());
+        let port_subset_failover = self.failover_enabled_for_port_subset(port_state, subset_name);
+        let candidates = self.healthy_targets_vec_for_indices_with_locality(
+            health,
+            &intersection,
+            port_locality,
+            port_subset_failover,
+        );
+        if candidates.is_empty() {
+            return None;
+        }
         let (candidates, degraded) = self.preferred_locality_candidates(
             candidates,
             &intersection,
             port_locality,
-            self.failover_enabled_for_port_subset(port_state, subset_name),
+            port_subset_failover,
         );
 
         self.select_from_candidates_vec_using(
@@ -5944,7 +6638,13 @@ impl LoadBalancer {
         // Scope the ejection cap to the subset candidate pool (mirrors the
         // bitset path's `compute_health_bitset_for_indices`): cap against the
         // subset target count, not the full upstream.
-        let subset_healthy = self.healthy_targets_vec_for_indices(health, subset_indices);
+        let subset_failover = self.failover_enabled_for_subset(subset_name);
+        let subset_healthy = self.healthy_targets_vec_for_indices_with_locality(
+            health,
+            subset_indices,
+            self.locality_lb.as_ref(),
+            subset_failover,
+        );
 
         if subset_healthy.is_empty() {
             return None;
@@ -5953,7 +6653,7 @@ impl LoadBalancer {
             subset_healthy,
             subset_indices,
             self.locality_lb.as_ref(),
-            self.failover_enabled_for_subset(subset_name),
+            subset_failover,
         );
 
         self.select_from_candidates_vec_using(
@@ -6341,21 +7041,44 @@ impl LoadBalancer {
     fn index_healthy_in_pool(
         &self,
         idx: usize,
+        port: Option<u16>,
+        subset_name: Option<&str>,
         subset_indices: Option<&[usize]>,
         port_indices: Option<&[usize]>,
         health: Option<&HealthContext<'_>>,
     ) -> bool {
+        let port_state = port.and_then(|p| self.port_overrides.get(&p));
+        let locality_lb = port_state
+            .and_then(|ps| ps.locality_lb.as_ref())
+            .or(self.locality_lb.as_ref());
+        let failover_enabled = match (port_state, subset_name) {
+            (Some(ps), Some(sub)) => self.failover_enabled_for_port_subset(ps, sub),
+            (Some(ps), None) => ps.failover_enabled,
+            (None, Some(sub)) => self.failover_enabled_for_subset(sub),
+            (None, None) => self.failover_enabled,
+        };
         if self.targets.len() > MAX_BITSET_TARGETS {
-            // >128 targets: cap against the candidate-pool index set.
+            // >128 targets: cap and priority-aware panic floor against the
+            // candidate-pool index set with the effective lane's locality.
             match (subset_indices, port_indices) {
                 (Some(s), Some(p)) => {
                     let intersection = self.subset_port_intersection_vec(s, p);
-                    self.healthy_targets_vec_for_indices(health, &intersection)
-                        .iter()
-                        .any(|(i, _)| *i == idx)
+                    self.healthy_targets_vec_for_indices_with_locality(
+                        health,
+                        &intersection,
+                        locality_lb,
+                        failover_enabled,
+                    )
+                    .iter()
+                    .any(|(i, _)| *i == idx)
                 }
                 (Some(indices), None) | (None, Some(indices)) => self
-                    .healthy_targets_vec_for_indices(health, indices)
+                    .healthy_targets_vec_for_indices_with_locality(
+                        health,
+                        indices,
+                        locality_lb,
+                        failover_enabled,
+                    )
                     .iter()
                     .any(|(i, _)| *i == idx),
                 (None, None) => self
@@ -6364,16 +7087,26 @@ impl LoadBalancer {
                     .any(|(i, _)| *i == idx),
             }
         } else {
-            // ≤128 targets: cap against the candidate-pool bitset/mask
-            // (alloc-free stack `u128`s, no per-request `Vec`).
+            // ≤128 targets: cap and priority-aware panic floor against the
+            // candidate-pool bitset/mask (alloc-free stack `u128`s).
             match (subset_indices, port_indices) {
                 (Some(s), Some(p)) => {
                     let intersection = self.subset_port_mask(s, p);
-                    self.compute_health_bitset_for_mask(health, &intersection)
-                        .contains(idx)
+                    self.compute_health_bitset_for_mask_with_locality(
+                        health,
+                        &intersection,
+                        locality_lb,
+                        failover_enabled,
+                    )
+                    .contains(idx)
                 }
                 (Some(indices), None) | (None, Some(indices)) => self
-                    .compute_health_bitset_for_indices(health, indices)
+                    .compute_health_bitset_for_indices_with_locality(
+                        health,
+                        indices,
+                        locality_lb,
+                        failover_enabled,
+                    )
                     .contains(idx),
                 (None, None) => self.compute_health_bitset(health).contains(idx),
             }
@@ -6432,7 +7165,8 @@ impl LoadBalancer {
         {
             return None;
         }
-        if !self.index_healthy_in_pool(idx, subset_indices, port_indices, health) {
+        if !self.index_healthy_in_pool(idx, port, subset_name, subset_indices, port_indices, health)
+        {
             return None;
         }
         Some(Arc::clone(&self.targets[idx]))
@@ -6580,7 +7314,14 @@ impl LoadBalancer {
         // Respect active + passive health: never dial an ejected orig-dst
         // target. See `index_healthy_in_pool` for why the cap is sized against
         // the candidate pool rather than the whole upstream.
-        if !self.index_healthy_in_pool(matched_idx, subset_indices, port_indices, health) {
+        if !self.index_healthy_in_pool(
+            matched_idx,
+            port,
+            subset_name,
+            subset_indices,
+            port_indices,
+            health,
+        ) {
             return None;
         }
 
@@ -6733,14 +7474,18 @@ impl LoadBalancer {
         if candidate_mask.is_empty() {
             return None;
         }
-        let healthy = self.compute_health_bitset_for_mask(health, &candidate_mask);
-
         // Strict locality must decide local presence from the unexcluded port
         // lane; retry exclusion only applies to selectable candidates.
         let port_locality = port_state
             .locality_lb
             .as_ref()
             .or(self.locality_lb.as_ref());
+        let healthy = self.compute_health_bitset_for_mask_with_locality(
+            health,
+            &candidate_mask,
+            port_locality,
+            port_state.failover_enabled,
+        );
         if healthy.is_empty() {
             return None;
         }
@@ -6841,7 +7586,13 @@ impl LoadBalancer {
         if candidate_mask.is_empty() {
             return None;
         }
-        let subset_healthy = self.compute_health_bitset_for_mask(health, &candidate_mask);
+        let subset_failover = self.failover_enabled_for_subset(subset_name);
+        let subset_healthy = self.compute_health_bitset_for_mask_with_locality(
+            health,
+            &candidate_mask,
+            self.locality_lb.as_ref(),
+            subset_failover,
+        );
 
         if subset_healthy.is_empty() {
             return None;
@@ -6851,7 +7602,7 @@ impl LoadBalancer {
             &subset_healthy,
             &locality_scope,
             self.locality_lb.as_ref(),
-            self.failover_enabled_for_subset(subset_name),
+            subset_failover,
         );
         self.select_with_bitset_using(
             ctx_key,
@@ -6956,21 +7707,27 @@ impl LoadBalancer {
         if candidate_mask.is_empty() {
             return None;
         }
-        let port_subset_healthy = self.compute_health_bitset_for_mask(health, &candidate_mask);
+        let port_locality = port_state
+            .locality_lb
+            .as_ref()
+            .or(self.locality_lb.as_ref());
+        let port_subset_failover = self.failover_enabled_for_port_subset(port_state, subset_name);
+        let port_subset_healthy = self.compute_health_bitset_for_mask_with_locality(
+            health,
+            &candidate_mask,
+            port_locality,
+            port_subset_failover,
+        );
 
         if port_subset_healthy.is_empty() {
             return None;
         }
 
-        let port_locality = port_state
-            .locality_lb
-            .as_ref()
-            .or(self.locality_lb.as_ref());
         let (port_subset_healthy, _) = self.preferred_locality_bitset(
             &port_subset_healthy,
             &locality_scope,
             port_locality,
-            self.failover_enabled_for_port_subset(port_state, subset_name),
+            port_subset_failover,
         );
         self.select_with_bitset_using(
             ctx_key,
@@ -7058,14 +7815,19 @@ impl LoadBalancer {
         if candidate_indices.is_empty() {
             return None;
         }
-        let candidates = self.healthy_targets_vec_for_indices(health, &candidate_indices);
-        if candidates.is_empty() {
-            return None;
-        }
         let port_locality = port_state
             .locality_lb
             .as_ref()
             .or(self.locality_lb.as_ref());
+        let candidates = self.healthy_targets_vec_for_indices_with_locality(
+            health,
+            &candidate_indices,
+            port_locality,
+            port_state.failover_enabled,
+        );
+        if candidates.is_empty() {
+            return None;
+        }
         let (candidates, _) = self.preferred_locality_candidates(
             candidates,
             &locality_scope,
@@ -7126,19 +7888,25 @@ impl LoadBalancer {
         if candidate_indices.is_empty() {
             return None;
         }
-        let candidates = self.healthy_targets_vec_for_indices(health, &candidate_indices);
-        if candidates.is_empty() {
-            return None;
-        }
         let port_locality = port_state
             .locality_lb
             .as_ref()
             .or(self.locality_lb.as_ref());
+        let port_subset_failover = self.failover_enabled_for_port_subset(port_state, subset_name);
+        let candidates = self.healthy_targets_vec_for_indices_with_locality(
+            health,
+            &candidate_indices,
+            port_locality,
+            port_subset_failover,
+        );
+        if candidates.is_empty() {
+            return None;
+        }
         let (candidates, _) = self.preferred_locality_candidates(
             candidates,
             &locality_scope,
             port_locality,
-            self.failover_enabled_for_port_subset(port_state, subset_name),
+            port_subset_failover,
         );
 
         self.select_from_candidates_vec_using(
@@ -7186,7 +7954,13 @@ impl LoadBalancer {
         if candidate_indices.is_empty() {
             return None;
         }
-        let subset_healthy = self.healthy_targets_vec_for_indices(health, &candidate_indices);
+        let subset_failover = self.failover_enabled_for_subset(subset_name);
+        let subset_healthy = self.healthy_targets_vec_for_indices_with_locality(
+            health,
+            &candidate_indices,
+            self.locality_lb.as_ref(),
+            subset_failover,
+        );
 
         if subset_healthy.is_empty() {
             return None;
@@ -7195,7 +7969,7 @@ impl LoadBalancer {
             subset_healthy,
             &locality_scope,
             self.locality_lb.as_ref(),
-            self.failover_enabled_for_subset(subset_name),
+            subset_failover,
         );
 
         self.select_from_candidates_vec_using(
@@ -8485,6 +9259,7 @@ mod tests {
             active_unhealthy: &active_unhealthy,
             proxy_passive: None,
             max_ejection_percent: None,
+            min_health_percent: None,
         };
 
         let result = lb.select("some-key", Some(&health));
@@ -8530,6 +9305,7 @@ mod tests {
             active_unhealthy: &active_unhealthy,
             proxy_passive: None,
             max_ejection_percent: None,
+            min_health_percent: None,
         };
 
         let result = lb.select("vec-key", Some(&health));
@@ -8650,6 +9426,7 @@ mod tests {
             active_unhealthy: &active_unhealthy,
             proxy_passive: None,
             max_ejection_percent: None,
+            min_health_percent: None,
         };
         let orig: std::net::SocketAddr = "10.0.0.2:8080".parse().unwrap();
         assert!(

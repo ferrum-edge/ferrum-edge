@@ -146,7 +146,7 @@ impl Schema {
                 "mode sni ca_certificates client_certificate private_key subject_alt_names insecure_skip_verify",
             ),
             (Self::Fields(TRAFFIC_POLICY), "outlier_detection") => Self::Fields(
-                "consecutive_errors interval_seconds base_ejection_seconds max_ejection_percent",
+                "consecutive_errors consecutive_gateway_errors consecutive_local_origin_failures split_external_local_origin_errors interval_seconds base_ejection_seconds max_ejection_percent min_health_percent",
             ),
             (Self::Fields(TRAFFIC_POLICY), "tcp_keepalive") => {
                 Self::Fields("time_seconds interval_seconds probes")

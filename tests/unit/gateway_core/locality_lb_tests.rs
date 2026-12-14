@@ -158,6 +158,7 @@ fn locality_priority_falls_back_to_zone_when_exact_unhealthy() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     let selection =
@@ -190,6 +191,7 @@ fn locality_priority_falls_back_to_region_when_zone_unavailable() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     let selection =
@@ -227,6 +229,7 @@ fn locality_priority_falls_back_to_any_when_all_preferred_tiers_unhealthy() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     let selection =
@@ -275,6 +278,7 @@ fn locality_priority_targets_without_locality_treated_as_no_preference() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
     let selection =
         LoadBalancerCache::select_target_from(&snapshot, "ferrum", "u1", "fb", Some(&health))
@@ -874,6 +878,7 @@ fn cross_cluster_unhealthy_local_fails_over_to_healthy_gateway() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     for i in 0..8 {
@@ -1009,6 +1014,7 @@ fn strict_locality_absent_source_falls_back_to_unhealthy_local_not_remote() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     for i in 0..8 {
@@ -1055,6 +1061,7 @@ fn strict_locality_vec_path_falls_back_to_unhealthy_local_not_remote() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     let mut seen = HashSet::new();
@@ -1124,6 +1131,7 @@ fn strict_locality_port_scope_falls_back_to_unhealthy_local_not_remote() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     for i in 0..8 {
@@ -1223,6 +1231,7 @@ fn strict_locality_subset_scope_falls_back_to_unhealthy_local_not_remote() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     for i in 0..8 {
@@ -1873,6 +1882,7 @@ fn locality_distribute_falls_through_when_every_weighted_target_is_unhealthy() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     for i in 0..16 {
@@ -1923,6 +1933,7 @@ fn locality_distribute_vec_fallback_empty_mask_preserves_priority_tier() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     for i in 0..16 {
@@ -2024,6 +2035,7 @@ fn locality_failover_overrides_region_fallback_when_all_local_tiers_unhealthy() 
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     for i in 0..6 {
@@ -2110,6 +2122,7 @@ fn locality_failover_falls_through_when_failover_region_is_also_empty() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     let selection =
@@ -2317,6 +2330,7 @@ fn failover_priority_falls_back_when_higher_tier_unhealthy() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
     for i in 0..8 {
         let selection = LoadBalancerCache::select_target_from(
@@ -3132,6 +3146,7 @@ fn failover_priority_vec_fallback_path_falls_through_unhealthy_preferred_tier_ab
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
     for i in 0..32 {
         let selection = LoadBalancerCache::select_target_from(

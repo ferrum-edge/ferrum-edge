@@ -280,6 +280,7 @@ fn destination_rule_port_level_outlier_detection_projects_to_dispatch_override()
                 interval_seconds: Some(11),
                 base_ejection_seconds: Some(17),
                 max_ejection_percent: Some(50),
+                ..Default::default()
             }),
             ..MeshTrafficPolicy::default()
         },
@@ -357,6 +358,7 @@ fn destination_rule_empty_outlier_detection_applies_istio_defaults_at_overlay_ti
                         interval_seconds: None,
                         base_ejection_seconds: None,
                         max_ejection_percent: None,
+                        ..Default::default()
                     }),
                     ..MeshTrafficPolicy::default()
                 }),
@@ -393,6 +395,7 @@ fn partial_port_outlier_overlay_inherits_explicit_top_level_fields() {
                 interval_seconds: Some(5),
                 base_ejection_seconds: None,
                 max_ejection_percent: None,
+                ..Default::default()
             }),
             ..MeshTrafficPolicy::default()
         },
@@ -411,6 +414,7 @@ fn partial_port_outlier_overlay_inherits_explicit_top_level_fields() {
                         interval_seconds: Some(10),
                         base_ejection_seconds: Some(30),
                         max_ejection_percent: Some(100),
+                        ..Default::default()
                     }),
                     ..MeshTrafficPolicy::default()
                 }),
@@ -456,6 +460,7 @@ fn partial_subset_and_port_outlier_overlays_share_field_level_precedence() {
                 interval_seconds: None,
                 base_ejection_seconds: Some(45),
                 max_ejection_percent: None,
+                ..Default::default()
             }),
             ..MeshTrafficPolicy::default()
         },
@@ -474,6 +479,7 @@ fn partial_subset_and_port_outlier_overlays_share_field_level_precedence() {
                         interval_seconds: Some(10),
                         base_ejection_seconds: Some(30),
                         max_ejection_percent: Some(100),
+                        ..Default::default()
                     }),
                     ..MeshTrafficPolicy::default()
                 }),
@@ -487,6 +493,7 @@ fn partial_subset_and_port_outlier_overlays_share_field_level_precedence() {
                             interval_seconds: Some(15),
                             base_ejection_seconds: None,
                             max_ejection_percent: Some(80),
+                            ..Default::default()
                         }),
                         ..MeshTrafficPolicy::default()
                     }),
@@ -556,6 +563,7 @@ fn port_level_positive_outlier_overlay_clears_top_level_disable_sentinel() {
                 interval_seconds: None,
                 base_ejection_seconds: None,
                 max_ejection_percent: None,
+                ..Default::default()
             }),
             ..MeshTrafficPolicy::default()
         },
@@ -574,6 +582,7 @@ fn port_level_positive_outlier_overlay_clears_top_level_disable_sentinel() {
                         interval_seconds: None,
                         base_ejection_seconds: None,
                         max_ejection_percent: None,
+                        ..Default::default()
                     }),
                     ..MeshTrafficPolicy::default()
                 }),
@@ -668,6 +677,7 @@ fn port_level_zero_outlier_overlay_disables_top_level_positive_threshold() {
                 interval_seconds: None,
                 base_ejection_seconds: None,
                 max_ejection_percent: None,
+                ..Default::default()
             }),
             ..MeshTrafficPolicy::default()
         },
@@ -686,6 +696,7 @@ fn port_level_zero_outlier_overlay_disables_top_level_positive_threshold() {
                         interval_seconds: None,
                         base_ejection_seconds: None,
                         max_ejection_percent: None,
+                        ..Default::default()
                     }),
                     ..MeshTrafficPolicy::default()
                 }),
@@ -3713,4 +3724,108 @@ fn later_simple_destination_rule_clears_an_earlier_rules_hash_key() {
         LoadBalancerAlgorithm::RoundRobin
     );
     assert_eq!(prepared.upstreams[0].hash_on, None);
+}
+
+#[test]
+fn destination_rule_outlier_extended_fields_overlay_and_defaults() {
+    use ferrum_edge::modes::mesh::config::MeshSubset;
+    let mut port_level_settings = HashMap::new();
+    port_level_settings.insert(
+        8080,
+        MeshTrafficPolicy {
+            outlier_detection: Some(MeshOutlierDetection {
+                consecutive_local_origin_failures: Some(0),
+                ..Default::default()
+            }),
+            ..MeshTrafficPolicy::default()
+        },
+    );
+
+    let mut config = GatewayConfig {
+        proxies: vec![proxy()],
+        upstreams: vec![upstream()],
+        mesh: Some(Box::new(MeshConfig {
+            destination_rules: vec![MeshDestinationRule {
+                name: "reviews-dr-ext".to_string(),
+                namespace: "default".to_string(),
+                host: "reviews.default.svc.cluster.local".to_string(),
+                traffic_policy: Some(MeshTrafficPolicy {
+                    outlier_detection: Some(MeshOutlierDetection {
+                        consecutive_errors: Some(4),
+                        consecutive_gateway_errors: Some(2),
+                        split_external_local_origin_errors: Some(true),
+                        min_health_percent: Some(50),
+                        ..Default::default()
+                    }),
+                    ..MeshTrafficPolicy::default()
+                }),
+                port_level_settings,
+                subsets: vec![MeshSubset {
+                    name: "v1".to_string(),
+                    labels: HashMap::from([("version".to_string(), "v1".to_string())]),
+                    traffic_policy: Some(MeshTrafficPolicy {
+                        outlier_detection: Some(MeshOutlierDetection {
+                            consecutive_gateway_errors: Some(0),
+                            min_health_percent: Some(0),
+                            ..Default::default()
+                        }),
+                        ..MeshTrafficPolicy::default()
+                    }),
+                }],
+                export_to: vec!["*".to_string()],
+            }],
+            ..MeshConfig::default()
+        })),
+        ..GatewayConfig::default()
+    };
+    config.normalize_fields();
+
+    let prepared = prepare_gateway_config_via_mesh_slice_with_fixtures(config, &runtime())
+        .expect("mesh config");
+    let upstream = &prepared.upstreams[0];
+
+    let top_passive = upstream
+        .health_checks
+        .as_ref()
+        .and_then(|hc| hc.passive.as_ref())
+        .expect("top-level passive health");
+    assert_eq!(top_passive.unhealthy_threshold, 4);
+    assert_eq!(top_passive.consecutive_gateway_errors, Some(2));
+    assert!(top_passive.split_external_local_origin_errors);
+    assert_eq!(
+        top_passive.consecutive_local_origin_failures,
+        Some(5),
+        "omitted consecutiveLocalOriginFailures defaults to 5 when split=true"
+    );
+    assert_eq!(top_passive.min_health_percent, Some(50));
+
+    let subset_passive = upstream
+        .resolved_subset_tls
+        .get("v1")
+        .and_then(|p| p.passive_health_check.as_ref())
+        .expect("subset passive health");
+    assert_eq!(
+        subset_passive.consecutive_gateway_errors, None,
+        "subset consecutiveGatewayErrors=0 disables inherited gateway detector"
+    );
+    assert_eq!(
+        subset_passive.min_health_percent, None,
+        "subset minHealthPercent=0 clears inherited min_health_percent"
+    );
+    assert!(subset_passive.split_external_local_origin_errors);
+    assert_eq!(subset_passive.consecutive_local_origin_failures, Some(5));
+
+    let port_passive = upstream
+        .port_overrides
+        .get(&8080)
+        .and_then(|p| p.passive_health_check.as_ref())
+        .expect("port 8080 passive health");
+    assert!(port_passive.split_external_local_origin_errors);
+    assert_eq!(
+        port_passive.consecutive_local_origin_failures,
+        Some(0),
+        "explicit consecutiveLocalOriginFailures=0 is preserved as disabled even with split=true"
+    );
+    assert_eq!(port_passive.consecutive_gateway_errors, Some(2));
+    assert_eq!(port_passive.min_health_percent, Some(50));
 }

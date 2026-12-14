@@ -12048,17 +12048,18 @@ components:
 
 
             For stream-family proxies (`tcp`, `tcps`, `udp`, `dtls`), `hosts` is
-            the TLS/DTLS `server_name` (SNI) route predicate. It is accepted
-            only on an opaque listener that terminates nothing — `passthrough:
-            true`, or `backend_scheme: tcp` with `frontend_tls: false` — because
-            only such a listener can read a ClientHello. Setting it on a
-            terminating (`frontend_tls: true`), backend-TLS-originating
-            (`tcps`), or non-passthrough `udp`/`dtls` proxy is rejected with a
-            field-specific 400 rather than silently ignored. Proxies sharing one
-            `listen_port` resolve in a fixed tier order (exact host, wildcard,
-            then the single empty-`hosts` catch-all); admission rejects a tie
-            inside one tier, more than one catch-all, and mixed `passthrough`
-            on a port.
+            the TLS/DTLS `server_name` (SNI) route predicate. It is accepted on
+            opaque listeners (`passthrough: true`, or `backend_scheme: tcp` with
+            `frontend_tls: false`) and on terminating TCP/TCPS listeners
+            (`frontend_tls: true`, `passthrough: false`, such as Gateway API
+            `TLSRoute` Terminate mode). Setting it on a non-terminating
+            backend-TLS-originating (`tcps` with `frontend_tls: false`) or
+            non-passthrough `udp`/`dtls` proxy is rejected with a field-specific
+            400 rather than silently ignored. Proxies sharing one `listen_port`
+            resolve in a fixed tier order (exact host, wildcard, then the single
+            empty-`hosts` catch-all); admission rejects a tie inside one tier,
+            more than one catch-all, mixed `passthrough`, and mixed
+            `frontend_tls` on a port.
           examples:
             - ["api.example.com", "*.internal.example.com"]
         backend_scheme:
@@ -12379,11 +12380,14 @@ components:
             its own dedicated port; proxies may share one port only by forming a
             single shared listener — an opaque-TLS SNI group (all `passthrough:
             true`, or all opaque `tcp` listeners with at least one declaring
-            `hosts`) or an L4 `stream_match` group. Any other duplicate port is
-            rejected. In database mode, the Admin API also rejects ports that
-            conflict with gateway reserved ports (proxy/admin/gRPC listeners) or
-            are already bound on the host. In CP mode, local port checks are
-            skipped since stream proxies run on remote DP nodes.
+            `hosts`), a terminating-TLS SNI group (all `frontend_tls: true`,
+            `passthrough: false` `tcp`/`tcps` listeners with at least one
+            declaring `hosts`), or an L4 `stream_match` group. Any other
+            duplicate port is rejected. In database mode, the Admin API also
+            rejects ports that conflict with gateway reserved ports
+            (proxy/admin/gRPC listeners) or are already bound on the host. In
+            CP mode, local port checks are skipped since stream proxies run on
+            remote DP nodes.
 
             HTTP family: optional. When set, the proxy is port-scoped and only
             matches requests accepted on that frontend port (or the protocol-class
@@ -17240,6 +17244,19 @@ components:
             Maximum percentage of targets that may be passively ejected at the
             same time. When passive ejections exceed this cap, the earliest
             passive ejections are re-admitted first. Null means no cap.
+        min_health_percent:
+          type: [integer, "null"]
+          format: uint8
+          minimum: 0
+          maximum: 100
+          description: |
+            Minimum percentage of targets (0-100) that must remain healthy for
+            passive outlier detection to stay active (Istio
+            `outlierDetection.minHealthPercent`). When applying passive
+            ejections would leave the pool's healthy percentage strictly below
+            this floor, passive outlier ejections are disabled for that
+            selection and all passive-only ejections are re-admitted. Null or 0
+            disables the floor.
         consecutive_error_mode:
           type: boolean
           default: false
@@ -17256,13 +17273,43 @@ components:
           default: false
           description: |
             When true, the Istio consecutive-5xx detector is disabled
-            (`consecutive5xxErrors: 0`). Matching `unhealthy_status_codes` and
-            locally originated connection failures are ignored — Envoy's
-            default `splitExternalLocalOriginErrors=false` puts those
-            connection failures in the same 5xx bucket, and Ferrum has no
-            split local-origin bucket. Set automatically for translated
+            (`consecutive5xxErrors: 0`). Matching `unhealthy_status_codes` (and
+            locally originated connection failures when
+            `split_external_local_origin_errors` is false) do not increment the
+            5xx bucket. Gateway-error and split local-origin detectors, if
+            configured, remain independent. Set automatically for translated
             Istio DestinationRules that explicitly disable the 5xx detector.
             Direct native configuration may opt into the same sentinel.
+        consecutive_gateway_errors:
+          type: [integer, "null"]
+          format: uint32
+          minimum: 0
+          maximum: 16777215
+          description: |
+            Number of consecutive gateway errors (`502`, `503`, `504`, plus
+            locally originated connection errors when
+            `split_external_local_origin_errors` is false) before ejecting a
+            target (Istio `outlierDetection.consecutiveGatewayErrors`). Null or
+            0 disables the gateway-error bucket.
+        consecutive_local_origin_failures:
+          type: [integer, "null"]
+          format: uint32
+          minimum: 0
+          maximum: 16777215
+          description: |
+            Number of consecutive locally originated connection errors before
+            ejecting a target when `split_external_local_origin_errors` is true
+            (Istio `outlierDetection.consecutiveLocalOriginFailures`). Null or 0
+            disables the local-origin bucket; ignored when
+            `split_external_local_origin_errors` is false.
+        split_external_local_origin_errors:
+          type: boolean
+          default: false
+          description: |
+            When true, locally originated connection errors are tracked in the
+            dedicated `consecutive_local_origin_failures` bucket and excluded
+            from the external 5xx and gateway buckets (Istio
+            `outlierDetection.splitExternalLocalOriginErrors`).
 
     # ── Service Discovery ──────────────────────────────────────────
     ServiceDiscoveryConfig:
@@ -24721,7 +24768,8 @@ components:
         traffic. Observes HTTP/gRPC transaction summaries, TCP/UDP stream
         disconnect summaries, and WebSocket disconnect summaries, then sends
         Trigger/Resolve notifications to Slack, Microsoft Teams, Discord,
-        generic HTTP webhooks, or SMTP email. See docs/proxy_alerts.md.
+        PagerDuty, Opsgenie, generic HTTP webhooks, or SMTP email. See
+        docs/proxy_alerts.md.
 
         Unknown top-level keys are rejected. Present values must match their
         declared types (`enabled` boolean, `quiet_hours_utc` array,
@@ -24871,13 +24919,22 @@ components:
             type: slack
             webhook_url_env: FERRUM_PLUGIN_SECRET_ALERTS_SLACK_WEBHOOK
             channel_override: "#alerts-prod"
-          pagerduty_v2:
+          ops_pagerduty:
+            type: pagerduty
+            routing_key_env: FERRUM_PLUGIN_SECRET_PAGERDUTY_ROUTING_KEY
+            region: us
+          ops_opsgenie:
+            type: opsgenie
+            api_key_env: FERRUM_PLUGIN_SECRET_OPSGENIE_API_KEY
+            region: us
+            tags: [edge, prod]
+          custom_webhook:
             type: webhook
-            url_env: FERRUM_PLUGIN_SECRET_PAGERDUTY_EVENTS_URL
+            url_env: FERRUM_PLUGIN_SECRET_ALERTS_CUSTOM_WEBHOOK_URL
             method: POST
             headers:
               Content-Type: application/json
-            body_template: '{"routing_key":"$ROUTING_KEY","event_action":"${event_action}","dedup_key":"${incident_key}","payload":{"summary":"${rule_name}: ${reason}","source":"${proxy_name}","severity":"${severity}"}}'
+            body_template: '{"event_action":"${event_action}","dedup_key":"${incident_key}","summary":"${rule_name}: ${reason}","source":"${proxy_name}","severity":"error"}'
         rules:
           - name: proxy_5xx_spike
             enabled: true
@@ -24886,7 +24943,7 @@ components:
             threshold_percent: 5.0
             min_request_count: 100
             window_seconds: 60
-            channels: [ops_slack, pagerduty_v2]
+            channels: [ops_slack, ops_pagerduty, ops_opsgenie]
             cooldown_seconds: 300
             recovery:
               resolved_window_seconds: 300
@@ -24925,6 +24982,32 @@ components:
         this pattern is the enforceable constructor approximation
         (constructor also parses the URL and rejects a missing host).
 
+    ProxyAlertsNativeHttpUrl:
+      type: string
+      minLength: 1
+      format: uri
+      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]%\s\x00-\x1f\x7f-\x9f]+\]|[^/?#:\\%\s\x00-\x1f\x7f-\x9f]+)(?::0*(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[0-9]{1,4}))?(?:[/?#][^\s\x00-\x1f\x7f-\x9f]*)?$'
+      description: |
+        Strict HTTP or HTTPS URL for native channel overrides (such as
+        PagerDuty `api_url`). Requires a host without percent-encoding or
+        backslashes, optional 0..=65535 port (leading zeros permitted), no
+        `user:pass@` userinfo, and no whitespace or C0/C1 control characters.
+        `format: uri` is a Draft 2020-12 annotation; the constructor also
+        parses the URL to validate full hostname and IPv6 literal syntax.
+
+    ProxyAlertsBaseHttpUrl:
+      type: string
+      minLength: 1
+      format: uri
+      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]%\s\x00-\x1f\x7f-\x9f]+\]|[^/?#:\\%\s\x00-\x1f\x7f-\x9f]+)(?::0*(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[0-9]{1,4}))?(?:/[^?#\s\x00-\x1f\x7f-\x9f]*)?$'
+      description: |
+        HTTP or HTTPS base URL with a host (no percent-encoding or
+        backslashes), optional 0..=65535 port (leading zeros permitted), no
+        `user:pass@` userinfo, no whitespace or C0/C1 control characters, and
+        no query string or fragment. Used by native channels that append API
+        paths (such as Opsgenie `/v2/alerts`). The constructor additionally
+        parses the URL to validate full hostname and IPv6 literal syntax.
+
     ProxyAlertsEnvName:
       type: string
       minLength: 1
@@ -24957,6 +25040,8 @@ components:
         - $ref: "#/components/schemas/ProxyAlertsDiscordChannel"
         - $ref: "#/components/schemas/ProxyAlertsWebhookChannel"
         - $ref: "#/components/schemas/ProxyAlertsEmailChannel"
+        - $ref: "#/components/schemas/ProxyAlertsPagerDutyChannel"
+        - $ref: "#/components/schemas/ProxyAlertsOpsgenieChannel"
       discriminator:
         propertyName: type
         mapping:
@@ -24965,6 +25050,8 @@ components:
           discord: "#/components/schemas/ProxyAlertsDiscordChannel"
           webhook: "#/components/schemas/ProxyAlertsWebhookChannel"
           email: "#/components/schemas/ProxyAlertsEmailChannel"
+          pagerduty: "#/components/schemas/ProxyAlertsPagerDutyChannel"
+          opsgenie: "#/components/schemas/ProxyAlertsOpsgenieChannel"
 
     ProxyAlertsSlackChannel:
       type: object
@@ -25195,6 +25282,138 @@ components:
           maximum: 120000
           default: 10000
           description: Bounds each SMTP command/reply exchange, including DATA.
+
+    ProxyAlertsPagerDutyChannel:
+      type: object
+      additionalProperties: false
+      required: [type]
+      description: |
+        Native PagerDuty Events API v2 channel. Sends `trigger` and `resolve`
+        events correlated by `dedup_key` (populated from `proxy_alerts`
+        `incident_key`). Exactly one of `routing_key` or `routing_key_env` is
+        required, and `api_url` / `api_url_env` are mutually exclusive.
+      allOf:
+        - oneOf:
+            - required: [routing_key]
+            - required: [routing_key_env]
+        - not:
+            required: [api_url, api_url_env]
+        - if:
+            anyOf:
+              - not:
+                  anyOf:
+                    - required: [api_url]
+                    - required: [api_url_env]
+              - required: [api_url]
+                properties:
+                  api_url:
+                    pattern: '^[hH][tT][tT][pP][sS]?://[eE][vV][eE][nN][tT][sS](?:\.[eE][uU])?\.[pP][aA][gG][eE][rR][dD][uU][tT][yY]\.[cC][oO][mM]\.?(?:[:/?#]|$)'
+          then:
+            properties:
+              routing_key:
+                pattern: '^[0-9a-fA-F]{32}$'
+      properties:
+        type:
+          type: string
+          enum: [pagerduty]
+        routing_key:
+          type: string
+          minLength: 1
+          maxLength: 256
+          pattern: '^[!-~]+$'
+          description: PagerDuty Events API v2 integration/routing key. Must be a 32-character hexadecimal key whenever the resolved endpoint targets native PagerDuty (`events.pagerduty.com` or `events.eu.pagerduty.com`, whether via `region`, `api_url`, or `api_url_env`); custom relay endpoints accept any printable non-whitespace ASCII token up to 256 characters. Prefer `routing_key_env` for secrets.
+        routing_key_env:
+          $ref: "#/components/schemas/ProxyAlertsEnvName"
+          description: Environment variable containing the PagerDuty Events API v2 routing key.
+        region:
+          type: string
+          enum: [us, eu]
+          default: us
+          description: PagerDuty service region (`us` -> `https://events.pagerduty.com/v2/enqueue`, `eu` -> `https://events.eu.pagerduty.com/v2/enqueue`). Ignored when `api_url` / `api_url_env` is set.
+        api_url:
+          $ref: "#/components/schemas/ProxyAlertsNativeHttpUrl"
+          description: Optional custom Events API v2 enqueue endpoint URL (overrides `region`).
+        api_url_env:
+          $ref: "#/components/schemas/ProxyAlertsEnvName"
+          description: Environment variable containing a custom PagerDuty Events API v2 enqueue URL.
+        source:
+          type: string
+          minLength: 1
+          description: Optional default `payload.source` override (defaults to proxy subject or notification source).
+        component:
+          type: string
+          minLength: 1
+          description: Optional `payload.component` value included on Trigger events.
+        group:
+          type: string
+          minLength: 1
+          description: Optional `payload.group` value included on Trigger events.
+        class:
+          type: string
+          minLength: 1
+          description: Optional `payload.class` value included on Trigger events.
+
+    ProxyAlertsOpsgenieChannel:
+      type: object
+      additionalProperties: false
+      required: [type]
+      description: |
+        Native Opsgenie Alert API v2 channel. Creates alerts at
+        `POST <base>/v2/alerts` on Trigger/Info notifications and closes them
+        at `POST <base>/v2/alerts/{alias}/close?identifierType=alias` on
+        Resolve notifications, authenticating with
+        `Authorization: GenieKey <api_key>`. Exactly one of `api_key` or
+        `api_key_env` is required, and `api_url` / `api_url_env` are mutually
+        exclusive.
+      allOf:
+        - oneOf:
+            - required: [api_key]
+            - required: [api_key_env]
+        - not:
+            required: [api_url, api_url_env]
+      properties:
+        type:
+          type: string
+          enum: [opsgenie]
+        api_key:
+          type: string
+          minLength: 1
+          pattern: '^[!-~]+$'
+          description: Opsgenie Alert API v2 integration key (printable ASCII, no whitespace or control characters). Prefer `api_key_env` for secrets.
+        api_key_env:
+          $ref: "#/components/schemas/ProxyAlertsEnvName"
+          description: Environment variable containing the Opsgenie API key.
+        region:
+          type: string
+          enum: [us, eu]
+          default: us
+          description: Opsgenie service region (`us` -> `https://api.opsgenie.com`, `eu` -> `https://api.eu.opsgenie.com`). Ignored when `api_url` / `api_url_env` is set.
+        api_url:
+          $ref: "#/components/schemas/ProxyAlertsBaseHttpUrl"
+          description: Optional custom Opsgenie Alert API base URL without query or fragment (overrides `region`).
+        api_url_env:
+          $ref: "#/components/schemas/ProxyAlertsEnvName"
+          description: Environment variable containing a custom Opsgenie Alert API base URL.
+        source:
+          type: string
+          minLength: 1
+          description: Optional `source` override (truncated to 100 characters on wire).
+        entity:
+          type: string
+          minLength: 1
+          description: Optional `entity` override (defaults to proxy subject when present).
+        tags:
+          type: array
+          maxItems: 20
+          description: Optional Opsgenie alert tags (at most 20 tags, each 1..=50 characters).
+          items:
+            type: string
+            minLength: 1
+            maxLength: 50
+        priority:
+          type: string
+          enum: [P1, P2, P3, P4, P5]
+          description: Optional static Opsgenie priority override (defaults to mapping notification severity Critical..Info -> P1..P5).
 
     ProxyAlertsRule:
       description: |

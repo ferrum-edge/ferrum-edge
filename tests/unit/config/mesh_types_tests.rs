@@ -416,6 +416,8 @@ fn service_entry_static_resolution_with_endpoints() {
             ports: HashMap::from([("https".into(), 443u16)]),
             labels: HashMap::new(),
             network: None,
+            weight: None,
+            locality: None,
         }],
         resolution: Resolution::Static,
         location: ServiceEntryLocation::MeshExternal,
