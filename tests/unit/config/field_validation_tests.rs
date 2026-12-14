@@ -4054,3 +4054,34 @@ fn node_independent_inline_pem_check_ignores_this_nodes_material_size_limit() {
         },
     );
 }
+
+/// Correct PEM framing around bytes that are not X.509 is a node-independent
+/// error: an inline client certificate (or CA) must still decode as X.509
+/// even though its validity dates are no longer checked here.
+#[test]
+fn node_independent_inline_pem_check_decodes_x509() {
+    let not_x509 = "-----BEGIN CERTIFICATE-----\nAQIDBA==\n-----END CERTIFICATE-----\n";
+    let mut proxy = make_proxy("inline-client", "/inline-client");
+    proxy.backend_scheme = Some(BackendScheme::Https);
+    proxy.backend_tls_client_cert_path = Some(not_x509.to_string());
+    proxy.backend_tls_client_key_path = Some(
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .serialize_pem(),
+    );
+    let errors = proxy
+        .validate_fields_without_node_local_material()
+        .expect_err("framed non-X.509 bytes must be refused");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("backend_tls_client_cert_path") && e.contains("X.509")),
+        "{errors:?}"
+    );
+    assert!(
+        !errors
+            .iter()
+            .any(|e| e.contains("backend_tls_client_key_path")),
+        "a well-formed inline key passes: {errors:?}"
+    );
+}
