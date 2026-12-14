@@ -350,8 +350,22 @@ fn test_proxy_http_listen_path_must_start_with_slash_or_regex_prefix() {
     let errs = proxy.validate_fields().unwrap_err();
     assert!(
         errs.iter()
-            .any(|e| e.contains("listen_path must start with '/', '~' (regex), or '=/' (exact)"))
+            .any(|e| e.contains("listen_path must start with `/`, `~` (regex), or `=/` (exact)"))
     );
+    // Issue #7720: the allowed prefixes are fixed text and must survive the
+    // startup diagnostic sanitizer used by `validate` and startup.
+    for errors in [
+        errs,
+        make_proxy("test", "=api").validate_fields().unwrap_err(),
+    ] {
+        for error in errors
+            .iter()
+            .filter(|e| e.contains("listen_path must start"))
+        {
+            let rendered = ferrum_edge::util::deserialization::sanitize_custom_message(error);
+            assert_eq!(&rendered, error, "nothing in the rule is withheld");
+        }
+    }
 }
 
 #[test]

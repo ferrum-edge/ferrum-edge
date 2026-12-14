@@ -7906,7 +7906,7 @@ impl EnvConfig {
                     return Err(
                         "FERRUM_DP_CP_GRPC_TOKEN_FILE is not supported in dp mode: a DP \
                          sends a random per-process node_id and ConfigSync.Subscribe requires \
-                         the token's sub to equal it, so the CP would refuse the token. Use \
+                         the `sub` claim of the token to equal it, so the CP would refuse the token. Use \
                          FERRUM_CP_DP_GRPC_JWT_SECRET (plus FERRUM_CP_DP_GRPC_JWT_KEY_ID \
                          against a trust-bundle CP) instead"
                             .into(),
