@@ -7216,7 +7216,12 @@ fn omitted_plugin_config_is_the_documented_empty_object() {
     // A plugin whose schema requires `config` keeps the old refusal: the
     // omission is `null`, which its constructor rejects, so an omitted
     // `request_termination` config never becomes the 503-everything `{}`.
-    for plugin_name in ["request_termination", "correlation_id", "cors"] {
+    for plugin_name in [
+        "request_termination",
+        "mesh_outbound_registry",
+        "correlation_id",
+        "cors",
+    ] {
         let omitted: ferrum_edge::config::types::PluginConfig = serde_json::from_value(json!({
             "plugin_name": plugin_name,
             "scope": "global",

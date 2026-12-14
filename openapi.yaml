@@ -14481,6 +14481,7 @@ components:
                     plugin_name:
                       const: mesh_outbound_registry
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/MeshOutboundRegistryConfig"

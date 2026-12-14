@@ -3674,9 +3674,9 @@ pub struct PluginConfig {
 /// Built-in plugins whose OpenAPI `PluginConfigBase` branch declares `config`
 /// required while enabled. An omitted `config` is not defaulted to `{}` for
 /// them: several accept `{}` with a consequential meaning (an empty
-/// `request_termination` config answers every request with `503`), so an
-/// accidental omission must keep being refused rather than silently enable
-/// that default. Pinned to `openapi.yaml` by
+/// `request_termination` config answers every request with `503`; an empty
+/// `mesh_outbound_registry` admits no egress destination), so an accidental
+/// omission must keep being refused rather than silently enable that default. Pinned to `openapi.yaml` by
 /// `omitted_plugin_config_is_the_documented_empty_object`.
 pub const PLUGINS_REQUIRING_EXPLICIT_CONFIG: &[&str] = &[
     "a2a_gateway",
@@ -3710,6 +3710,7 @@ pub const PLUGINS_REQUIRING_EXPLICIT_CONFIG: &[&str] = &[
     "load_testing",
     "loki_logging",
     "mcp_gateway",
+    "mesh_outbound_registry",
     "mesh_route_dispatch",
     "oauth2_introspection",
     "oidc_relying_party",
