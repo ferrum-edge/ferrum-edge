@@ -1285,8 +1285,8 @@ pub(super) fn endpoint_route_backends_for_service(
     let Some(service) = acc.core.services.get(&service_key) else {
         return Vec::new();
     };
-    if service.has_selector
-        && !service.cluster_ips.is_empty()
+    let pinned_cluster_ip = service.has_selector && !service.cluster_ips.is_empty();
+    if pinned_cluster_ip
         && !(pin_cluster_ip_endpoints
             && acc.options.includes_pod_namespace(namespace)
             && acc
@@ -1296,17 +1296,39 @@ pub(super) fn endpoint_route_backends_for_service(
         return Vec::new();
     }
 
-    let service_port_spec = service
-        .ports
-        .iter()
-        .find(|candidate| candidate.port == service_port);
+    // An HTTP-family backendRef is TCP: prefer the TCP Service port of that
+    // number over a UDP/DTLS port sharing it (`443/UDP` beside `443/TCP`).
+    let tcp_port_spec = service.ports.iter().find(|candidate| {
+        candidate.port == service_port
+            && !matches!(candidate.protocol, AppProtocol::Udp | AppProtocol::Dtls)
+    });
+    let service_port_spec = if pinned_cluster_ip {
+        // kube-proxy forwards a ClusterIP Service port only to the slice port
+        // of the same name, so the pinned expansion takes exactly that and
+        // none of the manual-slice fallbacks below.
+        let Some(spec) = tcp_port_spec else {
+            return Vec::new();
+        };
+        Some(spec)
+    } else {
+        tcp_port_spec.or_else(|| {
+            service
+                .ports
+                .iter()
+                .find(|candidate| candidate.port == service_port)
+        })
+    };
     let mut seen = BTreeSet::new();
     let mut backends = Vec::new();
     for slice in acc.core.endpoint_slices.iter().filter(|slice| {
         slice.service_key == service_key && slice.backend_kind == EndpointSliceBackendKind::Service
     }) {
-        let Some(target_port) = endpoint_backend_port(service_port_spec, service_port, slice)
-        else {
+        let target_port = if pinned_cluster_ip {
+            controller_slice_endpoint_port(service_port_spec, slice)
+        } else {
+            endpoint_backend_port(service_port_spec, service_port, slice)
+        };
+        let Some(target_port) = target_port else {
             continue;
         };
         for endpoint in slice.endpoints.iter().filter(|endpoint| endpoint.ready) {
@@ -2058,15 +2080,19 @@ fn service_import_endpoint_port(
     }
 }
 
-fn endpoint_backend_port(
+/// The slice port that carries one Service port: the slice port of the same
+/// name, or a single unnamed slice port for an unnamed Service port. This is
+/// exactly what the EndpointSlice controller writes and what kube-proxy reads.
+fn controller_slice_endpoint_port(
     service_port_spec: Option<&ServicePort>,
-    service_port: u16,
     slice: &CoreEndpointSlice,
 ) -> Option<u16> {
     // EndpointSlice port names correspond to Service port names, not named
     // targetPorts (which name container ports). The slice already resolved
     // the container number and is authoritative for direct endpoint dials.
-    let endpoint_port = if let Some(name) = service_port_spec.and_then(|port| port.name.as_deref())
+    if let Some(name) = service_port_spec
+        .and_then(|port| port.name.as_deref())
+        .filter(|name| !name.is_empty())
     {
         slice
             .ports
@@ -2078,7 +2104,15 @@ fn endpoint_backend_port(
             [only] if only.name.is_none() => only.port,
             _ => None,
         }
-    };
+    }
+}
+
+fn endpoint_backend_port(
+    service_port_spec: Option<&ServicePort>,
+    service_port: u16,
+    slice: &CoreEndpointSlice,
+) -> Option<u16> {
+    let endpoint_port = controller_slice_endpoint_port(service_port_spec, slice);
     match service_port_spec.and_then(|port| port.target_port.as_ref()) {
         // Kubernetes also defaults targetPort to the Service port; neither
         // that default nor an explicit number overrides a matching slice.

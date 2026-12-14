@@ -703,3 +703,121 @@ fn session_persistence_without_pod_discovery_keeps_service_dns_and_warns() {
         result.warnings
     );
 }
+
+fn cluster_ip_service(name: &str, ports: Value) -> K8sObject {
+    object(
+        "Service",
+        "v1",
+        name,
+        json!({"clusterIP": "10.96.0.60", "selector": {"app": name}, "ports": ports}),
+    )
+}
+
+#[test]
+fn persistent_traffic_split_keeps_service_targets() {
+    // The consistent-hash ring does not weight targets, so expanding a split
+    // onto Pods would skew it by Pod count; a split keeps one target per
+    // Service.
+    let mut objects = cluster_ip_service_objects();
+    objects.push(cluster_ip_service(
+        "echo-v2",
+        json!([{"name": "http", "port": 80, "targetPort": 8080}]),
+    ));
+    objects.push(object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "split",
+        json!({
+            "hostnames": ["split.example.com"],
+            "rules": [{
+                "backendRefs": [
+                    {"name": "echo", "port": 80, "weight": 50},
+                    {"name": "echo-v2", "port": 80, "weight": 50}
+                ],
+                "sessionPersistence": {"sessionName": "sid", "type": "Cookie"}
+            }]
+        }),
+    ));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    assert_eq!(
+        sorted_targets(&result.config.upstreams[0]),
+        vec![
+            ("echo-v2.default.svc.cluster.local".to_string(), 80),
+            ("echo.default.svc.cluster.local".to_string(), 80),
+        ],
+    );
+}
+
+#[test]
+fn zero_weight_backend_policy_does_not_pin_the_active_service() {
+    // A zero-weight canary's BackendLBPolicy neither gives the rule session
+    // persistence nor changes how the active Service is dialed.
+    let mut objects = cluster_ip_service_objects();
+    objects.push(cluster_ip_service(
+        "canary",
+        json!([{"name": "http", "port": 80, "targetPort": 8080}]),
+    ));
+    objects.push(object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "canary",
+        json!({
+            "hostnames": ["canary.example.com"],
+            "rules": [{
+                "backendRefs": [
+                    {"name": "echo", "port": 80},
+                    {"name": "canary", "port": 80, "weight": 0}
+                ]
+            }]
+        }),
+    ));
+    objects.push(object(
+        "XBackendTrafficPolicy",
+        "gateway.networking.x-k8s.io/v1alpha1",
+        "canary-sticky",
+        json!({
+            "targetRefs": [{"group": "", "kind": "Service", "name": "canary"}],
+            "sessionPersistence": {"type": "Cookie", "sessionName": "canary"}
+        }),
+    ));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert!(
+        result.config.upstreams.is_empty(),
+        "{:?}",
+        result.config.upstreams
+    );
+    assert_eq!(result.config.proxies.len(), 1);
+    assert_eq!(
+        result.config.proxies[0].backend_host,
+        "echo.default.svc.cluster.local"
+    );
+}
+
+#[test]
+fn pinned_cluster_ip_expansion_uses_the_tcp_service_port() {
+    // `80/UDP` listed before `80/TCP`: the HTTP backendRef is TCP, so the
+    // pinned Pods are dialed on the TCP port's slice port.
+    let mut objects = cluster_ip_service_objects();
+    objects[0] = cluster_ip_service(
+        "echo",
+        json!([
+            {"name": "quic", "port": 80, "protocol": "UDP", "targetPort": 8443},
+            {"name": "http", "port": 80, "protocol": "TCP", "targetPort": 8080}
+        ]),
+    );
+    objects[0].spec["selector"] = json!({"app": "echo"});
+    objects[1].spec["ports"] = json!([
+        {"name": "quic", "port": 8443, "protocol": "UDP"},
+        {"name": "http", "port": 8080, "protocol": "TCP"}
+    ]);
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    assert_eq!(sorted_targets(&result.config.upstreams[0]), pod_targets());
+}

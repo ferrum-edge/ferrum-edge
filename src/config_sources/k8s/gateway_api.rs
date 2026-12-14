@@ -867,43 +867,51 @@ fn parse_gateway_api_duration_secs(
     Ok(secs)
 }
 
-/// Whether a route rule will resolve session persistence, decided before its
-/// backends are materialized: a rule-level `sessionPersistence`, or a
-/// Service-targeted `BackendLBPolicy` / `XBackendTrafficPolicy` session on any
-/// core Service the rule references (the same lookup
-/// [`resolve_rule_session_persistence`] applies to the whole rule). Such a rule
-/// expands selector-backed ClusterIP Services onto their Pod endpoints, so the
-/// session binds a Pod rather than the Service VIP (issues #7835, #7846).
+/// Whether a route rule's backends should be pinned to Pod endpoints for
+/// session persistence, decided before they are materialized (issues #7835,
+/// #7846).
+///
+/// True when the rule has exactly ONE non-zero-weight backendRef and resolves
+/// session persistence: a rule-level `sessionPersistence`, or a
+/// Service-targeted `BackendLBPolicy` / `XBackendTrafficPolicy` session on
+/// that backendRef's core Service (the lookup
+/// [`resolve_rule_session_persistence`] applies). Such a rule expands a
+/// selector-backed ClusterIP Service onto its Pod endpoints, so the session
+/// binds a Pod rather than the Service VIP.
+///
+/// A traffic split (several non-zero-weight backendRefs) is left as it is: the
+/// consistent-hash ring places a fixed number of virtual nodes per target and
+/// does not weight them, so expanding Services with different Pod counts would
+/// skew the split by Pod count. Zero-weight backendRefs never take part.
 fn rule_requests_session_persistence(
     object: &K8sObject,
     rule: &Value,
     acc: &K8sAccumulator,
 ) -> bool {
-    if rule.get("sessionPersistence").is_some() {
-        return true;
-    }
-    if acc.gateway_api_backend_session_policies.is_empty() {
-        return false;
-    }
-    rule.get("backendRefs")
+    let mut active = rule
+        .get("backendRefs")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|backend_ref| {
-            matches!(string_field(backend_ref, "group"), None | Some(""))
-                && matches!(string_field(backend_ref, "kind"), None | Some("Service"))
-        })
-        .filter_map(|backend_ref| {
-            let name = string_field(backend_ref, "name")?;
-            let namespace =
-                string_field(backend_ref, "namespace").unwrap_or(&object.metadata.namespace);
-            Some((namespace.to_string(), name.to_string()))
-        })
-        .any(|key| {
-            acc.gateway_api_backend_session_policies
-                .get(&key)
-                .is_some_and(|policy| policy.session.is_some())
-        })
+        .filter(|backend_ref| backend_ref.get("weight").and_then(Value::as_u64) != Some(0));
+    let (Some(backend_ref), None) = (active.next(), active.next()) else {
+        return false;
+    };
+    if rule.get("sessionPersistence").is_some() {
+        return true;
+    }
+    if !matches!(string_field(backend_ref, "group"), None | Some(""))
+        || !matches!(string_field(backend_ref, "kind"), None | Some("Service"))
+    {
+        return false;
+    }
+    let Some(name) = string_field(backend_ref, "name") else {
+        return false;
+    };
+    let namespace = string_field(backend_ref, "namespace").unwrap_or(&object.metadata.namespace);
+    acc.gateway_api_backend_session_policies
+        .get(&(namespace.to_string(), name.to_string()))
+        .is_some_and(|policy| policy.session.is_some())
 }
 
 fn resolve_rule_session_persistence(
