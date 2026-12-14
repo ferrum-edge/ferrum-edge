@@ -248,8 +248,8 @@ async fn request_waiting_for_stream_credit_times_out_at_the_read_timeout() {
         Err(error) => error,
     };
     assert!(
-        error.is_read_timeout(),
-        "the stream-credit wait must end in the typed read timeout: {error}"
+        error.is_read_timeout() && error.is_stream_credit_timeout(),
+        "the stream-credit wait must end in the typed credit timeout: {error}"
     );
     assert!(
         started.elapsed() < Duration::from_secs(3),
@@ -278,9 +278,11 @@ async fn request_waiting_for_stream_credit_times_out_at_the_read_timeout() {
             "the backend's only stream is held; got status {}",
             response.status
         ),
+        // The typed marker is what keeps the streaming-upload entry points
+        // from evicting the healthy connection.
         Err(error) => assert!(
-            error.is_read_timeout(),
-            "the stream-credit wait must end in the typed read timeout: {error}"
+            error.is_read_timeout() && error.is_stream_credit_timeout(),
+            "the stream-credit wait must end in the typed credit timeout: {error}"
         ),
     }
     assert_eq!(

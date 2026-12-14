@@ -2092,11 +2092,6 @@ async fn open_h3_backend_request_stream(
     let Some(credit_deadline) = credit_deadline else {
         return await_h3_dispatch(auth, false, None, open).await;
     };
-    let credit_timeout = || {
-        H3PoolError::read_timeout(H3StreamCreditTimeout {
-            timeout_ms: stream_open_timeout_ms,
-        })
-    };
     // An expiry observed late belongs to the earlier bound. When the credit
     // bound is not later than the request's authorization lifetime and client
     // deadline, it is checked on its own first.
@@ -2105,47 +2100,43 @@ async fn open_h3_backend_request_stream(
         .at
         .is_none_or(|lifetime_at| credit_deadline <= lifetime_at);
     if credit_first {
-        match await_h3_stream_credit(open.as_mut(), credit_deadline).await {
-            Some(opened) => return opened,
-            None if !open
-                .as_mut()
-                .take_value()
-                .is_some_and(AtomicBool::into_inner) =>
-            {
-                return Err(credit_timeout());
-            }
-            // The stream is open and its HEADERS write is in progress: finish
-            // it rather than truncate the frame.
-            None => {}
+        if let Some(settled) =
+            await_h3_stream_credit(open.as_mut(), credit_deadline, stream_open_timeout_ms).await
+        {
+            return settled;
         }
+        // The stream is open and its HEADERS write is in progress: finish it
+        // rather than truncate the frame.
         return await_h3_dispatch(auth, false, None, open).await;
     }
     await_h3_dispatch(auth, false, None, async {
-        match await_h3_stream_credit(open.as_mut(), credit_deadline).await {
-            Some(opened) => opened,
-            None if !open
-                .as_mut()
-                .take_value()
-                .is_some_and(AtomicBool::into_inner) =>
-            {
-                Err(credit_timeout())
-            }
+        match await_h3_stream_credit(open.as_mut(), credit_deadline, stream_open_timeout_ms).await {
+            Some(settled) => settled,
             None => open.await,
         }
     })
     .await
 }
 
-/// Poll the request-stream open until it completes (`Some`) or the credit
-/// deadline passes (`None`). The deadline is checked before every poll, so a
-/// wake that arrives after it cannot open a stream past the bound.
-async fn await_h3_stream_credit<F: std::future::Future>(
-    mut open: std::pin::Pin<&mut F>,
+/// Wait for the request-stream open under the credit deadline. `Some` is the
+/// settled result; `None` means the bound passed while the stream's HEADERS
+/// write was in progress, which the caller lets finish.
+///
+/// The deadline is checked before every poll, so a wake that arrives after it
+/// cannot open a stream past the bound. A failure that completes after the
+/// deadline without a stream settles as the bound, like any late failure under
+/// [`await_h3_dispatch`]; once the stream opened, a failure is the write's own.
+async fn await_h3_stream_credit<F>(
+    mut open: std::pin::Pin<&mut tokio::task::futures::TaskLocalFuture<AtomicBool, F>>,
     deadline: tokio::time::Instant,
-) -> Option<F::Output> {
+    timeout_ms: u64,
+) -> Option<H3PoolResult<H3RequestStream>>
+where
+    F: std::future::Future<Output = H3PoolResult<H3RequestStream>>,
+{
     let expiry = tokio::time::sleep_until(deadline);
     tokio::pin!(expiry);
-    std::future::poll_fn(|cx| {
+    let waited = std::future::poll_fn(|cx| {
         if tokio::time::Instant::now() >= deadline {
             return std::task::Poll::Ready(None);
         }
@@ -2154,7 +2145,31 @@ async fn await_h3_stream_credit<F: std::future::Future>(
         }
         std::future::Future::poll(expiry.as_mut(), cx).map(|()| None)
     })
-    .await
+    .await;
+    let late = tokio::time::Instant::now() >= deadline;
+    let timed_out = || {
+        Err(H3PoolError::read_timeout(H3StreamCreditTimeout {
+            timeout_ms,
+        }))
+    };
+    match waited {
+        Some(Ok(stream)) => Some(Ok(stream)),
+        Some(Err(error)) if !late => Some(Err(error)),
+        Some(Err(error)) => Some(if h3_request_stream_opened(open.as_mut()) {
+            Err(error)
+        } else {
+            timed_out()
+        }),
+        None if h3_request_stream_opened(open.as_mut()) => None,
+        None => Some(timed_out()),
+    }
+}
+
+/// Whether the scoped open was granted its stream (see `H3_REQUEST_STREAM_OPENED`).
+fn h3_request_stream_opened<F: std::future::Future>(
+    open: std::pin::Pin<&mut tokio::task::futures::TaskLocalFuture<AtomicBool, F>>,
+) -> bool {
+    open.take_value().is_some_and(AtomicBool::into_inner)
 }
 
 async fn recv_h3_response_under_authorization(
