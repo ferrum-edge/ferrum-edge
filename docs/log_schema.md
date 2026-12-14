@@ -671,9 +671,11 @@ Family-specific notes:
   `FINAL` reads behind the hourly/daily/monthly rollup views keep only one of
   them. Ferrum cannot inspect the remote table, so preserving the destination
   sort key is the operator's responsibility.
-  `received_at` stays an epoch-nanosecond integer: its representation is fixed
-  by the column it inserts into, so `timestamp_format` is rejected rather than
-  silently changing a column's type. The durable spool artifact is a copy of the delivery body and is replayed
+  `received_at` is always the decimal Unix seconds string
+  (`"1797217874.424645200"`, the version-neutral `DateTime64(9)` form; see the
+  [JSONEachRow wire contract](plugins/api_chargeback_sink.md#jsoneachrow-wire-contract)):
+  its representation is fixed by the column it inserts into, so
+  `timestamp_format` is rejected rather than silently changing a column's type. The durable spool artifact is a copy of the delivery body and is replayed
   verbatim, so a spool file written before a schema change replays under the
   schema in force when it was written. The retained-byte reservation for a
   batch adds a precomputed worst-case per-row surcharge for the projection, so

@@ -17,6 +17,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`api_chargeback_sink` charge rows land in ClickHouse 26.8 and later
+  (#7643).** `received_at` was serialized as a bare epoch-nanosecond JSON
+  integer. ClickHouse 26.8 changed `input_format_read_datetime_number_as_raw_value`
+  to `0`, so that integer is read as Unix seconds, overflows `DateTime64(9)`, and
+  every INSERT failed with `Code: 407` (HTTP 500, rows retried from the spool
+  forever). `received_at` is now a JSON string of decimal Unix seconds with nine
+  fractional digits (`"1797217874.424645200"`), which ClickHouse 24.8 through
+  26.8+ all parse to the same nanosecond instant. **Wire change:** consumers that
+  read the JSONEachRow body or spool artifacts directly, or that insert into a
+  non-`DateTime64` `received_at` column, see a string instead of an integer.
+  Spool files written by an older build still carry the integer; drain them on
+  26.8+ with `insert_query_params: {input_format_read_datetime_number_as_raw_value: "1"}`
+  (see the plugin's JSONEachRow wire contract). Service Integration CI now also
+  runs the ClickHouse round trip against 26.8.
+
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
   The HTTP/3 cross-protocol plain bridge's three remaining direct request-side
   error terminals — `413` for an oversized declared `Content-Length` on a

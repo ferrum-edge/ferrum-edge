@@ -2353,7 +2353,7 @@ charge-event fields. Supported derived kinds are `status_class` (from billable
 for `status_code >= 500` or nonzero `grpc_status`, otherwise `ok`).
 `summary_type`, `timestamp_format`, and `metadata` are rejected by key presence,
 even with null/default values, and `backend_host` is rejected. `received_at`
-remains an epoch-nanosecond integer.
+keeps its fixed decimal Unix seconds string form (`"1797217874.424645200"`).
 
 `schema` and `schema_ref` are mutually exclusive by key presence. `schema_ref`
 must be a nonempty registered name whose definition also satisfies the sink

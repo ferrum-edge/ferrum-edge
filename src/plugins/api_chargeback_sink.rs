@@ -1398,9 +1398,113 @@ impl Default for ApiChargebackSinkConfig {
     }
 }
 
+/// JSONEachRow wire form of [`ChargeEvent::received_at`]: the epoch-nanosecond
+/// instant as a JSON *string* of decimal Unix seconds with exactly nine
+/// fractional digits (`"1774000000.123456789"`).
+///
+/// ClickHouse 26.8 flipped `input_format_read_datetime_number_as_raw_value`
+/// from 1 to 0, so an unquoted integer bound for a `DateTime64` column is read
+/// as Unix *seconds* and an epoch-nanosecond value overflows (`Code: 407`).
+/// The quoted decimal-seconds form is parsed to the same instant by every
+/// supported ClickHouse release (24.8 through 26.8+), independent of that
+/// setting and of the column's timezone. A quoted all-digit string is not a
+/// safe alternative: 26.8+ picks its unit from the digit count (10 = seconds,
+/// 13 = millis, 16 = micros, 19 = nanos) while older releases read raw ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceivedAtWire(pub i64);
+
+impl std::fmt::Display for ReceivedAtWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sign = if self.0 < 0 { "-" } else { "" };
+        let magnitude = self.0.unsigned_abs();
+        write!(
+            f,
+            "{sign}{}.{:09}",
+            magnitude / 1_000_000_000,
+            magnitude % 1_000_000_000
+        )
+    }
+}
+
+impl Serialize for ReceivedAtWire {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl ReceivedAtWire {
+    /// Parse the decimal-seconds wire form back into epoch nanoseconds.
+    fn parse(text: &str) -> Option<i64> {
+        let (negative, unsigned) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let (seconds, fraction) = unsigned.split_once('.')?;
+        if seconds.is_empty()
+            || fraction.is_empty()
+            || fraction.len() > 9
+            || !seconds.bytes().all(|b| b.is_ascii_digit())
+            || !fraction.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let seconds: i128 = seconds.parse().ok()?;
+        let mut nanos: i128 = fraction.parse().ok()?;
+        for _ in fraction.len()..9 {
+            nanos *= 10;
+        }
+        let magnitude = seconds.checked_mul(1_000_000_000)?.checked_add(nanos)?;
+        i64::try_from(if negative { -magnitude } else { magnitude }).ok()
+    }
+}
+
+fn serialize_received_at<S: serde::Serializer>(
+    received_at: &i64,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    ReceivedAtWire(*received_at).serialize(serializer)
+}
+
+/// Accept both the current decimal-seconds string and the pre-#7643 bare
+/// epoch-nanosecond integer, so rows written by either release read back.
+fn deserialize_received_at<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<i64, D::Error> {
+    struct ReceivedAtVisitor;
+
+    impl serde::de::Visitor<'_> for ReceivedAtVisitor {
+        type Value = i64;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("decimal Unix seconds string or epoch-nanosecond integer")
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<i64, E> {
+            Ok(value)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<i64, E> {
+            i64::try_from(value).map_err(|_| E::custom("received_at out of range"))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<i64, E> {
+            ReceivedAtWire::parse(value)
+                .ok_or_else(|| E::custom(format!("invalid received_at {value:?}")))
+        }
+    }
+
+    deserializer.deserialize_any(ReceivedAtVisitor)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChargeEvent {
     pub event_id: String,
+    /// Emission time in Unix epoch nanoseconds. Serialized through
+    /// [`ReceivedAtWire`] (a decimal-seconds string), never as a bare integer.
+    #[serde(
+        serialize_with = "serialize_received_at",
+        deserialize_with = "deserialize_received_at"
+    )]
     pub received_at: i64,
     pub node_id: String,
     pub namespace: String,
@@ -1560,7 +1664,7 @@ impl SchemaSerializable for ChargeEvent {
         // a projected row and a native row agree on presence, not just naming.
         match source {
             "event_id" => map.serialize_entry(out_key, &self.event_id),
-            "received_at" => map.serialize_entry(out_key, &self.received_at),
+            "received_at" => map.serialize_entry(out_key, &ReceivedAtWire(self.received_at)),
             "node_id" => map.serialize_entry(out_key, &self.node_id),
             "namespace" => map.serialize_entry(out_key, &self.namespace),
             "consumer_id" => map.serialize_entry(out_key, &self.consumer_id),
