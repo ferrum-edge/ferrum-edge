@@ -90,18 +90,19 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           {{- /* Declare only the ports a listener actually binds (issue #7787):
-               the same predicates gate the Services and the NetworkPolicy. */}}
+               the same listener predicates gate the Services (widened only when
+               a ferrum.conf may supply TLS, see confFileConfigured). */}}
           ports:
             {{- if eq (include "ferrum-gateway.proxyHttpListenerActive" .) "true" }}
             - name: proxy-http
               containerPort: {{ $ports.proxyHttp }}
               protocol: TCP
             {{- end }}
-            {{- if eq (include "ferrum-gateway.proxyHttpsListenerActive" .) "true" }}
+            {{- if eq (include "ferrum-gateway.proxyHttpsContainerPort" .) "true" }}
             - name: proxy-https
               containerPort: {{ $ports.proxyHttps }}
               protocol: TCP
-            {{- if eq (include "ferrum-gateway.proxyHttp3ListenerActive" .) "true" }}
+            {{- if eq (include "ferrum-gateway.proxyHttp3ContainerPort" .) "true" }}
             {{/* HTTP/3 (QUIC) listens on the same HTTPS port over UDP; declare the
                  UDP container port the proxy Service targets by name. */}}
             - name: proxy-h3-udp
@@ -114,7 +115,7 @@ spec:
               containerPort: {{ $ports.adminHttp }}
               protocol: TCP
             {{- end }}
-            {{- if eq (include "ferrum-gateway.adminHttpsListenerActive" .) "true" }}
+            {{- if eq (include "ferrum-gateway.adminHttpsContainerPort" .) "true" }}
             - name: admin-https
               containerPort: {{ $ports.adminHttps }}
               protocol: TCP

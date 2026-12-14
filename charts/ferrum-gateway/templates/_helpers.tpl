@@ -208,6 +208,43 @@ app.kubernetes.io/managed-by: {{ $ctx.Release.Service }}
 {{- if and (hasKey $ports "adminHttps") (ne ($ports.adminHttps | toString) "0") $adminTlsSet -}}true{{- end -}}
 {{- end -}}
 
+{{/* "true" when the pod points the binary at a ferrum.conf (FERRUM_CONF_PATH in
+     env or extraEnv). That file can set TLS paths the chart cannot read, so
+     the Deployment keeps declaring the HTTPS container ports there as it did
+     before issue #7787 (named probes or Services may target them). The
+     Services and Alt-Svc env keep following the listener predicates. */}}
+{{- define "ferrum-gateway.confFileConfigured" -}}
+{{- $set := false -}}
+{{- $env := .Values.env | default dict -}}
+{{- if and (hasKey $env "FERRUM_CONF_PATH") (trim (toString (get $env "FERRUM_CONF_PATH"))) -}}{{- $set = true -}}{{- end -}}
+{{- range $entry := .Values.extraEnv | default list -}}
+{{- if eq (toString $entry.name) "FERRUM_CONF_PATH" -}}
+{{- if or $entry.valueFrom (trim (toString ($entry.value | default ""))) -}}{{- $set = true -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $set -}}true{{- end -}}
+{{- end -}}
+
+{{/* Container-port predicates: the listener predicates, widened to the port
+     value alone (minus cp's proxy ports) when a ferrum.conf may supply TLS. */}}
+{{- define "ferrum-gateway.proxyHttpsContainerPort" -}}
+{{- $ports := .Values.ports | default dict -}}
+{{- $confFile := eq (include "ferrum-gateway.confFileConfigured" .) "true" -}}
+{{- $portSet := and (ne .Values.mode "cp") (hasKey $ports "proxyHttps") (ne ($ports.proxyHttps | toString) "0") -}}
+{{- if or (eq (include "ferrum-gateway.proxyHttpsListenerActive" .) "true") (and $confFile $portSet) -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ferrum-gateway.proxyHttp3ContainerPort" -}}
+{{- if and (eq (include "ferrum-gateway.proxyHttpsContainerPort" .) "true") (eq (include "ferrum-gateway.http3Enabled" .) "true") -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ferrum-gateway.adminHttpsContainerPort" -}}
+{{- $ports := .Values.ports | default dict -}}
+{{- $confFile := eq (include "ferrum-gateway.confFileConfigured" .) "true" -}}
+{{- $portSet := and (hasKey $ports "adminHttps") (ne ($ports.adminHttps | toString) "0") -}}
+{{- if or (eq (include "ferrum-gateway.adminHttpsListenerActive" .) "true") (and $confFile $portSet) -}}true{{- end -}}
+{{- end -}}
+
 {{/* "true" when the proxy Service publishes the HTTPS port on UDP for QUIC.
      Single source of truth for templates/service.yaml (the https-quic port) and
      the Alt-Svc advertisement env (ferrum-gateway.http3AdvertisedPortEnv). */}}

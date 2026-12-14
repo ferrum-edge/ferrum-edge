@@ -62,14 +62,37 @@ fn deployment_container_ports_use_the_listener_predicates() {
     let deployment = read("templates/deployment.yaml");
     for (port, predicate) in [
         ("proxy-http", "ferrum-gateway.proxyHttpListenerActive"),
-        ("proxy-https", "ferrum-gateway.proxyHttpsListenerActive"),
-        ("proxy-h3-udp", "ferrum-gateway.proxyHttp3ListenerActive"),
-        ("admin-https", "ferrum-gateway.adminHttpsListenerActive"),
+        ("proxy-https", "ferrum-gateway.proxyHttpsContainerPort"),
+        ("proxy-h3-udp", "ferrum-gateway.proxyHttp3ContainerPort"),
+        ("admin-https", "ferrum-gateway.adminHttpsContainerPort"),
     ] {
         let guard = guard_of(&deployment, port);
         assert!(
             guard.contains(predicate),
             "container port {port} must be gated by {predicate} (issue #7787), got: {guard}"
+        );
+    }
+    // The container-port helpers are the listener predicates, widened only when
+    // a ferrum.conf may supply TLS the chart cannot see.
+    let helpers = read("templates/_helpers.tpl");
+    for (helper, listener) in [
+        (
+            "ferrum-gateway.proxyHttpsContainerPort",
+            "ferrum-gateway.proxyHttpsListenerActive",
+        ),
+        (
+            "ferrum-gateway.adminHttpsContainerPort",
+            "ferrum-gateway.adminHttpsListenerActive",
+        ),
+    ] {
+        let body = helpers
+            .split(&format!("{{{{- define \"{helper}\" -}}}}"))
+            .nth(1)
+            .and_then(|rest| rest.split("{{- end -}}\n\n").next())
+            .unwrap_or_else(|| panic!("_helpers.tpl must define {helper}"));
+        assert!(
+            body.contains(listener) && body.contains("ferrum-gateway.confFileConfigured"),
+            "{helper} must be {listener} or a configured ferrum.conf"
         );
     }
 }
@@ -174,7 +197,7 @@ fn container_port_names(deployment: &str) -> Vec<String> {
 
 #[test]
 fn helm_omits_ports_whose_listener_does_not_start() {
-    let cases: [(&str, &[&str], &[&str]); 5] = [
+    let cases: [(&str, &[&str], &[&str]); 6] = [
         (
             // HTTP/3 requested, but no frontend or admin TLS: neither HTTPS
             // listener (nor QUIC) starts.
@@ -197,6 +220,22 @@ fn helm_omits_ports_whose_listener_does_not_start() {
                 "tls.frontend.secretName=frontend-tls",
                 "tls.admin.enabled=true",
                 "tls.admin.secretName=admin-tls",
+            ],
+            &[
+                "proxy-http",
+                "proxy-https",
+                "proxy-h3-udp",
+                "admin-http",
+                "admin-https",
+            ],
+        ),
+        (
+            // A ferrum.conf may carry TLS paths the chart cannot read, so the
+            // HTTPS container ports stay declared as before.
+            "file-values.yaml",
+            &[
+                "env.FERRUM_ENABLE_HTTP3=true",
+                "env.FERRUM_CONF_PATH=/etc/ferrum/ferrum.conf",
             ],
             &[
                 "proxy-http",

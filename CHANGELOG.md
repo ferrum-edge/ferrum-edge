@@ -46,7 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and admin Services now share one set of listener predicates in
   `_helpers.tpl`, so the pod no longer advertises refused ports, and a `cp`
   release's NetworkPolicy no longer opens `streamPorts`. Services render as
-  before.
+  before. When `FERRUM_CONF_PATH` is set the HTTPS container ports stay declared
+  as before, since a `ferrum.conf` can supply TLS the chart cannot read.
 
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
