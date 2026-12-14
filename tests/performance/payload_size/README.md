@@ -132,6 +132,19 @@ stops only the gateway/backend/Envoy PIDs this run started (graceful `SIGTERM`,
 bounded wait, then `SIGKILL`), never whatever else happens to be listening on
 those ports.
 
+## Missing measurements and HTTP/3
+
+A selected measurement that produced no samples at all (no report, or zero
+completed requests) still gets its row and JSON file, but the script then lists
+it and exits 1, so an automated caller cannot mistake it for success. Standard
+mode saves each leg as `<type>_<size>_gateway.json` and, unless
+`--skip-direct`, `<type>_<size>_direct.json`.
+
+HTTP/3 rows start the gateway with `FERRUM_ENABLE_HTTP3=true` (the listener is
+off by default) and wait for the gateway's QUIC socket on UDP 8443 before
+measuring; every other row pins it to `false`, so an inherited value never
+changes what a row measures.
+
 ## Architecture
 
 ```
