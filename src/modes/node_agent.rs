@@ -1196,6 +1196,22 @@ pub async fn run(
     shutdown_tx: crate::overload::ShutdownSender,
 ) -> Result<(), anyhow::Error> {
     let config = NodeAgentConfig::from_env_config(&env_config).map_err(anyhow::Error::msg)?;
+    log_node_agent_startup(&config);
+    if matches!(config.fallback_mode, FallbackMode::Iptables) {
+        // Accepted for compatibility, but no longer a way to keep a degraded
+        // node serving (issue #7851): see `handle_fallback`.
+        warn!(
+            "FERRUM_NODE_AGENT_FALLBACK_MODE=iptables is deprecated: a node that fails the eBPF \
+             kernel probe now refuses startup exactly like fallback_mode=fail (after removing any \
+             Ferrum host iptables capture rules an earlier release left behind). Set \
+             FERRUM_NODE_AGENT_FALLBACK_MODE=fail"
+        );
+        // First, before anything below can fail: stale host jumps cut the
+        // node off whatever happens next (topology read error, admin bind
+        // error, failed probe, Ambient refusal, healthy eBPF start).
+        remove_stale_fallback_host_rules(&mut execute_owned_iptables_commands).await;
+    }
+
     // Read before any listener starts, so the `?` needs no cleanup.
     // `from_env_config` already refused an unparseable value.
     let ambient_topology = node_agent_mesh_topology().map_err(anyhow::Error::msg)?
@@ -1205,18 +1221,6 @@ pub async fn run(
     let startup_ready = Arc::new(AtomicBool::new(false));
     let admin_handles =
         start_node_agent_admin_listeners(&env_config, &shutdown_tx, startup_ready.clone()).await?;
-
-    log_node_agent_startup(&config);
-    if matches!(config.fallback_mode, FallbackMode::Iptables) {
-        // Accepted for compatibility, but no longer a way to keep a degraded
-        // node serving (issue #7851): see `handle_fallback_with`.
-        warn!(
-            "FERRUM_NODE_AGENT_FALLBACK_MODE=iptables is deprecated: a node that fails the eBPF \
-             kernel probe now refuses startup exactly like fallback_mode=fail (after removing any \
-             Ferrum host iptables capture rules an earlier release left behind). Set \
-             FERRUM_NODE_AGENT_FALLBACK_MODE=fail"
-        );
-    }
 
     let probe = kernel_probe::probe_kernel(&config.cgroup_root, &config.bpf_fs_path);
     info!(
@@ -1241,7 +1245,7 @@ pub async fn run(
     // directory while enabled capture bypasses authz or disabled cleanup strands
     // stale fail-closed guards. Host-netns iptables also cannot install pod-netns UDP TPROXY
     // rules at all (the `addrtype --dst-type LOCAL` direction split is
-    // pod-netns-only; see `handle_fallback_with`). Refuse startup with an
+    // pod-netns-only; see `handle_fallback`). Refuse startup with an
     // actionable error rather than silently break either lifecycle phase,
     // mirroring `create_backend`'s refusal to no-op when eBPF is unavailable.
     if ambient_udp_registry_requires_ebpf(
@@ -1249,9 +1253,6 @@ pub async fn run(
         ambient_topology,
         config.node_waypoint_pod_registry_dir.is_some(),
     ) {
-        if matches!(config.fallback_mode, FallbackMode::Iptables) {
-            remove_stale_fallback_host_rules(&mut execute_owned_iptables_commands).await;
-        }
         metrics.set_topology_degraded(probe.degradation_reason().unwrap_or("unknown"));
         metrics.set_capture_state(NODE_AGENT_CAPTURE_STATE_UNAVAILABLE);
         shutdown_tx.shutdown();
@@ -1280,9 +1281,6 @@ pub async fn run(
     let result = if !probe.supports_ebpf() {
         handle_fallback(&config, &probe, metrics.as_ref()).await
     } else {
-        if matches!(config.fallback_mode, FallbackMode::Iptables) {
-            remove_stale_fallback_host_rules(&mut execute_owned_iptables_commands).await;
-        }
         // A backend failure takes the common tail below like every other exit,
         // so the admin listeners are shut down and joined (#2372, #3704).
         match create_backend(&config, &metrics) {
@@ -9643,14 +9641,6 @@ fn unenroll_pod_attachment_state(
     }
 }
 
-async fn handle_fallback(
-    config: &NodeAgentConfig,
-    probe: &KernelProbeResult,
-    metrics: &NodeAgentMetrics,
-) -> Result<(), anyhow::Error> {
-    handle_fallback_with(config, probe, metrics, execute_owned_iptables_commands).await
-}
-
 async fn execute_owned_iptables_commands(
     commands: Vec<String>,
     phase: &'static str,
@@ -9661,25 +9651,26 @@ async fn execute_owned_iptables_commands(
 /// Exact, best-effort removal of the Ferrum host capture rules that the
 /// iptables fallback of releases before issue #7851 installed. The shutdown
 /// cleanup of those releases removed them, so only an agent that crashed while
-/// in the fallback leaves them behind; this runs on every start with
-/// `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`, whatever the kernel probe says,
-/// so a node whose probe has since recovered is cleaned too.
+/// in the fallback leaves them behind. `run` calls this FIRST on every start
+/// with `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`, before the admin listeners
+/// and the kernel probe, so neither a startup error nor a recovered probe can
+/// skip it.
 ///
 /// Always includes IPv6: an earlier process/config may have created ip6tables
 /// chains even when the current config has none. Every command deletes exact
 /// Ferrum-owned state; nothing is installed. The TCP nat jumps are what cut a
-/// node off, so they go first and in their own batch (a batch stops at its
-/// first failure), and the batch ends by proving they are gone: the deletions
-/// are `|| true` so an absent chain is not an error, which would otherwise
-/// also hide a deletion that failed.
+/// node off, so the TCP batch (a batch stops at its first failure) opens with
+/// [`stale_fallback_jumps_removal_script`], which removes and verifies them
+/// under every iptables backend the image ships; the `|| true` chain deletions
+/// of the selected backend follow.
 async fn remove_stale_fallback_host_rules<F, Fut>(execute: &mut F)
 where
     F: FnMut(Vec<String>, &'static str) -> Fut,
     Fut: std::future::Future<Output = Result<(), anyhow::Error>>,
 {
     let include_v6_cleanup = true;
-    let mut tcp_cleanup = cleanup_commands_for_plan(include_v6_cleanup);
-    tcp_cleanup.push(stale_fallback_jumps_absent_check().to_string());
+    let mut tcp_cleanup = vec![stale_fallback_jumps_removal_script().to_string()];
+    tcp_cleanup.extend(cleanup_commands_for_plan(include_v6_cleanup));
     for (commands, phase) in [
         (tcp_cleanup, "stale TCP rule cleanup"),
         (
@@ -9699,25 +9690,64 @@ where
     }
 }
 
-/// Fails (nonzero) when `iptables` is unavailable or either host capture jump
-/// the old fallback installed is still present, for either family whose tool
-/// exists.
-fn stale_fallback_jumps_absent_check() -> &'static str {
-    "command -v iptables >/dev/null 2>&1 || { echo \"iptables not found; cannot remove stale Ferrum host capture rules\" >&2; exit 1; }\n\
-     for tool in iptables ip6tables; do\n\
-       command -v \"$tool\" >/dev/null 2>&1 || continue\n\
-       if \"$tool\" -t nat -w 5 -C OUTPUT -p tcp -j FERRUM_MESH_OUTBOUND 2>/dev/null || \"$tool\" -t nat -w 5 -C PREROUTING -p tcp -j FERRUM_MESH_INBOUND 2>/dev/null; then\n\
-         echo \"$tool: a stale Ferrum host capture jump is still installed\" >&2\n\
-         exit 1\n\
-       fi\n\
-     done"
+/// Removes the two host TCP jumps the old fallback installed
+/// (`nat OUTPUT -p tcp -j FERRUM_MESH_OUTBOUND` and
+/// `nat PREROUTING -p tcp -j FERRUM_MESH_INBOUND`) under EVERY iptables
+/// backend present: `iptables`/`ip6tables` and their `-legacy`/`-nft`
+/// variants. A release that ran the fallback from another image may have
+/// installed them under a backend other than the one the current image
+/// selects, and those rules stay live in the kernel.
+///
+/// Each jump is deleted while `-C` finds it, and absence is accepted only
+/// from an unambiguous `-C` answer: exit 1 (no such rule), exit 2 naming
+/// the Ferrum chain (the jump target does not exist, so no jump can), or
+/// exit 3 saying the table does not exist (a backend whose kernel side is
+/// absent). Anything else, such as exit 4 for a held xtables lock or a
+/// permission error, fails the script, as do a failed delete, a jump that
+/// survives 16 deletions, and no iptables tool at all.
+fn stale_fallback_jumps_removal_script() -> &'static str {
+    r#"remove_jump() {
+  n=0
+  while :; do
+    out=$("$1" -t nat -w 5 -C "$2" -p tcp -j "$3" 2>&1)
+    rc=$?
+    absent=0
+    case "$rc" in
+      1) absent=1 ;;
+      2) case "$out" in *"$3"*) absent=1 ;; esac ;;
+      3) case "$out" in *"does not exist"*) absent=1 ;; esac ;;
+    esac
+    [ "$absent" = 1 ] && return 0
+    if [ "$rc" != 0 ]; then
+      echo "$1: cannot verify the Ferrum host capture jump in nat $2 (exit $rc)" >&2
+      return 1
+    fi
+    n=$((n + 1))
+    if [ "$n" -gt 16 ]; then
+      echo "$1: a Ferrum host capture jump is still installed in nat $2" >&2
+      return 1
+    fi
+    "$1" -t nat -w 5 -D "$2" -p tcp -j "$3" >/dev/null 2>&1 || {
+      echo "$1: failed to delete the Ferrum host capture jump in nat $2" >&2
+      return 1
+    }
+  done
+}
+found=0
+status=0
+for tool in iptables iptables-legacy iptables-nft ip6tables ip6tables-legacy ip6tables-nft; do
+  command -v "$tool" >/dev/null 2>&1 || continue
+  found=1
+  remove_jump "$tool" OUTPUT FERRUM_MESH_OUTBOUND || status=1
+  remove_jump "$tool" PREROUTING FERRUM_MESH_INBOUND || status=1
+done
+if [ "$found" != 1 ]; then
+  echo "iptables not found; cannot remove stale Ferrum host capture rules" >&2
+  exit 1
+fi
+exit "$status""#
 }
 
-/// Test seam for [`handle_fallback`]. The production path passes
-/// `execute_iptables_commands` (real `sh -c`); unit tests pass a recording
-/// closure so they can assert exactly which commands run without spawning
-/// subprocesses.
-///
 /// Both fallback modes refuse startup on a node that failed the kernel probe
 /// (issue #7851). `iptables` used to install the injector's pod-netns TCP
 /// capture chains in the node-agent's HOST network namespace (the DaemonSet runs
@@ -9726,19 +9756,15 @@ fn stale_fallback_jumps_absent_check() -> &'static str {
 /// and `nat PREROUTING` sent every inbound connection to `:15006`. No
 /// host-netns listener serves either port in any topology, and pod traffic
 /// never traverses the host `OUTPUT` chain, so those rules captured nothing the
-/// mesh could serve and cut the node off. `iptables` now only removes the
-/// exact Ferrum-owned host chains an earlier release's fallback may have left
-/// behind (a crash skips the shutdown cleanup), then refuses like `fail`.
-async fn handle_fallback_with<F, Fut>(
+/// mesh could serve and cut the node off. `iptables` now refuses like `fail`;
+/// `run` has already removed the exact Ferrum-owned host chains an earlier
+/// release's fallback may have left behind (a crash skips the shutdown
+/// cleanup), see [`remove_stale_fallback_host_rules`].
+async fn handle_fallback(
     config: &NodeAgentConfig,
     probe: &KernelProbeResult,
     metrics: &NodeAgentMetrics,
-    mut execute: F,
-) -> Result<(), anyhow::Error>
-where
-    F: FnMut(Vec<String>, &'static str) -> Fut,
-    Fut: std::future::Future<Output = Result<(), anyhow::Error>>,
-{
+) -> Result<(), anyhow::Error> {
     // Stamp the degradation reason on the shared metrics handle BEFORE the
     // refusal so /metrics reports `1` for the exact reason while the process
     // is exiting. `degradation_reason()` is `None` only when supports_ebpf() is
@@ -9760,14 +9786,12 @@ where
                 "Kernel does not support eBPF capture; FERRUM_NODE_AGENT_FALLBACK_MODE=iptables \
                  no longer installs node-global host iptables capture (it redirected every host \
                  TCP connection to ports no host-netns listener serves) and now refuses startup \
-                 like fallback_mode=fail. Removing any Ferrum host capture rules an earlier \
-                 release left behind. Remediation: upgrade the node to kernel >= 5.7 with \
+                 like fallback_mode=fail. Startup already removed any Ferrum host capture \
+                 rules an earlier release left behind. Remediation: upgrade the node to kernel >= 5.7 with \
                  cgroup v2 + bpffs mounted. The injector applies one cluster-wide capture mode, \
                  so keep workloads that require capture off this node (for example with node \
                  affinity) until it is upgraded."
             );
-
-            remove_stale_fallback_host_rules(&mut execute).await;
 
             anyhow::bail!(
                 "eBPF capture requires kernel >= 5.7 with cgroup v2 and bpffs. \
@@ -14014,11 +14038,9 @@ mod tests {
     /// Issue #7851: the node-agent runs `hostNetwork: true`, so the old
     /// iptables fallback put the pod-netns TCP capture chains in the HOST
     /// netns and redirected every host connection to ports nothing there
-    /// serves. The fallback must now install nothing: it runs only exact
-    /// deletions of Ferrum-owned host chains (stale state from an earlier
-    /// release) and then refuses startup like `fail`.
+    /// serves. The deprecated mode must now refuse startup like `fail`.
     #[tokio::test]
-    async fn handle_fallback_iptables_refuses_and_only_removes_stale_rules() {
+    async fn handle_fallback_iptables_refuses_like_fail() {
         let config = iptables_fallback_test_config();
         let probe = kernel_probe::KernelProbeResult {
             kernel_release: "4.19.0".to_string(),
@@ -14027,68 +14049,20 @@ mod tests {
             bpf_fs_available: false,
         };
         let metrics = NodeAgentMetrics::default();
-        let executed = std::sync::Arc::new(std::sync::Mutex::new(
-            Vec::<(&'static str, Vec<String>)>::new(),
-        ));
-        let executed_for_runner = std::sync::Arc::clone(&executed);
 
-        let result = tokio::time::timeout(
+        let error = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            handle_fallback_with(&config, &probe, &metrics, move |commands, phase| {
-                let executed = std::sync::Arc::clone(&executed_for_runner);
-                async move {
-                    executed
-                        .lock()
-                        .expect("executed mutex")
-                        .push((phase, commands));
-                    Ok(())
-                }
-            }),
+            handle_fallback(&config, &probe, &metrics),
         )
         .await
-        .expect("handle_fallback should complete within timeout");
-
-        let error = result.expect_err("iptables fallback must refuse startup");
+        .expect("handle_fallback should complete within timeout")
+        .expect_err("iptables fallback must refuse startup");
         assert!(
             error
                 .to_string()
                 .contains("FERRUM_NODE_AGENT_FALLBACK_MODE=iptables no longer installs"),
             "{error}"
         );
-        let executed = executed.lock().expect("executed mutex");
-        let phases: Vec<&str> = executed.iter().map(|(phase, _)| *phase).collect();
-        assert_eq!(
-            phases,
-            vec!["stale TCP rule cleanup", "stale UDP rule cleanup"],
-            "the TCP nat jumps that cut a node off are removed first, in their own batch"
-        );
-        for (_, commands) in executed.iter() {
-            for command in commands {
-                for installing in [" -A ", " -I ", " -N ", "REDIRECT", "TPROXY", "ip rule add"] {
-                    assert!(
-                        !command.contains(installing),
-                        "the fallback must never install host capture state, got {command}"
-                    );
-                }
-            }
-        }
-        let tcp_cleanup = &executed[0].1;
-        assert!(
-            tcp_cleanup.last().is_some_and(|check| check
-                .contains("-C OUTPUT -p tcp -j FERRUM_MESH_OUTBOUND")
-                && check.contains("exit 1")),
-            "the TCP batch must end by proving the stale jumps are gone, because the \
-             `|| true` deletions cannot report a failed delete: {tcp_cleanup:?}"
-        );
-        for stale_jump in [
-            "-D OUTPUT -p tcp -j FERRUM_MESH_OUTBOUND",
-            "-D PREROUTING -p tcp -j FERRUM_MESH_INBOUND",
-        ] {
-            assert!(
-                tcp_cleanup.iter().any(|cmd| cmd.contains(stale_jump)),
-                "stale host jump {stale_jump} must be removed: {tcp_cleanup:?}"
-            );
-        }
         assert_eq!(
             metrics.snapshot().topology_degraded_reason,
             Some("kernel_too_old"),
@@ -14101,47 +14075,81 @@ mod tests {
         );
     }
 
+    /// The stale-rule removal installs nothing, removes the TCP nat jumps
+    /// first under every iptables backend, and only then the chains.
+    #[tokio::test]
+    async fn stale_fallback_host_rule_removal_only_deletes() {
+        let mut executed = Vec::<(&'static str, Vec<String>)>::new();
+        remove_stale_fallback_host_rules(&mut |commands: Vec<String>, phase: &'static str| {
+            executed.push((phase, commands));
+            std::future::ready(Ok::<(), anyhow::Error>(()))
+        })
+        .await;
+
+        let phases: Vec<&str> = executed.iter().map(|(phase, _)| *phase).collect();
+        assert_eq!(
+            phases,
+            vec!["stale TCP rule cleanup", "stale UDP rule cleanup"],
+            "the TCP nat jumps that cut a node off are removed first, in their own batch"
+        );
+        for (_, commands) in executed.iter() {
+            for command in commands {
+                for installing in [" -A ", " -I ", " -N ", "REDIRECT", "TPROXY", "ip rule add"] {
+                    assert!(
+                        !command.contains(installing),
+                        "the removal must never install host capture state, got {command}"
+                    );
+                }
+            }
+        }
+        let tcp_cleanup = &executed[0].1;
+        assert_eq!(
+            tcp_cleanup.first().map(String::as_str),
+            Some(stale_fallback_jumps_removal_script()),
+            "the TCP batch opens with the all-backend jump removal and verification: \
+             {tcp_cleanup:?}"
+        );
+        for backend in [
+            "iptables-legacy",
+            "iptables-nft",
+            "ip6tables-legacy",
+            "ip6tables-nft",
+        ] {
+            assert!(
+                stale_fallback_jumps_removal_script().contains(backend),
+                "jumps installed under {backend} must be removed too"
+            );
+        }
+        for stale_jump in [
+            "-D OUTPUT -p tcp -j FERRUM_MESH_OUTBOUND",
+            "-D PREROUTING -p tcp -j FERRUM_MESH_INBOUND",
+        ] {
+            assert!(
+                tcp_cleanup.iter().any(|cmd| cmd.contains(stale_jump)),
+                "stale host jump {stale_jump} must be removed: {tcp_cleanup:?}"
+            );
+        }
+    }
+
     #[test]
-    fn handle_fallback_iptables_refuses_even_when_stale_cleanup_fails() {
+    fn stale_fallback_host_rule_removal_failures_only_warn() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let config = iptables_fallback_test_config();
-        let probe = kernel_probe::KernelProbeResult {
-            kernel_release: "4.19.0".to_string(),
-            meets_version_requirement: false,
-            cgroup_v2_available: false,
-            bpf_fs_available: false,
-        };
-        let metrics = NodeAgentMetrics::default();
-        let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
-        let phases_for_runner = std::sync::Arc::clone(&phases);
+        let mut phases = Vec::<&'static str>::new();
 
-        let (result, logs) = crate::modes::tests::capture_logs(|| {
-            runtime.block_on(handle_fallback_with(
-                &config,
-                &probe,
-                &metrics,
-                move |_commands, phase| {
-                    let phases = std::sync::Arc::clone(&phases_for_runner);
-                    async move {
-                        phases.lock().expect("phases mutex").push(phase);
-                        anyhow::bail!("cleanup failed")
-                    }
+        let ((), logs) = crate::modes::tests::capture_logs(|| {
+            runtime.block_on(remove_stale_fallback_host_rules(
+                &mut |_commands: Vec<String>, phase: &'static str| {
+                    phases.push(phase);
+                    std::future::ready(Err(anyhow::anyhow!("cleanup failed")))
                 },
             ))
         });
 
-        let error = result.expect_err("iptables fallback must refuse startup");
-        assert!(
-            error
-                .to_string()
-                .contains("refuses startup like fallback_mode=fail"),
-            "the refusal, not the cleanup failure, is the startup error: {error}"
-        );
         assert_eq!(
-            *phases.lock().expect("phases mutex"),
+            phases,
             // A failed TCP batch must not skip the UDP batch, or vice versa.
             vec!["stale TCP rule cleanup", "stale UDP rule cleanup"]
         );
@@ -14150,10 +14158,6 @@ mod tests {
             "{logs}"
         );
         assert!(!logs.contains("injector NodeSelector"), "{logs}");
-        assert_eq!(
-            metrics.snapshot().capture_state,
-            NODE_AGENT_CAPTURE_STATE_UNAVAILABLE
-        );
     }
 
     #[test]
@@ -19998,7 +20002,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            handle_fallback_with(&config, &probe, &metrics, |_cmds, _phase| async { Ok(()) }),
+            handle_fallback(&config, &probe, &metrics),
         )
         .await
         .expect("handle_fallback should complete within timeout");

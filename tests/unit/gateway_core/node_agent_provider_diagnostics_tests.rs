@@ -62,34 +62,16 @@ fn routing_install_provider_failures_are_safe_in_final_rendering() {
 }
 
 #[test]
-fn iptables_stale_cleanup_provider_failures_are_safe_and_never_replace_the_refusal() {
+fn iptables_stale_cleanup_provider_failures_are_safe() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     for spawn_failure in [false, true] {
-        let config = NodeAgentConfig {
-            node_name: "test-node".to_string(),
-            capture_config: CaptureConfig::explicit(15006, 15001),
-            cgroup_root: "/sys/fs/cgroup".to_string(),
-            bpf_fs_path: "/sys/fs/bpf".to_string(),
-            fallback_mode: FallbackMode::Iptables,
-            excluded_namespaces: HashSet::new(),
-            capture_contract: CaptureContract::local_pod_defaults(),
-            trust_domain: "cluster.local".to_string(),
-            node_waypoint_pod_registry_dir: None,
-        };
-        let probe = KernelProbeResult {
-            kernel_release: "4.19.0".to_string(),
-            meets_version_requirement: false,
-            cgroup_v2_available: false,
-            bpf_fs_available: false,
-        };
-        let metrics = NodeAgentMetrics::default();
         let mut phases = Vec::new();
-        let (error, logs) = crate::modes::tests::capture_logs(|| {
-            runtime.block_on(async {
-                handle_fallback_with(&config, &probe, &metrics, |commands, phase| {
+        let ((), logs) = crate::modes::tests::capture_logs(|| {
+            runtime.block_on(remove_stale_fallback_host_rules(
+                &mut |commands: Vec<String>, phase: &'static str| {
                     phases.push(phase);
                     async move {
                         execute_iptables_commands_with(&commands, phase, |_| {
@@ -101,23 +83,12 @@ fn iptables_stale_cleanup_provider_failures_are_safe_and_never_replace_the_refus
                         })
                         .await
                     }
-                })
-                .await
-                .expect_err("the iptables fallback refuses startup")
-            })
+                },
+            ))
         });
         // Each batch stops at its first failure, but a failed TCP batch never
         // skips the UDP batch.
         assert_eq!(phases, ["stale TCP rule cleanup", "stale UDP rule cleanup"]);
-        assert_eq!(
-            metrics.snapshot().capture_state,
-            NODE_AGENT_CAPTURE_STATE_UNAVAILABLE
-        );
-        let rendered = crate::startup::render_startup_error(error, &[]);
-        assert!(
-            rendered.contains("refuses startup like fallback_mode=fail"),
-            "{rendered}"
-        );
         assert!(
             logs.contains("Failed to remove stale Ferrum host iptables capture rules"),
             "{logs}"
@@ -127,7 +98,6 @@ fn iptables_stale_cleanup_provider_failures_are_safe_and_never_replace_the_refus
         } else {
             assert!(logs.contains("iptables command failed"), "{logs}");
         }
-        assert!(!rendered.contains("UNREGISTERED"), "{rendered}");
         assert!(!logs.contains("UNREGISTERED"), "{logs}");
     }
 }
