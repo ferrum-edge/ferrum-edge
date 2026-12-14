@@ -21631,9 +21631,17 @@ fn proxy_id_trigger_leaves(ids: &[&str]) -> Vec<serde_json::Value> {
 
 /// Build a single `jwks_auth` provider configuration from a [`MeshJwtRule`].
 fn build_jwks_provider_config(rule: &MeshJwtRule) -> Option<serde_json::Value> {
+    // `allow_id_tokens: true` keeps Istio's RequestAuthentication semantics:
+    // a JWT is valid when its issuer, audience and signing key match,
+    // whatever its token type, so a gateway that forwards an OpenID Connect
+    // ID token as the bearer keeps working. A directly configured `jwks_auth`
+    // refuses ID tokens by default and offers `required_token_types` /
+    // `required_claims`; `MeshJwtRule` is a CP/DP wire shape and carries no
+    // token-type policy.
     let mut provider = serde_json::json!({
         "issuer": rule.issuer,
         "forward_original_token": rule.forward_original_token,
+        "allow_id_tokens": true,
     });
 
     if let Some(uri) = &rule.jwks_uri {

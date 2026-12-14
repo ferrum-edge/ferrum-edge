@@ -2704,6 +2704,9 @@ When a provider sets `require_dpop`, the access token may be presented either as
 | `providers[].from_headers` | Array (optional) | Header token locations, each `{ "name": "...", "prefix": "..." }`; empty prefix is treated as no prefix |
 | `providers[].from_params` | String[] (optional) | Query parameter token locations |
 | `providers[].forward_original_token` | Boolean (optional) | Forward the token-bearing header/query param to the backend (default `true`) |
+| `providers[].allow_id_tokens` | Boolean (optional) | Admit tokens that identify themselves as OpenID Connect ID tokens (default `false`). See [Token type](#jwks_auth-token-type). Equivalent providers that share one exact issuer must agree on this flag |
+| `providers[].required_token_types` | String[] (optional, 1–16 entries, each at most 128 bytes) | Accepted JOSE header `typ` values, for example `["at+jwt"]` (RFC 9068). Compared case-insensitively with the optional `application/` prefix ignored (RFC 7515 §4.1.9). A verified token whose header `typ` is absent or not listed is refused. Equivalent providers that share one exact issuer must declare the same set. See [Token type](#jwks_auth-token-type) |
+| `providers[].required_claims` | Object (optional, 1–16 claims) | Top-level claim name → accepted string value, or a list of up to 16 accepted string values (names and values at most 256 bytes, values non-empty). A verified token must carry every named claim: a string claim equal to an accepted value, or an array claim containing one. Comparison is exact, and a `.` in a name is part of the name, not a path. Any other value shape is refused at config load. Equivalent providers that share one exact issuer must declare the same map. See [Token type](#jwks_auth-token-type) |
 | `providers[].require_exp` | Boolean (optional) | Require an `exp` claim for this provider; expiry is always validated when present. A present `nbf` is always validated (it is not required). JWT `exp`/`nbf` use the effective `clock_skew_seconds` leeway (default `0`); DPoP skew is a separate proof contract |
 | `providers[].clock_skew_seconds` | u64 (optional) | Per-provider JWT `exp`/`nbf` clock leeway in seconds; overrides the plugin-level `clock_skew_seconds` (max `300`). The authenticated-stream deadline is `exp` plus this leeway, never later |
 | `providers[].required_scopes` | String[] (optional) | Scopes that must all be present in the token. Equivalent providers that share one exact issuer must declare the same list **and**, when that list is non-empty, the same effective `scope_claim`: matching order would otherwise let a sibling skip the stricter scope gate |
@@ -2739,6 +2742,54 @@ When a provider sets `require_dpop`, the access token may be presented either as
 
 Claim values are auto-detected as space-delimited strings (OAuth2 standard), JSON arrays, or nested objects via dot-notation paths.
 Claim header fan-out refuses reserved hop-by-hop, authorization, host, and consumer identity headers.
+
+#### jwks_auth token type
+
+An OpenID Connect ID token is addressed to the client that
+requested it, not to an API, but it is signed by the same IdP key as the
+IdP's access tokens and carries `aud = <client id>`. A provider whose
+`audiences` names that client would verify it like an access token. These
+checks run after signature, `kid`, `iss`, `aud`, `exp` and `nbf`
+verification, in this order:
+
+1. Unless `allow_id_tokens: true`, the provider refuses a token that carries
+   an ID-token marker: a payload `typ` claim of `ID` (any case), a
+   `token_use` claim of `id` (any case), an `at_hash` or `c_hash` claim, or a
+   JOSE header `typ` of `id_token+jwt` (any case, with or without the
+   `application/` prefix). `nonce` is not treated as a marker, because some
+   IdPs copy it into access tokens.
+2. With `required_token_types`, the token's JOSE header `typ` must be listed.
+3. With `required_claims`, every named claim must carry an accepted value.
+
+A refused token is not vouched for by that provider: it is tried against the
+remaining candidate providers and, if none accepts it, gets the generic `401`
+`{"error":"Invalid or unrecognized JWT"}`. The first refusal by each provider
+logs one `WARN` that names the provider index and the fixed reason (never the
+token or its claims), so a deployment that relied on ID tokens can see why
+they stopped authenticating. `exp` is always validated.
+
+Many IdPs put none of the markers above on their ID tokens. For those,
+require the IdP's access-token shape explicitly:
+
+- an IdP that issues RFC 9068 JWT access tokens: `required_token_types: ["at+jwt"]`;
+- Keycloak, whose access tokens carry `typ: "Bearer"`: `required_claims: {"typ": "Bearer"}`
+  (this also refuses its refresh and logout tokens);
+- Amazon Cognito, whose access tokens carry `token_use: "access"`:
+  `required_claims: {"token_use": "access"}`;
+- any other IdP: a claim or header `typ` that only its access tokens carry,
+  as its documentation describes. Where no such marker exists, `required_scopes`
+  also refuses tokens without a `scope` claim, which ID tokens normally lack.
+
+Providers that share one exact `issuer` must agree on `allow_id_tokens`,
+`required_token_types` and `required_claims` (the same flag, the same set of
+types, and the same claim map), or the configuration is refused. A refused
+token falls through to the next provider, so a permissive sibling would
+otherwise decide the policy for the whole issuer. Providers that set no
+`issuer` are each judged by their own settings.
+
+Mesh `RequestAuthentication` rules translated to `jwks_auth` set
+`allow_id_tokens: true`, matching Istio, where a rule accepts any JWT whose
+issuer, audience and signing key match (see `docs/mesh.md`).
 
 **`;` sub-parameter aliases (`from_params`).** A request whose configured
 `from_params` name also appears as a `;`-separated sub-parameter

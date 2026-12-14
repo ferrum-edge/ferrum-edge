@@ -26270,6 +26270,74 @@ components:
                 type: boolean
                 default: true
                 description: Whether to forward the token-bearing header or query parameter upstream
+              allow_id_tokens:
+                type: boolean
+                default: false
+                description: >-
+                  Admit tokens that identify themselves as OpenID Connect ID
+                  tokens. By default this provider refuses a verified token
+                  that carries an ID-token marker: a payload typ claim of ID
+                  (any case), a token_use claim of id (any case), an at_hash
+                  or c_hash claim, or a JOSE header typ of id_token+jwt (any
+                  case, optional application/ prefix). An ID token is
+                  addressed to the client that requested it, not to an API.
+                  The request gets the generic 401 unless another provider
+                  accepts the token, and the provider logs one warning the
+                  first time it refuses one. For an IdP whose ID tokens carry
+                  none of these markers, use required_token_types or
+                  required_claims to require the IdP's access-token shape. Set
+                  true only to keep admitting ID tokens as API credentials.
+                  Providers that share one exact issuer must agree on this
+                  value.
+              required_token_types:
+                type: array
+                minItems: 1
+                maxItems: 16
+                items:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                description: >-
+                  Accepted JOSE header typ values, for example ["at+jwt"]
+                  (RFC 9068 access tokens). Compared case-insensitively, with
+                  the optional application/ prefix ignored (RFC 7515 section
+                  4.1.9). A verified token whose header typ is absent or not
+                  listed is refused with the generic 401. Applies after
+                  signature, issuer, audience and expiry checks, and in
+                  addition to the allow_id_tokens refusal. Omit it to accept
+                  any header typ. Providers that share one exact issuer must
+                  declare the same set.
+              required_claims:
+                type: object
+                minProperties: 1
+                maxProperties: 16
+                propertyNames:
+                  minLength: 1
+                  maxLength: 256
+                additionalProperties:
+                  oneOf:
+                    - type: string
+                      minLength: 1
+                      maxLength: 256
+                    - type: array
+                      minItems: 1
+                      maxItems: 16
+                      items:
+                        type: string
+                        minLength: 1
+                        maxLength: 256
+                description: >-
+                  Top-level claims a verified token must carry, each mapped to
+                  one accepted string value or a list of accepted string
+                  values, for example {"token_use": "access"}. A string claim
+                  must equal an accepted value; an array claim must contain
+                  one. Comparison is exact. A claim name is a literal
+                  top-level key (a dot is part of the name). A token missing
+                  any named claim, or carrying it in another shape, is refused
+                  with the generic 401. Applies after signature, issuer,
+                  audience and expiry checks. Omit it to require no claim.
+                  Providers that share one exact issuer must declare the same
+                  map.
               require_exp:
                 type: boolean
                 description: >-
