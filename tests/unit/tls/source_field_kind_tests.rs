@@ -31,7 +31,10 @@ fn check(value: &str, field_kind: MaterialKind) -> Result<(), MaterialError> {
 #[track_caller]
 fn assert_rejected(value: &str, field_kind: MaterialKind, reason: &str) {
     match check(value, field_kind) {
-        Err(error @ MaterialError::InvalidSource { .. }) => {
+        Err(
+            error @ (MaterialError::InvalidSource { .. }
+            | MaterialError::IncompatibleSelector { .. }),
+        ) => {
             let rendered = error.to_string();
             assert!(
                 rendered.contains(reason),
@@ -473,7 +476,10 @@ fn loads_reject_incompatible_selectors_before_resolving_the_source() {
         let error = load_material_blocking(&CertSource::parse(value, CA), CA)
             .expect_err("an incompatible CA reference must not load");
         assert!(
-            matches!(error, MaterialError::InvalidSource { .. }),
+            matches!(
+                error,
+                MaterialError::InvalidSource { .. } | MaterialError::IncompatibleSelector { .. }
+            ),
             "{value:?} must fail as an invalid source, got: {error:?}"
         );
         assert!(
@@ -603,4 +609,59 @@ fn env_tls_settings_reject_incompatible_selectors_at_validation() {
             );
         },
     );
+}
+
+/// Issue #7720: the startup sanitizer withholds every quoted span. A selector
+/// rule is fixed text (the material kinds, the collection names), so it must
+/// stay readable in a startup/`validate` diagnostic while the source reference
+/// itself stays withheld. A reference-bearing parse failure stays quoted.
+#[test]
+fn selector_rules_survive_the_startup_diagnostic_sanitizer() {
+    for (value, rule) in [
+        (
+            "managed://certificates/secret-id-7720#cert",
+            "fragment selects cert material, but this field expects ca_bundle material",
+        ),
+        (
+            "managed://ca-bundles/secret-id-7720#cert",
+            "fragment selects cert material, but this field expects ca_bundle material",
+        ),
+        (
+            "managed://bogus/secret-id-7720",
+            "collection must be one of `certificates`, `ca-bundles`",
+        ),
+        (
+            "file:///nonexistent/secret-id-7720.pem?kind=cert",
+            "`kind` option selects cert material, but this field expects ca_bundle material",
+        ),
+        (
+            "k8s://edge/secret-id-7720#tls.crt",
+            "Kubernetes Secret data key selects cert material, but this field expects \
+             ca_bundle material",
+        ),
+        (
+            "acme://certificates/secret-id-7720",
+            "ACME certificate source does not support ca_bundle material",
+        ),
+    ] {
+        let error = check(value, CA).expect_err("incompatible selector");
+        assert_eq!(error.failure_class(), "invalid_source");
+        let rendered = ferrum_edge::util::deserialization::sanitize_custom_message(&format!(
+            "failed to load CA source: {error}"
+        ));
+        assert!(rendered.contains(rule), "{value:?}: {rendered}");
+        assert!(
+            !rendered.contains("secret-id-7720"),
+            "{value:?}: {rendered}"
+        );
+    }
+
+    // An unknown fragment echoes part of the reference: it stays withheld.
+    let error = check("managed://ca-bundles/x#secret-part-7720", CA).expect_err("unknown part");
+    assert!(
+        matches!(error, MaterialError::InvalidSource { .. }),
+        "{error:?}"
+    );
+    let rendered = ferrum_edge::util::deserialization::sanitize_custom_message(&error.to_string());
+    assert!(!rendered.contains("secret-part-7720"), "{rendered}");
 }

@@ -404,10 +404,12 @@ The allowlist is:
   log their values.
 
 `request_body` and `response_body` carry payloads and are never emitted,
-whatever any allowlist says; an operator entry naming them is ignored.
+whatever any allowlist says; an operator entry naming them is ignored and
+logged as a startup warning that names it as a payload field.
 The deny rules always win. An allowlist entry they match (for example
 `session_id` or `key_private`) is ignored and logged as a startup warning, so a
-credential-shaped name cannot be allowlisted. Because unknown names are
+credential-shaped name cannot be allowlisted. Both warnings are emitted when
+the gateway starts and by `ferrum-edge validate`, before any traffic. Because unknown names are
 redacted by default, a credential spelling that the classifiers below do not
 recognize (`gpgpass_phrase`, `key_private`, `hsm_piné`) still never reaches a
 sink: the classifiers are now a second line of defense, not the primary gate.
@@ -709,7 +711,7 @@ suggestion where applicable):
    `rename` and `static_fields` maps remain intentionally open.
 2. Unknown field names in `omit`, `rename`, and `order`.
 3. Renaming and omitting the same field.
-4. Duplicate output keys (e.g. renaming two fields onto the same target).
+4. Duplicate output keys (e.g. renaming two fields onto the same target). The error names both colliding entries, for example `duplicate output key "x" produced by native field "proxy_id" (renamed) and native field "proxy_name" (renamed)`; a `static_fields` or `derived_fields` entry is named by its key.
 5. `order` referencing unknown output keys.
 6. `order` without `"*"` missing some fields.
 7. `order` containing more than one `"*"`.
