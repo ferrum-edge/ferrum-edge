@@ -11081,9 +11081,9 @@ pub(crate) fn mesh_ingress_listener_groups(
 ///
 /// `services` / `workloads` are the local-inbound views the inbound
 /// materializer reads. A numeric `targetPort` is used as-is. A named one is
-/// resolved against the LOCAL workload (`local_spiffe`, attached to the owner
+/// resolved against the LOCAL workloads (`local_spiffe`, attached to the owner
 /// service; sibling replicas share its pod spec) and counts only when every
-/// such workload that resolves it agrees on the listener port. A Service port
+/// one of them resolves it to the listener port. A Service port
 /// with no `targetPort` forwards to its own number, which already matches the
 /// listener only when the two are equal, so it adds nothing. Cold path.
 pub(crate) fn mesh_ingress_listener_service_port_aliases(
@@ -11119,15 +11119,18 @@ pub(crate) fn mesh_ingress_listener_service_port_aliases(
             None => false,
             Some(ServiceTargetPort::Number(port)) => *port == listener.port,
             Some(ServiceTargetPort::Name(_)) => {
-                let mut resolved = workloads
-                    .iter()
-                    .filter(|workload| {
-                        local_spiffe.is_some_and(|id| workload.spiffe_id.as_str() == id)
-                            && workload.service_name == service.name
-                            && workload.attached_service_namespace() == service.namespace
-                    })
-                    .filter_map(|workload| service_port.backend_port_for(&workload.ports));
-                resolved.next() == Some(listener.port) && resolved.all(|port| port == listener.port)
+                // Every local workload must resolve the name to the listener
+                // port: a replica that cannot resolve it (or resolves it
+                // elsewhere) must not accept the Service port as this listener.
+                let mut local = workloads.iter().filter(|workload| {
+                    local_spiffe.is_some_and(|id| workload.spiffe_id.as_str() == id)
+                        && workload.service_name == service.name
+                        && workload.attached_service_namespace() == service.namespace
+                });
+                let resolves_to_listener = |workload: &crate::modes::mesh::config::Workload| {
+                    service_port.backend_port_for(&workload.ports) == Some(listener.port)
+                };
+                local.next().is_some_and(resolves_to_listener) && local.all(resolves_to_listener)
             }
         })
         .map(|service_port| service_port.port)
