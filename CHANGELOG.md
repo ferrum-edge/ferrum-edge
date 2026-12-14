@@ -24,6 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Mesh: wildcard ServiceEntry status reports the two refused shapes (#7805).**
+  A wildcard host on a UDP/DTLS port (any resolution) and an HTTP-family
+  wildcard host under `resolution: STATIC` with no usable endpoint are refused
+  by the egress materializers, but the ServiceEntry reported `Accepted` with no
+  matching deferred field. For UDP it even showed the "external UDP egress is
+  conditional" note, which implies the entry can work. Both shapes now carry a
+  `spec.hosts[]` entry in `status.ferrum.translation.deferred_fields`, and the
+  conditional UDP note appears only when the entry also has an exact host.
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example

@@ -102,7 +102,9 @@ use tracing::warn;
 use crate::config_sources::k8s::{
     K8sObject, K8sTranslateError, K8sTranslation, K8sTranslationOptions, SidecarOutboundPolicy,
     classify_sidecar_outbound_traffic_policy, refused_sidecar, route_local_fault_delay_for_rule,
-    service_entry_endpoint_is_network_gateway_only, service_entry_port_protocol_is_udp,
+    service_entry_endpoint_is_network_gateway_only, service_entry_spec_has_udp_exact_host,
+    service_entry_spec_has_udp_wildcard_host,
+    service_entry_spec_has_unresolvable_static_http_wildcard_host,
     service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count,
     sidecar_selector_from_istio, translate_k8s_objects_collecting_skips,
     workload_entry_service_key_from_host, workload_selector_from_istio,
@@ -1708,11 +1710,17 @@ fn virtual_service_clamped_fields(spec: &Value) -> Vec<&'static str> {
 /// same way (issue #4535): the stream materialization branch refuses a wildcard
 /// host unless the entry declares `resolution: STATIC` with a non-empty
 /// `endpoints[]`, because a raw stream has no request authority from which to
-/// concretize the dial target. HTTP-family ports are exempt — dispatch replaces
-/// the wildcard target with the matching request authority. That detection
+/// concretize the dial target. HTTP-family `DNS`/`NONE` ports are exempt —
+/// dispatch replaces the wildcard target with the matching request authority. That detection
 /// routes through the SHARED `service_entry_spec_has_unresolvable_stream_wildcard_host`
 /// wrapper over the materializer's own predicate, so the report and the skip
 /// stay in lock-step.
+///
+/// Two more wildcard refusals are reported the same way (issue #7805): any
+/// wildcard host on a UDP/DTLS port (the datagram materializer refuses every
+/// wildcard, so the "conditional" UDP note is kept only for exact hosts), and
+/// an HTTP-family wildcard host under `resolution: STATIC` with no usable
+/// endpoint.
 fn service_entry_status(
     object: &K8sObject,
     result: Result<&K8sTranslation, &K8sTranslateError>,
@@ -1786,18 +1794,11 @@ fn service_entry_status(
     // `AppProtocol::Udp`), but external UDP egress needs conditions the
     // resource alone does not establish (see the doc comment above). Detect UDP
     // ports on the raw spec via the SHARED predicate the translator's
-    // classifier feeds, so this report stays in lock-step with it.
-    let has_udp_port = object
-        .spec
-        .get("ports")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .any(|port| {
-            service_entry_port_protocol_is_udp(port.get("protocol").and_then(Value::as_str))
-        });
+    // classifier feeds, so this report stays in lock-step with it. The
+    // "conditional" note applies only to exact hosts: a wildcard host is never
+    // served on a UDP port and is reported below instead (issue #7805).
     let mut deferred: Vec<&'static str> = Vec::new();
-    if has_udp_port {
+    if service_entry_spec_has_udp_exact_host(&object.spec) {
         deferred.push(
             "spec.ports[].protocol: UDP — external UDP egress is conditional (the \
              EgressGateway admits it only with FERRUM_MESH_EGRESS_STREAM_ENABLED; \
@@ -1825,6 +1826,30 @@ fn service_entry_status(
              deferred (a stream-family wildcard host is only materializable with \
              resolution: STATIC and a non-empty endpoints[]; a raw stream has no request \
              authority from which to concretize the dial target)",
+        );
+    }
+
+    // The datagram egress materializer refuses every wildcard host on a
+    // UDP/DTLS port, under any resolution (issue #7805).
+    if service_entry_spec_has_udp_wildcard_host(&object.spec) {
+        deferred.push(
+            "spec.hosts[]: wildcard host on a UDP/DTLS port — never materialized \
+             (datagram egress matches the CONNECT authority exactly, so a wildcard \
+             authority can never be named by a client)",
+        );
+    }
+
+    // An HTTP-family wildcard host under `resolution: STATIC` dials only the
+    // declared endpoints; with no active endpoint it has no dial target and
+    // the materializer refuses it (issue #7805).
+    if service_entry_spec_has_unresolvable_static_http_wildcard_host(
+        &object.spec,
+        active_endpoint_count,
+    ) {
+        deferred.push(
+            "spec.hosts[]: wildcard host on an HTTP-family port with resolution: STATIC \
+             and no usable endpoint — not materialized (STATIC never falls back to the \
+             route host or request authority)",
         );
     }
 

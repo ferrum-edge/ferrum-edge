@@ -8031,6 +8031,89 @@ pub(crate) fn service_entry_spec_has_unresolvable_stream_wildcard_host_with_endp
         .any(|host| egress_host_is_unresolvable_wildcard(host.trim(), resolution, endpoint_count))
 }
 
+/// Whether a raw Istio `ServiceEntry` spec carries a wildcard `spec.hosts[]`
+/// element on an HTTP-family port under `resolution: STATIC` with no usable
+/// endpoint (issue #7805).
+///
+/// HTTP-family dispatch concretizes a wildcard target from the request
+/// authority only for `DNS`/`NONE`. `STATIC` dials the declared endpoints and
+/// never falls back to the route host, so with no active endpoint the
+/// materializer has no target and refuses the host (the
+/// [`egress_host_is_unresolvable_wildcard`] case under `STATIC`).
+/// `endpoint_count` is the active (non-drained) endpoint count, as for the
+/// stream predicate above.
+pub(crate) fn service_entry_spec_has_unresolvable_static_http_wildcard_host(
+    spec: &Value,
+    endpoint_count: usize,
+) -> bool {
+    if service_entry_resolution(spec) != Some(Resolution::Static) {
+        return false;
+    }
+    let has_http_family_port = spec
+        .get("ports")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|port| {
+            let protocol = port.get("protocol").and_then(Value::as_str);
+            !service_entry_port_protocol_is_stream_family(protocol)
+                && !service_entry_port_protocol_is_udp(protocol)
+        });
+    has_http_family_port
+        && spec
+            .get("hosts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|host| {
+                egress_host_is_unresolvable_wildcard(
+                    host.trim(),
+                    Resolution::Static,
+                    endpoint_count,
+                )
+            })
+}
+
+/// Whether a raw Istio `ServiceEntry` spec carries a wildcard `spec.hosts[]`
+/// element on a UDP/DTLS port (issue #7805). The datagram egress materializer
+/// refuses EVERY wildcard host, under any resolution: a UDP destination is
+/// matched by exact CONNECT authority, which a wildcard can never be.
+pub(crate) fn service_entry_spec_has_udp_wildcard_host(spec: &Value) -> bool {
+    service_entry_spec_has_udp_port(spec)
+        && spec
+            .get("hosts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|host| host.contains('*'))
+}
+
+/// Whether a raw Istio `ServiceEntry` spec carries a UDP/DTLS port AND at least
+/// one non-wildcard host, i.e. a host the datagram lanes may serve under their
+/// documented conditions.
+pub(crate) fn service_entry_spec_has_udp_exact_host(spec: &Value) -> bool {
+    service_entry_spec_has_udp_port(spec)
+        && spec
+            .get("hosts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|host| !host.trim().is_empty() && !host.contains('*'))
+}
+
+fn service_entry_spec_has_udp_port(spec: &Value) -> bool {
+    spec.get("ports")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|port| {
+            service_entry_port_protocol_is_udp(port.get("protocol").and_then(Value::as_str))
+        })
+}
+
 /// Map a Sidecar `ingress[].port.protocol` string to the `AppProtocol` carried on
 /// [`MeshSidecarIngress`], distinguishing a recognized protocol from an
 /// unrecognized one.
