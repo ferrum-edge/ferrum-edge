@@ -17,7 +17,7 @@ Every object below is closed: unknown keys are rejected with path-qualified diag
 | `capture.request` | Boolean | `true` | At least one of `capture.request`, `capture.response`, or `capture.streaming_response` must be enabled |
 | `capture.response` | Boolean | `true` | |
 | `capture.streaming_response` | Boolean or `"sampled"` | `false` | |
-| `capture.headers` | Boolean | `false` | Export the **response** headers of a buffered (non-streamed) response in the record's `headers` field, with values of sensitive header names replaced by key. They are the headers the plugin sees when the response is committed (the backend's headers after response plugins, or a synthetic response's headers); headers the gateway adds afterwards, such as `X-Gateway-Upstream-Status`, are not included. Takes effect only together with `privacy.include_raw_headers: true` and `capture.response: true`; on its own it exports nothing. Request headers are never exported; streamed responses and `hash_only` records carry no headers |
+| `capture.headers` | Boolean | `false` | Export the **response** headers of a buffered (non-streamed) response in the record's `headers` field, with values of sensitive header names replaced by key. They are the headers the plugin sees when the response is committed (the backend's headers after response plugins, or a synthetic response's headers); headers the gateway adds afterwards, such as `X-Gateway-Upstream-Status`, are not included. Takes effect only together with `privacy.include_raw_headers: true`, and only for a buffered response the plugin captures (`capture.response: true`, or a buffered `text/event-stream` response while `capture.streaming_response` is on); on its own it exports nothing. Request headers are never exported; streamed responses and `hash_only` records carry no headers |
 | `capture.tool_calls` | Boolean | `true` | |
 | `capture.stream_hash` | String | `capped` | `capped` or `full` |
 | `capture.mcp_tool_calls` | Boolean | `true` | |
@@ -41,7 +41,7 @@ Every object below is closed: unknown keys are rejected with path-qualified diag
 | `limits.max_stream_reservation_secs` | Integer | `900` | 1–86400 |
 | `privacy.include_consumer_username` | Boolean | `true` | |
 | `privacy.include_client_ip` | Boolean | `false` | |
-| `privacy.include_raw_headers` | Boolean | `false` | Privacy opt-in that, together with `capture.headers: true`, allows response header export (see `capture.headers`). Both switches, and `capture.response`, must be `true` |
+| `privacy.include_raw_headers` | Boolean | `false` | Privacy opt-in that, together with `capture.headers: true`, allows response header export (see `capture.headers`). Both switches must be `true`, and the buffered response must be captured |
 | `privacy.path_mode` | String | `template` (`raw` for `full_body`) | `omit`, `template`, `redact`, `hash`, or `raw`; `redact` requires a redaction pattern |
 | `sink` | Object | — | **Required** |
 | `sink.type` | String | `http` | Only `http` is supported |
