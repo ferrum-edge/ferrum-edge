@@ -1559,8 +1559,13 @@ impl Plugin for WorkloadMetrics {
         // The forwarded `tracestate` belongs to the forwarded `traceparent`:
         // whenever this hop writes the parent, the state is exactly the one in
         // metadata or absent, never a caller's list left beside a parent it
-        // did not come with (as `otel_tracing` forwards them).
-        if let Some(traceparent) = ctx.metadata.get(TRACEPARENT_HEADER) {
+        // did not come with (as `otel_tracing` forwards them). Metrics-only
+        // instances own no trace context and write neither header, so they
+        // cannot replace a later transform's sampling decision with an early
+        // parent.
+        if self.trace_context_enabled()
+            && let Some(traceparent) = ctx.metadata.get(TRACEPARENT_HEADER)
+        {
             set_header_case_insensitive(headers, TRACEPARENT_HEADER, traceparent);
             match ctx.metadata.get(TRACESTATE_HEADER) {
                 Some(tracestate) => {
@@ -3079,25 +3084,40 @@ struct BackendB3Headers {
     any: bool,
     /// The single-header `b3` form.
     single: bool,
-    /// Trace identifiers: `x-b3-traceid`, or a single-header `b3` value
-    /// longer than a bare sampling flag (`0`, `1`, `d`).
+    /// Valid trace identifiers, by the rule `has_b3_trace_context` applies: a
+    /// parseable single-header `b3` context when that header is present,
+    /// otherwise a valid `x-b3-traceid` and `x-b3-spanid` pair.
     ids: bool,
 }
 
 fn backend_b3_headers(headers: &HashMap<String, String>) -> BackendB3Headers {
     let mut found = BackendB3Headers::default();
+    let mut single_value = None;
+    let mut trace_id = None;
+    let mut span_id = None;
     for (name, value) in headers {
         if B3_TRACE_HEADERS
             .iter()
             .any(|header| name.eq_ignore_ascii_case(header))
         {
             found.any = true;
-            let single = name.eq_ignore_ascii_case("b3");
-            found.single |= single;
-            found.ids |=
-                name.eq_ignore_ascii_case("x-b3-traceid") || (single && value.contains('-'));
+            if name.eq_ignore_ascii_case("b3") {
+                found.single = true;
+                single_value = Some(value.as_str());
+            } else if name.eq_ignore_ascii_case("x-b3-traceid") {
+                trace_id = Some(value.as_str());
+            } else if name.eq_ignore_ascii_case("x-b3-spanid") {
+                span_id = Some(value.as_str());
+            }
         }
     }
+    found.ids = match single_value {
+        Some(value) => parse_b3_single_trace_context(value).is_some(),
+        None => {
+            trace_id.and_then(normalize_b3_trace_id).is_some()
+                && span_id.and_then(normalize_b3_span_id).is_some()
+        }
+    };
     found
 }
 

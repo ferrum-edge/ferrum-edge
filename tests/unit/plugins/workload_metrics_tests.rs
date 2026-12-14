@@ -1301,3 +1301,48 @@ async fn a_fresh_root_never_inherits_an_orphan_tracestate() {
         );
     }
 }
+
+/// A malformed single-header `b3` carries no trace identifiers: an unsampled
+/// request forwards only the deny decision, so identical requests keep
+/// identical backend-visible B3 headers (issue #7779).
+#[tokio::test]
+async fn a_malformed_b3_header_is_not_treated_as_trace_ids() {
+    let plugin = WorkloadMetrics::new(&json!({"sampling_percentage": 0.0}))
+        .expect("unsampled workload metrics");
+    let mut forwarded = Vec::new();
+    for _ in 0..2 {
+        let mut ctx =
+            RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+        let mut headers = HashMap::from([("b3".to_string(), "not-set".to_string())]);
+        ctx.headers = headers.clone();
+        plugin.before_proxy(&mut ctx, &mut headers).await;
+        forwarded.push(b3_headers(&headers));
+    }
+    assert_eq!(forwarded[0], forwarded[1]);
+    assert_eq!(
+        forwarded[0],
+        vec![
+            ("b3".to_string(), "0".to_string()),
+            ("x-b3-sampled".to_string(), "0".to_string()),
+        ]
+    );
+}
+
+/// A metrics-only instance owns no trace context: it never writes the W3C
+/// headers, even when another instance left a parent in metadata, so it
+/// cannot replace a later transform's sampling decision with that parent.
+#[tokio::test]
+async fn a_metrics_only_instance_never_writes_w3c_headers() {
+    let plugin = WorkloadMetrics::new(&json!({})).expect("metrics-only workload metrics");
+    let mut ctx = RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+    ctx.metadata.insert(
+        "traceparent".to_string(),
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00".to_string(),
+    );
+    ctx.metadata
+        .insert("tracestate".to_string(), "vendor=value".to_string());
+    let original = HashMap::from([("x-b3-sampled".to_string(), "1".to_string())]);
+    let mut headers = original.clone();
+    plugin.before_proxy(&mut ctx, &mut headers).await;
+    assert_eq!(headers, original);
+}
