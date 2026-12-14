@@ -105,7 +105,7 @@ Lower the ceiling only to bound idle file descriptors after bursts. The typical 
 - Prevents connection drops by NAT/firewalls
 - Sends packets every N seconds when idle
 - Applies to ALL connections (HTTP/1.1, HTTP/2, WebSocket)
-- On pooled backend connections the keepalive idle time is `FERRUM_POOL_TCP_KEEPALIVE_SECONDS` while `FERRUM_POOL_ENABLE_HTTP_KEEP_ALIVE` (per proxy `pool_enable_http_keep_alive`) is on; see the table above for what turning it off does per transport. Turning it off never stops HTTP connections to TCP backends from being reused. Direct (non-mesh) WebSocket backend connections use a fixed 60 s keepalive that these settings do not change
+- On pooled backend connections the keepalive idle time is `FERRUM_POOL_TCP_KEEPALIVE_SECONDS` while `FERRUM_POOL_ENABLE_HTTP_KEEP_ALIVE` (per proxy `pool_enable_http_keep_alive`) is on; see the table above for what turning it off does per transport. Turning it off never stops HTTP connections to TCP backends from being reused. Keepalive settings are not part of the direct HTTP/2 and gRPC pool keys, so when proxies with different settings share such a pooled connection, it keeps the keepalive of the proxy that opened it. Direct (non-mesh) WebSocket backend connections use a fixed 60 s keepalive that these settings do not change
 
 ### HTTP/2 Keep-Alive (Application Layer)
 - Detects dead HTTP/2 connections via PING frames
