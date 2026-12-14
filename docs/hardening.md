@@ -169,8 +169,12 @@ Database connections have their own TLS surface: see
 | Give each remote cluster its own discovery credential | `FERRUM_MESH_REMOTE_DISCOVERY_CREDENTIALS` | a per-remote map, >= 32 chars each | [Mesh Runtime](configuration.md#mesh-runtime) |
 
 `FERRUM_MESH_PRODUCTION_MODE=true` unconditionally refuses the four dev opt-ins
-above and refuses `FERRUM_TLS_NO_VERIFY` / `FERRUM_ADMIN_TLS_NO_VERIFY` at the
-shared validation path used by both `ferrum-edge validate` and startup. Set it
+above and, in `mesh` mode, refuses `FERRUM_TLS_NO_VERIFY` /
+`FERRUM_ADMIN_TLS_NO_VERIFY` at the shared validation path used by both
+`ferrum-edge validate` and startup. That NO_VERIFY refusal is part of the mesh
+settings validation: in `file`, `database`, `cp` and `dp` mode the flag does not
+guard those two switches, so keep them unset there (FIPS enforce refuses both in
+every mode). Set it
 first; it converts several of the rows above from a review item into a startup
 failure.
 
@@ -238,9 +242,9 @@ warnings.
 
 | Setting | Why not |
 |---|---|
-| `FERRUM_TLS_NO_VERIFY=true` | Disables outbound TLS verification for **all** connections and bypasses backend SAN allow-list enforcement. Any on-path attacker becomes a valid backend. Refused when `FERRUM_MESH_PRODUCTION_MODE=true`. |
+| `FERRUM_TLS_NO_VERIFY=true` | Disables outbound TLS verification for **all** connections and bypasses backend SAN allow-list enforcement. Any on-path attacker becomes a valid backend. Refused in `mesh` mode when `FERRUM_MESH_PRODUCTION_MODE=true`; other modes do not consult that flag for this switch (FIPS enforce refuses it in every mode). |
 | `FERRUM_DP_GRPC_TLS_NO_VERIFY=true` | Not supported: **rejected at startup**. To reach a CP presenting a self-signed certificate, pin its CA with `FERRUM_DP_GRPC_TLS_CA_CERT_PATH`. |
-| `FERRUM_ADMIN_TLS_NO_VERIFY=true` | The admin HTTPS listener neither requires nor verifies client certificates, so any TLS client reaches the admin API. Refused when `FERRUM_MESH_PRODUCTION_MODE=true`, and refused together with `FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH` because a configured client CA demands verification. |
+| `FERRUM_ADMIN_TLS_NO_VERIFY=true` | The admin HTTPS listener neither requires nor verifies client certificates, so any TLS client reaches the admin API. Refused in `mesh` mode when `FERRUM_MESH_PRODUCTION_MODE=true` (other modes do not consult that flag for this switch; FIPS enforce refuses it in every mode), and refused together with `FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH` because a configured client CA demands verification. |
 | `FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true` with a non-loopback plaintext admin bind | Downgrades the `database`/`cp` startup refusal to a warning and serves the management plane — and every operator bearer token that reaches it — in cleartext on a network-reachable interface. |
 | `FERRUM_BACKEND_BLOCK_DANGEROUS_RANGES=false` | Removes the cloud-metadata / link-local / multicast / unspecified baseline. With `FERRUM_BACKEND_ALLOW_IPS=both` and no deny list this makes the gateway an unrestricted SSRF bridge; the gateway logs a startup warning to that effect. |
 | `FERRUM_SHUTDOWN_DRAIN_SECONDS=0` | Skips the in-flight connection drain, so a rolling deploy severs live requests instead of finishing them. |

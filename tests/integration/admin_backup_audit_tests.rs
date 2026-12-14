@@ -1714,6 +1714,42 @@ async fn backup_resource_filter_decodes_percent_encoded_keys_and_values() {
     assert_eq!(encoded_key["proxies"][0]["id"], "sentinel");
 }
 
+/// Issue #7713: within the single `resources=` value, empty segments and a
+/// token listed twice are ignored rather than rejected, as the API reference
+/// documents. They select the same classes as the plain token and can never
+/// widen the export.
+#[tokio::test]
+async fn backup_resource_filter_ignores_empty_segments_and_repeated_tokens() {
+    let tmp = TempDir::new().unwrap();
+    let (base, _shutdown) = start_admin(admin_state(make_store(&tmp).await)).await;
+    let admin = token("backup-admin", Some("admin"));
+    seed_sentinel_resources(&base, &admin).await;
+
+    let (status, plain, _) = get_backup(&base, "/backup?resources=proxies", &admin, None).await;
+    assert_eq!(status, 200, "plain filter: {plain}");
+    assert_eq!(plain["proxies"][0]["id"], "sentinel");
+    for query in [
+        "/backup?resources=proxies,proxies",
+        "/backup?resources=proxies,",
+        "/backup?resources=,proxies",
+        "/backup?resources=proxies,,proxies",
+    ] {
+        let (status, body, _) = get_backup(&base, query, &admin, None).await;
+        assert_eq!(status, 200, "{query}: {body}");
+        assert_eq!(body["proxies"], plain["proxies"], "{query} selects proxies");
+        assert_eq!(
+            body["consumers"],
+            json!([]),
+            "{query} must not widen: {body}"
+        );
+        assert_eq!(
+            body["upstreams"],
+            json!([]),
+            "{query} must not widen: {body}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn backup_rejects_undecodable_duplicate_and_whitespace_filters() {
     let tmp = TempDir::new().unwrap();

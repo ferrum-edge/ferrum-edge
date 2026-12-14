@@ -38,6 +38,7 @@ Returns the entire gateway configuration as a single JSON document that can be p
   - Keys and values are strictly percent-decoded before the parameter is identified and split on commas, so `resources=proxies%2Cconsumers` is a two-token filter and `%72esources=proxies` is the same parameter as `resources=proxies`.
   - Rejected with `400`: `+`, whitespace (raw or encoded, e.g. `?resources=proxies, upstreams`), incomplete or non-hex `%` escapes, and invalid UTF-8.
   - The parameter must appear at most once, as `resources=<csv>`. A key-only `?resources`, duplicates (including ones that differ only in encoding, such as `?resources=proxies&%72esources=consumers`), and unknown tokens return the static `Unsupported backup resource filter` message. Rejected text is never echoed or stored; audit records the `invalid` sentinel.
+  - Inside that one value, empty segments and a token listed twice are ignored: `resources=proxies,proxies`, `resources=proxies,` and `resources=,proxies` select the same classes as `resources=proxies`. They never widen the export.
   - A filter that includes `api_specs` must also include `proxies`, `upstreams`, and `plugin_configs`, so the export stays restorable (owning proxy plus generated upstream/plugin relationships). `consumers` is not required.
   - Gateway trust bundles are exported only in full, unfiltered database exports. Every `?resources=` export omits them, so replaying a partial artifact cannot rotate or revoke trust.
 
@@ -117,6 +118,21 @@ Replaces the entire gateway configuration with the provided backup payload. This
 4. **Deletes** all existing proxies, consumers, plugin configs, upstreams, junction table entries, and API specs
 5. **Imports** the provided resources in dependency order (consumers & upstreams → proxies → plugin configs → associations → API specs)
 6. **Rolls back** to the snapshot if the delete or any import persistence step fails
+
+**Availability during an unconditional restore.** Without `If-Match`, step 4
+commits on its own and step 5 imports resource families one after another in
+separate transactions (on SQL backends, chunks of up to 1,000 records; see
+[Memory and Performance](#memory-and-performance)). A gateway or control plane
+that reloads from the same database while that runs can load an intermediate
+state that is neither the old nor the new configuration: for example, routes
+answer `404` (even routes that exist both before and after the restore) while
+the namespace is empty. Each node keeps that state until its next successful
+configuration reload after the import has finished (normally its next poll,
+`FERRUM_DB_POLL_INTERVAL`, default 30 s), so how long it lasts varies by node.
+Use an unconditional restore only on a target that serves no live traffic. On
+a live fleet, use a [conditional restore](#conditional-snapshots-and-restore):
+with `If-Match`, the clear and the whole import commit in one transaction, so
+pollers see either the old or the new configuration.
 
 ### The restore envelope is closed
 
@@ -536,11 +552,32 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 
 echo "Backed up $(cat backup.json | jq '.counts')"
 
-# 2. Restore to the target gateway
-curl -s -X POST "$TARGET/restore?confirm=true" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d @backup.json | jq .
+# 2. Restore to the target gateway. Run ONE of the two forms.
+
+# 2a. Target serving no live traffic only: unconditional restore (left
+#     commented out). Gateways that reload from the target's database while
+#     it runs can serve an intermediate configuration (for example 404s).
+# curl -s -X POST "$TARGET/restore?confirm=true" \
+#   -H "Authorization: Bearer $TOKEN" \
+#   -H "Content-Type: application/json" \
+#   -d @backup.json | jq .
+
+# 2b. Live target: conditional restore. Take the namespace tag from the
+#     TARGET's current state and send it as If-Match; the replacement commits
+#     in one transaction, and a 412 means the target changed in between.
+#     Needs PostgreSQL, MySQL, SQLite or replica-set MongoDB on the target.
+#     Without a tag the request would run unconditionally, so stop instead.
+TAG=$(curl -sf -H "Authorization: Bearer $TOKEN" \
+  "$TARGET/backup?conditional=true" | jq -r '.conditional.namespace_etag // empty')
+if [ -z "$TAG" ]; then
+  echo "conditional backup of the target failed; not restoring" >&2
+else
+  curl -s -X POST "$TARGET/restore?confirm=true" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -H "If-Match: $TAG" \
+    -d @backup.json | jq .
+fi
 
 # Response:
 # {

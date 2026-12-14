@@ -381,9 +381,18 @@ Then start CP/DP modes normally. The database connection will use TLS.
 All functional and integration socket allocations share
 `tests/scaffolding/port_registry.rs`. An advisory allocation lock serializes
 binding and lease-table updates under `target/test-port-leases-v1` (or
-`CARGO_TARGET_DIR`). Separate advisory owner locks track process liveness;
+`CARGO_TARGET_DIR`; `FERRUM_TEST_PORT_REGISTRY_DIR` overrides the registry
+directory itself). Separate advisory owner locks track process liveness;
 the next allocation reclaims a dead owner's ports, including after an abrupt
-nextest termination. TCP, UDP, IPv4, IPv6 and wildcard listeners share one
+nextest termination. Another user's tables (for example a live test run as
+root in a private network namespace against the same target directory) are
+opened read-only: a dead foreign owner is reclaimed (or skipped when its files
+cannot be unlinked) and a live one is honoured. Registry errors name the
+registry path and operation, so they are not mistaken for a socket bind
+failure. A runner in its own network namespace shares no sockets with ordinary
+runs, so give it a private registry with
+`FERRUM_TEST_PORT_REGISTRY_DIR=$(mktemp -d)` (and remove it afterwards) instead
+of sharing `target/test-port-leases-v1`. TCP, UDP, IPv4, IPv6 and wildcard listeners share one
 port-number namespace, so a wildcard fixture cannot capture another test's
 promised gateway port. No test may bind a hard-coded, derived or self-probed port.
 

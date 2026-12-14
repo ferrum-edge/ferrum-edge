@@ -685,6 +685,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 
 ## ACME-Issued Certificates
 
+> **Published artifacts do not include ACME issuance.** Release images and binaries (including the `-ebpf` and `-ebpf-tools` image variants) are built with `--features cloud-secrets` and without the optional `acme` Cargo feature. On them, ACME certificate import (`/admin/tls/acme/certificates`) and `acme://` TLS sources work, but `POST /admin/tls/acme/orders`, order finalization and `POST /admin/tls/acme/renew/{cert_id}` return `501`, and `FERRUM_ACME_AUTO_RENEW_ENABLED` renews nothing. To issue or renew through Ferrum, build with the feature: `docker build --build-arg FEATURES=acme,cloud-secrets .` or `cargo build --release --features acme,cloud-secrets` (to replace an `-ebpf` or `-ebpf-tools` image, build the matching Dockerfile target, `runtime-ebpf` or `runtime-ebpf-tools`, with `--build-arg FEATURES=acme,cloud-secrets,ebpf`).
+
 Ferrum persists issued ACME certificates in the same TLS store directory used by managed TLS records. Imported records can be referenced from any TLS source field:
 
 ```bash
@@ -736,7 +738,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   http://localhost:9000/admin/tls/acme/orders
 ```
 
-Creating orders requires the optional `acme` Cargo feature. Every ACME endpoint must be an absolute `https` URL without userinfo or a fragment. Hosts must use an ordinary DNS name or a canonical IP literal; percent-encoded hosts and ambiguous legacy numeric IPv4 spellings (including integer, abbreviated, mixed-radix, and overflow forms) are rejected before DNS or network activity. Ferrum deliberately applies a fail-closed same-origin transition policy: `newNonce`, `newAccount`, `newOrder`, account, order, authorization, challenge, finalize, certificate, and optional directory endpoints must use the configured directory's normalized host and effective port. Different paths and queries are allowed; a host or port transition is rejected. Persisted credentials must contain that exact normalized directory URL and a same-origin account URL. Legacy credentials containing an embedded `urls` endpoint set are rejected and must be recreated from the configured directory.
+Creating orders requires the optional `acme` Cargo feature, which published release artifacts do not include (see the note at the top of this section). Every ACME endpoint must be an absolute `https` URL without userinfo or a fragment. Hosts must use an ordinary DNS name or a canonical IP literal; percent-encoded hosts and ambiguous legacy numeric IPv4 spellings (including integer, abbreviated, mixed-radix, and overflow forms) are rejected before DNS or network activity. Ferrum deliberately applies a fail-closed same-origin transition policy: `newNonce`, `newAccount`, `newOrder`, account, order, authorization, challenge, finalize, certificate, and optional directory endpoints must use the configured directory's normalized host and effective port. Different paths and queries are allowed; a host or port transition is rejected. Persisted credentials must contain that exact normalized directory URL and a same-origin account URL. Legacy credentials containing an embedded `urls` endpoint set are rejected and must be recreated from the configured directory.
 
 Every new ACME connection bypasses the DNS cache and has one 30-second wall-clock budget covering the complete fresh A/AAAA lookup plus all concrete TCP attempts. Ferrum screens the entire answer for non-public addresses before applying an explicit 64-address cardinality limit; mixed or excessive answers are rejected whole and never truncated. Each approved candidate is checked again immediately before its concrete socket is opened, and each attempt receives only the shared deadline's remaining time. This covers stalled resolution, candidate-count amplification, DNS rebinding, and mixed public/private answers without first-answer pinning. The original hostname remains the rustls SNI and certificate-verification identity. Redirects are not followed and any redirect response is rejected.
 
@@ -2319,7 +2321,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 The backup output can be passed unchanged to `POST /batch` (additive) or `POST /restore` (full replacement). Backup resources always include `id`s; restore requires them, while batch generates them if a caller strips them. [admin_backup_restore.md](admin_backup_restore.md) is the full reference; in summary:
 
 - **Backup is audited unconditionally**, independent of `FERRUM_ADMIN_AUDIT_ENABLED`; if no audit sink accepts the success record, the export returns `503` with no attachment. See [Audit Log](#audit-log).
-- **Strict `resources` filter.** Malformed, duplicate, or unknown filter tokens fail closed with `400`.
+- **Strict `resources` filter.** A malformed `resources` parameter (key-only, repeated, or not strictly percent-decodable) and unknown filter tokens fail closed with `400`. Inside the one `resources=` value, empty segments and a token listed twice are ignored, so `resources=proxies,proxies` and `resources=proxies,` select the same classes as `resources=proxies`; neither can widen the export.
 - **Closed restore envelope.** `POST /restore` rejects unknown top-level keys with `400` before anything is deleted.
 - **Validate, snapshot, then replace.** Restore validates the payload and snapshots the current namespace under a persistent namespace guard before the destructive clear; if the snapshot cannot be taken it aborts with `503` before deleting anything.
 
@@ -2753,8 +2755,11 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:9000/cluster
 
 Returns all currently connected Data Plane nodes and Mesh nodes. Each registry is independent: a node that subscribes to both `ConfigSync.Subscribe` (DP) and `MeshConfigSync.MeshSubscribe` (mesh) appears in both arrays with separate `connected_at` timestamps.
 
-Both subscription services require the request's trimmed `node_id` to equal the
-authenticated bearer JWT's `sub`. A mismatched identity is rejected before
+Both subscription services require the request's `node_id` to equal the
+authenticated bearer JWT's `sub` (surrounding whitespace is ignored in the
+comparison). The `node_id` must also be non-empty printable ASCII, so one with
+surrounding whitespace is still refused, with `INVALID_ARGUMENT` when it
+otherwise matches. A mismatched identity is rejected before
 registration and cannot replace another node's `GET /cluster` entry. Built-in
 DP token minting uses the node ID as `sub`; external issuers must do the same.
 
