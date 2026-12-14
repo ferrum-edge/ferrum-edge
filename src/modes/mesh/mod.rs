@@ -19245,6 +19245,43 @@ fn egress_health_checks() -> Option<HealthCheckConfig> {
     })
 }
 
+/// Whether the EgressGateway refuses a wildcard host of this translated
+/// `resolution: STATIC` ServiceEntry on at least one HTTP-family port because
+/// that port resolves no dial target (issue #7805).
+///
+/// Runs the SAME target resolution the HTTP-family builder runs
+/// (`build_http_egress_for_entry` → [`build_egress_upstream_targets`]), so the
+/// Istio status writer reports exactly the ports the materializer skips:
+/// no endpoints, only drained endpoints, or endpoints whose `ports` map does
+/// not resolve the port. Stream, UDP and DTLS ports are reported elsewhere.
+pub(crate) fn egress_static_http_wildcard_host_is_refused(entry: &ServiceEntry) -> bool {
+    if entry.resolution != Resolution::Static {
+        return false;
+    }
+    let Some(host) = entry.hosts.iter().find(|host| host.contains('*')) else {
+        return false;
+    };
+    entry.ports.iter().any(|port_spec| {
+        if matches!(port_spec.protocol, AppProtocol::Udp)
+            || egress_is_stream_protocol(port_spec.protocol)
+            || egress_backend_scheme(port_spec.protocol).is_none()
+        {
+            return false;
+        }
+        let numeric_target_port = resolve_target_port(port_spec.target_port.as_ref(), &[]);
+        let backend_port = numeric_target_port.unwrap_or(port_spec.port);
+        build_egress_upstream_targets(
+            entry,
+            host,
+            port_spec.port,
+            backend_port,
+            numeric_target_port,
+            crate::modes::mesh::config::service_port_endpoint_map_key(port_spec),
+        )
+        .is_empty()
+    })
+}
+
 /// Build upstream targets from a `ServiceEntry`. Static resolution uses only
 /// operator-declared endpoints and therefore yields no targets when none are
 /// usable. DNS and None resolution use each host as a target.

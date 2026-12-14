@@ -1840,12 +1840,19 @@ fn service_entry_status(
     }
 
     // An HTTP-family wildcard host under `resolution: STATIC` dials only the
-    // declared endpoints; with no active endpoint it has no dial target and
-    // the materializer refuses it (issue #7805).
-    if service_entry_spec_has_unresolvable_static_http_wildcard_host(
-        &object.spec,
-        active_endpoint_count,
-    ) {
+    // declared endpoints; when a port resolves no dial target (no active
+    // endpoint, or no endpoint whose `ports` map resolves it) the materializer
+    // refuses it (issue #7805). Ask the materializer's own target resolution
+    // on the translated entry; fall back to the raw-spec endpoint count when
+    // the entry did not translate.
+    let static_http_wildcard_refused = match translated_entry {
+        Some(entry) => crate::modes::mesh::egress_static_http_wildcard_host_is_refused(entry),
+        None => service_entry_spec_has_unresolvable_static_http_wildcard_host(
+            &object.spec,
+            active_endpoint_count,
+        ),
+    };
+    if static_http_wildcard_refused {
         deferred.push(
             "spec.hosts[]: wildcard host on an HTTP-family port with resolution: STATIC \
              and no usable endpoint — not materialized (STATIC never falls back to the \

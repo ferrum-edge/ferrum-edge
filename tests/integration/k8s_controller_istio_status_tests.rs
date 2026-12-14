@@ -1690,8 +1690,11 @@ fn service_entry_stream_wildcard_host_is_reported_as_deferred() {
 }
 
 /// The converse: a wildcard host under `resolution: STATIC` with declared
-/// `endpoints[]` IS materialized (the endpoints are the dial set), so it must
-/// NOT be reported as deferred.
+/// `endpoints[]` that resolve the port IS materialized (the endpoints are the
+/// dial set), so it must NOT be reported as deferred. The endpoint maps the
+/// named port explicitly: whether an endpoint WITHOUT a `ports` map dials the
+/// service port is the materializer's rule (issue #7849), which status follows
+/// (issue #7805).
 #[test]
 fn service_entry_static_wildcard_host_with_endpoints_is_not_deferred() {
     let obj = object(
@@ -1702,7 +1705,7 @@ fn service_entry_static_wildcard_host_with_endpoints_is_not_deferred() {
             "hosts": ["*.api.example.com"],
             "location": "MESH_EXTERNAL",
             "resolution": "STATIC",
-            "endpoints": [{"address": "203.0.113.10"}],
+            "endpoints": [{"address": "203.0.113.10", "ports": {"https": 443}}],
             "ports": [{"number": 443, "name": "https", "protocol": "TLS"}]
         }),
     );
@@ -2364,6 +2367,23 @@ fn service_entry_refused_wildcard_shapes_are_reported_as_deferred() {
             "endpoints": [{"address": "192.0.2.54"}]
         }),
     );
+    // The endpoint maps only the TCP port, so the HTTP port has no dial
+    // target and its wildcard route is refused.
+    let static_partial_map = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "se-wild-static-partial",
+        json!({
+            "hosts": ["*.wildpartial.example"],
+            "ports": [
+                {"number": 80, "name": "web", "protocol": "HTTP"},
+                {"number": 5432, "name": "db", "protocol": "TCP"}
+            ],
+            "resolution": "STATIC",
+            "location": "MESH_EXTERNAL",
+            "endpoints": [{"address": "192.0.2.11", "ports": {"db": 5432}}]
+        }),
+    );
     let udp_mixed_hosts = object(
         "networking.istio.io/v1",
         "ServiceEntry",
@@ -2380,6 +2400,7 @@ fn service_entry_refused_wildcard_shapes_are_reported_as_deferred() {
         &[
             static_no_endpoints,
             static_drained,
+            static_partial_map,
             udp_dns,
             udp_static,
             dtls_static,
@@ -2409,7 +2430,11 @@ fn service_entry_refused_wildcard_shapes_are_reported_as_deferred() {
         service_entry_deferred_fields(update)
     };
 
-    for name in ["se-wild-static-noep", "se-wild-static-drained"] {
+    for name in [
+        "se-wild-static-noep",
+        "se-wild-static-drained",
+        "se-wild-static-partial",
+    ] {
         let deferred = accepted(name);
         assert!(
             deferred
