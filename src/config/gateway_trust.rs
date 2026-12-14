@@ -423,6 +423,12 @@ pub fn validate_federated_trust_bundle(
     if !errors.is_empty() {
         return finish_validation(errors);
     }
+    // `validate_x509_authorities` skips an entry that is not base64 because
+    // the merged-set path reports it through `validate_mesh_config`; this
+    // standalone entry point has no such pass, so report it here.
+    if let Err(error) = bundle.decode_x509_authorities() {
+        errors.push(format!("federated bundle.{error}"));
+    }
     validate_single_bundle(bundle, "federated bundle", &mut errors);
     finish_validation(errors)
 }
