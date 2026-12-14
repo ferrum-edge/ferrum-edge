@@ -481,9 +481,14 @@ fn one_control_plane_reconciles_every_ferrum_owned_class() {
             "A unique class name only avoids that Helm ownership conflict; it does not isolate the releases.",
         ),
         (
+            "docs/kubernetes_deployment.md",
+            include_str!("../../../docs/kubernetes_deployment.md"),
+            "Setting it only changes which namespaces the controller watches, not which namespaces the control plane serves, so it cannot separate releases on its own.",
+        ),
+        (
             "docs/mesh.md",
             include_str!("../../../docs/mesh.md"),
-            "independent releases in one cluster are separated by non-overlapping watch namespaces, not by `gatewayClass.name`",
+            "independent releases in one cluster are separated by non-overlapping control-plane namespace scopes (`FERRUM_NAMESPACE` / `FERRUM_CP_NAMESPACES`, with `FERRUM_K8S_WATCH_NAMESPACES` left unset), not by `gatewayClass.name`",
         ),
     ] {
         assert!(

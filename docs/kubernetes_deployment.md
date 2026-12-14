@@ -343,11 +343,16 @@ conflict; it does not isolate the releases. Every Ferrum control plane accepts
 every `GatewayClass` whose `controllerName` is `ferrum.io/gateway-controller`,
 whatever its name, and programs the Gateways of any such class in the
 namespaces it watches. Separate releases by giving their control planes
-non-overlapping watch namespaces (`FERRUM_NAMESPACE`, which defaults to `ferrum`
-in every release rather than the release namespace, or `FERRUM_CP_NAMESPACES`,
-or `FERRUM_K8S_WATCH_NAMESPACES` when set); running two Gateway API control planes
-over the same namespace is unsupported, because both would program and
-status-write the same Gateways and routes.
+non-overlapping control-plane namespace scopes that cover their own Gateways:
+`FERRUM_NAMESPACE` (which defaults to `ferrum` in every release, not the
+release namespace) or `FERRUM_CP_NAMESPACES`. That scope is what a control
+plane serves its data planes; a data plane subscribing to a namespace outside it
+is refused. Leave `FERRUM_K8S_WATCH_NAMESPACES` unset so the controller watches
+exactly that scope. Setting it only changes which namespaces the controller
+watches, not which namespaces the control plane serves, so it cannot separate
+releases on its own. Running two Gateway API control planes over the same
+namespace is unsupported, because both would program and status-write the same
+Gateways and routes.
 
 The control plane is held to the CP gRPC transport check at render time: a
 non-loopback, non-zero `FERRUM_CP_GRPC_LISTEN_ADDR` (default

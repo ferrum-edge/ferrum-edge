@@ -151,14 +151,15 @@ fn example_values_keep_default_class_name_and_create() {
         let normalized = values.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             normalized.contains("A unique name does not # isolate releases")
-                && normalized.contains("non-overlapping watch namespaces"),
+                && normalized.contains("non-overlapping control-plane namespace scopes"),
             "{rel} must say a unique GatewayClass name does not isolate releases"
         );
     }
     let schema = read("values.schema.json");
     assert!(
         schema.contains("A unique name does not isolate releases")
-            && schema.contains("non-overlapping watch namespaces"),
+            && schema.contains("non-overlapping control-plane namespace scopes")
+            && schema.contains("leave FERRUM_K8S_WATCH_NAMESPACES unset"),
         "values.schema.json gatewayClass help must carry the isolation caveat"
     );
     let development = read("examples/development-values.yaml");
