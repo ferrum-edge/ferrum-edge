@@ -637,8 +637,9 @@ not revoke keys already distributed.
       nodes. A CP without a trust bundle ignores the `kid`, so nothing changes
       yet. A node that presents an external token
       (`FERRUM_DP_CP_GRPC_TOKEN_FILE`) sends the file unchanged, so its issuer
-      must start issuing tokens with `kid: legacy` (signed with the fleet
-      secret) or the node must move to its tenant credential before 3.2. On
+      must start issuing tokens with `kid: legacy`, still signed with the
+      fleet secret, before 3.2. Do not switch it to its tenant credential yet:
+      until 3.2 the CP verifies only against the fleet secret. On
       mesh nodes the `kid` also rides on cross-cluster remote-discovery
       credentials (see [above](#data-plane-side)), so coordinate the change
       with any remote CP that already runs a trust bundle.
@@ -673,7 +674,10 @@ not revoke keys already distributed.
    [DP ConfigSync limitation](#data-plane-side) on external tokens. Once every
    node has moved, **delete the `legacy` entry** (and `LEGACY_FLEET_SECRET`)
    before step 5. Every node holds the old fleet value, so while that entry
-   exists, any of them can reach the namespace it is bound to.
+   exists, any of them can reach the namespace it is bound to. Before step 5,
+   also make sure every externally issued token carries an `ns` claim: a
+   single-namespace CP accepts tokens without one, but `Set` and `All` scopes
+   require it.
 
 5. **Expand scope incrementally**: set `FERRUM_CP_NAMESPACES="ns-a,ns-b"`
    on one CP at a time. The CP startup log will print the resolved scope's
