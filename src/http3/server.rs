@@ -9093,9 +9093,11 @@ async fn handle_h3_request(
             // Do NOT propagate a send error: the outcome record below releases
             // the CB probe slot and the admission outcome, so a `?` here would
             // skip them when the client disconnects during the reject write.
-            let reject_sent = send_h3_response_too_large(&mut stream, &plugins, &mut ctx)
-                .await
-                .is_ok();
+            let size_reject = send_h3_response_too_large(&mut stream, &plugins, &mut ctx).await;
+            let reject_sent = size_reject.is_ok();
+            // What the client got: the gateway's `502`, or the authorization
+            // terminal the reject-path decorators selected (#7857).
+            let size_reject_status = size_reject.map_or(502, |status| status.as_u16());
 
             crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
                 &state,
@@ -9158,7 +9160,7 @@ async fn handle_h3_request(
                     proxy_name: proxy.name.clone(),
                     backend_target: Some(strip_query_params(&backend_url).to_string()),
                     backend_resolved_ip: backend_resolved_ip.clone(),
-                    response_status_code: 502,
+                    response_status_code: size_reject_status,
                     latency_total_ms: total_ms,
                     latency_gateway_processing_ms: gateway_processing_ms,
                     latency_backend_ttfb_ms: backend_admission_response_elapsed.as_secs_f64()
@@ -9183,7 +9185,7 @@ async fn handle_h3_request(
                 crate::plugins::log_with_mirror(&plugins, &summary, &ctx).await;
             })
             .await;
-            record_request(&state, 502);
+            record_request(&state, size_reject_status);
             return Ok(());
         }
 
@@ -14080,11 +14082,12 @@ async fn stream_h3_open_response_to_client(
             max_response_body_size_bytes = effective_max_response_body_size_bytes,
             "HTTP/3 backend response body exceeds configured size limit"
         );
-        let size_reject_sent = send_h3_response_too_large(h3_stream, plugins, ctx)
-            .await
-            .is_ok();
+        let size_reject = send_h3_response_too_large(h3_stream, plugins, ctx).await;
+        let size_reject_sent = size_reject.is_ok();
         return Ok(H3StreamResult {
-            status: 502,
+            // The authorization terminal when the reject-path decorators
+            // selected it (#7857); backend health keeps the backend status.
+            status: size_reject.map_or(502, |status| status.as_u16()),
             backend_status: response_status,
             error_class: Some(crate::retry::ErrorClass::ResponseBodyTooLarge),
             body_completed: false,
@@ -19535,7 +19538,7 @@ async fn send_h3_response_too_large(
     stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     plugins: &[Arc<dyn Plugin>],
     ctx: &mut RequestContext,
-) -> Result<(), anyhow::Error> {
+) -> Result<StatusCode, anyhow::Error> {
     let mut headers = HashMap::with_capacity(2);
     headers.insert("content-type".to_string(), "application/json".to_string());
     // The gateway's own `502` refusal of an oversized declared response is
@@ -19550,7 +19553,6 @@ async fn send_h3_response_too_large(
         false,
     )
     .await
-    .map(|_| ())
 }
 
 /// Write a rejection whose header map has already completed response policy.

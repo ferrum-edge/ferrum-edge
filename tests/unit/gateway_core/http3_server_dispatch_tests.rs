@@ -6248,14 +6248,17 @@ fn h3_native_streaming_oversize_exits_log_a_transaction_summary() {
     let write = response
         .find("send_h3_response_too_large(")
         .expect("502 write");
+    // The status written: the gateway's `502`, or the authorization terminal
+    // the reject-path decorators selected (#7857).
+    assert!(response.contains("size_reject.map_or(502, |status| status.as_u16())"));
     let summary = response
-        .find("response_status_code: 502,")
+        .find("response_status_code: size_reject_status,")
         .expect("502 transaction summary");
     let log = response
         .find("crate::plugins::log_with_mirror(")
         .expect("502 summary is logged");
     let count = response
-        .find("record_request(&state, 502);")
+        .find("record_request(&state, size_reject_status);")
         .expect("502 is counted");
     assert!(write < summary && summary < log && log < count);
     assert!(response.contains("error_class: Some(crate::retry::ErrorClass::ResponseBodyTooLarge)"));
