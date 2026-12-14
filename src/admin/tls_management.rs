@@ -1128,8 +1128,19 @@ pub(super) async fn handle_finalize_acme_order(
         let allow_overwrite = request.allow_overwrite;
         // Re-check the re-issue under the store's write lock: the record read
         // above may have been replaced or deleted during CA I/O.
-        let implicit_reissue_check = (reissues_existing_certificate && !allow_overwrite)
-            .then(|| (order.clone(), requested_certificate_id.clone()));
+        // The replacement is also pinned to the revision read then, so a newer
+        // certificate another renewal published meanwhile is never replaced
+        // by this (older) one.
+        let implicit_reissue_check =
+            (reissues_existing_certificate && !allow_overwrite).then(|| {
+                (
+                    order.clone(),
+                    requested_certificate_id.clone(),
+                    existing_certificate
+                        .as_ref()
+                        .map(|existing| existing.revision),
+                )
+            });
         let settlement_state = state.clone();
         let settlement_actor = actor.clone();
         let settlement = crate::admin::audit::spawn_with_request_slot(async move {
@@ -1141,13 +1152,18 @@ pub(super) async fn handle_finalize_acme_order(
             let stored_certificate =
                 match offload_store_write("acme_certificate_upsert", move || {
                     match implicit_reissue_check {
-                        Some((reissue_order, requested_certificate_id)) => certificate_store
-                            .upsert_certificate_if(certificate, true, move |existing| {
-                                // Only a free id or a record this order still
-                                // re-issues; a record this same CA order
-                                // already published is left as it is and
-                                // answered by the `AlreadyExists` path below.
-                                matches!(
+                        Some((reissue_order, requested_certificate_id, preflight_revision)) => {
+                            certificate_store
+                                .upsert_certificate_if(certificate, true, move |existing| {
+                                    // Only a free id or the very record this order
+                                    // re-issues, unchanged since the pre-flight
+                                    // read; a record this same CA order already
+                                    // published, or one rewritten meanwhile, is
+                                    // left as it is and answered by the
+                                    // `AlreadyExists` path below.
+                                    existing.is_none_or(|existing| {
+                                        Some(existing.revision) == preflight_revision
+                                    }) && matches!(
                                     crate::tls::acme::acme_finalize_certificate_write(
                                         &reissue_order,
                                         requested_certificate_id.as_deref(),
@@ -1157,17 +1173,18 @@ pub(super) async fn handle_finalize_acme_order(
                                     crate::tls::acme::AcmeFinalizeCertificateWrite::Create
                                         | crate::tls::acme::AcmeFinalizeCertificateWrite::Reissue
                                 )
-                            })
-                            .map_err(|error| match error {
-                                // The record is no longer one this order
-                                // re-issues, or this order already published
-                                // it: the same answer as without
-                                // `allow_overwrite`.
-                                AcmeError::CertificatePreconditionFailed(id) => {
-                                    AcmeError::AlreadyExists(id)
-                                }
-                                other => other,
-                            }),
+                                })
+                                .map_err(|error| match error {
+                                    // The record is no longer one this order
+                                    // re-issues, or this order already published
+                                    // it: the same answer as without
+                                    // `allow_overwrite`.
+                                    AcmeError::CertificatePreconditionFailed(id) => {
+                                        AcmeError::AlreadyExists(id)
+                                    }
+                                    other => other,
+                                })
+                        }
                         None => certificate_store.upsert_certificate(certificate, allow_overwrite),
                     }
                 })
