@@ -3718,7 +3718,7 @@ paths:
         "403":
           $ref: "#/components/responses/NamespaceBoundedGlobalRoute"
         "404":
-          description: Service-waypoint topology not enabled or no mesh slice installed
+          description: Service-waypoint topology not enabled
           content:
             application/json:
               schema:
@@ -3730,9 +3730,6 @@ paths:
                 topology_not_enabled:
                   value:
                     error: "service-waypoint topology not enabled"
-                no_slice:
-                  value:
-                    error: "no mesh slice available yet"
 
   # ── Mesh service graph (mesh mode) ───────────────────────────────────
   /mesh/service-graph:
@@ -4164,8 +4161,9 @@ paths:
 
         Returns `404 Not Found` outside mesh mode (when the mesh runtime
         state is not wired into the admin API). Both lists are empty (not
-        `404`) when in mesh mode with nothing configured or discovered yet,
-        so dashboards can poll continuously across boot.
+        `404`) when in mesh mode with nothing configured or discovered yet.
+        A mesh DP binds its admin listener only after its first slice, so
+        this endpoint is unreachable before then.
       tags: [Mesh Remote Clusters]
       security:
         - bearerAuth: []
@@ -4638,9 +4636,10 @@ paths:
                         type: string
                         description: |
                           Configured mesh source protocol from
-                          `FERRUM_MESH_CONFIG_PROTOCOL` (`native` or
-                          `xds`), taken from configuration so dashboards
-                          can label DPs by source.
+                          `FERRUM_MESH_CONFIG_PROTOCOL` (for example
+                          `native`, `xds`, `stock_xds` or `file`), taken
+                          from configuration so dashboards can label DPs
+                          by source.
                       source_cp_url:
                         type: string
                         description: |

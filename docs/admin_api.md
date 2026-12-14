@@ -542,7 +542,9 @@ localized `file` mesh source, which consumes no stream, and before the active
 consumer's first publication. Fields are `protocol` (`native`/`xds`/
 `stock_xds`), `state` (`connected`, `never_received_slice`,
 `stream_liveness_failed`, `serving_last_good` — a liveness failure is sticky
-and outranks the other three until a stream installs usable configuration),
+and outranks the other three until a stream installs usable configuration; the
+admin listener binds only after the first slice, so `never_received_slice` is
+not observable over HTTP),
 `last_attempt_outcome` (a closed-set label matching
 `ferrum_mesh_config_stream_attempts_total{outcome}`), `fallback_active` (true
 only while a stream is actually established on a non-primary endpoint),
@@ -3868,7 +3870,7 @@ Response:
 
 **Disclosure surface**: the payload reveals the cross-cluster topology shape the DP participates in — remote cluster names, trust domains, networks, and per-cluster endpoint counts. It deliberately omits raw workload addresses, SPIFFE IDs, and the control-plane / federation URLs themselves (those are reported only as booleans), keeping the same sensitive detail that `/mesh/config-drift` keeps off `/metrics` behind the JWT.
 
-Returns `404 Not Found` outside mesh mode (when the mesh runtime state is not wired into the admin API). In mesh mode with nothing configured or discovered yet, both lists are empty (a `200`, not a `404`) so dashboards can poll continuously across boot.
+Returns `404 Not Found` outside mesh mode (when the mesh runtime state is not wired into the admin API). In mesh mode with nothing configured or discovered yet, both lists are empty (a `200`, not a `404`). A mesh DP binds its admin listener only after its first slice, so this endpoint is unreachable before then.
 
 ### Related environment variables
 
