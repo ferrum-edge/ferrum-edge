@@ -452,6 +452,104 @@ async fn restore_consumer_admission_rejects_conflicts_without_replacing_resource
     assert_eq!(backup["consumers"], json!([]));
 }
 
+/// Issue #7688: the Admin API stores a consumer whose `keyauth` array repeats
+/// one of its own keys. That namespace's unmodified `GET /backup` must still
+/// pass `POST /restore` and `POST /batch`; a repeat inside one consumer is not
+/// a cross-consumer collision. Another consumer reusing the key stays refused.
+#[tokio::test]
+async fn keyauth_key_repeated_within_one_consumer_round_trips_backup_and_restore() {
+    let tmp = TempDir::new().unwrap();
+    let (base, _shutdown) = start_admin(admin_state(make_store(&tmp).await)).await;
+    let admin = token("keyauth-repeat-admin", Some("admin"));
+    let client = reqwest::Client::new();
+    let repeated_key = "keyauth-repeat-0001-aaaaaaaaaaaa";
+
+    let created = client
+        .post(format!("{base}/consumers"))
+        .bearer_auth(&admin)
+        .json(&json!({
+            "id": "repeat-owner",
+            "username": "repeat-owner",
+            "credentials": {"keyauth": [{"key": repeated_key}, {"key": repeated_key}]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201, "{}", created.text().await.unwrap());
+
+    let (status, backup, _) = get_backup(&base, "/backup", &admin, None).await;
+    assert_eq!(status, 200, "{backup}");
+    assert_eq!(
+        backup["consumers"][0]["credentials"]["keyauth"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "the export keeps both stored entries: {backup}"
+    );
+
+    let restored = client
+        .post(format!("{base}/restore?confirm=true"))
+        .bearer_auth(&admin)
+        .json(&backup)
+        .send()
+        .await
+        .unwrap();
+    let restored_status = restored.status();
+    let restored_body = restored.text().await.unwrap();
+    assert_eq!(
+        restored_status, 200,
+        "an unmodified backup must restore: {restored_body}"
+    );
+    assert!(!restored_body.contains(repeated_key), "{restored_body}");
+
+    let batch = client
+        .post(format!("{base}/batch"))
+        .bearer_auth(&admin)
+        .json(&json!({"consumers": [{
+            "id": "batch-repeat",
+            "username": "batch-repeat",
+            "credentials": {"keyauth": [
+                {"key": "keyauth-repeat-0002-bbbbbbbbbbbb"},
+                {"key": "keyauth-repeat-0002-bbbbbbbbbbbb"}
+            ]}
+        }]}))
+        .send()
+        .await
+        .unwrap();
+    let batch_status = batch.status();
+    assert!(
+        batch_status.is_success(),
+        "batch: {batch_status} {}",
+        batch.text().await.unwrap()
+    );
+
+    // Control: a different consumer claiming the same key is still refused.
+    let mut conflicting = backup.clone();
+    conflicting["consumers"]
+        .as_array_mut()
+        .expect("consumers array")
+        .push(json!({
+            "id": "key-thief",
+            "username": "key-thief",
+            "credentials": {"keyauth": [{"key": repeated_key}]}
+        }));
+    let refused = client
+        .post(format!("{base}/restore?confirm=true"))
+        .bearer_auth(&admin)
+        .json(&conflicting)
+        .send()
+        .await
+        .unwrap();
+    let refused_status = refused.status();
+    let refused_body = refused.text().await.unwrap();
+    assert_eq!(refused_status, 400, "{refused_body}");
+    assert!(
+        refused_body.contains("Duplicate keyauth API key"),
+        "{refused_body}"
+    );
+    assert!(!refused_body.contains(repeated_key), "{refused_body}");
+}
+
 #[tokio::test]
 async fn backup_success_writes_audit_with_counts_bytes_and_request_id() {
     let tmp = TempDir::new().unwrap();
