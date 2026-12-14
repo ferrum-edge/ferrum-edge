@@ -396,7 +396,7 @@ impl AiTokenMetrics {
                     snapshot.provider = Some(AiProvider::Bedrock);
                 }
             }
-            for mut extracted in snapshots {
+            for extracted in snapshots {
                 // A category-bearing snapshot is merged even when it folds to no
                 // counter: a malformed (or cache-only) update must still reach
                 // `merge_cumulative` to invalidate (or extend) the running state.
@@ -408,9 +408,6 @@ impl AiTokenMetrics {
                 {
                     continue;
                 }
-                if extracted.model.is_none() {
-                    extracted.model = model.clone();
-                }
                 match &mut final_usage {
                     Some(current) => current.merge_cumulative(extracted),
                     None => final_usage = Some(extracted),
@@ -418,6 +415,14 @@ impl AiTokenMetrics {
             }
         }
 
+        // The reported model is the FIRST publishable one the stream carried,
+        // exactly as the live stream observer (`UsageAccumulator`) selects it,
+        // so buffering never changes the published model or its pricing. A
+        // later usage event naming a different model (an alias resolved by
+        // the provider) does not override it.
+        if let Some(usage) = final_usage.as_mut() {
+            usage.model = model;
+        }
         final_usage
     }
 

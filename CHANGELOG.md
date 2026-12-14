@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **`ai_token_metrics` publishes the same model and cost whether an SSE
+  response is buffered or observed live (#7733).** A collected SSE body
+  (`buffer_streaming_responses: true`, or any sibling that buffers the
+  response) took the model from the terminal usage event, while the live
+  stream observer keeps the first publishable model the stream carries. A
+  provider that names an alias first and a resolved model in its usage event
+  therefore reported a different `ai_model` and a different `model_pricing`
+  cost depending only on buffering. The buffered parser now selects the first
+  publishable model too.
+
 - **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
 
 - **Diagnostic reference records keep sub-millisecond timestamps (#7619).**

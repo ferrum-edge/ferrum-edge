@@ -2886,3 +2886,95 @@ async fn invalidated_stream_usage_keeps_prefixed_reason_on_completion_and_discon
         }
     }
 }
+
+/// Issue #7733: collecting an SSE response with `buffer_streaming_responses`
+/// must publish the same model, counters and `model_pricing` cost as observing
+/// the same bytes live. Both select the FIRST publishable model the stream
+/// carries; a terminal usage event naming a different (resolved) model does not
+/// override it.
+#[tokio::test]
+async fn buffered_and_streamed_sse_select_the_same_first_model_and_cost() {
+    const ALIAS_THEN: &str = concat!(
+        "data: {\"object\":\"chat.completion.chunk\",\"model\":\"alias\",",
+        "\"usage\":null,\"choices\":[]}\n\n",
+    );
+    let usage_event = |model: Option<&str>| {
+        let model = model
+            .map(|name| format!("\"model\":\"{name}\","))
+            .unwrap_or_default();
+        format!(
+            "data: {{\"object\":\"chat.completion.chunk\",{model}\"usage\":{{\"prompt_tokens\":5,\
+             \"completion_tokens\":3,\"total_tokens\":8}},\"choices\":[]}}\n\ndata: [DONE]\n\n"
+        )
+    };
+    let cases = [
+        // (label, body, expected model, expected cost)
+        (
+            "terminal names a different model",
+            format!("{ALIAS_THEN}{}", usage_event(Some("resolved"))),
+            "alias",
+            "10.000000",
+        ),
+        (
+            "terminal omits the model",
+            format!("{ALIAS_THEN}{}", usage_event(None)),
+            "alias",
+            "10.000000",
+        ),
+        (
+            "terminal repeats the model",
+            format!("{ALIAS_THEN}{}", usage_event(Some("alias"))),
+            "alias",
+            "10.000000",
+        ),
+        (
+            "only the terminal names a model",
+            usage_event(Some("resolved")),
+            "resolved",
+            "5.000000",
+        ),
+    ];
+    for (label, body, expected_model, expected_cost) in cases {
+        let config = |buffer: bool| {
+            json!({
+                "buffer_streaming_responses": buffer,
+                "cost_per_prompt_token": 1,
+                "model_pricing": [{"model": "alias", "cost_per_prompt_token": 2}]
+            })
+        };
+
+        let buffered = AiTokenMetrics::new(&config(true)).unwrap();
+        let mut buffered_ctx = create_test_context();
+        let mut headers =
+            HashMap::from([("content-type".to_string(), "text/event-stream".to_string())]);
+        assert_continue(
+            buffered
+                .on_response_body(&mut buffered_ctx, 200, &mut headers, body.as_bytes())
+                .await,
+        );
+
+        let streamed = Arc::new(AiTokenMetrics::new(&config(false)).unwrap());
+        let mut streamed_ctx = create_test_context();
+        drive_token_stream(
+            &streamed,
+            &mut streamed_ctx,
+            200,
+            "text/event-stream",
+            &[body.as_bytes()],
+            true,
+        )
+        .await
+        .expect("a 2xx SSE stream attaches the usage observer");
+
+        for (mode, ctx) in [("buffered", &buffered_ctx), ("streamed", &streamed_ctx)] {
+            assert_eq!(ctx.metadata["ai_model"], expected_model, "{label}: {mode}");
+            assert_eq!(ctx.metadata["ai_prompt_tokens"], "5", "{label}: {mode}");
+            assert_eq!(ctx.metadata["ai_completion_tokens"], "3", "{label}: {mode}");
+            assert_eq!(ctx.metadata["ai_total_tokens"], "8", "{label}: {mode}");
+            assert_eq!(
+                ctx.metadata["ai_estimated_cost"], expected_cost,
+                "{label}: {mode}"
+            );
+        }
+    }
+}
