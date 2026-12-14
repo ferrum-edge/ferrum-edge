@@ -674,3 +674,66 @@ fn mesh_validation_accepts_authorized_cross_namespace_service_namespace() {
         "{errors:?}"
     );
 }
+
+/// Issue #7809: the standard Istio `WorkloadEntry` CRD has no `spec.service`,
+/// so the API server prunes it (or kubectl rejects it). A pruned entry falls
+/// back to a same-namespace Service named after the WorkloadEntry, even when a
+/// grant and a target Service in another namespace exist. The docs must say
+/// the cross-namespace form needs a CRD that keeps the field.
+#[test]
+fn pruned_service_field_falls_back_to_a_same_namespace_name_match() {
+    let mut pruned = workload_entry("app", "reviews.team.svc", "10.2.0.21");
+    pruned
+        .spec
+        .as_object_mut()
+        .expect("spec object")
+        .remove("service");
+    let result = translate_k8s_objects(
+        &[
+            service("reviews", "team"),
+            reference_grant("app", "team", "reviews"),
+            pruned,
+        ],
+        options(),
+    )
+    .expect("a WorkloadEntry without spec.service still translates");
+    let mesh = result.config.mesh.expect("mesh");
+    let workload = mesh
+        .workloads
+        .iter()
+        .find(|workload| workload.addresses.iter().any(|a| a == "10.2.0.21"))
+        .expect("workload");
+    assert_eq!(
+        workload.service_name, "vm-reviews",
+        "without spec.service the entry attaches by its own metadata.name"
+    );
+    assert_eq!(workload.service_namespace, None);
+    assert_eq!(workload.attached_service_namespace(), "app");
+    let target = mesh
+        .services
+        .iter()
+        .find(|service| service.namespace == "team" && service.name == "reviews")
+        .expect("target service");
+    assert!(
+        !target
+            .workloads
+            .iter()
+            .any(|reference| reference.spiffe_id == workload.spiffe_id),
+        "a pruned entry must not reach the cross-namespace Service"
+    );
+
+    let doc = include_str!("../../../docs/mesh.md")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for needle in [
+        "**`spec.service` is not an Istio `WorkloadEntry` field.**",
+        "With the field absent Ferrum attaches the entry to a same-namespace Service named after the WorkloadEntry (`metadata.name`)",
+        "`spec.service` is not part of the standard Istio `WorkloadEntry` CRD, which rejects or prunes it",
+    ] {
+        assert!(
+            doc.contains(needle),
+            "docs/mesh.md must warn that the standard CRD drops spec.service: {needle}"
+        );
+    }
+}
