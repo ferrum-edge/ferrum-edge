@@ -24,6 +24,7 @@ fn active_health_ctx(active: &ActiveUnhealthyTargets) -> HealthContext<'_> {
         active_unhealthy: active,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     }
 }
 

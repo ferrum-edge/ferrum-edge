@@ -1873,6 +1873,7 @@ fn external_owner_policy_rule(namespace: &str) -> MeshDestinationRule {
             interval_seconds: Some(11),
             base_ejection_seconds: Some(13),
             max_ejection_percent: Some(42),
+            ..Default::default()
         }),
         tls: Some(MeshTrafficPolicyTls {
             mode: MtlsMode::Simple,
@@ -2161,6 +2162,8 @@ fn static_egress_gateway_mesh(
         ports: HashMap::from([("https".to_string(), 8443)]),
         labels: HashMap::new(),
         network: None,
+        weight: None,
+        locality: None,
     }];
     mesh
 }
@@ -2735,6 +2738,8 @@ fn a_static_service_entrys_dns_endpoint_does_not_enter_rule_arbitration() {
         ports: HashMap::from([("https".to_string(), 8443)]),
         labels: HashMap::new(),
         network: None,
+        weight: None,
+        locality: None,
     }];
     assert_eq!(
         egress_scheme_for_mesh(mesh, "backend.vendor.net"),

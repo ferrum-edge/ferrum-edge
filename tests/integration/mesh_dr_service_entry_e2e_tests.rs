@@ -142,6 +142,7 @@ fn destination_rule_outlier_detection_projects_to_upstream_passive_health() {
             interval_seconds: Some(13),
             base_ejection_seconds: Some(19),
             max_ejection_percent: Some(40),
+            ..Default::default()
         }),
         ..MeshTrafficPolicy::default()
     }));
@@ -488,6 +489,7 @@ fn destination_rule_combines_multiple_fields_in_a_single_traffic_policy() {
             interval_seconds: Some(10),
             base_ejection_seconds: Some(30),
             max_ejection_percent: Some(50),
+            ..Default::default()
         }),
         ..MeshTrafficPolicy::default()
     }));

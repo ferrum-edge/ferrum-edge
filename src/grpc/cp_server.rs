@@ -984,6 +984,7 @@ impl CpGrpcServer {
             quarantined_jwt_shared_secrets,
             mesh,
             http_tls_listen_ports,
+            stream_tls_alpn_disabled_ports,
             mesh_revision,
             node_waypoint_udp_steer_destinations,
             node_waypoint_udp_destination_routes,
@@ -1039,6 +1040,11 @@ impl CpGrpcServer {
             // DP-side filter is defense in depth, not the place a tenant's port
             // map stops being serialized to another tenant's subscriber.
             http_tls_listen_ports: http_tls_listen_ports
+                .iter()
+                .filter(|(entry_namespace, _)| entry_namespace == namespace)
+                .cloned()
+                .collect(),
+            stream_tls_alpn_disabled_ports: stream_tls_alpn_disabled_ports
                 .iter()
                 .filter(|(entry_namespace, _)| entry_namespace == namespace)
                 .cloned()
@@ -1683,6 +1689,24 @@ impl CpGrpcServer {
             // from this config must not reconstruct one.
             mesh.node_waypoint_capture_inventory_state =
                 NodeWaypointCaptureInventoryState::NotResolved;
+        }
+        // Resolve `ServiceEntry.workload_selector` against the complete,
+        // scope-admitted `mesh.workloads` BEFORE `mesh.workloads.retain`
+        // narrows workloads to this subscriber's `visible_namespaces`. Without
+        // this, an exported `ServiceEntry` in `backend` (visible to `frontend`)
+        // would lose all of its `backend`-namespace selected endpoints on both
+        // native MeshSubscribe and xDS distribution paths.
+        {
+            let workloads_snapshot = &mesh.workloads;
+            for entry in &mut mesh.service_entries {
+                if !Self::namespace_allowed_by_scope(&entry.namespace, scope) {
+                    continue;
+                }
+                crate::modes::mesh::config::resolve_service_entry_workload_selector_from_workloads(
+                    entry,
+                    workloads_snapshot,
+                );
+            }
         }
         mesh.workloads.retain(|workload| {
             visible_namespaces.contains(&workload.namespace)

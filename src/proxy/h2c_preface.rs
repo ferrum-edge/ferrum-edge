@@ -165,19 +165,20 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for H2cPrefaceIo<T> {
 /// Every variant is observed BEFORE any request byte is written, so a caller may
 /// treat all of them as pre-wire and replay-safe.
 #[derive(Debug)]
-pub(crate) enum H2cPrefaceFailure {
+pub(crate) enum H2cPrefaceFailure<E = hyper::Error> {
     /// The connection ended without error before the peer's initial SETTINGS
     /// frame completed, so the peer never proved it speaks HTTP/2 here.
     ClosedBeforeSettings,
-    /// Hyper ended the connection on the same poll that validated the observed
+    /// The connection driver ended on the same poll that validated the observed
     /// SETTINGS frame; the sender would already be dead.
     ClosedAfterSettings,
-    /// Hyper surfaced a connection-level error while the peer preface was
-    /// pending — including its own rejection of the frame just observed.
-    Connection(hyper::Error),
+    /// The connection driver surfaced a connection-level error while the peer
+    /// preface was pending — including its own rejection of the frame just
+    /// observed.
+    Connection(E),
 }
 
-impl std::fmt::Display for H2cPrefaceFailure {
+impl<E: std::fmt::Display> std::fmt::Display for H2cPrefaceFailure<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ClosedBeforeSettings => f.write_str("h2c connection closed before peer SETTINGS"),
@@ -203,12 +204,12 @@ impl std::fmt::Display for H2cPrefaceFailure {
 /// end-to-end connect budget. The Ambient HBONE gRPC transport bounds it with
 /// the whole-acquisition deadline `GrpcDispatchTransport::get_sender` wraps
 /// around its nested HTTP/2 client (issue #3284).
-pub(crate) async fn await_peer_settings<C>(
+pub(crate) async fn await_peer_settings<C, E>(
     conn: &mut C,
     settings_received: &AtomicBool,
-) -> Result<(), H2cPrefaceFailure>
+) -> Result<(), H2cPrefaceFailure<E>>
 where
-    C: Future<Output = hyper::Result<()>> + Unpin,
+    C: Future<Output = Result<(), E>> + Unpin,
 {
     // First re-read delay; the common case resolves on the first or second
     // pass over a loopback or same-datacenter RTT.

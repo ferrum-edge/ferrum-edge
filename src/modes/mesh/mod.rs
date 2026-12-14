@@ -18169,14 +18169,12 @@ pub(crate) fn apply_outlier_detection_to_passive(
 ) {
     match od.consecutive_errors {
         Some(0) => {
-            // Istio `consecutive5xxErrors: 0` disables the 5xx detector,
-            // including locally originated connection failures that Envoy
-            // counts in that bucket when split mode is off (the default;
-            // Ferrum's split mode is deferred). It must not map to
-            // threshold 0 (which would eject on the first failure). The
-            // sentinel is normally Istio-translated, while direct native
-            // configuration may opt in explicitly.
+            // Istio `consecutive5xxErrors: 0` disables the 5xx detector. It
+            // must not map to threshold 0 (which would eject on the first
+            // failure). Gateway-error and split local-origin detectors remain
+            // independent.
             passive.consecutive_5xx_ejection_disabled = true;
+            passive.consecutive_error_mode = true;
         }
         Some(consecutive) => {
             // A higher-precedence overlay with an explicit positive threshold
@@ -18187,6 +18185,39 @@ pub(crate) fn apply_outlier_detection_to_passive(
         }
         None if !passive.consecutive_error_mode && !passive.consecutive_5xx_ejection_disabled => {
             passive.unhealthy_threshold = 5;
+            passive.consecutive_error_mode = true;
+        }
+        None => {}
+    }
+    match od.consecutive_gateway_errors {
+        Some(0) => {
+            passive.consecutive_gateway_errors = None;
+        }
+        Some(consecutive) => {
+            passive.consecutive_gateway_errors = Some(consecutive);
+            passive.consecutive_error_mode = true;
+        }
+        None => {}
+    }
+    if let Some(split) = od.split_external_local_origin_errors {
+        passive.split_external_local_origin_errors = split;
+    }
+    match od.consecutive_local_origin_failures {
+        Some(0) => {
+            // Preserve `Some(0)` so a later overlay that omits this field does
+            // not re-apply Istio's default of 5 when split mode is enabled.
+            passive.consecutive_local_origin_failures = Some(0);
+        }
+        Some(consecutive) => {
+            passive.consecutive_local_origin_failures = Some(consecutive);
+            passive.consecutive_error_mode = true;
+        }
+        None if passive.split_external_local_origin_errors
+            && passive.consecutive_local_origin_failures.is_none() =>
+        {
+            // Istio defaults `consecutiveLocalOriginFailures` to 5 when
+            // `splitExternalLocalOriginErrors` is true and no tier set it.
+            passive.consecutive_local_origin_failures = Some(5);
             passive.consecutive_error_mode = true;
         }
         None => {}
@@ -18204,6 +18235,11 @@ pub(crate) fn apply_outlier_detection_to_passive(
         }
         None => {}
     }
+    match od.min_health_percent {
+        Some(0) => passive.min_health_percent = None,
+        Some(min_pct) => passive.min_health_percent = Some(min_pct),
+        None => {}
+    }
 }
 
 fn merge_outlier_detection_overlay(
@@ -18213,6 +18249,15 @@ fn merge_outlier_detection_overlay(
     if overlay.consecutive_errors.is_some() {
         accumulated.consecutive_errors = overlay.consecutive_errors;
     }
+    if overlay.consecutive_gateway_errors.is_some() {
+        accumulated.consecutive_gateway_errors = overlay.consecutive_gateway_errors;
+    }
+    if overlay.consecutive_local_origin_failures.is_some() {
+        accumulated.consecutive_local_origin_failures = overlay.consecutive_local_origin_failures;
+    }
+    if overlay.split_external_local_origin_errors.is_some() {
+        accumulated.split_external_local_origin_errors = overlay.split_external_local_origin_errors;
+    }
     if overlay.interval_seconds.is_some() {
         accumulated.interval_seconds = overlay.interval_seconds;
     }
@@ -18221,6 +18266,9 @@ fn merge_outlier_detection_overlay(
     }
     if overlay.max_ejection_percent.is_some() {
         accumulated.max_ejection_percent = overlay.max_ejection_percent;
+    }
+    if overlay.min_health_percent.is_some() {
+        accumulated.min_health_percent = overlay.min_health_percent;
     }
 }
 
@@ -18617,10 +18665,15 @@ fn build_udp_egress_destinations_for_entry(
         // CONNECT authority can ever name — dead config rather than a working
         // route. The shared predicate is still called so the two branches cannot
         // drift about the case they agree on.
+        let active_endpoint_count = entry
+            .endpoints
+            .iter()
+            .filter(|ep| ep.weight != Some(0))
+            .count();
         if crate::modes::mesh::config::egress_host_is_unresolvable_wildcard(
             host,
             entry.resolution,
-            entry.endpoints.len(),
+            active_endpoint_count,
         ) || host.contains('*')
         {
             warn!(
@@ -18728,6 +18781,12 @@ fn resolve_static_udp_dial_endpoints(
 ) -> Vec<MeshEgressUdpDialEndpoint> {
     let mut endpoints: Vec<MeshEgressUdpDialEndpoint> = Vec::new();
     for endpoint in &entry.endpoints {
+        // Respect Ferrum's explicit `weight: 0` drain convention so drained
+        // endpoints never enter UDP dial sets, endpoint-IP admissions, or
+        // source-side UDP capture routes.
+        if endpoint.weight == Some(0) {
+            continue;
+        }
         let address = endpoint.address.trim();
         let Ok(ip) = address.parse::<std::net::IpAddr>() else {
             warn!(
@@ -18740,10 +18799,24 @@ fn resolve_static_udp_dial_endpoints(
             );
             continue;
         };
-        let port = match (numeric_target_port, port_spec.name.as_deref()) {
-            (Some(numeric), _) => numeric,
-            (None, Some(name)) => endpoint.ports.get(name).copied().unwrap_or(port_spec.port),
-            (None, None) => port_spec.port,
+        let has_named_target_port = matches!(
+            port_spec.target_port.as_ref(),
+            Some(crate::modes::mesh::config::ServiceTargetPort::Name(name)) if !name.is_empty()
+        );
+        let lookup_key = crate::modes::mesh::config::service_port_endpoint_map_key(port_spec);
+        let Some(port) = (match (numeric_target_port, lookup_key, has_named_target_port) {
+            (Some(numeric), _, _) => Some(numeric),
+            // When a named `target_port` was declared, an absent endpoint port
+            // mapping means the target failed to resolve (or was transport-
+            // incompatible) — exclude this endpoint rather than silently
+            // dialing the service port.
+            (None, Some(key), true) => endpoint.ports.get(key).copied(),
+            (None, Some(key), false) => {
+                Some(endpoint.ports.get(key).copied().unwrap_or(port_spec.port))
+            }
+            (None, None, _) => Some(port_spec.port),
+        }) else {
+            continue;
         };
         if port == 0 {
             warn!(
@@ -18862,17 +18935,12 @@ fn build_http_egress_for_entry(
         return;
     }
 
-    // Honor a numeric ServiceEntry `targetPort` for the backend (the proxy/
-    // upstream IDs below stay keyed on the service `port`). A numeric targetPort
-    // also overrides the per-endpoint named port map for STATIC endpoints, so
-    // pass NO port name in that case — otherwise the static path requires each
-    // endpoint to carry a matching `ports[name]` entry and ignores the resolved
-    // targetPort. A named/absent targetPort keeps the endpoint port map.
-    let (backend_port, backend_port_name) =
-        match resolve_target_port(port_spec.target_port.as_ref(), &[]) {
-            Some(resolved) => (resolved, None),
-            None => (port_spec.port, port_spec.name.clone()),
-        };
+    // Preserve legacy precedence for explicit `endpoints[]` ServiceEntries:
+    // a numeric `targetPort` wins over `ep.ports[name]` (workload-selected
+    // ServiceEntries already resolve workload overrides and clear named
+    // `target_port` via `apply_resolved_service_entry_endpoints`).
+    let numeric_target_port = resolve_target_port(port_spec.target_port.as_ref(), &[]);
+    let backend_port = numeric_target_port.unwrap_or(port_spec.port);
     for host in proxy_hosts {
         let route_host = host.trim_end_matches('.');
         if materialized_http_hosts.contains(route_host) {
@@ -18883,7 +18951,8 @@ fn build_http_egress_for_entry(
             host,
             port_spec.port,
             backend_port,
-            &backend_port_name,
+            numeric_target_port,
+            crate::modes::mesh::config::service_port_endpoint_map_key(port_spec),
         );
 
         if targets.is_empty() {
@@ -18999,10 +19068,15 @@ fn build_stream_egress_for_entry(
     // target and cannot be resolved. Return BEFORE the port is claimed below so
     // a refused entry does not consume `listen_port` and block a valid exact-host
     // ServiceEntry on the same port.
+    let active_endpoint_count = entry
+        .endpoints
+        .iter()
+        .filter(|ep| ep.weight != Some(0))
+        .count();
     if crate::modes::mesh::config::egress_host_is_unresolvable_wildcard(
         representative_host,
         entry.resolution,
-        entry.endpoints.len(),
+        active_endpoint_count,
     ) {
         warn!(
             service_entry = %sanitize_startup_scalar(entry.name.to_string()),
@@ -19018,25 +19092,19 @@ fn build_stream_egress_for_entry(
         return;
     }
 
-    // Honor a numeric ServiceEntry `targetPort` for the backend dial port while
-    // the listener, proxy/upstream IDs, and port-dedup stay keyed on the service
-    // `port`. Mirrors the HTTP egress branch; without it a TCP ServiceEntry like
-    // `number: 5432, targetPort: 15432` would bind 5432 but dial 5432. A numeric
-    // targetPort also overrides the per-endpoint named port map for STATIC
-    // endpoints, so pass NO port name in that case — otherwise
-    // `build_egress_upstream_targets` requires each endpoint to carry a matching
-    // `ports[name]` entry and ignores the resolved targetPort.
-    let (backend_port, backend_port_name) =
-        match resolve_target_port(port_spec.target_port.as_ref(), &[]) {
-            Some(resolved) => (resolved, None),
-            None => (port_spec.port, port_spec.name.clone()),
-        };
+    // Preserve legacy precedence for explicit `endpoints[]` ServiceEntries:
+    // a numeric `targetPort` wins over `ep.ports[name]` (workload-selected
+    // ServiceEntries already resolve workload overrides and clear named
+    // `target_port` via `apply_resolved_service_entry_endpoints`).
+    let numeric_target_port = resolve_target_port(port_spec.target_port.as_ref(), &[]);
+    let backend_port = numeric_target_port.unwrap_or(port_spec.port);
     let targets = build_egress_upstream_targets(
         entry,
         representative_host,
         port_spec.port,
         backend_port,
-        &backend_port_name,
+        numeric_target_port,
+        crate::modes::mesh::config::service_port_endpoint_map_key(port_spec),
     );
 
     if targets.is_empty() {
@@ -19112,13 +19180,21 @@ fn build_egress_upstream(
     targets: Vec<UpstreamTarget>,
     now: crate::time_compat::UtcTimestamp,
 ) -> Upstream {
+    let has_non_uniform_weights = targets
+        .first()
+        .is_some_and(|first| targets.iter().any(|target| target.weight != first.weight));
+    let algorithm = if has_non_uniform_weights {
+        LoadBalancerAlgorithm::WeightedRoundRobin
+    } else {
+        LoadBalancerAlgorithm::RoundRobin
+    };
     Upstream {
         labels: Default::default(),
         id: upstream_id.to_string(),
         name: Some(service_entry_host.to_string()),
         namespace: namespace.to_string(),
         targets,
-        algorithm: LoadBalancerAlgorithm::RoundRobin,
+        algorithm,
         hash_on: None,
         hash_on_cookie_config: None,
         health_checks: egress_health_checks(),
@@ -19162,19 +19238,30 @@ fn build_egress_upstream_targets(
     host: &str,
     service_port: u16,
     backend_port: u16,
-    port_name: &Option<String>,
+    numeric_target_port: Option<u16>,
+    port_lookup_key: Option<&str>,
 ) -> Vec<UpstreamTarget> {
     if entry.resolution == Resolution::Static {
         entry
             .endpoints
             .iter()
             .filter_map(|ep| {
-                // Named endpoint ports must be present on each endpoint. Falling
-                // back to the ServiceEntry port would route to an unrelated
-                // service when endpoint port maps are partial.
-                let target_port = match port_name.as_ref() {
-                    Some(name) => ep.ports.get(name).copied(),
-                    None => Some(backend_port),
+                // Respect Ferrum's explicit `weight: 0` drain convention.
+                if ep.weight == Some(0) {
+                    return None;
+                }
+                // A numeric `targetPort` wins over per-endpoint named port maps
+                // for explicit `endpoints[]` ServiceEntries (1.1.1 behavior).
+                // Workload-selected ServiceEntries already resolved per-workload
+                // overrides into `ep.ports[key]` and cleared numeric `target_port`.
+                // When no numeric `targetPort` is declared, named endpoint ports
+                // (or unnamed ports carrying a named `target_port`) must be
+                // present on each endpoint so partial/unresolved maps never
+                // route to an unrelated port.
+                let target_port = match (numeric_target_port, port_lookup_key) {
+                    (Some(numeric), _) => Some(numeric),
+                    (None, Some(key)) => ep.ports.get(key).copied(),
+                    (None, None) => Some(backend_port),
                 }?;
 
                 // Copy the ServiceEntry endpoint's operator-authored labels as
@@ -19186,17 +19273,21 @@ fn build_egress_upstream_targets(
                 crate::service_discovery::strip_reserved_srv_tags(&mut tags);
                 crate::config::types::merge_derived_topology_labels(
                     &mut tags,
-                    None,
+                    ep.locality.as_deref(),
                     ep.network.as_deref(),
                     None,
                 );
+                let weight = ep
+                    .weight
+                    .unwrap_or(1)
+                    .min(crate::config::types::MAX_TARGET_WEIGHT);
                 Some(UpstreamTarget {
                     host: ep.address.clone(),
                     port: target_port,
                     service_port_policy_key: Some(service_port),
-                    weight: 1,
+                    weight,
                     tags,
-                    locality: None,
+                    locality: ep.locality.clone(),
                     path: None,
                 })
             })
@@ -32382,6 +32473,8 @@ mod tests {
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 }],
                 resolution: Resolution::Static,
                 location: ServiceEntryLocation::MeshExternal,
@@ -33341,6 +33434,7 @@ mod tests {
                         interval_seconds: Some(33),
                         base_ejection_seconds: Some(44),
                         max_ejection_percent: None,
+                        ..Default::default()
                     }),
                     ..MeshTrafficPolicy::default()
                 }),
@@ -33352,6 +33446,7 @@ mod tests {
                             interval_seconds: None,
                             base_ejection_seconds: None,
                             max_ejection_percent: None,
+                            ..Default::default()
                         }),
                         ..MeshTrafficPolicy::default()
                     },
@@ -37304,6 +37399,7 @@ mod tests {
                             interval_seconds: Some(20),
                             base_ejection_seconds: None,
                             max_ejection_percent: None,
+                            ..Default::default()
                         }),
                         ..MeshTrafficPolicy::default()
                     }),
@@ -37765,6 +37861,7 @@ mod tests {
                     interval_seconds: Some(30),
                     base_ejection_seconds: Some(60),
                     max_ejection_percent: Some(40),
+                    ..Default::default()
                 }),
                 ..MeshTrafficPolicy::default()
             },
@@ -37778,6 +37875,7 @@ mod tests {
                     interval_seconds: None,
                     base_ejection_seconds: None,
                     max_ejection_percent: None,
+                    ..Default::default()
                 }),
                 ..MeshTrafficPolicy::default()
             },
@@ -45303,6 +45401,8 @@ mod tests {
                 ports: HashMap::new(),
                 labels: HashMap::new(),
                 network: None,
+                weight: None,
+                locality: None,
             }],
             resolution: Resolution::Static,
             location: ServiceEntryLocation::MeshExternal,
@@ -45382,6 +45482,8 @@ mod tests {
                 ports: HashMap::new(),
                 labels: HashMap::new(),
                 network: None,
+                weight: None,
+                locality: None,
             }],
             resolution: Resolution::Static,
             location: ServiceEntryLocation::MeshExternal,
@@ -47025,6 +47127,8 @@ mod tests {
                 ports: HashMap::from([("http".to_string(), 8080)]),
                 labels: HashMap::new(),
                 network: None,
+                weight: None,
+                locality: None,
             }],
             resolution: Resolution::Static,
             location: ServiceEntryLocation::MeshInternal,
@@ -47278,12 +47382,16 @@ mod tests {
                         ports: HashMap::new(),
                         labels: HashMap::new(),
                         network: None,
+                        weight: None,
+                        locality: None,
                     },
                     MeshEndpoint {
                         address: "198.51.100.9".to_string(),
                         ports: HashMap::new(),
                         labels: HashMap::new(),
                         network: None,
+                        weight: None,
+                        locality: None,
                     },
                 ],
                 resolution: Resolution::Static,
@@ -47370,6 +47478,8 @@ mod tests {
                 ports: HashMap::new(),
                 labels: HashMap::new(),
                 network: None,
+                weight: None,
+                locality: None,
             }],
             resolution: Resolution::Static,
             location: ServiceEntryLocation::MeshExternal,
@@ -47414,12 +47524,16 @@ mod tests {
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
                 MeshEndpoint {
                     address: "203.0.113.11".to_string(),
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
             ],
             resolution: Resolution::Static,
@@ -47491,6 +47605,8 @@ mod tests {
                 ports: HashMap::new(),
                 labels: HashMap::new(),
                 network: None,
+                weight: None,
+                locality: None,
             }],
             resolution: Resolution::Static,
             location: ServiceEntryLocation::MeshExternal,
@@ -47714,6 +47830,8 @@ mod tests {
             ports: std::collections::HashMap::from([("http".to_string(), 443u16)]),
             labels: std::collections::HashMap::new(),
             network: None,
+            weight: None,
+            locality: None,
         }];
         let service_entries = vec![entry];
 
@@ -47930,12 +48048,16 @@ mod tests {
                     ports: HashMap::from([("http".to_string(), 8080)]),
                     labels: HashMap::from([("az".to_string(), "us-east-1a".to_string())]),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
                 MeshEndpoint {
                     address: "10.0.0.2".to_string(),
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
             ],
             resolution: Resolution::Static,
@@ -48344,12 +48466,16 @@ mod tests {
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
                 MeshEndpoint {
                     address: "203.0.113.11".to_string(),
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
             ],
             resolution: Resolution::Static,
@@ -48654,12 +48780,16 @@ mod tests {
                     ports: HashMap::from([("mysql".to_string(), 3306)]),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
                 MeshEndpoint {
                     address: "203.0.113.21".to_string(),
                     ports: HashMap::from([("mysql".to_string(), 3306)]),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 },
             ],
             resolution: Resolution::Static,
@@ -49007,6 +49137,8 @@ mod tests {
                 ports: HashMap::new(),
                 labels: HashMap::new(),
                 network: None,
+                weight: None,
+                locality: None,
             }],
             resolution: Resolution::Static,
             location: ServiceEntryLocation::MeshExternal,
