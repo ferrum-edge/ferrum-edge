@@ -1374,8 +1374,10 @@ async fn h3_grpc_route_miss_is_unimplemented() {
 
         // Native gRPC: Trailers-Only status.
         let mut stream = open_grpc_stream_with_retry(&client, &url).await;
-        stream.send_message(b"ping").await.expect("send message");
-        stream.finish().await.expect("finish");
+        // The gateway answers the miss without reading the upload and then
+        // halts receiving, so these writes may race STOP_SENDING.
+        let _ = stream.send_message(b"ping").await;
+        let _ = stream.finish().await;
         let (status, headers) = stream.recv_response().await.expect("recv response");
         let trailers = stream
             .recv_body_and_trailers()
@@ -1399,11 +1401,8 @@ async fn h3_grpc_route_miss_is_unimplemented() {
             .open_grpc_web_stream(&url, "application/grpc-web+proto")
             .await
             .expect("open H3 gRPC-Web stream");
-        stream
-            .send_raw_data(Bytes::from(grpc_frame(b"ping")))
-            .await
-            .expect("send gRPC-Web request");
-        stream.finish().await.expect("finish gRPC-Web request");
+        let _ = stream.send_raw_data(Bytes::from(grpc_frame(b"ping"))).await;
+        let _ = stream.finish().await;
         let (status, _) = stream.recv_response().await.expect("gRPC-Web response");
         let body = stream
             .recv_body_and_trailers()
