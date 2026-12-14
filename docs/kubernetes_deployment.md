@@ -67,7 +67,7 @@ and `dp`. The mesh, injector, and node_agent modes live in the separate
 `charts/ferrum-mesh` chart. Explicit `migrate` mode is **not** deployed by
 either chart — see [Explicit migrate mode (external Job)](#explicit-migrate-mode-external-job).
 The chart validates configuration at `helm template`/`helm install` time and
-fails early with a helpful message when, for example, a database/cp/dp install
+fails early with a helpful message when, for example, a database/cp install
 is missing its `>=32`-char admin JWT secret, a dp install is missing
 `dp.cpGrpcUrls`, or an admin Service is requested without a non-loopback admin
 bind (which the binary hard-fails on in database/cp modes).
@@ -115,11 +115,13 @@ kubectl -n ferrum create secret generic ferrum-gateway-credentials \
 helm install ferrum ./charts/ferrum-gateway -n ferrum \
   -f charts/ferrum-gateway/examples/database-values.yaml
 
-# Control plane + data plane pair (shared gRPC JWT Secret)
+# Control plane + data plane pair (shared gRPC JWT Secret; the admin JWT
+# secret stays with the CP: data planes must never receive it)
 kubectl -n ferrum create secret generic ferrum-cp-db \
   --from-literal=url='postgres://ferrum:<pw>@postgres.ferrum.svc:5432/ferrum'
+kubectl -n ferrum create secret generic ferrum-cp-admin-credentials \
+  --from-literal=admin-jwt-secret="$(openssl rand -hex 32)"
 kubectl -n ferrum create secret generic ferrum-grpc-credentials \
-  --from-literal=admin-jwt-secret="$(openssl rand -hex 32)" \
   --from-literal=cp-dp-grpc-jwt-secret="$(openssl rand -hex 32)"
 helm install ferrum-cp ./charts/ferrum-gateway -n ferrum \
   -f charts/ferrum-gateway/examples/cp-values.yaml
@@ -1320,11 +1322,10 @@ env:
       secretKeyRef:
         name: ferrum-edge-secrets
         key: cp-dp-grpc-jwt-secret
-  - name: FERRUM_ADMIN_JWT_SECRET
-    valueFrom:
-      secretKeyRef:
-        name: ferrum-edge-secrets
-        key: admin-jwt-secret
+  # No FERRUM_ADMIN_JWT_SECRET: a DP must never hold the CP's admin-jwt-secret,
+  # which mints fleet-global admin tokens the CP accepts. The DP's read-only
+  # admin API generates a random key; to query it, add a DP-only
+  # FERRUM_ADMIN_JWT_VIEWER_SECRET from a Secret the CP does not use.
   # Bind admin to the pod IP so the private admin Service can reach it (admin
   # defaults to loopback). dp admin is read-only, so a non-loopback plaintext
   # bind only warns (no hard error), but still pair it with a NetworkPolicy — and

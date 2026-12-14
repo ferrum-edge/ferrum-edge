@@ -199,8 +199,9 @@ admin:
   # 403 on namespace-scoped routes (including /backup and /restore).
   requireNamespaceClaim: false
   # Admin JWT secret (FERRUM_ADMIN_JWT_SECRET). REQUIRED and >=32 chars for
-  # database, cp, and dp modes. Optional for file (a random read-only secret is
-  # generated at startup). A matching secretFileMounts entry may supply it via
+  # database and cp modes. Optional for file and dp (a random read-only secret
+  # is generated at startup). Never give a dp release the control plane's
+  # admin secret: it mints fleet-global admin tokens the CP accepts. A matching secretFileMounts entry may supply it via
   # FERRUM_ADMIN_JWT_SECRET_FILE instead. The chart never mints it.
   jwtSecret:
     # value: "at-least-32-characters-long-dev-only"

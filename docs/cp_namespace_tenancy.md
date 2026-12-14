@@ -605,6 +605,14 @@ polled. `FERRUM_CP_DP_GRPC_JWT_KEY_ID` rides on every per-remote credential, so
 a peer control plane running a trust bundle can select the credential it bound
 to this cluster.
 
+**Admin secret.** A tenant data plane must not hold the control plane's
+`FERRUM_ADMIN_JWT_SECRET` either. That secret mints admin tokens without an `ns`
+claim, which the CP's admin plane accepts as fleet-global, so its holder
+bypasses the admin-plane `ns` enforcement described above. `dp` mode does not
+require it: leave it unset and the DP's read-only admin API generates a random
+key. To query a tenant DP, give it a `FERRUM_ADMIN_JWT_VIEWER_SECRET` that no CP
+uses, capped with `FERRUM_ADMIN_JWT_VIEWER_NAMESPACES`.
+
 ### Rotate the shared secret
 
 Every data plane that holds the fleet-wide `FERRUM_CP_DP_GRPC_JWT_SECRET`

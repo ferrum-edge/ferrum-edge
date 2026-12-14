@@ -1487,11 +1487,17 @@ FERRUM_MODE=dp \
   FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret \
   FERRUM_PROXY_HTTP_PORT=8100 \
   FERRUM_ADMIN_HTTP_PORT=9200 \
-  FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret \
   ./ferrum-edge-new run
 ```
 
 Verify the test DP receives the full config snapshot and proxies traffic correctly.
+
+The DP examples here set no `FERRUM_ADMIN_JWT_SECRET`: a data plane's admin
+API is read-only and generates a random primary key when the secret is unset.
+Never give a DP the control plane's admin secret, which signs admin tokens the
+CP accepts. A build that still requires the variable in `dp` mode needs a
+DP-only random value instead (see
+[cp_dp_mode.md](cp_dp_mode.md#dp-admin-credentials)).
 
 #### 3. Upgrade the production CP
 
@@ -1530,7 +1536,6 @@ FERRUM_MODE=dp \
   FERRUM_DP_CP_GRPC_URLS=https://cp-host:50051 \
   FERRUM_DP_GRPC_TLS_CA_CERT_PATH=/certs/ca.pem \
   FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret \
-  FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret \
   ./ferrum-edge-new run
 ```
 
@@ -1555,7 +1560,6 @@ FERRUM_MODE=dp \
   FERRUM_DP_CP_GRPC_URLS=https://cp1:50051,https://cp2:50051 \
   FERRUM_DP_GRPC_TLS_CA_CERT_PATH=/certs/ca.pem \
   FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret \
-  FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret \
   ./ferrum-edge-new run
 ```
 

@@ -192,6 +192,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spuriously. One context per module path is now shared for the life of the
   process.
 
+### Security
+
+- **Data planes no longer need, and are no longer told to hold, an admin JWT
+  signing secret.** `dp` mode now starts without `FERRUM_ADMIN_JWT_SECRET`: its
+  always-read-only admin API falls back to a random primary key (plus
+  `FERRUM_ADMIN_JWT_VIEWER_SECRET` when set), as `file`/`mesh`/`node_agent`
+  already do. A configured DP admin secret must still be at least 32
+  characters. The README, `docs/cp_dp_mode.md`, `docs/multi_region_ha.md`,
+  `docs/admin_read_only_mode.md`, `docs/kubernetes_deployment.md`, the shipped
+  `docker-compose.yml` and the `ferrum-gateway` chart examples no longer hand
+  data planes the control plane's admin secret, which let one compromised DP
+  mint fleet-global admin tokens the CP accepts. Existing DPs that set the
+  secret keep working. Operators who followed the old examples should remove
+  the CP's value from every DP **and rotate `FERRUM_ADMIN_JWT_SECRET` on every
+  CP replica**, reissuing legitimate admin tokens: copies already handed to DPs
+  stay valid signing keys until the CP secret changes.
+
 ## [1.1.1] - 2026-12-12
 
 1.1.1 is a patch release of Ferrum Edge on the 1.1 line. It updates

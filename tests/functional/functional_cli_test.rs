@@ -4272,13 +4272,16 @@ async fn functional_cli_dp_admin_secret_and_listener_admission_match_run() {
             let mut command = installed_cli_command(&directory, &[subcommand]);
             let expected = match invalid {
                 "dp-secret" => {
+                    // The DP admin secret is optional, but a configured one
+                    // must clear the minimum length in validate and run alike.
                     command
                         .env("FERRUM_MODE", "dp")
                         .env("FERRUM_DP_CP_GRPC_URLS", "http://127.0.0.1:50051")
                         .env(
                             "FERRUM_CP_DP_GRPC_JWT_SECRET",
                             "fixture-cp-secret-at-least-32-characters",
-                        );
+                        )
+                        .env("FERRUM_ADMIN_JWT_SECRET", "private-fixture-value");
                     "FERRUM_ADMIN_JWT_SECRET"
                 }
                 _ => {
@@ -4322,24 +4325,132 @@ async fn functional_cli_dp_admin_secret_and_listener_admission_match_run() {
             assert!(!diagnostic.contains("private-fixture-value"));
         }
     }
+    for admin_secret in [Some("fixture-admin-secret-at-least-32-characters"), None] {
+        let directory = TempDir::new().unwrap();
+        let mut command = installed_cli_command(&directory, &["validate", "--mode", "dp"]);
+        command
+            .env("FERRUM_DP_CP_GRPC_URLS", "http://127.0.0.1:50051")
+            .env(
+                "FERRUM_CP_DP_GRPC_JWT_SECRET",
+                "fixture-cp-secret-at-least-32-characters",
+            );
+        // A DP must start without an admin signing secret: its read-only
+        // admin plane falls back to a random primary key.
+        match admin_secret {
+            Some(secret) => command.env("FERRUM_ADMIN_JWT_SECRET", secret),
+            None => command.env_remove("FERRUM_ADMIN_JWT_SECRET"),
+        };
+        let output = cli_contract_output(command).await;
+        assert!(
+            output.status.success(),
+            "admin secret {}: {}",
+            admin_secret.is_some(),
+            cli_contract_diagnostic(&output)
+        );
+    }
+}
+
+/// Sign an HS256 admin-API token for the DP runtime test below.
+fn dp_admin_api_token(secret: &str, role: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = serde_json::json!({
+        "iss": "ferrum-edge",
+        "sub": "dp-admin-secret-test",
+        "role": role,
+        "iat": now,
+        "nbf": now,
+        "exp": now + 600,
+        "jti": uuid::Uuid::new_v4().to_string(),
+    });
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap(),
+    )
+    .unwrap()
+}
+
+/// A DP started without `FERRUM_ADMIN_JWT_SECRET` must come up (the read-only
+/// admin plane falls back to a random primary key), still serve its admin API
+/// to `FERRUM_ADMIN_JWT_VIEWER_SECRET` viewer tokens, and refuse a token signed
+/// with any guessable admin secret, such as a control plane's.
+#[ignore]
+#[tokio::test]
+async fn functional_cli_dp_runs_without_admin_secret() {
+    const VIEWER_SECRET: &str = "fixture-dp-viewer-secret-at-least-32-chars";
+    const CP_ADMIN_SECRET: &str = "fixture-cp-admin-secret-at-least-32-chars";
     let directory = TempDir::new().unwrap();
-    let mut command = installed_cli_command(&directory, &["validate", "--mode", "dp"]);
+    let (proxy_reservation, admin_reservation) =
+        reserve_port_pair().await.expect("reserve gateway ports");
+    let proxy_port = proxy_reservation.drop_and_take_port();
+    let admin_port = admin_reservation.drop_and_take_port();
+    // Hermetic: no inherited FERRUM_* setting (or ferrum.conf) can supply an
+    // admin secret behind the test's back.
+    let mut command = installed_cli_command(&directory, &["run"]);
     command
-        .env("FERRUM_DP_CP_GRPC_URLS", "http://127.0.0.1:50051")
+        .env("FERRUM_MODE", "dp")
+        // Nothing listens here: the admin plane must not depend on the CP.
+        .env("FERRUM_DP_CP_GRPC_URLS", "http://127.0.0.1:1")
         .env(
             "FERRUM_CP_DP_GRPC_JWT_SECRET",
             "fixture-cp-secret-at-least-32-characters",
         )
-        .env(
-            "FERRUM_ADMIN_JWT_SECRET",
-            "fixture-admin-secret-at-least-32-characters",
+        .env("FERRUM_ADMIN_JWT_VIEWER_SECRET", VIEWER_SECRET)
+        .env("FERRUM_PROXY_HTTP_PORT", proxy_port.to_string())
+        .env("FERRUM_ADMIN_HTTP_PORT", admin_port.to_string())
+        .env("FERRUM_PROXY_HTTPS_PORT", "0")
+        .env("FERRUM_ADMIN_HTTPS_PORT", "0")
+        .env("FERRUM_LOG_LEVEL", "warn")
+        .stdin(Stdio::null());
+    let mut gateway = GatewayChildGuard::spawn(&mut command).expect("spawn ferrum-edge dp");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let url = format!("http://127.0.0.1:{admin_port}/proxies");
+    let get = |token: String| {
+        client
+            .get(url.clone())
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let viewer_status = loop {
+        if let Some(status) = gateway.child_mut().try_wait().unwrap() {
+            panic!(
+                "dp exited without an admin secret ({status}): {}",
+                gateway.startup_diagnostics()
+            );
+        }
+        if let Ok(response) = get(dp_admin_api_token(VIEWER_SECRET, "viewer")).await {
+            break response.status();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dp admin API never came up: {}",
+            gateway.startup_diagnostics()
         );
-    let output = cli_contract_output(command).await;
+        sleep(Duration::from_millis(200)).await;
+    };
     assert!(
-        output.status.success(),
-        "{}",
-        cli_contract_diagnostic(&output)
+        viewer_status != reqwest::StatusCode::UNAUTHORIZED
+            && viewer_status != reqwest::StatusCode::FORBIDDEN,
+        "viewer-key token must still read the DP admin API, got {viewer_status}"
     );
+    for role in ["admin", "viewer"] {
+        let status = get(dp_admin_api_token(CP_ADMIN_SECRET, role))
+            .await
+            .expect("dp admin request")
+            .status();
+        assert_eq!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED,
+            "a token signed with a non-DP secret must be refused ({role})"
+        );
+    }
 }
 
 async fn reserve_cli_probe_listener(host: &str) -> (u16, TcpListener) {

@@ -1,10 +1,20 @@
 # Data-plane mode: read-only admin + proxy, config pulled from one or more
 # control planes over gRPC. Pairs with cp-values.yaml.
 #
-# Reuse the admin + CP/DP gRPC JWT Secret created for the control plane:
+# Reuse the CP/DP gRPC JWT Secret created for the control plane:
 #   kubectl -n ferrum create secret generic ferrum-grpc-credentials \
-#     --from-literal=admin-jwt-secret="<at least 32 characters>" \
 #     --from-literal=cp-dp-grpc-jwt-secret="<same value as the CP>"
+#
+# Never give a data plane the control plane's admin JWT secret
+# (ferrum-cp-admin-credentials): it mints fleet-global admin tokens the CP
+# accepts. Without admin.jwtSecret the DP's read-only admin API generates a
+# random key at startup; to query it, supply a DP-only viewer secret that no CP
+# uses through extraEnv/secretFileMounts as FERRUM_ADMIN_JWT_VIEWER_SECRET.
+#
+# Image tags released before this change (1.1.1 and earlier) still refuse to
+# start in dp mode without FERRUM_ADMIN_JWT_SECRET. With such a tag, set
+# admin.jwtSecret to a random DP-only value (at least 32 characters) that no
+# control plane uses, never to the CP's admin secret.
 #
 #   helm install ferrum-dp ./charts/ferrum-gateway -n ferrum \
 #     --set image.tag=<published-tag> \
@@ -35,12 +45,9 @@ grpc:
   # tls.cpGrpc/tls.dpGrpc for production.
   allowPlaintext: true
 
-admin:
-  jwtSecret:
-    existingSecret:
-      name: ferrum-grpc-credentials
-      key: admin-jwt-secret
-  # requireNamespaceClaim: true  # pair with cp.requireNamespaceClaim on multi-tenant CPs
+# No admin.jwtSecret: see the note at the top of this file.
+# admin:
+#   requireNamespaceClaim: true  # pair with cp.requireNamespaceClaim on multi-tenant CPs
 
 service:
   type: LoadBalancer

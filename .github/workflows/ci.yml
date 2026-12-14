@@ -5215,11 +5215,17 @@ jobs:
               echo "::error title=Gateway CP secret not via valueFrom::${name} must be a Secret reference in cp-values.yaml"
               exit 1
             fi
-            if ! grep -A5 "name: ${name}" "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-rendered.yaml" | grep -q 'valueFrom:'; then
-              echo "::error title=Gateway DP secret not via valueFrom::${name} must use a Secret reference in dp-values.yaml"
-              exit 1
-            fi
           done
+          if ! grep -A5 "name: FERRUM_CP_DP_GRPC_JWT_SECRET" "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-rendered.yaml" | grep -q 'valueFrom:'; then
+            echo "::error title=Gateway DP secret not via valueFrom::FERRUM_CP_DP_GRPC_JWT_SECRET must use a Secret reference in dp-values.yaml"
+            exit 1
+          fi
+          # A data plane must never be handed the control plane's admin JWT
+          # signing secret: the DP example renders no FERRUM_ADMIN_JWT_SECRET.
+          if grep -Fq 'name: FERRUM_ADMIN_JWT_SECRET' "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-rendered.yaml"; then
+            echo "::error title=Gateway DP example carries an admin JWT secret::dp-values.yaml must not give data planes FERRUM_ADMIN_JWT_SECRET"
+            exit 1
+          fi
           # database/cp mode without an admin JWT secret must fail render.
           if helm template ferrum ./charts/ferrum-gateway --namespace ferrum \
             --set mode=database --set database.type=sqlite \
@@ -5230,18 +5236,17 @@ jobs:
             exit 1
           fi
           grep -F 'admin.jwtSecret requires exactly one of' "$RUNNER_TEMP/ferrum-gateway-helm-results/missing-admin-jwt.err"
-          # DP also creates the admin JWT manager at startup and must not render
-          # without an admin JWT source.
-          if helm template ferrum-dp ./charts/ferrum-gateway --namespace ferrum \
+          # DP admin JWT is optional (the read-only DP admin plane generates a
+          # random key), so a DP never has to hold the CP's admin secret.
+          helm template ferrum-dp ./charts/ferrum-gateway --namespace ferrum \
             --set mode=dp \
             --set-string dp.cpGrpcUrls=https://ferrum-cp.example:50051 \
             --set grpc.jwtSecret.existingSecret.name=ferrum-grpc-credentials \
-            > "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-missing-admin-jwt.yaml" \
-            2> "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-missing-admin-jwt.err"; then
-            echo "::error title=Missing DP admin JWT rendered successfully::dp mode must require an admin JWT source"
+            > "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-without-admin-jwt.yaml"
+          if grep -Fq 'name: FERRUM_ADMIN_JWT_SECRET' "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-without-admin-jwt.yaml"; then
+            echo "::error title=DP without admin JWT rendered one::dp mode must not invent an admin JWT source"
             exit 1
           fi
-          grep -F 'admin.jwtSecret requires exactly one of' "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-missing-admin-jwt.err"
           # Required JWTs may be supplied through the documented _FILE path.
           helm template ferrum-dp ./charts/ferrum-gateway --namespace ferrum \
             --set mode=dp \
