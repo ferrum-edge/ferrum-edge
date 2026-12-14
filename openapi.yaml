@@ -20949,9 +20949,10 @@ components:
             $ref: "#/components/schemas/AdminMetricsCircuitBreaker"
           description: |
             Circuit breaker states. Upstream-backed proxies and direct-backend
-            HTTP-family proxies report one breaker per `host:port` `target`;
-            only direct-backend stream proxies (`tcp`, `tcps`, `udp`, `dtls`)
-            report a per-proxy breaker without `target`. Only proxies
+            HTTP-family proxies report one breaker per `host:port` `target`.
+            A per-proxy breaker without `target` comes from a direct-backend
+            stream proxy (`tcp`, `tcps`, `udp`, `dtls`), or from an
+            upstream-backed proxy when no upstream target was selected. Only proxies
             with circuit breaker config that have been accessed appear here.
         health_check:
           $ref: "#/components/schemas/AdminMetricsHealthCheck"
@@ -21134,9 +21135,11 @@ components:
         and include `target` as `host:port`. Direct-backend HTTP-family proxies
         (`backend_scheme` `http`/`https`, including gRPC and WebSocket traffic)
         are keyed by the dispatched backend `host:port` (normally
-        `backend_host:backend_port`) and report it as `target` too. Only
-        direct-backend stream proxies (`tcp`, `tcps`, `udp`, `dtls`) emit a
-        per-proxy entry without `target`.
+        `backend_host:backend_port`) and report it as `target` too. A
+        per-proxy entry without `target` comes from a direct-backend stream
+        proxy (`tcp`, `tcps`, `udp`, `dtls`), or from an upstream-backed proxy
+        when no upstream target was selected (for example a service-discovered
+        upstream with no endpoints).
 
         Runtime cache keys are namespace-qualified; authenticated admin output
         keeps the original resource id in `proxy_id` and exposes `namespace`
@@ -21155,9 +21158,10 @@ components:
           description: |
             Target `host:port` this breaker is scoped to: the upstream target,
             or the dispatched backend (normally `backend_host:backend_port`) for
-            a direct-backend HTTP-family proxy. Omitted only for direct-backend
-            stream proxies (`tcp`, `tcps`, `udp`, `dtls`), whose breaker is
-            per-proxy.
+            a direct-backend HTTP-family proxy. Omitted for a per-proxy
+            breaker: a direct-backend stream proxy (`tcp`, `tcps`, `udp`,
+            `dtls`), or an upstream-backed proxy when no upstream target was
+            selected.
           example: "10.0.2.1:8080"
         state:
           type: string
