@@ -172,8 +172,9 @@ fn connection_error_after_accepted_config_resets_backoff() {
     assert_eq!(after.backoff_secs, BACKOFF_INITIAL_SECS);
 }
 
-/// Issue #7829: one failed connect is authority loss only once every
-/// configured CP URL has failed since an attempt last delivered config.
+/// Issue #7829: an attempt that ends without config is authority loss only once
+/// the URL the loop tries next has also failed since an attempt last delivered
+/// config.
 #[test]
 fn connect_failure_round_keeps_authority_until_every_cp_url_failed() {
     use ferrum_edge::grpc::configsync_lifecycle::ConfigSyncAttemptOutcome as Outcome;
@@ -194,7 +195,8 @@ fn connect_failure_round_keeps_authority_until_every_cp_url_failed() {
         "every configured CP URL failed: authority is lost"
     );
 
-    // An attempt that delivered config starts a new round, whatever ended it.
+    // An attempt that delivered config starts a new round, whatever ended it:
+    // even after every URL failed, the next failure keeps authority again.
     for outcome in [
         Outcome::IntentionalDisconnect,
         Outcome::CleanCloseAfterConfig,
@@ -202,12 +204,37 @@ fn connect_failure_round_keeps_authority_until_every_cp_url_failed() {
     ] {
         let mut round = CpConnectFailureRound::new(2);
         assert!(round.connect_failed_retains_authority(0));
+        assert!(!round.connect_failed_retains_authority(1));
         round.finish_attempt(1, true, outcome);
         assert!(
             round.connect_failed_retains_authority(0),
             "{outcome:?} after delivered config must start a new failover round"
         );
+        assert!(
+            !round.connect_failed_retains_authority(1),
+            "the new round still ends once both URLs failed again"
+        );
     }
+
+    // Three CPs, primary and first fallback refuse the connect, the second
+    // fallback is reached next: authority holds until the list wraps back to
+    // a URL that already failed.
+    let mut round = CpConnectFailureRound::new(3);
+    assert!(round.connect_failed_retains_authority(0));
+    assert!(round.connect_failed_retains_authority(1));
+    assert!(!round.connect_failed_retains_authority(2));
+
+    // Three CPs, dead primary, first fallback connects but never sends config.
+    // A primary retry jumps back to the primary, and the failure after it
+    // advances to the silent fallback again, so the loop never reaches the
+    // third URL: that untried URL must not keep authority alive.
+    let mut round = CpConnectFailureRound::new(3);
+    assert!(round.connect_failed_retains_authority(0));
+    round.finish_attempt(1, false, Outcome::IntentionalDisconnect);
+    assert!(
+        !round.connect_failed_retains_authority(0),
+        "the URL tried next already failed in this round"
+    );
 
     // A stream that ended before delivering config fails its URL, including a
     // deliberate primary retry away from a silent fallback.
@@ -311,8 +338,9 @@ fn failed_primary_retry_with_untried_fallback_never_latches_an_aged_snapshot() {
     );
 }
 
-/// Issue #7829: the generic connect-failure arm consults the failover round,
-/// every attempt is accounted to it before backoff advances, and the wait for
+/// Issue #7829: every arm for an attempt that ended without config through a
+/// connect failure, clean close or transport failure consults the failover
+/// round, every attempt is accounted to it before backoff advances, and the wait for
 /// the Subscribe response is bounded by the stream silence budget.
 #[test]
 fn dp_client_connect_failure_arm_consults_the_failover_round() {
@@ -320,17 +348,32 @@ fn dp_client_connect_failure_arm_consults_the_failover_round() {
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
+    // The generic connect-failure arm, and the clean-close and transport-failure
+    // arms for a stream that ended before any config.
     assert_eq!(
         compact
             .matches(
                 "connect_failure_round.connect_failed_retains_authority(backoff.current_cp_index)"
             )
             .count(),
-        1
+        3
     );
-    assert!(compact.contains(
-        "update_state_disconnected(&connection_state,cp_url,is_primary,authority_retained,)"
-    ));
+    assert_eq!(
+        compact
+            .matches(
+                "letauthority_retained=received_config||connect_failure_round.connect_failed_retains_authority(backoff.current_cp_index);"
+            )
+            .count(),
+        2
+    );
+    assert_eq!(
+        compact
+            .matches(
+                "update_state_disconnected(&connection_state,cp_url,is_primary,authority_retained,)"
+            )
+            .count(),
+        3
+    );
     let finish = compact
         .find(
             "connect_failure_round.finish_attempt(attempt_cp_index,attempt_delivered_config,attempt_outcome,);",

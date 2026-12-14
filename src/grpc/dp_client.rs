@@ -1192,8 +1192,18 @@ pub async fn start_dp_client_with_stream_timings(
                     sanitize_startup_cause(format!("{cp_url:?}"), &[])
                 );
                 // A stream that delivered config was authoritative until it
-                // closed; a stream that never did is authority loss.
-                update_state_disconnected(&connection_state, cp_url, is_primary, received_config);
+                // closed. A stream that never did is a failed attempt against
+                // this URL: authority loss once the URL tried next has also
+                // failed in this failover round (#7829).
+                let authority_retained = received_config
+                    || connect_failure_round
+                        .connect_failed_retains_authority(backoff.current_cp_index);
+                update_state_disconnected(
+                    &connection_state,
+                    cp_url,
+                    is_primary,
+                    authority_retained,
+                );
                 if received_config {
                     if is_fallback {
                         info!("Stream ended on fallback CP; will retry primary CP first");
@@ -1281,7 +1291,17 @@ pub async fn start_dp_client_with_stream_timings(
                 ConfigSyncAttemptOutcome::BuildMismatch
             }
             Ok(DpStreamEnd::TransportFailure { received_config }) => {
-                update_state_disconnected(&connection_state, cp_url, is_primary, received_config);
+                // As for a clean close: without config this stream is a failed
+                // attempt against its URL in the failover round (#7829).
+                let authority_retained = received_config
+                    || connect_failure_round
+                        .connect_failed_retains_authority(backoff.current_cp_index);
+                update_state_disconnected(
+                    &connection_state,
+                    cp_url,
+                    is_primary,
+                    authority_retained,
+                );
                 if received_config && is_fallback {
                     info!(
                         "Transport failure on fallback CP after accepted config; will retry primary CP first"
@@ -1345,8 +1365,8 @@ pub async fn start_dp_client_with_stream_timings(
                         render_configsync_connect_error(&e, cp_url.as_str())
                     );
                     // A failed connect/subscribe attempt is the authority-loss
-                    // signal the bound latches on, once no configured CP URL is
-                    // left untried in this failover round. The loop always
+                    // signal the bound latches on, once the URL tried next has
+                    // also failed in this failover round. The loop always
                     // tries the primary first, so a dead primary ahead of a
                     // healthy fallback must not latch the bound (#7829).
                     let authority_retained = connect_failure_round

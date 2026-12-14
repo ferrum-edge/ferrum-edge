@@ -1207,12 +1207,17 @@ pub fn connection_error_outcome(delivered_config: bool) -> ConfigSyncAttemptOutc
 /// refusal does not fail its URL: that CP is alive and only refused this DP
 /// for capacity, which by design never latches the stale bound.
 ///
-/// A failed connect is loss of authority only once every configured URL has
-/// failed in the round. Treating the first failure as loss latched the
+/// An attempt that ends without config is loss of authority only when the URL
+/// the loop tries next (failures advance to the next configured URL) has
+/// already failed in the round. Treating the first failure as loss latched the
 /// configured stale bound (and failed closed) for a backoff interval on every
 /// failover, primary retry and fallback stream rotation whenever the primary
 /// was down, although a fallback was healthy. A total CP outage is still
-/// detected, after one pass over the list.
+/// detected, after at most one pass over the list. Keying on the next URL
+/// rather than on "any URL untried" matters because a primary retry jumps back
+/// to the first URL: with a dead primary and a fallback that connects but never
+/// sends config, the loop cycles between those two and never reaches a third
+/// URL, so an untried third URL must not keep authority alive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpConnectFailureRound {
     failed: Vec<bool>,
@@ -1225,15 +1230,21 @@ impl CpConnectFailureRound {
         }
     }
 
-    /// Record a failed connect/subscribe attempt against the URL at
-    /// `cp_index` and return whether the DP keeps the authority it held:
-    /// `true` while another configured URL has not failed in this round.
-    /// Keeping authority maps to `record_cp_reconnecting`, which only moves a
-    /// `Connected` DP; a DP that already lost authority, or never held it
-    /// (cold start), stays `Lost`.
+    /// Record an attempt against the URL at `cp_index` that ended without
+    /// delivering config (a failed connect/subscribe, or a stream that closed
+    /// or failed before any config) and return whether the DP keeps the
+    /// authority it held: `true` while the URL the loop tries next has not
+    /// failed in this round. Keeping authority maps to
+    /// `record_cp_reconnecting`, which only moves a `Connected` DP; a DP that
+    /// already lost authority, or never held it (cold start), stays `Lost`.
     pub fn connect_failed_retains_authority(&mut self, cp_index: usize) -> bool {
         self.mark_failed(cp_index);
-        self.failed.len() > 1 && self.failed.iter().any(|failed| !failed)
+        let cp_count = self.failed.len();
+        if cp_count < 2 {
+            return false;
+        }
+        let next_index = (cp_index + 1) % cp_count;
+        self.failed.get(next_index).is_some_and(|failed| !failed)
     }
 
     /// Account for a finished attempt against the URL at `cp_index`. An

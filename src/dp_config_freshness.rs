@@ -167,12 +167,13 @@ pub enum CpAuthority {
     /// attempt has not resolved yet. The DP does not latch stale here: a
     /// successful handoff to a fallback or alternate CP must not blip traffic.
     Reconnecting,
-    /// No CP is authoritative: connect/subscribe attempts failed against every
-    /// configured CP URL since the DP left its last authoritative stream (one
-    /// URL, for a single-CP DP), or a stream ended without ever delivering
-    /// usable authoritative config. This is the only state in which the bound
-    /// can latch, so the detection latency is one failed pass over the
-    /// configured URLs (issue #7829) and never a configured grace.
+    /// No CP is authoritative: an attempt ended without accepted config (a
+    /// failed connect/subscribe, or a stream that closed or failed first) and
+    /// the CP URL tried next had also failed since an attempt last delivered
+    /// config (always, for a single-CP DP), or a CP answered with config this
+    /// DP refused. This is the only state in which the bound can latch, so
+    /// the detection latency is at most one failed pass over the configured
+    /// URLs (issue #7829) and never a configured grace.
     Lost,
 }
 
