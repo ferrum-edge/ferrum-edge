@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Docs: a mesh DP's admin port is closed until its first slice (#7848).**
+  `docs/mesh.md` described a pre-first-slice admin surface (`/mesh/config-drift`
+  answering 200 with no `last_received_at`, a scrapeable
+  `ferrum_xds_first_slice_nacks_total`, a `convergence` block on a starting
+  DP). A mesh DP binds its admin listeners only after it accepts its first
+  slice, so none of that is observable. The docs now say so and give a
+  log-based way to diagnose a DP that has not converged.
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example
