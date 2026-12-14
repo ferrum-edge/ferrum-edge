@@ -164,6 +164,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still succeeded. Helm CI now parses the rendered documents and requires one
   metrics Service per scraped Deployment.
 
+- **`request_size_limiting` and `request_mirror` log metadata is no longer
+  redacted (#7654).** The value-free fields these plugins document for
+  transaction logs (`request_size_limiting.reason` / `.instance` /
+  `.limit_bytes` / `.observed_bytes`, `mirror_plugin_id`,
+  `response_size_bytes`, `mirror_response_advertised_size_bytes`) are now
+  reviewed built-in metadata names, so log sinks emit them instead of
+  `[REDACTED]`; the three `request_mirror` names only on the mirror's own
+  summary. `ai_token_metrics` with a non-default `metadata_prefix` is
+  documented to need `FERRUM_LOG_SAFE_METADATA_KEYS`.
+
 - **`tcp_logging` no longer loses the first batch after the collector restarts
   (#7644).** Nothing read from the cached collector connection, so after the
   collector closed it (restart, crash, rolling deploy) the next batch was
