@@ -101,16 +101,18 @@ with a body rule:
 
 A `proxy` or `proxy_group` result covers the proxies whose `plugins` list
 names its `id`. A `global` result covers every proxy in its namespace except
-those that attach their own `response_transformer`: a proxy-scoped instance
-of the same plugin replaces the global one on that proxy, so such a proxy is
-affected only if its own instance has body rules. Check whether any affected
+those that attach their own enabled `response_transformer`: an enabled
+proxy-scoped instance of the same plugin replaces the global one on that
+proxy, so such a proxy is affected only if its own instance has body rules. A
+disabled attached instance, or a mesh-generated Istio route-transform instance
+(`istio-vs-resp-xform-*`), does not replace the global one. Check whether any affected
 proxy serves downloads.
 
 **How to fix.** Keep `response_transformer` body rules off routes that serve
 downloads: scope the plugin to the JSON routes (`proxy` or `proxy_group`
 scope on those proxies only) instead of `global`, give a download proxy its
-own header-only `response_transformer` (it replaces the global instance
-there), or move the download paths to a proxy that does not carry the body
+own enabled header-only `response_transformer` (it replaces the global
+instance there), or move the download paths to a proxy that does not carry the body
 rules. Header-only
 `response_transformer` instances are not affected.
 

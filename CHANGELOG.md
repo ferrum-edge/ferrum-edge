@@ -167,7 +167,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removed from the `HEAD` response whatever its `Content-Type`, including
   non-JSON responses (files, images, archives) whose length was correct and
   equal to the `GET` length. Header-only `response_transformer` instances
-  (a proxy-scoped instance replaces a global one on that proxy), `GET`
+  (an enabled proxy-scoped instance replaces a global one on that proxy), `GET`
   responses and gateway-generated `HEAD` responses (a `serverless_function`
   terminate response, a plugin rejection, a cache replay of a stored length)
   keep their length. Affected: clients that size or resume
