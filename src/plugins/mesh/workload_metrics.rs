@@ -752,9 +752,12 @@ impl WorkloadMetrics {
                 crate::plugins::otel_tracing::GatewayTraceOwner::WorkloadMetrics,
             );
             // W3C Trace Context: an invalid `tracestate` list is dropped,
-            // never propagated, while its parent is still honored.
+            // never propagated, while its parent is still honored. Without a
+            // valid `traceparent` there is no parent it belongs to, so a fresh
+            // root never inherits it.
             if let Some(tracestate) = probe
                 .tracestate
+                .filter(|_| probe.has_valid_traceparent())
                 .filter(|value| crate::plugins::otel_tracing::is_valid_tracestate(value))
             {
                 ctx.metadata
@@ -3118,6 +3121,17 @@ fn inject_b3_trace_headers<MS: std::hash::BuildHasher>(
             .iter()
             .any(|header| name.eq_ignore_ascii_case(header))
     });
+    // An unsampled root of this hop forwards only its deny decision: its ids
+    // are fresh per request and name a trace nothing records, while a
+    // constant value keeps identical requests replayable for caches that bind
+    // backend-visible headers (issue #7779).
+    if sampled == "0" && parent_span_id.is_none() {
+        headers.insert("x-b3-sampled".to_string(), sampled.to_string());
+        if single_header {
+            headers.insert("b3".to_string(), sampled.to_string());
+        }
+        return;
+    }
     headers.insert("x-b3-traceid".to_string(), active.trace_id.to_string());
     headers.insert("x-b3-spanid".to_string(), span_id.to_string());
     headers.insert("x-b3-sampled".to_string(), sampled.to_string());

@@ -1090,9 +1090,9 @@ async fn metrics_only_instance_leaves_b3_headers_alone() {
 }
 
 /// Issue #7779: a fresh root this hop decided not to sample still forwards
-/// its decision (`traceparent ...-00`, plus `x-b3-sampled: 0` for a Zipkin
-/// provider), so the next hop inherits it instead of sampling again and
-/// exporting an orphan SERVER span.
+/// its decision (`traceparent ...-00`, plus the B3 deny decision
+/// `x-b3-sampled: 0` for a Zipkin provider), so the next hop inherits it
+/// instead of sampling again and exporting an orphan SERVER span.
 #[tokio::test]
 async fn an_unsampled_root_forwards_its_decision_to_the_next_hop() {
     let client_hop = WorkloadMetrics::new(&json!({
@@ -1117,13 +1117,11 @@ async fn an_unsampled_root_forwards_its_decision_to_the_next_hop() {
         .clone();
     let (trace_id, span_id, flags) = traceparent_parts(&traceparent);
     assert_eq!(flags, "00");
+    // B3 carries only the deny decision: the root's ids are fresh per request
+    // and would make identical requests unreplayable for caches.
     assert_eq!(
         b3_headers(&forwarded),
-        vec![
-            ("x-b3-sampled".to_string(), "0".to_string()),
-            ("x-b3-spanid".to_string(), span_id.clone()),
-            ("x-b3-traceid".to_string(), trace_id.clone()),
-        ]
+        vec![("x-b3-sampled".to_string(), "0".to_string())]
     );
 
     // The destination hop would sample every root of its own; it inherits
@@ -1192,4 +1190,68 @@ async fn a_metrics_only_instance_forwards_no_trace_context() {
     plugin.before_proxy(&mut ctx, &mut headers).await;
     assert!(!headers.contains_key("traceparent"));
     assert!(!ctx.metadata.contains_key("trace_sampled"));
+}
+
+/// Issue #7779: an unsampled root's forwarded headers are identical across
+/// identical requests apart from the gateway-minted `traceparent`, which
+/// response caches already exempt, and a single-header `b3` request gets the
+/// single-header deny form.
+#[tokio::test]
+async fn an_unsampled_root_forwards_a_constant_b3_deny_decision() {
+    let plugin = WorkloadMetrics::new(&json!({
+        "sampling_percentage": 0.0,
+        "tracing_providers": [{
+            "kind": "zipkin",
+            "config": {"url": "http://127.0.0.1:9411/api/v2/spans"}
+        }]
+    }))
+    .expect("zipkin workload metrics");
+    let mut first = HashMap::new();
+    let mut second = HashMap::new();
+    for headers in [&mut first, &mut second] {
+        let mut ctx =
+            RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+        plugin.before_proxy(&mut ctx, headers).await;
+    }
+    assert_eq!(b3_headers(&first), b3_headers(&second));
+
+    let mut ctx = RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+    let mut single = HashMap::from([("b3".to_string(), "0".to_string())]);
+    plugin.before_proxy(&mut ctx, &mut single).await;
+    assert_eq!(
+        b3_headers(&single),
+        vec![
+            ("b3".to_string(), "0".to_string()),
+            ("x-b3-sampled".to_string(), "0".to_string()),
+        ]
+    );
+    assert!(
+        single
+            .get("traceparent")
+            .is_some_and(|value| value.ends_with("-00"))
+    );
+}
+
+/// A `tracestate` beside an unparseable `traceparent` has no parent to belong
+/// to: the fresh root this hop mints never adopts it as its own state (W3C
+/// Trace Context), so a sibling tracing plugin reusing the root cannot
+/// forward it either.
+#[tokio::test]
+async fn a_fresh_root_never_inherits_an_orphan_tracestate() {
+    for sampling in [0.0, 100.0] {
+        let plugin = WorkloadMetrics::new(&json!({"sampling_percentage": sampling}))
+            .expect("tracing workload metrics");
+        let mut ctx =
+            RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+        let mut headers = HashMap::from([
+            ("traceparent".to_string(), "malformed".to_string()),
+            ("tracestate".to_string(), "vendor=value".to_string()),
+        ]);
+        ctx.headers = headers.clone();
+        plugin.before_proxy(&mut ctx, &mut headers).await;
+        assert!(
+            !ctx.metadata.contains_key("tracestate"),
+            "{sampling}: orphan tracestate attached to the fresh root"
+        );
+    }
 }
