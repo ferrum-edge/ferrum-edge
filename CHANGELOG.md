@@ -33,6 +33,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   absent the previous trust store is used. Poll failures now log the transport
   cause chain without the request URL.
 
+- **Rebuild the route table when a reload only reorders regex routes.**
+  Regex listen paths match first-wins in configuration order, but a file-mode
+  reload that only permuted proxies with fixed `updated_at` values produced an
+  empty config delta and identical per-proxy content, so it was treated as
+  unchanged: the old regex order (and its cached matches) kept routing until a
+  restart, which applied the new order. A change in the configuration order of
+  regex routes now counts as a route-table change and is applied on reload
+  (issue #7606). Reordering only prefix, exact, or host-only routes remains a
+  no-op, since their precedence does not depend on configuration order.
+
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
   The HTTP/3 cross-protocol plain bridge's three remaining direct request-side
   error terminals — `413` for an oversized declared `Content-Length` on a
