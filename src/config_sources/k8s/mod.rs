@@ -58,6 +58,9 @@ pub(crate) use istio::{
 // Same for the mesh binding of a VirtualService's `http[]` routes (issue #7390):
 // the status writer reports where they apply from the predicate that decides it.
 pub(crate) use istio::virtual_service_binds_mesh;
+// The status writer names the reach of a refused security resource's
+// fail-closed marker from the scope the translator gives it (issue #7863).
+pub(crate) use istio::refused_policy_scope;
 // Issue #7499: the status writer classifies a refused cross-namespace
 // VirtualService destination with the translator's own marker.
 pub(crate) use istio::message_is_virtual_service_cross_namespace_refusal;

@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- Kubernetes mesh: the status of a refused AuthorizationPolicy or
+  RequestAuthentication now names who its fail-closed marker applies to, and
+  `status.ferrum.translation.enforcement_scope` reports it. A refused
+  `targetRefs` policy (for example one whose target Service was deleted) is
+  enforced across its whole namespace, or the whole mesh from the Istio root
+  namespace, on sidecars too; the message previously said only "the workloads
+  it selects" (#7863). Enforcement is unchanged.
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example

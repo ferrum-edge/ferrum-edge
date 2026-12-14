@@ -600,16 +600,14 @@ pub fn plan_istio_status_updates_budgeted(
     for (_, object) in fair_work_window_iter(&eligible, window) {
         let result = reuse.result_for(object);
         let (status, ferrum_detail) = match object.kind.as_str() {
-            "AuthorizationPolicy" => authorization_policy_status(object, result),
+            "AuthorizationPolicy" => authorization_policy_status(object, result, &options),
             "PeerAuthentication" => {
                 peer_authentication_status(object, result, &options.istio_root_namespace)
             }
             "DestinationRule" => destination_rule_status(object, result),
             "VirtualService" => virtual_service_status(object, result, &options.cluster_domain),
             "ServiceEntry" => service_entry_status(object, result),
-            "RequestAuthentication" => {
-                request_authentication_status(object, result, &options.istio_root_namespace)
-            }
+            "RequestAuthentication" => request_authentication_status(object, result, &options),
             "WorkloadEntry" => workload_entry_status(object, result, &options.cluster_domain),
             "Sidecar" => sidecar_status(
                 object,
@@ -830,9 +828,44 @@ fn merge_owned_conditions(
 
 const FERRUM_CONDITION_PREFIX: &str = "Ferrum";
 
+/// Who a refused AuthorizationPolicy's or RequestAuthentication's fail-closed
+/// marker applies to, read from the translator's own
+/// [`refused_policy_scope`](crate::config_sources::k8s::refused_policy_scope)
+/// (issue #7863): `(enforcement_scope, reach, note)`.
+///
+/// A refused `targetRef(s)` resource cannot be narrowed to its targets (the
+/// attachment may be why it was refused), so its marker covers the whole
+/// namespace, or the whole mesh in the Istio root namespace: every sidecar and
+/// waypoint there, not only the targets a valid policy would reach. The
+/// message says so instead of "the workloads it selects".
+fn refused_marker_reach(
+    options: &K8sTranslationOptions,
+    object: &K8sObject,
+) -> (&'static str, String, &'static str) {
+    let targeted = declared_target_ref_count(&object.spec) > 0;
+    let note = if targeted {
+        " A refused targetRefs resource cannot be limited to its targets, so the fail-closed \
+         marker covers every sidecar and waypoint in that scope, not only the targets."
+    } else {
+        ""
+    };
+    match crate::config_sources::k8s::refused_policy_scope(options, object) {
+        crate::modes::mesh::config::PolicyScope::Namespace { namespace } => (
+            "namespace",
+            format!("every workload in namespace {namespace:?}"),
+            note,
+        ),
+        crate::modes::mesh::config::PolicyScope::MeshWide => {
+            ("mesh", "every workload in the mesh".to_string(), note)
+        }
+        _ => ("selector", "the workloads it selects".to_string(), note),
+    }
+}
+
 fn authorization_policy_status(
     object: &K8sObject,
     result: Result<&K8sTranslation, &K8sTranslateError>,
+    options: &K8sTranslationOptions,
 ) -> (Value, Option<Value>) {
     let action = object
         .spec
@@ -958,28 +991,40 @@ fn authorization_policy_status(
             // GHSA-2r85-85hh-23mw: the rejected policy is published as a
             // fail-closed marker (`refused_authorization_policy`), so state its
             // effect on the workloads it selects.
+            //
+            // Issue #7863: the marker's reach is stated from the scope the
+            // translator gives it, which for a `targetRefs` policy is the
+            // whole namespace (or mesh), not the targets.
             let action_value = object.spec.get("action");
+            let (enforcement_scope, reach, note) = refused_marker_reach(options, object);
             let (enforcement, consequence) = match action_value.map(Value::as_str) {
                 None | Some(Some("ALLOW")) => (
                     "allow_nothing",
-                    "; it is enforced as allow-nothing until it is fixed (fail closed): the \
-                     workloads it selects accept only what their other ALLOW policies grant",
+                    format!(
+                        "; it is enforced as allow-nothing for {reach} until it is fixed (fail \
+                         closed): those workloads accept only what their other ALLOW policies \
+                         grant.{note}"
+                    ),
                 ),
-                Some(Some("AUDIT")) => ("none", ""),
+                Some(Some("AUDIT")) => ("none", String::new()),
                 Some(_) => (
                     "deny_all",
-                    "; every request and connection to the workloads it selects is denied \
-                     until it is fixed (fail closed)",
+                    format!(
+                        "; every request and connection to {reach} is denied until it is fixed \
+                         (fail closed).{note}"
+                    ),
                 ),
             };
             let message = format!("Ferrum rejected this AuthorizationPolicy: {error}{consequence}");
-            let detail = json!({
-                "translation": {
-                    "action": action,
-                    "enforcement": enforcement,
-                    "error": format!("{error}"),
-                }
+            let mut translation = json!({
+                "action": action,
+                "enforcement": enforcement,
+                "error": format!("{error}"),
             });
+            if enforcement != "none" {
+                translation["enforcement_scope"] = Value::from(enforcement_scope);
+            }
+            let detail = json!({ "translation": translation });
             (false, "Invalid", message, Some(detail))
         }
     };
@@ -1928,9 +1973,9 @@ fn service_entry_status(
 fn request_authentication_status(
     object: &K8sObject,
     result: Result<&K8sTranslation, &K8sTranslateError>,
-    istio_root_namespace: &str,
+    options: &K8sTranslationOptions,
 ) -> (Value, Option<Value>) {
-    let scope = istio_policy_scope_label(object, istio_root_namespace);
+    let scope = istio_policy_scope_label(object, &options.istio_root_namespace);
     let jwt_rule_count = object
         .spec
         .get("jwtRules")
@@ -1974,9 +2019,12 @@ fn request_authentication_status(
             // Issue #6656: the rejected resource is published as a fail-closed
             // marker, so the workloads it selects refuse every HTTP request
             // rather than running without JWT validation.
+            // Issue #7863: name the marker's real reach (a refused
+            // `targetRef(s)` resource covers its namespace or the mesh).
+            let (enforcement_scope, reach, note) = refused_marker_reach(options, object);
             let message = format!(
-                "Ferrum rejected this RequestAuthentication: {error}; HTTP requests to the \
-                 workloads it selects are refused until it is fixed (fail closed)"
+                "Ferrum rejected this RequestAuthentication: {error}; HTTP requests to {reach} \
+                 are refused until it is fixed (fail closed).{note}"
             );
             let detail = json!({
                 "translation": {
@@ -1984,6 +2032,7 @@ fn request_authentication_status(
                     "jwt_rules": jwt_rule_count,
                     "target_refs_declared": declared_target_refs,
                     "enforcement": "refuse_all",
+                    "enforcement_scope": enforcement_scope,
                     "error": format!("{error}"),
                 }
             });

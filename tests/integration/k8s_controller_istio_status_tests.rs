@@ -2288,3 +2288,103 @@ fn virtual_service_status_reports_service_waypoint_route_exclusions() {
         );
     }
 }
+
+fn object_in(api_version: &str, kind: &str, namespace: &str, name: &str, spec: Value) -> K8sObject {
+    let mut object = object(api_version, kind, name, spec);
+    object.metadata.namespace = namespace.to_string();
+    object
+}
+
+fn refused_translation(update: &IstioStatusUpdate) -> (&Value, &str) {
+    let condition = find_condition(
+        update.status["conditions"].as_array().unwrap(),
+        "FerrumAccepted",
+    );
+    assert_eq!(condition["status"].as_str(), Some("False"));
+    (
+        &update.ferrum_detail.as_ref().unwrap()["translation"],
+        condition["message"].as_str().unwrap(),
+    )
+}
+
+/// Issue #7863: a refused `targetRefs` AuthorizationPolicy is enforced as a
+/// namespace-wide marker, so its status must say so instead of "the workloads
+/// it selects", which for a waypoint-only policy reads as "nothing on a
+/// sidecar".
+#[test]
+fn refused_target_refs_authorization_policy_names_its_namespace_wide_reach() {
+    let policy = object(
+        "security.istio.io/v1",
+        "AuthorizationPolicy",
+        "deny-legacy-admin",
+        json!({
+            "action": "DENY",
+            "targetRefs": [{ "kind": "Service", "group": "", "name": "legacy" }],
+            "rules": [{ "to": [{ "operation": { "paths": ["/admin"] } }] }]
+        }),
+    );
+    let updates = plan_istio_status_updates(&[policy], options());
+    let (translation, message) = refused_translation(update_for(
+        &updates,
+        "AuthorizationPolicy",
+        "deny-legacy-admin",
+    ));
+    assert_eq!(translation["enforcement"].as_str(), Some("deny_all"));
+    assert_eq!(translation["enforcement_scope"].as_str(), Some("namespace"));
+    assert!(
+        message.contains("every workload in namespace \"default\"")
+            && message.contains("cannot be limited to its targets"),
+        "{message}"
+    );
+}
+
+#[test]
+fn refused_root_namespace_target_refs_policy_names_its_mesh_wide_reach() {
+    let options = options().with_istio_root_namespace("istio-system".to_string());
+    let policy = object_in(
+        "security.istio.io/v1",
+        "AuthorizationPolicy",
+        "istio-system",
+        "deny-waypoint-admin",
+        json!({
+            "action": "DENY",
+            "targetRefs": [{
+                "kind": "GatewayClass",
+                "group": "gateway.networking.k8s.io",
+                "name": "missing-class"
+            }],
+            "rules": [{ "to": [{ "operation": { "paths": ["/admin"] } }] }]
+        }),
+    );
+    let updates = plan_istio_status_updates(&[policy], options);
+    let (translation, message) = refused_translation(update_for(
+        &updates,
+        "AuthorizationPolicy",
+        "deny-waypoint-admin",
+    ));
+    assert_eq!(translation["enforcement_scope"].as_str(), Some("mesh"));
+    assert!(message.contains("every workload in the mesh"), "{message}");
+}
+
+#[test]
+fn refused_selector_authorization_policy_keeps_its_selector_reach() {
+    let policy = object(
+        "security.istio.io/v1",
+        "AuthorizationPolicy",
+        "deny-bad",
+        json!({
+            "action": "DENY",
+            "selector": { "matchLabels": { "app": "reviews" } },
+            "rules": [{ "to": [{ "operation": { "ports": ["not-a-port"] } }] }]
+        }),
+    );
+    let updates = plan_istio_status_updates(&[policy], options());
+    let (translation, message) =
+        refused_translation(update_for(&updates, "AuthorizationPolicy", "deny-bad"));
+    assert_eq!(translation["enforcement_scope"].as_str(), Some("selector"));
+    assert!(message.contains("the workloads it selects"), "{message}");
+    assert!(
+        !message.contains("cannot be limited to its targets"),
+        "{message}"
+    );
+}
