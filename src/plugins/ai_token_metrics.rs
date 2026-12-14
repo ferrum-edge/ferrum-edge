@@ -51,8 +51,8 @@ use super::utils::ai_providers::{
     extract_response_usage, parse_ai_provider,
 };
 use super::utils::ai_usage_stream::{
-    UsageAccumulator, UsageStreamExtractor, UsageStreamFormat, is_aws_event_stream_content_type,
-    is_publishable_model_name,
+    MAX_SSE_EVENT_BYTES, UsageAccumulator, UsageStreamExtractor, UsageStreamFormat,
+    is_aws_event_stream_content_type, is_publishable_model_name,
 };
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
 use super::utils::content_encoding::{DecodeLimits, decode_content_encoding};
@@ -295,6 +295,7 @@ impl AiTokenMetrics {
                 event_data.clear();
                 continue;
             }
+            let event_bytes = data.len();
             let parsed = serde_json::from_str::<Value>(data);
             event_data.clear();
             let json = match parsed {
@@ -323,7 +324,10 @@ impl AiTokenMetrics {
                 &json
             };
 
-            if model.is_none() {
+            // The live observer discards an event past its 64 KiB cap, so such
+            // an event never nominates the model here either; otherwise the
+            // two modes could again select different models (#7733).
+            if model.is_none() && event_bytes <= MAX_SSE_EVENT_BYTES {
                 model = payload
                     .get("model")
                     .or_else(|| payload.get("modelVersion"))
@@ -419,9 +423,11 @@ impl AiTokenMetrics {
         // exactly as the live stream observer (`UsageAccumulator`) selects it,
         // so buffering never changes the published model or its pricing. A
         // later usage event naming a different model (an alias resolved by
-        // the provider) does not override it.
-        if let Some(usage) = final_usage.as_mut() {
-            usage.model = model;
+        // the provider) does not override it. When no event within the live
+        // observer's size cap named a publishable model, the merged usage keeps
+        // whatever model its own snapshots reported.
+        if let (Some(usage), Some(first)) = (final_usage.as_mut(), model) {
+            usage.model = Some(first);
         }
         final_usage
     }

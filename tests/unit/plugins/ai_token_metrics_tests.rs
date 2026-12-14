@@ -2933,6 +2933,19 @@ async fn buffered_and_streamed_sse_select_the_same_first_model_and_cost() {
             "resolved",
             "5.000000",
         ),
+        // The live observer discards an event past its 64 KiB cap, so an
+        // oversized first event must not nominate the model when buffered.
+        (
+            "an oversized first event names a model",
+            format!(
+                "data: {{\"object\":\"chat.completion.chunk\",\"model\":\"alias\",\
+                 \"pad\":\"{}\",\"usage\":null,\"choices\":[]}}\n\n{}",
+                "x".repeat(70 * 1024),
+                usage_event(Some("resolved"))
+            ),
+            "resolved",
+            "5.000000",
+        ),
     ];
     for (label, body, expected_model, expected_cost) in cases {
         let config = |buffer: bool| {
