@@ -608,9 +608,10 @@ pub(crate) fn validate_polled_bundle(bundle: &TrustBundle) -> Result<(), String>
     let runtime = bundle
         .to_runtime()
         .map_err(|e| format!("federation bundle for {:?}: {}", bundle.trust_domain, e))?;
-    if runtime.x509_authorities.is_empty() {
-        return Ok(());
-    }
+    // Every trust domain in the X.509 set needs at least one usable root: the
+    // SPIFFE peer verifier refuses the complete candidate set otherwise. A
+    // bundle with only JWT authorities therefore fails here as well, instead
+    // of being installed and freezing X.509 trust updates.
     crate::tls::spiffe::validate_trust_bundle(&runtime).map_err(|e| {
         format!(
             "federation bundle for {:?}: x509 authorities are not usable trust roots: {}",

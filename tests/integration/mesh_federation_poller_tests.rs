@@ -407,11 +407,17 @@ async fn federation_poller_rejects_an_x5c_that_is_not_a_certificate() {
 /// Drive the poller against an endpoint that always serves `x509_authorities`
 /// and assert that no bundle is ever installed.
 async fn assert_polled_authorities_are_never_installed(x509_authorities: Vec<String>) {
-    let body = json!({
+    assert_polled_body_is_never_installed(json!({
         "trust_domain": TEST_TRUST_DOMAIN,
         "x509_authorities": x509_authorities,
-    })
-    .to_string();
+    }))
+    .await;
+}
+
+/// Drive the poller against an endpoint that always serves `body` and assert
+/// that no bundle is ever installed.
+async fn assert_polled_body_is_never_installed(body: Value) {
+    let body = body.to_string();
     let mock = start_mock_federation_endpoint(body, 0).await;
     let multi_cluster = MultiClusterConfig {
         local_cluster: Some("local-cluster".to_string()),
@@ -441,6 +447,19 @@ async fn assert_polled_authorities_are_never_installed(x509_authorities: Vec<Str
 async fn federation_poller_never_installs_a_first_bundle_with_a_non_certificate_x5c() {
     let not_a_cert = base64::engine::general_purpose::STANDARD.encode(b"not-a-cert");
     assert_polled_authorities_are_never_installed(vec![not_a_cert]).await;
+}
+
+/// Every trust domain in the X.509 set needs a usable root (the SPIFFE peer
+/// verifier refuses the complete candidate otherwise), so a polled bundle with
+/// only a valid JWT authority must fail the poll too.
+#[tokio::test]
+async fn federation_poller_never_installs_a_bundle_without_x509_roots() {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("jwt key");
+    assert_polled_body_is_never_installed(json!({
+        "trust_domain": TEST_TRUST_DOMAIN,
+        "jwt_authorities": [{"key_id": "jwt-1", "public_key_pem": key.public_key_pem()}],
+    }))
+    .await;
 }
 
 /// The gateway trust stage the slice path runs caps the X.509 authorities of
