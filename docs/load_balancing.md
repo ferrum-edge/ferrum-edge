@@ -92,7 +92,7 @@ upstreams:
         port: 8080
 ```
 
-When `upstream_id` is set on a proxy, the gateway selects a target from the upstream instead of using `backend_host`/`backend_port` directly. A proxy whose `upstream_id` names no upstream in its namespace is rejected at config load and by the Admin API.
+When `upstream_id` is set on a proxy, the gateway selects a target from the upstream instead of using `backend_host`/`backend_port` directly. A proxy whose `upstream_id` names no upstream in its namespace is rejected at config load and by the Admin API. The proxy's own `backend_host`/`backend_port` are never dialed: when the upstream has no target to select (for example a service-discovery upstream whose registry returned an empty set, whose discovered targets were withdrawn by `stale_policy: withdraw`, or whose discovery has not succeeded yet), HTTP, HTTP/2, gRPC, WebSocket and HTTP/3 requests are refused with `503` (`{"error":"Service unavailable (no upstream target available)"}`, log phase `no_upstream_target`), as TCP and UDP stream proxies already refuse the connection. The refusal reaches no backend, so it charges neither passive health nor the circuit breaker.
 
 ## Upstreams
 
@@ -694,7 +694,7 @@ Each layer is marked and recovered independently — a probe result never clears
 
 ### Fallback When All Unhealthy
 
-If a pick has eligible targets but none of them is left after health filtering, the load balancer **falls back to routing to those targets** rather than returning errors. A pick with no eligible targets at all selects nothing. Health filtering already includes the passive ejection cap: targets that `max_ejection_percent` re-admits stay in normal rotation, so every target can carry a passive unhealthy mark without fallback starting. Fallback keeps the gateway serving traffic in degraded conditions, because some targets may still be partially functional. A fallback request that the owning proxy reports as a passive-health success (HTTP-family responses are reported; successful UDP traffic leaves the mark in place) can clear only that proxy's passive ejection of the target; a target that active health checks marked unhealthy stays out of the healthy rotation until an active probe recovers it (the two layers are independent, see above).
+If a pick has eligible targets but none of them is left after health filtering, the load balancer **falls back to routing to those targets** rather than returning errors. A pick with no eligible targets at all selects nothing, and the request is refused (see above). Health filtering already includes the passive ejection cap: targets that `max_ejection_percent` re-admits stay in normal rotation, so every target can carry a passive unhealthy mark without fallback starting. Fallback keeps the gateway serving traffic in degraded conditions, because some targets may still be partially functional. A fallback request that the owning proxy reports as a passive-health success (HTTP-family responses are reported; successful UDP traffic leaves the mark in place) can clear only that proxy's passive ejection of the target; a target that active health checks marked unhealthy stays out of the healthy rotation until an active probe recovers it (the two layers are independent, see above).
 
 The eligible targets depend on the pick:
 

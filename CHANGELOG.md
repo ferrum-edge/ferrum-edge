@@ -28,6 +28,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **A proxy bound to an empty upstream no longer dials its own `backend_host`
+  (#7778).** `backend_host`/`backend_port` are documented as ignored when
+  `upstream_id` is set, but on the HTTP-family paths (HTTP/1.1, HTTP/2, gRPC,
+  WebSocket, HTTP/3) an upstream with no target to select fell back to them.
+  An empty or withdrawn service-discovery upstream (scale to zero,
+  `stale_policy: withdraw`, a discovery that never succeeded) therefore failed
+  open to whatever `backend_host` the proxy still carried, and a proxy without
+  one answered a misleading `502` DNS error. These requests are now refused
+  with `503` (`no upstream target available`, log phase `no_upstream_target`)
+  before the circuit breaker and any dial, matching the TCP/UDP stream
+  proxies; passive health and the breaker are not charged.
+
 - **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
 
 - **Diagnostic reference records keep sub-millisecond timestamps (#7619).**

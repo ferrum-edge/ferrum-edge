@@ -463,3 +463,120 @@ plugin_configs: []
         last_status, last_body
     );
 }
+
+/// Answer 200 and count the requests whose request line names `/probe`, so
+/// startup traffic such as pool warmup is not counted.
+async fn start_counting_probe_server_on(
+    listener: TcpListener,
+    probe_hits: std::sync::Arc<std::sync::atomic::AtomicU32>,
+) {
+    loop {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let probe_hits = std::sync::Arc::clone(&probe_hits);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                if request
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.contains("/probe"))
+                {
+                    probe_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let body = r#"{"server":"legacy-backend-host"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    }
+}
+
+/// Issue #7778: a proxy bound to an upstream ignores its own
+/// `backend_host`/`backend_port`, so when that upstream has no targets (here a
+/// DNS-SD upstream whose service never resolves) the gateway refuses with 503
+/// instead of dialing the proxy's leftover `backend_host`. Before the fix the
+/// request was proxied to `backend_host` and answered 200 from it.
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_empty_discovery_upstream_never_dials_proxy_backend_host() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let legacy_listener = TcpListener::bind_test("127.0.0.1:0").await.unwrap();
+    let legacy_port = legacy_listener.local_addr().unwrap().port();
+    let probe_hits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let legacy_task = tokio::spawn(start_counting_probe_server_on(
+        legacy_listener,
+        std::sync::Arc::clone(&probe_hits),
+    ));
+
+    let config = format!(
+        r#"
+version: "1"
+proxies:
+  - id: "empty-sd-proxy"
+    listen_path: "/empty-sd"
+    backend_scheme: http
+    backend_host: "127.0.0.1"
+    backend_port: {legacy_port}
+    strip_listen_path: true
+    upstream_id: "sd-empty-upstream"
+
+upstreams:
+  - id: "sd-empty-upstream"
+    name: "Empty DNS-SD Upstream"
+    algorithm: round_robin
+    targets: []
+    service_discovery:
+      provider: "dns_sd"
+      dns_sd:
+        service_name: "_http._tcp.nothing-here.invalid"
+        poll_interval_seconds: 60
+      default_weight: 1
+
+consumers: []
+plugin_configs: []
+"#
+    );
+    let path = write_config(&temp_dir, &config);
+    let (mut gw, proxy_port, _admin_port) = start_gateway_with_retry(path.to_str().unwrap()).await;
+
+    let client = reqwest::Client::new();
+    let mut response = None;
+    for _ in 0..50 {
+        match client
+            .get(format!("http://127.0.0.1:{proxy_port}/empty-sd/probe"))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                response = Some(resp);
+                break;
+            }
+            Err(_) => sleep(Duration::from_millis(100)).await,
+        }
+    }
+    let response = response.expect("the proxy listener should answer");
+    assert_eq!(
+        response.status().as_u16(),
+        503,
+        "an upstream with no targets must be refused, not served from backend_host"
+    );
+    let body = response.text().await.unwrap_or_default();
+    assert!(
+        body.contains("no upstream target available"),
+        "unexpected body: {body}"
+    );
+    assert_eq!(
+        probe_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the proxy's own backend_host must never be dialed while upstream_id is set"
+    );
+
+    gw.shutdown();
+    legacy_task.abort();
+}
