@@ -728,7 +728,8 @@ fn pruned_service_field_falls_back_to_a_same_namespace_name_match() {
         .join(" ");
     for needle in [
         "**`spec.service` is not an Istio `WorkloadEntry` field.**",
-        "With the field absent Ferrum attaches the entry to a same-namespace Service named after the WorkloadEntry (`metadata.name`)",
+        "With the field absent Ferrum resolves the WorkloadEntry's own `metadata.name` as the service host instead",
+        "a Service-DNS-shaped name (a WorkloadEntry named `reviews.team.svc`, say) is resolved exactly like a `spec.service` host",
         "`spec.service` is not part of the standard Istio `WorkloadEntry` CRD, which rejects or prunes it",
     ] {
         assert!(
@@ -736,4 +737,43 @@ fn pruned_service_field_falls_back_to_a_same_namespace_name_match() {
             "docs/mesh.md must warn that the standard CRD drops spec.service: {needle}"
         );
     }
+}
+
+/// Issue #7809 review: the `metadata.name` fallback goes through the same host
+/// resolver as `spec.service`, so a WorkloadEntry whose own name is a Service
+/// DNS host attaches across namespaces under the same grant and inventory
+/// checks, and fails closed without the grant.
+#[test]
+fn dotted_name_fallback_resolves_like_a_service_host() {
+    let mut named = workload_entry("app", "unused", "10.2.0.22");
+    named
+        .spec
+        .as_object_mut()
+        .expect("spec object")
+        .remove("service");
+    named.metadata.name = "reviews.team.svc".to_string();
+
+    let granted = translate_k8s_objects(
+        &[
+            service("reviews", "team"),
+            reference_grant("app", "team", "reviews"),
+            named.clone(),
+        ],
+        options(),
+    )
+    .expect("a granted dotted-name WorkloadEntry translates");
+    let mesh = granted.config.mesh.expect("mesh");
+    let workload = mesh
+        .workloads
+        .iter()
+        .find(|workload| workload.addresses.iter().any(|a| a == "10.2.0.22"))
+        .expect("workload");
+    assert_eq!(workload.service_name, "reviews");
+    assert_eq!(workload.attached_service_namespace(), "team");
+
+    let ungranted = translate_k8s_objects(&[service("reviews", "team"), named], options());
+    assert!(
+        ungranted.is_err(),
+        "without a ReferenceGrant the dotted-name fallback must fail closed"
+    );
 }
