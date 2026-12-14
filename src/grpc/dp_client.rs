@@ -1290,14 +1290,23 @@ pub async fn start_dp_client_with_stream_timings(
                     // cannot succeed until CP and DP run the same build, so
                     // back off on the normal failure schedule instead of
                     // hot-looping.
+                    // Both build identities are named, not the scalar-
+                    // sanitized peer text, which redacted exactly the two
+                    // values the operator needs (issue #7699). The CP's
+                    // identity is taken from its refusal only when it has
+                    // the identity shape, so peer text never reaches the log.
+                    let dp_build = config_sync_build_identity();
+                    let cp_build = refused_cp_build_identity(status).unwrap_or("unknown");
                     error!(
                         cp_url = %sanitize_startup_cause(format!("{cp_url:?}"), &[]),
-                        dp_build = config_sync_build_identity(),
-                        "CP [{}/{}] refused ConfigSync Subscribe: {}. Backing off; \
+                        cp_build,
+                        dp_build,
+                        "CP [{}/{}] refused ConfigSync Subscribe: build mismatch, CP build is \
+                         {cp_build} but DP build is {dp_build}. CP and DP must run the same \
+                         Ferrum Edge build; upgrade the CP and every DP together. Backing off; \
                          last-known-good configuration keeps serving",
                         backoff.current_cp_index + 1,
                         cp_count,
-                        sanitize_startup_cause(status.message(), &[])
                     );
                     update_state_disconnected(&connection_state, cp_url, is_primary, false);
                     ConfigSyncAttemptOutcome::BuildMismatch
@@ -1711,6 +1720,40 @@ pub fn subscribe_build_mismatch(error: &anyhow::Error) -> Option<&tonic::Status>
     error.downcast_ref::<tonic::Status>().filter(|status| {
         status.code() == tonic::Code::FailedPrecondition && status.message().starts_with(prefix)
     })
+}
+
+/// The CP's own ConfigSync build identity from its build-mismatch Subscribe
+/// refusal (`... CP build is "<identity>" but ...`), or `None` when the status
+/// is not that refusal or the value does not have the identity shape
+/// (`<crate version>+configsync.r<revision>`: ASCII alphanumerics, `.`, `+`
+/// and `-`, at most 128 characters). The status text is peer-controlled, so
+/// only a value of that shape may be logged (issue #7699).
+pub fn refused_cp_build_identity(status: &tonic::Status) -> Option<&str> {
+    let prefix = super::configsync_lifecycle::CONFIG_SYNC_BUILD_MISMATCH_PREFIX;
+    if status.code() != tonic::Code::FailedPrecondition {
+        return None;
+    }
+    let rest = status
+        .message()
+        .strip_prefix(prefix)?
+        .strip_prefix(": CP build is \"")?;
+    let (identity, _) = rest.split_once('"')?;
+    // Exactly `<semver>+configsync.r<u32>`, the shape
+    // `config_sync_build_identity` produces; anything else is peer text and
+    // stays out of the log.
+    if identity.len() > 128
+        || !identity
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+    {
+        return None;
+    }
+    let (version, revision) = identity.rsplit_once("+configsync.r")?;
+    let shaped = semver::Version::parse(version).is_ok()
+        && !revision.is_empty()
+        && revision.bytes().all(|b| b.is_ascii_digit())
+        && revision.parse::<u32>().is_ok();
+    shaped.then_some(identity)
 }
 
 /// Helper: mark connection state as disconnected with the last attempted CP target.
