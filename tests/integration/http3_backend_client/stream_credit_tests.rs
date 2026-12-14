@@ -28,9 +28,10 @@ use crate::scaffolding::backends::H3TlsConfig;
 use crate::scaffolding::certs::TestCa;
 use crate::scaffolding::ports::reserve_udp_port;
 
-/// An HTTP/3 origin that allows ONE concurrent request stream per connection.
-/// `/hold` answers only after `release` is notified; every other path answers
-/// `200` at once. `accepted` counts request heads the origin has read.
+/// An HTTP/3 origin with a fixed concurrent request-stream limit and an
+/// optional connection receive window. `/hold` reads nothing until `release`
+/// is notified, then drains its request body and answers; every other path
+/// answers `200` at once. `accepted` counts request heads the origin has read.
 struct OneStreamOrigin {
     port: u16,
     accepted: Arc<AtomicUsize>,
@@ -46,6 +47,10 @@ impl Drop for OneStreamOrigin {
 }
 
 async fn one_stream_origin() -> OneStreamOrigin {
+    limited_origin(1, None).await
+}
+
+async fn limited_origin(max_streams: u32, receive_window: Option<u32>) -> OneStreamOrigin {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let ca = TestCa::new("h3-stream-credit").expect("test CA");
@@ -56,7 +61,11 @@ async fn one_stream_origin() -> OneStreamOrigin {
     let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("QUIC TLS");
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
     let mut transport = quinn::TransportConfig::default();
-    transport.max_concurrent_bidi_streams(1u32.into());
+    transport.max_concurrent_bidi_streams(max_streams.into());
+    if let Some(window) = receive_window {
+        transport.receive_window(window.into());
+        transport.stream_receive_window(window.into());
+    }
     transport.max_idle_timeout(Some(
         Duration::from_secs(30).try_into().expect("idle timeout"),
     ));
@@ -100,6 +109,7 @@ async fn one_stream_origin() -> OneStreamOrigin {
                     tokio::spawn(async move {
                         if request.uri().path() == "/hold" {
                             release.notified().await;
+                            while let Ok(Some(_)) = stream.recv_data().await {}
                         }
                         let response = http::Response::builder()
                             .status(200)
@@ -287,4 +297,89 @@ async fn request_waiting_for_stream_credit_times_out_at_the_read_timeout() {
         .expect("holder task")
         .unwrap_or_else(|e| panic!("the held request must succeed: {e}"));
     assert_eq!(status, 200);
+}
+
+/// The credit bound must not cancel a request whose stream is already open
+/// and whose HEADERS write is waiting on connection flow control: dropping
+/// the stream then would finish it after a truncated frame, a connection
+/// error for every request on it. The origin allows two streams but a 16 KiB
+/// connection window, which the holder's unread upload fills, so the second
+/// request gets a stream and then cannot write its HEADERS. It must outlast
+/// its 500 ms read timeout and complete once the window reopens, and the
+/// holder must complete on the same connection.
+#[tokio::test]
+async fn opened_stream_finishes_its_headers_write_past_the_credit_bound() {
+    let origin = limited_origin(2, Some(16 * 1024)).await;
+    let port = origin.port;
+    let proxy = Arc::new(proxy(port));
+    let pool = Arc::new(Http3ConnectionPool::new(
+        Arc::new(EnvConfig::default()),
+        DnsCache::new(DnsConfig::default()),
+    ));
+
+    let holder = {
+        let (pool, tls) = (pool.clone(), origin.client_tls.clone());
+        let mut long_proxy = (*proxy).clone();
+        long_proxy.backend_read_timeout_ms = 30_000;
+        long_proxy.backend_write_timeout_ms = 30_000;
+        let headers = host_header(port);
+        tokio::spawn(async move {
+            h3_pool_buffered_request_for_test(
+                &pool,
+                &long_proxy,
+                None,
+                "POST",
+                &format!("https://127.0.0.1:{port}/hold"),
+                &headers,
+                bytes::Bytes::from(vec![b'x'; 64 * 1024]),
+                std::future::ready(Ok(tls)),
+            )
+            .await
+            .map(|response| response.status)
+        })
+    };
+    wait_for_accepted(&origin, 1).await;
+    // Let the holder's upload exhaust the connection window.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let started = tokio::time::Instant::now();
+    let blocked = {
+        let (pool, proxy, tls) = (pool.clone(), proxy.clone(), origin.client_tls.clone());
+        let headers = host_header(port);
+        tokio::spawn(async move {
+            h3_pool_buffered_request_for_test(
+                &pool,
+                &proxy,
+                None,
+                "GET",
+                &format!("https://127.0.0.1:{port}/quick"),
+                &headers,
+                bytes::Bytes::new(),
+                std::future::ready(Ok(tls)),
+            )
+            .await
+            .map(|response| response.status)
+        })
+    };
+    // Well past the 500 ms bound; the request must still be waiting.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(
+        !blocked.is_finished(),
+        "a request whose stream is open must not be cut at the credit bound"
+    );
+
+    origin.release.notify_one();
+    let status = tokio::time::timeout(Duration::from_secs(10), blocked)
+        .await
+        .expect("the blocked request completes once the window reopens")
+        .expect("request task")
+        .unwrap_or_else(|e| panic!("the opened request must succeed: {e}"));
+    assert_eq!(status, 200);
+    assert!(started.elapsed() >= Duration::from_millis(1_500));
+    let holder_status = tokio::time::timeout(Duration::from_secs(10), holder)
+        .await
+        .expect("the holder completes")
+        .expect("holder task")
+        .unwrap_or_else(|e| panic!("the holder must succeed on the same connection: {e}"));
+    assert_eq!(holder_status, 200);
 }

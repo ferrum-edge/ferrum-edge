@@ -2062,11 +2062,13 @@ where
 /// never replayed on another connection, and it does not downgrade the
 /// target's HTTP/3 capability.
 ///
-/// The bound covers only the credit wait. Once QUIC grants the stream, h3 is
-/// writing the HEADERS frame, and cancelling then would finish the stream
-/// after a truncated frame (a connection error for every request on it), so
-/// the open runs to completion and the request proceeds under its own
-/// write and header-wait bounds. The full-duplex gRPC opener is bounded by its
+/// The bound covers only the credit wait, checked before every poll. Once
+/// QUIC grants the stream, h3 is writing the HEADERS frame, and cancelling
+/// then would finish the stream after a truncated frame (a connection error
+/// for every request on it), so the open runs to completion and the request
+/// proceeds under its own write and header-wait bounds. An expiry observed
+/// late is attributed to whichever of the credit bound and the authorization
+/// lifetime / client deadline comes first. The full-duplex gRPC opener is bounded by its
 /// caller's absolute dispatch deadline instead.
 async fn open_h3_backend_request_stream(
     send_request: &mut H3SendRequest,
@@ -2074,39 +2076,83 @@ async fn open_h3_backend_request_stream(
     stream_open_timeout_ms: u64,
     auth: H3Authorization<'_>,
 ) -> H3PoolResult<H3RequestStream> {
+    let open = H3_REQUEST_STREAM_OPENED.scope(AtomicBool::new(false), async {
+        send_request
+            .send_request(req)
+            .await
+            .map(|stream| H3BackendStream::new(stream, send_request.clone()))
+            .map_err(|e| H3PoolError::pre_wire(anyhow::anyhow!("send_request failed: {}", e)))
+    });
+    tokio::pin!(open);
     let credit_deadline = if stream_open_timeout_ms > 0 {
         tokio::time::Instant::now().checked_add(Duration::from_millis(stream_open_timeout_ms))
     } else {
         None
     };
-    await_h3_dispatch(auth, false, None, async {
-        let open = H3_REQUEST_STREAM_OPENED.scope(AtomicBool::new(false), async {
-            send_request
-                .send_request(req)
-                .await
-                .map(|stream| H3BackendStream::new(stream, send_request.clone()))
-                .map_err(|e| H3PoolError::pre_wire(anyhow::anyhow!("send_request failed: {}", e)))
-        });
-        tokio::pin!(open);
-        let Some(credit_deadline) = credit_deadline else {
-            return open.await;
-        };
-        match tokio::time::timeout_at(credit_deadline, open.as_mut()).await {
-            Ok(opened) => opened,
-            // The stream is open and its HEADERS write is in progress: let it
-            // finish rather than truncate the frame.
-            Err(_)
-                if open
-                    .as_mut()
-                    .take_value()
-                    .is_some_and(AtomicBool::into_inner) =>
+    let Some(credit_deadline) = credit_deadline else {
+        return await_h3_dispatch(auth, false, None, open).await;
+    };
+    let credit_timeout = || {
+        H3PoolError::read_timeout(H3StreamCreditTimeout {
+            timeout_ms: stream_open_timeout_ms,
+        })
+    };
+    // An expiry observed late belongs to the earlier bound. When the credit
+    // bound is not later than the request's authorization lifetime and client
+    // deadline, it is checked on its own first.
+    let credit_first = auth
+        .compose(None)
+        .at
+        .is_none_or(|lifetime_at| credit_deadline <= lifetime_at);
+    if credit_first {
+        match await_h3_stream_credit(open.as_mut(), credit_deadline).await {
+            Some(opened) => return opened,
+            None if !open
+                .as_mut()
+                .take_value()
+                .is_some_and(AtomicBool::into_inner) =>
             {
-                open.await
+                return Err(credit_timeout());
             }
-            Err(_) => Err(H3PoolError::read_timeout(H3StreamCreditTimeout {
-                timeout_ms: stream_open_timeout_ms,
-            })),
+            // The stream is open and its HEADERS write is in progress: finish
+            // it rather than truncate the frame.
+            None => {}
         }
+        return await_h3_dispatch(auth, false, None, open).await;
+    }
+    await_h3_dispatch(auth, false, None, async {
+        match await_h3_stream_credit(open.as_mut(), credit_deadline).await {
+            Some(opened) => opened,
+            None if !open
+                .as_mut()
+                .take_value()
+                .is_some_and(AtomicBool::into_inner) =>
+            {
+                Err(credit_timeout())
+            }
+            None => open.await,
+        }
+    })
+    .await
+}
+
+/// Poll the request-stream open until it completes (`Some`) or the credit
+/// deadline passes (`None`). The deadline is checked before every poll, so a
+/// wake that arrives after it cannot open a stream past the bound.
+async fn await_h3_stream_credit<F: std::future::Future>(
+    mut open: std::pin::Pin<&mut F>,
+    deadline: tokio::time::Instant,
+) -> Option<F::Output> {
+    let expiry = tokio::time::sleep_until(deadline);
+    tokio::pin!(expiry);
+    std::future::poll_fn(|cx| {
+        if tokio::time::Instant::now() >= deadline {
+            return std::task::Poll::Ready(None);
+        }
+        if let std::task::Poll::Ready(output) = std::future::Future::poll(open.as_mut(), cx) {
+            return std::task::Poll::Ready(Some(output));
+        }
+        std::future::Future::poll(expiry.as_mut(), cx).map(|()| None)
     })
     .await
 }
@@ -5803,7 +5849,7 @@ impl Http3Client {
         // production pooled backend path. Keep stock `h3::client::new`
         // defaults here rather than widening this API for symmetry.
         let (mut driver, mut send_request) =
-            h3::client::new(h3_quinn::Connection::new(connection)).await?;
+            h3::client::new(H3BackendQuicConnection::new(connection)).await?;
 
         // Drive the connection in background. The driver future completes when
         // the connection is closed, so we spawn it and let it clean up naturally.

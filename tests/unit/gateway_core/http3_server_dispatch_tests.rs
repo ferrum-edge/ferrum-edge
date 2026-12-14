@@ -6412,16 +6412,40 @@ fn h3_stream_credit_bound_never_cancels_an_opened_request_stream() {
         "async fn open_h3_backend_request_stream(",
         "\n}\n",
     ));
-    let timed = opener
-        .find("tokio::time::timeout_at(credit_deadline,open.as_mut()).await")
-        .expect("the credit wait is bounded");
-    let opened = opener
-        .find(".take_value().is_some_and(AtomicBool::into_inner)=>{open.await}")
-        .expect("an opened stream finishes its HEADERS write");
-    let expired = opener
-        .find("Err(_)=>Err(H3PoolError::read_timeout(H3StreamCreditTimeout{")
-        .expect("an unopened stream ends in the typed credit timeout");
-    assert!(timed < opened && opened < expired);
+    let credit_wait = "matchawait_h3_stream_credit(open.as_mut(),credit_deadline).await{";
+    let opened_check = "Noneif!open.as_mut().take_value().is_some_and(AtomicBool::into_inner)=>";
+    for (label, branch) in [
+        ("credit bound first", "ifcredit_first{"),
+        ("lifetime first", "await_h3_dispatch(auth,false,None,async{"),
+    ] {
+        let at = opener
+            .find(branch)
+            .unwrap_or_else(|| panic!("{label}: missing branch"));
+        let rest = &opener[at..];
+        let waited = rest
+            .find(credit_wait)
+            .unwrap_or_else(|| panic!("{label}: the credit wait is bounded"));
+        let unopened = rest
+            .find(opened_check)
+            .unwrap_or_else(|| panic!("{label}: only an unopened stream times out"));
+        assert!(waited < unopened, "{label}: wait, then classify");
+    }
+    assert!(opener.contains("H3PoolError::read_timeout(H3StreamCreditTimeout{"));
+    let credit = compact_code(source_region(
+        client,
+        "async fn await_h3_stream_credit<F: std::future::Future>(",
+        "\n}\n",
+    ));
+    let checked = credit
+        .find("iftokio::time::Instant::now()>=deadline{returnstd::task::Poll::Ready(None);}")
+        .expect("the deadline is checked before every poll");
+    let polled = credit
+        .find("std::future::Future::poll(open.as_mut(),cx)")
+        .expect("the open is polled");
+    assert!(
+        checked < polled,
+        "a late wake must not open a stream past the bound"
+    );
     assert!(opener.contains("H3_REQUEST_STREAM_OPENED.scope(AtomicBool::new(false),"));
 
     let poll_open = compact_code(source_region(
