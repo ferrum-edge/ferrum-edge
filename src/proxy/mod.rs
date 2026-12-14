@@ -36147,6 +36147,32 @@ pub fn adapt_auth_reject_for_openai_envelope(
     (status_code, adapted_body, headers)
 }
 
+/// Name the authentication plugin behind a missing-credential `401` in the
+/// request's diagnostic reference, but only when exactly one authentication
+/// plugin applied: then that plugin is the one whose credential was missing.
+/// With several applicable mechanisms no single plugin refused the request,
+/// so `rejection.plugin` stays absent (issue #7690). Only the reference name
+/// is recorded: the `401` itself is gateway-authored, never an origin
+/// representation.
+fn note_sole_missing_credential_plugin(
+    auth_plugins: &[Arc<dyn Plugin>],
+    ctx: &RequestContext,
+    applicable_auth_plugin_count: usize,
+) {
+    if applicable_auth_plugin_count != 1 {
+        return;
+    }
+    let Some(slot) = ctx.diagnostic_slot() else {
+        return;
+    };
+    if let Some(plugin) = auth_plugins
+        .iter()
+        .find(|plugin| plugin.authentication_applies(ctx))
+    {
+        slot.note_rejecting_plugin(plugin.name());
+    }
+}
+
 fn missing_authentication_reject(
     auth_plugins: &[Arc<dyn Plugin>],
     ctx: &RequestContext,
@@ -37378,6 +37404,12 @@ pub async fn run_authentication_phase_with_envelope(
                     let used_missing_reject = server_reject.is_none() && last_reject.is_none();
                     if let Some(plugin) = server_reject_plugin.or(last_reject_plugin) {
                         crate::diagnostic_ref::note_rejecting_plugin(ctx, plugin.as_ref());
+                    } else if used_missing_reject {
+                        note_sole_missing_credential_plugin(
+                            auth_plugins,
+                            ctx,
+                            applicable_auth_plugin_count,
+                        );
                     }
                     let mut reject = server_reject
                         .or(last_reject)
@@ -37450,6 +37482,11 @@ pub async fn run_authentication_phase_with_envelope(
                 {
                     None
                 } else {
+                    note_sole_missing_credential_plugin(
+                        auth_plugins,
+                        ctx,
+                        applicable_auth_plugin_count,
+                    );
                     let reject = missing_authentication_reject(auth_plugins, ctx);
                     Some(adapt_auth_reject_for_openai_envelope(
                         uses_openai_auth_error_envelope,
