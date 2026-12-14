@@ -242,9 +242,10 @@ controlPlane:
 # Every Ferrum control plane accepts every GatewayClass whose controllerName is
 # ferrum.io/gateway-controller, whatever its name, and programs the Gateways of
 # any such class in the namespaces it watches. Separate releases with
-# non-overlapping watch namespaces (FERRUM_CP_NAMESPACES /
-# FERRUM_K8S_WATCH_NAMESPACES); two Gateway API control planes watching the
-# same namespace are unsupported.
+# non-overlapping watch namespaces (FERRUM_NAMESPACE, which defaults to
+# `ferrum` in every release rather than the release namespace, or
+# FERRUM_CP_NAMESPACES / FERRUM_K8S_WATCH_NAMESPACES); two Gateway API control
+# planes watching the same namespace are unsupported.
 gatewayClass:
   create: true
   name: ferrum

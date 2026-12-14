@@ -155,6 +155,17 @@ fn example_values_keep_default_class_name_and_create() {
             "{rel} must say a unique GatewayClass name does not isolate releases"
         );
     }
+    let schema = read("values.schema.json");
+    assert!(
+        schema.contains("A unique name does not isolate releases")
+            && schema.contains("non-overlapping watch namespaces"),
+        "values.schema.json gatewayClass help must carry the isolation caveat"
+    );
+    let development = read("examples/development-values.yaml");
+    assert!(
+        !development.contains("FERRUM_NAMESPACE defaults to the release"),
+        "FERRUM_NAMESPACE defaults to `ferrum`, not the release namespace"
+    );
     let production = read("examples/production-existing-secrets-values.yaml");
     if production.contains("FERRUM_CP_NAMESPACES: \"*\"") {
         assert!(
