@@ -77,13 +77,13 @@ A pod with `spec.hostNetwork: true` shares the **node's** network namespace. The
 
 The skip is evaluated **before** the opt-in gate, so neither `ferrum.io/inject: "true"` nor `ferrum.io/mesh: enabled` can enroll a host-network pod. (An explicit opt-out is still honored first; it reaches the same skip.)
 
-Because the skip is invisible from the workload's point of view, it is logged. Each skipped pod emits one structured `WARN` naming the pod UID, name, and namespace:
+Because the skip is invisible from the workload's point of view, it is logged. Each skipped pod that asked to be meshed (`ferrum.io/mesh: enabled` or `ferrum.io/inject: "true"`) emits one structured `WARN` naming the pod UID, name, and namespace, once for as long as the pod and the node-agent process exist (issue #7818); later watch events for it, and hostNetwork pods that never opted in (kube-proxy, CNI daemons), log at `debug!`. A node-agent restart warns once more per such pod:
 
 ```
 WARN Node-agent skipping enrollment for pod with spec.hostNetwork=true: the pod shares
      the node's network namespace, so cgroup-keyed capture and per-pod veth tc
      attachment cannot be scoped safely; leaving the pod uncaptured
-     pod_uid=… pod_name=kube-proxy-abcde namespace=payments
+     pod_uid=… pod_name=hostnet-app namespace=payments
 ```
 
 Ordinary opt-out / not-selected skips stay at `debug!` — they are the steady-state outcome for most pods the watcher sees. Only the node-safety skip is logged at `WARN`.

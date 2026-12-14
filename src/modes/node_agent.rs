@@ -117,6 +117,15 @@ const VERIFIED_UDP_HANDSHAKE_RETENTION_MULTIPLIER: u32 = 20;
 
 static FAILED_POD_ENROLLMENT_ATTEMPTS: LazyLock<DashMap<String, FailedPodEnrollmentAttempt>> =
     LazyLock::new(DashMap::new);
+/// Pods (keyed by `pod_state_key`) whose hostNetwork enrollment skip was
+/// already logged at `WARN` (issue #7818). Every watcher `Apply` event and
+/// every relist re-evaluates enrollment, so without this the WARN repeated for
+/// the pod's whole life. Cleared when the pod is deleted.
+static HOST_NETWORK_SKIP_WARNED: LazyLock<DashMap<String, ()>> = LazyLock::new(DashMap::new);
+/// Upper bound on [`HOST_NETWORK_SKIP_WARNED`]. A node runs far fewer pods;
+/// past the bound a skip is still logged, only at `debug!`, so a watch gap that
+/// misses Deletes can never grow the set without limit.
+const HOST_NETWORK_SKIP_WARNED_MAX: usize = 4096;
 /// Pending per-pod capture failures, keyed by `pod_state_key` (owning
 /// `pod_states` instance + pod UID). An entry is present only while its set is
 /// non-empty; it is mutated only through the remember/forget API below.
@@ -2584,6 +2593,7 @@ where
                             }
                         };
                         if let Some(uid) = pod_uid(&pod) {
+                            forget_host_network_enrollment_skip(&pod_state_key(&pod_states, &uid));
                             handle_pod_removed(owner.backend_mut(), &pod_states, config, metrics.as_ref(), &uid);
                         }
                         if refresh_udp_registry_sync {
@@ -5012,6 +5022,49 @@ fn pod_state_key_prefix(pod_states: &DashMap<String, PodAttachmentState>) -> Str
 
 fn pod_state_key(pod_states: &DashMap<String, PodAttachmentState>, pod_uid: &str) -> String {
     format!("{}{pod_uid}", pod_state_key_prefix(pod_states))
+}
+
+/// Log a hostNetwork enrollment skip (issue #7818): one `WARN` per pod that
+/// asked to be meshed (`ferrum.io/mesh` / `ferrum.io/inject` opt-in), for as
+/// long as the pod exists; every repeat, and every hostNetwork pod that never
+/// opted in (kube-proxy, CNI daemons, ...), at `debug!`.
+fn log_host_network_enrollment_skip(
+    state_key: &str,
+    requested_enrollment: bool,
+    pod_uid: &str,
+    pod_name: &str,
+    namespace: &str,
+) {
+    let first_for_pod = requested_enrollment
+        && !HOST_NETWORK_SKIP_WARNED.contains_key(state_key)
+        && HOST_NETWORK_SKIP_WARNED.len() < HOST_NETWORK_SKIP_WARNED_MAX
+        && HOST_NETWORK_SKIP_WARNED
+            .insert(state_key.to_string(), ())
+            .is_none();
+    if first_for_pod {
+        warn!(
+            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_name = %crate::startup::sanitize_startup_scalar(pod_name),
+            namespace = %crate::startup::sanitize_startup_scalar(namespace),
+            "Node-agent skipping enrollment for pod with spec.hostNetwork=true: \
+             the pod shares the node's network namespace, so cgroup-keyed capture \
+             and per-pod veth tc attachment cannot be scoped safely; leaving the \
+             pod uncaptured"
+        );
+    } else {
+        debug!(
+            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_name = %crate::startup::sanitize_startup_scalar(pod_name),
+            namespace = %crate::startup::sanitize_startup_scalar(namespace),
+            requested_enrollment,
+            "Node-agent skipping enrollment for pod with spec.hostNetwork=true"
+        );
+    }
+}
+
+/// Forget a deleted pod's hostNetwork skip `WARN` (issue #7818).
+fn forget_host_network_enrollment_skip(state_key: &str) {
+    HOST_NETWORK_SKIP_WARNED.remove(state_key);
 }
 
 fn durable_cleanup_snapshot_from_state(state: &PodAttachmentState) -> DurableCniCleanupSnapshot {
@@ -7516,14 +7569,12 @@ fn handle_pod_added_inner(
         handle_pod_removed(backend, pod_states, config, metrics, pod_uid);
         match decision {
             EnrollmentDecision::SkipHostNetwork => {
-                warn!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-                    pod_name = %crate::startup::sanitize_startup_scalar(pod_name),
-                    namespace = %crate::startup::sanitize_startup_scalar(namespace),
-                    "Node-agent skipping enrollment for pod with spec.hostNetwork=true: \
-                     the pod shares the node's network namespace, so cgroup-keyed capture \
-                     and per-pod veth tc attachment cannot be scoped safely; leaving the \
-                     pod uncaptured"
+                log_host_network_enrollment_skip(
+                    &state_key,
+                    pod_watcher::requests_enrollment(event.labels, event.annotations),
+                    pod_uid,
+                    pod_name,
+                    namespace,
                 );
             }
             _ => {
@@ -11007,6 +11058,10 @@ pub mod startup_cleanup_test_seams {
 #[cfg(test)]
 #[path = "../../tests/unit/gateway_core/node_agent_capture_boundary_tests.rs"]
 mod capture_boundary_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/gateway_core/node_agent_host_network_skip_tests.rs"]
+mod host_network_skip_tests;
 
 #[cfg(test)]
 mod tests {
