@@ -3189,32 +3189,13 @@ async fn assert_mongo_legacy_consumer_tags(db: Arc<dyn DatabaseBackend>, raw: &m
 
 /// Issue #7718: standalone MongoDB cannot serve deployment snapshots and
 /// answers `501`. A snapshot read never opens a mutation transaction, so the
-/// acknowledgement must say `durable: not_started`, not `not_committed`.
+/// acknowledgement must say `durable: not_started`, not `not_committed`. The
+/// refusal precedes any I/O, so an unconnected standalone store exercises the
+/// real handler path.
 #[tokio::test]
-#[ignore = "Requires a standalone MongoDB supplied by MONGO_STANDALONE_URL"]
-async fn mongo_standalone_deployment_snapshot_refusal_reports_not_started() {
-    let url = std::env::var("MONGO_STANDALONE_URL")
-        .expect("MONGO_STANDALONE_URL (no replicaSet) is required");
-    let database = format!("snapshot_{}", uuid::Uuid::new_v4().simple());
-    let db = ferrum_edge::config::mongo_store::MongoStore::connect(
-        &url,
-        &database,
-        None,
-        None,
-        None,
-        Some(5),
-        Some(5),
-        false,
-        None,
-        None,
-        None,
-        false,
-    )
-    .await
-    .unwrap();
-    db.run_migrations().await.unwrap();
-    let db: Arc<dyn DatabaseBackend> = Arc::new(db);
-    let (base, _shutdown) = start_admin(admin_state(db, JWT_SECRET)).await;
+async fn standalone_mongo_deployment_snapshot_refusal_reports_not_started() {
+    let store = ferrum_edge::_test_support::mongo_store_new_unconnected_for_test(vec![]).unwrap();
+    let (base, _shutdown) = start_admin(admin_state(Arc::new(store), JWT_SECRET)).await;
 
     let refused = get(&base, "/deployment-snapshot").await;
     assert_eq!(refused.status, 501, "standalone snapshot: {}", refused.body);
