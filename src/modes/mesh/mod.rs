@@ -27082,7 +27082,8 @@ fn start_federation_poller_reconcile_task(
                      trust_bundles: polled federation bundles are fetched but cannot join \
                      the effective trust set, so remote trust domains stay untrusted. Add \
                      mesh.trust_bundles with the local trust domain's bundle and a federated \
-                     bootstrap bundle for each remote trust domain to use polled federation"
+                     bootstrap bundle for each distinct remote trust domain other than the \
+                     local one to use polled federation"
                 );
             }
 
