@@ -6246,7 +6246,11 @@ paths:
             admission guard is available. Guard contention or an intentionally
             retained uncertain operation instead returns the stable retryable
             namespace-admission error. Database mode with
-            `FERRUM_ADMIN_READ_ONLY=true` still returns `403`.
+            `FERRUM_ADMIN_READ_ONLY=true` still returns `403`. Once a database
+            poll has failed, the admin write gate refuses the restore before it
+            starts with `{"error": "Database is currently unavailable — admin
+            API is temporarily read-only", "failure_class": "connectivity"}`
+            until a poll succeeds; existing config was NOT deleted.
 
             When admission is lost after the clear committed (before import
             starts, during import rollback reacquisition, or after an
@@ -10778,6 +10782,16 @@ components:
             - no_durable_spool
             - destination_mismatch
             - prepare_failed
+        failure_class:
+          type: string
+          enum: [connectivity, data_integrity]
+          description: |
+            Retryability class. `connectivity` is present on the `503` the
+            admin write gate returns for every config-database mutation
+            (CRUD, specs, batch, restore) while the database is marked
+            unavailable after a failed poll, before the handler runs (issue
+            #7719), and on restore aborts caused by an unreachable database.
+            `data_integrity` marks stored data that could not be decoded.
         applied:
           type: boolean
           description: |

@@ -11959,6 +11959,12 @@ impl GatewayConfig {
     /// (Admin API restore). It returns the same errors but does not emit the
     /// #5454 grandfathering warning: that warning says the config "is still
     /// loaded", which is false for a candidate admission refuses.
+    ///
+    /// Upstreams are checked exactly as `POST /upstreams` and `/batch` admit
+    /// them ([`Upstream::validate_fields`]): their `backend_tls_*_path` values
+    /// are checked syntactically and never opened (issue #7714). Those paths
+    /// are resolved by the data plane, which need not be the admin host, so a
+    /// restore must not refuse a backup that the ordinary write path created.
     pub fn validate_all_fields_for_admission_with_ip_policy(
         &self,
         cert_expiry_warning_days: u64,
@@ -12056,9 +12062,16 @@ impl GatewayConfig {
             }
         }
         for upstream in &self.upstreams {
-            if let Err(errs) = upstream
-                .validate_fields_with_cache(&mut validated_tls_paths, cert_expiry_warning_days)
-            {
+            // Admission (restore) uses the write-path rules; see
+            // `validate_all_fields_for_admission_with_ip_policy` (#7714). Loads
+            // still open the files, warning where the material is missing.
+            let result = if warn_legacy_allowed_ws_origins {
+                upstream
+                    .validate_fields_with_cache(&mut validated_tls_paths, cert_expiry_warning_days)
+            } else {
+                upstream.validate_fields()
+            };
+            if let Err(errs) = result {
                 for e in errs {
                     errors.push(format!("Upstream {:?}: {}", upstream.id, e));
                 }

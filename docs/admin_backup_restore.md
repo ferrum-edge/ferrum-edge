@@ -113,7 +113,7 @@ For exact-owner proxy removal and spec replacement fenced by `GET /deployment-sn
 Replaces the entire gateway configuration with the provided backup payload. This is a **destructive operation**, but the payload is normalized and validated before any data is deleted:
 
 1. **Normalizes** the restore payload once with the same `normalize_fields()` admission used by CRUD, batch, file mode, and database loaders (lowercase hosts/backend hosts/upstream targets, backend TLS SNI and DNS SAN allow-list entries, blank `custom_id` / plugin `proxy_id` → omitted). That exact canonical instance is what later preparation and persistence use — credential hashing and restore timestamps do not reintroduce the discarded wire-form original.
-2. **Validates** the normalized payload for internal consistency (config version compatibility, resource ID uniqueness, consumer identity/credential uniqueness, proxy and upstream `name` uniqueness, regex listen_path compilation and length limits, listen_path+hosts uniqueness, stream proxy configuration including response_body_mode, stream `mtls_auth` transport compatibility, upstream references, and plugin-config admission — plugin name and definition, including `enabled: false` rows, exactly as `POST /batch` validates them). If validation fails, the request returns `400` with detailed errors and **existing config is NOT deleted**.
+2. **Validates** the normalized payload for internal consistency (config version compatibility, resource ID uniqueness, consumer identity/credential uniqueness, proxy and upstream `name` uniqueness, regex listen_path compilation and length limits, listen_path+hosts uniqueness, stream proxy configuration including response_body_mode, stream `mtls_auth` transport compatibility, upstream references, and plugin-config admission — plugin name and definition, including `enabled: false` rows, exactly as `POST /batch` validates them). Upstream fields are checked as `POST /upstreams` checks them: an upstream's `backend_tls_*_path` is validated syntactically and never opened, because the data plane, not necessarily the admin host, resolves it; a backup holding a path that does not exist on the restoring host therefore restores unchanged, and a missing file stays a runtime backend-TLS failure (issue #7714). Proxy fields keep the `POST /proxies` rules. If validation fails, the request returns `400` with detailed errors and **existing config is NOT deleted**.
 3. **Snapshots** the current namespace configuration for recovery (fail-safe — see below)
 4. **Deletes** all existing proxies, consumers, plugin configs, upstreams, junction table entries, and API specs
 5. **Imports** the provided resources in dependency order (consumers & upstreams → proxies → plugin configs → associations → API specs)
@@ -632,6 +632,19 @@ snapshotted, restore **aborts before any delete** (see
 Connectivity failures return `503` with `failure_class: "connectivity"`; stored
 data that cannot be decoded returns `500` with `failure_class: "data_integrity"`,
 so persistent corruption is distinguishable from a retryable outage.
+
+Once a database poll has failed, the gateway marks the database unavailable and
+refuses every Admin API write, restore and `POST /batch` included, before the
+handler runs and until a poll succeeds again. That gate also answers `503` with
+`failure_class: "connectivity"`, so a restore attempted at any point of an
+outage carries the same class:
+
+```json
+{
+  "error": "Database is currently unavailable — admin API is temporarily read-only",
+  "failure_class": "connectivity"
+}
+```
 
 #### Restore aborted — `503`
 
