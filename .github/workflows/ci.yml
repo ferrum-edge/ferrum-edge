@@ -1433,6 +1433,7 @@ jobs:
               integration::mesh_l7_routing_tests
               integration::mesh_l4_weighted_routing_tests
               integration::mesh_topology_hbone_tests
+              integration::mesh_prometheus_exporter_tests
               integration::mesh_authz_e2e_tests
               integration::mesh_authz_negative_match_tests
               integration::mesh_ext_authz_custom_tests
