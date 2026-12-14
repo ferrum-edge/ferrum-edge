@@ -442,7 +442,7 @@ export FERRUM_DB_TLS_CLIENT_KEY_PATH=/path/to/client.key
 
 ```bash
 docker run -d --name ferrum-edge \
-  -p 8000:8000 -p 9000:9000 \
+  -p 8000:8000 \
   -e FERRUM_MODE=database \
   -e FERRUM_DB_TYPE=mongodb \
   -e FERRUM_DB_URL="mongodb://user:pass@mongo:27017/?authSource=admin" \
@@ -455,6 +455,19 @@ docker run -d --name ferrum-edge \
   -v /path/to/certs:/certs:ro \
   docker.io/ferrumedge/ferrum-edge:1.1.1
 ```
+
+The example publishes only the proxy port. The Admin API binds to loopback
+(`127.0.0.1`) inside the container by default, so publishing `9000` alone would
+forward to a port nothing answers on. Check the gateway from inside the
+container (`docker exec ferrum-edge /app/ferrum-edge health`), or expose admin
+deliberately as described in [Docker: Basic Usage](docker.md#basic-usage):
+`FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0`, published to host loopback, plus one of
+the protections database mode requires for a non-loopback admin bind: admin TLS
+(`FERRUM_ADMIN_TLS_CERT_PATH`/`FERRUM_ADMIN_TLS_KEY_PATH`) with plaintext
+disabled (`FERRUM_ADMIN_HTTP_PORT=0`, then publish `9443`), a
+`FERRUM_ADMIN_ALLOWED_CIDRS` allowlist, or the development-only
+`FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true`. Without one of them the gateway refuses
+to start.
 
 **Note on MongoDB URL path vs `FERRUM_MONGO_DATABASE`:** The database name in the URL path (e.g., `mongodb://host/mydb`) is the **auth database** — where MongoDB looks up credentials. `FERRUM_MONGO_DATABASE` controls which database the gateway stores config in. For authenticated connections, use `?authSource=admin` (or your auth DB) and set `FERRUM_MONGO_DATABASE` separately. For no-auth dev setups, the URL path is ignored.
 
@@ -588,7 +601,13 @@ What the helper guarantees:
 - **No fixed credentials.** Passwords are generated per run and reach the
   containers as Compose file secrets (`*_PASSWORD_FILE`) and MySQL option files.
   They never appear on a command line, in the healthcheck configuration, or in
-  setup output, and setup failures do not dump container logs.
+  setup output, and setup failures do not dump container logs. When Compose
+  itself cannot start the fixtures (a host port already allocated, a bind
+  source the Docker host cannot see, an unreachable daemon), setup prints only
+  the matching Compose error lines, which carry no credentials; "readiness
+  failed" is reserved for containers that started but never passed their
+  `SELECT 1` healthcheck. A missing `docker compose` plugin is reported before
+  anything is generated.
 - **Private files.** The directory is mode `0700`; keys, passwords, option files
   and `connections.env` are `0600`. These are plain bind-mounted files, not
   encrypted secret storage, so anyone with Docker or root access on the host can

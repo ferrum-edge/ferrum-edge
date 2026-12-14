@@ -1772,7 +1772,7 @@ fn redis_url_keeps_its_documented_projection_shape() {
 }
 
 /// Every built-in that builds its Redis client from the plugin config root
-/// (`RedisConfig::from_plugin_config`, directly or through the shared
+/// (`RedisConfig::from_plugin_config` / `from_plugin_config_for`, directly or through the shared
 /// rate-limit backend) must classify `redis_url` with the Redis rule, so the
 /// schema table that downstream consumers mirror never omits one (issue
 /// #7438: `jwks_auth`, `hmac_auth` and `soap_ws_security` were missing).
@@ -1787,6 +1787,7 @@ fn every_redis_backed_builtin_classifies_redis_url() {
         }
         let source = std::fs::read_to_string(&path).expect("read plugin source");
         if source.contains("RedisConfig::from_plugin_config(")
+            || source.contains("RedisConfig::from_plugin_config_for(")
             || source.contains("RateLimitBackend::from_plugin_config_with_policy_identity(")
         {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap();

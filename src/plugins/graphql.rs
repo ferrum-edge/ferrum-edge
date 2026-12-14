@@ -460,14 +460,22 @@ impl GraphqlPlugin {
     async fn check_rate(&self, key: String, spec: &RateSpec) -> Option<RateLimitOutcome> {
         self.evict_stale_entries();
         let redis_key = matches!(self.limiter, RateLimitBackend::Failover(_)).then(|| key.clone());
-        self.limiter
-            .check_with_redis_key_and_local_capacity(
+        let decision = self
+            .limiter
+            .check_with_redis_key_and_local_capacity_attributed(
                 key,
                 move || redis_key.unwrap_or_default(),
                 &spec.op,
                 MAX_STATE_ENTRIES,
             )
-            .await
+            .await;
+        // Count decisions served on the per-process fallback budget, as every
+        // rate-limit plugin does (issue #7663).
+        if decision.served_on_local_fallback() {
+            super::prometheus_metrics::global_registry()
+                .record_rate_limit_local_fallback_decision();
+        }
+        decision.outcome
     }
 
     /// Claim one rate-limit bucket for this request, returning whether this
