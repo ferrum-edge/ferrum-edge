@@ -264,6 +264,80 @@ fn test_operating_mode_unset_says_so() {
     });
 }
 
+/// An exported but empty `FERRUM_MODE=` configures nothing, so it must not
+/// hide the mode `ferrum.conf` selects. Before the fix this failed with
+/// "FERRUM_MODE is not set".
+#[test]
+fn test_operating_mode_blank_env_falls_back_to_conf_file() {
+    use ferrum_edge::config::conf_file::ConfFile;
+
+    for blank in ["", "   "] {
+        with_env_vars(
+            &[
+                ("FERRUM_MODE", blank),
+                ("FERRUM_FILE_CONFIG_PATH", "/path/to/config.yaml"),
+            ],
+            || {
+                let conf = ConfFile::parse("FERRUM_MODE=file\n").unwrap();
+                let config = EnvConfig::from_env_with_conf(&conf).unwrap();
+                assert_eq!(config.mode, OperatingMode::File, "FERRUM_MODE={blank:?}");
+            },
+        );
+    }
+}
+
+/// With no mode anywhere else, a blank `FERRUM_MODE` reads as unset, not as a
+/// withheld or invalid value.
+#[test]
+fn test_operating_mode_blank_env_says_not_set() {
+    with_env_vars(&[("FERRUM_MODE", "")], || {
+        let error = OperatingMode::from_env().unwrap_err();
+        assert!(error.starts_with("FERRUM_MODE is not set"), "{error}");
+    });
+}
+
+/// A non-blank environment value still overrides the settings file.
+#[test]
+fn test_operating_mode_env_still_overrides_conf_file() {
+    use ferrum_edge::config::conf_file::ConfFile;
+
+    with_env_vars(
+        &[
+            ("FERRUM_MODE", "file"),
+            ("FERRUM_FILE_CONFIG_PATH", "/path/to/config.yaml"),
+        ],
+        || {
+            let conf = ConfFile::parse("FERRUM_MODE=database\n").unwrap();
+            let config = EnvConfig::from_env_with_conf(&conf).unwrap();
+            assert_eq!(config.mode, OperatingMode::File);
+        },
+    );
+}
+
+#[test]
+fn test_configured_mode_treats_blank_values_as_unset() {
+    use ferrum_edge::config::conf_file::configured_mode_from;
+
+    assert_eq!(
+        configured_mode_from(Some(""), Some("database")).as_deref(),
+        Some("database")
+    );
+    assert_eq!(
+        configured_mode_from(Some(" \t"), Some("cp")).as_deref(),
+        Some("cp")
+    );
+    assert_eq!(
+        configured_mode_from(Some("dp"), Some("cp")).as_deref(),
+        Some("dp")
+    );
+    assert_eq!(
+        configured_mode_from(None, Some("mesh")).as_deref(),
+        Some("mesh")
+    );
+    assert_eq!(configured_mode_from(Some(""), Some("  ")), None);
+    assert_eq!(configured_mode_from(None, None), None);
+}
+
 #[test]
 fn test_operating_mode_case_insensitive() {
     with_env_vars(&[("FERRUM_MODE", "DATABASE")], || {

@@ -466,7 +466,13 @@ pub fn infer_file_mode_from_conf(conf_mode: Option<&str>, conf_spec_path: Option
         // SAFETY: startup only, before logging workers or the serving runtime.
         unsafe { std::env::set_var("FERRUM_FILE_CONFIG_PATH", path) };
     }
-    if direct_env_var_is_set("FERRUM_MODE") || conf_mode.is_some_and(|mode| !mode.trim().is_empty())
+    // A blank `FERRUM_MODE`, exported or in the settings file, configures no
+    // mode, so the smart default still applies.
+    if crate::config::conf_file::configured_mode_from(
+        std::env::var("FERRUM_MODE").ok().as_deref(),
+        conf_mode,
+    )
+    .is_some()
     {
         return;
     }

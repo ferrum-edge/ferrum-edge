@@ -1020,6 +1020,56 @@ fn test_infer_file_mode_treats_blank_conf_mode_as_unset() {
     );
 }
 
+/// An exported but empty `FERRUM_MODE=` is not a configured mode either: the
+/// spec-path smart default still selects file mode. Before the fix the blank
+/// variable counted as set, inference was skipped, and startup failed with
+/// "FERRUM_MODE is not set".
+#[test]
+fn test_infer_file_mode_treats_blank_env_mode_as_unset() {
+    without_env_vars(
+        &["FERRUM_MODE", "FERRUM_CONF_PATH", "FERRUM_FILE_CONFIG_PATH"],
+        || {
+            for blank in ["", "  "] {
+                unsafe {
+                    std::env::set_var("FERRUM_MODE", blank);
+                    std::env::set_var("FERRUM_FILE_CONFIG_PATH", "/tmp/spec.yaml");
+                }
+
+                ferrum_edge::cli::infer_file_mode_from_conf(None, None);
+
+                assert_eq!(
+                    std::env::var("FERRUM_MODE").unwrap(),
+                    "file",
+                    "FERRUM_MODE={blank:?}"
+                );
+            }
+        },
+    );
+}
+
+/// A blank exported `FERRUM_MODE` does not hide the settings file's mode from
+/// the smart default either: the conf-file mode still wins.
+#[test]
+fn test_infer_file_mode_blank_env_mode_yields_to_conf_file_mode() {
+    without_env_vars(
+        &["FERRUM_MODE", "FERRUM_CONF_PATH", "FERRUM_FILE_CONFIG_PATH"],
+        || {
+            unsafe {
+                std::env::set_var("FERRUM_MODE", "");
+                std::env::set_var("FERRUM_FILE_CONFIG_PATH", "/tmp/spec.yaml");
+            }
+
+            ferrum_edge::cli::infer_file_mode_from_conf(Some("database"), None);
+
+            assert_eq!(
+                std::env::var("FERRUM_MODE").unwrap(),
+                "",
+                "the conf-file mode must not be overridden by the file-mode smart default"
+            );
+        },
+    );
+}
+
 /// A `FERRUM_FILE_CONFIG_PATH` set only in the settings file selects file mode
 /// too: the seam the tests drive is the implementation `infer_file_mode()` runs.
 #[test]
