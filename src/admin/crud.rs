@@ -895,11 +895,23 @@ impl std::fmt::Display for NamespaceConfigAdmissionLeaseBusy {
 impl std::error::Error for NamespaceConfigAdmissionLeaseBusy {}
 
 /// Whether a [`lock_namespace_config_admission`] failure was lease contention
-/// rather than a datastore failure.
+/// rather than a datastore failure. `anyhow` downcasting sees a context value
+/// at any depth, including under the outer
+/// `MtlsDnsAdmissionUnavailable` marker.
 pub(crate) fn is_namespace_config_admission_lease_busy(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.is::<NamespaceConfigAdmissionLeaseBusy>())
+    error.is::<NamespaceConfigAdmissionLeaseBusy>()
+}
+
+/// The error [`lock_namespace_config_admission`] returns when the lease stayed
+/// held by another writer for the whole acquisition window.
+pub(crate) fn namespace_config_admission_lease_busy_error(namespace: &str) -> anyhow::Error {
+    mark_mtls_dns_admission_unavailable(
+        anyhow::anyhow!(
+            "namespace config admission lease for '{namespace}' was still held after \
+             waiting a full lease duration"
+        )
+        .context(NamespaceConfigAdmissionLeaseBusy),
+    )
 }
 
 pub(crate) async fn lock_namespace_config_admission(
@@ -972,13 +984,7 @@ async fn lock_namespace_config_admission_with_local(
                 "Namespace config admission lease stayed held for a full lease duration; \
                  refusing the mutation as retryable congestion instead of waiting longer"
             );
-            return Err(mark_mtls_dns_admission_unavailable(
-                anyhow::anyhow!(
-                    "namespace config admission lease for '{namespace}' was still held after \
-                     waiting a full lease duration"
-                )
-                .context(NamespaceConfigAdmissionLeaseBusy),
-            ));
+            return Err(namespace_config_admission_lease_busy_error(namespace));
         }
         tokio::time::sleep(CONFIG_ADMISSION_LEASE_RETRY_INTERVAL).await;
     };

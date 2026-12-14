@@ -12198,19 +12198,23 @@ async fn handle_backup(
     // strip ownership tags and emit an intentional empty wipe section, so they
     // do not claim a consistent config↔document generation.
     //
-    // A lease that cannot be acquired because the datastore is unreachable (as
-    // opposed to held by another writer) falls through to the labelled cached
-    // export below, as every other admin read does during an outage (issue
-    // #7684). That export omits `api_specs` and clears ownership tags, so it
-    // claims no config↔document generation and needs no lease.
+    // A lease that cannot be acquired because the datastore failed (as opposed
+    // to held by another writer) falls through to the labelled cached export
+    // below when a cached config exists, as every other admin read does during
+    // an outage (issue #7684). That export omits `api_specs` and clears
+    // ownership tags, so it claims no config↔document generation and needs no
+    // lease. Contention, or a failure with nothing cached, still fails closed.
     let admission = if include_api_specs && let Some(ref db) = state.db {
         match crud::lock_namespace_config_admission(db.clone(), namespace).await {
             Ok(guard) => Some((db, guard)),
-            Err(error) if !crud::is_namespace_config_admission_lease_busy(&error) => {
+            Err(error)
+                if !crud::is_namespace_config_admission_lease_busy(&error)
+                    && state.cached_gateway_config().is_some() =>
+            {
                 warn_persistence_failure_redacted("backup_namespace_admission_acquire");
                 None
             }
-            Err(_contended) => {
+            Err(_contended_or_uncached) => {
                 warn_persistence_failure_redacted("backup_namespace_admission_acquire");
                 audit_backup_failure(
                     state,
