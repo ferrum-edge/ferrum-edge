@@ -90,18 +90,27 @@ After scanning, the result is cached for future O(1) lookups:
    first match in config order wins
 ```
 
-**Same `listen_path` across host tiers.** The host tiers decide between routes
-with **different** `listen_path` values, and between an exact host and a
-wildcard host on the **same** path (for example `api.example.com` and
-`*.example.com`, both at `/api`). A catch-all proxy (no `hosts`) cannot share a
-`listen_path` with any host-scoped proxy: validation refuses the pair with
-`Overlapping host+listen_path` (two catch-alls on one path are refused as
-`Duplicate listen_path`), because the shared path is ambiguous for
-configuration ownership. Two exact-host lists that share a host, or two
-wildcards that overlap, are refused the same way. To give one host its own
-handling of a shared path, scope the default route with a wildcard host (for
-example `*.example.com`) instead of leaving `hosts` empty, or use a different
-path.
+**Same `listen_path` across host tiers.** Overlap is checked only between
+proxies in the same namespace with the same `listen_port` scoping (a proxy with
+no `listen_port` and one scoped to port 8080 never conflict). Within that scope,
+the host tiers decide between routes with **different** `listen_path` values.
+On the **same** `listen_path`:
+
+- A catch-all proxy (no `hosts`) cannot share it with any host-scoped proxy:
+  validation refuses the pair with `Overlapping host+listen_path` (two
+  catch-alls are refused as `Duplicate listen_path`), because the shared path
+  is ambiguous for configuration ownership.
+- Two proxies whose host lists share a host, or whose wildcard hosts overlap,
+  are refused the same way.
+- An exact host and a wildcard host that covers it (`api.example.com` and
+  `*.example.com`) are accepted from a config file (file mode, `ferrum-edge
+  validate`), where the router tiers them. The Admin API in database mode is
+  stricter: it refuses that pair too (HTTP 409).
+
+To give one host its own handling of a shared path, use a different
+`listen_path` or `listen_port` for one of the two routes; in file mode you can
+instead scope the default route with a wildcard host (for example
+`*.example.com`) rather than leaving `hosts` empty.
 
 ### Example
 
