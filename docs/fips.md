@@ -125,6 +125,36 @@ Additional FIPS build prerequisites:
 cargo build --release --no-default-features --features fips --bin ferrum-edge
 ```
 
+**macOS (development only).** On Linux `x86_64`/`aarch64` the FIPS module is
+linked statically. On macOS `aws-lc-fips-sys` builds it as a shared library
+(`libaws_lc_fips_<version>_crypto.dylib`) and the binary references it as
+`@rpath/…`, but the build adds no `LC_RPATH`. The command above therefore
+succeeds, yet the resulting `ferrum-edge` aborts in `dyld` before `main`
+(`Library not loaded: @rpath/libaws_lc_fips_…_crypto.dylib … no LC_RPATH's
+found`), even for `--version`. `cargo run` hides this because it sets
+`DYLD_LIBRARY_PATH` to the build output. To run the binary directly, point
+`dyld` at the directory that holds the dylib:
+
+```bash
+D=$(dirname "$(find target/release/build -name 'libaws_lc_fips*_crypto.dylib' | head -1)")
+DYLD_LIBRARY_PATH="$PWD/$D" target/release/ferrum-edge --version
+```
+
+or link with an rpath and ship the dylib next to the binary. `RUSTFLAGS`
+replaces the per-target `rustflags` in `.cargo/config.toml`, so repeat the lld
+flag from there:
+
+```bash
+RUSTFLAGS="-C link-arg=-fuse-ld=lld -C link-arg=-Wl,-rpath,@executable_path" \
+  cargo build --release --no-default-features --features fips --bin ferrum-edge
+```
+
+With `DYLD_LIBRARY_PATH` the binary keeps depending on the dylib inside
+`target/`, so cleaning `target/` breaks it. Treat a macOS FIPS build as a local
+development build only: Ferrum's FIPS CI gate builds on Linux, and a FIPS
+deployment must run on a platform from the module certificate's tested list
+(see §"The module boundary").
+
 **Lockfile.** The committed `Cargo.lock` pins both profiles, including the
 FIPS-only module package. A lockfile entry does not compile or link that package
 into an ordinary artifact; feature selection still controls the build. FIPS
