@@ -1293,6 +1293,27 @@ pub(crate) async fn handle_h3_websocket(
                             .map(|refusal| refusal.status.as_u16()),
                     );
                 }
+                // Passive health and least-latency see every dispatched
+                // handshake attempt, retried or final, as on the H1/H2 path
+                // (#7823). The breaker is settled by the retry and terminal
+                // arms below, so it is skipped here. A dial refused before it
+                // began, or an egress-policy refusal, reached no backend.
+                if ws_attempt_dispatched && !ws_egress_denied {
+                    crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
+                        &state,
+                        &proxy,
+                        &epoch.load_balancer,
+                        upstream_balancer.as_ref(),
+                        current_target.as_deref(),
+                        current_cb_target_key.as_deref(),
+                        ws_failure_status.as_u16(),
+                        ws_is_pre_wire,
+                        ws_outcome_error_class,
+                        crate::proxy::BreakerSettlement::none(),
+                        true,
+                        backend_admission_start.elapsed(),
+                    );
+                }
                 let retry_delay = proxy.retry.as_ref().and_then(|retry_config| {
                     let route_retry_ceiling =
                         crate::proxy::route_retry_ceiling(&proxy).unwrap_or(0);
@@ -1614,6 +1635,23 @@ pub(crate) async fn handle_h3_websocket(
             crate::circuit_breaker::BreakerOutcome::Success,
         );
     }
+    // The successful handshake is also a passive-health success and a
+    // least-latency sample for the target that answered it (#7823); the
+    // breaker was settled just above.
+    crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
+        &state,
+        &proxy,
+        &epoch.load_balancer,
+        upstream_balancer.as_ref(),
+        current_target.as_deref(),
+        current_cb_target_key.as_deref(),
+        StatusCode::SWITCHING_PROTOCOLS.as_u16(),
+        false,
+        None,
+        crate::proxy::BreakerSettlement::none(),
+        true,
+        backend_admission_start.elapsed(),
+    );
 
     if ws_session_deadline.at <= tokio::time::Instant::now() {
         let (status, body, phase) = h3_websocket_deadline_rejection(ws_session_deadline.reason);

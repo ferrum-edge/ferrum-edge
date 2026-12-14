@@ -18221,6 +18221,28 @@ async fn handle_websocket_request_authenticated(
                             .map(|refusal| refusal.status.as_u16()),
                     );
                 }
+                // Passive health and least-latency see every dispatched
+                // handshake attempt, retried or final, as the HTTP and gRPC
+                // paths report theirs (#7823). The breaker is settled by the
+                // retry and terminal arms below, so it is skipped here. A dial
+                // refused before it began, or an egress-policy refusal, reached
+                // no backend and is not reported.
+                if ws_attempt_dispatched && !ws_egress_denied {
+                    backend_dispatch::record_backend_outcome_no_conn_end(
+                        &state,
+                        &proxy,
+                        &epoch.load_balancer,
+                        upstream_balancer.as_ref(),
+                        current_target.as_deref(),
+                        current_cb_target_key.as_deref(),
+                        ws_failure_status.as_u16(),
+                        ws_is_pre_wire,
+                        ws_outcome_error_class,
+                        BreakerSettlement::none(),
+                        true,
+                        backend_admission_start.elapsed(),
+                    );
+                }
 
                 // Retry only on PRE-WIRE failures (DNS / TCP refused / TLS
                 // handshake / port exhaustion). A backend that got the
@@ -18677,6 +18699,23 @@ async fn handle_websocket_request_authenticated(
     ) {
         cb.settle(cb_probe.take_slot(), BreakerOutcome::Success);
     }
+    // The successful handshake is also a passive-health success and a
+    // least-latency sample for the target that answered it (#7823); the
+    // breaker was settled just above.
+    backend_dispatch::record_backend_outcome_no_conn_end(
+        &state,
+        &proxy,
+        &epoch.load_balancer,
+        upstream_balancer.as_ref(),
+        current_target.as_deref(),
+        current_cb_target_key.as_deref(),
+        StatusCode::SWITCHING_PROTOCOLS.as_u16(),
+        false,
+        None,
+        BreakerSettlement::none(),
+        true,
+        backend_admission_start.elapsed(),
+    );
 
     if ws_session_deadline.at <= tokio::time::Instant::now() {
         let (status, body, phase) = match ws_session_deadline.reason {

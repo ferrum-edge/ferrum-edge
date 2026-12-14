@@ -237,3 +237,49 @@ fn h3_websocket_retry_maps_helper_none_to_current_target_fallthrough() {
         "h3_websocket: retry_path_mismatch must still gate sleep, CB admission, and continue"
     );
 }
+
+/// Issue #7823: both WebSocket handlers report every dispatched handshake
+/// attempt (failed, retried or final) and the successful handshake to passive
+/// health and least-latency, with the breaker skipped because each site
+/// settles it separately. The H1/H2 path is also covered end to end by the
+/// functional test `test_websocket_upgrade_failures_reach_passive_health`.
+#[test]
+fn websocket_handshake_outcomes_reach_passive_health() {
+    fn compact(source: &str) -> String {
+        source.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+    let failure_args = "&epoch.load_balancer,upstream_balancer.as_ref(),current_target.as_deref(),current_cb_target_key.as_deref(),ws_failure_status.as_u16(),ws_is_pre_wire,ws_outcome_error_class,";
+    let success_args = "&epoch.load_balancer,upstream_balancer.as_ref(),current_target.as_deref(),current_cb_target_key.as_deref(),StatusCode::SWITCHING_PROTOCOLS.as_u16(),false,None,";
+    for (label, source) in [
+        ("H1/H2", compact(include_str!("../../../src/proxy/mod.rs"))),
+        (
+            "H3",
+            compact(include_str!("../../../src/http3/websocket.rs")),
+        ),
+    ] {
+        let failure = source
+            .find(&format!(
+                "ifws_attempt_dispatched&&!ws_egress_denied{{{}",
+                if label == "H3" {
+                    "crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(&state,&proxy,"
+                } else {
+                    "backend_dispatch::record_backend_outcome_no_conn_end(&state,&proxy,"
+                }
+            ))
+            .unwrap_or_else(|| panic!("{label}: failed handshakes are reported"));
+        assert!(
+            source[failure..].contains(failure_args),
+            "{label}: the failure report carries the attempt's own outcome"
+        );
+        let success = source
+            .find(success_args)
+            .unwrap_or_else(|| panic!("{label}: the successful handshake is reported"));
+        let settled = source[..success]
+            .rfind("BreakerOutcome::Success")
+            .unwrap_or_else(|| panic!("{label}: the breaker success precedes the report"));
+        assert!(
+            success - settled < 600,
+            "{label}: reported beside the breaker success"
+        );
+    }
+}

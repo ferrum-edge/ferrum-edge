@@ -5306,3 +5306,87 @@ async fn test_websocket_backend_handshake_response_headers_host_and_refusal_h1_h
     gateway.shutdown();
     backend.abort();
 }
+
+/// Issue #7823: a WebSocket upgrade's backend outcome reaches passive health.
+/// A pool of [dead port, live echo backend] with no `retry` ejects the dead
+/// target after `unhealthy_threshold` failed upgrades, exactly as plain HTTP
+/// does, so later upgrades all succeed. Before the fix the WebSocket handlers
+/// settled only the circuit breaker and the dead target kept failing about
+/// half of all upgrades.
+#[ignore]
+#[tokio::test]
+async fn test_websocket_upgrade_failures_reach_passive_health() {
+    let dead_port_reservation = reserve_refused_tcp_port().expect("reserve refused dead port");
+    let dead_port = dead_port_reservation.port;
+    let backend_port = free_port().await;
+
+    let echo_handle = tokio::spawn(start_ws_echo_server(backend_port));
+    sleep(Duration::from_millis(300)).await;
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let config_path = temp_dir.path().join("config.yaml");
+    let config = format!(
+        r#"
+version: "1"
+proxies:
+  - id: "ws-passive-proxy"
+    listen_path: "/ws-echo"
+    backend_scheme: http
+    backend_host: "127.0.0.1"
+    backend_port: {backend_port}
+    strip_listen_path: true
+    upstream_id: "ws-passive-upstream"
+    backend_connect_timeout_ms: 500
+
+upstreams:
+  - id: "ws-passive-upstream"
+    name: "WS Passive Upstream"
+    algorithm: round_robin
+    targets:
+      - host: "127.0.0.1"
+        port: {dead_port}
+        weight: 1
+      - host: "127.0.0.1"
+        port: {backend_port}
+        weight: 1
+    health_checks:
+      passive:
+        unhealthy_threshold: 2
+        unhealthy_window_seconds: 60
+        healthy_after_seconds: 300
+
+consumers: []
+plugin_configs: []
+"#
+    );
+    std::fs::File::create(&config_path)
+        .expect("Failed to create config file")
+        .write_all(config.as_bytes())
+        .expect("Failed to write config");
+
+    build_gateway().expect("Failed to build gateway");
+    let (mut gateway, gateway_port) =
+        start_gateway_with_retry(config_path.to_str().unwrap(), None, None, None).await;
+
+    let url = format!("ws://127.0.0.1:{gateway_port}/ws-echo");
+    let mut failures = 0;
+    for _ in 0..16 {
+        match tokio_tungstenite::connect_async(&url).await {
+            Ok((mut ws, _)) => {
+                let _ = ws.close(None).await;
+            }
+            Err(_) => failures += 1,
+        }
+    }
+    // `unhealthy_threshold: 2`: the dead target takes exactly the two failed
+    // upgrades that eject it. One extra is tolerated for scheduling slack;
+    // before the fix about eight of the sixteen upgrades failed.
+    assert!(
+        (2..=3).contains(&failures),
+        "the dead target must be passively ejected after its failed upgrades; {failures} of 16 upgrades failed"
+    );
+
+    gateway.shutdown();
+    echo_handle.abort();
+    let _keep_dead_port = dead_port_reservation;
+}
