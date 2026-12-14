@@ -293,19 +293,25 @@ fn foreign_read_only_owner_tables_are_reclaimed_or_honoured() {
         let table = directory.path().join(format!("{name}.ports"));
         let owner = table.with_extension("owner");
         std::fs::write(&table, ports).unwrap();
-        std::fs::write(&owner, b"").unwrap();
+        // The live owner keeps a read-write descriptor opened before the
+        // chmod, as a real owner does: an exclusive lock needs one on NFS.
+        let owner_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&owner)
+            .unwrap();
         for path in [&table, &owner] {
             std::fs::set_permissions(path, Permissions::from_mode(0o444)).unwrap();
         }
-        owner
+        (owner, owner_handle)
     };
     let dead_name = uuid::Uuid::new_v4().to_string();
-    write_foreign(&dead_name, "[41000]");
-    let live_owner = write_foreign(&uuid::Uuid::new_v4().to_string(), "[41001]");
+    drop(write_foreign(&dead_name, "[41000]"));
+    let (_live_owner, live_lock) = write_foreign(&uuid::Uuid::new_v4().to_string(), "[41001]");
     // Not a registry table: never counted, never deleted.
     let unrelated = directory.path().join("service.ports");
     std::fs::write(&unrelated, "[41002]").unwrap();
-    let live_lock = File::open(&live_owner).unwrap();
     live_lock.try_lock().unwrap();
 
     let registry = PortRegistry::new(directory.path()).unwrap();
