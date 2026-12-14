@@ -21,9 +21,11 @@ replicaCount: 3
 dp:
   # Single CP (simple) or comma-separated list for multi-CP failover.
   # Form: http://<cp-release>-ferrum-gateway-grpc.<cp-namespace>.svc:50051
-  # (the CP's gRPC Service, `<chart-fullname>-grpc`). EDIT BOTH PARTS if the CP
-  # is not release `ferrum-cp` in namespace `ferrum`, or the DP never receives
-  # config and stays NotReady.
+  # (the CP's gRPC Service is `<cp-fullname>-grpc`; the fullname is just the
+  # release name when that already contains "ferrum-gateway", or the CP's
+  # fullnameOverride). EDIT BOTH PARTS if the CP is not release `ferrum-cp` in
+  # namespace `ferrum`, or the DP never receives config and stays NotReady.
+  # The CP release's install NOTES print the exact URL.
   cpGrpcUrls: "http://ferrum-cp-ferrum-gateway-grpc.ferrum.svc:50051"
   # failoverPrimaryRetrySeconds: "300"
   # Maximum applied-snapshot age while every CP is unreachable
