@@ -1477,6 +1477,18 @@ impl K8sAccumulator {
         )
     }
 
+    /// Why a session-pinned Service backendRef keeps its Service DNS target,
+    /// for the translation warning. `None` when the pinned expansion has
+    /// endpoints.
+    pub(crate) fn pinned_service_endpoint_fallback(
+        &self,
+        namespace: &str,
+        service: &str,
+        service_port: u16,
+    ) -> Option<core::ServiceEndpointFallback> {
+        core::service_endpoint_expansion(self, namespace, service, service_port, 1, true).err()
+    }
+
     pub(crate) fn service_dns_fallback_dial_port(
         &self,
         namespace: &str,

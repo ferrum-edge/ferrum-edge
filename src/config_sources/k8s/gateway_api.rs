@@ -8842,12 +8842,14 @@ fn route_backends(
         {
             // No eligible Pod endpoint to bind: the rule still serves through
             // the Service DNS name, but kube-proxy picks a Pod per connection,
-            // so the session cookie cannot pin one.
+            // so the session cookie cannot pin one. Name the cause.
+            let reason = acc
+                .pinned_service_endpoint_fallback(&backend_namespace, backend_name, backend_port)
+                .unwrap_or(super::core::ServiceEndpointFallback::NoReadyEndpoint)
+                .reason();
             acc.push_warning_once(format!(
                 "{} {:?}/{:?} sessionPersistence cannot pin a Pod of backendRef Service \
-                 {:?}/{:?}: no ready EndpointSlice endpoint attributed to a Pod of its \
-                 namespace is known, or the Service sets `internalTrafficPolicy: Local`, \
-                 so it is dialed through the Service DNS name",
+                 {:?}/{:?} ({reason}), so it is dialed through the Service DNS name",
                 object.kind,
                 object.metadata.namespace,
                 object.metadata.name,

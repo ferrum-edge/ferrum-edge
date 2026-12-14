@@ -511,6 +511,11 @@ const CLUSTER_IP_POD_IPS: [&str; 3] = ["10.1.0.20", "10.1.0.21", "10.1.0.22"];
 /// A selector-backed ClusterIP Service on port 80 -> targetPort 8080, its
 /// ready EndpointSlice, and the Pods the slice names.
 fn cluster_ip_service_objects() -> Vec<K8sObject> {
+    cluster_ip_service_objects_for(&CLUSTER_IP_POD_IPS)
+}
+
+/// [`cluster_ip_service_objects`] with one ready, attributed Pod per address.
+fn cluster_ip_service_objects_for<S: AsRef<str>>(pod_ips: &[S]) -> Vec<K8sObject> {
     let service = object(
         "Service",
         "v1",
@@ -528,9 +533,9 @@ fn cluster_ip_service_objects() -> Vec<K8sObject> {
         json!({
             "addressType": "IPv4",
             "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}],
-            "endpoints": CLUSTER_IP_POD_IPS
+            "endpoints": pod_ips
                 .iter()
-                .map(|ip| json!({"addresses": [ip], "conditions": {"ready": true}}))
+                .map(|ip| json!({"addresses": [ip.as_ref()], "conditions": {"ready": true}}))
                 .collect::<Vec<_>>()
         }),
     );
@@ -539,12 +544,12 @@ fn cluster_ip_service_objects() -> Vec<K8sObject> {
         .labels
         .insert("kubernetes.io/service-name".to_string(), "echo".to_string());
     let mut objects = vec![service, slice];
-    for (index, ip) in CLUSTER_IP_POD_IPS.iter().enumerate() {
+    for (index, ip) in pod_ips.iter().enumerate() {
         let mut pod = object("Pod", "v1", &format!("echo-{index}"), json!({}));
         pod.metadata
             .labels
             .insert("app".to_string(), "echo".to_string());
-        pod.status = json!({"phase": "Running", "podIP": ip});
+        pod.status = json!({"phase": "Running", "podIP": ip.as_ref()});
         objects.push(pod);
     }
     objects
@@ -695,11 +700,10 @@ fn session_persistence_without_pod_discovery_keeps_service_dns_and_warns() {
         vec![("echo.default.svc.cluster.local".to_string(), 80)],
     );
     assert!(
-        result
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("sessionPersistence cannot pin a Pod")),
-        "an unpinnable session must be reported: {:?}",
+        result.warnings.iter().any(|warning| warning
+            .contains("sessionPersistence cannot pin a Pod")
+            && warning.contains("pod discovery is disabled")),
+        "an unpinnable session must be reported with its cause: {:?}",
         result.warnings
     );
 }
@@ -880,6 +884,62 @@ fn pinned_cluster_ip_expansion_ignores_a_stale_udp_slice_port_of_the_same_name()
     assert_eq!(sorted_targets(&result.config.upstreams[0]), pod_targets());
 }
 
+/// `count` distinct Pod addresses.
+fn pod_ips(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|index| format!("10.2.{}.{}", index / 250, index % 250 + 1))
+        .collect()
+}
+
+#[test]
+fn pinned_cluster_ip_expansion_at_the_upstream_target_limit_binds_every_pod() {
+    let ips = pod_ips(ferrum_edge::config::types::MAX_TARGETS_PER_UPSTREAM);
+    let mut objects = cluster_ip_service_objects_for(&ips);
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    let upstream = &result.config.upstreams[0];
+    assert_eq!(
+        upstream.targets.len(),
+        ferrum_edge::config::types::MAX_TARGETS_PER_UPSTREAM
+    );
+    assert!(
+        upstream.validate_fields().is_ok(),
+        "an Upstream at the target limit must validate"
+    );
+}
+
+#[test]
+fn pinned_cluster_ip_expansion_over_the_upstream_target_limit_keeps_service_dns_and_warns() {
+    // 1001 ready Pods would become an Upstream every data plane refuses,
+    // freezing the whole snapshot; the rule keeps the Service DNS target.
+    let ips = pod_ips(ferrum_edge::config::types::MAX_TARGETS_PER_UPSTREAM + 1);
+    let mut objects = cluster_ip_service_objects_for(&ips);
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    let upstream = &result.config.upstreams[0];
+    assert_eq!(
+        sorted_targets(upstream),
+        vec![("echo.default.svc.cluster.local".to_string(), 80)],
+    );
+    assert!(upstream.validate_fields().is_ok());
+    assert!(
+        result.warnings.iter().any(|warning| {
+            warning.contains("sessionPersistence cannot pin a Pod")
+                && warning.contains("per-upstream target limit")
+        }),
+        "the warning must name the target limit: {:?}",
+        result.warnings
+    );
+}
+
 #[test]
 fn internal_traffic_policy_local_keeps_service_dns_target_and_warns() {
     // kube-proxy keeps a `Local` Service's traffic on the client's Node;
@@ -898,11 +958,10 @@ fn internal_traffic_policy_local_keeps_service_dns_target_and_warns() {
         vec![("echo.default.svc.cluster.local".to_string(), 80)],
     );
     assert!(
-        result
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("sessionPersistence cannot pin a Pod")),
-        "an unpinnable session must be reported: {:?}",
+        result.warnings.iter().any(|warning| warning
+            .contains("sessionPersistence cannot pin a Pod")
+            && warning.contains("internalTrafficPolicy: Local")),
+        "an unpinnable session must be reported with its cause: {:?}",
         result.warnings
     );
 }

@@ -1272,6 +1272,45 @@ fn secret_data_decodes_to_bytes<T>(
     predicate(&bytes)
 }
 
+/// Why a Service backendRef produced no EndpointSlice backends, so the caller
+/// dials the Service DNS name instead. Used for the session-persistence
+/// warning, which names the cause (issues #7835, #7846).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServiceEndpointFallback {
+    PodDiscoveryDisabled,
+    UnknownService,
+    NodeLocalTraffic,
+    NamespaceOutsidePodWatch,
+    UnattributedEndpoints,
+    NoTcpServicePort,
+    NoReadyEndpoint,
+    TooManyEndpoints,
+}
+
+impl ServiceEndpointFallback {
+    /// A fixed, value-free description of the cause.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::PodDiscoveryDisabled => "pod discovery is disabled",
+            Self::UnknownService => "the Service is not known",
+            Self::NodeLocalTraffic => "the Service sets `internalTrafficPolicy: Local`",
+            Self::NamespaceOutsidePodWatch => {
+                "the Service namespace is outside the Pod watch scope"
+            }
+            Self::UnattributedEndpoints => {
+                "an EndpointSlice endpoint of the Service is not attributed to a Pod of its \
+                 namespace"
+            }
+            Self::NoTcpServicePort => "the Service has no TCP port with the backendRef port",
+            Self::NoReadyEndpoint => "no ready EndpointSlice endpoint is known",
+            Self::TooManyEndpoints => {
+                "the Service has more ready endpoints than the per-upstream target limit \
+                 (`MAX_TARGETS_PER_UPSTREAM`, 1000)"
+            }
+        }
+    }
+}
+
 /// Ready EndpointSlice backends for a Gateway API Service backendRef.
 ///
 /// Selector-less and headless Services always expand. A selector-backed
@@ -1291,27 +1330,57 @@ pub(super) fn endpoint_route_backends_for_service(
     weight: u32,
     pin_cluster_ip_endpoints: bool,
 ) -> Vec<RouteBackend> {
+    service_endpoint_expansion(
+        acc,
+        namespace,
+        service_name,
+        service_port,
+        weight,
+        pin_cluster_ip_endpoints,
+    )
+    .unwrap_or_default()
+}
+
+/// [`endpoint_route_backends_for_service`] with the reason an empty
+/// expansion fell back to the Service DNS name.
+pub(super) fn service_endpoint_expansion(
+    acc: &K8sAccumulator,
+    namespace: &str,
+    service_name: &str,
+    service_port: u16,
+    weight: u32,
+    pin_cluster_ip_endpoints: bool,
+) -> Result<Vec<RouteBackend>, ServiceEndpointFallback> {
     if !acc.options.pod_discovery_enabled {
-        return Vec::new();
+        return Err(ServiceEndpointFallback::PodDiscoveryDisabled);
     }
     let Some(service_key) = K8sServiceKey::new(namespace.to_string(), service_name.to_string())
     else {
-        return Vec::new();
+        return Err(ServiceEndpointFallback::UnknownService);
     };
     let Some(service) = acc.core.services.get(&service_key) else {
-        return Vec::new();
+        return Err(ServiceEndpointFallback::UnknownService);
     };
     let pinned_cluster_ip = service.has_selector && !service.cluster_ips.is_empty();
-    if pinned_cluster_ip
-        && !(pin_cluster_ip_endpoints
-            // Dialing Pods directly would bypass the node-local restriction.
-            && !service.node_local_internal_traffic
-            && acc.options.includes_pod_namespace(namespace)
-            && acc
-                .endpoint_slice_guard()
-                .admits_every_route(namespace, service_name))
-    {
-        return Vec::new();
+    if pinned_cluster_ip {
+        if !pin_cluster_ip_endpoints {
+            // Not a session rule: kube-proxy picks the Pod. No warning names
+            // this case, so the cause is immaterial.
+            return Err(ServiceEndpointFallback::NoReadyEndpoint);
+        }
+        // Dialing Pods directly would bypass the node-local restriction.
+        if service.node_local_internal_traffic {
+            return Err(ServiceEndpointFallback::NodeLocalTraffic);
+        }
+        if !acc.options.includes_pod_namespace(namespace) {
+            return Err(ServiceEndpointFallback::NamespaceOutsidePodWatch);
+        }
+        if !acc
+            .endpoint_slice_guard()
+            .admits_every_route(namespace, service_name)
+        {
+            return Err(ServiceEndpointFallback::UnattributedEndpoints);
+        }
     }
 
     // An HTTP-family backendRef is TCP: prefer the TCP Service port of that
@@ -1327,7 +1396,7 @@ pub(super) fn endpoint_route_backends_for_service(
         // of the same name, so the pinned expansion takes exactly that and
         // none of the manual-slice fallbacks below.
         let Some(spec) = tcp_port_spec else {
-            return Vec::new();
+            return Err(ServiceEndpointFallback::NoTcpServicePort);
         };
         Some(spec)
     } else {
@@ -1357,6 +1426,16 @@ pub(super) fn endpoint_route_backends_for_service(
                     continue;
                 }
                 if seen.insert((address.clone(), target_port)) {
+                    // A single-backend session rule becomes one Upstream
+                    // holding exactly these targets, and every data plane
+                    // refuses a snapshot whose Upstream exceeds the target
+                    // limit. Keep the Service DNS target instead of breaking
+                    // the whole namespace's configuration.
+                    if pinned_cluster_ip
+                        && backends.len() >= crate::config::types::MAX_TARGETS_PER_UPSTREAM
+                    {
+                        return Err(ServiceEndpointFallback::TooManyEndpoints);
+                    }
                     backends.push(RouteBackend {
                         host: address.clone(),
                         port: target_port,
@@ -1369,7 +1448,10 @@ pub(super) fn endpoint_route_backends_for_service(
             }
         }
     }
-    backends
+    if backends.is_empty() {
+        return Err(ServiceEndpointFallback::NoReadyEndpoint);
+    }
+    Ok(backends)
 }
 
 /// Attribute every Service's EndpointSlice endpoints to observed Pods for the
