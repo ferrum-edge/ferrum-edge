@@ -18175,7 +18175,8 @@ async fn handle_websocket_request_authenticated(
                 if ws_attempt_dispatched {
                     ctx.record_backend_attempt(
                         ws_outcome_error_class,
-                        !ws_is_pre_wire,
+                        // An egress-policy refusal never dialed (issue #7645).
+                        retry::transport_failure_reached_wire(ws_error_class),
                         ws_backend_refusal
                             .as_ref()
                             .map(|refusal| refusal.status.as_u16()),
