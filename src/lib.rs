@@ -519,7 +519,7 @@ pub mod _test_support {
     }
 
     /// The plugin material registry as `(plugin, field path, class)`, where
-    /// class is `tls`, `gateway_only` or `open_map`.
+    /// class is `tls`, `gateway_only`, `namespaced_key_prefix` or `open_map`.
     pub fn scoped_plugin_registry_for_test() -> Vec<(&'static str, &'static str, &'static str)> {
         use crate::admin::crud::scoped_references::{PLUGIN_SCOPED_FIELDS, ScopedReferenceClass};
         let mut rows = Vec::new();
@@ -528,6 +528,7 @@ pub mod _test_support {
                 let class = match field.class {
                     ScopedReferenceClass::TlsMaterial(_) => "tls",
                     ScopedReferenceClass::GatewayOnly => "gateway_only",
+                    ScopedReferenceClass::NamespacedKeyPrefix => "namespaced_key_prefix",
                 };
                 rows.push((entry.plugin, field.path, class));
             }
@@ -573,6 +574,7 @@ pub mod _test_support {
                 let class = match class {
                     ScopedReferenceClass::TlsMaterial(_) => "tls",
                     ScopedReferenceClass::GatewayOnly => "gateway_only",
+                    ScopedReferenceClass::NamespacedKeyPrefix => "namespaced_key_prefix",
                 };
                 (path, value.to_string(), class)
             })

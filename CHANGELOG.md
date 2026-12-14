@@ -192,6 +192,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spuriously. One context per module path is now shared for the life of the
   process.
 
+### Security
+
+- **Namespace-bounded operators can no longer point a Redis-backed plugin at
+  another namespace's keys.** An `operator` token with an `ns` claim (or any
+  operator under `FERRUM_ADMIN_REQUIRE_NAMESPACE_CLAIM=true`) may now only
+  introduce an explicit `redis_key_prefix` that is the addressed namespace or
+  starts with `<addressed namespace>:`, on every Redis-backed plugin
+  (`rate_limiting`, `graphql`, `grpc_method_router`, `ai_rate_limiter`,
+  `ws_rate_limiting`, `udp_rate_limiting`, `request_deduplication`,
+  `ai_semantic_cache`, and the `jwks_auth` / `hmac_auth` / `soap_ws_security`
+  replay stores). Previously such an operator could drain another tenant's
+  shared rate-limit budget, or read and poison its semantic cache, on a shared
+  Redis. Stored values stay admitted on unchanged updates, and `admin` tokens
+  are unaffected.
+  A prefix stored before this release that points outside its namespace is
+  not removed or reported: review the stored `redis_key_prefix` values of
+  namespace-scoped plugin configs after upgrading.
+
 ## [1.1.1] - 2026-12-12
 
 1.1.1 is a patch release of Ferrum Edge on the 1.1 line. It updates
