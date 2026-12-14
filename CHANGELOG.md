@@ -35,6 +35,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **Documented that a client `grpc-timeout` replaces `backend_read_timeout_ms`
+  on fully streamed native gRPC (#7810).** On that path the client deadline
+  bounds the header wait and the response body, with no per-frame idle bound,
+  so a very long client deadline keeps a stalled backend stream open.
+  `docs/configuration.md` and the `grpc_deadline` section of `docs/plugins.md`
+  now say so and name `max_deadline_ms` as the operator ceiling. Behaviour is
+  unchanged.
+
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
   `soap_ws_security` and the rate-limit plugins share one Redis config parser,
