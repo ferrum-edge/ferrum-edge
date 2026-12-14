@@ -849,7 +849,7 @@ where
 
 /// [`serialize_schema_metadata`] for a transaction summary that may be a
 /// `request_mirror` shadow summary (`mirror_summary`).
-fn serialize_summary_schema_metadata<MS: std::hash::BuildHasher, S>(
+pub(crate) fn serialize_summary_schema_metadata<MS: std::hash::BuildHasher, S>(
     metadata: &std::collections::HashMap<String, String, MS>,
     mirror_summary: bool,
     policy: &MetadataPolicy,
