@@ -6,8 +6,9 @@
 //! of those sets (`labels_ambiguous`). The exact label match rejected every
 //! workload, so no sidecar of the Service, old or new, built an inbound route,
 //! and every request answered 404. Ambiguous labels now identify the local
-//! Service when every candidate backs that one Service and declares the same
-//! container ports; anything else still materializes nothing.
+//! Service when every candidate backs that one Service, resolves each Service
+//! port to the same container port, and selects the same Sidecar; anything
+//! else still materializes nothing.
 
 use std::collections::HashMap;
 
@@ -182,6 +183,17 @@ fn a_version_canary_keeps_the_inbound_route_on_every_pod() {
         "the inferred labels are the intersection"
     );
     assert!(!slice.labels.contains_key("version"));
+    // The control plane publishes the authoritative local view even without a
+    // Sidecar resource, so a data plane never resolves the ambiguous identity
+    // over its own narrowed workload view.
+    assert_eq!(
+        slice
+            .local_inbound_workloads
+            .as_ref()
+            .map(|workloads| workloads.len()),
+        Some(3),
+        "every candidate is part of the authoritative local view"
+    );
 
     // Before the fix this was empty: every request to `web` answered 404.
     assert_eq!(
@@ -235,7 +247,81 @@ fn ambiguous_candidates_with_different_container_ports_materialize_nothing() {
     // tell which candidate it is, so it does not guess a local app port.
     let mut pods = stable_pods();
     pods.push(pod("web", "v2", "uid-web-v2", "10.244.0.13", 9090));
+    let slice = MeshSlice::from_gateway_config(
+        &config(pods.clone(), vec![service("web")], false),
+        runtime(false).mesh_slice_request(),
+    );
+    assert_eq!(
+        slice.local_inbound_workloads.as_ref().map(Vec::len),
+        Some(0)
+    );
     assert!(inbound_routes(pods, vec![service("web")], false).is_empty());
+}
+
+#[test]
+fn an_extra_unrelated_container_port_on_the_canary_keeps_the_route() {
+    // The canary also declares a metrics port. Every candidate still resolves
+    // the Service's `http` targetPort to the same container port, so the
+    // choice of candidate does not matter.
+    let mut pods = stable_pods();
+    let mut canary = pod("web", "v2", "uid-web-v2", "10.244.0.13", APP_PORT);
+    canary.ports.push(WorkloadPort {
+        port: 9091,
+        protocol: AppProtocol::Http,
+        name: Some("metrics".to_string()),
+    });
+    pods.push(canary);
+    assert_eq!(
+        inbound_routes(pods, vec![service("web")], false),
+        web_route()
+    );
+}
+
+#[test]
+fn a_canary_with_its_own_sidecar_ingress_is_not_routed_from_the_intersection() {
+    // A workload-selected Sidecar declares `ingress: []` for the canary only:
+    // the canary must serve no inbound port. The intersection `{app: web}`
+    // does not select that Sidecar, so routes resolved from it could expose
+    // the canary. Candidates that select different Sidecars stay unresolved.
+    let mut pods = stable_pods();
+    pods.push(pod("web", "v2", "uid-web-v2", "10.244.0.13", APP_PORT));
+    let canary_sidecar = MeshSidecar {
+        name: "canary".to_string(),
+        namespace: NAMESPACE.to_string(),
+        workload_selector: Some(WorkloadSelector {
+            labels: HashMap::from([("version".to_string(), "v2".to_string())]),
+            namespace: Some(NAMESPACE.to_string()),
+        }),
+        egress_inherits_defaults: true,
+        egress: Vec::new(),
+        ingress_declared: true,
+        ingress: Vec::new(),
+        outbound_traffic_policy: None,
+    };
+    let config = GatewayConfig {
+        mesh: Some(Box::new(MeshConfig {
+            workloads: pods,
+            services: vec![service("web")],
+            sidecars: vec![namespace_sidecar(), canary_sidecar],
+            ..MeshConfig::default()
+        })),
+        ..GatewayConfig::default()
+    };
+    let slice = MeshSlice::from_gateway_config(&config, runtime(true).mesh_slice_request());
+    assert!(slice.labels_ambiguous);
+    assert_eq!(
+        slice.local_inbound_workloads.as_ref().map(Vec::len),
+        Some(0),
+        "the authoritative local view is empty: materialize nothing"
+    );
+    let prepared = prepare_gateway_config_via_mesh_slice(config, &runtime(true)).expect("prepare");
+    assert!(
+        !prepared
+            .proxies
+            .iter()
+            .any(|proxy| proxy.id.starts_with("__mesh-inbound-")),
+        "no inbound route may be built from the intersection"
+    );
 }
 
 #[test]

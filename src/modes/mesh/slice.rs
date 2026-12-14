@@ -1977,6 +1977,27 @@ impl MeshSlice {
         ): (Vec<ResolvedIngressListener>, bool, usize) =
             resolve_selected_sidecar_ingress(selected_sidecar);
 
+        // Issue #7861: under `labels_ambiguous` the Sidecar above was selected
+        // for the label INTERSECTION. Inbound routes resolved from that
+        // intersection are only sound when every candidate's own labels select
+        // the same Sidecar, whose `ingress[]` decides what inbound serves.
+        let ambiguous_inbound_sidecar_selection_diverges = labels_ambiguous
+            && sidecar_enforced
+            && !sidecar_dry_run
+            && policy_candidate_labels.iter().any(|candidate_labels| {
+                let candidate = select_applicable_sidecar(
+                    &mesh.sidecars,
+                    effective_namespace,
+                    *candidate_labels,
+                    mesh.istio_root_namespace.as_str(),
+                );
+                match (candidate, selected_sidecar) {
+                    (Some(candidate), Some(selected)) => !std::ptr::eq(candidate, selected),
+                    (None, None) => false,
+                    _ => true,
+                }
+            });
+
         // Workload-scoped `Sidecar.outboundTrafficPolicy` (issue #3262). Gated
         // exactly like ingress materialization — NOT like egress narrowing, which
         // also runs under dry-run: dry-run is defined as "report the scope that
@@ -2629,6 +2650,21 @@ impl MeshSlice {
                 .filter(|s| local_keys.contains(&(s.name.as_str(), s.namespace.as_str())))
                 .cloned()
                 .collect::<Vec<_>>();
+            // Issue #7861: an ambiguous identity is only served when the route
+            // is the same whichever candidate this pod is.
+            if labels_ambiguous
+                && !ambiguous_candidates_resolve_identically(&local_workloads, &services)
+            {
+                warn!(
+                    local_spiffe = %sanitize_startup_cause(format!("{:?}", spiffe.to_string()), &[]),
+                    candidates = local_workloads.len(),
+                    "Ambiguous local workload: workloads sharing this service-account SPIFFE have \
+                     divergent labels and resolve a Service port to different container ports, \
+                     so the local app port cannot be chosen; skipping inbound materialization. \
+                     Set FERRUM_MESH_WORKLOAD_LABELS to the pod's complete label set."
+                );
+                return (Vec::new(), Vec::new());
+            }
             (local_workloads, services)
         };
 
@@ -2636,14 +2672,27 @@ impl MeshSlice {
         // active; otherwise the full `services`/`workloads` are intact and the
         // materializer falls back to them.
         // `local_inbound_workloads` is `Some` exactly when narrowing was active
-        // and we resolved (or ambiguously failed to resolve) the local identity;
+        // or the labels are ambiguous (issue #7861), and we resolved (or
+        // ambiguously failed to resolve) the local identity;
         // it then gates the materializer, which must NOT fall back to the
         // narrowed `workloads`. `None` means no narrowing — full sets are intact.
         let (mut local_inbound_workloads, mut local_inbound_services): (
             Option<Vec<Workload>>,
             Vec<MeshService>,
         ) = match request.workload_spiffe_id.as_deref() {
-            Some(spiffe) if applicable_sidecar.is_some() => {
+            // Issue #7861: a candidate the intersection does not select a
+            // Sidecar for could be governed by a different Sidecar `ingress[]`
+            // (for example `ingress: []` on the canary alone). The ambiguity
+            // cannot be resolved safely, so publish the authoritative empty
+            // view: no inbound route.
+            Some(_) if ambiguous_inbound_sidecar_selection_diverges => {
+                (Some(Vec::new()), Vec::new())
+            }
+            // Under `labels_ambiguous` the view is published as AUTHORITATIVE
+            // even without a Sidecar, so the data plane never resolves the
+            // ambiguous identity itself over its narrowed workload view (a
+            // dropped attachment could hide a second Service from the guard).
+            Some(spiffe) if applicable_sidecar.is_some() || labels_ambiguous => {
                 let (local_workloads, services) = resolve_local_inbound(spiffe);
                 (Some(local_workloads), services)
             }
@@ -2661,6 +2710,7 @@ impl MeshSlice {
         // (re-resolving would be redundant) or there is no ingress to anchor.
         if (sidecar_ingress_declared || !local_ingress_listeners.is_empty())
             && local_inbound_services.is_empty()
+            && !ambiguous_inbound_sidecar_selection_diverges
             && let Some(spiffe) = request.workload_spiffe_id.as_deref()
         {
             let (local_workloads, services) = resolve_local_inbound(spiffe);
@@ -8972,11 +9022,12 @@ pub(crate) fn local_workload_label_gaps(
 /// label set, so the exact match above would reject every candidate and leave
 /// the local Service with no inbound route (issue #7861). Under ambiguity a
 /// same-identity workload is a candidate when it carries every inferred label
-/// (`workload_is_local_candidate`), and the result is kept only when it cannot
-/// be wrong for whichever candidate this pod is: the candidates back one
-/// Service (the guard below) and declare the same container ports (so every
-/// Service port resolves to the same local app port). Otherwise nothing is
-/// returned, as before.
+/// (`workload_is_local_candidate`); the candidates must still back one Service
+/// (the guard below). The slice builder adds the checks that need the Service
+/// and Sidecar inventory (`ambiguous_candidates_resolve_identically`, and the
+/// same Sidecar for every candidate) and then publishes the result as the
+/// authoritative `local_inbound_workloads`, so a data plane never resolves an
+/// ambiguous identity over a narrowed workload view.
 pub(crate) fn resolve_local_workloads<'a>(
     workloads: &'a [Workload],
     local_spiffe: &str,
@@ -9024,17 +9075,6 @@ pub(crate) fn resolve_local_workloads<'a>(
         );
         return Vec::new();
     }
-    if labels_ambiguous && !candidates_share_container_ports(&matched) {
-        warn!(
-            local_spiffe = %sanitize_startup_cause(format!("{:?}", local_spiffe.to_string()), &[]),
-            candidates = matched.len(),
-            "Ambiguous local workload: workloads sharing this service-account SPIFFE have \
-             divergent labels and declare different container ports, so the local app port \
-             cannot be chosen; skipping inbound materialization. Set \
-             FERRUM_MESH_WORKLOAD_LABELS to the pod's complete label set."
-        );
-        return Vec::new();
-    }
     matched
 }
 
@@ -9056,16 +9096,47 @@ fn workload_is_local_candidate(
             .all(|(key, value)| workload.selector.labels.get(key) == Some(value))
 }
 
-/// True when every candidate declares the same container ports, so a Service
-/// port resolves to the same local app port whichever candidate this pod is.
-fn candidates_share_container_ports(matched: &[&Workload]) -> bool {
-    let mut port_sets = matched
-        .iter()
-        .map(|workload| workload.ports.iter().collect::<HashSet<_>>());
-    let Some(first) = port_sets.next() else {
-        return true;
-    };
-    port_sets.all(|ports| ports == first)
+/// Whether every ambiguous candidate resolves each port of each Service it
+/// backs to the same local app port (issue #7861).
+///
+/// Under `labels_ambiguous` the sidecar cannot tell which candidate it is, so
+/// an inbound route is only correct when the choice does not matter. Compared
+/// per Service, on the RESOLVED backend port (`ServicePort::backend_port_for`,
+/// the materializer's own rule), so an unrelated extra container port does not
+/// count and duplicate container-port names resolved in a different order do.
+/// The Service filter is the inbound materializer's.
+fn ambiguous_candidates_resolve_identically(
+    candidates: &[Workload],
+    services: &[MeshService],
+) -> bool {
+    let mut per_service: HashMap<(&str, &str), Vec<Option<u16>>> = HashMap::new();
+    for workload in candidates {
+        for service in services.iter().filter(|service| {
+            service.name == workload.service_name
+                && service.namespace == workload.attached_service_namespace()
+                && service
+                    .workloads
+                    .iter()
+                    .any(|reference| reference.spiffe_id == workload.spiffe_id)
+        }) {
+            let resolved: Vec<Option<u16>> = service
+                .ports
+                .iter()
+                .map(|service_port| service_port.backend_port_for(&workload.ports))
+                .collect();
+            match per_service.entry((service.namespace.as_str(), service.name.as_str())) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(resolved);
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    if *entry.get() != resolved {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 /// True when every matched workload is the same local pod.
