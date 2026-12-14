@@ -380,8 +380,8 @@ impl TcpWriter {
     /// restarted (FIN / RST, or TLS `close_notify`) is invisible until a write
     /// fails — and the first write into a peer-closed socket still succeeds
     /// locally, so that whole batch would be counted as delivered and lost.
-    /// This polls one read without awaiting: `Pending` means the peer is still
-    /// open; EOF or any error means it closed. TLS is read through rustls, so
+    /// This polls one read without awaiting and outside Tokio's cooperative
+    /// budget: `Pending` means the peer is still open; EOF or any error means it closed. TLS is read through rustls, so
     /// post-handshake records (TLS 1.3 `NewSessionTicket`) are consumed
     /// internally and never count as a closed peer. Unsolicited application
     /// bytes are drained (bounded) and ignored; a peer that keeps streaming is
@@ -390,9 +390,17 @@ impl TcpWriter {
         const MAX_DRAIN_READS: usize = 64;
         let mut buf = [0u8; 1024];
         for _ in 0..MAX_DRAIN_READS {
+            // `unconstrained`: by the time a full batch is flushed, receiving
+            // its records has usually spent this task's cooperative budget, and
+            // a budget-limited read would report `Pending` for a socket whose
+            // FIN has already arrived.
             let polled = match self {
-                TcpWriter::Plain(stream) => stream.read(&mut buf).now_or_never(),
-                TcpWriter::Tls(stream) => stream.read(&mut buf).now_or_never(),
+                TcpWriter::Plain(stream) => {
+                    tokio::task::unconstrained(stream.read(&mut buf)).now_or_never()
+                }
+                TcpWriter::Tls(stream) => {
+                    tokio::task::unconstrained(stream.read(&mut buf)).now_or_never()
+                }
             };
             match polled {
                 None => return false,

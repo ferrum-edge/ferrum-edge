@@ -1035,6 +1035,67 @@ async fn test_tcp_logging_reconnects_when_collector_closed_cached_connection() {
     assert_eq!(record_path(&line), "/after-restart");
 }
 
+/// A full batch is collected by one worker poll: each queued record consumes
+/// Tokio's cooperative budget (128 units), so by the time a 128-record batch is
+/// flushed the budget is spent. The liveness probe must still observe the
+/// collector's FIN rather than read the exhausted budget as `Pending`.
+#[tokio::test]
+async fn test_tcp_logging_reconnects_after_close_with_a_budget_exhausting_batch() {
+    use tokio::io::AsyncBufReadExt;
+    const BATCH: usize = 128;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind collector");
+    let addr = listener.local_addr().expect("collector addr");
+    let plugin = TcpLogging::new(
+        &json!({
+            "host": "127.0.0.1",
+            "port": addr.port(),
+            "batch_size": BATCH,
+            "flush_interval_ms": 60_000,
+            "max_retries": 0
+        }),
+        default_client(),
+    )
+    .unwrap();
+    plugin.start_background_tasks().expect("live start");
+    plugin.commit_background_tasks();
+
+    for index in 0..BATCH {
+        plugin
+            .log(&summary_with_path(&format!("/before/{index}")))
+            .await;
+    }
+    let (first, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+        .await
+        .expect("first connection")
+        .expect("accept first connection");
+    let mut first_lines = tokio::io::BufReader::new(first).lines();
+    for index in 0..BATCH {
+        let line = next_line(&mut first_lines, "first batch").await;
+        assert_eq!(record_path(&line), format!("/before/{index}"));
+    }
+
+    drop(first_lines);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    for index in 0..BATCH {
+        plugin
+            .log(&summary_with_path(&format!("/after/{index}")))
+            .await;
+    }
+    let (second, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+        .await
+        .expect("a full batch after a collector restart must reconnect")
+        .expect("accept second connection");
+    let mut second_lines = tokio::io::BufReader::new(second).lines();
+    for index in 0..BATCH {
+        let line = next_line(&mut second_lines, "batch after restart").await;
+        assert_eq!(record_path(&line), format!("/after/{index}"));
+    }
+}
+
 /// Over TLS the probe reads through rustls: TLS 1.3 session tickets the
 /// collector sends after the handshake must not force a reconnect per batch,
 /// while a `close_notify` from a restarting collector must.
