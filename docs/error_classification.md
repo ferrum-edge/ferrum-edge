@@ -691,7 +691,9 @@ The detail also carries, when present (issue #5846):
   `source` (`plugin`, `gateway`, or `routing`), the rejection `phase`
   (`authenticate`, `authorize`, `before_proxy`, `allowed_methods`,
   `backend_admission`, `route_not_found`, ...), and the rejecting `plugin` name
-  when the phase knows it. The phase is always one of the gateway's compiled-in labels (any other is
+  when the phase knows it. A missing-credential `401` (no mechanism found a
+  credential) names the plugin only when exactly one authentication plugin
+  applied to the request; with several, `plugin` is absent. The phase is always one of the gateway's compiled-in labels (any other is
   reported as `other`); the plugin is a built-in plugin name or a custom plugin
   type name of at most 64 label characters (anything else is dropped). Never
   plugin configuration, credentials, or the rejection body. In `errors` mode a
