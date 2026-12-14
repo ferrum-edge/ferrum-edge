@@ -272,6 +272,8 @@ mod udp_reply_stop_tests;
 mod udp_setup_failure_tests;
 mod unix_backend_pool_tests;
 mod unix_backend_tests;
+#[cfg(unix)]
+mod unix_fixture;
 mod unix_pool_publication_tests;
 mod untrusted_xff_outbound_tests;
 mod upstream_tag_reload_tests;
