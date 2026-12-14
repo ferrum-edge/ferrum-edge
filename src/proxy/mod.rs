@@ -8814,6 +8814,15 @@ fn empty_mesh_inbound_tls_policy_slot() -> SharedMeshInboundTlsPolicy {
     Arc::new(ArcSwap::new(Arc::new(MeshInboundTlsPolicy::default())))
 }
 
+/// `ferrum-edge validate`'s gateway SVID check (issue #7766): load the
+/// configured `FERRUM_GATEWAY_SVID_*` file bundle exactly as `ProxyState`
+/// construction does, so a bundle `run` would refuse (expired or CA leaf, key
+/// that does not match the leaf, incomplete tuple) fails validation too. The
+/// loaded bundle is discarded. Returns whether a bundle was configured.
+pub fn validate_gateway_svid_bundle(env_config: &EnvConfig) -> Result<bool, anyhow::Error> {
+    Ok(load_gateway_svid_bundle(env_config)?.load().is_some())
+}
+
 fn load_gateway_svid_bundle(env_config: &EnvConfig) -> Result<SharedSvidBundle, anyhow::Error> {
     let configured = (
         env_config.gateway_svid_cert_path.as_deref(),

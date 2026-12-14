@@ -1163,6 +1163,23 @@ pub fn execute_validate(args: &ValidateArgs) -> Result<(), String> {
         println!("Startup security (env TLS/CIDRs/metrics): OK");
     }
 
+    // The gateway SVID file bundle every proxy-serving mode loads, and refuses
+    // to start on, while building `ProxyState` (issue #7766).
+    if matches!(
+        env_config.mode,
+        OperatingMode::File
+            | OperatingMode::Database
+            | OperatingMode::DataPlane
+            | OperatingMode::Mesh
+    ) && crate::proxy::validate_gateway_svid_bundle(&env_config).map_err(|e| {
+        format!(
+            "Gateway SVID validation failed: {}",
+            render_startup_error(e, &[])
+        )
+    })? {
+        println!("Gateway SVID bundle: OK");
+    }
+
     // Mesh runtime admission (stock xDS transport posture, protocol/CP
     // requirements) lives in `MeshRuntimeConfig::from_env_config` and is what
     // `run` fail-closes on before dialing. Validate must exercise the same
@@ -1173,6 +1190,21 @@ pub fn execute_validate(args: &ValidateArgs) -> Result<(), String> {
                 format!(
                     "Mesh runtime validation failed: {}",
                     render_startup_error(anyhow::anyhow!(e), &[])
+                )
+            })?;
+        // The UDP capture settings `run` parses, and refuses to start on,
+        // before binding anything (issue #7766).
+        crate::capture::udp_capture_settings_from_env()
+            .and_then(|settings| {
+                crate::modes::mesh::validate_udp_host_netns_placement(runtime.topology, &settings)
+            })
+            .map_err(|e| {
+                format!(
+                    "Mesh runtime validation failed: {}",
+                    render_startup_error(
+                        anyhow::anyhow!("Invalid mesh UDP capture settings: {e}"),
+                        &[]
+                    )
                 )
             })?;
         if runtime.config_protocol.requires_local_policy_document() {
@@ -1196,6 +1228,17 @@ pub fn execute_validate(args: &ValidateArgs) -> Result<(), String> {
                                 render_startup_error(e, &[])
                             )
                         })?;
+                    // The runtime preparation `run` applies to the initial
+                    // file slice before installing it (issue #7766).
+                    crate::modes::mesh::validate::prepare_localized_slice_for_validate(
+                        &slice, &runtime,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "Mesh spec validation failed: runtime preparation: {}",
+                            render_startup_error(e, &[])
+                        )
+                    })?;
                     let surviving =
                         crate::modes::mesh::validate::MeshValidateInventory::from_slice(&slice);
                     let had_namespaced = document.document_resource_count > 0;

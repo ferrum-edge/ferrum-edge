@@ -24,6 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **`ferrum-edge validate` now refuses the mesh configurations `run` refuses
+  before serving (#7766).** `validate` printed `Validation passed.` for a
+  gateway SVID file bundle `run` cannot load (expired or CA leaf, key that does
+  not match the leaf), for `FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED=true`
+  without UDP capture, and for a localized mesh document whose runtime
+  preparation fails (such as a DestinationRule `ISTIO_MUTUAL` with
+  `FERRUM_MESH_CA_BACKEND`). It now runs the same SVID loader (in every
+  proxy-serving mode), UDP capture parser and slice preparation as `run`,
+  without binding anything.
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example
