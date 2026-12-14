@@ -872,14 +872,25 @@ fn mongodb_doc_pins_exactly_one_tls_source_contract() {
 /// recipe stays pinned to the allocator it describes.
 #[test]
 fn hand_written_config_change_docs_reserve_the_sequence_from_the_counter() {
-    let allocator = mongo_fn_body("        async fn next_config_change_sequence(&self)");
-    assert!(
-        allocator.contains(".config_change_counters()")
-            && allocator.contains(r#"doc! { "_id": "global" }"#)
-            && allocator.contains(r#""$inc""#),
-        "allocator moved away from config_change_counters {{_id: \"global\"}} $inc; \
-         update the hand-written change-record recipe in docs/mongodb.md"
-    );
+    // Every allocator (standalone, batch reservation, and the in-transaction
+    // one replica-set writes use) hands out the post-increment counter value.
+    for marker in [
+        "        async fn next_config_change_sequence(&self)",
+        "        async fn reserve_config_change_sequences(",
+        "        async fn next_config_change_sequence_in_session(",
+    ] {
+        let allocator = mongo_fn_body(marker);
+        assert!(
+            allocator.contains(".config_change_counters()")
+                && allocator.contains(r#"doc! { "_id": "global" }"#)
+                && allocator.contains(r#""$inc""#)
+                && allocator.contains(".upsert(true)")
+                && allocator.contains(".return_document(ReturnDocument::After)"),
+            "{marker} moved away from config_change_counters {{_id: \"global\"}} $inc \
+             (upsert, post-increment); update the hand-written change-record recipe in \
+             docs/mongodb.md"
+        );
+    }
     assert!(MONGO_STORE_SOURCE.contains(r#"self.collection("config_change_counters")"#));
     assert!(
         MONGODB_DOC.contains("Never choose `<n>` yourself"),
@@ -889,8 +900,29 @@ fn hand_written_config_change_docs_reserve_the_sequence_from_the_counter() {
         MONGODB_DOC.contains("config_change_counters.findOneAndUpdate(")
             && MONGODB_DOC.contains(r#"{ _id: "global" }"#)
             && MONGODB_DOC.contains("$inc: { sequence: NumberLong(1) }")
+            && MONGODB_DOC.contains(r#"{ upsert: true, returnDocument: "after" }"#)
             && MONGODB_DOC.contains("withTransaction"),
-        "docs/mongodb.md must show reserving the sequence from the counter in a transaction"
+        "docs/mongodb.md must show reserving the post-increment sequence from the counter \
+         in a transaction"
+    );
+    // The change record takes exactly the reserved value, nothing hand-picked.
+    let recipe_start = MONGODB_DOC
+        .find("config_change_counters.findOneAndUpdate(")
+        .expect("recipe");
+    let recipe = &MONGODB_DOC[recipe_start..];
+    let recipe = &recipe[..recipe.find("```").expect("recipe code block end")];
+    assert!(
+        recipe.contains("const { sequence } = ") || recipe.contains("sequence,"),
+        "the recipe must insert the sequence the counter returned"
+    );
+    assert!(
+        !recipe.contains("NumberLong(<n>)") && !recipe.contains("max("),
+        "the recipe must not insert a hand-picked sequence"
+    );
+    // Drift left by an earlier hand-picked record is repaired first.
+    assert!(
+        MONGODB_DOC.contains("$max: { sequence:"),
+        "docs/mongodb.md must say how to catch the counter up with existing records"
     );
 }
 

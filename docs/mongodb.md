@@ -909,6 +909,24 @@ If you cannot do that, write resources through the Admin API, or restart the
 gateways (or otherwise force a full reload) after a direct write instead of
 hand-writing a change record.
 
+If change records were already written with hand-picked sequences, the counter
+may be behind them, and the recipe above (like the next Admin API write) would
+hand out one of those values again. Catch the counter up first, then restart
+the gateways (or force a full reload) so a change that already reused a
+sequence is served:
+
+```javascript
+const [top] = db.getSiblingDB("ferrum").config_changes
+  .find({}, { sequence: 1 }).sort({ sequence: -1 }).limit(1).toArray();
+if (top) {
+  db.getSiblingDB("ferrum").config_change_counters.updateOne(
+    { _id: "global" },
+    { $max: { sequence: NumberLong(top.sequence.toString()) } },
+    { upsert: true },
+  );
+}
+```
+
 A `sequence` value that no reader can decode does not wedge the gateway: the
 full-reload fallback logs a warning and continues with a `0` watermark rather
 than aborting, so fresh config is still published; the next incremental poll
