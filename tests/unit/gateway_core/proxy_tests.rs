@@ -6431,6 +6431,25 @@ fn empty_upstream_selection_is_refused_before_the_breaker() {
     assert!(server.contains("}elseifno_upstream_target{Err(())}else{"));
     assert!(server.contains("Bytes::from_static(crate::proxy::NO_UPSTREAM_TARGET_REJECT_BODY)"));
 
+    // Background dials follow the same rule: startup pool warmup and a
+    // mesh_route_dispatch rule that keeps the base upstream never fall back to
+    // the proxy's own backend_host.
+    assert!(proxy.contains(
+        "iftargets.is_empty()&&proxy.upstream_id.is_none()&&!proxy.backend_host.is_empty(){"
+    ));
+    let rule_probe = proxy
+        .find("fncollect_mesh_route_dispatch_rule_targets(")
+        .expect("mesh_route_dispatch capability probe collection");
+    let rule_probe = &proxy[rule_probe..];
+    let kept_upstream = rule_probe
+        .find("ifletSome(upstream_id)=effective_proxy.upstream_id.as_deref(){")
+        .expect("a rule that keeps the base upstream probes that upstream");
+    let backend_host_probe = rule_probe
+        .find("BackendCapabilityProbeTarget::from_proxy(&effective_proxy,None)")
+        .expect("direct backend probe");
+    assert!(kept_upstream < backend_host_probe);
+    assert!(rule_probe[kept_upstream..backend_host_probe].contains("return;"));
+
     // Diagnostic references name the phase instead of `other`.
     let diagnostic = compact(include_str!("../../../src/diagnostic_ref.rs"));
     let registry = diagnostic
