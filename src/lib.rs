@@ -9703,7 +9703,7 @@ pub mod _test_support {
         let pristine_status = map
             .get("grpc-status")
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u32>().ok());
+            .and_then(crate::plugins::grpc_web::first_emittable_grpc_status);
         let governance = crate::proxy::headers::ResponseTrailerGovernance {
             policy_names,
             policy_prefixes: &[],

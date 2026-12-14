@@ -8343,10 +8343,13 @@ where
             // status), so this latch cannot change any existing classification —
             // the reserved fields are exempt by section, so the two always
             // agree, and the latch simply makes that independent of governance.
+            // The frame's own value checks decide what latches (#7811): a
+            // status the frame would refuse (a tab-prefixed `grpc-status`, for
+            // example) must not be recorded while the client receives another.
             pristine_trailer_status = trailers
                 .get("grpc-status")
                 .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u32>().ok());
+                .and_then(crate::plugins::grpc_web::first_emittable_grpc_status);
             strip_response_hop_by_hop_trailers(&mut trailers);
             let removed = reconcile_streaming_backend_trailers(
                 &mut trailers,

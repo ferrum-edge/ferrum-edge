@@ -1842,3 +1842,42 @@ fn every_trailer_boundary_resolves_the_unbounded_arm_against_the_request() {
          resolve the unbounded arm per request"
     );
 }
+
+/// #7811: the recorded gRPC-Web terminal status is the one the client-visible
+/// trailer frame carries. A tab-prefixed `grpc-status` occurrence fails the
+/// frame's value check, so it is neither emitted nor recorded; a looser
+/// `trim()` parse used to log it while the client received the other value.
+#[test]
+fn grpc_web_recorded_status_matches_the_emitted_frame_status() {
+    let backend = headers(&[("content-type", "application/grpc")]);
+    for trailers in [
+        [("grpc-status", "\t13"), ("grpc-status", "0")],
+        [("grpc-status", "0"), ("grpc-status", "\t13")],
+        [("grpc-status", "\t13"), ("grpc-message", "tabbed")],
+    ] {
+        let (_, decoded, status) =
+            grpc_web_frame(&trailers, &backend, &backend, &[], false, false, 200, false);
+        // Skip the 5-byte frame header (flag + length) before the field block.
+        let frame = frame_text(&decoded[5..]);
+        let emitted: Vec<u32> = frame
+            .split("\r\n")
+            .filter_map(|line| line.strip_prefix("grpc-status: "))
+            .map(|code| code.parse().expect("numeric emitted grpc-status"))
+            .collect();
+        assert_eq!(
+            emitted.len(),
+            1,
+            "exactly one terminal status is emitted: {frame:?}"
+        );
+        assert_eq!(
+            status, emitted[0],
+            "recorded status must equal the emitted one for {trailers:?}: {frame:?}"
+        );
+        assert_ne!(status, 13, "a refused tab-prefixed value is never recorded");
+    }
+
+    // The H3 relay latches its pristine status with the frame's own check.
+    let bridge = include_str!("../../../src/http3/cross_protocol.rs");
+    assert!(bridge.contains(".and_then(crate::plugins::grpc_web::first_emittable_grpc_status);"));
+    assert!(!bridge.contains(".and_then(|value| value.trim().parse::<u32>().ok());"));
+}

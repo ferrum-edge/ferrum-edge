@@ -2656,15 +2656,12 @@ pub(crate) fn build_streaming_trailer_data(
     http_status: u16,
     text_mode: bool,
 ) -> (Bytes, u32) {
-    let grpc_status = trailers
-        .get("grpc-status")
-        .filter(|value| !value.contains('\r'))
-        .and_then(|value| {
-            value
-                .split('\n')
-                .find_map(|occurrence| occurrence.trim().parse::<u32>().ok())
-        })
-        .unwrap_or_else(|| http_response_status_to_grpc_status(http_status));
+    // The recorded status is the one the frame carries: the same plan, the
+    // same per-occurrence value checks (#7811). A looser parse here let a
+    // backend's `grpc-status: \t13` / `grpc-status: 0` pair be logged as 13
+    // while the client received 0.
+    let grpc_status =
+        TrailerFramePlan::new(trailers, Some(http_status), None, None, None).emitted_grpc_status();
     let frame = build_trailer_frame(trailers, Some(http_status));
     let data = if text_mode {
         Bytes::from(BASE64.encode(frame))
@@ -4388,6 +4385,18 @@ impl<'a> TrailerFramePlan<'a> {
         }
     }
 
+    /// The terminal status [`Self::write`] emits: the first `grpc-status`
+    /// occurrence the frame forwards, else the status mapped from the HTTP
+    /// status. Callers that record the status read it here so the record and
+    /// the client-visible frame cannot disagree (#7811).
+    fn emitted_grpc_status(&self) -> u32 {
+        self.fields
+            .iter()
+            .filter(|(name, _)| &**name == "grpc-status")
+            .find_map(|(_, value)| first_emittable_grpc_status(value))
+            .unwrap_or_else(|| http_response_status_to_grpc_status(self.http_status.unwrap_or(200)))
+    }
+
     /// Emit the planned payload into `payload`. Returns `false` only when the
     /// sink refused a write.
     fn write<S: TrailerPayloadSink>(&self, payload: &mut S) -> bool {
@@ -4395,6 +4404,30 @@ impl<'a> TrailerFramePlan<'a> {
         for (name, value) in &self.fields {
             let name: &str = name;
             let value: &str = value;
+            if name == "grpc-status" {
+                // Only a present, numeric grpc-status is a valid terminal
+                // status, and the first one wins when duplicates are present
+                // ([`first_emittable_grpc_status`], shared with
+                // [`Self::emitted_grpc_status`]). A malformed one is skipped so
+                // the synthesized mapped status below is emitted instead of a
+                // bogus (or duplicated) status. The normalized (parsed) value is
+                // written, not the raw header, so the frame is self-consistent
+                // with what was validated.
+                if has_grpc_status {
+                    continue;
+                }
+                let Some(code) = first_emittable_grpc_status(value) else {
+                    continue;
+                };
+                has_grpc_status = true;
+                if !payload.append(b"grpc-status: ")
+                    || !payload.append(code.to_string().as_bytes())
+                    || !payload.append(b"\r\n")
+                {
+                    return false;
+                }
+                continue;
+            }
             // Multi-value gRPC metadata is stored LF-joined in the string map
             // (see `collect_buffered_grpc_trailers`). A carriage return can only
             // come from a malformed value, not that representation; reject the
@@ -4408,32 +4441,6 @@ impl<'a> TrailerFramePlan<'a> {
             // occurrence is written straight through and never accumulated.
             for occurrence in value.split('\n') {
                 if !is_valid_trailer_value(occurrence) {
-                    continue;
-                }
-                if name == "grpc-status" {
-                    // Only a present, numeric grpc-status is a valid terminal
-                    // status. An empty (`grpc-status:`) or non-numeric
-                    // (`grpc-status: abc`) value is malformed — skip forwarding
-                    // it so the synthesized mapped status below is emitted
-                    // instead of passing a bogus status (or duplicating it).
-                    let Ok(code) = occurrence.trim().parse::<u32>() else {
-                        continue;
-                    };
-                    // Prefer the first valid grpc-status when duplicates are
-                    // present.
-                    if has_grpc_status {
-                        continue;
-                    }
-                    has_grpc_status = true;
-                    // Emit the normalized (parsed) value, not the raw header,
-                    // so the forwarded frame is self-consistent with what was
-                    // validated (e.g. any surrounding OWS is dropped).
-                    if !payload.append(b"grpc-status: ")
-                        || !payload.append(code.to_string().as_bytes())
-                        || !payload.append(b"\r\n")
-                    {
-                        return false;
-                    }
                     continue;
                 }
                 if !payload.append(name.as_bytes())
@@ -4462,6 +4469,22 @@ impl<'a> TrailerFramePlan<'a> {
         }
         true
     }
+}
+
+/// The first `grpc-status` occurrence a gRPC-Web trailer frame forwards from a
+/// stored (LF-joined) value: a value carrying a carriage return is rejected
+/// whole, an occurrence must be printable ASCII
+/// ([`is_valid_trailer_value`], so a tab is refused) and parse as a number
+/// once surrounding spaces are trimmed. An empty (`grpc-status:`) or
+/// non-numeric (`grpc-status: abc`) occurrence is malformed and skipped.
+pub(crate) fn first_emittable_grpc_status(value: &str) -> Option<u32> {
+    if value.contains('\r') {
+        return None;
+    }
+    value
+        .split('\n')
+        .filter(|occurrence| is_valid_trailer_value(occurrence))
+        .find_map(|occurrence| occurrence.trim().parse::<u32>().ok())
 }
 
 /// Parse gRPC length-prefixed frames from a byte buffer.

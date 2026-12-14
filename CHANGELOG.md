@@ -35,6 +35,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **The logged gRPC-Web status is the one the client receives (#7811).** The
+  gRPC-Web translation recorded the first backend `grpc-status` value that
+  parsed after trimming, while the trailer frame forwards only values that pass
+  its printable-ASCII check, so a `grpc-status: \t13` / `grpc-status: 0` pair
+  was logged as 13 while the client received 0. The recorded status, including
+  the HTTP/3 relay's pristine latch, now comes from the same check as the
+  frame. `CUSTOM_PLUGINS.md` also documents `gates_request_admission()` and
+  that an HTTP-only policy plugin is skipped for gRPC and WebSocket requests.
+
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
   `soap_ws_security` and the rate-limit plugins share one Redis config parser,
