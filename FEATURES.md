@@ -274,7 +274,7 @@ All in-memory caches are bounded to prevent unbounded memory growth under advers
 - DTLS 1.2/1.3 frontend termination and backend origination (ECDSA P-256/P-384)
 - Configurable cipher suites, key exchange groups, and protocol versions
 - Database TLS/SSL with PostgreSQL, MySQL, and MongoDB support (mTLS client cert auth for all three)
-- ACME certificates: import ACME-issued certificates and serve them through `acme://` TLS sources on every build; ordering, finalization and automatic renewal (HTTP-01, TLS-ALPN-01, DNS-01) need the optional `acme` Cargo feature, which is **not** in published release binaries or images (build with `--features acme,cloud-secrets`, or `docker build --build-arg FEATURES=acme,cloud-secrets .`)
+- ACME certificates: import ACME-issued certificates and serve them through `acme://` TLS sources on every build; ordering, finalization and automatic renewal (HTTP-01, TLS-ALPN-01, DNS-01) need the optional `acme` Cargo feature, which is **not** in published release binaries or images (build with `--features acme,cloud-secrets`, or `docker build --build-arg FEATURES=acme,cloud-secrets .`; add `ebpf` for the `-ebpf` image)
 - Protocol-level request validation (anti-smuggling, desync prevention):
   - HTTP/1.x: Content-Length + Transfer-Encoding conflict rejection
   - All versions: Multiple Content-Length with mismatched values rejection

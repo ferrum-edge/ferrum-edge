@@ -1696,7 +1696,7 @@ certificate store**. Renewal needs a binary built with the optional `acme`
 Cargo feature. Published release images and binaries are built with
 `--features cloud-secrets` only, so they can import ACME certificates and serve
 `acme://` sources but cannot order or renew them; build with
-`docker build --build-arg FEATURES=acme,cloud-secrets .` or `cargo build --release --features acme,cloud-secrets`
+`docker build --build-arg FEATURES=acme,cloud-secrets .` or `cargo build --release --features acme,cloud-secrets` (for the `-ebpf` image, keep its features: `FEATURES=acme,cloud-secrets,ebpf`)
 to use renewal. Only `database`, `file`, and `dp` modes run the renewal
 scheduler; every other mode (`mesh`, `cp`, `injector`, `node_agent`, `migrate`)
 refuses the flag at startup and in `ferrum-edge validate` rather than accepting

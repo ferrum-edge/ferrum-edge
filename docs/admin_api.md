@@ -685,7 +685,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 
 ## ACME-Issued Certificates
 
-> **Published artifacts do not include ACME issuance.** Release images and binaries (including the `-ebpf` image variant) are built with `--features cloud-secrets` and without the optional `acme` Cargo feature. On them, ACME certificate import (`/admin/tls/acme/certificates`) and `acme://` TLS sources work, but `POST /admin/tls/acme/orders`, order finalization and `POST /admin/tls/acme/renew/{cert_id}` return `501`, and `FERRUM_ACME_AUTO_RENEW_ENABLED` renews nothing. To issue or renew through Ferrum, build with the feature: `docker build --build-arg FEATURES=acme,cloud-secrets .` or `cargo build --release --features acme,cloud-secrets`.
+> **Published artifacts do not include ACME issuance.** Release images and binaries (including the `-ebpf` image variant) are built with `--features cloud-secrets` and without the optional `acme` Cargo feature. On them, ACME certificate import (`/admin/tls/acme/certificates`) and `acme://` TLS sources work, but `POST /admin/tls/acme/orders`, order finalization and `POST /admin/tls/acme/renew/{cert_id}` return `501`, and `FERRUM_ACME_AUTO_RENEW_ENABLED` renews nothing. To issue or renew through Ferrum, build with the feature: `docker build --build-arg FEATURES=acme,cloud-secrets .` or `cargo build --release --features acme,cloud-secrets` (for the `-ebpf` image, keep its features: `FEATURES=acme,cloud-secrets,ebpf`).
 
 Ferrum persists issued ACME certificates in the same TLS store directory used by managed TLS records. Imported records can be referenced from any TLS source field:
 
