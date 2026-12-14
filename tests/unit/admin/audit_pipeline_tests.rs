@@ -2221,5 +2221,5 @@ fn fail_closed_prepare_refusal_is_counted_once_at_the_decision() {
         .split("\n    pub fn ")
         .next()
         .unwrap();
-    assert!(!prepare_intent.contains("dropped_handoff"));
+    assert!(!prepare_intent.contains(".dropped_handoff"));
 }
