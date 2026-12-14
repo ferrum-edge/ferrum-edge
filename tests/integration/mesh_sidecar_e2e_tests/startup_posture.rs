@@ -24,7 +24,7 @@ use ferrum_edge::modes::mesh::{
 };
 use ferrum_edge::proxy::MeshInboundTlsPolicy;
 
-use super::mesh_test_support::{
+use super::super::mesh_test_support::{
     DEFAULT_NAMESPACE, DEFAULT_TRUST_DOMAIN, mesh_slice_with, runtime_for_topology, service_for,
     workload_for,
 };
