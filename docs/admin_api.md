@@ -3586,7 +3586,7 @@ The endpoint is cold-path: it iterates the unified cookie-record map and identit
 
 The service-waypoint topology accepts HBONE traffic for services bound to one GAMMA waypoint. `GET /service-waypoint/services` exposes the currently installed slice projection so operators can answer "which services is this waypoint actually serving?" without inspecting raw Gateway API resources.
 
-The endpoint returns `404 Not Found` when service-waypoint topology is not active, when no mesh slice has been installed yet, or when the installed slice has no `waypoint_name`. This avoids surfacing an empty stub list on unrelated sidecar/ambient/node-waypoint/east-west/egress DPs.
+The endpoint returns `404 Not Found` when service-waypoint topology is not active, when no mesh slice has been installed yet, or when the installed slice has no `waypoint_name`. This avoids surfacing an empty stub list on unrelated sidecar/ambient/node-waypoint/east-west/egress DPs. (A mesh DP binds its admin listener only after its first slice, so the "no slice yet" case is not observable over HTTP.)
 
 ### `GET /service-waypoint/services`
 
@@ -3642,7 +3642,7 @@ Field semantics:
 curl -H "Authorization: Bearer $TOKEN" http://localhost:9000/mesh/config-drift
 ```
 
-Returns `404 Not Found` outside mesh mode (no `mesh_runtime_state`). Returns `200 OK` with zeroed `resources` and omitted `last_received_at` when mesh runtime is wired but no slice has been accepted yet — operators rely on the difference between **`404` = wrong mode** and **`200` + absent `last_received_at` = mesh mode, not converged yet**. See [docs/mesh.md](mesh.md#authoritative-config-revisions-and-stale-fallback-rejection) for revision semantics and [openapi.yaml](../openapi.yaml) for the full response schema.
+Returns `404 Not Found` outside mesh mode (no `mesh_runtime_state`). A mesh DP binds its admin listeners only after it accepts its first slice, for every `FERRUM_MESH_CONFIG_PROTOCOL`, so this endpoint is not reachable before then: the admin port refuses connections. Diagnose a DP that has not converged from its logs (see [docs/mesh.md](mesh.md#config-drift-introspection)). See [docs/mesh.md](mesh.md#authoritative-config-revisions-and-stale-fallback-rejection) for revision semantics and [openapi.yaml](../openapi.yaml) for the full response schema.
 
 ## Mesh Config Revision Reset (mesh mode)
 
@@ -3881,7 +3881,7 @@ Returns `404 Not Found` outside mesh mode (when the mesh runtime state is not wi
 
 ## Mesh Runtime Overlay (mesh mode)
 
-`GET /mesh/runtime-overlay` is JWT-authenticated and mesh-only. It returns the merged xDS RTDS runtime overlay built from every `envoy.service.runtime.v3.Runtime` layer the mesh xDS client has received: each layer's top-level fields are flattened into a single keyed map, with later layers overriding earlier ones on key conflicts. Values are typed (`number` → `f64`, `string` → UTF-8 string, etc.). Returns `404` only outside mesh mode or before the first proxy-accepted slice; an active mesh that has received no RTDS layers returns `200` with an empty overlay (matching `/mesh/egress-scope`), so dashboards/health checks can poll continuously.
+`GET /mesh/runtime-overlay` is JWT-authenticated and mesh-only. It returns the merged xDS RTDS runtime overlay built from every `envoy.service.runtime.v3.Runtime` layer the mesh xDS client has received: each layer's top-level fields are flattened into a single keyed map, with later layers overriding earlier ones on key conflicts. Values are typed (`number` → `f64`, `string` → UTF-8 string, etc.). Returns `404` outside mesh mode (a mesh DP's admin listener binds only after its first slice, so no pre-slice response is observable); an active mesh that has received no RTDS layers returns `200` with an empty overlay (matching `/mesh/egress-scope`), so dashboards/health checks can poll continuously.
 
 ## Mesh Policy Denies (mesh mode)
 

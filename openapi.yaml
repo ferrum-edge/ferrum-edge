@@ -3677,7 +3677,9 @@ paths:
 
         Returns `404 Not Found` when service-waypoint topology is not
         active, when no mesh slice has been installed yet, or when the
-        installed slice has no `waypoint_name`. The payload exposes service
+        installed slice has no `waypoint_name` (a mesh DP binds its admin
+        listener only after its first slice, so the "no slice yet" case is
+        not observable over HTTP). The payload exposes service
         names, namespaces, ports, workload counts, the bound-Service L7 HTTP
         ports and the number of VirtualService routes attached to each
         Service, but no route rules, request bodies, credentials, or backend
@@ -3890,6 +3892,8 @@ paths:
         Returns `404 Not Found` when no mesh slice has been installed yet
         instead of fabricating counts from raw config; this is intentional so
         operators can distinguish pre-slice startup state from real scope.
+        A mesh DP binds its admin listener only after its first slice, so
+        over HTTP that pre-slice 404 is not observable today.
       tags: [Mesh Egress Scope]
       security:
         - bearerAuth: []
@@ -4386,7 +4390,9 @@ paths:
           `EnvFilter` (any `RUST_LOG`-style directive).
 
         Returns `404 Not Found` outside mesh mode or before the first
-        proxy-accepted slice. Received-but-rejected slices do not update
+        proxy-accepted slice (a mesh DP binds its admin listener only after
+        its first slice, so the pre-slice 404 is not observable over HTTP).
+        Received-but-rejected slices do not update
         this endpoint. An accepted slice with no RTDS layers returns `200`
         with an empty `runtime_overlay` so operators can distinguish "not
         converged yet" from "slice has no RTDS layers".
@@ -4516,11 +4522,10 @@ paths:
         order), then hash the resulting bytes and prefix with `sha256-`.
 
         Returns 404 outside mesh mode (`mesh_runtime_state` not wired).
-        Returns 200 with `slice.last_received_at` elided and zeroed
-        resource counts when mesh mode is active but no slice has been
-        accepted yet — operators rely on the difference between "404
-        (wrong mode)" and "200 with no `last_received_at`" (mesh mode, not
-        converged yet).
+        A mesh DP binds its admin listeners only after it accepts its
+        first slice, for every `FERRUM_MESH_CONFIG_PROTOCOL`, so this
+        endpoint is not reachable before then: the admin port refuses
+        connections.
 
         For the CP-side per-DP view see `GET /mesh/slice-drift`.
       tags: [Mesh Config Drift]
@@ -4582,8 +4587,7 @@ paths:
                         description: |
                           Per-resource-kind counts so operators can spot
                           which kind drifted (e.g. "all DestinationRules
-                          gone"). Always present, defaults to all zeros
-                          before the first slice.
+                          gone"). Always present.
                         required:
                           - workloads
                           - services
@@ -4635,8 +4639,8 @@ paths:
                         description: |
                           Configured mesh source protocol from
                           `FERRUM_MESH_CONFIG_PROTOCOL` (`native` or
-                          `xds`). Surfaced even before the first slice so
-                          dashboards can label DPs by source.
+                          `xds`), taken from configuration so dashboards
+                          can label DPs by source.
                       source_cp_url:
                         type: string
                         description: |
@@ -4925,30 +4929,6 @@ paths:
                       adopted_total: 0
                       foreign_authority_adopt_secs: 300
                       quarantine_active: true
-                config-drift-pre-convergence:
-                  summary: Mesh mode active but no slice accepted yet
-                  value:
-                    slice:
-                      resources:
-                        workloads: 0
-                        services: 0
-                        mesh_policies: 0
-                        peer_authentications: 0
-                        service_entries: 0
-                        request_authentications: 0
-                        destination_rules: 0
-                        virtual_service_cors_policies: 0
-                        mesh_telemetry: 0
-                        mesh_proxy_configs: 0
-                        extension_configs: 0
-                        ext_authz_providers: 0
-                      source_protocol: native
-                      source_cp_url: "grpcs://cp-primary.mesh.svc.cluster.local:50051"
-                    revision:
-                      rejected_total: 0
-                      adopted_total: 0
-                      foreign_authority_adopt_secs: 300
-                      quarantine_active: false
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -17747,7 +17727,11 @@ components:
             stream installs usable state; merely attaching a new RPC does not
             report `connected`. `serving_last_good` means a previously
             installed slice keeps serving while the stream is down or
-            reconnecting for an ordinary, non-liveness reason.
+            reconnecting for an ordinary, non-liveness reason. A mesh DP binds
+            its admin listener (and so `/health`) only after its first slice,
+            so `never_received_slice` and a liveness failure before the first
+            slice are tracked internally but are not observable over HTTP;
+            use the DP's startup logs for that window.
         last_attempt_outcome:
           type: string
           enum:
