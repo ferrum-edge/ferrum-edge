@@ -1010,7 +1010,8 @@ paths:
         (3) the shared ACME account store (`acme-accounts.json` via
         `certificate.account_id`), creating a new account only when none are available.
         Finalize the returned
-        order after the selected challenge is reachable. The same HTTPS,
+        order after the selected challenge is reachable; that finalize replaces
+        the existing certificate record without `allow_overwrite`. The same HTTPS,
         same-origin, shared 30-second fresh-DNS/TCP deadline, 64-address DNS limit,
         public-egress checks, and 1 MiB streaming response cap used for initial
         issuance apply to this renewal. An explicit `id` that names an existing
@@ -5784,6 +5785,12 @@ paths:
 
         Falls back to the in-memory cached configuration when the database is
         unavailable, indicated by the `X-Data-Source: cached` response header.
+        This includes a full export whose namespace config admission lease
+        cannot be acquired because the datastore is unreachable; the cached
+        export omits `api_specs`. A full database-backed export instead returns
+        `503` when another writer holds that lease for the whole acquisition
+        window, or when the acquisition fails and the cached config is missing
+        or holds no resources in the requested namespace.
 
         A durable security audit record is always admitted before the
         unredacted body is released (independent of
@@ -11176,7 +11183,13 @@ components:
         allow_overwrite:
           type: boolean
           default: false
-          description: Replace an existing ACME certificate record with the target id.
+          description: >-
+            Replace an existing ACME certificate record with the target id. Not
+            needed when the order re-issues that record (its own
+            `certificate_id`, the same ACME directory and the same domain set),
+            which is what `POST /admin/tls/acme/renew/{cert_id}` creates. Without
+            it, any other existing record returns `409` before any directory
+            request.
         allow_expired:
           type: boolean
           default: false

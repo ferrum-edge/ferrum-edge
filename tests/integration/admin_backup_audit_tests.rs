@@ -974,6 +974,77 @@ async fn cached_backup_without_db_uses_local_fallback_audit_sink() {
     assert!(!rendered.contains(JWT_CANARY));
 }
 
+/// Issue #7684: in database mode an unfiltered `GET /backup` takes the
+/// namespace config admission lease before reading. When the database is
+/// unreachable that acquisition fails, and the export must fall back to the
+/// labelled cached config (as every other admin read does) instead of `503`.
+/// The cached export omits `api_specs`, and its audit record goes to the local
+/// fallback sink.
+#[tokio::test]
+#[serial_test::serial(admin_audit_local_fallback_lock)]
+async fn full_backup_falls_back_to_cached_config_when_the_database_is_unreachable() {
+    let tmp = TempDir::new().unwrap();
+    let fallback = TempDir::new().unwrap();
+    let db = make_store(&tmp).await;
+    db.create_proxy(&create_test_proxy("db-proxy", "/db"))
+        .await
+        .unwrap();
+    let pool = db.pool();
+    let mut state = admin_state(db);
+    state.cached_config = Some(Arc::new(ArcSwap::new(Arc::new(sample_cached_config()))));
+    state.admin_audit_fallback_dir = Some(fallback.path().to_path_buf());
+    let (base, _shutdown) = start_admin(state).await;
+    let admin = token("backup-admin", Some("admin"));
+
+    let (status, body, source) = get_backup(&base, "/backup", &admin, None).await;
+    assert_eq!(status, 200, "database backup body: {body:?}");
+    assert_eq!(source.as_deref(), Some("database"));
+    assert_eq!(body["proxies"][0]["id"], "db-proxy");
+
+    pool.close().await;
+
+    let (status, body, source) =
+        get_backup(&base, "/backup", &admin, Some("outage-backup-1")).await;
+    assert_eq!(
+        status, 200,
+        "a full backup during a database outage must use the cached config: {body:?}"
+    );
+    assert_eq!(source.as_deref(), Some("cached"));
+    assert_eq!(body["source"], "cached");
+    assert_eq!(body["proxies"][0]["id"], "p1");
+    assert!(
+        body.get("api_specs").is_none(),
+        "the cached export omits api_specs rather than emitting a wipe section: {body:?}"
+    );
+
+    let events = list_local_fallback_events(fallback.path()).expect("list fallback");
+    let outage = events
+        .iter()
+        .find(|event| event.request_id == "outage-backup-1")
+        .expect("the outage export is audited to the local fallback sink");
+    assert_eq!(outage.outcome, audit::outcome::SUCCESS.as_str());
+    assert_eq!(outage.diff["data_source"], "cached");
+
+    // A namespace the cache never loaded is not exported as an empty
+    // "successful" backup (restoring that would wipe it): it still fails
+    // closed.
+    let (status, body, source) = get_backup_with_headers(
+        &base,
+        "/backup",
+        &admin,
+        Some("outage-backup-2"),
+        None,
+        Some("tenant-unloaded"),
+    )
+    .await;
+    assert_eq!(
+        status, 503,
+        "an uncached namespace must not be exported from the cache: {body:?}"
+    );
+    assert_ne!(source.as_deref(), Some("cached"));
+    assert!(body.get("proxies").is_none(), "no backup body: {body:?}");
+}
+
 /// Issue #2422: credentials/tokens/cookies/payload fragments must never appear
 /// in tracing output for backup success, authenticated denial, validation
 /// failure, or audit-sink failure. Uses current_thread so the capturing

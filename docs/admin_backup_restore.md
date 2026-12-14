@@ -32,7 +32,7 @@ Returns the entire gateway configuration as a single JSON document that can be p
   - Stored values are never modified, rotation entries keep their order, and an entry with no string at the canonical field is left as-is so it surfaces as a restore error instead of being dropped. `basicauth`, `keyauth`, and unknown/custom types are copied verbatim.
   - A `?resources=` export that omits `consumers` skips this step.
 - **Credential bounds**: Credential string maxima use Unicode character counts. Basic passwords, API keys, HMAC secrets, JWT secrets, and mTLS identities are limited to 4096 characters and reject disallowed ASCII control bytes; HMAC secrets must contain at least 32 non-whitespace characters on input and restore.
-- **Database-first with cached fallback**: Reads from the database when available. If the database is unreachable, falls back to the in-memory cached config and sets the `X-Data-Source: cached` response header. The backup audit path above does not use that same unavailable database as its sole record sink.
+- **Database-first with cached fallback**: Reads from the database when available. If the database is unreachable, falls back to the in-memory cached config and sets the `X-Data-Source: cached` response header. That includes a full export whose namespace config admission lease (which keeps `api_specs` and ownership tags in one generation) cannot be acquired because the datastore is unreachable; the cached export omits `api_specs` as described under Response Format. A full database-backed export returns `503` (`Backup aborted: config admission unavailable`) when another writer holds that lease for the whole acquisition window, or when the acquisition fails and the cached config is missing or holds no proxies, consumers, plugin configs or upstreams in the requested namespace, since an empty export of a namespace this node never loaded would wipe it on restore. The backup audit path above does not use that same unavailable database as its sole record sink.
 - **Content-Disposition header**: Includes `attachment; filename="ferrum-backup.json"` for browser-friendly downloads.
 - **Resource filtering**: Use `?resources=proxies,consumers` to export only specific resource types. Valid values: `proxies`, `consumers`, `plugin_configs`, `upstreams`, `api_specs`. Omit the parameter to export everything. Every malformed filter fails closed with `400` and no attachment; it never widens to an unfiltered, credential-bearing export.
   - Keys and values are strictly percent-decoded before the parameter is identified and split on commas, so `resources=proxies%2Cconsumers` is a two-token filter and `%72esources=proxies` is the same parameter as `resources=proxies`.
@@ -117,6 +117,21 @@ Replaces the entire gateway configuration with the provided backup payload. This
 4. **Deletes** all existing proxies, consumers, plugin configs, upstreams, junction table entries, and API specs
 5. **Imports** the provided resources in dependency order (consumers & upstreams → proxies → plugin configs → associations → API specs)
 6. **Rolls back** to the snapshot if the delete or any import persistence step fails
+
+**Availability during an unconditional restore.** Without `If-Match`, step 4
+commits on its own and step 5 imports resource families one after another in
+separate transactions (on SQL backends, chunks of up to 1,000 records; see
+[Memory and Performance](#memory-and-performance)). A gateway or control plane
+that reloads from the same database while that runs can load an intermediate
+state that is neither the old nor the new configuration: for example, routes
+answer `404` (even routes that exist both before and after the restore) while
+the namespace is empty. Each node keeps that state until its next successful
+configuration reload after the import has finished (normally its next poll,
+`FERRUM_DB_POLL_INTERVAL`, default 30 s), so how long it lasts varies by node.
+Use an unconditional restore only on a target that serves no live traffic. On
+a live fleet, use a [conditional restore](#conditional-snapshots-and-restore):
+with `If-Match`, the clear and the whole import commit in one transaction, so
+pollers see either the old or the new configuration.
 
 ### The restore envelope is closed
 
@@ -536,11 +551,32 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 
 echo "Backed up $(cat backup.json | jq '.counts')"
 
-# 2. Restore to the target gateway
-curl -s -X POST "$TARGET/restore?confirm=true" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d @backup.json | jq .
+# 2. Restore to the target gateway. Run ONE of the two forms.
+
+# 2a. Target serving no live traffic only: unconditional restore (left
+#     commented out). Gateways that reload from the target's database while
+#     it runs can serve an intermediate configuration (for example 404s).
+# curl -s -X POST "$TARGET/restore?confirm=true" \
+#   -H "Authorization: Bearer $TOKEN" \
+#   -H "Content-Type: application/json" \
+#   -d @backup.json | jq .
+
+# 2b. Live target: conditional restore. Take the namespace tag from the
+#     TARGET's current state and send it as If-Match; the replacement commits
+#     in one transaction, and a 412 means the target changed in between.
+#     Needs PostgreSQL, MySQL, SQLite or replica-set MongoDB on the target.
+#     Without a tag the request would run unconditionally, so stop instead.
+TAG=$(curl -sf -H "Authorization: Bearer $TOKEN" \
+  "$TARGET/backup?conditional=true" | jq -r '.conditional.namespace_etag // empty')
+if [ -z "$TAG" ]; then
+  echo "conditional backup of the target failed; not restoring" >&2
+else
+  curl -s -X POST "$TARGET/restore?confirm=true" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -H "If-Match: $TAG" \
+    -d @backup.json | jq .
+fi
 
 # Response:
 # {

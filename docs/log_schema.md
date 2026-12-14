@@ -886,7 +886,13 @@ schema:
     response_status_code: code
 ```
 
-Output line: `ferrum.request.count:1|c|#verb:GET,code:200,status_class:2xx,route_id:things-api`.
+Output line: `ferrum.request.count:1|c|#verb:GET,code:200,status_class:2xx,route_id:things-api,body_outcome:none,body_error:none,namespace:ferrum`.
+The computed tags after the renamed ones (`body_outcome`, `body_error`, the
+authoritative `namespace`, plus `grpc_status` on gRPC transactions and any
+operator `global_tags`) are always appended and are not affected by the schema;
+see [statsd_logging schema support](#statsd_logging-schema-support). Their
+values vary per transaction: for example `body_outcome` is `complete` for a
+streamed response body that finished.
 
 Or drop the proxy tag entirely:
 
@@ -900,7 +906,7 @@ schema:
     - proxy_id
 ```
 
-Output line: `ferrum.request.count:1|c|#verb:GET,code:200,status_class:2xx`.
+Output line: `ferrum.request.count:1|c|#verb:GET,code:200,status_class:2xx,body_outcome:none,body_error:none,namespace:ferrum`.
 
 ## Extending in Custom Plugins
 

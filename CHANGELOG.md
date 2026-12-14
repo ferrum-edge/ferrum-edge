@@ -106,6 +106,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the complete set (with a downward-API `pod-template-hash` example) or leaving
   it unset.
 
+- **`ferrum-mesh` chart keeps every metrics Service when observability scrapes
+  the control plane or east-west gateway (#7638).** The `---` before the
+  `ServiceMonitor` in `metrics-servicemonitor.yaml` followed a right-trimmed
+  `{{- end -}}`, so it was glued onto the last Service's `protocol: TCP` and
+  Kubernetes dropped that Service (no Prometheus target) while `helm template`
+  still succeeded. Helm CI now parses the rendered documents and requires one
+  metrics Service per scraped Deployment.
+
+- **`tcp_logging` no longer loses the first batch after the collector restarts
+  (#7644).** Nothing read from the cached collector connection, so after the
+  collector closed it (restart, crash, rolling deploy) the next batch was
+  written into the dead socket, accepted locally, counted as delivered and
+  never retried, with every dropped-record counter at `0`. Before reusing a
+  cached connection the sink now checks it without blocking: it asks the kernel
+  (`MSG_PEEK`, so a FIN the runtime has not yet processed still counts), reads
+  any buffered bytes through rustls for TLS (so TLS 1.3 session tickets do not
+  force reconnects, and a `close_notify` behind application data does), and
+  reconnects when the peer has closed it.
+
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
   The HTTP/3 cross-protocol plain bridge's three remaining direct request-side
   error terminals — `413` for an oversized declared `Content-Length` on a

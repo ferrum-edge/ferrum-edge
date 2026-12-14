@@ -877,6 +877,43 @@ impl Drop for PendingNamespaceConfigAdmissionClaim {
     }
 }
 
+/// Marker context on the error [`lock_namespace_config_admission`] returns
+/// when the datastore answered but another writer held the namespace lease
+/// for the whole acquisition window. It separates contention (the datastore
+/// is up; retry later) from an acquisition that failed because the datastore
+/// itself could not be reached, which a read-only caller such as `GET
+/// /backup` may answer from the cached config instead (issue #7684).
+#[derive(Debug)]
+pub(crate) struct NamespaceConfigAdmissionLeaseBusy;
+
+impl std::fmt::Display for NamespaceConfigAdmissionLeaseBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("namespace config admission lease is held by another writer")
+    }
+}
+
+impl std::error::Error for NamespaceConfigAdmissionLeaseBusy {}
+
+/// Whether a [`lock_namespace_config_admission`] failure was lease contention
+/// rather than a datastore failure. `anyhow` downcasting sees a context value
+/// at any depth, including under the outer
+/// `MtlsDnsAdmissionUnavailable` marker.
+pub(crate) fn is_namespace_config_admission_lease_busy(error: &anyhow::Error) -> bool {
+    error.is::<NamespaceConfigAdmissionLeaseBusy>()
+}
+
+/// The error [`lock_namespace_config_admission`] returns when the lease stayed
+/// held by another writer for the whole acquisition window.
+pub(crate) fn namespace_config_admission_lease_busy_error(namespace: &str) -> anyhow::Error {
+    mark_mtls_dns_admission_unavailable(
+        anyhow::anyhow!(
+            "namespace config admission lease for '{namespace}' was still held after \
+             waiting a full lease duration"
+        )
+        .context(NamespaceConfigAdmissionLeaseBusy),
+    )
+}
+
 pub(crate) async fn lock_namespace_config_admission(
     db: Arc<dyn DatabaseBackend>,
     namespace: &str,
@@ -947,10 +984,7 @@ async fn lock_namespace_config_admission_with_local(
                 "Namespace config admission lease stayed held for a full lease duration; \
                  refusing the mutation as retryable congestion instead of waiting longer"
             );
-            return Err(mark_mtls_dns_admission_unavailable(anyhow::anyhow!(
-                "namespace config admission lease for '{namespace}' was still held after \
-                 waiting a full lease duration"
-            )));
+            return Err(namespace_config_admission_lease_busy_error(namespace));
         }
         tokio::time::sleep(CONFIG_ADMISSION_LEASE_RETRY_INTERVAL).await;
     };

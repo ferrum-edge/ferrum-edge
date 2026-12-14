@@ -37,10 +37,17 @@ use std::sync::Mutex;
 
 pub static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+/// Test-harness settings read once per process, not gateway configuration.
+/// They stay visible inside a guard: the port registry caches its directory on
+/// first use, so clearing `FERRUM_TEST_PORT_REGISTRY_DIR` while another thread
+/// first allocates a port would pin the default registry for the whole process
+/// (issue #7642).
+const HARNESS_KEYS: &[&str] = &["FERRUM_TEST_PORT_REGISTRY_DIR"];
+
 fn is_ferrum_key(key: impl AsRef<OsStr>) -> bool {
     key.as_ref()
         .to_str()
-        .is_some_and(|key| key.starts_with("FERRUM_"))
+        .is_some_and(|key| key.starts_with("FERRUM_") && !HARNESS_KEYS.contains(&key))
 }
 
 fn present_ferrum_vars() -> Vec<(OsString, OsString)> {
