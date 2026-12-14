@@ -158,8 +158,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   force reconnects, and a `close_notify` behind application data does), and
   reconnects when the peer has closed it.
 
-- **Breaking: a backend `HEAD` response loses `Content-Length` on routes where
-  a `response_transformer` instance has body rules (#7652).** Body rules never
+- **BREAKING: a backend `HEAD` response loses `Content-Length` on routes where
+  a `response_transformer` instance has body rules (issue #7652).** Body rules never
   run on a `HEAD` response, so on 1.1.1 it kept the backend's `Content-Length`
   while a `GET` returned the rewritten document with a different length. Now,
   whenever a `response_transformer` instance with body rules applies to the
