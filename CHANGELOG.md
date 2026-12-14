@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An empty `FERRUM_MODE=` environment variable no longer hides the
+  configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
+  set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode
+  default inferred from a spec path, and startup and `validate` failed with
+  "FERRUM_MODE is not set". An empty or whitespace-only value now configures
+  nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
+  empty `FERRUM_CONF_PATH` already did.
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example
@@ -27,6 +34,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client lost the completed response. The fingerprint now also excludes the
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
+
+- **Redis configuration errors name the plugin that was configured (#7665).**
+  `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
+  `soap_ws_security` and the rate-limit plugins share one Redis config parser,
+  whose errors all started with `redis rate limiter:` — so `ai_semantic_cache`
+  with `sync_mode: redis` and no `redis_url` reported a rate-limiter problem.
+  The message now starts with the calling plugin's name
+  (`ai_semantic_cache: \`redis_url\` is required when \`sync_mode=redis\``).
 
 - **Gateway API status and fault bodies no longer blame a ReferenceGrant for an
   EndpointSlice attribution refusal (#7806).** A backendRef Service whose
@@ -39,6 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
 
+- **`ai_federation` / `ai_stream_router` diagnostics name the rule that failed
+  (#7664).** An invalid `model_patterns` glob was reported as "at most 128
+  model globs" and an over-long `tool_calls[].id` / `tool_call_id` as
+  "missing". Count and per-entry glob errors (with the index), the
+  `model_mapping` count and key errors, and missing versus out-of-range
+  (1-128 bytes) tool-call ids are now reported separately.
+
 - **Diagnostic reference records keep sub-millisecond timestamps (#7619).**
   `GET` diagnostic-reference lookups now serialize `created_at` and
   `expires_at` with full RFC 3339 precision (`AutoSi`: 3, 6 or 9 fractional
@@ -46,6 +68,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `created_at` before the client's own request start and make Alloy reject a
   matching 404/502 record. The `ferrum.diagnostic_ref.v1` schema already types
   both fields as `date-time`, so the shape is unchanged.
+
+- **Resource string limits are reported and documented in UTF-8 bytes
+  (#7666).** Names, paths, hosts, usernames, tags and similar fields are
+  enforced in UTF-8 bytes, but the error said "characters" and
+  `docs/size_limits.md` listed "chars", so a 200-character `é` username was
+  refused as "must not exceed 255 characters (got 400)". The diagnostics now
+  say `bytes (UTF-8)` and the size-limit tables say "UTF-8 bytes"; credential
+  values keep their character limits. No limit changed.
 
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
@@ -60,6 +90,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   egress screen and gateway CRLs; the shared outbound client is unchanged. When the file is
   absent the previous trust store is used. Poll failures now log the transport
   cause chain without the request URL.
+- **Every rate-limit plugin counts local-fallback decisions (#7663).**
+  `ferrum_rate_limit_local_fallback_decisions_total` only counted
+  `rate_limiting` decisions. `udp_rate_limiting`, `ws_rate_limiting`, the
+  `graphql` and `grpc_method_router` per-operation limits, and `ai_rate_limiter`
+  admission now record a decision whenever Redis is unavailable and the local
+  limiter decided.
+
 - **`api_chargeback_sink` charge rows land in ClickHouse 26.8 and later
   (#7643).** `received_at` was serialized as a bare epoch-nanosecond JSON
   integer. ClickHouse 26.8 changed `input_format_read_datetime_number_as_raw_value`
@@ -92,6 +129,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   regex routes now counts as a route-table change and is applied on reload
   (issue #7606). Reordering only prefix, exact, or host-only routes remains a
   no-op, since their precedence does not depend on configuration order.
+- **`serverless_function` `pre_proxy` no longer injects gateway-owned request
+  headers (#7650).** Headers a function returned were filtered only for
+  hop-by-hop names, so `Host`, `X-Forwarded-Host` / `-For` / `-Proto`, the
+  router's `x-path-param-*` captures and consumer assertions reached the
+  backend. They are now ignored with the same folded (`_` = `-`,
+  case-insensitive) ownership rules `request_transformer` applies to its rules.
+
 - **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
   inbound routes unmaterialized (#7636).** A workload is local only when every
   label on it (on Kubernetes, the Pod's complete label set) matches the
@@ -133,6 +177,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `response_committed` observers (releasing pre-wire `request_deduplication`
   in-flight ownership on the two pre-wire refusals).
 
+- **`body_validator` accepts JSON Schemas up to its documented 32-level depth
+  (#7670).** The generic 10-level plugin-config depth check ran first, so any
+  `json_schema` / `response_json_schema` deeper than 9 levels (a payload only
+  five objects deep) was refused. Those two fields are now bounded by the
+  plugin's own schema audit; other `body_validator` fields keep the 10-level
+  limit.
+
 - **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
   `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
   named in the process-global `Alt-Svc: h3=":<port>"` header, for deployments
@@ -140,6 +191,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ferrum-gateway` chart now sets it to `service.httpsPort` whenever its Service
   publishes the QUIC port, so the default install advertises UDP 443 instead of
   the unreachable container port 8443; an `env`/`extraEnv` value overrides it.
+
+- **PKCS#11 token keys no longer crash the gateway during concurrent TLS
+  builds (#7647).** Every token signer loaded and initialized its own PKCS#11
+  context and unloaded the module when dropped. With a backend mTLS token key
+  and mixed HTTP/HTTPS backends, pool warm-up built several signers at once; on
+  macOS with SoftHSM the last drop unloaded the initialized module under other
+  signers' sessions (SIGSEGV), and the competing contexts made key lookups fail
+  spuriously. One context per module path is now shared for the life of the
+  process.
 
 ## [1.1.1] - 2026-12-12
 
