@@ -5,12 +5,16 @@
 //! The Ambient producer clears the implicit exclude ports, so before this fix
 //! enabling Ambient UDP capture dropped every DNS query from every enrolled
 //! pod. Every UDP rule generator must RETURN destination port 53 ahead of its
-//! TPROXY, MARK or fail-closed DROP rules, unless the operator explicitly
-//! includes port 53.
+//! TPROXY, MARK or fail-closed DROP rules, unless the operator opts in to
+//! capturing DNS (`FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED`, or port 53 in the
+//! Sidecar include ports). In Sidecar the inbound catch-all must also let the
+//! replies through, or they are TPROXY'd into the app's own socket and dropped.
 
 use ferrum_edge::capture::{
     CaptureConfig, CaptureMode, DNS_UDP_PORT, IptablesPlan, udp_exclude_ports,
 };
+
+use crate::unit::env_lock::EnvGuard;
 
 const DNS_RETURN: &str = "-p udp --dport 53 -j RETURN";
 
@@ -91,6 +95,30 @@ fn ambient_host_netns_capture_and_guard_let_dns_through() {
     assert!(dns < drop, "{guard}");
 }
 
+/// The Sidecar inbound catch-all would TPROXY the resolver's reply into the
+/// app's own (non-transparent) socket, which drops it. Only a
+/// conntrack-ESTABLISHED reply from an excluded port may return.
+#[test]
+fn sidecar_inbound_lets_dns_replies_through_but_still_captures_new_traffic() {
+    let plan = IptablesPlan::for_config(&sidecar_config()).unwrap();
+    let script = plan.v4_commands.join("\n");
+    let reply =
+        "-A FERRUM_MESH_UDP_INBOUND -p udp --sport 53 -m conntrack --ctstate ESTABLISHED -j RETURN";
+    let reply_index = line_index(&script, |line| line.contains(reply))
+        .unwrap_or_else(|| panic!("the inbound chain must return DNS replies: {script}"));
+    let catch_all = line_index(&script, |line| {
+        line.contains("-A FERRUM_MESH_UDP_INBOUND ") && line.contains("-j TPROXY")
+    })
+    .unwrap_or_else(|| panic!("the inbound catch-all must stay: {script}"));
+    assert!(reply_index < catch_all, "{script}");
+    assert!(
+        !script
+            .lines()
+            .any(|line| line.contains("-A FERRUM_MESH_UDP_INBOUND -p udp --sport 53 -j RETURN")),
+        "a bare source-port RETURN would let forged inbound datagrams bypass capture: {script}"
+    );
+}
+
 #[test]
 fn sidecar_udp_capture_lets_dns_through_without_touching_tcp() {
     let plan = IptablesPlan::for_config(&sidecar_config()).unwrap();
@@ -124,6 +152,48 @@ fn explicit_excludes_still_let_dns_through_once() {
 }
 
 #[test]
+fn the_dns_capture_opt_in_keeps_dns_captured_everywhere() {
+    let mut config = ambient_pod_netns_config();
+    config.udp_dns_capture_enabled = true;
+    assert!(udp_exclude_ports(&config).is_empty());
+    let script = IptablesPlan::udp_setup_script(&config).unwrap();
+    let guard = IptablesPlan::udp_fail_closed_script(&config);
+    let mut host = ambient_host_netns_config();
+    host.udp_dns_capture_enabled = true;
+    let ifaces = vec!["vetha".to_string()];
+    let host_plan = IptablesPlan::host_udp_for_config(&host, &ifaces)
+        .unwrap()
+        .v4_commands
+        .join("\n");
+    let host_guard = IptablesPlan::host_udp_guard_script(&host, &ifaces).unwrap();
+    let mut sidecar = sidecar_config();
+    sidecar.udp_dns_capture_enabled = true;
+    let sidecar_plan = IptablesPlan::for_config(&sidecar)
+        .unwrap()
+        .v4_commands
+        .join("\n");
+    for rendered in [&script, &guard, &host_plan, &host_guard, &sidecar_plan] {
+        assert!(!rendered.contains("--dport 53 -j RETURN"), "{rendered}");
+        assert!(!rendered.contains("--sport 53"), "{rendered}");
+    }
+}
+
+#[test]
+fn the_dns_capture_opt_in_is_read_from_the_environment() {
+    let guard = EnvGuard::new(&["FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED"]);
+    guard.unset("FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED");
+    assert!(!CaptureConfig::from_env().unwrap().udp_dns_capture_enabled);
+    guard.set("FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED", "true");
+    assert!(CaptureConfig::from_env().unwrap().udp_dns_capture_enabled);
+    guard.set("FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED", "sometimes");
+    let error = CaptureConfig::from_env().expect_err("an invalid value fails closed");
+    assert!(
+        error.contains("FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED"),
+        "{error}"
+    );
+}
+
+#[test]
 fn an_explicit_dns_include_keeps_dns_captured() {
     let mut config = ambient_pod_netns_config();
     config.include_outbound_ports = vec![53];
@@ -151,12 +221,13 @@ fn every_udp_exclude_loop_uses_udp_exclude_ports() {
             );
         }
     }
-    // Pod-netns OUTBOUND, OUTPUT_MARK and fail-closed guard; host chain and
-    // host guard. A sixth UDP builder must be added here deliberately.
+    // Pod-netns OUTBOUND, OUTPUT_MARK, the Sidecar INBOUND reply returns and
+    // the fail-closed guard; host chain and host guard. A new UDP builder must
+    // be added here deliberately.
     assert_eq!(
         source
             .matches("for port in udp_exclude_ports(config)")
             .count(),
-        5
+        6
     );
 }

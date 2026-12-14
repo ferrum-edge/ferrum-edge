@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
-- **UDP capture no longer drops cluster DNS.** Enabling Ambient UDP capture (either placement) captured every enrolled pod's DNS queries to the cluster resolver, found no mesh UDP destination for them and dropped them, so enrolled pods could not resolve names while health stayed green. Sidecar UDP capture did the same. Every UDP capture chain and fail-closed guard now lets destination port 53 through uncaptured; listing 53 in the include ports keeps it captured. (#7852)
+- **UDP capture no longer drops cluster DNS.** Enabling Ambient UDP capture (either placement) captured every enrolled pod's DNS queries to the cluster resolver, found no mesh UDP destination for them and dropped them, so enrolled pods could not resolve names while health stayed green. Sidecar UDP capture did the same. Every UDP capture chain and fail-closed guard now lets destination port 53 through uncaptured, and the Sidecar inbound chain lets the replies through. New `FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED=true` (or a Sidecar `includeOutboundPorts` of 53) keeps DNS captured for a mesh UDP Service on port 53. (#7852)
 
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**

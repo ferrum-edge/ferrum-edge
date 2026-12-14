@@ -885,6 +885,11 @@ pub struct CaptureConfig {
     /// matches it to steer them to the local-delivery table. See
     /// [`DEFAULT_TPROXY_MARK`] for the collision analysis.
     pub tproxy_mark: u32,
+    /// Capture UDP destination port 53 too (`FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED`,
+    /// default `false`). Off, every UDP capture chain lets DNS through, because
+    /// cluster DNS is never a mesh UDP destination (issue #7852); see
+    /// [`udp_exclude_ports`]. Turn it on only to mesh a UDP Service on port 53.
+    pub udp_dns_capture_enabled: bool,
     /// `true` when these rules are applied in the HOST network namespace (the
     /// node-agent DaemonSet, `hostNetwork: true`), `false` for the injector init
     /// container (the POD's own network namespace).
@@ -960,6 +965,7 @@ impl CaptureConfig {
             udp_capture_enabled: false,
             udp_outbound_port: DEFAULT_UDP_OUTBOUND_PORT,
             tproxy_mark: DEFAULT_TPROXY_MARK,
+            udp_dns_capture_enabled: false,
             // The injector (pod netns) is the canonical `explicit`-config caller;
             // the node-agent (host netns) sets this `true` after `from_env`.
             host_netns: false,
@@ -1006,6 +1012,10 @@ impl CaptureConfig {
             // Ambient wiring, not by this scope config.
             udp_host_netns_enabled: _,
         } = udp_capture_settings_from_env()?;
+        let udp_dns_capture_enabled = parse_bool_env(
+            resolve_ferrum_var("FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED").as_deref(),
+            "FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED",
+        )?;
         Ok(Self {
             mode,
             proxy_uid,
@@ -1025,6 +1035,7 @@ impl CaptureConfig {
             udp_capture_enabled,
             udp_outbound_port,
             tproxy_mark,
+            udp_dns_capture_enabled,
             // `from_env` is the node-agent's capture-config source. The node-agent
             // runs `hostNetwork: true`, but the host-netns flag is set explicitly
             // by `NodeAgentConfig::from_env_config` (not inferred here) so a test
@@ -2361,12 +2372,16 @@ pub const DNS_UDP_PORT: u16 = 53;
 /// This holds for every UDP producer (the Sidecar injector's pod-netns rules,
 /// the Ambient per-pod-netns and host-netns placements, and their fail-closed
 /// guards), whatever `exclude_ports` says, because the Ambient producer clears
-/// the implicit excludes and the Sidecar excludes are shared with TCP. An
-/// operator who lists 53 in `include_outbound_ports` asked for DNS to be
-/// captured, so that keeps it captured.
+/// the implicit excludes and the Sidecar excludes are shared with TCP. DNS
+/// stays captured when the operator asked for it: `udp_dns_capture_enabled`
+/// (`FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED`, the Ambient opt-out) or port 53 in
+/// `include_outbound_ports` (the Sidecar `includeOutboundPorts` annotation).
 pub fn udp_exclude_ports(config: &CaptureConfig) -> Vec<u16> {
     let mut ports = config.exclude_ports.clone();
-    if !ports.contains(&DNS_UDP_PORT) && !config.include_outbound_ports.contains(&DNS_UDP_PORT) {
+    if !config.udp_dns_capture_enabled
+        && !ports.contains(&DNS_UDP_PORT)
+        && !config.include_outbound_ports.contains(&DNS_UDP_PORT)
+    {
         ports.push(DNS_UDP_PORT);
     }
     ports
@@ -2876,6 +2891,20 @@ fn udp_tproxy_commands_for_family(
                 "mangle",
                 "FERRUM_MESH_UDP_INBOUND",
                 &format!("-p udp --dport {port} -j RETURN"),
+            ));
+        }
+        // Replies to the pod's own uncaptured egress (issue #7852). An outbound
+        // datagram to an excluded port (DNS included) leaves uncaptured, but its
+        // reply is pod-destined and would otherwise hit the catch-all below:
+        // TPROXY finds the app's own non-transparent socket and drops it. Only
+        // a conntrack-ESTABLISHED reply from that port returns, so a fresh
+        // inbound datagram with a forged source port is still captured.
+        for port in udp_exclude_ports(config) {
+            commands.push(idempotent_append(
+                binary,
+                "mangle",
+                "FERRUM_MESH_UDP_INBOUND",
+                &format!("-p udp --sport {port} -m conntrack --ctstate ESTABLISHED -j RETURN"),
             ));
         }
         // Inbound catch-all scoped to a LOCAL destination (the pod's own IP) so it

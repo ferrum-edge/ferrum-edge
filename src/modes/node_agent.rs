@@ -12436,6 +12436,7 @@ mod tests {
                 udp_capture_enabled: false,
                 udp_outbound_port: crate::capture::DEFAULT_UDP_OUTBOUND_PORT,
                 tproxy_mark: crate::capture::DEFAULT_TPROXY_MARK,
+                udp_dns_capture_enabled: false,
                 host_netns: true,
             },
             cgroup_root: "/sys/fs/cgroup".to_string(),

@@ -4482,7 +4482,9 @@ local `UdpSocket` behind the [Inbound Relay Destination Guard](#inbound-relay-de
 A datagram matching no declared mesh UDP destination is dropped. For that reason every UDP
 capture chain (Sidecar, both Ambient placements, and their fail-closed guards) lets
 destination port 53 through uncaptured, so pods keep resolving names through cluster DNS
-(issue #7852). Listing 53 in the include ports keeps it captured.
+(issue #7852). Sidecar also lets the conntrack-established replies through its inbound
+catch-all. To mesh a UDP Service on port 53, set `FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED=true`
+(Ambient) or include port 53 (Sidecar `includeOutboundPorts`).
 
 **Fail-closed guarantees.**
 

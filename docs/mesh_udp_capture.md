@@ -396,8 +396,12 @@ per-datagram recoverable original address, and there is no UDP equivalent of
   sidecar's `1337` or implicit port exclusions here would fail OPEN. The one exception
   is DNS: every UDP capture chain and fail-closed guard RETURNs destination port 53
   (`capture::udp_exclude_ports`, issue #7852), because cluster DNS is never a mesh UDP
-  destination and capturing it would drop every lookup. An include list naming 53
-  keeps DNS captured.
+  destination and capturing it would drop every lookup.
+  `FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED=true` keeps DNS captured (for a mesh UDP
+  Service on port 53). The Sidecar injector honors an `includeOutboundPorts` 53
+  instead, and its inbound catch-all RETURNs conntrack-established replies from
+  every UDP-excluded port, so the reply to an uncaptured query is not TPROXY'd into
+  the app's own socket and dropped.
   **Scoped policy:** the registry-derived source workload SPIFFE ID and pod UID are
   fixed per capture manager and stamped into the already-authenticated HBONE baggage
   on every `udp` CONNECT. Destination `mesh_authz` evaluates the `udp` CONNECT against
