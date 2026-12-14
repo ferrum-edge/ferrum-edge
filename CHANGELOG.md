@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **ACME order for a directory name that resolves to a private address now reports the egress policy** (#7706): the public-only ACME connector refused the connection, but hyper wrapped the refusal as `client error (Connect)`, so the order request answered an opaque `502` that looked like an unreachable CA. The connector's refusal is now recognised anywhere in the error's source chain and answered as the existing `400` egress-policy error, with fixed wording that names neither the host nor the address. `docs/admin_api.md` now states that ACME CAs on private or reserved addresses are not supported.
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example
