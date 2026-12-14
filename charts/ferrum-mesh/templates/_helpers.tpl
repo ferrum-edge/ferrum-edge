@@ -1679,3 +1679,48 @@ acknowledgement.
 {{- fail "crds.skipInstallAcknowledged=true is only valid when crds.install=false" -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Whether the node-agent DaemonSet must remove a Ferrum-owned chained CNI
+configuration while `nodeAgent.cni.enabled` is false (issue #7853).
+
+Turning CNI off with `helm upgrade` removes the installer, the rollback watcher
+and the node-agent's CNI socket, but not the conflist on each node, which then
+points every pod ADD at a socket nothing serves. `helm upgrade` fires no
+pre-delete hook, so the node-agent itself must clean up, and only it reaches
+every node.
+
+`nodeAgent.cni.cleanupWhenDisabled`:
+- `auto` (default): only when the installed node-agent DaemonSet still carries
+  the CNI installer (CNI is being turned off now) or this cleanup step (a
+  previous disabling upgrade, kept until the operator says `never`, so a node
+  that was down during that rollout is still cleaned). `lookup` sees nothing
+  under `helm template` or a client-side dry run, so those render no cleanup.
+- `always`: render it whenever CNI is off, e.g. after disabling CNI with a chart
+  that predates this step, or under a GitOps tool that cannot `lookup`.
+- `never`: never render it.
+
+Returns "true" or "".
+*/}}
+{{- define "ferrum-mesh.nodeAgentCniDisabledCleanup" -}}
+{{- $cni := .Values.nodeAgent.cni | default dict -}}
+{{- if and .Values.nodeAgent.enabled (not $cni.enabled) -}}
+{{- $mode := toString (default "auto" $cni.cleanupWhenDisabled) -}}
+{{- if eq $mode "always" -}}
+true
+{{- else if eq $mode "auto" -}}
+{{- $found := false -}}
+{{- $installed := lookup "apps/v1" "DaemonSet" .Release.Namespace "ferrum-mesh-node-agent" -}}
+{{- if $installed -}}
+{{- range (dig "spec" "template" "spec" "initContainers" (list) $installed) -}}
+{{- if has (toString (get . "name")) (list "ferrum-cni-installer" "ferrum-cni-disabled-cleanup") -}}
+{{- $found = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $found -}}
+true
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

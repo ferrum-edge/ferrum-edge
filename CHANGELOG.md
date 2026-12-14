@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **ferrum-mesh chart: turning CNI off with `helm upgrade` now removes the chain.** Setting `nodeAgent.cni.enabled=false` on an existing release removed the installer and the node-agent's CNI socket but left the Ferrum conflist on every node, so every new pod there failed CNI ADD. While CNI is off, the node-agent now runs `ferrum-cni uninstall` (this release's artifacts only) as the `ferrum-cni-disabled-cleanup` init container, and the `helm uninstall` hook stays rendered. New `nodeAgent.cni.cleanupWhenDisabled` (`auto` default: only when the installed DaemonSet had CNI or this cleanup; `always`; `never`). (#7853)
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example

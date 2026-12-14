@@ -982,6 +982,14 @@
             "enabled": {
               "type": "boolean"
             },
+            "cleanupWhenDisabled": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "always",
+                "never"
+              ]
+            },
             "chainedWith": {
               "type": "string"
             },

@@ -52,6 +52,7 @@
 */ -}}
 {{- $cniOwnerId := printf "%s/%s" .Release.Namespace .Release.Name }}
 {{- $cniRollback := dict "enabled" false }}
+{{- $cniDisabledCleanup := eq (include "ferrum-mesh.nodeAgentCniDisabledCleanup" .) "true" }}
 {{- if and $cni $cni.enabled }}
 {{- $cniSocketPath = printf "%s/%s" $cni.hostSocketDir $cni.socketFileName }}
 {{- if $cni.rollback }}{{ $cniRollback = $cni.rollback }}{{ end }}
@@ -394,6 +395,44 @@ spec:
               mountPath: {{ $cni.hostConfDir }}
             - name: host-ferrum-socket-dir
               mountPath: {{ $cni.hostSocketDir }}
+      {{- else if $cniDisabledCleanup }}
+      initContainers:
+        # CNI is off, but an earlier revision chained ferrum-cni on this node
+        # (issue #7853). That conflist routes every pod ADD to a socket this
+        # node-agent no longer serves, so remove it before the agent starts.
+        # `ferrum-cni uninstall` removes only artifacts whose ownership marker
+        # names this release (owner only, so whichever revision installed it),
+        # is a no-op on a node with no chain, and fails, keeping this pod in
+        # Init, if the conflist at this name is not Ferrum's: inspect it and
+        # remove it by hand (docs/node_agent.md "Recovering a node").
+        - name: ferrum-cni-disabled-cleanup
+          image: {{ $nodeAgentImage | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /app/ferrum-cni
+            - uninstall
+          env:
+            - name: HOST_BIN_DIR
+              value: {{ $cni.hostBinDir | quote }}
+            - name: HOST_CONF_DIR
+              value: {{ $cni.hostConfDir | quote }}
+            - name: CONF_FILE_NAME
+              value: {{ $cni.confFileName | quote }}
+            - name: EXPECTED_OWNER
+              value: {{ $cniOwnerId | quote }}
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: host-cni-bin
+              mountPath: {{ $cni.hostBinDir }}
+            - name: host-cni-conf
+              mountPath: {{ $cni.hostConfDir }}
       {{- end }}
       containers:
         - name: ferrum-edge
@@ -654,6 +693,15 @@ spec:
         - name: host-ferrum-socket-dir
           hostPath:
             path: {{ $cni.hostSocketDir }}
+            type: DirectoryOrCreate
+        {{- else if $cniDisabledCleanup }}
+        - name: host-cni-bin
+          hostPath:
+            path: {{ $cni.hostBinDir }}
+            type: DirectoryOrCreate
+        - name: host-cni-conf
+          hostPath:
+            path: {{ $cni.hostConfDir }}
             type: DirectoryOrCreate
         {{- end }}
         {{- if $nodeAgentPublishesRegistry }}
