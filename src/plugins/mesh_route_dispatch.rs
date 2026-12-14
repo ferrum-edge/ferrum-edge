@@ -3397,7 +3397,16 @@ fn build_redirect_response(
         authority.map(
             |authority| match resolve_redirect_authority_port(ctx, redirect, scheme) {
                 Some(port) => authority_with_redirect_port(authority, port, scheme),
-                None => authority.to_string(),
+                // A port embedded in the authority (configured or inherited
+                // from the request) is normalized against the effective scheme
+                // too, so `authority: host:443` renders like `authority: host`
+                // + `port: 443` (#7735).
+                None => match authority_embedded_port(authority) {
+                    Some(port) if redirect_port_is_scheme_default(port, scheme) => {
+                        authority_without_port(authority)
+                    }
+                    _ => authority.to_string(),
+                },
             },
         );
     let mut path = redirect
@@ -3522,6 +3531,22 @@ fn authority_with_redirect_port(authority: &str, port: u16, scheme: &str) -> Str
 fn redirect_port_is_scheme_default(port: u16, scheme: &str) -> bool {
     (port == 80 && scheme.eq_ignore_ascii_case("http"))
         || (port == 443 && scheme.eq_ignore_ascii_case("https"))
+}
+
+/// The decimal port an authority carries (`host:port` or `[v6]:port`), if any.
+fn authority_embedded_port(authority: &str) -> Option<u16> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        return rest[end + 1..].strip_prefix(':')?.parse().ok();
+    }
+    if authority.matches(':').count() != 1 {
+        return None;
+    }
+    let (host, port) = authority.rsplit_once(':')?;
+    if host.is_empty() {
+        return None;
+    }
+    port.parse().ok()
 }
 
 fn authority_without_port(authority: &str) -> String {
