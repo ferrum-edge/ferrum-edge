@@ -661,6 +661,7 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
             }
         };
         secrets::emit_deferred_startup_warnings();
+        crate::plugins::utils::metadata_redaction::init_operator_metadata_lists();
         // Printed after logging init so any warning emitted by a later stage
         // still has a live subscriber, and before `execute_validate()` so the
         // report reads in resolution order: secrets, then settings, then spec.
@@ -707,6 +708,9 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
         }
     };
     secrets::emit_deferred_startup_warnings();
+    // Parse the metadata allowlist now so its ignored-entry warnings are part
+    // of startup output, not of the first request's logs (issue #7693).
+    crate::plugins::utils::metadata_redaction::init_operator_metadata_lists();
 
     // Raise the soft FD cap to the hard cap before any subsystem opens
     // sockets. The call never asks for privileges we don't have (it caps at

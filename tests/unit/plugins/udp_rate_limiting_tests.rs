@@ -1571,3 +1571,75 @@ fn concurrent_two_axis_datagrams_keep_a_serial_outcome() {
         );
     }
 }
+
+fn local_fallback_decisions_total() -> u64 {
+    ferrum_edge::plugins::prometheus_metrics::global_registry()
+        .render_uncached()
+        .lines()
+        .filter(|line| line.starts_with("ferrum_rate_limit_local_fallback_decisions_total"))
+        .filter_map(|line| line.rsplit_once(' ')?.1.parse::<u64>().ok())
+        .sum()
+}
+
+/// Issue #7663: every datagram decision served on the per-process fallback
+/// budget is counted in `ferrum_rate_limit_local_fallback_decisions_total`,
+/// as `rate_limiting` counts its requests. The counter is process-global and
+/// only increases, so concurrent tests can only add to the delta.
+#[tokio::test]
+async fn local_fallback_datagram_decisions_are_counted() {
+    let plugin = make_plugin(json!({
+        "datagrams_per_second": 1000,
+        "sync_mode": "redis",
+        "redis_url": "redis://127.0.0.1:9/0",
+        "redis_health_check_interval_seconds": 3600,
+        "redis_failure_policy": "local_fallback"
+    }));
+    let before = local_fallback_decisions_total();
+    for _ in 0..5 {
+        assert_eq!(
+            plugin.on_udp_datagram(&make_ctx("192.0.2.77", 64)).await,
+            UdpDatagramVerdict::Forward,
+            "local_fallback admits on per-process state"
+        );
+    }
+    let after = local_fallback_decisions_total();
+    assert!(
+        after >= before + 5,
+        "five fallback datagram decisions must be counted: before={before} after={after}"
+    );
+}
+
+/// Every Redis-capable rate-limit plugin counts fallback decisions. A new
+/// limiter that takes admission decisions on the shared backend must join
+/// this table and publish the counter too.
+#[test]
+fn every_rate_limit_plugin_counts_local_fallback_decisions() {
+    for (plugin, source) in [
+        (
+            "rate_limiting",
+            include_str!("../../../src/plugins/rate_limiting.rs"),
+        ),
+        (
+            "ws_rate_limiting",
+            include_str!("../../../src/plugins/ws_rate_limiting.rs"),
+        ),
+        (
+            "udp_rate_limiting",
+            include_str!("../../../src/plugins/udp_rate_limiting.rs"),
+        ),
+        ("graphql", include_str!("../../../src/plugins/graphql.rs")),
+        (
+            "grpc_method_router",
+            include_str!("../../../src/plugins/grpc_method_router.rs"),
+        ),
+        (
+            "ai_rate_limiter",
+            include_str!("../../../src/plugins/ai_rate_limiter.rs"),
+        ),
+    ] {
+        assert!(
+            source.contains("record_rate_limit_local_fallback_decision()"),
+            "{plugin} must count decisions served on the fallback budget"
+        );
+    }
+}

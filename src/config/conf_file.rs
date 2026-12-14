@@ -55,6 +55,32 @@ pub fn resolve_ferrum_var(key: &str) -> Option<String> {
     conf_value_from_cached(CONF_FILE_CACHE.get_or_init(ConfFile::load_uncached), key)
 }
 
+/// Resolve `FERRUM_MODE` from the environment or `ferrum.conf`.
+///
+/// Precedence is the usual **env var > conf file**, except that an empty or
+/// whitespace-only value configures nothing at either level and is treated as
+/// unset, as `FERRUM_CONF_PATH` already is: no mode is blank, so an exported
+/// `FERRUM_MODE=` must not hide the mode `ferrum.conf` selects.
+pub fn resolve_ferrum_mode_var() -> Option<String> {
+    let env_value = std::env::var("FERRUM_MODE").ok();
+    let conf_value = conf_value_from_cached(
+        CONF_FILE_CACHE.get_or_init(ConfFile::load_uncached),
+        "FERRUM_MODE",
+    );
+    configured_mode_from(env_value.as_deref(), conf_value.as_deref())
+}
+
+/// Precedence half of [`resolve_ferrum_mode_var`]: the environment value
+/// unless it is blank, then the conf-file value unless it is blank.
+#[doc(hidden)]
+pub fn configured_mode_from(env_value: Option<&str>, conf_value: Option<&str>) -> Option<String> {
+    [env_value, conf_value]
+        .into_iter()
+        .flatten()
+        .find(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+}
+
 /// Fallible single-key variant of [`resolve_ferrum_var`].
 ///
 /// Precedence matches [`resolve_ferrum_var`] and `EnvConfig`'s `resolve_var`:
