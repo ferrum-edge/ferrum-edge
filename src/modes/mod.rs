@@ -206,12 +206,12 @@ pub(crate) fn start_acme_renewal_scheduler(
         return None;
     }
 
+    // A build without `acme` never gets here with the flag on:
+    // `EnvConfig::validate_acme_renewal_feature` refuses it at `validate` and
+    // at startup (issue #7705).
     #[cfg(not(feature = "acme"))]
     {
         let _ = (dns_cache, shutdown_rx);
-        warn!(
-            "FERRUM_ACME_AUTO_RENEW_ENABLED=true but this binary was built without the 'acme' feature"
-        );
         None
     }
 

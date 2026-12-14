@@ -33,6 +33,51 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Upgrading to the next release (unreleased)
+
+These changes are on `main` and ship in the next 1.x release. Some refuse a
+configuration that 1.1.1 accepted; check each section before upgrading.
+
+### ACME auto-renew is refused on a build without the `acme` feature (#7705)
+
+**Who is affected:** every `database`, `file` or `dp` deployment that sets
+`FERRUM_ACME_AUTO_RENEW_ENABLED=true` (in the environment, a chart value or
+`ferrum.conf`) and runs a binary built without the optional `acme` Cargo
+feature. Every published release image and binary, including the `-ebpf` and
+`-ebpf-tools` variants, is built without it. Such a binary has no ACME renewal
+scheduler: up to 1.1.1 it logged one WARN at startup and renewed nothing. It
+now **refuses to start**. `ferrum-edge validate` exits non-zero with:
+
+```text
+Validation error: Settings validation failed: FERRUM_ACME_AUTO_RENEW_ENABLED=true requires a build with the `acme` Cargo feature; this binary was built without it, so it has no renewal scheduler and certificates would silently stop renewing
+```
+
+and `ferrum-edge run` logs the same message after `Configuration error:` and
+exits with status `1` before binding any listener. Other modes already refused
+the flag (#7251);
+on a build without `acme` they now report this message instead.
+
+**How to check before upgrading:** look for the flag wherever the gateway's
+settings come from, for example:
+
+```bash
+env | grep FERRUM_ACME_AUTO_RENEW_ENABLED
+grep -n FERRUM_ACME_AUTO_RENEW_ENABLED /path/to/ferrum.conf
+kubectl get deploy,sts,ds,configmap -A -o yaml | grep -n -A1 FERRUM_ACME_AUTO_RENEW_ENABLED
+```
+
+or run the new binary's `ferrum-edge validate` with the production settings
+(same environment and `-s`/`FERRUM_CONF_PATH` file) and look for the message
+above.
+
+**How to fix:** on a published image, remove `FERRUM_ACME_AUTO_RENEW_ENABLED`
+or set it to `false`. Nothing changes at runtime, because those images never
+renewed anything with it; keep renewing `acme://` certificates out of band and
+re-import them. To have Ferrum renew them, deploy a build with the feature
+instead (`docker build --build-arg FEATURES=acme,cloud-secrets .` or
+`cargo build --release --features acme,cloud-secrets`; see
+[configuration.md](configuration.md#tls-material-sources)).
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database
