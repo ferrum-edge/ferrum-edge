@@ -24,7 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` bound never ran because the DP counted
   stream reachability as freshness. Every ConfigSync frame now carries the CP's
   configuration-source staleness (`ConfigUpdate.config_source_stale_ms`, `0`
-  while the source is reachable). While it is non-zero the DP measures its
+  while the source is reachable; also non-zero when no poll has completed for
+  three poll intervals, and for one namespace's DPs while that namespace's
+  loads keep failing). While it is non-zero the DP measures its
   bound from the CP's last successful source sync (authenticated `/health`
   reports `reason: cp_source_unavailable` and `cp_source_stale_seconds`, then
   `stale` at the bound), dates any snapshot that CP serves from cache at that

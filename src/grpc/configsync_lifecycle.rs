@@ -1242,6 +1242,11 @@ impl CpSourceFailoverState {
     }
 }
 
+/// Floor of the poll-stall threshold of [`CpConfigSourceFreshness`]: a CP
+/// reports its source stale once no poll has completed for three poll
+/// intervals, and never sooner than this.
+pub const CONFIGSYNC_SOURCE_STALL_FLOOR_SECS: u64 = 60;
+
 /// CP-side freshness of its own configuration source (issue #7639).
 ///
 /// The CP keeps serving cached configuration when its database is unreachable.
@@ -1252,8 +1257,12 @@ impl CpSourceFailoverState {
 /// `available` is the CP's shared `db_available` flag (the same atomic behind
 /// `ferrum_database_config_source_connected`). The poll loop calls
 /// [`Self::observe`] after every poll, which records the instant of the last
-/// poll that left the source available. Stamps are monotonic offsets from
-/// `epoch`, so a wall-clock step cannot move them.
+/// poll that left the source available. The source is reported stale when the
+/// flag is down, when no poll has completed for the stall threshold (a poll
+/// hung on a database that stopped answering leaves the flag up), and, for one
+/// namespace, while that namespace's loads keep failing even though others
+/// succeed ([`Self::record_namespace_load_failures`]). Stamps are monotonic
+/// offsets from `epoch`, so a wall-clock step cannot move them.
 #[derive(Debug)]
 pub struct CpConfigSourceFreshness {
     epoch: std::time::Instant,
@@ -1262,19 +1271,39 @@ pub struct CpConfigSourceFreshness {
     /// the source available. Starts at `0`: the CP reaches this point only
     /// after its initial load.
     last_available_ms: AtomicU64,
+    /// No completed poll for longer than this reports the source stale even
+    /// while `available` is still set.
+    stall_after_ms: u64,
+    /// Namespaces whose most recent load failed, each with the offset of the
+    /// last observation before its failures began.
+    namespace_failures: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 impl CpConfigSourceFreshness {
-    pub fn new(available: std::sync::Arc<AtomicBool>) -> Self {
-        Self::new_at(std::time::Instant::now(), available)
+    /// `poll_interval` is the CP's `FERRUM_DB_POLL_INTERVAL`; the stall
+    /// threshold is three of them, floored at
+    /// [`CONFIGSYNC_SOURCE_STALL_FLOOR_SECS`].
+    pub fn new(available: std::sync::Arc<AtomicBool>, poll_interval: std::time::Duration) -> Self {
+        Self::new_at(std::time::Instant::now(), available, poll_interval)
     }
 
     /// [`Self::new`] with an explicit monotonic base (tests).
-    pub fn new_at(epoch: std::time::Instant, available: std::sync::Arc<AtomicBool>) -> Self {
+    pub fn new_at(
+        epoch: std::time::Instant,
+        available: std::sync::Arc<AtomicBool>,
+        poll_interval: std::time::Duration,
+    ) -> Self {
+        let stall_after = poll_interval
+            .saturating_mul(3)
+            .max(std::time::Duration::from_secs(
+                CONFIGSYNC_SOURCE_STALL_FLOOR_SECS,
+            ));
         Self {
             epoch,
             available,
             last_available_ms: AtomicU64::new(0),
+            stall_after_ms: u64::try_from(stall_after.as_millis()).unwrap_or(u64::MAX),
+            namespace_failures: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -1296,21 +1325,57 @@ impl CpConfigSourceFreshness {
         }
     }
 
-    /// The `ConfigUpdate.config_source_stale_ms` value for a frame sent now:
-    /// `0` while the source is available, otherwise the milliseconds since the
-    /// last successful sync (at least `1`, so it never reads as available).
-    pub fn stale_ms(&self) -> u64 {
-        self.stale_ms_at(std::time::Instant::now())
+    /// Record which namespaces failed to load in a poll that covered every
+    /// namespace the CP serves (an incremental poll or a full reload that
+    /// otherwise succeeded). A namespace that keeps failing keeps the date its
+    /// failures began; any namespace not listed loaded and is cleared.
+    pub fn record_namespace_load_failures<'a>(&self, failed: impl IntoIterator<Item = &'a str>) {
+        let since = self.last_available_ms.load(Ordering::Relaxed);
+        let mut failures = self
+            .namespace_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = std::collections::HashMap::new();
+        for namespace in failed {
+            let began = failures.get(namespace).copied().unwrap_or(since);
+            next.insert(namespace.to_string(), began);
+        }
+        *failures = next;
     }
 
-    /// [`Self::stale_ms`] with an explicit instant (tests).
+    /// The `ConfigUpdate.config_source_stale_ms` value for a frame sent now to
+    /// a DP of `namespace`: `0` while its configuration is current, otherwise
+    /// the milliseconds since its last successful sync (at least `1`, so it
+    /// never reads as available).
+    pub fn stale_ms_for(&self, namespace: &str) -> u64 {
+        self.stale_ms_for_at(namespace, std::time::Instant::now())
+    }
+
+    /// [`Self::stale_ms_for`] with an explicit instant (tests).
+    pub fn stale_ms_for_at(&self, namespace: &str, now: std::time::Instant) -> u64 {
+        let source = self.stale_ms_at(now);
+        let namespace_failed_since = self
+            .namespace_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(namespace)
+            .copied();
+        match namespace_failed_since {
+            Some(since) => source.max(self.offset_ms(now).saturating_sub(since).max(1)),
+            None => source,
+        }
+    }
+
+    /// Source-wide staleness, ignoring per-namespace failures: `0` while the
+    /// source is available and polls keep completing.
     pub fn stale_ms_at(&self, now: std::time::Instant) -> u64 {
-        if self.available.load(Ordering::Relaxed) {
+        let elapsed = self
+            .offset_ms(now)
+            .saturating_sub(self.last_available_ms.load(Ordering::Relaxed));
+        if self.available.load(Ordering::Relaxed) && elapsed <= self.stall_after_ms {
             return 0;
         }
-        self.offset_ms(now)
-            .saturating_sub(self.last_available_ms.load(Ordering::Relaxed))
-            .max(1)
+        elapsed.max(1)
     }
 }
 

@@ -1544,29 +1544,43 @@ struct StreamSourceState {
     stale_seen: bool,
     /// When to re-probe the other CPs while staying on this source-stale CP.
     reprobe_at: Option<tokio::time::Instant>,
+    /// This CP reported a reachable source before its FULL_SNAPSHOT applied.
+    /// The failover round restarts only once that snapshot is accepted, so a
+    /// CP with a reachable source but unusable configuration cannot keep the
+    /// DP cycling away from a usable source-stale CP.
+    reset_round_on_apply: bool,
 }
 
 /// Apply the configuration-source freshness a CP stamped on an admitted frame
 /// (issue #7639) and decide whether the stream should end.
 ///
-/// The staleness is recorded on the DP freshness tracker first, so the bound
-/// measures from the CP's last successful source sync before anything from
-/// the frame is applied. A CP that reports an unavailable source is left for
-/// the next CP while [`CpSourceFailoverState`] says untried CPs remain;
-/// otherwise the DP stays and re-probes after `reprobe_after`. A source that
-/// recovers after this DP latched stale triggers a resubscribe.
+/// A CP that reports an unavailable source before this stream applied its
+/// FULL_SNAPSHOT is left for the next CP while [`CpSourceFailoverState`] says
+/// untried CPs remain, without recording its staleness: the DP's
+/// configuration still comes from an earlier stream, so this CP's source says
+/// nothing about it (a failed primary retry must not latch a DP that is
+/// serving a healthy fallback's configuration). Otherwise the staleness is
+/// recorded on the DP freshness tracker before anything from the frame is
+/// applied, so the bound measures from the CP's last successful source sync;
+/// a stream whose own configuration came from this CP still leaves when
+/// untried CPs remain, and when none do the DP stays and re-probes after
+/// `reprobe_after`. A source that recovers after this DP latched stale
+/// triggers a resubscribe.
 fn observe_cp_source_frame(
     config_source_stale_ms: u64,
+    base_applied: bool,
     cp_count: usize,
     source_failover: &mut CpSourceFailoverState,
     stream: &mut StreamSourceState,
     reprobe_after: Duration,
 ) -> Option<DpStreamEnd> {
-    crate::dp_config_freshness::record_cp_source_status(Duration::from_millis(
-        config_source_stale_ms,
-    ));
     if config_source_stale_ms == 0 {
-        source_failover.reset();
+        crate::dp_config_freshness::record_cp_source_status(Duration::ZERO);
+        if base_applied {
+            source_failover.reset();
+        } else {
+            stream.reset_round_on_apply = true;
+        }
         stream.reprobe_at = None;
         if stream.stale_seen && crate::dp_config_freshness::is_stale() {
             return Some(DpStreamEnd::CpSourceRecovered);
@@ -1574,6 +1588,13 @@ fn observe_cp_source_frame(
         stream.stale_seen = false;
         return None;
     }
+    stream.reset_round_on_apply = false;
+    if !base_applied && source_failover.should_leave(cp_count) {
+        return Some(DpStreamEnd::CpSourceUnavailable { reprobe: false });
+    }
+    crate::dp_config_freshness::record_cp_source_status(Duration::from_millis(
+        config_source_stale_ms,
+    ));
     stream.stale_seen = true;
     if source_failover.should_leave(cp_count) {
         return Some(DpStreamEnd::CpSourceUnavailable { reprobe: false });
@@ -2685,6 +2706,7 @@ async fn connect_and_subscribe_with_startup_ready_inner(
             );
             if let Some(end) = observe_cp_source_frame(
                 update.config_source_stale_ms,
+                subscription.base_applied,
                 cp_count,
                 source_failover,
                 &mut source_state,
@@ -2700,6 +2722,7 @@ async fn connect_and_subscribe_with_startup_ready_inner(
         // dated at that CP's last source sync (issue #7639).
         if let Some(end) = observe_cp_source_frame(
             update.config_source_stale_ms,
+            subscription.base_applied,
             cp_count,
             source_failover,
             &mut source_state,
@@ -3031,6 +3054,12 @@ async fn connect_and_subscribe_with_startup_ready_inner(
                         );
                         let first_base_on_subscription = !subscription.base_applied;
                         subscription.note_full_snapshot_accepted();
+                        // A CP that reported a reachable source has now also
+                        // delivered usable configuration: restart the
+                        // source-failover round (issue #7639).
+                        if std::mem::take(&mut source_state.reset_round_on_apply) {
+                            source_failover.reset();
+                        }
                         if first_base_on_subscription && !skip_startup_readiness_work {
                             // Bind failures are non-fatal in DP mode —
                             // do not tear down a healthy ConfigSync

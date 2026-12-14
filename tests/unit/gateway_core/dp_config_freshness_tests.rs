@@ -932,19 +932,46 @@ fn a_handoff_away_from_a_source_stale_cp_keeps_its_clock() {
     );
 }
 
-/// A reported sync older than this process is clamped to process start rather
-/// than underflowing.
+/// A reported sync older than this process keeps its real age (review of
+/// #7639): it is not clamped to process start.
 #[test]
-fn a_cp_source_sync_older_than_the_process_is_clamped_to_its_start() {
+fn a_cp_source_sync_older_than_the_process_keeps_its_age() {
+    // A freshly (re)started DP attaches to a CP that lost its source two hours
+    // ago. Its cached snapshot is two hours old: the DP must not grant it a new
+    // bound from its own start, or restarts would extend revoked access.
     let epoch = epoch();
+    let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_cp_source_status_at(at(epoch, 5), secs(7_200));
+    freshness.record_snapshot_applied_at(at(epoch, 5));
+    let snapshot = freshness.evaluate_at(at(epoch, 6));
+    assert!(snapshot.stale);
+    assert_eq!(snapshot.cp_source_stale_seconds, 7_201);
+    assert!(freshness.next_stale_deadline_at(at(epoch, 6)).is_none());
+
+    // An absurd reported age neither wraps nor un-latches.
     let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
     freshness.record_cp_connected_at(epoch);
     freshness.record_snapshot_applied_at(epoch);
     freshness.record_cp_source_status_at(at(epoch, 5), Duration::from_secs(u64::MAX / 2));
-    let snapshot = freshness.evaluate_at(at(epoch, 599));
-    assert!(!snapshot.stale);
-    assert_eq!(snapshot.cp_source_stale_seconds, 599);
-    assert!(freshness.evaluate_at(at(epoch, 600)).stale);
+    assert!(freshness.evaluate_at(at(epoch, 6)).stale);
+}
+
+/// Before the bound, a source age that predates the process schedules the
+/// latch from the CP's real sync, not from the DP's start.
+#[test]
+fn a_cp_source_sync_older_than_the_process_schedules_from_the_sync() {
+    let epoch = epoch();
+    let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_snapshot_applied_at(epoch);
+    freshness.record_cp_source_status_at(at(epoch, 10), secs(500));
+    assert_eq!(
+        freshness.next_stale_deadline_at(at(epoch, 10)),
+        Some(at(epoch, 110))
+    );
+    assert!(!freshness.evaluate_at(at(epoch, 109)).stale);
+    assert!(freshness.evaluate_at(at(epoch, 110)).stale);
 }
 
 /// A disabled bound never latches on a source-stale CP either.

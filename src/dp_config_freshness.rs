@@ -259,6 +259,11 @@ const OUTCOME_APPLY_FAILED: u8 = 3;
 /// (admission). The remaining bits are the generation.
 const STALE_BIT: u64 = 1;
 
+/// Offset added to `cp_source_synced_ms` so a CP-source sync that predates this
+/// process (a restarted DP attached to a CP that lost its source long ago)
+/// keeps its real age (issue #7639). 2^62 ms is far beyond any reported age.
+const CP_SOURCE_BIAS_MS: u64 = 1 << 62;
+
 /// Fixed-cardinality projection of the freshness state for `/health`, the
 /// Prometheus render pass, and tests.
 #[derive(Clone, Debug, Serialize)]
@@ -329,9 +334,12 @@ pub struct DpConfigFreshness {
     /// is dated at that CP's last successful source sync, not at the apply: it
     /// carries no newer knowledge than that (issue #7639).
     last_applied_ms: AtomicU64,
-    /// Offset of the attached CP's last successful configuration-source sync,
-    /// stored as `offset_ms + 1`, while that CP reports its source unavailable;
-    /// `0` while the CP's source is reachable or unreported (issue #7639).
+    /// Offset of the attached CP's last successful configuration-source sync
+    /// while that CP reports its source unavailable, stored as
+    /// `offset_ms + 1 + CP_SOURCE_BIAS_MS` so a sync older than this process
+    /// stays representable (a restarted DP must not date it at its own
+    /// start); `0` while the CP's source is reachable or unreported
+    /// (issue #7639).
     /// Updated from every admitted CP frame. While the DP is not `Lost` this is
     /// the base the bound is measured from.
     cp_source_synced_ms: AtomicU64,
@@ -504,17 +512,32 @@ impl DpConfigFreshness {
         let synced = if stale_for.is_zero() {
             0
         } else {
-            let stale_ms = u64::try_from(stale_for.as_millis()).unwrap_or(u64::MAX);
-            // `offset_ms + 1` encoding, floored at the epoch: a sync older than
-            // this process is dated at process start, which is already the
-            // oldest base the bound measures from.
-            self.stamp(now).saturating_sub(stale_ms).max(1)
+            let stale_ms = u64::try_from(stale_for.as_millis())
+                .unwrap_or(u64::MAX)
+                .min(CP_SOURCE_BIAS_MS);
+            // Biased so a sync older than this process keeps its real age: a
+            // freshly restarted DP attached to a CP that lost its source hours
+            // ago is already past the bound, not granted a new one.
+            self.stamp(now)
+                .saturating_add(CP_SOURCE_BIAS_MS)
+                .saturating_sub(stale_ms)
+                .max(1)
         };
         let previous = self.cp_source_synced_ms.swap(synced, Ordering::AcqRel);
         if previous != synced {
             self.wake();
             self.evaluate_at(now);
         }
+    }
+
+    /// Time since the attached CP's last successful source sync, for a
+    /// non-zero `cp_source_synced_ms` value.
+    fn cp_source_age(&self, synced: u64, now: Instant) -> Duration {
+        Duration::from_millis(
+            self.stamp(now)
+                .saturating_add(CP_SOURCE_BIAS_MS)
+                .saturating_sub(synced),
+        )
     }
 
     /// Whether the attached CP currently reports an unavailable source.
@@ -575,15 +598,23 @@ impl DpConfigFreshness {
         // A snapshot from a CP whose source is unavailable is only as fresh as
         // that CP's last successful source sync (issue #7639).
         let source_synced = self.cp_source_synced_ms.load(Ordering::Acquire);
-        let stamp = match source_synced {
-            0 => self.stamp(now),
-            synced => self.stamp(now).min(synced),
+        let (stamp, source_age) = match source_synced {
+            0 => (self.stamp(now), None),
+            synced => {
+                let age = self.cp_source_age(synced, now);
+                // Dated at the sync, floored at process start (the oldest
+                // date the applied-snapshot stamp can hold).
+                let dated = self
+                    .stamp(now)
+                    .saturating_sub(u64::try_from(age.as_millis()).unwrap_or(u64::MAX))
+                    .max(1);
+                (dated, Some(age))
+            }
         };
         // Such a snapshot cannot clear a stale state its own date already
         // exceeds: keep the sticky bit across the generation bump instead of
         // clearing it and re-latching (which would count a new transition).
-        let still_stale =
-            source_synced != 0 && self.enabled() && self.since_stamp(stamp, now) >= self.max_stale;
+        let still_stale = self.enabled() && source_age.is_some_and(|age| age >= self.max_stale);
         self.disconnected_since_ms.store(0, Ordering::Relaxed);
         self.last_applied_ms.store(stamp, Ordering::Release);
         self.applied_total.fetch_add(1, Ordering::Relaxed);
@@ -684,7 +715,12 @@ impl DpConfigFreshness {
             CpAuthority::Connected | CpAuthority::Reconnecting => {
                 match self.cp_source_synced_ms.load(Ordering::Acquire) {
                     0 => return None,
-                    synced => synced,
+                    synced => {
+                        let remaining = self
+                            .max_stale
+                            .saturating_sub(self.cp_source_age(synced, now));
+                        return now.checked_add(remaining);
+                    }
                 }
             }
         };
@@ -762,7 +798,7 @@ impl DpConfigFreshness {
                     CpAuthority::Connected | CpAuthority::Reconnecting => {
                         match self.cp_source_synced_ms.load(Ordering::Acquire) {
                             0 => false,
-                            synced => self.since_stamp(synced, now) >= self.max_stale,
+                            synced => self.cp_source_age(synced, now) >= self.max_stale,
                         }
                     }
                 };
@@ -810,7 +846,7 @@ impl DpConfigFreshness {
             cp_admission_refused_total: self.cp_admission_refused_total.load(Ordering::Relaxed),
             cp_source_stale_seconds: match self.cp_source_synced_ms.load(Ordering::Acquire) {
                 0 => 0,
-                synced => self.since_stamp(synced, now).as_secs(),
+                synced => self.cp_source_age(synced, now).as_secs(),
             },
         }
     }

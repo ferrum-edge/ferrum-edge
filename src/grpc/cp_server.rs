@@ -3382,7 +3382,7 @@ impl ConfigSync for CpGrpcServer {
                 result.and_then(|mut update| {
                     update.config_source_stale_ms = source_freshness
                         .as_ref()
-                        .map_or(0, |freshness| freshness.stale_ms());
+                        .map_or(0, |freshness| freshness.stale_ms_for(&dp_namespace));
                     Self::check_message_size(&update, &dp_namespace)?;
                     Ok(update)
                 })

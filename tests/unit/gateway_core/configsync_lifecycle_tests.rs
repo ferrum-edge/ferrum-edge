@@ -1825,17 +1825,62 @@ fn subscriber_snapshot_cursor_drops_only_positions_queued_before_its_snapshots()
 // Issue #7639: CP configuration-source freshness and the failover choice.
 // ---------------------------------------------------------------------------
 
+const POLL: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[test]
-fn cp_config_source_freshness_reports_zero_while_the_source_is_available() {
+fn cp_config_source_freshness_reports_zero_while_polls_keep_completing() {
     let epoch = std::time::Instant::now();
     let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let freshness = CpConfigSourceFreshness::new_at(epoch, available);
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available, POLL);
     freshness.observe_at(epoch + std::time::Duration::from_secs(10));
     assert_eq!(
-        freshness.stale_ms_at(epoch + std::time::Duration::from_secs(500)),
+        freshness.stale_ms_at(epoch + std::time::Duration::from_secs(100)),
         0,
-        "an available source is fresh however long since the last poll"
+        "an available source is fresh up to three poll intervals after the last poll"
     );
+    assert_eq!(freshness.stale_ms_for("ferrum"), 0);
+}
+
+/// A poll hung on a database that stopped answering leaves `db_available` set;
+/// once no poll has completed for three intervals the CP reports its source
+/// stale anyway (review of #7639).
+#[test]
+fn cp_config_source_freshness_reports_a_hung_poll_after_three_intervals() {
+    use std::time::Duration;
+    let epoch = std::time::Instant::now();
+    let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available.clone(), POLL);
+    freshness.observe_at(epoch + Duration::from_secs(10));
+    assert_eq!(
+        freshness.stale_ms_at(epoch + Duration::from_secs(101)),
+        91_000
+    );
+    // A short poll interval is floored at 60 s.
+    let short = CpConfigSourceFreshness::new_at(epoch, available, Duration::from_secs(2));
+    assert_eq!(short.stale_ms_at(epoch + Duration::from_secs(60)), 0);
+    assert_eq!(short.stale_ms_at(epoch + Duration::from_secs(61)), 61_000);
+}
+
+/// A namespace whose loads keep failing while others succeed serves cached
+/// configuration: only its DPs see it as stale, measured from before its
+/// failures began (review of #7639).
+#[test]
+fn cp_config_source_freshness_reports_a_failing_namespace_to_its_dps() {
+    use std::time::Duration;
+    let epoch = std::time::Instant::now();
+    let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available, POLL);
+    freshness.observe_at(epoch + Duration::from_secs(30));
+    freshness.record_namespace_load_failures(["tenant-a"]);
+    freshness.observe_at(epoch + Duration::from_secs(60));
+    // Still failing: the date its failures began is kept.
+    freshness.record_namespace_load_failures(["tenant-a"]);
+    let now = epoch + Duration::from_secs(70);
+    assert_eq!(freshness.stale_ms_for_at("tenant-a", now), 40_000);
+    assert_eq!(freshness.stale_ms_for_at("tenant-b", now), 0);
+    // It loads again: cleared.
+    freshness.record_namespace_load_failures(std::iter::empty());
+    assert_eq!(freshness.stale_ms_for_at("tenant-a", now), 0);
 }
 
 #[test]
@@ -1844,7 +1889,7 @@ fn cp_config_source_freshness_measures_from_the_last_available_poll() {
     use std::time::Duration;
     let epoch = std::time::Instant::now();
     let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let freshness = CpConfigSourceFreshness::new_at(epoch, available.clone());
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available.clone(), POLL);
     freshness.observe_at(epoch + Duration::from_secs(30));
     freshness.observe_at(epoch + Duration::from_secs(60));
 
@@ -1880,7 +1925,7 @@ fn cp_config_source_freshness_counts_from_startup_before_any_poll() {
     use std::time::Duration;
     let epoch = std::time::Instant::now();
     let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let freshness = CpConfigSourceFreshness::new_at(epoch, available);
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available, POLL);
     assert_eq!(freshness.stale_ms_at(epoch + Duration::from_secs(7)), 7_000);
 }
 

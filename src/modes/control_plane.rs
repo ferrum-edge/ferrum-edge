@@ -1668,6 +1668,7 @@ fn namespace_rejection_error(rejected_namespaces: &[(String, String)]) -> Option
 /// untouched so a partial reload is never mistaken for proof of a clean
 /// snapshot.
 async fn settle_full_reload_rejection_state(
+    source_freshness: &crate::grpc::configsync_lifecycle::CpConfigSourceFreshness,
     db: &Arc<dyn DatabaseBackend>,
     db_available: &AtomicBool,
     config_rejected: &AtomicBool,
@@ -1675,6 +1676,10 @@ async fn settle_full_reload_rejection_state(
     failed_namespaces: &[String],
     context: &str,
 ) {
+    // A namespace whose load failed is serving cached configuration: its DPs
+    // see that CP-source staleness even though other namespaces loaded
+    // (issue #7639).
+    source_freshness.record_namespace_load_failures(failed_namespaces.iter().map(String::as_str));
     if let Some(rejection) = namespace_rejection_error(rejected_namespaces) {
         crate::modes::record_config_validation_rejection(
             db,
@@ -1744,6 +1749,7 @@ enum CpFailoverFullReloadOutcome {
 
 #[allow(clippy::too_many_arguments)]
 async fn attempt_cp_failover_full_reload(
+    source_freshness: &crate::grpc::configsync_lifecycle::CpConfigSourceFreshness,
     db_poll: &Arc<dyn DatabaseBackend>,
     db_url_for_reconnect: &str,
     nslist: &[String],
@@ -1830,6 +1836,7 @@ async fn attempt_cp_failover_full_reload(
                         poll_slow_threshold_ms,
                     );
                     settle_full_reload_rejection_state(
+                        source_freshness,
                         db_poll,
                         db_available_poll,
                         config_rejected_poll,
@@ -2878,7 +2885,10 @@ pub async fn run(
     // because every ConfigSync frame reports it to the DPs (issue #7639).
     let db_available = Arc::new(AtomicBool::new(true));
     let config_source_freshness = Arc::new(
-        crate::grpc::configsync_lifecycle::CpConfigSourceFreshness::new(db_available.clone()),
+        crate::grpc::configsync_lifecycle::CpConfigSourceFreshness::new(
+            db_available.clone(),
+            Duration::from_secs(env_config.db_poll_interval),
+        ),
     );
     let grpc_server = CpGrpcServer::builder(config_arc.clone(), grpc_secret.clone())
         .channel_capacity(env_config.cp_broadcast_channel_capacity)
@@ -3834,6 +3844,7 @@ pub async fn run(
                                     poll_slow_threshold_ms,
                                 );
                                 settle_full_reload_rejection_state(
+                                    &config_source_freshness,
                                     &db_poll,
                                     &db_available_poll,
                                     &config_rejected_poll,
@@ -3883,6 +3894,7 @@ pub async fn run(
                                     );
                                     if matches!(
                                         attempt_cp_failover_full_reload(
+                                            &config_source_freshness,
                                             &db_poll,
                                             &db_url_for_reconnect,
                                             &nslist,
@@ -3953,6 +3965,9 @@ pub async fn run(
                                 }
                                 db_available_poll.store(true, Ordering::Relaxed);
                                 last_polled_namespaces = nslist.clone();
+                                config_source_freshness.record_namespace_load_failures(
+                                    load_failures.iter().map(|(namespace, _)| namespace.as_str()),
+                                );
 
                                 // Per-namespace delta-load failures are
                                 // connectivity/decode faults, NOT validation
@@ -4178,6 +4193,7 @@ pub async fn run(
                                                 rejected_delta_tracker.record_accepted();
                                                 db_available_poll.store(true, Ordering::Relaxed);
                                                 settle_full_reload_rejection_state(
+                                                    &config_source_freshness,
                                                     &db_poll,
                                                     &db_available_poll,
                                                     &config_rejected_poll,
@@ -4211,6 +4227,7 @@ pub async fn run(
                                                     );
                                                     if matches!(
                                                         attempt_cp_failover_full_reload(
+                                                            &config_source_freshness,
                                                             &db_poll,
                                                             &db_url_for_reconnect,
                                                             &nslist,
@@ -4363,6 +4380,7 @@ pub async fn run(
                                             poll_slow_threshold_ms,
                                         );
                                         settle_full_reload_rejection_state(
+                                            &config_source_freshness,
                                             &db_poll,
                                             &db_available_poll,
                                             &config_rejected_poll,
@@ -4410,6 +4428,7 @@ pub async fn run(
                                         // try failover URLs before giving up.
                                         if matches!(
                                             attempt_cp_failover_full_reload(
+                                                &config_source_freshness,
                                                 &db_poll,
                                                 &db_url_for_reconnect,
                                                 &nslist,
