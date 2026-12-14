@@ -13,7 +13,7 @@
 # dp.cpGrpcUrls below assumes the CP was installed exactly as in cp-values.yaml:
 # release `ferrum-cp` in namespace `ferrum`. For any other CP release name or
 # namespace, edit it (or pass --set dp.cpGrpcUrls=...). The CP release's
-# install NOTES print the URL to use.
+# install NOTES print the Service host and port to use.
 mode: dp
 
 replicaCount: 3
@@ -21,11 +21,14 @@ replicaCount: 3
 dp:
   # Single CP (simple) or comma-separated list for multi-CP failover.
   # Form: http://<cp-release>-ferrum-gateway-grpc.<cp-namespace>.svc:50051
-  # (the CP's gRPC Service is `<cp-fullname>-grpc`; the fullname is just the
-  # release name when that already contains "ferrum-gateway", or the CP's
-  # fullnameOverride). EDIT BOTH PARTS if the CP is not release `ferrum-cp` in
-  # namespace `ferrum`, or the DP never receives config and stays NotReady.
-  # The CP release's install NOTES print the exact URL.
+  # (the CP's gRPC Service is `<cp-fullname>-grpc`. The fullname is
+  # `<cp-release>-<chart name>`, where the chart name is "ferrum-gateway" or
+  # the CP's nameOverride; it is just the release name when that already
+  # contains the chart name; the CP's fullnameOverride replaces it; long
+  # names are truncated to 63 characters). EDIT BOTH PARTS if the CP is not
+  # release `ferrum-cp` in namespace `ferrum`, or the DP never receives config
+  # and stays NotReady. The CP release's install NOTES print the Service host
+  # and port; use http:// for plaintext CP gRPC and https:// when it has TLS.
   cpGrpcUrls: "http://ferrum-cp-ferrum-gateway-grpc.ferrum.svc:50051"
   # failoverPrimaryRetrySeconds: "300"
   # Maximum applied-snapshot age while every CP is unreachable

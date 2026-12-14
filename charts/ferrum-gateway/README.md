@@ -323,10 +323,14 @@ label. The DP example's `dp.cpGrpcUrls`
 release name and its namespace: if you install the CP under another release
 name or in another namespace, set `dp.cpGrpcUrls` to
 `http://<cp-fullname>-grpc.<cp-namespace>.svc:50051`, or the DP never receives
-config and stays NotReady. The CP fullname is `<cp-release>-ferrum-gateway`,
-just `<cp-release>` when the release name already contains `ferrum-gateway`, or
-the CP's `fullnameOverride`; the CP release's install NOTES print the exact URL. The quickstart pair explicitly opts into plaintext ClusterIP gRPC for
-development. Production control planes should remove that opt-in, serve gRPC
+config and stays NotReady. The CP fullname is `<cp-release>-<chart name>`,
+where the chart name is `ferrum-gateway` or the CP's `nameOverride`; it is
+just `<cp-release>` when the release name already contains that chart name, and
+the CP's `fullnameOverride` replaces it outright. Long names are truncated to 63
+characters with the `-grpc` suffix kept. The CP release's install NOTES print
+the Service host and port, not the scheme: use `http://` for plaintext CP gRPC
+and `https://` when it serves TLS. The quickstart pair explicitly opts into
+plaintext ClusterIP gRPC for development. Production control planes should remove that opt-in, serve gRPC
 over TLS (`tls.cpGrpc` or a complete CP cert/key SOURCE pair), and have DPs pin
 CP trust (`tls.dpGrpc`).
 
