@@ -192,6 +192,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spuriously. One context per module path is now shared for the life of the
   process.
 
+- **Security: an injected sidecar now adopts the stricter inbound mTLS
+  posture its own workload's policies select, once, when that workload is
+  published.** Without `FERRUM_MESH_PEER_AUTH_LIVE_RELOAD_ENABLED`, a sidecar
+  fixes its inbound PeerAuthentication posture from its first mesh slice, and
+  that slice usually lacks the sidecar's own workload, because a pod is
+  published only once Ready and its sidecar must start first. Selector-scoped
+  policies and `portLevelMtls` overrides for the workload were therefore not
+  applied to its inbound listener. When the startup slice did not resolve the
+  sidecar's own workload, the first slice that does is now applied once
+  through the live-reload rebuild, provided the posture it selects is no
+  weaker on any port than the one in force (`DISABLE` < `PERMISSIVE` <
+  `STRICT`). Until then the sidecar serves the posture resolved without its
+  workload. Workloads that share a service account should set
+  `FERRUM_MESH_WORKLOAD_LABELS` or use one service account each; see
+  `docs/mesh.md` → "Sidecar: one-time adoption of its own workload's posture".
+  **Upgrade note:** sidecars may tighten their inbound posture shortly after
+  start without a restart. A relaxing selector policy still needs live reload
+  (`FERRUM_MESH_PEER_AUTH_LIVE_RELOAD_ENABLED`). When the stricter inbound
+  listener cannot be built, the slice that publishes the sidecar's workload
+  is now refused, and so is every later slice that would adopt a posture,
+  until the listener can be built. This can happen when the workload's policy
+  selects `STRICT` and a non-production sidecar has no TLS server identity or
+  nothing to verify client certificates with (no client CA bundle and no
+  gateway SVID, which requires `FERRUM_MESH_ALLOW_NO_CA`), or when the startup
+  posture was `DISABLE` and the client CA bundle
+  (`FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH`) cannot be read or parsed.
+  Refused slices are reported to the control plane and the last accepted
+  configuration keeps serving. To fix it, give the sidecar a TLS server
+  identity or client CA and restart it, or make the client CA bundle readable
+  and valid, which the next slice picks up.
+
 ## [1.1.1] - 2026-12-12
 
 1.1.1 is a patch release of Ferrum Edge on the 1.1 line. It updates

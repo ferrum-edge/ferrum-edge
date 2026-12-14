@@ -9462,7 +9462,11 @@ fn peer_auth_effective_mode(pa: &PeerAuthentication, port: u16) -> MtlsMode {
 /// (`Strict` > `Permissive` > `Disable`); the DestinationRule client-side modes
 /// are invalid here and are ranked least-preferred so a stray one can never
 /// outrank — and thereby downgrade — a trusted `Strict`.
-fn peer_auth_mtls_restrictiveness(mode: MtlsMode) -> u8 {
+///
+/// Also the order a Sidecar's one-time inbound posture adoption compares
+/// against (`modes::mesh::inbound_mtls_mode_is_weaker`), so the tie-break and
+/// the tighten-only adoption can never disagree about which mode is stricter.
+pub(crate) fn peer_auth_mtls_restrictiveness(mode: MtlsMode) -> u8 {
     match mode {
         // `Unset` is folded into the inherited concrete mode before any
         // comparison; rank a stray one as `Strict` so it can only tighten.
