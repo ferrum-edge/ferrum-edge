@@ -2610,11 +2610,20 @@ impl MeshSlice {
         // third value says whether the local Service resolved under those
         // guards here, so ingress listeners are anchored only to a Service the
         // ambiguity cannot have picked wrongly.
+        let labels_are_configured = !request.labels.is_empty();
         let resolve_local_inbound = |spiffe: &str| -> (Vec<Workload>, Vec<MeshService>, bool) {
             let local_cluster = mesh
                 .multi_cluster
                 .as_ref()
                 .and_then(|mc| mc.local_cluster.as_deref());
+            if labels_are_configured {
+                warn_on_unmatched_local_workload_labels(
+                    &[&workloads],
+                    spiffe,
+                    &effective_labels,
+                    local_cluster,
+                );
+            }
             let local_workloads: Vec<Workload> = if labels_ambiguous {
                 workloads
                     .iter()
@@ -9022,8 +9031,8 @@ fn workload_has_local_identity(
 /// a rollout the new Pod's sidecar legitimately names a `pod-template-hash`
 /// that discovery has not observed yet. Empty when labels are unset or nothing
 /// is same-identity. Only keys are returned, never values.
-pub(crate) fn local_workload_label_gaps(
-    workloads: &[Workload],
+pub(crate) fn local_workload_label_gaps<'a>(
+    workloads: impl IntoIterator<Item = &'a Workload>,
     local_spiffe: &str,
     sidecar_labels: &BTreeMap<String, String>,
     local_cluster: Option<&str>,
@@ -9032,13 +9041,51 @@ pub(crate) fn local_workload_label_gaps(
         return BTreeSet::new();
     }
     workloads
-        .iter()
+        .into_iter()
         .filter(|w| workload_has_local_identity(w, local_spiffe, local_cluster))
         .flat_map(|w| w.selector.labels.iter())
         .map(|(key, _)| key)
         .filter(|key| !sidecar_labels.contains_key(*key))
         .cloned()
         .collect()
+}
+
+/// Warn when operator-supplied workload labels match none of this sidecar's own
+/// workload records because they omit label keys those records carry (issue
+/// #7636). Call only with labels the operator configured
+/// (`FERRUM_MESH_WORKLOAD_LABELS`, echoed as explicit request labels), never
+/// with an inferred intersection: with the variable unset, the intersection of
+/// a rolling Deployment's old and new replicas legitimately lacks
+/// `pod-template-hash`, and that is the shared-SPIFFE ambiguity guard working,
+/// not a misconfiguration. `sources` may overlap; a record matched in any of
+/// them silences the warning. The event goes through `warn_sampled!`, which
+/// also emits it at DEBUG unsampled.
+pub(crate) fn warn_on_unmatched_local_workload_labels(
+    sources: &[&[Workload]],
+    local_spiffe: &str,
+    configured_labels: &BTreeMap<String, String>,
+    local_cluster: Option<&str>,
+) {
+    if configured_labels.is_empty() {
+        return;
+    }
+    let all = || sources.iter().flat_map(|source| source.iter());
+    if all().any(|w| workload_is_local(w, local_spiffe, configured_labels, local_cluster)) {
+        return;
+    }
+    let gaps = local_workload_label_gaps(all(), local_spiffe, configured_labels, local_cluster);
+    if gaps.is_empty() {
+        return;
+    }
+    crate::warn_sampled!(
+        local_spiffe = ?local_spiffe,
+        unmatched_label_keys = ?gaps,
+        "No local workload matches FERRUM_MESH_WORKLOAD_LABELS: workloads with this sidecar's \
+         identity carry label keys the configured set omits, so no inbound route is \
+         materialized for the local Service (requests return 404). FERRUM_MESH_WORKLOAD_LABELS \
+         must list the Pod's complete label set, including controller-generated labels such as \
+         pod-template-hash, or be left unset."
+    );
 }
 
 /// The local workload(s) backing this sidecar, identified precisely — or an
@@ -9065,11 +9112,13 @@ pub(crate) fn local_workload_label_gaps(
 /// the local Service with no inbound route (issue #7861). Under ambiguity a
 /// same-identity workload is a candidate when it carries every inferred label
 /// (`workload_is_local_candidate`); the candidates must still back one Service
-/// (the guard below). The slice builder adds the checks that need the Service
-/// and Sidecar inventory (`ambiguous_candidates_resolve_identically`, and the
-/// same Sidecar for every candidate) and then publishes the result as the
-/// authoritative `local_inbound_workloads`, so a data plane never resolves an
-/// ambiguous identity over a narrowed workload view.
+/// (the guard below) and resolve each port of `services` to the same container
+/// port (`ambiguous_candidates_resolve_identically`). The slice builder
+/// publishes every candidate as the authoritative `local_inbound_workloads`
+/// (empty when the candidates select Sidecars with different `ingress[]`), so
+/// a data plane never resolves an ambiguous identity over a narrowed workload
+/// view, and one that knows its own labels clears the marker and picks its
+/// record exactly.
 pub(crate) fn resolve_local_workloads<'a>(
     workloads: &'a [Workload],
     local_spiffe: &str,
@@ -9088,21 +9137,6 @@ pub(crate) fn resolve_local_workloads<'a>(
             }
         })
         .collect();
-    if matched.is_empty() && !labels_ambiguous {
-        let gaps =
-            local_workload_label_gaps(workloads, local_spiffe, sidecar_labels, local_cluster);
-        if !gaps.is_empty() {
-            crate::warn_sampled!(
-                local_spiffe = ?local_spiffe,
-                unmatched_label_keys = ?gaps,
-                "No local workload matches FERRUM_MESH_WORKLOAD_LABELS: workloads with this \
-                 sidecar's identity carry label keys the configured set omits, so \
-                 no inbound route is materialized for the local Service (requests return 404). \
-                 FERRUM_MESH_WORKLOAD_LABELS must list the Pod's complete label set, including \
-                 controller-generated labels such as pod-template-hash, or be left unset."
-            );
-        }
-    }
     let distinct_services: BTreeSet<(&str, &str)> = matched
         .iter()
         .map(|w| (w.service_name.as_str(), w.attached_service_namespace()))
