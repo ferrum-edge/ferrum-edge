@@ -1227,6 +1227,11 @@ impl OpenapiValidator {
         ctx: &mut RequestContext,
         side: ValidationSide,
     ) -> PluginResult {
+        if side == ValidationSide::Request {
+            ctx.plugin_state_mut()
+                .openapi_validator_unknown_operation_reported
+                .insert(self.instance_id);
+        }
         self.handle_violation_with_status(
             ctx,
             side,
@@ -1237,15 +1242,14 @@ impl OpenapiValidator {
         )
     }
 
-    /// Whether the request side already reported "no operation matched" for
-    /// this request (its `openapi_validator.request_error` holds that exact,
-    /// possibly truncated, diagnostic).
+    /// Whether this instance's request side already reported "no operation
+    /// matched" for this request.
     fn request_reported_unknown_operation(&self, ctx: &RequestContext) -> bool {
-        ctx.metadata
-            .get("openapi_validator.request_error")
-            .is_some_and(|detail| {
-                *detail == truncate_chars(UNMATCHED_OPERATION_DETAIL, self.error_truncate_chars)
-            })
+        ctx.plugin_state().is_some_and(|state| {
+            state
+                .openapi_validator_unknown_operation_reported
+                .contains(&self.instance_id)
+        })
     }
 
     /// `status_override` selects a protocol-appropriate status for a violation
@@ -1897,7 +1901,8 @@ impl Plugin for OpenapiValidator {
             // overwrite `openapi_validator.action` with
             // `logged_response_mismatch` and blame a response that was never
             // validated against anything (issue #7655). Record the skip
-            // instead; report it here only if the request side did not.
+            // instead; report it here only if this instance's request side
+            // did not.
             if self.fail_on_unknown_operation && !self.request_reported_unknown_operation(ctx) {
                 return self.handle_unknown_operation_violation(ctx, ValidationSide::Response);
             }

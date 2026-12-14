@@ -10661,3 +10661,41 @@ async fn unknown_operation_not_reported_on_request_is_reported_on_response() {
         Some("logged_response_mismatch")
     );
 }
+
+/// The request-side report is tracked per instance: a sibling `log_only`
+/// instance having reported the unknown operation must not let a `block`
+/// instance whose request side never ran (for example after a short-circuit)
+/// accept the response.
+#[tokio::test]
+async fn sibling_request_report_does_not_suppress_another_instances_response_decision() {
+    let config = |mode: &str| {
+        json!({
+            "enforcement_mode": mode,
+            "fail_on_unknown_operation": true,
+            "operations": [{
+                "method": "POST",
+                "path_template": "/ov/a",
+                "path_regex": "^/ov/a$",
+                "responses": {"200": {"application/json": {"type": "object"}}}
+            }]
+        })
+    };
+    let logger = OpenapiValidator::new(&config("log_only")).unwrap();
+    let blocker = OpenapiValidator::new(&config("block")).unwrap();
+    let mut ctx = RequestContext::new("127.0.0.1".into(), "GET".into(), "/ov/zz".into());
+    let mut headers = HashMap::new();
+
+    assert_continue(logger.before_proxy(&mut ctx, &mut headers).await);
+    assert_eq!(
+        ctx.metadata
+            .get("openapi_validator.request_error")
+            .map(String::as_str),
+        Some("No OpenAPI operation matched this request")
+    );
+    assert_reject(
+        blocker
+            .on_final_response_body(&mut ctx, 200, &json_headers(), br#"{}"#)
+            .await,
+        Some(502),
+    );
+}
