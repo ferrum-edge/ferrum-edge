@@ -57,7 +57,11 @@ touches only `src/proto/headers.rs`:
 
 The server already maps every `HeaderError` from a request header section to
 `H3_MESSAGE_ERROR` (`server/request.rs`), so the request is refused before
-Ferrum sees it. Hot-path cost: one boolean and one `Option::is_some` check per
+Ferrum sees it. A trailer section goes through the same `TryFrom`
+(`decode_trailers`), so a repeated or misplaced pseudo-header there now fails
+`recv_trailers` with `H3_MESSAGE_ERROR` too; Ferrum classifies that as a
+malformed upload and resets the response with `H3_MESSAGE_ERROR` where it
+writes no response head. Hot-path cost: one boolean and one `Option::is_some` check per
 header field.
 
 Content-Length against DATA (the other half of #7679) is not in h3, upstream

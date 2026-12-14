@@ -682,16 +682,19 @@ where
 }
 
 /// [`halt_cancelled_h3_upload`] for a failed upload read the caller answers
-/// with no response head (it only logs the terminal). A content-length
-/// mismatch left the stream itself healthy, so its response direction is reset
-/// with `H3_MESSAGE_ERROR` (issue #7679); every other read failure already
-/// ended the stream.
+/// with no response head (it only logs the terminal). Malformed input (a
+/// content-length mismatch, or a trailer section h3 refuses, such as a
+/// repeated or misplaced pseudo-header) leaves the response direction open,
+/// and dropping it would FIN the response with no HEADERS, a connection error
+/// at the client. Reset it with `H3_MESSAGE_ERROR` instead (RFC 9114 §4.1.2,
+/// issue #7679). A client abort or a gateway close already ended the stream;
+/// a reset on top of a malformed frame error h3 already handled is a no-op.
 fn halt_failed_h3_upload<S>(stream: &mut RequestStream<S, Bytes>, error: &H3UploadReadError)
 where
     S: RecvStream + SendStream<Bytes>,
 {
     halt_cancelled_h3_upload(stream);
-    if matches!(error, H3UploadReadError::ContentLength(_)) {
+    if error.failure() == crate::http3::stream_util::H3RequestReadFailure::Malformed {
         crate::http3::stream_util::reset_malformed_request_stream(stream);
     }
 }

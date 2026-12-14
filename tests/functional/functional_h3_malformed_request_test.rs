@@ -55,13 +55,15 @@ const OBSERVATION_WINDOW: Duration = Duration::from_secs(10);
 // ────────────────────────────────────────────────────────────────────────────
 
 /// Send one request whose header section is exactly `fields`, in order, with
-/// no validation, followed by `data` as one DATA frame (if non-empty) and FIN.
+/// no validation, followed by `data` as one DATA frame (if non-empty), a
+/// trailer section of exactly `trailers` (if non-empty), and FIN.
 /// Write errors after the HEADERS frame are ignored: a refused request may
 /// stop the upload first.
 async fn send_raw_h3_request(
     port: u16,
     fields: &[(&str, &str)],
     data: &[u8],
+    trailers: &[(&str, &str)],
 ) -> Result<RawH3Outcome, Box<dyn std::error::Error + Send + Sync>> {
     let endpoint = insecure_h3_endpoint()?;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -92,6 +94,15 @@ async fn send_raw_h3_request(
         encode_h3_varint(data.len() as u64, &mut request);
         request.extend_from_slice(data);
     }
+    if !trailers.is_empty() {
+        let mut block = vec![0x00, 0x00];
+        for (name, value) in trailers {
+            encode_qpack_literal(&mut block, name.as_bytes(), value.as_bytes());
+        }
+        encode_h3_varint(0x01, &mut request);
+        encode_h3_varint(block.len() as u64, &mut request);
+        request.extend_from_slice(&block);
+    }
     let _ = send.write_all(&request).await;
     let _ = send.finish();
 
@@ -109,10 +120,15 @@ async fn send_raw_h3_request(
 }
 
 /// [`send_raw_h3_request`], retried briefly while the QUIC listener comes up.
-async fn raw_h3_request(port: u16, fields: &[(&str, &str)], data: &[u8]) -> RawH3Outcome {
+async fn raw_h3_request(
+    port: u16,
+    fields: &[(&str, &str)],
+    data: &[u8],
+    trailers: &[(&str, &str)],
+) -> RawH3Outcome {
     let deadline = Instant::now() + OBSERVATION_WINDOW;
     loop {
-        match send_raw_h3_request(port, fields, data).await {
+        match send_raw_h3_request(port, fields, data, trailers).await {
             Ok(outcome) => return outcome,
             Err(error) => {
                 assert!(
@@ -202,15 +218,25 @@ fn assert_refused(answer: &UploadAnswer, case: &str, logs: &str) {
     }
 }
 
-/// Wait until no upload the backend received is still open, then require that
-/// none of them completed.
+/// The backend side of a refused HTTP/1.1 upload. A buffered one must never be
+/// dispatched (`heads_before` unchanged). A streamed one may reach the backend
+/// before the mismatch is known, but every upload it opened must end in an
+/// abort within the window, never complete and never stay open.
 async fn assert_no_upload_completed(
     harness: &GatewayHarness,
     ends: &StreamedUploadEnds,
     case: &str,
+    buffered: bool,
+    heads_before: usize,
 ) {
     let deadline = Instant::now() + OBSERVATION_WINDOW;
-    while ends.open_uploads() > 0 && Instant::now() < deadline {
+    while ends.open_uploads() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "{case}: the backend upload was left open instead of being aborted; {}; logs:\n{}",
+            ends.summary(),
+            harness.captured_combined().unwrap_or_default()
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(
@@ -220,6 +246,14 @@ async fn assert_no_upload_completed(
         ends.summary(),
         harness.captured_combined().unwrap_or_default()
     );
+    if buffered {
+        assert_eq!(
+            count(&ends.upload_heads),
+            heads_before,
+            "{case}: a buffered mismatched upload must never be dispatched; {}",
+            ends.summary()
+        );
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -238,7 +272,13 @@ async fn h3_malformed_header_sections_are_refused_before_the_backend() {
     let authority = authority.as_str();
 
     // Control: the same request, well formed, reaches the backend.
-    let control = raw_h3_request(https_port, &post_fields(authority, UPLOAD_PATH), b"hello").await;
+    let control = raw_h3_request(
+        https_port,
+        &post_fields(authority, UPLOAD_PATH),
+        b"hello",
+        &[],
+    )
+    .await;
     let RawH3Outcome::Response(raw) = &control else {
         panic!(
             "the well-formed control request must be answered, got {control:?}; logs:\n{}",
@@ -289,7 +329,7 @@ async fn h3_malformed_header_sections_are_refused_before_the_backend() {
     ];
 
     for (case, fields) in cases {
-        let outcome = raw_h3_request(https_port, &fields, b"hello").await;
+        let outcome = raw_h3_request(https_port, &fields, b"hello", &[]).await;
         match &outcome {
             RawH3Outcome::StreamError(error) => assert!(
                 error.contains(&H3_MESSAGE_ERROR.to_string()),
@@ -310,6 +350,51 @@ async fn h3_malformed_header_sections_are_refused_before_the_backend() {
         ends.summary()
     );
     drop(backend);
+}
+
+/// A malformed trailer section (a repeated or misplaced pseudo-header, which
+/// h3 patch 006 now refuses there too) is a malformed request: the streamed
+/// bridge and the buffered drain both reset the response with
+/// `H3_MESSAGE_ERROR` rather than finishing it with no HEADERS, which a client
+/// must treat as a connection error. The upload never completes at the
+/// backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_malformed_trailer_sections_are_refused_with_message_error() {
+    for (mode, buffered) in [("streamed", false), ("buffered", true)] {
+        let (backend_port, ends, backend) = spawn_streamed_upload_backend(UPLOAD_PATH).await;
+        let proxy = base_proxy("http", backend_port);
+        let proxy = if buffered { with_retry(proxy) } else { proxy };
+        let (harness, https_port) = spawn_h3_gateway(gateway_yaml(proxy, Vec::new()), &[]).await;
+        let authority = format!("localhost:{https_port}");
+        let fields = post_fields(&authority, UPLOAD_PATH);
+
+        for (case, trailers) in [
+            ("duplicate :path", vec![(":path", "/a"), (":path", "/b")]),
+            (
+                "pseudo-header after a field",
+                vec![("x-a", "1"), (":path", "/a")],
+            ),
+        ] {
+            let case = format!("{mode} trailers {case}");
+            let heads_before = count(&ends.upload_heads);
+            let outcome = raw_h3_request(https_port, &fields, b"hello", &trailers).await;
+            match &outcome {
+                RawH3Outcome::StreamError(error) => assert!(
+                    error.contains(&H3_MESSAGE_ERROR.to_string()),
+                    "{case}: the response must be reset with H3_MESSAGE_ERROR, got {error}"
+                ),
+                RawH3Outcome::Response(raw) => panic!(
+                    "{case}: a malformed request must be reset, not answered or finished \
+                     without a response ({} response bytes); logs:\n{}",
+                    raw.len(),
+                    harness.captured_combined().unwrap_or_default()
+                ),
+            }
+            assert_no_upload_completed(&harness, &ends, &case, buffered, heads_before).await;
+        }
+        drop(backend);
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -336,6 +421,7 @@ async fn h3_content_length_mismatch_is_refused_on_the_http1_paths() {
             ("empty body", 5, &b""[..]),
         ] {
             let case = format!("{mode} {case}");
+            let heads_before = count(&ends.upload_heads);
             let answer =
                 upload_with_declared_length(&url, "application/octet-stream", declared, body).await;
             assert_refused(
@@ -343,7 +429,7 @@ async fn h3_content_length_mismatch_is_refused_on_the_http1_paths() {
                 &case,
                 &harness.captured_combined().unwrap_or_default(),
             );
-            assert_no_upload_completed(&harness, &ends, &case).await;
+            assert_no_upload_completed(&harness, &ends, &case, buffered, heads_before).await;
         }
 
         // Control: a body that matches its declared length completes.
@@ -466,15 +552,35 @@ async fn h3_content_length_mismatch_is_refused_on_the_grpc_bridge() {
             &message,
         )
         .await;
+        let logs = harness.captured_combined().unwrap_or_default();
         match &answer {
             UploadAnswer::Status(_, Some(grpc_status)) if grpc_status == "3" => {}
-            UploadAnswer::Status(StatusCode::BAD_REQUEST, _) | UploadAnswer::Reset(_) => {}
-            other => panic!(
-                "gRPC {case}: a mismatched upload must be INVALID_ARGUMENT, got {other:?}; \
-                 logs:\n{}",
-                harness.captured_combined().unwrap_or_default()
-            ),
+            other => assert_refused(other, &format!("gRPC {case}"), &logs),
         }
+        // The backend side: the streaming bridge opens the backend stream
+        // before the mismatch is known, so an RPC it accepted must end with a
+        // reset its body drain observes, never a complete request (which the
+        // script would answer with `grpc-status: 0`).
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let deadline = Instant::now() + OBSERVATION_WINDOW;
+        let errors = loop {
+            let errors = backend.step_errors().await;
+            if backend.received_stream_count() == 0 || !errors.is_empty() {
+                break errors;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "gRPC {case}: the backend RPC was neither reset nor refused; logs:\n{logs}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(
+            errors
+                .iter()
+                .all(|error| error.contains("DrainRequestBody: recv error")),
+            "gRPC {case}: the backend RPC must be reset, never completed: {errors:?}; \
+             logs:\n{logs}"
+        );
         drop(backend);
     }
 

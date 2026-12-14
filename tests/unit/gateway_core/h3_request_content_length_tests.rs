@@ -238,9 +238,10 @@ fn a_refused_mismatch_never_leaves_a_head_less_response_stream() {
     }
     let halt = top_level_body(SERVER, "fn halt_failed_h3_upload<S>(");
     assert!(
-        halt.contains("H3UploadReadError::ContentLength(_)")
+        halt.contains("H3RequestReadFailure::Malformed")
             && halt.contains("reset_malformed_request_stream(stream)"),
-        "halt_failed_h3_upload must reset the response of a content-length mismatch"
+        "halt_failed_h3_upload must reset the response of any malformed upload, a \
+         content-length mismatch and a refused trailer section included"
     );
     let reset = top_level_body(
         STREAM_UTIL,
