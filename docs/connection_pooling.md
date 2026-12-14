@@ -56,7 +56,7 @@ Ferrum has no per-connection request cap (close-after-N-requests): the shared re
 |---------|----------------|-------------|
 | `FERRUM_POOL_MAX_IDLE_PER_HOST` | `256` | Maximum idle connections per backend host. Must be between 4 and 1024 |
 | `FERRUM_POOL_IDLE_TIMEOUT_SECONDS` | `90` | Seconds before idle connections are closed. Any `u64`, including `0` |
-| `FERRUM_POOL_ENABLE_HTTP_KEEP_ALIVE` | `true` | Per transport; it does **not** disable HTTP connection reuse on TCP backends. Reqwest HTTP/1.1 and HTTP/2 pool: `true` sets the TCP keepalive idle time to `FERRUM_POOL_TCP_KEEPALIVE_SECONDS`; `false` leaves the HTTP client's built-in TCP keepalive (15 s) in place. Direct HTTP/2, gRPC, and mesh mTLS pools: gates the TCP keepalive socket option (unless a per-port DestinationRule keepalive overrides it). Sidecar-ingress Unix backends and HBONE inner connections: gates connection reuse (`false` dials a fresh inner connection per request). See [configuration.md](configuration.md#connection-pooling). Accepted: `true`/`false`/`1`/`0` |
+| `FERRUM_POOL_ENABLE_HTTP_KEEP_ALIVE` | `true` | Mainly a TCP keepalive switch; it does **not** disable HTTP connection reuse on TCP backends. While `true`, pooled TCP backend sockets (reqwest client, direct HTTP/1.1, HTTP/2, gRPC, mesh mTLS, HBONE) get TCP keepalive with idle time `FERRUM_POOL_TCP_KEEPALIVE_SECONDS`. With `false` they get none, except that the reqwest client keeps its built-in 15 s keepalive. A per-port DestinationRule keepalive, where a pool honours one, applies either way. The flag gates connection reuse only for HTTP/1.1 to sidecar-ingress Unix backends and for HBONE inner connections (`false` dials a fresh inner connection per request); Unix h2c and gRPC still multiplex. See [configuration.md](configuration.md#connection-pooling). Accepted: `true`/`false`/`1`/`0` |
 | `FERRUM_POOL_ENABLE_HTTP2` | `true` | Enable HTTP/2 multiplexing when supported. Accepted: `true`/`false`/`1`/`0` |
 | `FERRUM_POOL_TCP_KEEPALIVE_SECONDS` | `60` | TCP keep-alive interval in seconds. Any `u64`, including `0` |
 | `FERRUM_POOL_HTTP2_KEEP_ALIVE_INTERVAL_SECONDS` | `30` | HTTP/2 keep-alive ping interval in seconds. Any `u64`, including `0` |
@@ -105,7 +105,7 @@ Lower the ceiling only to bound idle file descriptors after bursts. The typical 
 - Prevents connection drops by NAT/firewalls
 - Sends packets every N seconds when idle
 - Applies to ALL connections (HTTP/1.1, HTTP/2, WebSocket)
-- On pooled HTTP and gRPC backend connections the idle time is `FERRUM_POOL_TCP_KEEPALIVE_SECONDS` while `FERRUM_POOL_ENABLE_HTTP_KEEP_ALIVE` (per proxy `pool_enable_http_keep_alive`) is on; see the table above for what turning it off does per transport. It never stops pooled TCP-backend HTTP connections from being reused (`FERRUM_POOL_IDLE_TIMEOUT_SECONDS` bounds how long an idle one stays pooled). WebSocket backend connections use a fixed 60 s keepalive that these settings do not change
+- On pooled backend connections the keepalive idle time is `FERRUM_POOL_TCP_KEEPALIVE_SECONDS` while `FERRUM_POOL_ENABLE_HTTP_KEEP_ALIVE` (per proxy `pool_enable_http_keep_alive`) is on; see the table above for what turning it off does per transport. Turning it off never stops HTTP connections to TCP backends from being reused. Direct (non-mesh) WebSocket backend connections use a fixed 60 s keepalive that these settings do not change
 
 ### HTTP/2 Keep-Alive (Application Layer)
 - Detects dead HTTP/2 connections via PING frames
