@@ -4747,6 +4747,8 @@ The socket is a credential-adjacent surface — whoever can replace it can imper
 
 **What is not claimed.** These checks operate on pathnames and are not atomic against a concurrent rename of an ancestor by a *trusted* actor (root or the operator); the ancestor walk removes that ability from untrusted actors, and the bound-identity checks bound the damage otherwise. Ferrum never chmods or unlinks a path it has not just confirmed is the object it bound.
 
+**Client `:authority` (gRPC C-core clients).** The socket is served by the same HTTP/2 stack as Ferrum's other listeners, which accepts only an `:authority` that parses as a URI authority. gRPC C-core clients (`grpcio`, and so `py-spiffe`) that dial `unix:///run/ferrum/workload-api/socket` default `:authority` to the percent-encoded socket path (`run%2Fferrum%2Fworkload-api%2Fsocket`). A percent-encoded host is not a valid authority, so the stream is reset with HTTP/2 `PROTOCOL_ERROR` before any RPC runs. grpc-go (`localhost`) and clients that send a plain name are unaffected. Set the channel authority on C-core clients, for example `grpc.default_authority=localhost` (in `grpcio`: `options=[("grpc.default_authority", "localhost")]`); the authority carries no meaning on a unix socket and Ferrum does not read it.
+
 #### Transport admission and lifetime bounds
 
 Reaching the socket authorizes an identity **request**; it must not let one workload deny identity service to every other workload on the node. Admission therefore runs **before an accepted socket reaches the gRPC stack**, keyed on kernel-attested `SO_PEERCRED` (a socket whose credentials cannot be read is refused).
