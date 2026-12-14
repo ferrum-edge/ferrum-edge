@@ -3584,6 +3584,16 @@ fn active_data_plane_namespace(state: &AdminState) -> Option<&str> {
         .map(|proxy| proxy.env_config.namespace.as_str())
 }
 
+/// Whether stream listeners in `namespace` would be bound by this process.
+///
+/// `true` when there is no local data plane to compare against (the caller's
+/// own mode checks decide those cases) or `namespace` is the one it serves;
+/// `false` for a namespace this process stores but never routes (issue
+/// #7716), whose listeners another fleet binds on other hosts.
+pub(crate) fn namespace_served_by_local_data_plane(state: &AdminState, namespace: &str) -> bool {
+    active_data_plane_namespace(state).is_none_or(|active| active == namespace)
+}
+
 /// The `namespace` block of `/health` and `/status`: `active` is the namespace
 /// the local data plane routes (`null` when this process has none),
 /// `serving_scope` the closed-set [`NamespaceServingScope`] label, and
@@ -11296,6 +11306,7 @@ async fn handle_batch_create(
     // cannot bind are refused here rather than at listener reconcile. A CP
     // cannot know its DPs' ports and skips these, as single writes do.
     if state.mode != "cp" {
+        let served_here = namespace_served_by_local_data_plane(state, namespace);
         let mut probed_stream_ports: HashSet<(u16, bool)> = HashSet::new();
         for proxy in &batch.proxies {
             if let Some(error) = crud::process_global_frontend_conflict(state, proxy) {
@@ -11316,7 +11327,12 @@ async fn handle_batch_create(
                 continue;
             }
             let udp = proxy.dispatch_kind.is_udp();
-            if persisted_stream_ports.contains(&port) || !probed_stream_ports.insert((port, udp)) {
+            // Another fleet binds an unserved namespace's listeners on other
+            // hosts, so this host's sockets say nothing about them (#7716).
+            if !served_here
+                || persisted_stream_ports.contains(&port)
+                || !probed_stream_ports.insert((port, udp))
+            {
                 continue;
             }
             if let Err(error) =
