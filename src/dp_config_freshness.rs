@@ -137,7 +137,7 @@ impl StaleAction {
             "readiness_only" => Ok(Self::ReadinessOnly),
             other => Err(format!(
                 "FERRUM_DP_CONFIG_STALE_ACTION must be `fail_closed` or \
-                 `readiness_only`, got '{other}'"
+                 `readiness_only`, got {other:?}"
             )),
         }
     }

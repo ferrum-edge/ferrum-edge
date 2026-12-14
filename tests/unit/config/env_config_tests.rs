@@ -9053,4 +9053,11 @@ fn stale_action_error_keeps_the_allowed_values_readable() {
         "{rendered}"
     );
     assert!(!rendered.contains("bogus-7720"), "{rendered}");
+
+    // The value is Debug-quoted, so an apostrophe inside it cannot close the
+    // withheld span early and expose the rest of the value.
+    let error = StaleAction::parse("can't_7720_apply").expect_err("unknown stale action");
+    let rendered = ferrum_edge::util::deserialization::sanitize_custom_message(&error);
+    assert!(!rendered.contains("7720"), "{rendered}");
+    assert!(!rendered.contains("apply"), "{rendered}");
 }
