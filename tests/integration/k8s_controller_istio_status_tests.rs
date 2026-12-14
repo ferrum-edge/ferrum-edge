@@ -2359,12 +2359,19 @@ fn telemetry_unknown_tracing_provider_is_reported_as_deferred() {
 }
 
 /// Issue #7814: the skipped-provider report is bounded per Telemetry so one
-/// object cannot grow its own status without limit.
+/// object cannot grow its own status without limit, and distinct providers
+/// are told apart by their full name, not by the truncated rendering.
 #[test]
 fn telemetry_skipped_tracing_providers_are_bounded_in_status() {
-    let providers: Vec<Value> = (0..11)
+    let shared_prefix = "p".repeat(300);
+    let mut providers: Vec<Value> = (0..7)
         .map(|index| json!({"name": format!("missing-{index}")}))
         .collect();
+    // Two names that render identically once truncated, then a repeat of
+    // the second: 9 distinct references, so 8 are listed and 1 is counted.
+    providers.push(json!({"name": format!("{shared_prefix}-a")}));
+    providers.push(json!({"name": format!("{shared_prefix}-b")}));
+    providers.push(json!({"name": format!("{shared_prefix}-b")}));
     let telemetry = object(
         "telemetry.istio.io/v1",
         "Telemetry",
@@ -2381,9 +2388,18 @@ fn telemetry_skipped_tracing_providers_are_bounded_in_status() {
             .filter_map(Value::as_str)
             .collect();
     assert_eq!(deferred.len(), 9, "{deferred:?}");
-    assert!(deferred[..8].iter().all(|f| f.contains("missing-")));
+    assert!(deferred[..7].iter().all(|f| f.contains("missing-")));
+    assert!(
+        deferred[7].contains(&shared_prefix[..200]),
+        "{}",
+        deferred[7]
+    );
+    assert!(
+        deferred[7].len() < 400,
+        "the provider name must be truncated"
+    );
     assert_eq!(
         deferred[8],
-        "3 more skipped tracing provider reference(s) not listed"
+        "1 more skipped tracing provider reference(s) not listed"
     );
 }
