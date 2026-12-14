@@ -37,10 +37,11 @@ inject it by default: set `observability.metrics.meshExporter.enabled=true`
 In Ambient the destination data plane also records one sample per inbound
 HBONE CONNECT tunnel (`request_protocol="hbone"`, status `200` for an accepted
 tunnel, duration = tunnel lifetime). The mesh-overview request-rate,
-error-ratio, latency and mTLS-coverage queries and the policy-deny ratio
-denominator exclude those tunnel samples with `request_protocol!="hbone"`;
-the policy-deny `response_code="403"` panels keep them, because an Ambient
-denial is recorded on the destination's CONNECT.
+error-ratio, latency and mTLS-coverage queries exclude those tunnel samples
+with `request_protocol!="hbone"`. The policy-deny `response_code="403"`
+panels keep them, because an Ambient denial is recorded on the destination's
+CONNECT, and the policy-deny ratio denominator drops only accepted tunnels
+(status `200`), so refused tunnel attempts stay in it.
 
 Names are emitted in `src/plugins/prometheus_metrics.rs`,
 `src/plugins/mesh/prometheus_helpers.rs`, and

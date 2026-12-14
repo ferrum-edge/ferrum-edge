@@ -1730,12 +1730,16 @@ fn mesh_overview_red_queries_exclude_hbone_tunnel_samples() {
 }
 
 /// policy-deny keeps the tunnel samples in its `response_code="403"` panels
-/// (an Ambient policy denial is recorded on the destination's CONNECT) but
-/// divides by request traffic only, so the deny ratio is not diluted by
-/// always-200 tunnel samples.
+/// (an Ambient policy denial is recorded on the destination's CONNECT). Its
+/// deny-ratio denominator drops only ACCEPTED tunnels (always status 200), so
+/// the ratio is not diluted by them, and keeps refused tunnel attempts, so every
+/// deny the numerator counts is also in the denominator and the ratio cannot
+/// exceed 1 (or vanish when every CONNECT is denied).
 #[test]
-fn policy_deny_ratio_denominator_excludes_hbone_tunnel_samples() {
-    let mut denominators = 0;
+fn policy_deny_ratio_denominator_excludes_only_accepted_hbone_tunnels() {
+    const REFUSED_TUNNELS: &str = "request_protocol=\"hbone\", response_code!=\"200\"";
+    let mut request_lane = 0;
+    let mut refused_tunnel_lane = 0;
     let mut deny_numerators = 0;
     for (title, expr) in dashboard_panel_exprs(include_str!(
         "../../../charts/ferrum-mesh/dashboards/policy-deny.json"
@@ -1743,19 +1747,27 @@ fn policy_deny_ratio_denominator_excludes_hbone_tunnel_samples() {
         for selector in metric_selectors(&expr, "ferrum_mesh_requests_total") {
             if selector.contains("response_code=\"403\"") {
                 assert!(
-                    !selector.contains(HBONE_TUNNEL_EXCLUSION),
+                    !selector.contains("request_protocol"),
                     "policy-deny panel {title:?} drops Ambient CONNECT denials: {{{selector}}}"
                 );
                 deny_numerators += 1;
+            } else if selector.contains(HBONE_TUNNEL_EXCLUSION) {
+                request_lane += 1;
             } else {
                 assert!(
-                    selector.contains(HBONE_TUNNEL_EXCLUSION),
-                    "policy-deny panel {title:?} divides by HBONE tunnel samples: {{{selector}}}"
+                    selector.contains(REFUSED_TUNNELS),
+                    "policy-deny panel {title:?} divides by accepted HBONE tunnel \
+                     samples: {{{selector}}}"
                 );
-                denominators += 1;
+                assert!(
+                    expr.contains(" or rate("),
+                    "policy-deny panel {title:?} must union the refused-tunnel lane \
+                     with `or` so either lane alone still yields a denominator"
+                );
+                refused_tunnel_lane += 1;
             }
         }
     }
-    assert_eq!(denominators, 1);
+    assert_eq!((request_lane, refused_tunnel_lane), (1, 1));
     assert!(deny_numerators >= 7);
 }
