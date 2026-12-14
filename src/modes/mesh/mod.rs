@@ -16411,12 +16411,15 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
             continue;
         };
 
-        // Every port owned by a per-port upstream of the destination this rule
-        // names, winning or not (issue #7763). A `portLevelSettings` entry for
-        // a port outside this set is a phantom (a typo, or a port the Service
-        // never declared): it is skipped with a warning, once per rule and
-        // port, instead of the sibling-upstream debug line that only fits a
-        // port some sibling per-port upstream actually owns.
+        // Every port owned by a per-port upstream this rule is eligible to
+        // govern, winning or not (issue #7763): the same host match and
+        // lookup-path eligibility the rule's own matching applies above, so a
+        // wildcard rule never borrows a port from a Service it cannot govern.
+        // A `portLevelSettings` entry for a port outside this set is a phantom
+        // (a typo, or a port the Service never declared): it is skipped with a
+        // warning, once per rule and port, instead of the sibling-upstream
+        // debug line that only fits a port some sibling per-port upstream
+        // actually owns.
         let rule_destination_owner_ports: HashSet<u16> = if dr.port_level_settings.is_empty() {
             HashSet::new()
         } else {
@@ -16425,6 +16428,9 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, upstream)| {
+                    if unmatched_upstreams.get(idx).copied().unwrap_or(false) {
+                        return None;
+                    }
                     let owner = outbound_upstream_owner_port.get(&NamespacedResourceId::new(
                         upstream.namespace.as_str(),
                         upstream.id.as_str(),
@@ -16434,7 +16440,13 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
                         logical_service_upstreams.get(idx).copied().unwrap_or(false),
                     )
                     .into_iter()
-                    .any(|host| host.specificity(dr).is_some())
+                    .any(|host| {
+                        host.specificity(dr).is_some_and(|specificity| {
+                            tier_scope
+                                .eligible_tier(dr, upstream, host.host, specificity)
+                                .is_some()
+                        })
+                    })
                     .then_some(*owner)
                 })
                 .collect()
