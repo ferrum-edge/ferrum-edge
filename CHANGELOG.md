@@ -28,6 +28,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **The gateway's own `502` / `504` to an HTTP/3 client carry the reject-path
+  decorators (#7743, #7857).** A backend dispatch failure answered by the
+  gateway (backend refused, backend read timeout, backend closed the
+  connection) now runs the reject-path `after_proxy` decorators for plain HTTP
+  clients on the HTTP/3 frontend, as on HTTP/1.1 and HTTP/2: `cors`,
+  `correlation_id` and `security_headers` decorate it on the bridge to
+  HTTP/1.1 and HTTP/2 backends and on the native HTTP/3 backend path. Before,
+  only gRPC-Web clients (and native HTTP/3 routes with a `retry` block) got
+  them, so a browser on HTTP/3 saw a gateway error as an opaque CORS failure.
+  Status, body and `X-Gateway-Error` are unchanged.
+
 - **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
 
 - **Diagnostic reference records keep sub-millisecond timestamps (#7619).**

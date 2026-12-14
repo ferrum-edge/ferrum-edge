@@ -8945,7 +8945,8 @@ async fn handle_h3_request(
                 } else {
                     send_h3_backend_failure_response(
                         &mut stream,
-                        &ctx,
+                        &plugins,
+                        &mut ctx,
                         reject_status,
                         reject_body,
                         outcome_connection_error,
@@ -13619,6 +13620,7 @@ async fn proxy_to_backend_h3_refined_response(
             // after_proxy reject paths in `stream_h3_open_response_to_client`.
             let reject_sent = send_h3_backend_failure_response(
                 h3_stream,
+                plugins,
                 ctx,
                 reject_status,
                 reject_body,
@@ -18796,6 +18798,7 @@ async fn proxy_to_backend_h3_streaming(
             // after_proxy reject paths below.
             let reject_sent = send_h3_backend_failure_response(
                 h3_stream,
+                plugins,
                 ctx,
                 reject_status,
                 reject_body,
@@ -19280,14 +19283,55 @@ async fn send_h3_protocol_method_not_allowed(
 
 /// Gateway-synthesized backend-dispatch failure (502/504) with the same
 /// `X-Gateway-Error` token the H1/H2 builder attaches.
+///
+/// The reject-path `after_proxy` decorators (CORS, correlation ID, security
+/// headers) run over it as HTTP/1.1 and HTTP/2 run them over the same
+/// gateway-built failure, in the bounded charged-terminal mode the plain
+/// bridge's gateway terminals use (#7857): a replacer never rewrites the
+/// terminal, each decorator gets one poll, and decorator-authored gateway
+/// diagnostic headers are stripped before the authoritative token is written.
+/// The authorization-expiry `401` stays undecorated, and a credential that
+/// elapses while the decorators run turns the terminal into that `401`.
 async fn send_h3_backend_failure_response(
     stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
-    ctx: &RequestContext,
+    plugins: &[Arc<dyn Plugin>],
+    ctx: &mut RequestContext,
     status: StatusCode,
     body: &str,
     connection_error: bool,
 ) -> Result<(), anyhow::Error> {
     let mut headers = HashMap::new();
+    let mut status = status;
+    // `body` is a runtime `&str` — the classifier picks the message per
+    // failure — so it cannot be promoted to `&'static [u8]`. These are short
+    // fixed error bodies; a copy is the correct trade.
+    let mut body = Bytes::copy_from_slice(body.as_bytes());
+    if !plugins.is_empty() && status != StatusCode::UNAUTHORIZED {
+        let mut status_code = status.as_u16();
+        // Boxed: the hook runner is large and its callers are cold arms of
+        // large request coroutines.
+        Box::pin(
+            crate::proxy::apply_after_proxy_hooks_to_gateway_error_terminal(
+                plugins,
+                ctx,
+                &mut status_code,
+                &mut body,
+                &mut headers,
+            ),
+        )
+        .await;
+        if ctx.authorization_termination().is_some() {
+            // The credential elapsed under the decorators: the fixed
+            // authorization terminal replaces the decorated gateway error, so
+            // no credential-dependent header reaches the client.
+            headers.clear();
+            status = StatusCode::UNAUTHORIZED;
+            body = Bytes::from_static(br#"{"error":"Unauthorized"}"#);
+        } else {
+            status = StatusCode::from_u16(status_code).unwrap_or(status);
+            crate::proxy::headers::strip_gateway_owned_diagnostic_response_headers(&mut headers);
+        }
+    }
     // Context-aware so a route-deadline `504` no backend held reads
     // `request_timeout`, as proxy core's builder does.
     crate::proxy::apply_authoritative_gateway_error_header_for_response(
@@ -19304,10 +19348,7 @@ async fn send_h3_backend_failure_response(
     let write = send_h3_finalized_reject_response(
         stream,
         status,
-        // `body` is a runtime `&str` — the classifier picks the message per
-        // failure — so it cannot be promoted to `&'static [u8]`. These are
-        // short fixed error bodies; a copy is the correct trade.
-        Bytes::copy_from_slice(body.as_bytes()),
+        body,
         &headers,
         RejectBodyDisposition::WireBody,
     );
