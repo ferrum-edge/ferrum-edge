@@ -4328,6 +4328,19 @@ async fn test_mongodb_change_watermark_ignores_non_numeric_sequence_rows() {
         })
         .await
         .expect("insert a non-numeric change row");
+    // `$type: "number"` alone matches an array holding a number, and a
+    // descending sort keys this one by its string element.
+    observer
+        .collection::<Document>("config_changes")
+        .insert_one(doc! {
+            "namespace": "ferrum",
+            "sequence": [1_i64, "corrupt"],
+            "resource_type": "proxy",
+            "resource_id": "x-array",
+            "operation": "upsert",
+        })
+        .await
+        .expect("insert a mixed-array change row");
 
     assert_eq!(
         store

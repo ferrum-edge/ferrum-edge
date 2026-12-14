@@ -11408,18 +11408,6 @@ mod inner {
         }
     }
 
-    /// Decode a `config_changes.sequence` value (or an aggregated `max_sequence`).
-    ///
-    /// Accepts `Int64`, `Int32`, and an integral non-negative `Double` — the
-    /// default numeric type a `mongosh` `insertOne({sequence: 5, ...})` writes
-    /// unless the operator spells `NumberLong(5)`. Negative, non-integral,
-    /// non-finite, and out-of-exact-range doubles are rejected; the double arm
-    /// is bounded at 2^53 so precision loss can never admit a wrong sequence,
-    /// and no unchecked `as u64` float cast is performed.
-    ///
-    /// Error text names the field and the expected shape only — never the BSON
-    /// payload — so a malformed document cannot leak resource identifiers into
-    /// logs (issue #4530).
     /// Filter that keeps only `config_changes` rows whose `sequence` has a
     /// numeric BSON type (issue #7727).
     ///
@@ -11433,8 +11421,12 @@ mod inner {
     /// not a change any of these reads can wait for. A numeric value that is
     /// still out of contract (negative, fractional, beyond 2^53, Decimal128)
     /// keeps failing closed in [`mongo_change_sequence_from_bson`].
+    ///
+    /// `$type` also matches an array holding a number, and a descending sort
+    /// keys an array by its largest element (`[1, "x"]` sorts as `"x"`), so
+    /// arrays are excluded explicitly.
     fn numeric_change_sequence() -> Document {
-        doc! { "$type": "number" }
+        doc! { "$type": "number", "$not": { "$type": "array" } }
     }
 
     /// The BSON types `numeric_change_sequence` admits.
@@ -11445,6 +11437,18 @@ mod inner {
         )
     }
 
+    /// Decode a `config_changes.sequence` value (or an aggregated `max_sequence`).
+    ///
+    /// Accepts `Int64`, `Int32`, and an integral non-negative `Double` — the
+    /// default numeric type a `mongosh` `insertOne({sequence: 5, ...})` writes
+    /// unless the operator spells `NumberLong(5)`. Negative, non-integral,
+    /// non-finite, and out-of-exact-range doubles are rejected; the double arm
+    /// is bounded at 2^53 so precision loss can never admit a wrong sequence,
+    /// and no unchecked `as u64` float cast is performed.
+    ///
+    /// Error text names the field and the expected shape only — never the BSON
+    /// payload — so a malformed document cannot leak resource identifiers into
+    /// logs (issue #4530).
     fn mongo_change_sequence_from_bson(
         value: Option<&Bson>,
         field: &'static str,
