@@ -1296,6 +1296,9 @@ async fn vault_transport_failures_name_a_distinct_fixed_reason() {
     const REFERENCE: &str = "secret/data/reason-reference-sentinel#field";
     let guard = EnvGuard::new();
     guard.set("VAULT_TOKEN", "reason-token-sentinel");
+    // Every listener is loopback: keep an ambient runner proxy out of the dial.
+    guard.set_other("NO_PROXY", "127.0.0.1");
+    guard.set_other("no_proxy", "127.0.0.1");
 
     async fn failure(guard: &EnvGuard, address: String) -> String {
         guard.set("VAULT_ADDR", address);

@@ -502,6 +502,7 @@ fn vault_tls_failure_class(error: &rustls::Error) -> &'static str {
             Cert::NotValidForName | Cert::NotValidForNameContext { .. },
         ) => "TLS server certificate does not match the requested host name",
         rustls::Error::InvalidCertificate(_) => "TLS server certificate rejected",
-        _ => "TLS handshake failed",
+        // Not necessarily the handshake: a fatal alert can arrive mid-response.
+        _ => "TLS error",
     }
 }
