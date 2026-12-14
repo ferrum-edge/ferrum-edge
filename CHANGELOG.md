@@ -38,11 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Docs: a Gateway listener class flip closes the old listener's connections
   (#7804).** `docs/gateway_api_conformance.md` said every request on a
   connection the old listener accepted is answered `421 Misdirected Request`.
-  Retiring the listener also shuts those connections down gracefully: an
-  in-flight request finishes with `Connection: close`, an idle HTTP/1
-  keep-alive connection is closed with no response, and HTTP/2 and HTTP/3 get
-  `GOAWAY`. Only a request racing that close gets the `421`. No request is
-  ever served under the old class; only the documented client outcome changed.
+  Retiring the listener also shuts those connections down gracefully: an idle
+  HTTP/1 keep-alive connection is closed with no response, HTTP/2 and HTTP/3
+  get `GOAWAY`, and an in-flight request finishes under its admitted class
+  (HTTP/3 only within the shutdown drain budget). Only a request racing that
+  close gets the `421`. No request is ever served under the old class; only
+  the documented client outcome changed.
 
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
