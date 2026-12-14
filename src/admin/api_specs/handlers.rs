@@ -4532,6 +4532,29 @@ pub async fn handle_post_api_spec(
             }
         };
 
+    // A spec already stored for this proxy is a 409 "already exists", not a
+    // resource-validation failure: check it before `validate_bundle`, whose
+    // listen-path overlap check would otherwise match the spec's own stored
+    // proxy and answer 422 (issue #7712). The namespace admission guard is
+    // held, so no concurrent create can land between this check and persist.
+    match db
+        .get_api_spec_conditional_meta_by_proxy(namespace, &bundle.proxy.id)
+        .await
+    {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return Ok(json_resp(
+                StatusCode::CONFLICT,
+                &json!({
+                    "error": "API spec conflict: a spec already exists for this proxy; replace \
+                              it with PUT /api-specs/{id} (find it with GET \
+                              /api-specs/by-proxy/{proxy_id})"
+                }),
+            ));
+        }
+        Err(error) => return Ok(error_response(classify_db_error(error))),
+    }
+
     // Validate: field checks + DB cross-checks (listen_path uniqueness, etc.)
     let ValidatedBundle { bundle, metadata } = match validate_bundle(
         bundle,

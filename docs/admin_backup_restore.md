@@ -38,6 +38,7 @@ Returns the entire gateway configuration as a single JSON document that can be p
   - Keys and values are strictly percent-decoded before the parameter is identified and split on commas, so `resources=proxies%2Cconsumers` is a two-token filter and `%72esources=proxies` is the same parameter as `resources=proxies`.
   - Rejected with `400`: `+`, whitespace (raw or encoded, e.g. `?resources=proxies, upstreams`), incomplete or non-hex `%` escapes, and invalid UTF-8.
   - The parameter must appear at most once, as `resources=<csv>`. A key-only `?resources`, duplicates (including ones that differ only in encoding, such as `?resources=proxies&%72esources=consumers`), and unknown tokens return the static `Unsupported backup resource filter` message. Rejected text is never echoed or stored; audit records the `invalid` sentinel.
+  - Inside that one value, empty segments and a token listed twice are ignored: `resources=proxies,proxies`, `resources=proxies,` and `resources=,proxies` select the same classes as `resources=proxies`. They never widen the export.
   - A filter that includes `api_specs` must also include `proxies`, `upstreams`, and `plugin_configs`, so the export stays restorable (owning proxy plus generated upstream/plugin relationships). `consumers` is not required.
   - Gateway trust bundles are exported only in full, unfiltered database exports. Every `?resources=` export omits them, so replaying a partial artifact cannot rotate or revoke trust.
 

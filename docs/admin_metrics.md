@@ -348,15 +348,15 @@ The `http` pool has additional detail fields:
 
 ### `circuit_breakers`
 
-Array of circuit breaker states. For proxies with upstream targets, each target has its own independent breaker (per-target). For direct-backend proxies (no upstream), the breaker is per-proxy. Only proxies that have a `circuit_breaker` config and have been accessed appear in this list.
+Array of circuit breaker states. For proxies with upstream targets, each target has its own independent breaker (per-target). A direct-backend HTTP-family proxy (no upstream; `backend_scheme` `http` or `https`, including its gRPC and WebSocket traffic) is keyed by the backend `host:port` it dispatched to (normally `backend_host:backend_port`), and that value is reported as `target`, so its entry has the same shape as a per-target upstream breaker. A breaker without `target` is per-proxy: a direct-backend stream proxy (`tcp`, `tcps`, `udp`, `dtls` without an upstream), or an upstream-backed proxy for a request where no upstream target was selected (for example a service-discovered upstream with no endpoints). Only proxies that have a `circuit_breaker` config and have been accessed appear in this list.
 
-Runtime cache keys are namespace-qualified (`namespace|proxy_id` / `namespace|proxy_id::host:port`). Authenticated admin output keeps the original resource id in `proxy_id` and exposes `namespace` separately so same-id tenants remain distinguishable.
+Runtime cache keys are namespace-qualified (`namespace|proxy_id::host:port`, or `namespace|proxy_id` for a per-proxy breaker). Authenticated admin output keeps the original resource id in `proxy_id` and exposes `namespace` separately so same-id tenants remain distinguishable.
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `namespace` | string | Namespace that owns this proxy |
 | `proxy_id` | string | ID of the proxy this circuit breaker protects (not namespace-qualified) |
-| `target` | string | *(optional)* Upstream target `host:port` this breaker is scoped to. Present for per-target (upstream) breakers; omitted for direct-backend (per-proxy) breakers |
+| `target` | string | *(optional)* Target `host:port` this breaker is scoped to: the upstream target, or the dispatched backend (normally `backend_host:backend_port`) for a direct-backend HTTP-family proxy. Omitted for a per-proxy breaker: a direct-backend stream proxy (`tcp`, `tcps`, `udp`, `dtls`), or an upstream-backed proxy when no upstream target was selected. Its presence does not tell an upstream breaker from a direct-backend one |
 | `state` | string | Current state: `closed` (normal), `open` (rejecting with 503), or `half_open` (probing for recovery) |
 | `failure_count` | integer | Consecutive failures in the current state. In `closed`, this increments toward the failure threshold. In `open`, it reflects the count that triggered the opening |
 | `success_count` | integer | Consecutive successes during `half_open`. When this reaches `success_threshold`, the circuit closes and the proxy recovers |
@@ -482,7 +482,7 @@ Present only in `database` and `cp` modes, once the database poll loop has regis
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `config_source_connected` | boolean | Whether the config database is currently reachable. Same flag as `/health` `database.available` and the `ferrum_database_config_source_connected` gauge |
+| `config_source_connected` | boolean | Whether the config database is currently reachable. Not the `/health` `database.status` probe (a separate 15 s cached check); same flag as the `ferrum_database_config_source_connected` gauge |
 | `poll_failures_by_reason` | object | Poll failure counts keyed by `connectivity`, `validation_rejected`, `migration_gate` (every key always present) |
 | `rejected_deltas_total` | integer | Incremental config deltas rejected by validation |
 | `rejected_deltas_by_resource_category` | object | Rejections keyed by `none`, `proxy`, `consumer`, `plugin_config`, `upstream`, `mixed` |

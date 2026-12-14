@@ -2321,7 +2321,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 The backup output can be passed unchanged to `POST /batch` (additive) or `POST /restore` (full replacement). Backup resources always include `id`s; restore requires them, while batch generates them if a caller strips them. [admin_backup_restore.md](admin_backup_restore.md) is the full reference; in summary:
 
 - **Backup is audited unconditionally**, independent of `FERRUM_ADMIN_AUDIT_ENABLED`; if no audit sink accepts the success record, the export returns `503` with no attachment. See [Audit Log](#audit-log).
-- **Strict `resources` filter.** Malformed, duplicate, or unknown filter tokens fail closed with `400`.
+- **Strict `resources` filter.** A malformed `resources` parameter (key-only, repeated, or not strictly percent-decodable) and unknown filter tokens fail closed with `400`. Inside the one `resources=` value, empty segments and a token listed twice are ignored, so `resources=proxies,proxies` and `resources=proxies,` select the same classes as `resources=proxies`; neither can widen the export.
 - **Closed restore envelope.** `POST /restore` rejects unknown top-level keys with `400` before anything is deleted.
 - **Validate, snapshot, then replace.** Restore validates the payload and snapshots the current namespace under a persistent namespace guard before the destructive clear; if the snapshot cannot be taken it aborts with `503` before deleting anything.
 
@@ -2755,8 +2755,11 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:9000/cluster
 
 Returns all currently connected Data Plane nodes and Mesh nodes. Each registry is independent: a node that subscribes to both `ConfigSync.Subscribe` (DP) and `MeshConfigSync.MeshSubscribe` (mesh) appears in both arrays with separate `connected_at` timestamps.
 
-Both subscription services require the request's trimmed `node_id` to equal the
-authenticated bearer JWT's `sub`. A mismatched identity is rejected before
+Both subscription services require the request's `node_id` to equal the
+authenticated bearer JWT's `sub` (surrounding whitespace is ignored in the
+comparison). The `node_id` must also be non-empty printable ASCII, so one with
+surrounding whitespace is still refused, with `INVALID_ARGUMENT` when it
+otherwise matches. A mismatched identity is rejected before
 registration and cannot replace another node's `GET /cluster` entry. Built-in
 DP token minting uses the node ID as `sub`; external issuers must do the same.
 

@@ -51,8 +51,15 @@ server errors.
    keepalives without rejecting requests; check the active actions before
    attributing 5xx responses to overload. Go to
    [FerrumGatewayOverloadSheddingActive](#ferrumgatewayoverloadsheddingactive).
-3. `GET /health` (credentialed) — `config_rejected: true` means the gateway is
-   serving an older configuration than the source of truth.
+3. `GET /health` (credentialed) — `config_rejected: true` means a
+   configuration update from the source of truth was rejected or had an
+   invalid optional plugin row quarantined. Depending on which, the gateway
+   (or, on a CP, the affected namespace) is serving its last known-good
+   configuration or the new one without that plugin, so recent routing
+   changes may or may not be live. The flag is sticky: it clears only after a
+   later accepted **full** reload with nothing quarantined, so it can stay set
+   after the source has been repaired (see
+   [FerrumGatewayDatabaseUnavailable](#ferrumgatewaydatabaseunavailable)).
 4. `ferrum_circuit_breakers{state="open"}` and
    `ferrum_upstream_unhealthy_targets` — an open breaker returns 503 without
    contacting the upstream.
@@ -230,8 +237,10 @@ listener.
 
 1. `GET /metrics` — break the failures down by `reason`. `error` is the
    catch-all; other reasons are more specific and more actionable.
-2. `ferrum_tls_cert_expiry_seconds` for `surface="frontend"` — an expired or
-   not-yet-valid leaf fails every handshake.
+2. `ferrum_tls_cert_expiry_seconds` for `surface="frontend_tls"` — an expired
+   or not-yet-valid leaf fails every handshake. The failure counter also
+   covers the admin HTTPS and CP gRPC listeners, so check `admin_tls` and
+   `cp_grpc_tls` too; HTTP/3 (QUIC) and DTLS handshakes are not counted.
 3. `ferrum_tls_cert_rotations_total` by `outcome` — a failed rotation can leave
    a listener serving a stale or broken chain.
 4. `ferrum_tls_source_fetch_failures_total` — the certificate source (file,
@@ -356,9 +365,11 @@ rejected for the duration.
 
 **First checks.**
 
-1. `GET /health` (credentialed) — `database.available` mirrors this gauge
-   exactly (they are the same in-process flag), and the block also carries the
-   DB type and pool statistics.
+1. `GET /health` (credentialed) — `database.status` (`connected` /
+   `disconnected`; type and pool statistics only while connected) is a
+   separate live probe, cached for 15 s with a 5 s timeout. It is not the
+   gauge's flag, which changes only when a poll completes, so during an outage
+   `/health` can report `disconnected` well before the gauge drops to `0`.
 2. `ferrum_database_poll_failures_total{reason}` — the reason tells you what
    kind of failure this is:
    - `connectivity` — the backend cannot be reached, or a reload against a
@@ -391,7 +402,24 @@ pool; TLS expiry on the database connection; an invalid configuration mutation
 to `1` and admin writes are accepted again — the poll loop recovers on its own
 and needs no gateway restart. For `validation_rejected`, find and repair the
 offending resource through the admin API (writes remain enabled precisely for
-this). For `migration_gate`, apply the pending migrations (`ferrum-edge run
+this). The repair is applied by the next incremental poll, but `config_rejected`
+and the `degraded` `/health` status clear only after an accepted **full**
+reload with nothing quarantined; an incremental poll never clears them. In
+`cp` mode the poll loop schedules that full reload itself while the flag is
+set, so it clears after the repair without a restart. A standalone MongoDB
+poller reloads in full every time and clears it on its next poll. In
+`database` mode on SQL or replica-set MongoDB, polls are incremental and a
+full reload happens only on specific events (for example a poll failure, a
+cursor older than the retained change history, or repeated identical rejected
+deltas, `FERRUM_DB_REJECTED_DELTA_FULL_RELOAD_THRESHOLD`), so the flag can stay
+set indefinitely after the repair. If it does, restart the gateways one at a
+time, but only once the repair is confirmed, the database is reachable, and,
+if any admin write was accepted on a failover database
+(`FERRUM_DB_FAILOVER_ALLOW_WRITES=true`), every such write has replicated to
+or been reconciled with the primary: a restart drops the in-process failback
+fence, so the restarted gateway would reload the primary's older
+configuration.
+For `migration_gate`, apply the pending migrations (`ferrum-edge run
 --mode migrate` with `FERRUM_MIGRATE_ACTION=up`, or
 `FERRUM_AUTO_APPLY_PLUGIN_MIGRATIONS` for custom plugin schema).
 
