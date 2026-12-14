@@ -17751,6 +17751,8 @@ components:
             - first_slice_timeout
             - heartbeat_silence_timeout
             - policy_rejected
+            - admission_refused
+            - auth_rejected
           description: |
             How the last completed attempt ended. The first six are intentional
             LOCAL retirements and never rotate the endpoint or grow backoff; the
@@ -17768,7 +17770,11 @@ components:
             dark, which is what an HTTP/2 PING-ack failure against a blackholed
             transport produces. `heartbeat_silence_timeout` is the native
             `MeshSubscribe` APPLICATION-silence bound and is deliberately NOT
-            labelled as an HTTP/2 keepalive timeout.
+            labelled as an HTTP/2 keepalive timeout. `admission_refused`
+            (`RESOURCE_EXHAUSTED`) and `auth_rejected` (`UNAUTHENTICATED` or
+            `PERMISSION_DENIED`, a refused data-plane credential) are native
+            `MeshSubscribe` refusals the control plane answered, so they are not
+            transport failures.
         fallback_active:
           type: boolean
           description: |

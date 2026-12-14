@@ -1738,6 +1738,111 @@ async fn live_stale_primary_is_quarantined_and_the_client_converges_on_the_fresh
     fresh_cp.shutdown().await;
 }
 
+/// An in-process control plane that refuses every `MeshSubscribe` with a fixed
+/// status, the way a CP refuses a data plane whose token it cannot verify.
+#[derive(Clone)]
+struct RefusingMeshCp {
+    code: tonic::Code,
+}
+
+#[tonic::async_trait]
+impl MeshConfigSync for RefusingMeshCp {
+    type MeshSubscribeStream =
+        Pin<Box<dyn tokio_stream::Stream<Item = Result<MeshConfigUpdate, Status>> + Send>>;
+
+    async fn mesh_subscribe(
+        &self,
+        _request: Request<MeshSubscribeRequest>,
+    ) -> Result<Response<Self::MeshSubscribeStream>, Status> {
+        Err(Status::new(
+            self.code,
+            "Invalid token: authentication failed",
+        ))
+    }
+
+    async fn report_mesh_slice_status(
+        &self,
+        _request: Request<ferrum_edge::grpc::proto::MeshSliceStatusReport>,
+    ) -> Result<Response<ferrum_edge::grpc::proto::MeshSliceStatusResponse>, Status> {
+        Ok(Response::new(
+            ferrum_edge::grpc::proto::MeshSliceStatusResponse {},
+        ))
+    }
+}
+
+/// Issue #7760: a live native client whose control plane answers
+/// `UNAUTHENTICATED` / `PERMISSION_DENIED` records `auth_rejected` (on the
+/// `/health` stream status and the attempts counter), never
+/// `transport_failure`: the CP is alive and refusing the credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_credential_refusal_is_auth_rejected_not_transport_failure() {
+    for code in [tonic::Code::Unauthenticated, tonic::Code::PermissionDenied] {
+        let listener = TcpListener::bind_test("127.0.0.1:0")
+            .await
+            .expect("bind refusing CP");
+        let addr = listener.local_addr().expect("refusing CP addr");
+        let (cp_shutdown_tx, cp_shutdown_rx) = oneshot::channel::<()>();
+        let incoming = TcpListenerStream::new(listener);
+        let cp_task = tokio::spawn(async move {
+            Server::builder()
+                .add_service(MeshConfigSyncServer::new(RefusingMeshCp { code }))
+                .serve_with_incoming_shutdown(incoming, async {
+                    let _ = cp_shutdown_rx.await;
+                })
+                .await
+        });
+        let before = rendered_counter(
+            "ferrum_mesh_config_stream_attempts_total{protocol=\"native\",outcome=\"auth_rejected\"}",
+        );
+
+        let state = MeshRuntimeState::new();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = tokio::spawn(start_native_mesh_client_with_shutdown(
+            vec![format!("http://{addr}")],
+            GrpcJwtSecret::new(JWT_SECRET.to_string()),
+            client_config(),
+            state.clone(),
+            shutdown_rx,
+            None,
+            None,
+        ));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let outcome = state
+                .config_stream_status()
+                .map(|status| status.last_attempt_outcome);
+            if outcome == Some("auth_rejected") {
+                break;
+            }
+            assert_ne!(
+                outcome,
+                Some("transport_failure"),
+                "{code:?}: an answered credential refusal is not a transport failure"
+            );
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{code:?}: the refused attempt must be recorded as auth_rejected; last={outcome:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let after = rendered_counter(
+            "ferrum_mesh_config_stream_attempts_total{protocol=\"native\",outcome=\"auth_rejected\"}",
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+        let _ = cp_shutdown_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), cp_task).await;
+
+        assert!(
+            after > before,
+            "{code:?}: the attempts counter must count the auth_rejected outcome \
+             (before={before}, after={after})"
+        );
+    }
+}
+
 // ── Candidate lifecycle: received → applied, or rolled back ────────────────
 //
 // Passing the freshness gate only makes a slice the RECEIVED candidate. The
