@@ -2556,3 +2556,37 @@ async fn conditional_restore_is_conditioned_on_the_registry_row() {
     assert_eq!(status, 412, "{refused}");
     assert_eq!(description().await, "after-restore");
 }
+
+/// Issue #7714: `POST /upstreams` admits a `backend_tls_*_path` the admin host
+/// cannot read (the data plane resolves it), so a backup of that upstream must
+/// restore unchanged instead of failing payload validation on a missing file.
+#[tokio::test]
+async fn restore_admits_upstream_backend_tls_paths_not_present_on_the_admin_host() {
+    let tmp = TempDir::new().unwrap();
+    let (base, _shutdown) = start_admin(admin_state(make_store(&tmp).await)).await;
+    let admin = token("restore-tls-path-admin", Some("admin"));
+    let missing = tmp.path().join("absent-on-admin-host");
+    let cert = missing.join("client.pem").display().to_string();
+    let key = missing.join("client.key").display().to_string();
+    let upstream = json!({
+        "id": "tlsup",
+        "name": "tlsup",
+        "targets": [{"host": "backend.internal", "port": 8443}],
+        "backend_tls_client_cert_path": cert,
+        "backend_tls_client_key_path": key,
+    });
+    let (status, created) =
+        post_admin_raw(&base, "/upstreams", &admin, &upstream.to_string()).await;
+    assert_eq!(status, 201, "the write path admits the path: {created}");
+
+    let (status, backup, _) = get_backup(&base, "/backup", &admin, None).await;
+    assert_eq!(status, 200, "backup: {backup}");
+    let (status, restored) =
+        post_admin_raw(&base, "/restore?confirm=true", &admin, &backup.to_string()).await;
+    assert_eq!(status, 200, "an unchanged backup must restore: {restored}");
+    assert_eq!(restored["restored"]["upstreams"], 1);
+    let (status, stored) = get_admin_json(&base, "/upstreams/tlsup", &admin).await;
+    assert_eq!(status, 200);
+    assert_eq!(stored["backend_tls_client_cert_path"], json!(cert));
+    assert_eq!(stored["backend_tls_client_key_path"], json!(key));
+}
