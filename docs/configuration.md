@@ -70,8 +70,11 @@ without a dependency panic. The diagnostic does not echo the address or token.
 
 A failed Vault read keeps the client's outer `An error occurred with the
 request` text and appends one fixed reason class, so the common rollout
-failures can be told apart: `TLS server certificate not trusted; add its CA
-with FERRUM_TLS_CA_BUNDLE_PATH`, `TLS handshake failed`, `connection refused`,
+failures can be told apart: `TLS server certificate not trusted (unknown
+issuer)` (with a pointer to `FERRUM_TLS_CA_BUNDLE_PATH`, which adds trusted CAs
+when `VAULT_ADDR` is `https`), `TLS server certificate is expired or not yet
+valid`, `TLS server certificate does not match the requested host name`, `TLS
+server certificate rejected`, `TLS handshake failed`, `connection refused`,
 `connection reset by the server`, `request timed out`, `a redirect was
 refused`, `could not connect (address resolution or TCP connect failed)`,
 `the server answered HTTP <code> without a Vault error body`, or `the response

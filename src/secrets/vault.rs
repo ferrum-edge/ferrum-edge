@@ -481,12 +481,16 @@ fn vault_transport_failure_class(error: &(dyn std::error::Error + 'static)) -> &
     }
 }
 
-/// Fixed class of a TLS failure. Only an unknown issuer is fixed by adding a CA.
+/// Fixed class of a TLS failure. Only an unknown issuer is fixed by adding a CA,
+/// and the bundle is loaded only for an `https` `VAULT_ADDR` (a redirect from
+/// a plaintext address keeps the empty trust store), so the advice says so.
+/// A redirect may also change the host, so a name mismatch names no host.
 fn vault_tls_failure_class(error: &rustls::Error) -> &'static str {
     use rustls::CertificateError as Cert;
     match error {
         rustls::Error::InvalidCertificate(Cert::UnknownIssuer) => {
-            "TLS server certificate not trusted; add its CA with FERRUM_TLS_CA_BUNDLE_PATH"
+            "TLS server certificate not trusted (unknown issuer); FERRUM_TLS_CA_BUNDLE_PATH adds \
+             trusted CAs when VAULT_ADDR is https"
         }
         rustls::Error::InvalidCertificate(
             Cert::Expired
@@ -496,7 +500,7 @@ fn vault_tls_failure_class(error: &rustls::Error) -> &'static str {
         ) => "TLS server certificate is expired or not yet valid",
         rustls::Error::InvalidCertificate(
             Cert::NotValidForName | Cert::NotValidForNameContext { .. },
-        ) => "TLS server certificate does not match the VAULT_ADDR host",
+        ) => "TLS server certificate does not match the requested host name",
         rustls::Error::InvalidCertificate(_) => "TLS server certificate rejected",
         _ => "TLS handshake failed",
     }

@@ -29,9 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   occurred with the request", so an untrusted server certificate, a refused
   connection and a server that is not Vault looked identical. The diagnostic
   now appends one fixed reason class picked from the typed cause (for example
-  `TLS server certificate not trusted; add its CA with
-  FERRUM_TLS_CA_BUNDLE_PATH`, `connection refused`, or `the server answered
-  HTTP 404 without a Vault error body`). No text from the underlying error or
+  `TLS server certificate not trusted (unknown issuer)`, `connection
+  refused`, or `the server answered HTTP 404 without a Vault error body`). No text from the underlying error or
   response body is echoed, so the source reference and token stay out of it.
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
