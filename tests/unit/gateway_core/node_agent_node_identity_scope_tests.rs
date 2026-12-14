@@ -39,7 +39,12 @@ fn only_ambient_with_a_published_registry_looks_up_the_node_uid() {
 #[test]
 fn both_lookup_sites_are_gated() {
     let source = include_str!("../../../src/modes/node_agent.rs");
-    let compact: String = source.split_whitespace().collect();
+    // Code only: drop `//` comment lines, then all whitespace.
+    let compact: String = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(str::split_whitespace)
+        .collect();
     assert!(compact.contains(
         "Some(registry_dir)ifnode_identity_lookup_enabled(config)=>{publish_node_identity(&client,"
     ));
