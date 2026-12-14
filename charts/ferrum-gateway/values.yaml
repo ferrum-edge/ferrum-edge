@@ -124,7 +124,10 @@ serviceAccount:
 
 # -----------------------------------------------------------------------------
 # Ports. Container ports are derived from these; a port of 0 disables that
-# listener (and the matching container/service port is not rendered).
+# listener (and the matching container/service port is not rendered). A port is
+# also not rendered when its listener does not start: proxyHttps (and the HTTP/3
+# UDP port) needs frontend TLS outside dp mode, adminHttps needs admin TLS, and
+# cp mode runs no proxy listeners.
 #   proxyHttp/proxyHttps - front-door proxy listeners (FERRUM_PROXY_HTTP/S_PORT)
 #   adminHttp/adminHttps - admin API listeners (FERRUM_ADMIN_HTTP/S_PORT)
 #   cpGrpc               - control-plane gRPC listener (cp mode only); 0 disables

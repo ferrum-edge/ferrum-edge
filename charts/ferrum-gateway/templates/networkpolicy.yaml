@@ -3,13 +3,11 @@
 {{- $np := .Values.networkPolicy | default dict -}}
 {{- $nsSelectors := $np.allowedNamespaceSelectors | default list -}}
 {{- $podSelectors := $np.allowedPodSelectors | default list -}}
-{{- $adminTls := (.Values.tls | default dict).admin | default dict -}}
-{{- $adminTlsSet := include "ferrum-gateway.serverTlsConfigured" (dict "root" . "surface" $adminTls "certSource" "FERRUM_ADMIN_TLS_CERT_SOURCE" "keySource" "FERRUM_ADMIN_TLS_KEY_SOURCE") -}}
-{{- $hasProxyHttp := and (ne .Values.mode "cp") (hasKey $ports "proxyHttp") (ne ($ports.proxyHttp | toString) "0") -}}
-{{- $hasProxyHttps := and (ne .Values.mode "cp") (hasKey $ports "proxyHttps") (ne ($ports.proxyHttps | toString) "0") -}}
-{{- $hasHttp3 := and $hasProxyHttps (eq (include "ferrum-gateway.http3Enabled" .) "true") -}}
+{{- $hasProxyHttp := eq (include "ferrum-gateway.proxyHttpListenerActive" .) "true" -}}
+{{- $hasProxyHttps := eq (include "ferrum-gateway.proxyHttpsListenerActive" .) "true" -}}
+{{- $hasHttp3 := eq (include "ferrum-gateway.proxyHttp3ListenerActive" .) "true" -}}
 {{- $hasAdminHttp := and (hasKey $ports "adminHttp") (ne ($ports.adminHttp | toString) "0") -}}
-{{- $hasAdminHttps := and (hasKey $ports "adminHttps") (ne ($ports.adminHttps | toString) "0") $adminTlsSet -}}
+{{- $hasAdminHttps := eq (include "ferrum-gateway.adminHttpsListenerActive" .) "true" -}}
 {{- $hasCpGrpc := and (eq .Values.mode "cp") (ne (include "ferrum-gateway.cpGrpcPort" . | toString) "0") -}}
 {{- $hasSelectors := or (gt (len $nsSelectors) 0) (gt (len $podSelectors) 0) -}}
 {{/* A NetworkPolicyIngressRule with an EMPTY `from` matches ALL sources

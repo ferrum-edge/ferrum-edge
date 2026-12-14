@@ -1,0 +1,218 @@
+//! Helm/chart contract coverage for issue #7787.
+//!
+//! The `ferrum-gateway` Deployment declared `proxy-https` (and, with HTTP/3,
+//! `proxy-h3-udp`) whenever `ports.proxyHttps` was nonzero, `admin-https`
+//! whenever `ports.adminHttps` was nonzero, and both proxy ports in `cp` mode.
+//! The gateway binds none of those listeners there (no frontend TLS, no admin
+//! TLS, a control plane runs no proxy), so the pod advertised ports that refuse
+//! connections, while the Services were already gated correctly. The chart now
+//! derives the Deployment ports, the Services and the NetworkPolicy from one
+//! set of listener predicates in `_helpers.tpl`.
+
+use std::path::PathBuf;
+
+fn chart_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("charts/ferrum-gateway")
+}
+
+fn read(rel: &str) -> String {
+    std::fs::read_to_string(chart_root().join(rel)).unwrap_or_else(|e| {
+        panic!("failed to read charts/ferrum-gateway/{rel}: {e}");
+    })
+}
+
+const PREDICATES: [&str; 4] = [
+    "ferrum-gateway.proxyHttpListenerActive",
+    "ferrum-gateway.proxyHttpsListenerActive",
+    "ferrum-gateway.proxyHttp3ListenerActive",
+    "ferrum-gateway.adminHttpsListenerActive",
+];
+
+#[test]
+fn helpers_define_the_listener_predicates() {
+    let helpers = read("templates/_helpers.tpl");
+    for name in PREDICATES {
+        assert!(
+            helpers.contains(&format!("{{{{- define \"{name}\" -}}}}")),
+            "_helpers.tpl must define {name}"
+        );
+    }
+}
+
+/// The text of the `- name: <port>` entry's guarding `if` line: the nearest
+/// `{{- if` above the entry.
+fn guard_of(template: &str, port_name: &str) -> String {
+    let entry = template
+        .find(&format!("- name: {port_name}\n"))
+        .unwrap_or_else(|| panic!("template must declare port {port_name}"));
+    let before = &template[..entry];
+    let guard = before
+        .rfind("{{- if ")
+        .unwrap_or_else(|| panic!("port {port_name} must be guarded"));
+    before[guard..]
+        .split('\n')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn deployment_container_ports_use_the_listener_predicates() {
+    let deployment = read("templates/deployment.yaml");
+    for (port, predicate) in [
+        ("proxy-http", "ferrum-gateway.proxyHttpListenerActive"),
+        ("proxy-https", "ferrum-gateway.proxyHttpsListenerActive"),
+        ("proxy-h3-udp", "ferrum-gateway.proxyHttp3ListenerActive"),
+        ("admin-https", "ferrum-gateway.adminHttpsListenerActive"),
+    ] {
+        let guard = guard_of(&deployment, port);
+        assert!(
+            guard.contains(predicate),
+            "container port {port} must be gated by {predicate} (issue #7787), got: {guard}"
+        );
+    }
+}
+
+#[test]
+fn services_and_networkpolicy_share_the_listener_predicates() {
+    let service = read("templates/service.yaml");
+    for predicate in [
+        "ferrum-gateway.proxyHttpListenerActive",
+        "ferrum-gateway.proxyHttpsListenerActive",
+    ] {
+        assert!(
+            service.contains(predicate),
+            "service.yaml must use {predicate}"
+        );
+    }
+    let admin_service = read("templates/service-admin.yaml");
+    assert!(admin_service.contains("ferrum-gateway.adminHttpsListenerActive"));
+    let network_policy = read("templates/networkpolicy.yaml");
+    for predicate in PREDICATES {
+        assert!(
+            network_policy.contains(predicate),
+            "networkpolicy.yaml must use {predicate}"
+        );
+    }
+    let helpers = read("templates/_helpers.tpl");
+    let published = helpers
+        .split("{{- define \"ferrum-gateway.http3ServicePublished\" -}}")
+        .nth(1)
+        .and_then(|rest| rest.split("{{- end -}}").next())
+        .expect("http3ServicePublished define");
+    assert!(
+        published.contains("ferrum-gateway.proxyHttp3ListenerActive"),
+        "the HTTP/3 Service port and Alt-Svc env must follow the same predicate"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Render coverage through `helm template` whenever a Helm binary is available
+// (`FERRUM_TRUSTED_HELM`, else `helm` on PATH). Without one these skip with a
+// message: the unit-test runners are not guaranteed to ship Helm.
+// ---------------------------------------------------------------------------
+
+/// Rendered Deployment, or `None` when Helm cannot be spawned.
+fn rendered_deployment(values_file: &str, sets: &[&str]) -> Option<String> {
+    let helm = std::env::var("FERRUM_TRUSTED_HELM").unwrap_or_else(|_| "helm".to_string());
+    let chart = chart_root();
+    let mut cmd = std::process::Command::new(&helm);
+    cmd.arg("template")
+        .arg("ferrum")
+        .arg(&chart)
+        .arg("--namespace")
+        .arg("ferrum")
+        .arg("-f")
+        .arg(chart.join("examples").join(values_file))
+        .arg("--show-only")
+        .arg("templates/deployment.yaml");
+    for set in sets {
+        // env values are strings in the schema; everything else here is a
+        // boolean or a plain string that `--set` types correctly.
+        let flag = if set.starts_with("env.") {
+            "--set-string"
+        } else {
+            "--set"
+        };
+        cmd.arg(flag).arg(set);
+    }
+    let output = match cmd.output() {
+        Ok(output) => output,
+        Err(e) => {
+            eprintln!("skipping helm render check: cannot run {helm:?}: {e}");
+            return None;
+        }
+    };
+    assert!(
+        output.status.success(),
+        "{values_file} {sets:?} must render: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn container_port_names(deployment: &str) -> Vec<String> {
+    let ports = deployment
+        .split("\n          ports:\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n          env:\n").next())
+        .unwrap_or_default();
+    ports
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("- name: "))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn helm_omits_ports_whose_listener_does_not_start() {
+    let cases: [(&str, &[&str], &[&str]); 5] = [
+        (
+            // HTTP/3 requested, but no frontend or admin TLS: neither HTTPS
+            // listener (nor QUIC) starts.
+            "file-values.yaml",
+            &["env.FERRUM_ENABLE_HTTP3=true"],
+            &["proxy-http", "admin-http"],
+        ),
+        ("database-values.yaml", &[], &["proxy-http", "admin-http"]),
+        (
+            // A control plane runs no proxy.
+            "cp-values.yaml",
+            &[],
+            &["admin-http", "grpc"],
+        ),
+        (
+            "file-values.yaml",
+            &[
+                "env.FERRUM_ENABLE_HTTP3=true",
+                "tls.frontend.enabled=true",
+                "tls.frontend.secretName=frontend-tls",
+                "tls.admin.enabled=true",
+                "tls.admin.secretName=admin-tls",
+            ],
+            &[
+                "proxy-http",
+                "proxy-https",
+                "proxy-h3-udp",
+                "admin-http",
+                "admin-https",
+            ],
+        ),
+        (
+            // A dp binds HTTPS without local TLS (CP-delivered Gateway TLS).
+            "dp-values.yaml",
+            &["env.FERRUM_ENABLE_HTTP3=true"],
+            &["proxy-http", "proxy-https", "proxy-h3-udp", "admin-http"],
+        ),
+    ];
+    for (values, sets, expected) in cases {
+        let Some(deployment) = rendered_deployment(values, sets) else {
+            return;
+        };
+        assert_eq!(
+            container_port_names(&deployment),
+            expected,
+            "{values} {sets:?}: unexpected container ports"
+        );
+    }
+}

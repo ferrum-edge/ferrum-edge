@@ -169,16 +169,50 @@ app.kubernetes.io/managed-by: {{ $ctx.Release.Service }}
 {{- if $enabled -}}true{{- end -}}
 {{- end -}}
 
-{{/* "true" when the proxy Service publishes the HTTPS port on UDP for QUIC.
-     Single source of truth for templates/service.yaml (the https-quic port) and
-     the Alt-Svc advertisement env (ferrum-gateway.http3AdvertisedPortEnv). */}}
-{{- define "ferrum-gateway.http3ServicePublished" -}}
+{{/* Listener predicates (issue #7787): "true" when the gateway process
+     actually binds that listener. The single source of truth for the
+     Deployment's container ports, the proxy and admin Services, and the
+     NetworkPolicy, so none of them declares a port nothing listens on.
+     - cp mode runs no proxy (src/modes/control_plane.rs), so no proxy listener.
+     - file/database start the HTTPS proxy listener only when frontend TLS
+       material is configured (src/modes/{file,database}.rs: "TLS not configured
+       - HTTPS listener disabled"). The pair may come from the first-class
+       mounted Secret or from supported FERRUM_FRONTEND_TLS_{CERT,KEY}_SOURCE
+       envs (including resolver-suffixed and valueFrom forms). A dp binds it
+       whenever the port is nonzero (empty dynamic slot hot-swapped with
+       CP-delivered Gateway TLS, src/modes/data_plane.rs).
+     - HTTP/3 (QUIC) rides UDP on the HTTPS port and starts only with the HTTPS
+       listener.
+     - Every mode starts the admin HTTPS listener only with admin TLS. */}}
+{{- define "ferrum-gateway.proxyHttpListenerActive" -}}
+{{- $ports := .Values.ports | default dict -}}
+{{- if and (ne .Values.mode "cp") (hasKey $ports "proxyHttp") (ne ($ports.proxyHttp | toString) "0") -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ferrum-gateway.proxyHttpsListenerActive" -}}
 {{- $ports := .Values.ports | default dict -}}
 {{- $frontendTls := (.Values.tls | default dict).frontend | default dict -}}
 {{- $frontendTlsSet := include "ferrum-gateway.serverTlsConfigured" (dict "root" . "surface" $frontendTls "certSource" "FERRUM_FRONTEND_TLS_CERT_SOURCE" "keySource" "FERRUM_FRONTEND_TLS_KEY_SOURCE") -}}
 {{- $httpsListenerActive := or $frontendTlsSet (eq .Values.mode "dp") -}}
-{{- $hasHttps := and (hasKey $ports "proxyHttps") (ne ($ports.proxyHttps | toString) "0") $httpsListenerActive -}}
-{{- if and .Values.service.enabled (ne .Values.mode "cp") $hasHttps (eq (include "ferrum-gateway.http3Enabled" .) "true") -}}true{{- end -}}
+{{- if and (ne .Values.mode "cp") (hasKey $ports "proxyHttps") (ne ($ports.proxyHttps | toString) "0") $httpsListenerActive -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ferrum-gateway.proxyHttp3ListenerActive" -}}
+{{- if and (eq (include "ferrum-gateway.proxyHttpsListenerActive" .) "true") (eq (include "ferrum-gateway.http3Enabled" .) "true") -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ferrum-gateway.adminHttpsListenerActive" -}}
+{{- $ports := .Values.ports | default dict -}}
+{{- $adminTls := (.Values.tls | default dict).admin | default dict -}}
+{{- $adminTlsSet := include "ferrum-gateway.serverTlsConfigured" (dict "root" . "surface" $adminTls "certSource" "FERRUM_ADMIN_TLS_CERT_SOURCE" "keySource" "FERRUM_ADMIN_TLS_KEY_SOURCE") -}}
+{{- if and (hasKey $ports "adminHttps") (ne ($ports.adminHttps | toString) "0") $adminTlsSet -}}true{{- end -}}
+{{- end -}}
+
+{{/* "true" when the proxy Service publishes the HTTPS port on UDP for QUIC.
+     Single source of truth for templates/service.yaml (the https-quic port) and
+     the Alt-Svc advertisement env (ferrum-gateway.http3AdvertisedPortEnv). */}}
+{{- define "ferrum-gateway.http3ServicePublished" -}}
+{{- if and .Values.service.enabled (eq (include "ferrum-gateway.proxyHttp3ListenerActive" .) "true") -}}true{{- end -}}
 {{- end -}}
 
 {{/* FERRUM_HTTP3_ADVERTISED_PORT (issue #7611). The proxy advertises HTTP/3 as
