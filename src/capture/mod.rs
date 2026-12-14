@@ -889,6 +889,7 @@ pub struct CaptureConfig {
     /// default `false`). Off, every UDP capture chain lets DNS through, because
     /// cluster DNS is never a mesh UDP destination (issue #7852); see
     /// [`udp_exclude_ports`]. Turn it on only to mesh a UDP Service on port 53.
+    /// Read by both the Ambient producers and the injector.
     pub udp_dns_capture_enabled: bool,
     /// `true` when these rules are applied in the HOST network namespace (the
     /// node-agent DaemonSet, `hostNetwork: true`), `false` for the injector init
@@ -1012,10 +1013,7 @@ impl CaptureConfig {
             // Ambient wiring, not by this scope config.
             udp_host_netns_enabled: _,
         } = udp_capture_settings_from_env()?;
-        let udp_dns_capture_enabled = parse_bool_env(
-            resolve_ferrum_var("FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED").as_deref(),
-            "FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED",
-        )?;
+        let udp_dns_capture_enabled = udp_dns_capture_enabled_from_env()?;
         Ok(Self {
             mode,
             proxy_uid,
@@ -1065,6 +1063,16 @@ impl CaptureConfig {
             self.exclude_ports.clear();
         }
     }
+}
+
+/// Parse `FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED` (default `false`), shared by
+/// [`CaptureConfig::from_env`] (Ambient producers) and the injector (Sidecar),
+/// see [`udp_exclude_ports`].
+pub fn udp_dns_capture_enabled_from_env() -> Result<bool, String> {
+    parse_bool_env(
+        resolve_ferrum_var("FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED").as_deref(),
+        "FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED",
+    )
 }
 
 /// UDP TPROXY capture settings parsed from the environment (F3 §3.3 Stage 2).
@@ -2373,9 +2381,9 @@ pub const DNS_UDP_PORT: u16 = 53;
 /// the Ambient per-pod-netns and host-netns placements, and their fail-closed
 /// guards), whatever `exclude_ports` says, because the Ambient producer clears
 /// the implicit excludes and the Sidecar excludes are shared with TCP. DNS
-/// stays captured when the operator asked for it: `udp_dns_capture_enabled`
-/// (`FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED`, the Ambient opt-out) or port 53 in
-/// `include_outbound_ports` (the Sidecar `includeOutboundPorts` annotation).
+/// stays captured when the operator asked for it with `udp_dns_capture_enabled`
+/// (`FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED`), and when port 53 is in
+/// `include_outbound_ports`, a capture already narrowed to the listed ports.
 pub fn udp_exclude_ports(config: &CaptureConfig) -> Vec<u16> {
     let mut ports = config.exclude_ports.clone();
     if !config.udp_dns_capture_enabled
