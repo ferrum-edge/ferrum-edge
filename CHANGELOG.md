@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Ambient UDP host-netns `stable` phase: the node preflight now finds enrolled pods' processes.** The unprivileged `ambient-udp-preflight` init container runs in a private cgroup namespace, where procfs reports other tasks' cgroups as `0::/../../../…pod<uid>.slice/…`. The matcher never accepted that form, so every target stayed unresolvable, the preflight exited after its 300 s ceiling, and the Ambient proxy never started. Leading `..` components are now dropped before the component-aligned match; a `..` after an ordinary component is still refused. (#7854)
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example
