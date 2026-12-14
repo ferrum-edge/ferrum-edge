@@ -2890,8 +2890,9 @@ async fn invalidated_stream_usage_keeps_prefixed_reason_on_completion_and_discon
 /// Issue #7733: collecting an SSE response with `buffer_streaming_responses`
 /// must publish the same model, counters and `model_pricing` cost as observing
 /// the same bytes live. Both select the FIRST publishable model the stream
-/// carries; a terminal usage event naming a different (resolved) model does not
-/// override it.
+/// carries, under the live observer's event-size cap and event-shape rules; a
+/// terminal usage event naming a different (resolved) model does not override
+/// it.
 #[tokio::test]
 async fn buffered_and_streamed_sse_select_the_same_first_model_and_cost() {
     const ALIAS_THEN: &str = concat!(
@@ -2907,44 +2908,87 @@ async fn buffered_and_streamed_sse_select_the_same_first_model_and_cost() {
              \"completion_tokens\":3,\"total_tokens\":8}},\"choices\":[]}}\n\ndata: [DONE]\n\n"
         )
     };
-    let cases = [
+    // A first chunk naming `alias` whose `data` line is padded to exactly
+    // `pad_to` bytes of JSON.
+    let padded_alias = |pad_to: usize, usage: &str| {
+        let head = "{\"object\":\"chat.completion.chunk\",\"model\":\"alias\",\"pad\":\"";
+        let tail = format!("\",\"usage\":{usage},\"choices\":[]}}");
+        let pad = pad_to - head.len() - tail.len();
+        format!("data: {head}{}{tail}\n\n", "x".repeat(pad))
+    };
+    const ALIAS_USAGE: &str = r#"{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}"#;
+    let cases: Vec<(&str, String, Option<&str>, &str)> = vec![
         // (label, body, expected model, expected cost)
         (
             "terminal names a different model",
             format!("{ALIAS_THEN}{}", usage_event(Some("resolved"))),
-            "alias",
+            Some("alias"),
             "10.000000",
         ),
         (
             "terminal omits the model",
             format!("{ALIAS_THEN}{}", usage_event(None)),
-            "alias",
+            Some("alias"),
             "10.000000",
         ),
         (
             "terminal repeats the model",
             format!("{ALIAS_THEN}{}", usage_event(Some("alias"))),
-            "alias",
+            Some("alias"),
             "10.000000",
         ),
         (
             "only the terminal names a model",
             usage_event(Some("resolved")),
-            "resolved",
+            Some("resolved"),
             "5.000000",
         ),
-        // The live observer discards an event past its 64 KiB cap, so an
-        // oversized first event must not nominate the model when buffered.
+        // The live observer discards an event past its 64 KiB line cap
+        // (`data: ` prefix included), so such an event never nominates the
+        // model when buffered either, even when it also carries usage.
         (
             "an oversized first event names a model",
             format!(
-                "data: {{\"object\":\"chat.completion.chunk\",\"model\":\"alias\",\
-                 \"pad\":\"{}\",\"usage\":null,\"choices\":[]}}\n\n{}",
-                "x".repeat(70 * 1024),
+                "{}{}",
+                padded_alias(70 * 1024, "null"),
                 usage_event(Some("resolved"))
             ),
-            "resolved",
+            Some("resolved"),
             "5.000000",
+        ),
+        (
+            "a first event one byte past the line cap names a model",
+            format!(
+                "{}{}",
+                padded_alias(64 * 1024 - "data: ".len() + 1, "null"),
+                usage_event(Some("resolved"))
+            ),
+            Some("resolved"),
+            "5.000000",
+        ),
+        (
+            "an oversized usage event names the only model",
+            format!(
+                "{}{}",
+                padded_alias(70 * 1024, ALIAS_USAGE),
+                usage_event(None)
+            ),
+            None,
+            "5.000000",
+        ),
+        // A non-terminal Responses event is not a usage authority, but the
+        // live observer still takes a top-level model from it.
+        (
+            "a progress event names the model before the terminal event",
+            concat!(
+                "data: {\"type\":\"response.in_progress\",\"model\":\"alias\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",",
+                "\"object\":\"response\",\"model\":\"resolved\",",
+                "\"usage\":{\"input_tokens\":5,\"output_tokens\":3,\"total_tokens\":8}}}\n\n",
+            )
+            .to_string(),
+            Some("alias"),
+            "10.000000",
         ),
     ];
     for (label, body, expected_model, expected_cost) in cases {
@@ -2980,7 +3024,11 @@ async fn buffered_and_streamed_sse_select_the_same_first_model_and_cost() {
         .expect("a 2xx SSE stream attaches the usage observer");
 
         for (mode, ctx) in [("buffered", &buffered_ctx), ("streamed", &streamed_ctx)] {
-            assert_eq!(ctx.metadata["ai_model"], expected_model, "{label}: {mode}");
+            assert_eq!(
+                ctx.metadata.get("ai_model").map(String::as_str),
+                expected_model,
+                "{label}: {mode}"
+            );
             assert_eq!(ctx.metadata["ai_prompt_tokens"], "5", "{label}: {mode}");
             assert_eq!(ctx.metadata["ai_completion_tokens"], "3", "{label}: {mode}");
             assert_eq!(ctx.metadata["ai_total_tokens"], "8", "{label}: {mode}");

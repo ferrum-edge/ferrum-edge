@@ -51,8 +51,8 @@ use super::utils::ai_providers::{
     extract_response_usage, parse_ai_provider,
 };
 use super::utils::ai_usage_stream::{
-    MAX_SSE_EVENT_BYTES, UsageAccumulator, UsageStreamExtractor, UsageStreamFormat,
-    is_aws_event_stream_content_type, is_publishable_model_name,
+    UsageAccumulator, UsageStreamExtractor, UsageStreamFormat, is_aws_event_stream_content_type,
+    is_publishable_model_name,
 };
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
 use super::utils::content_encoding::{DecodeLimits, decode_content_encoding};
@@ -257,7 +257,6 @@ impl AiTokenMetrics {
         let body_str = std::str::from_utf8(body).ok()?;
         let body_str = strip_sse_boms(body_str);
 
-        let mut model: Option<String> = None;
         let mut final_usage: Option<AiTokenUsage> = None;
         let mut detected_provider: Option<AiProvider> = None;
         let fixed_provider = self.fixed_provider;
@@ -295,7 +294,6 @@ impl AiTokenMetrics {
                 event_data.clear();
                 continue;
             }
-            let event_bytes = data.len();
             let parsed = serde_json::from_str::<Value>(data);
             event_data.clear();
             let json = match parsed {
@@ -323,18 +321,6 @@ impl AiTokenMetrics {
             } else {
                 &json
             };
-
-            // The live observer discards an event past its 64 KiB cap, so such
-            // an event never nominates the model here either; otherwise the
-            // two modes could again select different models (#7733).
-            if model.is_none() && event_bytes <= MAX_SSE_EVENT_BYTES {
-                model = payload
-                    .get("model")
-                    .or_else(|| payload.get("modelVersion"))
-                    .and_then(Value::as_str)
-                    .filter(|candidate| is_publishable_model_name(candidate))
-                    .map(String::from);
-            }
 
             // An Anthropic Messages event is authoritative by its own shape
             // (as in the shared streaming accumulator), even under a
@@ -419,17 +405,18 @@ impl AiTokenMetrics {
             }
         }
 
-        // The reported model is the FIRST publishable one the stream carried,
-        // exactly as the live stream observer (`UsageAccumulator`) selects it,
-        // so buffering never changes the published model or its pricing. A
-        // later usage event naming a different model (an alias resolved by
-        // the provider) does not override it. When no event within the live
-        // observer's size cap named a publishable model, the merged usage keeps
-        // whatever model its own snapshots reported.
-        if let (Some(usage), Some(first)) = (final_usage.as_mut(), model) {
-            usage.model = Some(first);
-        }
-        final_usage
+        let mut usage = final_usage?;
+        // The reported model is selected by the same bounded extractor the
+        // live stream observer runs (the first publishable model, under its
+        // event-size cap and event-shape rules), so buffering never changes the
+        // published model or its `model_pricing` cost (#7733). A later usage
+        // event naming a different model (a provider-resolved alias) does not
+        // override it. Runs only for a body that reported usage.
+        let mut observer = UsageStreamExtractor::new(UsageStreamFormat::Sse, fixed_provider);
+        observer.push(body);
+        observer.finish();
+        usage.model = observer.usage().token_usage().model;
+        Some(usage)
     }
 
     /// The `(prompt, completion)` rates for a response: the first
