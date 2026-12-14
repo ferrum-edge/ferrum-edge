@@ -2349,6 +2349,29 @@ fn udp_outbound_selectors_for_family(
     selectors
 }
 
+/// Destination port of DNS (issue #7852).
+pub const DNS_UDP_PORT: u16 = 53;
+
+/// Destination ports every UDP capture chain RETURNs before any TPROXY, MARK
+/// or fail-closed DROP rule: the configured excludes plus DNS (issue #7852).
+///
+/// Cluster DNS (the `kube-dns` Service on port 53) is never a mesh UDP
+/// destination, and a captured datagram with no mesh destination is dropped,
+/// so capturing it would take name resolution down for every captured pod.
+/// This holds for every UDP producer (the Sidecar injector's pod-netns rules,
+/// the Ambient per-pod-netns and host-netns placements, and their fail-closed
+/// guards), whatever `exclude_ports` says, because the Ambient producer clears
+/// the implicit excludes and the Sidecar excludes are shared with TCP. An
+/// operator who lists 53 in `include_outbound_ports` asked for DNS to be
+/// captured, so that keeps it captured.
+pub fn udp_exclude_ports(config: &CaptureConfig) -> Vec<u16> {
+    let mut ports = config.exclude_ports.clone();
+    if !ports.contains(&DNS_UDP_PORT) && !config.include_outbound_ports.contains(&DNS_UDP_PORT) {
+        ports.push(DNS_UDP_PORT);
+    }
+    ports
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn udp_fail_closed_chain_commands(
     binary: &str,
@@ -2376,7 +2399,7 @@ fn udp_fail_closed_chain_commands(
              -p udp -d {cidr} -j RETURN"
         ));
     }
-    for port in &config.exclude_ports {
+    for port in udp_exclude_ports(config) {
         commands.push(format!(
             "{binary} -t mangle -w {XTABLES_LOCK_WAIT_SECONDS} -A {chain} \
              -p udp --dport {port} -j RETURN"
@@ -2742,7 +2765,7 @@ fn udp_tproxy_commands_for_family(
             &format!("-p udp -d {cidr} -j RETURN"),
         ));
     }
-    for port in &config.exclude_ports {
+    for port in udp_exclude_ports(config) {
         commands.push(idempotent_append(
             binary,
             "mangle",
@@ -2817,7 +2840,7 @@ fn udp_tproxy_commands_for_family(
             &format!("-p udp -d {cidr} -j RETURN"),
         ));
     }
-    for port in &config.exclude_ports {
+    for port in udp_exclude_ports(config) {
         commands.push(idempotent_append(
             binary,
             "mangle",
@@ -3440,7 +3463,7 @@ fn host_udp_tproxy_commands_for_family(
             &format!("-p udp -d {cidr} -j RETURN"),
         ));
     }
-    for port in &config.exclude_ports {
+    for port in udp_exclude_ports(config) {
         commands.push(idempotent_append(
             binary,
             "mangle",
@@ -3532,7 +3555,7 @@ fn host_udp_guard_chain_commands(
              -p udp -d {cidr} -j RETURN"
         ));
     }
-    for port in &config.exclude_ports {
+    for port in udp_exclude_ports(config) {
         commands.push(format!(
             "{binary} -t mangle -w {XTABLES_LOCK_WAIT_SECONDS} -A {chain} \
              -p udp --dport {port} -j RETURN"

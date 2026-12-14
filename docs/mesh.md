@@ -4479,7 +4479,10 @@ length-delimited datagrams (`[u16 big-endian len][payload]`). Replies are sent f
 per-session transparent socket bound to the original destination, so they appear sourced
 from the VIP:port the pod dialed. The destination terminator unframes the tunnel into a
 local `UdpSocket` behind the [Inbound Relay Destination Guard](#inbound-relay-destination-guard).
-A datagram matching no declared mesh UDP destination is dropped.
+A datagram matching no declared mesh UDP destination is dropped. For that reason every UDP
+capture chain (Sidecar, both Ambient placements, and their fail-closed guards) lets
+destination port 53 through uncaptured, so pods keep resolving names through cluster DNS
+(issue #7852). Listing 53 in the include ports keeps it captured.
 
 **Fail-closed guarantees.**
 

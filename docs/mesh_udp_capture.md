@@ -393,7 +393,11 @@ per-datagram recoverable original address, and there is no UDP equivalent of
   RETURN** and clears only the implicit sidecar-port exclude defaults — there is no
   co-located proxy in the pod netns to exclude, so all app UDP egress is captured
   unless the operator explicitly set `FERRUM_MESH_CAPTURE_EXCLUDE_PORTS`; keeping the
-  sidecar's `1337` or implicit port exclusions here would fail OPEN.
+  sidecar's `1337` or implicit port exclusions here would fail OPEN. The one exception
+  is DNS: every UDP capture chain and fail-closed guard RETURNs destination port 53
+  (`capture::udp_exclude_ports`, issue #7852), because cluster DNS is never a mesh UDP
+  destination and capturing it would drop every lookup. An include list naming 53
+  keeps DNS captured.
   **Scoped policy:** the registry-derived source workload SPIFFE ID and pod UID are
   fixed per capture manager and stamped into the already-authenticated HBONE baggage
   on every `udp` CONNECT. Destination `mesh_authz` evaluates the `udp` CONNECT against
