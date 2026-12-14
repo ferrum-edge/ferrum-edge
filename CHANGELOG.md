@@ -24,6 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Mesh: a Telemetry naming an undeclared tracing provider reports it in
+  status (#7814).** A tracing provider reference that
+  `meshConfig.extensionProviders` does not declare (or an inline provider of
+  an unrecognised type) was skipped, so no spans were exported, while the
+  Telemetry reported `Accepted` with `deferred_fields: []`. Each skipped
+  provider is now listed in `status.ferrum.translation.deferred_fields` and
+  summarized in the condition message. The translator warning now logs the
+  Telemetry's namespace and name instead of redacting them; the provider
+  name stays redacted in the log.
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example

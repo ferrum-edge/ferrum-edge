@@ -2288,3 +2288,72 @@ fn virtual_service_status_reports_service_waypoint_route_exclusions() {
         );
     }
 }
+
+/// Issue #7814: a Telemetry whose tracing provider name is not declared in
+/// `meshConfig.extensionProviders` exports no spans. It stays `Accepted`, but
+/// the skipped provider must appear in `deferred_fields` and the condition
+/// message instead of a silent `deferred_fields: []`.
+#[test]
+fn telemetry_unknown_tracing_provider_is_reported_as_deferred() {
+    let mut mesh_config = object(
+        "v1",
+        "ConfigMap",
+        "istio",
+        json!({
+            "data": {
+                "mesh": "extensionProviders:\n- name: zipkin-prod\n  zipkin:\n    service: zipkin.istio-system.svc.cluster.local\n    port: 9411\n"
+            }
+        }),
+    );
+    mesh_config.metadata.namespace = "istio-system".to_string();
+    let unknown = object(
+        "telemetry.istio.io/v1",
+        "Telemetry",
+        "tel-unknown",
+        json!({
+            "tracing": [{"providers": [{"name": "nosuchprovider"}], "randomSamplingPercentage": 100}]
+        }),
+    );
+    let declared = object(
+        "telemetry.istio.io/v1",
+        "Telemetry",
+        "tel-declared",
+        json!({
+            "tracing": [{"providers": [{"name": "zipkin-prod"}]}]
+        }),
+    );
+    let updates = plan_istio_status_updates(&[mesh_config, unknown, declared], options());
+
+    let unknown_update = update_for(&updates, "Telemetry", "tel-unknown");
+    let condition = find_condition(
+        unknown_update.status["conditions"].as_array().unwrap(),
+        "FerrumAccepted",
+    );
+    assert_eq!(condition["status"].as_str(), Some("True"));
+    let message = condition["message"].as_str().unwrap();
+    assert!(
+        message.contains("deferred fields") && message.contains("nosuchprovider"),
+        "the condition message must name the skipped provider: {message}"
+    );
+    let deferred: Vec<&str> =
+        unknown_update.ferrum_detail.as_ref().unwrap()["translation"]["deferred_fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+    assert_eq!(
+        deferred,
+        vec![
+            "spec.tracing[].providers[].name: \"nosuchprovider\" is not declared in \
+             meshConfig.extensionProviders; provider skipped"
+        ]
+    );
+
+    let declared_update = update_for(&updates, "Telemetry", "tel-declared");
+    assert_eq!(
+        declared_update.ferrum_detail.as_ref().unwrap()["translation"]["deferred_fields"],
+        json!([]),
+        "a provider declared in meshConfig.extensionProviders is not deferred"
+    );
+}

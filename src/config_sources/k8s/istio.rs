@@ -8692,7 +8692,7 @@ fn telemetry_tracing_provider(
         if let Some(provider) = acc.mesh_config_registry.tracing_provider(name).cloned() {
             return Ok(Some(provider));
         }
-        warn_missing_mesh_config_provider(acc, object, name);
+        warn_missing_mesh_config_provider(acc, object, name, "spec.tracing[].providers[].name");
         return Ok(None);
     }
     let provider = match name {
@@ -8731,18 +8731,25 @@ fn telemetry_tracing_provider(
                  `{{name: \"...\"}}` (no extra fields) — provider skipped",
                 object.metadata.namespace, object.metadata.name, other
             );
+            // The Telemetry's namespace and name are the operator's own
+            // object identity (DNS-1123, validated by the API server) and are
+            // logged as-is so the affected resource can be found (issue
+            // #7814). The provider name is free-form and stays sanitized.
             tracing::warn!(
-                resource = %sanitize_startup_cause(
-                    format!("{:?}", object.metadata.name.to_string()),
-                    &[]
-                ),
-                namespace = %sanitize_startup_cause(
-                    format!("{:?}", object.metadata.namespace.to_string()),
-                    &[]
-                ),
+                resource = %object.metadata.name,
+                namespace = %object.metadata.namespace,
                 provider_name = %sanitize_startup_cause(format!("{:?}", other.to_string()), &[]),
-                "{}",
-                sanitize_startup_cause(&warning, &[])
+                "Telemetry tracing.providers[] entry is not a recognised inline provider type \
+                 (supported: zipkin/datadog/lightstep/opentelemetry); provider skipped"
+            );
+            record_skipped_tracing_provider(
+                acc,
+                object,
+                format!(
+                    "spec.tracing[].providers[].name: {} is not a recognised inline provider \
+                     type (supported: zipkin/datadog/lightstep/opentelemetry); provider skipped",
+                    status_provider_name(other)
+                ),
             );
             acc.warnings.push(warning);
             return Ok(None);
@@ -8764,14 +8771,54 @@ fn default_telemetry_tracing_providers(
         if let Some(provider) = acc.mesh_config_registry.tracing_provider(&name).cloned() {
             providers.push(provider);
         } else {
-            warn_missing_mesh_config_provider(acc, object, &name);
+            warn_missing_mesh_config_provider(
+                acc,
+                object,
+                &name,
+                "meshConfig.defaultProviders.tracing",
+            );
         }
     }
     providers
 }
 
-fn warn_missing_mesh_config_provider(acc: &mut K8sAccumulator, object: &K8sObject, name: &str) {
-    let warning = if acc.mesh_config_registry.is_known_non_tracing_provider(name) {
+/// Longest provider name echoed into a Telemetry status entry; longer names
+/// are truncated so one object cannot bloat its own status.
+const STATUS_PROVIDER_NAME_MAX_CHARS: usize = 64;
+
+/// Render an operator-supplied provider name for a status entry: Debug-quoted
+/// (control characters escaped) and bounded.
+fn status_provider_name(name: &str) -> String {
+    let mut bounded: String = name.chars().take(STATUS_PROVIDER_NAME_MAX_CHARS).collect();
+    if bounded.len() < name.len() {
+        bounded.push('…');
+    }
+    format!("{bounded:?}")
+}
+
+/// Record one skipped tracing provider for the Telemetry's status
+/// `deferred_fields` (issue #7814).
+fn record_skipped_tracing_provider(acc: &mut K8sAccumulator, object: &K8sObject, entry: String) {
+    let skipped = acc
+        .telemetry_skipped_tracing_providers
+        .entry((
+            object.metadata.namespace.clone(),
+            object.metadata.name.clone(),
+        ))
+        .or_default();
+    if !skipped.contains(&entry) {
+        skipped.push(entry);
+    }
+}
+
+fn warn_missing_mesh_config_provider(
+    acc: &mut K8sAccumulator,
+    object: &K8sObject,
+    name: &str,
+    field: &str,
+) {
+    let known_non_tracing = acc.mesh_config_registry.is_known_non_tracing_provider(name);
+    let warning = if known_non_tracing {
         format!(
             "Telemetry {:?}/{:?} references meshConfig extensionProvider {:?} which is \
              declared but \
@@ -8786,15 +8833,38 @@ fn warn_missing_mesh_config_provider(acc: &mut K8sAccumulator, object: &K8sObjec
             object.metadata.namespace, object.metadata.name, name
         )
     };
-    tracing::warn!(
-        resource = %sanitize_startup_cause(format!("{:?}", object.metadata.name.to_string()), &[]),
-        namespace = %sanitize_startup_cause(
-            format!("{:?}", object.metadata.namespace.to_string()),
-            &[]
+    // Namespace and name are logged as-is (operator's own object identity,
+    // issue #7814); the provider name stays sanitized.
+    if known_non_tracing {
+        tracing::warn!(
+            resource = %object.metadata.name,
+            namespace = %object.metadata.namespace,
+            provider_name = %sanitize_startup_cause(format!("{:?}", name.to_string()), &[]),
+            "Telemetry references a meshConfig extensionProvider that is declared but not a \
+             tracing provider type Ferrum supports (zipkin/datadog/lightstep/opentelemetry); \
+             provider skipped"
+        );
+    } else {
+        tracing::warn!(
+            resource = %object.metadata.name,
+            namespace = %object.metadata.namespace,
+            provider_name = %sanitize_startup_cause(format!("{:?}", name.to_string()), &[]),
+            "Telemetry references unknown meshConfig extensionProvider; provider skipped"
+        );
+    }
+    let reason = if known_non_tracing {
+        "is declared in meshConfig.extensionProviders but is not a tracing provider type \
+         Ferrum supports (zipkin/datadog/lightstep/opentelemetry)"
+    } else {
+        "is not declared in meshConfig.extensionProviders"
+    };
+    record_skipped_tracing_provider(
+        acc,
+        object,
+        format!(
+            "{field}: {} {reason}; provider skipped",
+            status_provider_name(name)
         ),
-        provider_name = %sanitize_startup_cause(format!("{:?}", name.to_string()), &[]),
-        "{}",
-        sanitize_startup_cause(&warning, &[])
     );
     acc.warnings.push(warning);
 }
