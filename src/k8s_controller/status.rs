@@ -3767,6 +3767,14 @@ fn gamma_service_parent_status(
                 None => (true, "ResolvedRefs", None),
             }
         }
+        // A route refused for its shape still reports its backendRefs on
+        // their own terms, under this parent's grant policy (issue #7806).
+        Err(error) if error_is_unsupported_shape(error) || error_is_incompatible_filters(error) => {
+            match route_unresolved_backend_ref_with_grant_policy(object, indexes, producer_parent) {
+                Some(unresolved) => (false, unresolved.reason, unresolved.detail),
+                None => (true, "ResolvedRefs", None),
+            }
+        }
         Err(_) => (verdict.resolved_refs, verdict.resolved_refs_reason, None),
     };
     let existing = existing_parent_status_for_controller(
@@ -3904,6 +3912,22 @@ fn gamma_service_parent_status(
             None => format!(
                 "Ferrum accepted this route but could not resolve all backendRefs: \
                  {resolved_refs_reason}"
+            ),
+        }
+    } else if let Err(error) = result
+        && (error_is_unsupported_shape(error) || error_is_incompatible_filters(error))
+    {
+        // The route-wide message judged backendRefs with a grant required;
+        // this parent's verdict above may differ (a consumer route needs no
+        // grant), so build the message from it.
+        match resolved_refs_detail {
+            Some(detail) => format!(
+                "Ferrum does not implement this route shape: {error}; could not resolve all \
+                 backendRefs: {resolved_refs_reason}: {detail}"
+            ),
+            None => format!(
+                "Ferrum does not implement this route shape: {error}; could not resolve all \
+                 backendRefs: {resolved_refs_reason}"
             ),
         }
     } else {

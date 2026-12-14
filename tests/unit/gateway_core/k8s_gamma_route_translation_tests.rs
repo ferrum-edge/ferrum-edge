@@ -1876,3 +1876,31 @@ fn deleting_the_route_withdraws_the_mesh_route() {
     );
     assert!(withdrawn.gamma_route_parents.is_empty());
 }
+
+/// A consumer route refused for an unsupported filter still judges its
+/// backendRefs under the consumer grant policy: a cross-namespace backendRef
+/// needs no ReferenceGrant, so it is not reported as `RefNotPermitted`
+/// (issue #7806).
+#[test]
+fn refused_consumer_route_judges_backend_refs_without_a_grant() {
+    let route = http_route(
+        "clients",
+        "reviews-consumer-mirrored",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "namespace": "default"}],
+            "rules": [{
+                "filters": [{
+                    "type": "RequestMirror",
+                    "requestMirror": {"backendRef": {"name": "ratings", "namespace": "default", "port": 8080}}
+                }],
+                "backendRefs": [{"name": "reviews", "namespace": "default", "port": 8080}]
+            }]
+        }),
+    );
+    let mut objects = base_services();
+    objects.push(route);
+    let parents = route_parents_status(&objects, "HTTPRoute", "reviews-consumer-mirrored");
+    let parent = mesh_parent(&parents);
+    assert_eq!(condition(parent, "Accepted")["status"], json!("False"));
+    assert_condition(parent, "ResolvedRefs", "True", "ResolvedRefs");
+}
