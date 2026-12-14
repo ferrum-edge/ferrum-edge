@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Node-agent logs name the pod and node again.** Pod UIDs, names, namespaces and IPs, the node name, and the NodeWaypoint ingress-redirect interface were all logged as `<redacted scalar>`, so audit events such as "Pod enrolled for eBPF capture" identified nothing. They are now logged as is when they have Kubernetes identifier shape (DNS-1123 subdomain, IP address, or a Linux interface name). Any other value, and every configuration value, path, port and provider error, stays withheld. (#7819)
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example

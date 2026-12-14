@@ -830,6 +830,16 @@ The node agent emits structured `tracing` events at `info!` / `warn!` /
 | `"Kernel does not support eBPF capture, falling back to iptables mode"` | Kernel probe failed (< 5.7 or missing cgroup v2 / bpffs); fallback ruleset will apply. |
 | `"iptables ... command failed"` / `"iptables command succeeded"` | Every iptables/ip6tables command run on the fallback path (debug level for success, error for failure). |
 
+Pod and node identifiers in these events (`pod_uid`, `pod_name`,
+`namespace`, `pod_ip`, `pod_ip6`, `node_name`, and the interface name in
+the NodeWaypoint ingress-redirect attach failure) are logged as is when they
+have Kubernetes identifier shape: a DNS-1123 subdomain (lowercase
+alphanumerics, `-` and `.`, at most 253 bytes; object names, namespaces, node
+names and UIDs), a parsed IP address, or, for interfaces, a Linux interface
+name (at most 15 bytes of `[A-Za-z0-9._-]`). A value of any other shape, and
+every configuration value, path, port, mode and provider error, is still
+logged as `<redacted scalar>` (issue #7819).
+
 The `ferrum_node_agent_attach_errors_total` Prometheus counter exposes
 attach failures for alerting. Alert on a non-zero rate per node.
 

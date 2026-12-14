@@ -55,6 +55,60 @@ pub fn sanitize_startup_scalar(value: impl Display) -> String {
     sanitize_startup_cause(format!("{rendered:?}"), &[])
 }
 
+/// Log a Kubernetes identifier as is, and withhold anything else (issue #7819).
+///
+/// Pod and node fields (object names, namespaces, UIDs, node names, pod IPs) are
+/// what anyone with `get pods` / `get nodes` already sees, and the only way to
+/// correlate node-agent audit events with a workload. A value is shown only when
+/// it is a DNS-1123 subdomain (at most 253 bytes of `[a-z0-9.-]`, starting and
+/// ending alphanumeric: object names, namespaces, node names and UIDs) or a
+/// parsed IP address. Anything else goes through [`sanitize_startup_scalar`]
+/// unchanged, so a value with quotes, spaces, uppercase, path separators or
+/// other document syntax is still withheld, and so is a value that contains a
+/// registered external secret. Use it only for identifier fields, never for
+/// configuration values, paths or provider text.
+pub fn sanitize_k8s_identifier(value: impl Display) -> String {
+    let rendered = value.to_string();
+    if (is_dns1123_subdomain(&rendered) || rendered.parse::<std::net::IpAddr>().is_ok())
+        && !contains_registered_secret(&rendered)
+    {
+        return rendered;
+    }
+    sanitize_startup_scalar(rendered)
+}
+
+/// Log a network interface name as is when it has the Linux interface-name
+/// shape (1-15 bytes of `[A-Za-z0-9._-]`, not `.` or `..`), and withhold
+/// anything else through [`sanitize_startup_scalar`] (issue #7819).
+pub fn sanitize_interface_name(value: impl Display) -> String {
+    let rendered = value.to_string();
+    let shaped = (1..=15).contains(&rendered.len())
+        && rendered != "."
+        && rendered != ".."
+        && rendered
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if shaped && !contains_registered_secret(&rendered) {
+        return rendered;
+    }
+    sanitize_startup_scalar(rendered)
+}
+
+fn contains_registered_secret(rendered: &str) -> bool {
+    crate::secrets::redact_external_secret_values(rendered) != rendered
+}
+
+fn is_dns1123_subdomain(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 253
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+}
+
 /// Render only the ordered, independently sanitized startup cause chain.
 ///
 /// Withhold quoted spans in EACH cause before joining: an unterminated quote in
