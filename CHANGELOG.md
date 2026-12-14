@@ -66,6 +66,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (see the plugin's JSONEachRow wire contract). Service Integration CI now also
   runs the ClickHouse round trip against 26.8.
 
+- **Helm audit-spool overlay no longer crash-loops on a root-owned claim
+  (#7610).** `examples/audit-spool-values.yaml` now spools to
+  `/var/lib/ferrum/audit-spool/state`, a child of the claim mount, because the
+  gateway hardens its spool root to `0700`, which needs ownership, and
+  provisioners such as kind's `local-path` leave the mount root owned by root.
+  Releases already spooling at the mount root should keep that path or migrate
+  while stopped, as documented in the chart README.
+
 - **Rebuild the route table when a reload only reorders regex routes.**
   Regex listen paths match first-wins in configuration order, but a file-mode
   reload that only permuted proxies with fixed `updated_at` values produced an
