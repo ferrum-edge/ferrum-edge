@@ -35,7 +35,8 @@ use ferrum_edge::grpc::configsync_lifecycle::{
 };
 use ferrum_edge::grpc::dp_client::{
     DpCpConnectionState, check_cp_version_compatibility, configure_configsync_endpoint,
-    filter_incremental_to_namespace, subscribe_admission_refusal, subscribe_build_mismatch,
+    filter_incremental_to_namespace, refused_cp_build_identity, subscribe_admission_refusal,
+    subscribe_build_mismatch,
 };
 use ferrum_edge::identity::{TrustBundle, TrustBundleSet as RuntimeTrustBundleSet, TrustDomain};
 use ferrum_edge::time_compat::UtcTimestamp;
@@ -1421,6 +1422,68 @@ fn build_mismatch_subscribe_refusal_backs_off_without_retaining_authority() {
     }
     let frame_end = "return Ok(DpStreamEnd::BuildMismatch);";
     assert!(DP_CLIENT_SOURCE.contains(frame_end));
+}
+
+/// Issue #7699: the DP logs the refusing CP's build identity, parsed from the
+/// CP's own refusal text, and never echoes peer text that is not
+/// identity-shaped.
+#[test]
+fn build_mismatch_refusal_names_the_cp_build_identity() {
+    // The CP's refusal names the CP's own build first (local role "CP").
+    let dp_build = format!("{FERRUM_VERSION}+configsync.r0");
+    let refusal = check_config_sync_build_identity(&dp_build).unwrap_err();
+    let status = tonic::Status::failed_precondition(refusal.message("CP", "DP"));
+    assert_eq!(
+        refused_cp_build_identity(&status),
+        Some(config_sync_build_identity()),
+        "the CP identity in its refusal: {}",
+        status.message()
+    );
+
+    let hostile = [
+        // Not identity-shaped: whitespace, quotes, control bytes, no marker.
+        "ConfigSync build mismatch: CP build is \"1.1.1+configsync.r1 evil\" but DP",
+        "ConfigSync build mismatch: CP build is \"secret-token-abc\" but DP",
+        "ConfigSync build mismatch: CP build is \"1.1.1+configsync.r1\nx\" but DP",
+        "ConfigSync build mismatch: CP build is \"\" but DP",
+        // Marker present, but not `<semver>+configsync.r<u32>`.
+        "ConfigSync build mismatch: CP build is \"garbage+configsync.r\" but DP",
+        "ConfigSync build mismatch: CP build is \"1.1.1+configsync.rabc\" but DP",
+        "ConfigSync build mismatch: CP build is \"garbage+configsync.r1\" but DP",
+        "ConfigSync build mismatch: CP build is \"1.1.1+configsync.r99999999999\" but DP",
+        // No closing quote, other shapes, other prefix.
+        "ConfigSync build mismatch: CP build is \"1.1.1+configsync.r1",
+        "ConfigSync build mismatch: DP build is \"1.1.1+configsync.r1\" but CP",
+        "namespace refused",
+    ];
+    for message in hostile {
+        let status = tonic::Status::failed_precondition(message);
+        assert_eq!(refused_cp_build_identity(&status), None, "{message:?}");
+    }
+    let long = format!(
+        "ConfigSync build mismatch: CP build is \"{}+configsync.r1\" but DP",
+        "9".repeat(200)
+    );
+    let status = tonic::Status::failed_precondition(long);
+    assert_eq!(refused_cp_build_identity(&status), None);
+    // Only the FAILED_PRECONDITION refusal counts.
+    let status = tonic::Status::unavailable(refusal.message("CP", "DP"));
+    assert_eq!(refused_cp_build_identity(&status), None);
+
+    // The refusal log names both identities as fields and in the message,
+    // instead of the scalar-sanitized peer text.
+    let refusal_arm = DP_CLIENT_SOURCE
+        .split("if let Some(status) = subscribe_build_mismatch(&e) {")
+        .nth(1)
+        .and_then(|tail| tail.split("subscribe_admission_refusal(&e)").next())
+        .expect("build-mismatch Subscribe refusal arm");
+    assert!(refusal_arm.contains("refused_cp_build_identity(status)"));
+    assert!(refusal_arm.contains("cp_build,") && refusal_arm.contains("dp_build,"));
+    assert!(refusal_arm.contains("CP build is"));
+    assert!(
+        !refusal_arm.contains("sanitize_startup_cause(status.message()"),
+        "peer text must not replace the identities"
+    );
 }
 
 #[test]

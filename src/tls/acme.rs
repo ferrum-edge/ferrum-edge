@@ -1880,14 +1880,17 @@ impl AcmeSourceReference {
             None => match fallback_kind {
                 MaterialKind::Cert => AcmeMaterialPart::Cert,
                 MaterialKind::Key => AcmeMaterialPart::Key,
+                // Fixed rules over the material-kind vocabulary: reported as
+                // an incompatible reference so the rule renders unquoted in
+                // startup diagnostics (issue #7720).
                 MaterialKind::Unknown => {
-                    return Err(AcmeError::InvalidId(
+                    return Err(AcmeError::IncompatibleReference(
                         "ACME certificate source must include #cert or #key for unknown material kind"
                             .to_string(),
                     ));
                 }
                 other => {
-                    return Err(AcmeError::InvalidId(format!(
+                    return Err(AcmeError::IncompatibleReference(format!(
                         "ACME certificate source does not support {} material",
                         other.as_str()
                     )));
