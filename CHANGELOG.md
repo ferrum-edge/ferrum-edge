@@ -53,6 +53,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `response_committed` observers (releasing pre-wire `request_deduplication`
   in-flight ownership on the two pre-wire refusals).
 
+- **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
+  `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
+  named in the process-global `Alt-Svc: h3=":<port>"` header, for deployments
+  where clients reach the UDP listener through a different public port. The
+  `ferrum-gateway` chart now sets it to `service.httpsPort` whenever its Service
+  publishes the QUIC port, so the default install advertises UDP 443 instead of
+  the unreachable container port 8443; an `env`/`extraEnv` value overrides it.
+
 ## [1.1.1] - 2026-12-12
 
 1.1.1 is a patch release of Ferrum Edge on the 1.1 line. It updates
