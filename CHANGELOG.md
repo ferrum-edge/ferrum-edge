@@ -113,6 +113,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   publishes the QUIC port, so the default install advertises UDP 443 instead of
   the unreachable container port 8443; an `env`/`extraEnv` value overrides it.
 
+- **PKCS#11 token keys no longer crash the gateway during concurrent TLS
+  builds (#7647).** Every token signer loaded and initialized its own PKCS#11
+  context and unloaded the module when dropped. With a backend mTLS token key
+  and mixed HTTP/HTTPS backends, pool warm-up built several signers at once; on
+  macOS with SoftHSM the last drop unloaded the initialized module under other
+  signers' sessions (SIGSEGV), and the competing contexts made key lookups fail
+  spuriously. One context per module path is now shared for the life of the
+  process.
+
 ## [1.1.1] - 2026-12-12
 
 1.1.1 is a patch release of Ferrum Edge on the 1.1 line. It updates

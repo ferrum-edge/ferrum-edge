@@ -352,9 +352,7 @@ impl fmt::Debug for Pkcs11SigningKey {
 impl Pkcs11SigningKey {
     fn from_uri(uri: &CertSourceUri) -> anyhow::Result<Self> {
         let config = Pkcs11KeyConfig::parse(uri)?;
-        let pkcs11 = Pkcs11::new(&config.module_path)
-            .with_context(|| format!("failed to load PKCS#11 module '{}'", config.module_path))?;
-        initialize_pkcs11(&pkcs11, &config.module_path)?;
+        let pkcs11 = shared_pkcs11(&config.module_path)?;
         let mut signing_key = Self {
             config,
             pkcs11,
@@ -570,6 +568,39 @@ impl Pkcs11SigningKey {
             ),
         }
     }
+}
+
+/// One loaded and initialized PKCS#11 context per module path, for the life of
+/// the process.
+///
+/// Module initialization and login state are process-global on common
+/// providers, so per-signer contexts only add hazards: dropping a context
+/// `dlclose`s the module without `C_Finalize`, and when that drops the last
+/// loader reference (macOS dyld with SoftHSM) the still-initialized module runs
+/// its static destructors under sessions other signers hold — a SIGSEGV during
+/// concurrent backend TLS builds such as pool warm-up (issue #7647). Contexts
+/// cached here live in a `static` and are never dropped, so the module is never
+/// unloaded while the process runs. A failed load or initialization is not
+/// cached, so a later attempt can still succeed.
+fn shared_pkcs11(module_path: &str) -> anyhow::Result<Pkcs11> {
+    static MODULES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Pkcs11>>,
+    > = std::sync::OnceLock::new();
+    // Held across load + initialize so concurrent first users of one module
+    // cannot race two contexts into existence. Poisoning only means another
+    // thread panicked while holding it; the map itself is still consistent.
+    let mut modules = MODULES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pkcs11) = modules.get(module_path) {
+        return Ok(pkcs11.clone());
+    }
+    let pkcs11 = Pkcs11::new(module_path)
+        .with_context(|| format!("failed to load PKCS#11 module '{}'", module_path))?;
+    initialize_pkcs11(&pkcs11, module_path)?;
+    modules.insert(module_path.to_string(), pkcs11.clone());
+    Ok(pkcs11)
 }
 
 fn initialize_pkcs11(pkcs11: &Pkcs11, module_path: &str) -> anyhow::Result<()> {
