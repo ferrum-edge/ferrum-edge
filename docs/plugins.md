@@ -3298,7 +3298,8 @@ Admin API writes may supply exactly one of `password` or `password_hash`; plaint
 
 ```bash
 # Reads the secret from the environment and the password from stdin, so neither
-# appears in a process listing.
+# appears in a process listing. Refuses an unset or empty PASSWORD.
+: "${PASSWORD:?set PASSWORD to the non-empty password}"
 printf '%s' "$PASSWORD" | python3 -c 'import hashlib, hmac, os, sys
 key = os.environb[b"FERRUM_BASIC_AUTH_HMAC_SECRET"]
 print("hmac_sha256:" + hmac.new(key, sys.stdin.buffer.read(), hashlib.sha256).hexdigest())'
@@ -6045,13 +6046,11 @@ empty member, or a value wider than `u64`) is refused **fail-closed** with HTTP
 400 and `{"error":"Request Content-Length is ambiguous"}` (no `limit` field)
 instead of being treated as an absent length.
 On client traffic this plugin answer is defence in depth: such a request is
-refused before any plugin runs. On HTTP/1.1 the gateway's frontend protocol
-guard (`check_protocol_headers()`, before routing) answers HTTP 400 with its own
-body — for example `{"error":"Multiple Content-Length headers with conflicting values"}`
-for disagreeing members or `{"error":"Content-Length header contains invalid non-numeric value"}`
-for a non-digit member — and the connection-level framing guard or Hyper's
-parser may refuse a malformed `Content-Length` such as `+2048` earlier still,
-with a parse-layer 400. On HTTP/2 the protocol stack resets a stream whose
+refused before any plugin runs. On HTTP/1.1, disagreeing numeric members are
+refused with HTTP 400 `{"error":"Multiple Content-Length headers with conflicting values"}`
+(by the connection-level framing guard or the gateway's frontend protocol guard,
+`check_protocol_headers()`), and a non-`1*DIGIT` or empty member such as `+2048`
+or `abc` is refused by Hyper's parser with a bodyless parse-layer 400. On HTTP/2 the protocol stack resets a stream whose
 `Content-Length` values disagree or do not parse (`PROTOCOL_ERROR`) before the
 gateway handler runs, so the client gets a stream reset rather than an HTTP
 response.
@@ -6118,8 +6117,8 @@ folds those repeats with `", "`. Every folded member is parsed and must agree, s
 a coalesced `Content-Length: 2048, 2048` is compared against `max_bytes` rather
 than failing to parse and skipping the check. A declared length that cannot be
 reduced to one agreed value is refused **fail-closed** with HTTP 502 and
-`{"error":"Response Content-Length is ambiguous"}` instead of being treated as an
-absent length. Bodyless semantics are exempt from both checks. A backend HTTP/1.1 response
+`{"error":"Response Content-Length is ambiguous","limit":<max_bytes>}` instead of
+being treated as an absent length. Bodyless semantics are exempt from both checks. A backend HTTP/1.1 response
 without `Transfer-Encoding` whose `Content-Length` lines disagree (`5` and `6`)
 does not reach the plugin: the backend HTTP client refuses it as a malformed
 response, and the client gets the gateway's ordinary backend-failure answer
