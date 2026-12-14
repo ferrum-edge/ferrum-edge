@@ -170,7 +170,7 @@ Field-by-field status is the [support matrix](#meshdestinationrule); these are t
 
 ### mTLS / HBONE operator cautions
 
-- **PERMISSIVE with no client CA degrades to no-auth (non-egress topologies)** — if `PeerAuthentication` resolves to `PERMISSIVE` but neither `FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH` nor gateway SVID material is configured, client certificates are **not requested or verified** (logged at startup as a `warn!`; resolved through the explicit `PermissiveNoTrustAnchor` decision in `resolve_mesh_inbound_client_auth`). The listener admits unauthenticated peers and no peer SPIFFE identity is recorded. Configure a client CA or SVID material, or use STRICT, when you need PERMISSIVE to actually capture identity. **This degradation does NOT apply to the EgressGateway topology**: there a present trust anchor escalates PERMISSIVE to require a client cert, and a missing trust anchor fails the listener closed (the egress boundary must authenticate every client) — see "EgressGateway requires client certificates" in the listener-wiring section.
+- **PERMISSIVE with no client CA degrades to no-auth (non-egress topologies)** — if `PeerAuthentication` resolves to `PERMISSIVE` but neither `FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH` nor gateway SVID material is configured, client certificates are **not requested or verified** (logged at startup as a `warn!`; resolved through the explicit `PermissiveNoTrustAnchor` decision in `resolve_mesh_inbound_client_auth`). The listener admits unauthenticated peers and no peer SPIFFE identity is recorded. This posture is reachable only under the dev/test opt-out `FERRUM_MESH_ALLOW_NO_CA=true`: without it, a mesh with no gateway SVID material and no CA backend (`FERRUM_MESH_CA_BACKEND`) refuses to start, and `FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH` alone does not satisfy that gate (see **No-identity startup gate** under [Internal Dev CA and Production Guardrails](#internal-dev-ca-and-production-guardrails)). To capture identity in production, configure gateway SVID material or a CA backend, or use STRICT. Under the opt-out, a client CA bundle makes PERMISSIVE request and verify client certificates when offered. **This degradation does NOT apply to the EgressGateway topology**: there a present trust anchor escalates PERMISSIVE to require a client cert, and a missing trust anchor fails the listener closed (the egress boundary must authenticate every client) — see "EgressGateway requires client certificates" in the listener-wiring section.
 
 ### Federation / multi-cluster
 
@@ -209,7 +209,7 @@ Every row below requires a valid admin JWT. Wrong-mode and boot-time responses a
 | Endpoint | Access | Status contract | Purpose | Diagnose |
 |---|---|---|---|---|
 | `GET /mesh/config-drift` (`?include_overlay=false`) | mesh DP | **404** outside mesh. **200** zeroed `resources` and omitted/null `last_received_at` before the first accepted slice. | Per-DP "where is this DP vs the CP's last push" — `slice.last_received_at`, `version`, per-kind `resources` counts, `fingerprint`, `source_protocol`/`source_cp_url`, RTDS `runtime_overlay`, and (xDS mode) the `convergence` block (per-type versions, missing required types). | Stuck DP (stale `last_received_at`), split-brain (fingerprint divergence), cross-cluster endpoint discovery (workload/service resource counts), RTDS drift, wedged xDS warming (non-empty `convergence.missing_required_types`). |
-| `POST /mesh/config-revision/reset` | mesh DP; JWT **`operator`** role | **404** outside mesh. **200** `{status:"reset", cleared_revision}` (or `cleared_revision: null` when the gate held none). | Clears the accepted config revision so the next slice from any authority is eligible — recovery for a sequence rewind inside one authority (config store restored from backup without bumping `FERRUM_MESH_CONFIG_AUTHORITY_ID`). Prefer fleet-wide `FERRUM_MESH_CONFIG_K8S_AUTHORITY_ID` / `FERRUM_MESH_CONFIG_AUTHORITY_ID` bumps when possible; foreign-authority adoption uses `FERRUM_MESH_CONFIG_REVISION_ADOPT_SECS` instead. | Same-authority etcd/DB restore stuck behind the revision gate; pair with `GET /mesh/config-drift` after reset. |
+| `POST /mesh/config-revision/reset?confirm=true` | mesh DP; JWT **`operator`** role | **404** outside mesh. **400** without `?confirm=true`. **200** `{status:"reset", cleared_revision}` (or `cleared_revision: null` when the gate held none). | Clears the accepted config revision so the next slice from any authority is eligible — recovery for a sequence rewind inside one authority (config store restored from backup without bumping `FERRUM_MESH_CONFIG_AUTHORITY_ID`). Prefer fleet-wide `FERRUM_MESH_CONFIG_K8S_AUTHORITY_ID` / `FERRUM_MESH_CONFIG_AUTHORITY_ID` bumps when possible; foreign-authority adoption uses `FERRUM_MESH_CONFIG_REVISION_ADOPT_SECS` instead. | Same-authority etcd/DB restore stuck behind the revision gate; pair with `GET /mesh/config-drift` after reset. |
 | `GET /mesh/slice-drift` | **CP only** | **404** outside CP mode (including mesh DPs: `"Mesh slice-drift is only available in control-plane mode"`). **200** empty `data_planes` before the first local `MeshSubscribe` DP connects. | CP-side desired / sent / acknowledged (accepted) / applied / rejected slice versions per authenticated local MeshSubscribe identity (issues #3265, #4812). | Stuck/partitioned/rejecting DPs after a successful CP reconciliation; pair with each DP's `/mesh/config-drift`. |
 | `GET /mesh/federation` | mesh DP | **404** outside mesh or before the first successful federation poll (`"No mesh federation bundles cached yet"`). | Trust-bundle federation snapshot: per-trust-domain `bundle_age_seconds` + authority counts. | Stale / missing federated bundles for cross-cluster mTLS. |
 | `GET /mesh/remote-clusters` | mesh DP | **404** outside mesh. **200** empty `discovered`/`configured` before remote discovery runs. | Multicluster east-west discovery: `discovered` remote clusters (per-cluster workload/service counts + fetch age) and the `configured` remote clusters from the accepted slice (each with a `discovered` flag). | Which remote cluster is contributing endpoints; configured-but-unreachable clusters (`configured` present, `discovered: false`). |
@@ -2101,10 +2101,22 @@ A mesh CONNECT relay (HBONE `:15008`, or a bare authenticated H2 CONNECT on the 
 against the **canonical policy path**, not the raw request target. Ferrum
 canonicalizes every HTTP/1.1, HTTP/2, and HTTP/3 request target once at the
 frontend boundary — before routing, before any plugin phase, and before backend
-dispatch — so the string the policy matcher reads is the string the backend
-resolves. This is what stops a path-scoped DENY from being evaded, or a
-path-scoped ALLOW from being widened, by an alternative spelling of the same
-resource. A path that carries a `;` parameter (only possible on a service that
+dispatch — so the policy matcher and the backend agree on the **spelling** of
+the path (decoding, dot segments, separators). This is what stops a path-scoped
+DENY from being evaded, or a path-scoped ALLOW from being widened, by an
+alternative spelling of the same resource.
+
+Agreeing on spelling is not agreeing on prefix. Path rules match the
+**client-visible** canonical path, as received, before the proxy's
+`strip_listen_path` and `backend_path` change what the backend sees (both are
+applied when the backend request line is built, after authorization). On a
+proxy with `listen_path: /api` and `strip_listen_path: true`, a request for
+`/api/admin` reaches the backend as `/admin`, but `mesh_authz` matches
+`/api/admin`: a `DENY` written as `paths: ["/admin", "/admin/*"]` does not
+match it, and an `ALLOW` written as `paths: ["/x"]` does not admit `/api/x`.
+Write path rules in the client's terms, including the listen-path prefix
+(`/api/admin`, `/api/admin/*`). This is the same model as Istio, where
+AuthorizationPolicy sees the request before route rewrites. A path that carries a `;` parameter (only possible on a service that
 opts in) is matched on both its raw and its parameter-stripped spelling; see
 [Authorization on an opted-in service](#path-parameters-and-the-per-service-opt-in).
 
@@ -3170,9 +3182,15 @@ apply loop is woken so outbound mTLS and inbound SPIFFE verification fail
 closed until a later successful poll reinstalls fresh trust. Set the max-stale
 value to `0` only for dev/test indefinite retention; production mode rejects
 that posture when federation polling is enabled. The effective trust set is
-used for outbound mTLS and for inbound SPIFFE peer verification. Endpoints are validated at slice apply for
-SSRF (link-local / loopback / cloud metadata IPs are rejected) and must use
-`https://`; response bodies are capped at 2 MiB and parsed bundles are capped
+used for outbound mTLS and for inbound SPIFFE peer verification. Endpoints are validated at slice apply and
+must use `https://`. An IP-literal host is screened for SSRF: link-local
+addresses (including the cloud metadata address `169.254.169.254`, also when
+written as an IPv4-mapped IPv6 literal) and unspecified, broadcast, or multicast
+addresses are dropped with a `warn!`. **Loopback literals (`127.0.0.0/8`, `::1`)
+are deliberately accepted** for local development and integration setups, so a
+slice can point every data plane's poller at an HTTPS listener on its own
+loopback interface. A hostname is not screened at slice apply. A dropped
+endpoint does not affect the rest of the federation surface. Response bodies are capped at 2 MiB and parsed bundles are capped
 at 256 X.509 + 256 JWT authorities. `mesh.multi_cluster.remote_clusters` is capped at 256 entries (see [Remote Clusters](#remote-clusters)).
 
 Two on-the-wire formats are accepted:
@@ -3869,7 +3887,7 @@ Rolling configuration back is a **write**: it allocates new change-log sequences
 Two escape hatches, both explicit:
 
 - A **foreign authority** observed continuously for `FERRUM_MESH_CONFIG_REVISION_ADOPT_SECS` (default 300 s, `0` disables) is adopted with a `warn!` and a bump of `ferrum_mesh_config_revision_adoptions_total`. The grace uses a monotonic process clock; NTP or manual wall-clock jumps cannot expire it early. This covers CP state loss and a deliberate source reset without an operator round trip.
-- `POST /mesh/config-revision/reset` (JWT + `operator` role) clears the accepted revision so the next slice from any authority is eligible. This is the documented recovery for the one case that is never auto-adopted: a sequence rewind *inside* one authority — a config store restored from backup without bumping `FERRUM_MESH_CONFIG_AUTHORITY_ID`. Auto-adopting that would be indistinguishable from the rollback the gate exists to prevent. The reset installs nothing itself; the next slice still has to pass subscription binding and update validation.
+- `POST /mesh/config-revision/reset?confirm=true` (JWT + `operator` role; without `?confirm=true` the call is refused `400`, see [admin_api.md → Mesh Config Revision Reset](admin_api.md#mesh-config-revision-reset-mesh-mode)) clears the accepted revision so the next slice from any authority is eligible. This is the documented recovery for the one case that is never auto-adopted: a sequence rewind *inside* one authority — a config store restored from backup without bumping `FERRUM_MESH_CONFIG_AUTHORITY_ID`. Auto-adopting that would be indistinguishable from the rollback the gate exists to prevent. The reset installs nothing itself; the next slice still has to pass subscription binding and update validation.
 
 ### Observability
 
@@ -3880,7 +3898,7 @@ Two escape hatches, both explicit:
 
 - **Unsequenced authorities.** `FERRUM_MESH_CONFIG_PROTOCOL=file` publishes no revision and data planes apply no cross-CP ordering to it. Setting `FERRUM_MESH_CONFIG_AUTHORITY_ID=` deliberately produces the same unsequenced posture on either domain.
 - **Kubernetes replica skew.** Replicas publish the same sequence once both observe a change, but can differ while a scope is quiet (each replica's floor comes from its own boundary read, refreshed on the idle relist, `FERRUM_K8S_WATCH_IDLE_RELIST_SECS`). A data plane failing over to a replica that is behind quarantines it (`stale_revision` or `divergent_content`), keeps serving last-good, and rotates on; it recovers within about one relist window or on the next cluster change. A healthy replica is never overstated, because a stalled scope holds the minimum back.
-- **Kubernetes ordering-domain reset.** An etcd restore-from-backup can rewind `resourceVersion` and is never auto-adopted: recover with `POST /mesh/config-revision/reset` on the affected data planes or, fleet-wide, set `FERRUM_MESH_CONFIG_K8S_AUTHORITY_ID` to a new value so data planes adopt the new domain through the foreign-authority grace.
+- **Kubernetes ordering-domain reset.** An etcd restore-from-backup can rewind `resourceVersion` and is never auto-adopted: recover with `POST /mesh/config-revision/reset?confirm=true` on the affected data planes or, fleet-wide, set `FERRUM_MESH_CONFIG_K8S_AUTHORITY_ID` to a new value so data planes adopt the new domain through the foreign-authority grace.
 - **One source per authority, and matching CP scope.** Distinct config stores (or distinct clusters) must not share an authority id; the gate cannot detect that misconfiguration, though `k8s` is reserved so a database CP cannot claim the Kubernetes domain. The replicas in `FERRUM_DP_CP_GRPC_URLS` must share a `FERRUM_CP_NAMESPACES` scope, because differently scoped replicas serve different content.
 - **Remote-cluster discovery.** The remote-endpoint poller keeps a per-cluster revision gate with the same equal-revision content binding (computed over the validated, tagged endpoint set), so a lagging remote replica cannot replace live remote endpoints with an older set; stale, missing, or foreign revisions fail the poll and preserve last-good endpoints. The same `FERRUM_MESH_CONFIG_REVISION_ADOPT_SECS` policy applies.
 
@@ -4180,7 +4198,7 @@ error (including native and translated gRPC-Web outcomes).
 
 Datadog export groups spans by trace in the Agent v0.3 payload shape and sends the upper 64 bits of W3C 128-bit trace IDs via `_dd.p.tid` while the numeric `trace_id` field carries the low 64 bits.
 
-**Closed tracing schema.** The mesh tracing config (`MeshTracingConfig`, the `tracing` block of a merged Telemetry config) rejects unknown fields, so a misspelled or removed key such as the retired singular `provider` fails the load instead of silently disabling tracing. The same config also rides the Ferrum control-plane-to-data-plane wire (native slices and the ECDS telemetry carrier), so a field added in a newer build is an unknown field to an older data plane: that data plane rejects the slice (an xDS data plane NACKs it) and keeps serving its last accepted config. The control plane and every data plane must therefore run the same Ferrum build. This is the deliberate pre-launch policy; there is no mixed-version compatibility window.
+**Closed tracing schema.** The mesh tracing config (`MeshTracingConfig`, the `tracing` block of a merged Telemetry config) rejects unknown fields, so a misspelled or removed key such as the retired singular `provider` fails the load instead of silently disabling tracing. The same config also rides the Ferrum control-plane-to-data-plane wire (native slices and the ECDS telemetry carrier), so a field added in a newer build is an unknown field to an older data plane: that data plane rejects the slice (an xDS data plane NACKs it) and keeps serving its last accepted config. The control plane and every data plane must therefore run the same Ferrum build. As for all CP/DP traffic, there is no mixed-version compatibility window in any release (see [support policy: CP/DP version skew](support_policy.md#control-plane--data-plane-version-skew)).
 
 **Metrics configuration**:
 
@@ -4753,8 +4771,8 @@ Reaching the socket authorizes an identity **request**; it must not let one work
 | `FERRUM_MESH_WORKLOAD_API_MAX_CONCURRENT_STREAMS` | `64` | ceiling `1024` | HTTP/2 streams per connection (advertised and load-shed with `RESOURCE_EXHAUSTED`) |
 | `FERRUM_MESH_WORKLOAD_API_MAX_CONCURRENT_RPCS_PER_UID` | `128` | ceiling `4096`; strictly below the service-wide limit | concurrent RPCs per peer UID |
 | `FERRUM_MESH_WORKLOAD_API_MAX_CONCURRENT_RPCS` | `1024` | floor `2`, ceiling `8192` | concurrent RPCs service-wide |
-| `FERRUM_MESH_WORKLOAD_API_INITIAL_CONNECTION_TIMEOUT_SECONDS` | `10` | finite, nonzero | connection that never sends its first byte |
-| `FERRUM_MESH_WORKLOAD_API_IDLE_TIMEOUT_SECONDS` | `900` | finite, nonzero | time since the last byte **read** from the peer (keepalive PINGs every third of it) |
+| `FERRUM_MESH_WORKLOAD_API_INITIAL_CONNECTION_TIMEOUT_SECONDS` | `10` | nonzero, ceiling `300` | connection that never sends its first byte |
+| `FERRUM_MESH_WORKLOAD_API_IDLE_TIMEOUT_SECONDS` | `900` | nonzero, ceiling `86400`; greater than the initial-connection timeout | time since the last byte **read** from the peer (keepalive PINGs every third of it) |
 | `FERRUM_MESH_WORKLOAD_API_SHUTDOWN_GRACE_SECONDS` | `10` | ceiling `300` | graceful drain before connections are force-closed |
 
 - The per-UID quota is judged before the shared limit, as one non-blocking decision under one lock, so a saturated UID never transiently drains the shared pool. Over-limit connections are closed immediately (no wait queue) and over-limit RPCs are refused `RESOURCE_EXHAUSTED`; an RPC whose peer UID cannot be established is refused.
@@ -4871,17 +4889,16 @@ Defaults and full descriptions are in [configuration.md → Mesh Runtime](config
 
 Both gates must agree before a self-signed root is minted: `FERRUM_MESH_CA_BOOTSTRAP_DEV=true` **and** `FERRUM_MESH_PRODUCTION_MODE` not `true`. Anything else fails closed.
 
-**Accepted spellings.** Each guardrail has one canonical reader in `src/identity/` that runtime startup and `ferrum-edge validate` share. Values are matched ASCII case-insensitively:
+**Accepted spellings.** The five guardrail flags (`FERRUM_MESH_PRODUCTION_MODE`, `FERRUM_MESH_ALLOW_NO_CA`, `FERRUM_MESH_ALLOW_EPHEMERAL_JWT_KEY`, `FERRUM_MESH_CA_BOOTSTRAP_DEV`, `FERRUM_MESH_ALLOW_STATIC_ID`) share one strict parser in `src/identity/` (`parse_guardrail_flag`), used by runtime startup and `ferrum-edge validate` alike:
 
-| Variable | Turns on for | Anything else |
-|---|---|---|
-| `FERRUM_MESH_PRODUCTION_MODE` | `true` or `1`, surrounding whitespace ignored | off; in `mesh` mode a value other than `true`, `false`, `1`, `0` or empty is a startup error |
-| `FERRUM_MESH_ALLOW_NO_CA` | `true` or `1`, surrounding whitespace ignored | off (refused) |
-| `FERRUM_MESH_ALLOW_EPHEMERAL_JWT_KEY` | `true` or `1`, surrounding whitespace ignored | off (refused) |
-| `FERRUM_MESH_CA_BOOTSTRAP_DEV` | exactly `true` (no surrounding whitespace) | off (bootstrap refused) |
-| `FERRUM_MESH_ALLOW_STATIC_ID` | exactly `true` (no surrounding whitespace) | off (attestor refused) |
+| Value | Meaning |
+|---|---|
+| `true` or `1` (ASCII case-insensitive, surrounding whitespace ignored) | on |
+| `false` or `0` (same matching) | off |
+| unset, empty, or only whitespace | off |
+| anything else (`yes`, `on`, `enabled`, a non-UTF-8 value, …) | configuration error |
 
-A value outside a dev opt-in's spelling leaves the shortcut off, so the narrower spelling can only fail closed. `FERRUM_MESH_PRODUCTION_MODE`'s broader spelling likewise errs toward refusing the dev shortcuts.
+The error applies in **every** `FERRUM_MODE`, not only `mesh`: `EnvConfig` validation checks all five flags before any mode-specific rule, so `ferrum-edge validate` and startup both fail on a stray `FERRUM_MESH_PRODUCTION_MODE=yes` in a `file` or `database` gateway too. A typo therefore never reads as a different posture in either direction; in particular `FERRUM_MESH_CA_BOOTSTRAP_DEV=1` turns the dev bootstrap **on**, exactly like `true`.
 
 Relatedly, running the Experimental `FERRUM_MESH_TOPOLOGY=node_waypoint` topology under `FERRUM_MESH_PRODUCTION_MODE=true` logs a startup `warn!` (not a refusal — the production identity guardrails all still apply, and the NodeWaypoint eBPF live gate deliberately runs the production identity profile) noting that Experimental surfaces are excluded from the GA contract (see [mesh_supported_matrix.md](mesh_supported_matrix.md)).
 

@@ -6,6 +6,14 @@ WAF, `openapi_validator`, `request_termination`, authorization, cache and
 replay keys, rewrites, `strip_listen_path`, and the request line placed on the
 backend connection all read that single value.
 
+Reading one value means agreeing on its **spelling**, not on its prefix.
+Authorization (including `mesh_authz` path rules) matches the client-visible
+canonical path; `strip_listen_path` and `backend_path` are applied afterwards,
+when the backend request line is built. With `listen_path: /api` and
+`strip_listen_path: true`, the backend receives `/admin` for a request to
+`/api/admin`, so a path rule must name `/api/admin` to match it. See
+[mesh.md → Request-path matching is done on the canonical path](mesh.md#request-path-matching-is-done-on-the-canonical-path).
+
 Implementation: `src/policy_path.rs`. Boundary call sites:
 `src/proxy/mod.rs` (HTTP/1.1 + HTTP/2) and `src/http3/server.rs` (HTTP/3).
 
