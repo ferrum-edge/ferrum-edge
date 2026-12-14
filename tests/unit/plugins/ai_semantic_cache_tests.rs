@@ -467,6 +467,25 @@ fn semantic_cache_schema_matches_constructor_admission() {
     );
 }
 
+/// Issue #7665: a missing `redis_url` names this plugin, not a rate limiter.
+#[test]
+fn redis_sync_without_url_names_ai_semantic_cache() {
+    let err = match AiSemanticCache::new(
+        &json!({
+            "sync_mode": "redis",
+            "redis_integrity_key": REDIS_INTEGRITY_KEY_FOR_TESTS,
+        }),
+        PluginHttpClient::default(),
+    ) {
+        Ok(_) => panic!("sync_mode=redis without redis_url must be refused"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err,
+        "ai_semantic_cache: `redis_url` is required when `sync_mode=redis`"
+    );
+}
+
 #[test]
 fn semantic_cache_schema_bounds_redis_database_selectors() {
     let spec: Value = serde_yaml::from_str(include_str!("../../../openapi.yaml")).unwrap();
