@@ -33,6 +33,78 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Upgrading to the next release (unreleased)
+
+These changes are on `main` and ship in the next 1.x release. Some are
+breaking: check each section below before deploying a build from `main`.
+
+### HEAD responses lose Content-Length under response_transformer body rules (#7652)
+
+**Breaking.** When a `response_transformer` instance that has body rules (a
+rule with `"target": "body"`) applies to a request, a backend `HEAD` response
+is now sent without `Content-Length`. This happens whatever the response
+`Content-Type`, so it also covers non-JSON responses (files, images, archives)
+whose `HEAD` length was correct and equal to the `GET` length on 1.1.1. Body
+rules only ever rewrite JSON, but the length is removed on every backend
+`HEAD` once such an instance is in the chain, because a later header rule can
+still change the `Content-Type` before a `GET`'s body rules decide.
+
+Unchanged: `GET` responses, instances with header rules only, and `HEAD`
+responses the gateway generates itself (a `serverless_function` terminate
+response, a `response_caching` replay, a plugin rejection), which keep the
+length the gateway derived from the body it holds. A `response_caching` `HEAD`
+entry stored without `Content-Length` is now replayed without the field
+instead of as `Content-Length: 0`.
+
+**Who is affected.** Routes covered by a `response_transformer` plugin config
+with body rules, either at `global` scope (every proxy in the namespace) or
+attached to a proxy (`proxy` / `proxy_group` scope, listed in the proxy's
+`plugins`), that also serve downloads or other non-JSON content to clients
+that read the length from `HEAD`: download managers, sync tools, resumable
+uploaders/downloaders, and object-storage `HeadObject`-style clients. Those
+clients get no length on such routes after the upgrade.
+
+**How to check before upgrading.** Find `response_transformer` plugin configs
+with a body rule:
+
+- `GET /backup` export (any database or CP deployment):
+
+  ```bash
+  jq -r '.plugin_configs[]
+         | select(.plugin_name == "response_transformer"
+                  and any(.config.rules[]?; .target == "body"))
+         | [.namespace, .id, .scope, (.proxy_id // "-"), .enabled] | @tsv' backup.json
+  ```
+
+- SQL backends (PostgreSQL, MySQL, SQLite):
+
+  ```sql
+  SELECT namespace, id, scope, proxy_id, enabled FROM plugin_configs
+   WHERE plugin_name = 'response_transformer'
+     AND config LIKE '%"target":"body"%';
+  ```
+
+- MongoDB (`mongosh`):
+
+  ```js
+  db.plugin_configs.find(
+    { plugin_name: "response_transformer", "config.rules.target": "body" },
+    { _id: 0, namespace: 1, id: 1, scope: 1, proxy_id: 1, enabled: 1 })
+  ```
+
+- File mode: look for `plugin_name: response_transformer` entries under
+  `plugin_configs` whose `rules` contain `target: body`.
+
+A `global` result covers every proxy in its namespace; a `proxy` or
+`proxy_group` result covers the proxies whose `plugins` list names its `id`.
+Check whether any of those proxies serve downloads.
+
+**How to fix.** Keep `response_transformer` body rules off routes that serve
+downloads: scope the plugin to the JSON routes (`proxy` or `proxy_group`
+scope on those proxies only) instead of `global`, or move the download paths
+to a proxy that does not carry the body rules. Header-only
+`response_transformer` instances are not affected.
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database
