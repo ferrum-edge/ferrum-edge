@@ -41,7 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   destination sidecar drew its own decision. Each hop sampled independently,
   traces were cut, and orphan SERVER-only traces appeared. An unsampled root now
   forwards `traceparent …-00` (and the B3 deny decision `x-b3-sampled: 0`
-  where B3 is injected) and
+  where B3 is injected, with B3 trace ids only when the request arrived with
+  them) and
   the next hop inherits "not sampled". The forwarded context also appears on
   the response `traceparent` and in transaction-log trace metadata for
   unsampled requests.

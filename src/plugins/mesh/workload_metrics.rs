@@ -1556,11 +1556,18 @@ impl Plugin for WorkloadMetrics {
         if reconciliation.suppress_local_trace {
             clear_http_trace_metadata(&mut ctx.metadata);
         }
+        // The forwarded `tracestate` belongs to the forwarded `traceparent`:
+        // whenever this hop writes the parent, the state is exactly the one in
+        // metadata or absent, never a caller's list left beside a parent it
+        // did not come with (as `otel_tracing` forwards them).
         if let Some(traceparent) = ctx.metadata.get(TRACEPARENT_HEADER) {
             set_header_case_insensitive(headers, TRACEPARENT_HEADER, traceparent);
-        }
-        if let Some(tracestate) = ctx.metadata.get(TRACESTATE_HEADER) {
-            set_header_case_insensitive(headers, TRACESTATE_HEADER, tracestate);
+            match ctx.metadata.get(TRACESTATE_HEADER) {
+                Some(tracestate) => {
+                    set_header_case_insensitive(headers, TRACESTATE_HEADER, tracestate);
+                }
+                None => headers.retain(|name, _| !name.eq_ignore_ascii_case(TRACESTATE_HEADER)),
+            }
         }
         // B3 rides beside W3C: always for a Zipkin provider, and whenever the
         // backend request still carries B3 context, whose stale copy (the
@@ -1570,7 +1577,7 @@ impl Plugin for WorkloadMetrics {
         if self.trace_context_enabled() {
             let b3 = backend_b3_headers(headers);
             if self.b3_propagation || b3.any {
-                inject_b3_trace_headers(&ctx.metadata, headers, b3.single);
+                inject_b3_trace_headers(&ctx.metadata, headers, b3);
             }
         }
         PluginResult::Continue
@@ -3072,17 +3079,23 @@ struct BackendB3Headers {
     any: bool,
     /// The single-header `b3` form.
     single: bool,
+    /// Trace identifiers: `x-b3-traceid`, or a single-header `b3` value
+    /// longer than a bare sampling flag (`0`, `1`, `d`).
+    ids: bool,
 }
 
 fn backend_b3_headers(headers: &HashMap<String, String>) -> BackendB3Headers {
     let mut found = BackendB3Headers::default();
-    for name in headers.keys() {
+    for (name, value) in headers {
         if B3_TRACE_HEADERS
             .iter()
             .any(|header| name.eq_ignore_ascii_case(header))
         {
             found.any = true;
-            found.single |= name.eq_ignore_ascii_case("b3");
+            let single = name.eq_ignore_ascii_case("b3");
+            found.single |= single;
+            found.ids |=
+                name.eq_ignore_ascii_case("x-b3-traceid") || (single && value.contains('-'));
         }
     }
     found
@@ -3094,11 +3107,18 @@ fn backend_b3_headers(headers: &HashMap<String, String>) -> BackendB3Headers {
 /// `x-b3-spanid` / `x-b3-parentspanid` / `x-b3-sampled`, plus the
 /// single-header `b3` form when the request used it. Without an active span
 /// the headers are left untouched.
+///
+/// An unsampled request forwards B3 trace identifiers only when it arrived
+/// carrying them; otherwise it forwards the deny decision alone. Nothing
+/// records an unsampled trace, and identifiers minted or inherited per
+/// request would make identical requests unreplayable for caches that bind
+/// backend-visible headers, at this hop and every later one (issue #7779).
 fn inject_b3_trace_headers<MS: std::hash::BuildHasher>(
     metadata: &HashMap<String, String, MS>,
     headers: &mut HashMap<String, String>,
-    single_header: bool,
+    incoming: BackendB3Headers,
 ) {
+    let single_header = incoming.single;
     let Some(active) = metadata
         .get(TRACEPARENT_HEADER)
         .and_then(|value| OtelTracing::parse_traceparent(value))
@@ -3121,11 +3141,7 @@ fn inject_b3_trace_headers<MS: std::hash::BuildHasher>(
             .iter()
             .any(|header| name.eq_ignore_ascii_case(header))
     });
-    // An unsampled root of this hop forwards only its deny decision: its ids
-    // are fresh per request and name a trace nothing records, while a
-    // constant value keeps identical requests replayable for caches that bind
-    // backend-visible headers (issue #7779).
-    if sampled == "0" && parent_span_id.is_none() {
+    if sampled == "0" && !incoming.ids {
         headers.insert("x-b3-sampled".to_string(), sampled.to_string());
         if single_header {
             headers.insert("b3".to_string(), sampled.to_string());

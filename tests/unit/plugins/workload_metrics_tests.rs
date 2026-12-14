@@ -1153,6 +1153,45 @@ async fn an_unsampled_root_forwards_its_decision_to_the_next_hop() {
         traceparent_parts(backend.get("traceparent").expect("context forwarded on"));
     assert_eq!(backend_trace_id, trace_id);
     assert_eq!(backend_flags, "00");
+    // The inherited trace id differs per request; the next hop still forwards
+    // only the B3 deny decision, so its backend request stays replayable.
+    assert_eq!(
+        b3_headers(&backend),
+        vec![("x-b3-sampled".to_string(), "0".to_string())]
+    );
+}
+
+/// An unsampled request that arrived with its own B3 identifiers keeps them:
+/// the gateway continues the caller's trace as before and only withholds ids
+/// it would otherwise introduce itself (issue #7779).
+#[tokio::test]
+async fn an_unsampled_request_with_b3_ids_keeps_them() {
+    let plugin = WorkloadMetrics::new(&json!({"sampling_percentage": 100.0}))
+        .expect("sampling workload metrics");
+    let trace_id = "abcdef1234567890abcdef1234567890";
+    let caller_span = "1234567890abcdef";
+    let mut ctx = RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+    let mut headers = HashMap::from([
+        ("x-b3-traceid".to_string(), trace_id.to_string()),
+        ("x-b3-spanid".to_string(), caller_span.to_string()),
+        ("x-b3-sampled".to_string(), "0".to_string()),
+    ]);
+    ctx.headers = headers.clone();
+    plugin.before_proxy(&mut ctx, &mut headers).await;
+
+    let (w3c_trace, gateway_span, flags) =
+        traceparent_parts(headers.get("traceparent").expect("W3C context"));
+    assert_eq!(w3c_trace, trace_id);
+    assert_eq!(flags, "00");
+    assert_eq!(
+        b3_headers(&headers),
+        vec![
+            ("x-b3-parentspanid".to_string(), caller_span.to_string()),
+            ("x-b3-sampled".to_string(), "0".to_string()),
+            ("x-b3-spanid".to_string(), gateway_span),
+            ("x-b3-traceid".to_string(), trace_id.to_string()),
+        ]
+    );
 }
 
 /// Issue #7779: the early stamp (`on_request_received`) and the backend stamp
@@ -1233,9 +1272,8 @@ async fn an_unsampled_root_forwards_a_constant_b3_deny_decision() {
 }
 
 /// A `tracestate` beside an unparseable `traceparent` has no parent to belong
-/// to: the fresh root this hop mints never adopts it as its own state (W3C
-/// Trace Context), so a sibling tracing plugin reusing the root cannot
-/// forward it either.
+/// to: the fresh root this hop mints neither adopts it as its own state (W3C
+/// Trace Context) nor forwards it beside the new `traceparent`.
 #[tokio::test]
 async fn a_fresh_root_never_inherits_an_orphan_tracestate() {
     for sampling in [0.0, 100.0] {
@@ -1252,6 +1290,14 @@ async fn a_fresh_root_never_inherits_an_orphan_tracestate() {
         assert!(
             !ctx.metadata.contains_key("tracestate"),
             "{sampling}: orphan tracestate attached to the fresh root"
+        );
+        let traceparent = headers.get("traceparent").expect("fresh root forwarded");
+        assert_ne!(traceparent, "malformed");
+        assert!(
+            headers
+                .keys()
+                .all(|name| !name.eq_ignore_ascii_case("tracestate")),
+            "{sampling}: orphan tracestate forwarded beside the fresh root"
         );
     }
 }
