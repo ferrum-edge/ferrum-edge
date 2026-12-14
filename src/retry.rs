@@ -293,15 +293,18 @@ pub fn http_observability_error_class(connection_error: bool, status: u16) -> Op
 
 /// Coarse `X-Gateway-Error` token for a typical HTTP-family 5xx of this
 /// granular [`ErrorClass`]. Pre-wire classes collapse to
-/// `connection_failure`; `ReadWriteTimeout` is `backend_timeout`; every
-/// other class is `backend_error`.
+/// `connection_failure`, and so does `DispatchPolicyRejected`: its typical
+/// 5xx is a gateway refusal before any backend dial (egress policy, issue
+/// #7645), even though it is grouped with the post-wire classes for retry.
+/// `ReadWriteTimeout` is `backend_timeout`; every other class is
+/// `backend_error`.
 ///
 /// The dispatch paths derive the header from `BackendResponse` state rather
 /// than from a class, so this mapping exists for the external `tests/` crate
 /// to assert the granular-to-coarse relationship in one place.
 #[inline]
 pub fn x_gateway_error_token_for_class(class: ErrorClass) -> &'static str {
-    if !request_reached_wire(class) {
+    if !request_reached_wire(class) || matches!(class, ErrorClass::DispatchPolicyRejected) {
         OBS_CONNECTION_FAILURE
     } else if matches!(class, ErrorClass::ReadWriteTimeout) {
         OBS_BACKEND_TIMEOUT

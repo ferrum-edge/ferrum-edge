@@ -522,7 +522,7 @@ validated at startup because it is written verbatim into every `Via` header.
 
 | Token | When |
 |---|---|
-| `connection_failure` | Pre-wire connect-refused/DNS/TLS/pool failure (502), connect timeout (504), or a pooled-transport (direct H2, native H3, HBONE, sidecar mTLS) DestinationRule `maxConnections` refusal before dialing (503) |
+| `connection_failure` | Pre-wire connect-refused/DNS/TLS/pool failure (502), connect timeout (504), a pooled-transport (direct H2, native H3, HBONE, sidecar mTLS) DestinationRule `maxConnections` refusal before dialing (503), or a gateway dispatch-policy refusal before dialing, such as a backend egress-policy denial (`dispatch_policy_rejected`, 502) |
 | `backend_timeout` | The backend dispatch attempt did not produce an answer before its deadline (504). A route-total deadline counts as a backend timeout once the dispatch begins `send()`, including while TCP/TLS connection establishment is still in progress; this does not mean the backend accepted the connection or received request bytes |
 | `backend_error` | Backend returned 5xx, or a post-wire 5xx without a more specific token |
 | `circuit_breaker_open` | Open-breaker 503; never reached a backend |
@@ -558,7 +558,7 @@ including expiry while the initial TCP/TLS connection is still being established
 | `gateway_buffer_capacity` | `backend_error` |
 | `request_body_too_large` | `backend_error` |
 | `graceful_remote_close` | `backend_error` |
-| `dispatch_policy_rejected` | `overload` for a response-transformer output-ceiling refusal; `request_timeout` for a route-deadline `504` no backend held; existing dispatch paths retain their header mapping |
+| `dispatch_policy_rejected` | `overload` for a response-transformer output-ceiling refusal; `request_timeout` for a route-deadline `504` no backend held; `connection_failure` for a refusal taken before any backend dial (the backend egress policy denying a resolved or literal address, a refused Unix-socket or WebSocket target), although `connection_error` stays `false` so `retry_on_connect_failure` and connect-class circuit-breaker accounting do not fire (issue #7645) |
 | `request_error` | `backend_error` |
 | *(no `ErrorClass`; `rejection_phase=circuit_breaker_open`)* | `circuit_breaker_open` |
 | *(no `ErrorClass`; `rejection_phase=overload`)* | `overload` |

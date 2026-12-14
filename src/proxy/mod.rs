@@ -18224,7 +18224,7 @@ async fn handle_websocket_request_authenticated(
                             return Ok(build_websocket_backend_failure_response(
                                 ws_failure_status,
                                 ws_failure_body,
-                                ws_is_pre_wire && !ws_egress_denied,
+                                ws_is_pre_wire || ws_egress_denied,
                                 &initial_response_header_policy_plugins,
                             ));
                         }
@@ -18567,7 +18567,7 @@ async fn handle_websocket_request_authenticated(
                 return Ok(build_websocket_backend_failure_response(
                     ws_failure_status,
                     ws_failure_body,
-                    ws_is_pre_wire && !ws_egress_denied,
+                    ws_is_pre_wire || ws_egress_denied,
                     &initial_response_header_policy_plugins,
                 ));
             }
@@ -31120,6 +31120,15 @@ pub(crate) fn x_gateway_error_for_backend_failure(
 /// route-timeout phase is not `dispatch`) is `request_timeout`, never
 /// `backend_timeout`, so the token does not blame a backend that was never
 /// asked.
+///
+/// A gateway dispatch-policy refusal taken before any backend dial (the
+/// backend egress policy denying a resolved address, a refused Unix-socket
+/// target, and the like) is `connection_failure`, never `backend_error`: no
+/// backend was reached (issue #7645). Its `connection_error` bit stays `false`
+/// on purpose, because that bit also drives `retry_on_connect_failure` and
+/// connect-class circuit-breaker accounting, neither of which may fire for a
+/// terminal, health-neutral gateway refusal; the token is therefore decided
+/// from the recorded dispatch outcome instead.
 pub(crate) fn x_gateway_error_for_response(
     ctx: &RequestContext,
     connection_error: bool,
@@ -31132,9 +31141,22 @@ pub(crate) fn x_gateway_error_for_response(
         && ctx.route_request_timeout_before_backend()
     {
         Some(X_GATEWAY_ERROR_REQUEST_TIMEOUT)
+    } else if !connection_error && status >= 500 && pre_dial_dispatch_policy_refusal(ctx) {
+        Some(crate::retry::OBS_CONNECTION_FAILURE)
     } else {
         x_gateway_error_for_backend_failure(connection_error, status)
     }
+}
+
+/// Whether this request's only backend dispatch outcome is a gateway
+/// dispatch-policy refusal that never reached a backend: the latest attempt is
+/// `DispatchPolicyRejected` and no attempt put the request on the wire or got
+/// a backend response.
+#[inline]
+fn pre_dial_dispatch_policy_refusal(ctx: &RequestContext) -> bool {
+    ctx.backend_dispatch_state() == crate::plugins::BackendDispatchState::PreWireFailure
+        && ctx.last_backend_dispatch_error_class()
+            == Some(crate::retry::ErrorClass::DispatchPolicyRejected)
 }
 
 /// Insert or replace the gateway-owned `X-Gateway-Error` value after generic

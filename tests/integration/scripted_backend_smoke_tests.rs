@@ -605,6 +605,59 @@ async fn in_process_harness_rejects_invalid_backend_allow_ips_override() {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
+// Regression (issue #7645): a backend hostname that resolves into a range the
+// backend egress policy forbids is refused before any dial. That refusal must
+// carry the documented coarse `X-Gateway-Error: connection_failure`, never
+// `backend_error` (no backend was reached), for idempotent and non-idempotent
+// methods alike.
+// ────────────────────────────────────────────────────────────────────────────
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_egress_policy_refusal_reads_connection_failure() {
+    let backend_port = reserve_port().await.expect("port").drop_and_take_port();
+    let yaml = file_mode_yaml_for_backend_with(backend_port, json!({"backend_host": "localhost"}));
+    let harness = GatewayHarness::builder()
+        .mode_in_process()
+        .file_config(yaml)
+        .env("FERRUM_BACKEND_ALLOW_IPS", "public")
+        .spawn()
+        .await
+        .expect("spawn in-process gateway");
+    harness
+        .wait_healthy(Duration::from_secs(5))
+        .await
+        .expect("healthy");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("client");
+    let url = format!("{}/api/egress", harness.proxy_base_url());
+    for method in [reqwest::Method::GET, reqwest::Method::POST] {
+        let response = client
+            .request(method.clone(), &url)
+            .body("payload")
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_GATEWAY,
+            "{method}: egress-policy refusal status"
+        );
+        let tokens: Vec<_> = response
+            .headers()
+            .get_all("x-gateway-error")
+            .iter()
+            .map(|value| value.to_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(
+            tokens,
+            vec!["connection_failure".to_string()],
+            "{method}: an egress-policy refusal never reached a backend"
+        );
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
 // Regression: `stop_and_collect_logs` on the in-process backend must signal
 // shutdown without aborting the inner join task — same no-abort contract as
 // `Drop`. Codex P2 #8 flagged that the prior implementation aborted, which

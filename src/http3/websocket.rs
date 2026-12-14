@@ -1589,7 +1589,7 @@ pub(crate) async fn handle_h3_websocket(
                     &mut stream,
                     ws_failure_status,
                     ws_body,
-                    ws_is_pre_wire && !ws_egress_denied,
+                    ws_is_pre_wire || ws_egress_denied,
                     &initial_response_header_policy_plugins,
                 )
                 .await;
