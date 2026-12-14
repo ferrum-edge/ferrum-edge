@@ -248,7 +248,12 @@ These settings control the gateway's ability to handle high connection concurren
 | `FERRUM_WEBSOCKET_MAX_CONNECTIONS` | `20000` | Max concurrently upgraded WebSocket connections (`0` = disabled) |
 | `FERRUM_WEBSOCKET_MAX_CONNECTIONS_PER_IP` | `0` | Max upgraded WebSocket sessions per resolved client IP (`0` = disabled) |
 
-**`FERRUM_MAX_CONNECTIONS`** — A hard ceiling, not a queue. When the limit is reached, new connections are closed immediately (TCP RST) without spawning a task; they are not held until an existing connection closes. The [overload manager](overload_manager.md) starts refusing new connections the same way earlier, once active connections reach `FERRUM_OVERLOAD_CONN_CRITICAL_THRESHOLD` × the limit (95 % by default; the threshold cannot exceed 1.0), and disables keep-alive from `FERRUM_OVERLOAD_CONN_PRESSURE_THRESHOLD` × the limit (85 % by default). This prevents file descriptor exhaustion and memory runaway under extreme load. Set to `0` to disable the limit entirely.
+**`FERRUM_MAX_CONNECTIONS`** — A ceiling, not a queue. Two mechanisms enforce it, and neither holds a connection until a slot frees:
+
+- Each proxy listener (the HTTP port, the HTTPS port, and each Gateway API listener) has its own permit pool of this size. When that pool is empty, a newly accepted connection is closed immediately (TCP RST) without spawning a task.
+- The [overload manager](overload_manager.md) compares the process-wide count of active proxy connections with this value every `FERRUM_OVERLOAD_CHECK_INTERVAL_MS`. From `FERRUM_OVERLOAD_CONN_CRITICAL_THRESHOLD` × the limit (95 % by default; the threshold cannot exceed 1.0) it closes every new connection the same way, and from `FERRUM_OVERLOAD_CONN_PRESSURE_THRESHOLD` × the limit (85 % by default) it disables keep-alive.
+
+Because the permit pools are per listener and the process-wide check is sampled, the total across several listeners can briefly exceed the value between two overload checks; budget file descriptors and memory with that in mind. The limit prevents file descriptor exhaustion and memory runaway under extreme load. Set to `0` to disable the limit entirely.
 
 **How to choose a value:**
 - Each connection uses ~10–30 KB of memory (tokio task + hyper buffers + socket state)

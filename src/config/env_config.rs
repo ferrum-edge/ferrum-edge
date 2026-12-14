@@ -4157,8 +4157,10 @@ pub struct EnvConfig {
     /// Maximum number of tokio blocking threads. Default: 512 (tokio default).
     pub blocking_threads: Option<usize>,
     /// Maximum concurrent connections the proxy will accept.
-    /// Default: 100000. When the limit is reached, new connections queue
-    /// until a slot frees up. Set to 0 to disable the limit entirely.
+    /// Default: 100000. Not a queue: each proxy listener closes connections
+    /// over this many immediately, and the overload manager refuses new
+    /// connections from `overload_conn_critical_threshold` of it. Set to 0 to
+    /// disable the limit entirely.
     pub max_connections: usize,
     /// Maximum concurrent in-flight requests (global, all protocols).
     /// Tracks HTTP/1.1 requests, HTTP/2 streams, HTTP/3 streams, and gRPC
