@@ -9,14 +9,15 @@ use crate::identity::spiffe::SpiffeId;
 use crate::modes::mesh::config::{
     DestinationRuleLookupTier, MeshConfig, MeshDestinationRule, MeshPolicy, MeshProxyConfig,
     MeshRequestAuthentication, MeshRuntimeOverlay, MeshService, MeshSidecar, MeshSidecarEgress,
-    MeshTelemetryResource, MeshVirtualServiceCorsPolicy, MeshVirtualServiceHttpRoutes,
-    MeshWaypointServiceRef, MtlsMode, MultiClusterConfig, NodeWaypointAssertor,
-    OutboundTrafficPolicy, PeerAuthentication, PolicyScope, ResolvedIngressListener, ServiceEntry,
-    SidecarHostPattern, TrustBundleSet, WaypointAttachment, Workload, WorkloadLabels,
-    destination_rule_exported_to_namespace, destination_rule_is_namespace_private,
-    destination_rule_lookup_tier, is_false, is_zero_usize, policy_scope_applies_to_workload,
-    policy_scope_applies_with_waypoint, policy_target_attachment_applies_to_service,
-    proxy_config_applies_to_workload, scope_applies_to_workload, service_entry_applies_to_workload,
+    MeshSidecarIngress, MeshTelemetryResource, MeshVirtualServiceCorsPolicy,
+    MeshVirtualServiceHttpRoutes, MeshWaypointServiceRef, MtlsMode, MultiClusterConfig,
+    NodeWaypointAssertor, OutboundTrafficPolicy, PeerAuthentication, PolicyScope,
+    ResolvedIngressListener, ServiceEntry, SidecarHostPattern, TrustBundleSet, WaypointAttachment,
+    Workload, WorkloadLabels, destination_rule_exported_to_namespace,
+    destination_rule_is_namespace_private, destination_rule_lookup_tier, is_false, is_zero_usize,
+    policy_scope_applies_to_workload, policy_scope_applies_with_waypoint,
+    policy_target_attachment_applies_to_service, proxy_config_applies_to_workload,
+    scope_applies_to_workload, service_entry_applies_to_workload,
     virtual_service_cors_policy_exported_to_namespace,
     virtual_service_http_routes_exported_to_namespace, workload_selector_matches,
 };
@@ -2636,33 +2637,33 @@ impl MeshSlice {
                 .collect()
             };
             // Issue #7861: the Sidecar above was selected for the label
-            // INTERSECTION. A candidate whose own labels select a different
-            // Sidecar could be governed by its `ingress[]` (for example
-            // `ingress: []` on the canary alone), so nothing is served.
+            // INTERSECTION, and its `ingress[]` decides what is served. A
+            // candidate whose own labels select a Sidecar with a different
+            // ingress outcome (for example `ingress: []` on the canary alone)
+            // could be exposed by the intersection's answer, so nothing is
+            // served. Only the ingress outcome is compared: Sidecars that
+            // differ elsewhere (egress, outbound policy, which are folded over
+            // the candidates separately) leave inbound serving identical.
+            let selected_ingress = sidecar_ingress_outcome(selected_sidecar);
             if labels_ambiguous
                 && sidecar_enforced
                 && !sidecar_dry_run
                 && local_workloads.iter().any(|candidate| {
-                    let candidate_sidecar = select_applicable_sidecar(
+                    sidecar_ingress_outcome(select_applicable_sidecar(
                         &mesh.sidecars,
                         effective_namespace,
                         &candidate.selector.labels,
                         mesh.istio_root_namespace.as_str(),
-                    );
-                    match (candidate_sidecar, selected_sidecar) {
-                        (Some(candidate), Some(selected)) => !std::ptr::eq(candidate, selected),
-                        (None, None) => false,
-                        _ => true,
-                    }
+                    )) != selected_ingress
                 })
             {
                 warn!(
                     local_spiffe = %sanitize_startup_cause(format!("{:?}", spiffe.to_string()), &[]),
                     candidates = local_workloads.len(),
                     "Ambiguous local workload: workloads sharing this service-account SPIFFE have \
-                     divergent labels that select different Sidecar resources; skipping inbound \
-                     materialization. Set FERRUM_MESH_WORKLOAD_LABELS to the pod's complete \
-                     label set."
+                     divergent labels that select Sidecar resources with different ingress[]; \
+                     skipping inbound materialization. Set FERRUM_MESH_WORKLOAD_LABELS to the \
+                     pod's complete label set."
                 );
                 return (Vec::new(), Vec::new(), false);
             }
@@ -8685,6 +8686,19 @@ fn resolve_applicable_sidecar_outbound_policy(
 /// resolved would collapse to a single-listener no-signal pass-through and route
 /// the skipped port's traffic to the surviving sibling. Deduped by port to match
 /// the resolved-set dedup below.
+/// What a selected Sidecar decides about inbound serving: whether `ingress[]`
+/// is declared (which replaces the default routes) and its entries, exactly
+/// the inputs of [`resolve_selected_sidecar_ingress`] (issue #7861).
+fn sidecar_ingress_outcome(selected: Option<&MeshSidecar>) -> (bool, &[MeshSidecarIngress]) {
+    match selected {
+        Some(sidecar) => (
+            sidecar.ingress_declared || !sidecar.ingress.is_empty(),
+            sidecar.ingress.as_slice(),
+        ),
+        None => (false, &[]),
+    }
+}
+
 fn resolve_selected_sidecar_ingress(
     selected: Option<&MeshSidecar>,
 ) -> (Vec<ResolvedIngressListener>, bool, usize) {

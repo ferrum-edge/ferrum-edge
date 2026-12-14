@@ -16,7 +16,8 @@ use ferrum_edge::config::types::GatewayConfig;
 use ferrum_edge::identity::spiffe::{SpiffeId, TrustDomain};
 use ferrum_edge::modes::mesh::config::{
     AppProtocol, MeshConfig, MeshService, MeshSidecar, MeshSidecarEgress, MultiClusterConfig,
-    ServicePort, ServiceTargetPort, Workload, WorkloadPort, WorkloadRef, WorkloadSelector,
+    OutboundTrafficPolicy, ServicePort, ServiceTargetPort, Workload, WorkloadPort, WorkloadRef,
+    WorkloadSelector,
 };
 use ferrum_edge::modes::mesh::slice::MeshSlice;
 use ferrum_edge::modes::mesh::{
@@ -407,4 +408,73 @@ fn explicit_labels_keep_the_exact_identity_rule() {
         routes_of(&prepared),
         vec![("__mesh-inbound-shop-web-80".to_string(), 9090)]
     );
+}
+
+fn label_selected_sidecar(name: &str, key: &str, value: &str) -> MeshSidecar {
+    MeshSidecar {
+        name: name.to_string(),
+        namespace: NAMESPACE.to_string(),
+        workload_selector: Some(WorkloadSelector {
+            labels: HashMap::from([(key.to_string(), value.to_string())]),
+            namespace: Some(NAMESPACE.to_string()),
+        }),
+        egress_inherits_defaults: true,
+        egress: Vec::new(),
+        ingress_declared: false,
+        ingress: Vec::new(),
+        outbound_traffic_policy: None,
+    }
+}
+
+#[test]
+fn a_canary_sidecar_that_changes_only_outbound_policy_keeps_the_route() {
+    // The canary's own Sidecar sets only `outboundTrafficPolicy`: no ingress
+    // is declared on either side, so inbound serving is the same whichever
+    // candidate this pod is.
+    let mut pods = stable_pods();
+    pods.push(pod("web", "v2", "uid-web-v2", "10.244.0.13", APP_PORT));
+    let mut canary = label_selected_sidecar("canary", "version", "v2");
+    canary.outbound_traffic_policy = Some(OutboundTrafficPolicy::RegistryOnly);
+    let config = GatewayConfig {
+        mesh: Some(Box::new(MeshConfig {
+            workloads: pods,
+            services: vec![service("web")],
+            sidecars: vec![canary],
+            ..MeshConfig::default()
+        })),
+        ..GatewayConfig::default()
+    };
+    let prepared = prepare_gateway_config_via_mesh_slice(config, &runtime(true)).expect("prepare");
+    assert_eq!(routes_of(&prepared), web_route());
+}
+
+#[test]
+fn a_foreign_record_narrowing_the_intersection_does_not_drop_local_routes() {
+    // A same-identity record in another cluster with a different `app` label
+    // can narrow the inferred labels so they no longer select the Sidecar the
+    // local replicas share. That Sidecar declares no ingress, so the local
+    // replicas still serve the default route.
+    let mut foreign = pod("web", "v1", "uid-east-v1", "10.250.0.11", APP_PORT);
+    foreign.cluster = Some("east".to_string());
+    foreign
+        .selector
+        .labels
+        .insert("app".to_string(), "other".to_string());
+    let mut pods = stable_pods();
+    pods.push(foreign);
+    let config = GatewayConfig {
+        mesh: Some(Box::new(MeshConfig {
+            workloads: pods,
+            services: vec![service("web")],
+            sidecars: vec![label_selected_sidecar("web", "app", "web")],
+            multi_cluster: Some(MultiClusterConfig {
+                local_cluster: Some("west".to_string()),
+                ..MultiClusterConfig::default()
+            }),
+            ..MeshConfig::default()
+        })),
+        ..GatewayConfig::default()
+    };
+    let prepared = prepare_gateway_config_via_mesh_slice(config, &runtime(true)).expect("prepare");
+    assert_eq!(routes_of(&prepared), web_route());
 }
