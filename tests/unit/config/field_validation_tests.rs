@@ -3995,3 +3995,41 @@ fn node_independent_field_checks_still_refuse_structural_errors() {
         "no TLS source may be loaded: {errors:?}"
     );
 }
+
+/// Inline PEM is part of the configuration, not of the node: malformed inline
+/// material still fails the node-independent checks on proxies and upstreams.
+#[test]
+fn node_independent_field_checks_still_parse_inline_pem() {
+    let garbage_ca = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
+    let mut proxy = make_proxy("inline-ca", "/inline");
+    proxy.backend_scheme = Some(BackendScheme::Https);
+    proxy.backend_tls_server_ca_cert_path = Some(garbage_ca.to_string());
+    let mut upstream = make_upstream("inline-upstream-ca");
+    upstream.backend_tls_server_ca_cert_path = Some(garbage_ca.to_string());
+    let config = GatewayConfig {
+        proxies: vec![proxy],
+        upstreams: vec![upstream],
+        ..Default::default()
+    };
+
+    let errors = config
+        .validate_all_fields_without_node_local_checks()
+        .expect_err("malformed inline PEM is a node-independent error");
+    for needle in ["Proxy \"inline-ca\"", "Upstream \"inline-upstream-ca\""] {
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains(needle) && e.contains("backend_tls_server_ca_cert_path")),
+            "expected an inline PEM error for {needle}: {errors:?}"
+        );
+    }
+
+    // A well-formed inline CA passes, and its validity dates are not checked.
+    let mut expired_inline = make_proxy("expired-inline-ca", "/expired-inline");
+    expired_inline.backend_scheme = Some(BackendScheme::Https);
+    expired_inline.backend_tls_server_ca_cert_path = Some(expired_ca_pem());
+    assert_eq!(
+        expired_inline.validate_fields_without_node_local_material(),
+        Ok(())
+    );
+}
