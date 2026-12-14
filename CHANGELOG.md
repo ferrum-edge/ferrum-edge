@@ -28,6 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **Mesh: a Sidecar `ingress[]` listener now accepts mesh callers that name
+  the Service port (#7813).** `ingress[].port.number` is the workload
+  (container) port, as in Istio, and a plaintext caller reaching the pod
+  through the Service arrives with that port as its original destination. A
+  peer sidecar dials the pod directly and names the Service port in `Host`, so
+  with Service `80 -> 8080` and `port.number: 8080` every mesh caller sending
+  `Host: svc:80` got a 502. The listener now also accepts, as its authority
+  port, a local Service port whose `targetPort` resolves to it.
+
 - **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
 
 - **Diagnostic reference records keep sub-millisecond timestamps (#7619).**

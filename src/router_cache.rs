@@ -815,16 +815,25 @@ pub(crate) struct MeshInboundPortGroup {
 
 /// One inbound per-port sibling's selection keys. The authority port and the
 /// captured-original-destination match port are stored separately because they
-/// DIFFER for Sidecar `ingress[]` listeners: a service-port default inbound
-/// sibling matches orig-dst against the resolved CONTAINER (target) port
-/// (`backend_port`) and the request authority against the SERVICE port, while
-/// an `ingress[]` listener matches BOTH signals against the declared LISTENER
-/// port (the dialed port) and forwards to a separate `defaultEndpoint` backend.
+/// DIFFER for service-port default inbound siblings: those match orig-dst
+/// against the resolved CONTAINER (target) port (`backend_port`) and the
+/// request authority against the SERVICE port. An `ingress[]` listener matches
+/// orig-dst against the declared LISTENER port (Istio's workload port, which is
+/// what a plaintext caller's dial through the Service is DNATed to) and the
+/// authority against the listener port OR a local Service port whose
+/// `targetPort` resolves to it (`authority_aliases`, issue #7813), and forwards
+/// to a separate `defaultEndpoint` backend.
 pub(crate) struct MeshInboundSibling {
     /// Port the request's pre-strip `Host`/`:authority` must carry to select
     /// this sibling — the SERVICE port (default inbound) or the LISTENER port
     /// (`ingress[]`).
     authority_port: u16,
+    /// Further authority ports that select this sibling: for an `ingress[]`
+    /// listener, the owner service's ports that forward to the listener port
+    /// (a peer sidecar names the Service port, not the container port). Empty
+    /// for service-port default inbound siblings. Consulted only after no
+    /// sibling matched `authority_port` exactly.
+    authority_aliases: Vec<u16>,
     /// Port the connection's captured original destination must equal to select
     /// this sibling — the CONTAINER port (default inbound) or the LISTENER port
     /// (`ingress[]`).
@@ -963,7 +972,9 @@ impl HostRouteTable {
     ///    `None`.
     /// 2. `authority_port` — the request's pre-strip `Host`/`:authority`
     ///    port. Matches the sibling's SERVICE port; a peer sidecar's
-    ///    multi-port egress rewrites the authority to carry it.
+    ///    multi-port egress rewrites the authority to carry it. For an
+    ///    `ingress[]` listener it matches the listener port, or else a local
+    ///    Service port whose `targetPort` is the listener port (issue #7813).
     ///
     /// Behavior matrix (see [`MeshInboundPortGroup`]):
     /// - route not grouped → keep `current`;
@@ -972,8 +983,9 @@ impl HostRouteTable {
     ///   PRESENT signal must name the sole port — the orig-dst its container
     ///   port, else the authority its service port or its container port — or
     ///   [`MeshInboundPortSelectError::PortNotMaterialized`];
-    /// - a single-listener INGRESS group (`is_ingress == true`) → a present port
-    ///   signal MUST equal the declared listener port (else
+    /// - a single-listener INGRESS group (`is_ingress == true`) → a present
+    ///   orig-dst MUST equal the declared listener port, and a present authority
+    ///   the listener port or a Service port forwarding to it (else
     ///   [`MeshInboundPortSelectError::PortNotMaterialized`]); a request with no
     ///   port signal falls through to the sole listener. An ingress listener
     ///   binds a specific port and must not absorb traffic to an undeclared one;
@@ -1014,11 +1026,21 @@ impl HostRouteTable {
                 // signal fails closed. With NO port signal the request falls
                 // through to the sole listener — there is no other inbound
                 // destination to confuse it with.
-                let listener_port = group.ports.first().map(|s| s.authority_port);
-                let signal = orig_dst_port.or(authority_port);
-                if let Some(port) = signal
-                    && listener_port != Some(port)
-                {
+                //
+                // The captured orig-dst must be the listener port itself; an
+                // authority may also name a Service port that forwards to it
+                // (a peer sidecar's `Host: svc:80` for listener 8080, issue
+                // #7813).
+                let sibling = group.ports.first();
+                let listener_port = sibling.map(|s| s.authority_port);
+                let signal_matches = match (orig_dst_port, authority_port) {
+                    (Some(port), _) => listener_port == Some(port),
+                    (None, Some(port)) => sibling.is_some_and(|sibling| {
+                        sibling.authority_port == port || sibling.authority_aliases.contains(&port)
+                    }),
+                    (None, None) => true,
+                };
+                if !signal_matches {
                     return Err(MeshInboundPortSelectError::PortNotMaterialized);
                 }
                 return Ok((current, listener_port));
@@ -1054,10 +1076,19 @@ impl HostRouteTable {
                 .iter()
                 .find(|sibling| sibling.orig_dst_match_port == container_port)
         } else if let Some(service_port) = authority_port {
+            // An exact authority port wins; only then may an `ingress[]`
+            // listener's Service-port alias select it (issue #7813). Aliases
+            // are empty for service-port default inbound siblings.
             group
                 .ports
                 .iter()
                 .find(|sibling| sibling.authority_port == service_port)
+                .or_else(|| {
+                    group
+                        .ports
+                        .iter()
+                        .find(|sibling| sibling.authority_aliases.contains(&service_port))
+                })
         } else {
             return Err(MeshInboundPortSelectError::PortSignalUnavailable);
         };
@@ -2842,6 +2873,7 @@ impl RouterCache {
                                 let route = Arc::new((*p).clone());
                                 MeshInboundSibling {
                                     authority_port: *service_port,
+                                    authority_aliases: Vec::new(),
                                     orig_dst_match_port: route.backend_port,
                                     route,
                                 }
@@ -2902,6 +2934,18 @@ impl RouterCache {
                             .and_then(|by_id| by_id.get(id.as_str()))
                             .map(|p| MeshInboundSibling {
                                 authority_port: *listener_port,
+                                authority_aliases: mesh
+                                    .local_ingress_listeners
+                                    .iter()
+                                    .filter(|listener| {
+                                        listener.is_http_family() && listener.port == *listener_port
+                                    })
+                                    .flat_map(|listener| {
+                                        crate::modes::mesh::mesh_ingress_listener_service_port_aliases(
+                                            mesh, listener,
+                                        )
+                                    })
+                                    .collect(),
                                 orig_dst_match_port: *listener_port,
                                 route: Arc::new((*p).clone()),
                             })

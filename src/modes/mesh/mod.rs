@@ -11043,6 +11043,63 @@ pub(crate) fn mesh_ingress_listener_groups(
     }]
 }
 
+/// Local Service ports that forward to a Sidecar `ingress[]` listener's port
+/// (issue #7813).
+///
+/// Istio's `ingress[].port.number` is the workload (container) port, so a
+/// plaintext caller that reaches the pod through the Service arrives with that
+/// port as its captured original destination. A peer sidecar dials the pod
+/// directly instead and names the Service port in `Host` / `:authority`. These
+/// are the Service ports of the listener's owner service whose `targetPort`
+/// resolves to the listener port, so the router can accept them as the same
+/// listener's authority port. A numeric `targetPort` is used as-is. A named one
+/// is resolved against the workloads backing the service, and counts only when
+/// every workload that resolves it agrees on the listener port. A Service port
+/// with no `targetPort` forwards to its own number, which already matches the
+/// listener only when the two are equal, so it adds nothing. Cold path.
+pub(crate) fn mesh_ingress_listener_service_port_aliases(
+    mesh: &crate::modes::mesh::config::MeshConfig,
+    listener: &crate::modes::mesh::config::ResolvedIngressListener,
+) -> Vec<u16> {
+    use crate::modes::mesh::config::ServiceTargetPort;
+
+    let services = mesh
+        .local_inbound_services
+        .as_deref()
+        .unwrap_or(&mesh.services);
+    let Some(service) = services.iter().find(|service| {
+        service.namespace == listener.owner_namespace && service.name == listener.owner_service
+    }) else {
+        return Vec::new();
+    };
+    let mut aliases: Vec<u16> = service
+        .ports
+        .iter()
+        .filter(|service_port| service_port.port != listener.port && service_port.port != 0)
+        .filter(|service_port| match service_port.target_port.as_ref() {
+            None => false,
+            Some(ServiceTargetPort::Number(port)) => *port == listener.port,
+            Some(ServiceTargetPort::Name(_)) => {
+                let mut resolved = mesh
+                    .workloads
+                    .iter()
+                    .filter(|workload| {
+                        service
+                            .workloads
+                            .iter()
+                            .any(|backing| backing.spiffe_id == workload.spiffe_id)
+                    })
+                    .filter_map(|workload| service_port.backend_port_for(&workload.ports));
+                resolved.next() == Some(listener.port) && resolved.all(|port| port == listener.port)
+            }
+        })
+        .map(|service_port| service_port.port)
+        .collect();
+    aliases.sort_unstable();
+    aliases.dedup();
+    aliases
+}
+
 /// Upstream id for a materialized mesh outbound route, one per HTTP-family
 /// service port (per-port upstreams keep LB counters, hash rings, passive
 /// health, and pool keys isolated per app port). Deliberately

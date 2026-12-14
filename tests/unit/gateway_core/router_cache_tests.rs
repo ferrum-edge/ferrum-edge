@@ -2796,3 +2796,186 @@ fn host_route_rank_orders_host_tiers() {
     assert!(broad < narrow);
     assert!(narrow < HostRouteRank::Exact);
 }
+
+// ── Sidecar ingress[] listener port vs. Service port (issue #7813) ─────────
+
+/// A Sidecar-ingress route table for local service `srva` in `default`:
+/// one HTTP `ingress[]` listener per `(listener_port, endpoint_port)` and a
+/// mesh block holding `srva` with `service_ports` (JSON `ServicePort`s) and a
+/// backing workload whose container port `http` is 8080.
+fn sidecar_ingress_config(
+    service_ports: serde_json::Value,
+    listeners: &[(u16, u16)],
+) -> RouterCache {
+    use ferrum_edge::modes::mesh::config::ResolvedIngressListener;
+
+    let spiffe = "spiffe://cluster.local/ns/default/sa/srva";
+    let mut mesh: MeshConfig = serde_json::from_value(serde_json::json!({
+        "workloads": [{
+            "spiffe_id": spiffe,
+            "service_name": "srva",
+            "namespace": MESH_NAMESPACE,
+            "trust_domain": "cluster.local",
+            "service_account": "srva",
+            "addresses": ["10.0.0.7"],
+            "ports": [{"port": 8080, "protocol": "http", "name": "http"}],
+            "selector": {"labels": {"app": "srva"}, "namespace": MESH_NAMESPACE}
+        }],
+        "services": [{
+            "name": "srva",
+            "namespace": MESH_NAMESPACE,
+            "ports": service_ports,
+            "workloads": [{"spiffe_id": spiffe}]
+        }]
+    }))
+    .expect("mesh fixture deserializes");
+    mesh.local_ingress_listeners = listeners
+        .iter()
+        .map(|(port, endpoint_port)| ResolvedIngressListener {
+            port: *port,
+            endpoint_host: "127.0.0.1".to_string(),
+            endpoint_port: *endpoint_port,
+            protocol: AppProtocol::Http,
+            endpoint_unix_path: None,
+            endpoint_unix_h2c: false,
+            owner_namespace: MESH_NAMESPACE.to_string(),
+            owner_service: "srva".to_string(),
+            bind: None,
+        })
+        .collect();
+    mesh.declared_ingress_http_ports = listeners.len();
+    let proxies = listeners
+        .iter()
+        .map(|(port, endpoint_port)| {
+            let mut proxy = mesh_route(
+                &format!("__mesh-ingress-{MESH_NAMESPACE}-srva-{port}"),
+                vec!["srva"],
+                false,
+            );
+            proxy.backend_host = "127.0.0.1".to_string();
+            proxy.backend_port = *endpoint_port;
+            proxy
+        })
+        .collect();
+    let config = GatewayConfig {
+        proxies,
+        mesh: Some(Box::new(mesh)),
+        ..GatewayConfig::default()
+    };
+    RouterCache::new(&config, 100)
+}
+
+fn inbound_signals(orig_dst_port: Option<u16>, authority_port: Option<u16>) -> MeshRouteScope {
+    MeshRouteScope {
+        direction: Some(MeshTrafficDirection::Inbound),
+        orig_dst_port,
+        authority_port,
+    }
+}
+
+fn routed_ingress_id(
+    cache: &RouterCache,
+    orig_dst_port: Option<u16>,
+    authority_port: Option<u16>,
+) -> Option<String> {
+    match scoped(
+        cache,
+        Some("srva"),
+        "/x",
+        inbound_signals(orig_dst_port, authority_port),
+    ) {
+        MeshScopedResolution::Routed(route) => Some(route.route_match().proxy.id.clone()),
+        MeshScopedResolution::NotFound | MeshScopedResolution::Refused => None,
+    }
+}
+
+#[test]
+fn sidecar_ingress_listener_accepts_the_service_port_that_targets_it() {
+    // Service srva 80 -> 8080, Istio-style `ingress.port: 8080`. A plaintext
+    // caller through the Service arrives with orig-dst 8080; a mesh caller
+    // dials the pod directly and names the Service port (`Host: srva:80`).
+    // Both must reach the one listener.
+    let cache = sidecar_ingress_config(
+        serde_json::json!([{"port": 80, "protocol": "http", "name": "http", "target_port": 8080}]),
+        &[(8080, 18080)],
+    );
+    let listener = Some("__mesh-ingress-default-srva-8080".to_string());
+    assert_eq!(
+        routed_ingress_id(&cache, Some(8080), None),
+        listener,
+        "plaintext via Service"
+    );
+    assert_eq!(
+        routed_ingress_id(&cache, None, Some(80)),
+        listener,
+        "mesh Host srva:80"
+    );
+    assert_eq!(
+        routed_ingress_id(&cache, None, Some(8080)),
+        listener,
+        "mesh Host srva:8080"
+    );
+    assert_eq!(
+        routed_ingress_id(&cache, None, None),
+        listener,
+        "mesh bare Host"
+    );
+
+    // Neither signal may name an unrelated port, and the orig-dst stays the
+    // listener (container) port: the Service port is never a dialed pod port.
+    assert_eq!(routed_ingress_id(&cache, None, Some(81)), None);
+    assert_eq!(routed_ingress_id(&cache, Some(80), None), None);
+    assert_eq!(routed_ingress_id(&cache, Some(18080), None), None);
+}
+
+#[test]
+fn sidecar_ingress_listener_resolves_a_named_target_port() {
+    // Service 8000 -> targetPort "http", which the backing workload declares
+    // as container port 8080.
+    let cache = sidecar_ingress_config(
+        serde_json::json!([{"port": 8000, "protocol": "http", "name": "web", "target_port": "http"}]),
+        &[(8080, 18080)],
+    );
+    let listener = Some("__mesh-ingress-default-srva-8080".to_string());
+    assert_eq!(routed_ingress_id(&cache, None, Some(8000)), listener);
+    assert_eq!(routed_ingress_id(&cache, Some(8080), None), listener);
+    assert_eq!(routed_ingress_id(&cache, None, Some(8001)), None);
+}
+
+#[test]
+fn sidecar_ingress_listener_does_not_alias_a_service_port_without_target_port() {
+    // An absent targetPort forwards to the Service port itself (80), not to
+    // the 8080 listener, so `Host: srva:80` stays refused.
+    let cache = sidecar_ingress_config(
+        serde_json::json!([{"port": 80, "protocol": "http", "name": "http"}]),
+        &[(8080, 18080)],
+    );
+    assert_eq!(routed_ingress_id(&cache, None, Some(80)), None);
+    assert_eq!(
+        routed_ingress_id(&cache, None, Some(8080)),
+        Some("__mesh-ingress-default-srva-8080".to_string())
+    );
+}
+
+#[test]
+fn sidecar_ingress_multi_listener_maps_each_service_port_to_its_listener() {
+    // Two listeners. Service 80 -> 8080 and 90 -> 9090 select their own
+    // listener; a Service port whose number equals another listener's port
+    // (9090 -> 8080) never overrides that listener's exact match.
+    let cache = sidecar_ingress_config(
+        serde_json::json!([
+            {"port": 80, "protocol": "http", "name": "a", "target_port": 8080},
+            {"port": 90, "protocol": "http", "name": "b", "target_port": 9090},
+            {"port": 9090, "protocol": "http", "name": "c", "target_port": 8080}
+        ]),
+        &[(8080, 18080), (9090, 19090)],
+    );
+    let l8080 = Some("__mesh-ingress-default-srva-8080".to_string());
+    let l9090 = Some("__mesh-ingress-default-srva-9090".to_string());
+    assert_eq!(routed_ingress_id(&cache, None, Some(80)), l8080);
+    assert_eq!(routed_ingress_id(&cache, None, Some(90)), l9090);
+    assert_eq!(routed_ingress_id(&cache, None, Some(9090)), l9090);
+    assert_eq!(routed_ingress_id(&cache, Some(8080), Some(90)), l8080);
+    assert_eq!(routed_ingress_id(&cache, None, Some(91)), None);
+    assert_eq!(routed_ingress_id(&cache, None, None), None);
+}
