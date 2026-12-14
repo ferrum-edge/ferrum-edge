@@ -281,7 +281,7 @@ The following are rejected with HTTP 422 (the `code` field of the error body is 
 - **External `$ref`s without opt-in policy** — when process policy or `x-ferrum-external-refs` leave resolution disabled, external Path Item and schema `$ref`s fail closed with HTTP 422 `UnsupportedExternalRef`.
 - **OpenAPI 3.2 `query` / `additionalOperations`** (`UnsupportedOperationField`) — a Path Item declaring either field is refused; see [Supported OpenAPI versions](#supported-openapi-versions).
 
-The credential-key check walks the plugin's `config` *value*, not the plugin metadata, so a plugin named `jwt` is fine. A JWT plugin with `config: { secret_lookup: env, validation: { validate_exp: true } }` passes; one with `config: { jwt: { secret: "abc" } }` fails.
+The credential-key check walks the plugin's `config` *value*, not the plugin metadata, so a plugin named `jwt` is fine. A `jwt_auth` plugin with `config: { token_lookup: "header:Authorization", consumer_claim_field: sub, require_exp: true }` passes; one with `config: { jwt: { secret: "abc" } }` fails. Plugin config admission is strict as well, so keys the plugin does not recognize (for example `secret_lookup` or `validation` on `jwt_auth`) are refused with HTTP 422 `Spec validation failed` regardless of the credential-key walk.
 
 Additionally, the following structural violations in plugin extensions are rejected with HTTP 400 `MalformedExtension`:
 
