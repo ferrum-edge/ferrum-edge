@@ -107,7 +107,9 @@ fn values_and_schema_expose_external_networkpolicy_acknowledgement() {
         .nth(1)
         .expect("values.schema.json must declare admin.externalNetworkPolicy");
     assert!(
-        field.trim_start().starts_with("{\n          \"type\": \"boolean\""),
+        field
+            .trim_start()
+            .starts_with("{\n          \"type\": \"boolean\""),
         "admin.externalNetworkPolicy must be a boolean"
     );
 }
@@ -123,4 +125,112 @@ fn readme_documents_that_insecure_admin_http_alone_fails_render() {
         readme.contains("`admin.externalNetworkPolicy=true`"),
         "README must document the external NetworkPolicy acknowledgement"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Render coverage. The source pins above cannot see a regression that moves the
+// predicate out of the database/cp guard, so these cases run the real chart
+// through `helm template` whenever a Helm binary is available
+// (`FERRUM_TRUSTED_HELM`, else `helm` on PATH). Without one they skip with a
+// message instead of failing: the unit-test runners are not guaranteed to ship
+// Helm, and the hosted Helm Chart job still renders the chart end-to-end.
+// ---------------------------------------------------------------------------
+
+enum Render {
+    Rendered(String),
+    Refused(String),
+}
+
+fn helm_template(values_file: &str, sets: &[&str]) -> Option<Render> {
+    let helm = std::env::var("FERRUM_TRUSTED_HELM").unwrap_or_else(|_| "helm".to_string());
+    let chart = chart_root();
+    let mut cmd = std::process::Command::new(&helm);
+    cmd.arg("template")
+        .arg("ferrum")
+        .arg(&chart)
+        .arg("--namespace")
+        .arg("ferrum")
+        .arg("-f")
+        .arg(chart.join("examples").join(values_file));
+    for set in sets {
+        cmd.arg("--set").arg(set);
+    }
+    let output = match cmd.output() {
+        Ok(output) => output,
+        Err(e) => {
+            eprintln!("skipping helm render check: cannot run {helm:?}: {e}");
+            return None;
+        }
+    };
+    if output.status.success() {
+        Some(Render::Rendered(
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        ))
+    } else {
+        Some(Render::Refused(
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    }
+}
+
+const NON_LOOPBACK_INSECURE: [&str; 2] =
+    ["admin.bindAddress=0.0.0.0", "admin.allowInsecureHttp=true"];
+
+#[test]
+fn helm_refuses_insecure_admin_http_without_networkpolicy_in_database_and_cp() {
+    for values in ["database-values.yaml", "cp-values.yaml"] {
+        match helm_template(values, &NON_LOOPBACK_INSECURE) {
+            None => return,
+            Some(Render::Rendered(_)) => panic!(
+                "{values}: a non-loopback plaintext admin bind with only \
+                 admin.allowInsecureHttp=true must fail render (issue #7801)"
+            ),
+            Some(Render::Refused(stderr)) => assert!(
+                stderr.contains("admin.allowInsecureHttp=true needs a NetworkPolicy"),
+                "{values}: unexpected render error: {stderr}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn helm_renders_insecure_admin_http_with_a_networkpolicy_in_database_and_cp() {
+    for values in ["database-values.yaml", "cp-values.yaml"] {
+        for isolation in [
+            "networkPolicy.enabled=true",
+            "admin.externalNetworkPolicy=true",
+        ] {
+            let mut sets = NON_LOOPBACK_INSECURE.to_vec();
+            sets.push(isolation);
+            match helm_template(values, &sets) {
+                None => return,
+                Some(Render::Refused(stderr)) => {
+                    panic!("{values} with {isolation} must render: {stderr}")
+                }
+                Some(Render::Rendered(manifest)) => {
+                    assert!(
+                        manifest.contains("name: FERRUM_ALLOW_INSECURE_ADMIN_HTTP"),
+                        "{values} with {isolation} must still pass the opt-in to the binary"
+                    );
+                    assert_eq!(
+                        manifest.contains("kind: NetworkPolicy"),
+                        isolation.starts_with("networkPolicy."),
+                        "{values} with {isolation}: the chart NetworkPolicy renders only \
+                         when networkPolicy.enabled=true"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn helm_keeps_file_mode_insecure_admin_http_unchanged() {
+    // file mode has a read-only admin API and the binary does not refuse a
+    // plaintext non-loopback bind there, so the chart must not either.
+    match helm_template("file-values.yaml", &NON_LOOPBACK_INSECURE) {
+        None => {}
+        Some(Render::Rendered(_)) => {}
+        Some(Render::Refused(stderr)) => panic!("file mode must render: {stderr}"),
+    }
 }
