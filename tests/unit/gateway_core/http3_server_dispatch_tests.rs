@@ -3716,8 +3716,10 @@ fn h3_cross_protocol_grpc_upload_pump_halts_the_frontend_receive_half_gracefully
 
     // Cancellation itself is untouched: every await still races the shutdown
     // signal, and a cancelled upload still RSTs the backend request direction.
+    // Six forwarding awaits plus the two content-length refusals (issue #7679),
+    // which hand the malformed-body failure to the channel body.
     let cancellable = pump.matches("pump_shutdown_signal.notified()").count();
-    assert_eq!(cancellable, 6, "every pump await must remain cancellable");
+    assert_eq!(cancellable, 8, "every pump await must remain cancellable");
     for cancellable_await in ["recv_half.recv_data()", "recv_half.recv_trailers()"] {
         let Some(at) = pump.find(cancellable_await) else {
             panic!("cross-protocol pump must forward {cancellable_await}");

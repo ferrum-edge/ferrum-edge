@@ -1175,6 +1175,19 @@ pub(crate) fn h3_request_body_too_large_error() -> H3PoolError {
     )
 }
 
+/// The typed [`H3PoolError`] for an HTTP/3 client upload whose DATA did not
+/// add up to its declared `content-length` (RFC 9114 §4.1.2, issue #7679): a
+/// malformed body (`400`, gRPC `INVALID_ARGUMENT`), like a framing violation h3
+/// detects itself.
+fn h3_client_content_length_error(
+    mismatch: crate::http3::stream_util::H3ContentLengthMismatch,
+) -> H3PoolError {
+    H3PoolError::client_request(
+        H3ClientRequestFault::MalformedBody,
+        anyhow::anyhow!("malformed client request body: {mismatch}"),
+    )
+}
+
 /// The typed [`H3PoolError`] for a failed read of an HTTP/1.1 or HTTP/2
 /// client's upload while it is forwarded to a native-H3 backend (issue #7187).
 ///
@@ -3801,6 +3814,9 @@ impl Http3ConnectionPool {
             bytes::Bytes,
         >,
         max_request_body_size: usize,
+        // The client's own declared `content-length` (RFC 9114 §4.1.2, issue
+        // #7679): DATA that does not add up to it is a malformed upload.
+        declared_content_length: Option<u64>,
         bytes_seen: Arc<AtomicU64>,
         // Optional authoritative gRPC request message counter, scanning the
         // upload's own framing.
@@ -3861,6 +3877,8 @@ impl Http3ConnectionPool {
         // Uses Buf::copy_to_bytes() which is zero-copy when the underlying
         // buffer is already bytes::Bytes (common with h3-quinn).
         let mut total_sent: usize = 0;
+        let mut declared_length =
+            crate::http3::stream_util::H3RequestBodyLength::new(declared_content_length);
         let mut grpc_tap = grpc_messages;
         loop {
             let recv_res = await_h3_dispatch(auth, true, None, async {
@@ -3881,6 +3899,13 @@ impl Http3ConnectionPool {
             };
             let Some(mut chunk) = chunk_opt else { break };
             let len = chunk.remaining();
+            // Before the chunk reaches the backend: an overrun of the declared
+            // `content-length` is malformed (RFC 9114 §4.1.2, issue #7679), and
+            // the upload guard resets the backend stream.
+            if let Err(mismatch) = declared_length.on_data(len) {
+                crate::http3::stream_util::refuse_malformed_request_body(frontend_stream);
+                return Err(h3_client_content_length_error(mismatch));
+            }
             if max_request_body_size > 0 {
                 total_sent += len;
                 if total_sent > max_request_body_size {
@@ -3903,6 +3928,12 @@ impl Http3ConnectionPool {
                 tap.push(metric_data);
             }
             bytes_seen.fetch_add(len as u64, Ordering::Release);
+        }
+        // The DATA frames have ended: a body short of its declared length is
+        // malformed too, and must never FIN the backend stream.
+        if let Err(mismatch) = declared_length.on_end() {
+            crate::http3::stream_util::refuse_malformed_request_body(frontend_stream);
+            return Err(h3_client_content_length_error(mismatch));
         }
         // Forward client REQUEST trailers (trailing metadata) the client sent after
         // the final DATA frame, before FINishing the backend stream — client- /
@@ -4471,6 +4502,9 @@ impl Http3ConnectionPool {
             bytes::Bytes,
         >,
         max_request_body_size: usize,
+        // The client's own declared `content-length` (RFC 9114 §4.1.2, issue
+        // #7679): DATA that does not add up to it is a malformed upload.
+        declared_content_length: Option<u64>,
         bytes_seen: Arc<AtomicU64>,
         grpc_messages: Option<crate::plugins::mesh::prometheus_helpers::GrpcMessageTap>,
         // Response-header wait bound (ms; `0` = unbounded), forwarded to
@@ -4519,6 +4553,7 @@ impl Http3ConnectionPool {
                 headers,
                 frontend_stream,
                 max_request_body_size,
+                declared_content_length,
                 Arc::clone(&bytes_seen),
                 grpc_messages.clone(),
                 header_read_timeout_ms,
@@ -4595,6 +4630,7 @@ impl Http3ConnectionPool {
             headers,
             frontend_stream,
             max_request_body_size,
+            declared_content_length,
             bytes_seen,
             grpc_messages,
             header_read_timeout_ms,
@@ -4751,6 +4787,9 @@ impl Http3ConnectionPool {
             bytes::Bytes,
         >,
         max_request_body_size: usize,
+        // The client's own declared `content-length` (RFC 9114 §4.1.2, issue
+        // #7679): DATA that does not add up to it is a malformed upload.
+        declared_content_length: Option<u64>,
         bytes_seen: Arc<AtomicU64>,
         grpc_messages: Option<crate::plugins::mesh::prometheus_helpers::GrpcMessageTap>,
         // Response-header wait bound (ms; `0` = unbounded), forwarded to
@@ -4799,6 +4838,7 @@ impl Http3ConnectionPool {
                 headers,
                 frontend_stream,
                 max_request_body_size,
+                declared_content_length,
                 Arc::clone(&bytes_seen),
                 grpc_messages.clone(),
                 header_read_timeout_ms,
@@ -4884,6 +4924,7 @@ impl Http3ConnectionPool {
             headers,
             frontend_stream,
             max_request_body_size,
+            declared_content_length,
             bytes_seen,
             grpc_messages,
             header_read_timeout_ms,

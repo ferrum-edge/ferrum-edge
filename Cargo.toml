@@ -701,7 +701,7 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 # 0-RTT read) surfaces ahead of buffered bytes, as in stock h3.
 #
 # Retirement plan: when h3 ships a release with the fix, bump the `h3` floor.
-# The vendor copy also carries h3 patches 002-005 (co-retirement group
+# The vendor copy also carries h3 patches 002-006 (co-retirement group
 # `h3-all`; production uses patch 005's `max_buffered_frame_len`), so only once
 # all of them are upstream remove the `h3` entry from every `[patch.crates-io]`
 # table (here, in `fuzz/Cargo.toml` and in `tests/performance/mesh/Cargo.toml`),

@@ -2096,8 +2096,10 @@ jobs:
         with:
           tool: cargo-nextest
 
-      - name: Run vendored h3 frame-drain regressions
-        run: cargo test --manifest-path vendor/h3-0.0.8-ferrum-patched/Cargo.toml --lib frame
+      - name: Run vendored h3 frame-drain and header-section regressions
+        run: |
+          cargo test --manifest-path vendor/h3-0.0.8-ferrum-patched/Cargo.toml --lib frame
+          cargo test --manifest-path vendor/h3-0.0.8-ferrum-patched/Cargo.toml --lib headers
 
       - name: Run vendored tungstenite raw-takeover and parser-policy regressions
         run: |
@@ -2384,6 +2386,7 @@ jobs:
               functional_h3_drain_refusal_hooks_test
               functional_h3_grpc_streaming_test
               functional_h3_local_policy_test
+              functional_h3_malformed_request_test
               functional_header_limits_test
               functional_load_testing_replay_test
               functional_mcp_aggregate_sse_test
