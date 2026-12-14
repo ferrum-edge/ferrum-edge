@@ -42,6 +42,15 @@ pub(crate) struct MeshConfigProviderRegistry {
     /// field-specific "declared but unsupported" diagnostic instead of the
     /// generic "not declared" one.
     unsupported_ext_authz_provider_names: HashSet<String>,
+    /// Names whose `meshConfig.extensionProviders[]` entry was refused, with
+    /// the field-shaped refusal reason (issue #7864).
+    ///
+    /// One invalid entry refuses only its own NAME: every other provider stays
+    /// admitted. The name itself is poisoned, never resolved to an earlier or
+    /// later definition, so a policy or Telemetry resource naming it fails
+    /// closed exactly as before and its status names the real cause instead
+    /// of "not declared".
+    refused_provider_reasons: HashMap<String, String>,
 }
 
 impl MeshConfigProviderRegistry {
@@ -67,6 +76,22 @@ impl MeshConfigProviderRegistry {
     /// deliberately refuses (as opposed to not being declared at all).
     pub(crate) fn is_unsupported_ext_authz_provider(&self, name: &str) -> bool {
         self.unsupported_ext_authz_provider_names.contains(name)
+    }
+
+    /// The refusal reason when `name` was declared by an entry that failed
+    /// validation (issue #7864).
+    pub(crate) fn refused_provider_reason(&self, name: &str) -> Option<&str> {
+        self.refused_provider_reasons.get(name).map(String::as_str)
+    }
+
+    /// Withdraw every classification of `name` and record why its entry was
+    /// refused. Later entries with the same name stay refused.
+    fn refuse_provider(&mut self, name: String, reason: String) {
+        self.tracing_providers.remove(&name);
+        self.non_tracing_provider_names.remove(&name);
+        self.ext_authz_providers.remove(&name);
+        self.unsupported_ext_authz_provider_names.remove(&name);
+        self.refused_provider_reasons.entry(name).or_insert(reason);
     }
 }
 
@@ -150,7 +175,26 @@ fn collect_extension_providers(value: &Value, parsed: &mut ParsedMeshConfig) -> 
             );
             continue;
         };
-        match tracing_provider_from_extension(&name, entry)? {
+        if parsed.registry.refused_provider_reasons.contains_key(&name) {
+            parsed.warnings.push(format!(
+                "meshConfig.extensionProviders entry {:?} skipped: an earlier entry with that \
+                 name was refused, so the name stays refused",
+                sanitize_mesh_ext_authz_diagnostic(&name)
+            ));
+            continue;
+        }
+        // A per-entry error refuses this provider NAME only (issue #7864).
+        // Returning it would refuse the whole ConfigMap and empty the
+        // registry, turning every CUSTOM policy that names a valid provider
+        // into deny-all and dropping every meshConfig tracing provider.
+        let kind = match tracing_provider_from_extension(&name, entry) {
+            Ok(kind) => kind,
+            Err(reason) => {
+                refuse_extension_provider(parsed, name, reason);
+                continue;
+            }
+        };
+        match kind {
             ExtensionProviderKind::Tracing(provider) => {
                 parsed.registry.non_tracing_provider_names.remove(&name);
                 if parsed
@@ -188,11 +232,13 @@ fn collect_extension_providers(value: &Value, parsed: &mut ParsedMeshConfig) -> 
                 if let Some(existing) = parsed.registry.ext_authz_providers.get(&name)
                     && existing != provider.as_ref()
                 {
-                    return Err(format!(
+                    let reason = format!(
                         "meshConfig.extensionProviders declares external authorization provider \
                          {:?} more than once with different configuration",
                         sanitize_mesh_ext_authz_diagnostic(&name)
-                    ));
+                    );
+                    refuse_extension_provider(parsed, name, reason);
+                    continue;
                 }
                 parsed
                     .registry
@@ -226,6 +272,15 @@ fn collect_extension_providers(value: &Value, parsed: &mut ParsedMeshConfig) -> 
         }
     }
     Ok(())
+}
+
+fn refuse_extension_provider(parsed: &mut ParsedMeshConfig, name: String, reason: String) {
+    parsed.warnings.push(format!(
+        "meshConfig.extensionProviders entry {:?} refused; every other provider stays in force \
+         and resources naming this one fail closed: {reason}",
+        sanitize_mesh_ext_authz_diagnostic(&name)
+    ));
+    parsed.registry.refuse_provider(name, reason);
 }
 
 fn collect_default_providers(value: &Value, parsed: &mut ParsedMeshConfig) -> Result<(), String> {

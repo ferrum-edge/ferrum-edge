@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- Kubernetes mesh: one invalid `meshConfig.extensionProviders` entry now
+  refuses only that provider name. Previously it refused the whole Istio
+  meshConfig ConfigMap, so every CUSTOM AuthorizationPolicy naming a
+  different, valid provider was rejected as "not declared" and published as
+  deny-all, and every meshConfig tracing provider was dropped. A CUSTOM policy
+  naming the refused provider is still rejected (deny-all), now with the
+  entry's own reason (#7864).
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example

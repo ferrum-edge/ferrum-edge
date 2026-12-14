@@ -1685,8 +1685,23 @@ AuthorizationPolicy, PeerAuthentication and Sidecar resources fail closed too"):
 | name not declared in the root-namespace meshConfig | rejected, naming the root namespace |
 | name declared as a tracing (or other non-ext-auth) provider | rejected, "is not an external authorization provider" |
 | name declared as `envoyExtAuthzGrpc` | rejected, "a variant Ferrum does not implement" |
+| name declared by an entry that was itself refused (see below) | rejected, "that entry was refused" plus the entry's own reason |
 | `action: CUSTOM` with no `rules` | rejected |
 | `provider` on a non-CUSTOM action | rejected |
+
+**A refused provider entry refuses only its own name** (issue #7864). Each
+`meshConfig.extensionProviders[]` entry is validated on its own. An entry
+that fails (a non-loopback `scheme: http`, an unmodelled field, a second
+variant, an over-ceiling timeout, a lightstep entry without `accessTokenEnv`,
+two `envoyExtAuthzHttp` entries with one name and different configuration)
+refuses that provider name and nothing else: every other provider stays
+admitted, and policies and Telemetry resources naming them resolve as usual.
+The refused name is never resolved to another definition with the same name.
+A CUSTOM policy naming it is rejected with the entry's own reason (and so
+publishes the deny-all marker), and a Telemetry resource naming it skips it
+with a warning that gives the reason. Only document-level problems refuse the
+whole ConfigMap: invalid YAML, a non-array `extensionProviders` or
+`defaultProviders.tracing`, or more than the provider ceiling.
 
 **Supported provider shape.** Only `envoyExtAuthzHttp` is implemented: the
 check is a bounded HTTP request. `envoyExtAuthzGrpc` is refused at admission

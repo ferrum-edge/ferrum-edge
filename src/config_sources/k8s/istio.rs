@@ -414,6 +414,16 @@ fn resolve_custom_action_provider(
     }
     let display = sanitize_mesh_ext_authz_diagnostic(name);
     let root_namespace = &acc.options.istio_root_namespace;
+    if let Some(reason) = acc.mesh_config_registry.refused_provider_reason(name) {
+        return Err(invalid_resource(
+            object,
+            format!(
+                "AuthorizationPolicy provider.name {display:?} is declared in \
+                 meshConfig.extensionProviders in the Istio root namespace {root_namespace:?}, \
+                 but that entry was refused: {reason}"
+            ),
+        ));
+    }
     if acc
         .mesh_config_registry
         .is_unsupported_ext_authz_provider(name)
@@ -8771,7 +8781,13 @@ fn default_telemetry_tracing_providers(
 }
 
 fn warn_missing_mesh_config_provider(acc: &mut K8sAccumulator, object: &K8sObject, name: &str) {
-    let warning = if acc.mesh_config_registry.is_known_non_tracing_provider(name) {
+    let warning = if let Some(reason) = acc.mesh_config_registry.refused_provider_reason(name) {
+        format!(
+            "Telemetry {:?}/{:?} references meshConfig extensionProvider {:?} whose entry was \
+             refused ({reason}); provider skipped",
+            object.metadata.namespace, object.metadata.name, name
+        )
+    } else if acc.mesh_config_registry.is_known_non_tracing_provider(name) {
         format!(
             "Telemetry {:?}/{:?} references meshConfig extensionProvider {:?} which is \
              declared but \

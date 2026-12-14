@@ -705,6 +705,130 @@ extensionProviders:
     assert!(error.contains("more than once"), "got: {error}");
 }
 
+// ── One refused provider entry refuses only its own name (issue #7864) ────
+
+/// A valid provider `authz` plus an unused provider `broken` whose
+/// non-loopback `http` transport is refused.
+fn config_map_with_one_refused_provider() -> K8sObject {
+    mesh_config_map(
+        ROOT_NS,
+        r#"
+extensionProviders:
+- name: authz
+  envoyExtAuthzHttp:
+    service: extauthz.istio-system.svc.cluster.local
+    port: 8000
+    scheme: https
+- name: broken
+  envoyExtAuthzHttp:
+    service: other.istio-system.svc.cluster.local
+    port: 8000
+    scheme: http
+- name: zipkin
+  zipkin:
+    service: zipkin.istio-system.svc.cluster.local
+"#,
+    )
+}
+
+#[test]
+fn an_unrelated_refused_provider_leaves_a_valid_provider_bindable() {
+    // Before the fix the refused entry refused the whole ConfigMap, so `authz`
+    // read as "not declared" and the policy became a deny-all marker.
+    let mesh = translate(&[
+        config_map_with_one_refused_provider(),
+        custom_policy(json!({ "name": "authz" })),
+    ])
+    .expect("a CUSTOM policy naming a valid provider is admitted");
+    let policy = mesh
+        .mesh_policies
+        .iter()
+        .find(|policy| policy.name == "delegate-admin")
+        .expect("the CUSTOM policy is translated");
+    assert_eq!(
+        policy.rules[0].action,
+        PolicyAction::Custom {
+            provider: "authz".to_string()
+        }
+    );
+    assert_eq!(
+        mesh.ext_authz_providers
+            .iter()
+            .map(|provider| provider.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["authz"],
+        "only the bound provider is published, never the refused one"
+    );
+}
+
+#[test]
+fn a_policy_naming_the_refused_provider_is_refused_with_the_real_cause() {
+    let error = translate(&[
+        config_map_with_one_refused_provider(),
+        custom_policy(json!({ "name": "broken" })),
+    ])
+    .expect_err("a refused provider must never bind");
+    assert!(
+        error.contains("that entry was refused") && error.contains("https"),
+        "the status must name the refused entry and its reason, not \"not declared\": {error}"
+    );
+    assert!(!error.contains("not declared"), "{error}");
+}
+
+#[test]
+fn a_later_invalid_redefinition_refuses_the_name_rather_than_keeping_the_earlier_one() {
+    let config_map = mesh_config_map(
+        ROOT_NS,
+        r#"
+extensionProviders:
+- name: authz
+  envoyExtAuthzHttp:
+    service: 127.0.0.1
+    port: 8000
+- name: authz
+  envoyExtAuthzHttp:
+    service: other.istio-system.svc.cluster.local
+    port: 8000
+    scheme: http
+- name: authz
+  envoyExtAuthzHttp:
+    service: 127.0.0.1
+    port: 8000
+"#,
+    );
+    let error = translate(&[config_map, custom_policy(json!({ "name": "authz" }))])
+        .expect_err("a name with any refused entry stays refused");
+    assert!(error.contains("that entry was refused"), "{error}");
+}
+
+#[test]
+fn a_divergent_duplicate_refuses_only_that_name() {
+    let config_map = mesh_config_map(
+        ROOT_NS,
+        r#"
+extensionProviders:
+- name: p
+  envoyExtAuthzHttp:
+    service: 127.0.0.1
+    port: 8000
+- name: p
+  envoyExtAuthzHttp:
+    service: 127.0.0.1
+    port: 9000
+- name: q
+  envoyExtAuthzHttp:
+    service: 127.0.0.1
+    port: 7000
+"#,
+    );
+    let error = translate(&[config_map.clone(), custom_policy(json!({ "name": "p" }))])
+        .expect_err("an ambiguous delegation target is refused");
+    assert!(error.contains("more than once"), "{error}");
+    let mesh = translate(&[config_map, custom_policy(json!({ "name": "q" }))])
+        .expect("the sibling provider stays bindable");
+    assert_eq!(mesh.ext_authz_providers[0].port, 7000);
+}
+
 // ── Evaluation ordering ───────────────────────────────────────────────────
 
 fn provider(name: &str) -> MeshExtAuthzProvider {
