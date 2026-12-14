@@ -236,7 +236,7 @@ pub struct K8sTranslationOptions {
     pub mesh_overlay_authority: bool,
     /// Whether the root-namespace `istio` ConfigMap is a configured meshConfig
     /// source for the mesh-wide outbound traffic policy (issue #7808). The
-    /// controller sets it from `FERRUM_K8S_WATCH_ISTIO &&
+    /// controller sets it from `FERRUM_K8S_WATCH_ISTIO_CRDS &&
     /// FERRUM_K8S_WATCH_MESH_CONFIG`: a ConfigMap that reaches the translator
     /// only through another watch (Gateway API CA bundles) must not change
     /// egress enforcement for an operator who opted out of meshConfig.

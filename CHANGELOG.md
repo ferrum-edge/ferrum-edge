@@ -50,8 +50,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   captured egress to unregistered destinations was still forwarded. The mode
   is now translated onto the mesh-wide policy and carried through the CP's
   Kubernetes overlay merge; an unrepresentable block fails closed to
-  `REGISTRY_ONLY` with a warning. **Upgrade note:** clusters whose `istio`
-  ConfigMap already sets `REGISTRY_ONLY` start enforcing it after upgrade.
+  `REGISTRY_ONLY` with a warning. **Upgrade note:** while the `istio`
+  ConfigMap declares a mode, it overrides the control plane's native/file
+  mesh value and the data plane's `FERRUM_MESH_OUTBOUND_TRAFFIC_POLICY` (a
+  Sidecar's own `outboundTrafficPolicy` still wins). This works both ways:
+  clusters whose ConfigMap sets `REGISTRY_ONLY` start enforcing it, and a
+  ConfigMap that explicitly says `ALLOW_ANY` now lifts a stricter
+  `registry_only` set on the data plane or control plane, so captured egress
+  to unregistered destinations is forwarded again. A ConfigMap block Ferrum
+  cannot represent (for example one with an `egressProxy`, or an unknown key)
+  fails closed to `REGISTRY_ONLY`, which can start refusing egress after
+  upgrade; a warning is logged when that happens.
 
 - **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
 
