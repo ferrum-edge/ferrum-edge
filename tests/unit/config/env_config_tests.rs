@@ -9034,8 +9034,9 @@ fn tls_key_exchange_groups_read_only_the_canonical_env_name() {
 }
 
 /// Issue #7710: the settings loader itself (startup and `ferrum-edge
-/// validate`) refuses a malformed TLS store limit or lease identity, from the
-/// environment or from `ferrum.conf`, without echoing the value.
+/// validate`) refuses a malformed TLS store limit or lease identity without
+/// echoing the value. The bad values come from `ferrum.conf`, never the
+/// process environment, so concurrent store tests cannot observe them.
 #[test]
 fn settings_loader_refuses_malformed_tls_store_settings() {
     use ferrum_edge::config::conf_file::ConfFile;
@@ -9052,36 +9053,25 @@ fn settings_loader_refuses_malformed_tls_store_settings() {
         ("FERRUM_TLS_ACME_TERMINAL_ORDER_HISTORY", "nine"),
         ("FERRUM_TLS_STORE_INSTANCE_ID", "bad id!"),
     ] {
-        let mut vars = base.to_vec();
-        vars.push((key, value));
-        with_env_vars(&vars, || {
-            let error = EnvConfig::from_env_with_conf(&ConfFile::default())
+        // `with_env_vars` clears every ambient FERRUM_* variable first.
+        with_env_vars(&base, || {
+            let conf = ConfFile::parse(&format!("{key}={value}\n")).unwrap();
+            let error = EnvConfig::from_env_with_conf(&conf)
                 .expect_err("a malformed TLS store setting must fail the settings load");
             assert!(error.contains(key), "{key}={value:?}: {error}");
             if value.len() > 1 {
                 assert!(!error.contains(value), "{key}: value echoed: {error}");
             }
         });
-
-        with_env_vars(&base, || {
-            let conf = ConfFile::parse(&format!("{key}={value}\n")).unwrap();
-            let error = EnvConfig::from_env_with_conf(&conf)
-                .expect_err("a malformed TLS store setting in ferrum.conf must fail");
-            assert!(error.contains(key), "{key}={value:?} (conf): {error}");
-        });
     }
 
-    with_env_vars(
-        &[
-            ("FERRUM_MODE", "file"),
-            ("FERRUM_FILE_CONFIG_PATH", "/path/to/config.yaml"),
-            ("FERRUM_TLS_ACME_MAX_CERTIFICATES", "10"),
-            ("FERRUM_TLS_ACME_TERMINAL_ORDER_HISTORY", "0"),
-            ("FERRUM_TLS_STORE_INSTANCE_ID", "pod-a_1.example:0"),
-        ],
-        || {
-            EnvConfig::from_env_with_conf(&ConfFile::default())
-                .expect("valid TLS store settings load");
-        },
-    );
+    with_env_vars(&base, || {
+        let conf = ConfFile::parse(
+            "FERRUM_TLS_ACME_MAX_CERTIFICATES=10\n\
+             FERRUM_TLS_ACME_TERMINAL_ORDER_HISTORY=0\n\
+             FERRUM_TLS_STORE_INSTANCE_ID=pod-a_1.example:0\n",
+        )
+        .unwrap();
+        EnvConfig::from_env_with_conf(&conf).expect("valid TLS store settings load");
+    });
 }
