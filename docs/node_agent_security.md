@@ -181,7 +181,7 @@ capability traces to a specific kernel API used by the code.
 | `CAP_NET_ADMIN` | Attaching BPF programs to cgroups (`BPF_PROG_ATTACH` for `BPF_CGROUP_INET_*`/`BPF_CGROUP_SOCK_OPS` types); attaching tc classifiers (incl. the opt-in `ferrum_tc_ingress_redirect` on node capture interfaces); managing host veth qdiscs; the Ferrum-owned `ip rule`/`ip route` policy route for redirect local delivery; binding the single `IP_TRANSPARENT` inbound capture listener (no other listener is transparent); iptables/ip6tables NAT rules on the fallback path. | `bpf(BPF_PROG_ATTACH)` for cgroup hooks; `tc` netlink (`RTM_NEWTFILTER`); `iptables-restore`/`ip6tables` syscalls. | `attach_cgroup`, `attach_tc`, `attach_sock_ops` in [`src/ebpf/loader.rs`](../src/ebpf/loader.rs); `execute_iptables_commands` in [`src/modes/node_agent.rs`](../src/modes/node_agent.rs) |
 | `CAP_PERFMON` | Reading BPF program / map info from the kernel (prog info, map info) on kernel **≥ 5.8**. Split out of `CAP_SYS_ADMIN`. Loading BTF (`BPF_BTF_LOAD`) is gated by `CAP_BPF`, not `CAP_PERFMON`. | `bpf(BPF_OBJ_GET_INFO_BY_FD)` | Program/map info queries; map iteration in [`src/ebpf/loader.rs`](../src/ebpf/loader.rs) |
 | `CAP_SYS_ADMIN` | Kernel-backcompat for BPF on kernel **< 5.8** only. The chart drops `SYS_ADMIN` in every proxy mode, `node_waypoint` included (`nodeAgent.security.dropCapSysAdmin=true`, the default; set it `false` on kernels < 5.8). `node_waypoint` used to add it so veth discovery could `setns()` into pod network namespaces; veth resolution now reads only host route tables and host sysfs, and the operations `node_waypoint` adds (SOCK_OPS cgroup attach, the tc ingress redirect, sock_ops map pinning) need only `CAP_BPF` + `CAP_NET_ADMIN`, the same as `local_pod`'s cgroup/tc attach and orig-dst map pinning. | Older-kernel BPF operations. | Same as `CAP_BPF` / `CAP_PERFMON` |
-| `CAP_SYS_PTRACE` | NodeWaypoint ambient proxy only. With `hostPID: true`, Linux still applies `ptrace_may_access` checks to `/proc/{pid}/ns/net`; workloads running with different UIDs or dumpability can otherwise return `EACCES` before the proxy can enter the pod netns. This is not used for `PTRACE_ATTACH`. | `stat`/`open` of `/proc/{pid}/ns/net` for enrolled pod PIDs. | `netns_inode_for_cgroup` and `NetnsGuard::enter` in [`src/proxy/netns_capture.rs`](../src/proxy/netns_capture.rs) |
+| `CAP_SYS_PTRACE` | Ambient proxy only (NodeWaypoint, or the Ambient UDP lifecycle; see below), never the node-agent DaemonSet. With `hostPID: true`, Linux still applies `ptrace_may_access` checks to `/proc/{pid}/ns/net`; workloads running with different UIDs or dumpability can otherwise return `EACCES` before the proxy can enter the pod netns. This is not used for `PTRACE_ATTACH`. | `stat`/`open` of `/proc/{pid}/ns/net` for enrolled pod PIDs. | `netns_inode_for_cgroup` and `NetnsGuard::enter` in [`src/proxy/netns_capture.rs`](../src/proxy/netns_capture.rs) |
 
 When `nodeAgent.proxyMode=node_waypoint`, the ambient mesh proxy is part of the
 same capture data path. The chart also grants that proxy `CAP_BPF`,
@@ -190,11 +190,25 @@ node-agent-pinned BPF maps by path, reads SOCK_OPS/orig-dst records, resolves
 registered pod PIDs through host `/proc`, and enters each enrolled pod's
 network namespace with `setns(CLONE_NEWNET)` to bind the pod-loopback capture
 listener.
-Those extra proxy permissions are not rendered for regular ambient iptables
-mode.
 
-`CAP_SYS_PTRACE` is intentionally scoped to the NodeWaypoint ambient proxy, not
-the node-agent DaemonSet. It is broader than the Ferrum code path that uses it:
+The Ambient UDP lifecycle grants the regular `ambient` topology the same
+setns privileges. When `ambient.enabled=true` and `nodeAgent.enabled=true`, the
+chart renders `hostPID: true`, `runAsUser: 0`, and adds `SYS_ADMIN` and
+`SYS_PTRACE` to the ambient proxy (`$ambientSetnsCapture` in
+[`charts/ferrum-mesh/templates/ambient-daemonset.yaml`](../charts/ferrum-mesh/templates/ambient-daemonset.yaml)).
+This happens **even while UDP capture is off**, because the disabled-capture
+cleanup manager enters pod network namespaces to remove predecessor UDP rules.
+The one exception is the settled host-network UDP placement
+(`FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED=true` in the stable phase). There
+the steady-state proxy still runs as root but adds only `NET_ADMIN`/`NET_RAW`
+and gets no `hostPID`; `SYS_ADMIN`/`SYS_PTRACE` plus a read-only host `/proc`
+mount are confined to the one-shot `ferrum-udp-node-preflight` init container.
+With the lifecycle, the chart's ambient image is the tools-capable
+`:<tag>-ebpf-tools` variant (shell, iproute2, iptables), because the lifecycle
+runs generated `sh -c` scripts.
+
+`CAP_SYS_PTRACE` is intentionally scoped to the ambient proxy (NodeWaypoint, or
+the Ambient UDP lifecycle as described above), not the node-agent DaemonSet. It is broader than the Ferrum code path that uses it:
 Ferrum does not call `ptrace(2)`, but a compromised proxy process with that
 capability should be treated as capable of same-node process inspection unless
 an LSM profile blocks those syscalls.
@@ -341,7 +355,7 @@ corrupt or hostile entry cannot yield a partially-scoped ruleset.
 
 | Mount | Path | Mode | Why required |
 |---|---|---|---|
-| `bpf-fs` (hostPath) | `/sys/fs/bpf` in the container; host side `nodeAgent.bpfFsPath` (default `/sys/fs/bpf`) | rw | Pinned BPF maps must live on bpffs so the mesh proxy can open `/sys/fs/bpf/ferrum/sock_ops_events`, `/sys/fs/bpf/ferrum/sock_ops_stats`, and `/sys/fs/bpf/ferrum/accept_first_byte_sockets` by path ([`src/ebpf/loader.rs::pin_sock_ops_maps`](../src/ebpf/loader.rs)). |
+| `bpf-fs` (hostPath) | `/sys/fs/bpf` in the container; host side `nodeAgent.bpfFsPath` (default `/sys/fs/bpf`) | rw | Pinned BPF maps must live on bpffs so the mesh proxy can open them by path: the telemetry maps `/sys/fs/bpf/ferrum/sock_ops_events`, `/sys/fs/bpf/ferrum/sock_ops_stats`, and `/sys/fs/bpf/ferrum/accept_first_byte_sockets` ([`src/ebpf/loader.rs::pin_sock_ops_maps`](../src/ebpf/loader.rs)), and the original-destination maps `/sys/fs/bpf/ferrum/orig_dst4` and `/sys/fs/bpf/ferrum/orig_dst6` (`pin_orig_dst_maps`), which the NodeWaypoint proxy reads for each captured socket's original destination and source pod identity. |
 | `cgroup` (hostPath) | `/sys/fs/cgroup` (default; override via `FERRUM_NODE_AGENT_CGROUP_ROOT`) | ro | Opening a cgroup directory FD is required to call `BPF_PROG_ATTACH` against it (`attach_cgroup` in [`src/ebpf/loader.rs`](../src/ebpf/loader.rs)). The directory is mounted read-only; BPF attach uses the FD via the BPF subsystem, not direct cgroup writes. |
 | ServiceAccount token | `/var/run/secrets/kubernetes.io/serviceaccount/` | ro | Automatically projected by the kubelet. Consumed by `kube::Config::incluster()` ([`build_node_agent_kube_client` in `src/modes/node_agent.rs`](../src/modes/node_agent.rs)) to authenticate the `pods`/`nodes` watcher to the API server. Operators should prefer a **projected** token with a short `expirationSeconds` (the kubelet handles rotation) over the legacy long-lived Secret token. |
 | Host route tables | `/proc/net/route`, `/proc/net/ipv6_route` (host netns via `hostNetwork: true`) | ro | Veth resolution ([`discover_dedicated_veth_for_pod` in `src/ebpf/veth.rs`](../src/ebpf/veth.rs)) accepts only an unambiguous `RTF_UP` `/32` or `/128` host route to the registry-published pod address, then requires the routed device in host `/sys/class/net/` to have a distinct non-zero peer `iflink` and no `bridge/` directory. A pod reached only through a subnet route on a shared CNI device (`cni0`, `cilium_host`) is refused rather than guarded there, because frames forwarded between pods on that device never cross it. A pod's own sysfs view (`/proc/{pid}/root/sys/class/net/`) is never read: the workload controls it. `/proc/net` follows the reading task's network namespace, not its PID namespace, so this needs `hostNetwork: true` but not `hostPID`. |
@@ -498,9 +512,10 @@ Notes:
   is true.
 - `allowPrivilegeEscalation: false` is safe because the agent never
   exec's a setuid binary. When operators explicitly enable
-  `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` with a custom image that
-  includes `/bin/sh` and iptables tools, that fallback inherits the same
-  uid/caps and does not need to escalate.
+  `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` with an image that includes
+  `/bin/sh` and iptables tools (the published `:<tag>-ebpf-tools` variant, or
+  an equivalent), that fallback inherits the same uid/caps and does not need
+  to escalate.
 - The AppArmor annotation
   (`container.apparmor.security.beta.kubernetes.io/<container>`) shown
   above is the **deprecated** form (deprecated since Kubernetes 1.30).
@@ -846,8 +861,9 @@ controls above limit blast radius as follows:
 | Spawn arbitrary host syscalls | Seccomp `RuntimeDefault` (and optionally tighter custom profile) |
 | Attach BPF to other workloads | Only via `CAP_BPF`+`CAP_NET_ADMIN` already granted — the attacker is bounded to what the agent itself can do. Node-level audit on `bpf()` makes this visible. |
 | Forge mesh telemetry | Possible (the agent owns the pinned SOCK_OPS maps). Mesh proxy should treat node-agent telemetry as best-effort, not as authz input. |
+| Forge NodeWaypoint routing or source identity | Possible for anything that can write the pinned `orig_dst4`/`orig_dst6` maps (the node agent itself, or another process with `CAP_BPF` and access to `/sys/fs/bpf/ferrum/`). Those records carry each captured socket's original destination, source pod UID, and workload SPIFFE hash, and the NodeWaypoint proxy uses them to pick the destination and the source identity it authorizes. Treat these pins as security state, not telemetry. |
 | Pivot to API server | RBAC scopes to `get`/`list`/`watch` on `pods` and `nodes` only. Cannot create / patch / delete pods, cannot read secrets, cannot exec into pods. |
-| Persistence across restart | BPF programs are detached when the container exits (kernel-tracked via aya link IDs). Pinned maps survive (under `/sys/fs/bpf/ferrum/`) but contain only metric data; the agent unpins on graceful shutdown ([`cleanup_all` in `src/ebpf/loader.rs`](../src/ebpf/loader.rs)). iptables fallback rules are removed by the cleanup path on SIGTERM. |
+| Persistence across restart | BPF programs are detached when the container exits (kernel-tracked via aya link IDs). Pinned maps survive (under `/sys/fs/bpf/ferrum/`): the SOCK_OPS telemetry maps and the `orig_dst4`/`orig_dst6` routing and identity records (see "Forge NodeWaypoint routing or source identity" above); the agent unpins on graceful shutdown ([`cleanup_all` in `src/ebpf/loader.rs`](../src/ebpf/loader.rs)). iptables fallback rules are removed by the cleanup path on SIGTERM. |
 | Lateral movement to other nodes | hostNetwork is scoped to the local node; the watcher is `spec.nodeName`-scoped; ServiceAccount tokens are projected with short TTL. |
 
 Operators worried about compromised-node-agent scenarios should layer
@@ -870,7 +886,7 @@ under the `system:serviceaccount:<ns>:ferrum-node-agent` identity.
 | ServiceAccount token theft | Use projected tokens with short `expirationSeconds`; rotate via kubelet | Operator |
 | Excessive RBAC | Chart's ClusterRole is `pods get/list/watch`; it adds read-only `nodes get/list/watch` only when `nodeAgent.ingressRedirectIfaces` enables the bounded topology cache, or `nodes get` alone for the Ambient UDP lifecycle without an explicit `FERRUM_K8S_NODE_UID` — verify on fork | Operator + Gateway |
 | Audit blind spots | `auditd` rules above; agent emits structured tracing events for every attach | Operator |
-| Iptables fallback running on a bad kernel | Default `FERRUM_NODE_AGENT_FALLBACK_MODE=fail`; set `iptables` only on custom images that intentionally support it | Operator |
+| Iptables fallback running on a bad kernel | Default `FERRUM_NODE_AGENT_FALLBACK_MODE=fail`; set `iptables` only on an image that carries the fallback tools (the published `:<tag>-ebpf-tools` variant via `nodeAgent.image.tag`, or an equivalent). The chart's default node-agent image is the distroless `-ebpf` variant, which does not | Operator |
 | AppArmor / SELinux misconfigured | Profile in this doc allows only the documented mounts and syscalls; load before enabling | Operator |
 | PSS misconfigured (restricted / baseline) | This doc explicitly states `privileged` is required; do not apply restricted/baseline to the namespace | Operator |
 | Pinned BPF maps left behind after crash | Cleanup path unpins on SIGTERM; stale pins are removed by `pin_map_at` on next start | Gateway |
