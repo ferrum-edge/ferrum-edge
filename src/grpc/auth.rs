@@ -538,6 +538,27 @@ impl StreamAuthEndReason {
         }
     }
 
+    /// Every end reason, for recognising a reason from the [`Status`] a peer
+    /// of the same build received.
+    pub const ALL: [Self; 5] = [
+        Self::Expired,
+        Self::VerificationKeyRemoved,
+        Self::ServerMaxLifetime,
+        Self::TrustStale,
+        Self::TransportClosed,
+    ];
+
+    /// The end reason whose [`Self::status`] has exactly this code and
+    /// message, if any. The messages are fixed server text, so a match is a
+    /// value-free classification; anything else is `None` and its message
+    /// stays withheld (issue #7723).
+    pub fn from_status(status: &Status) -> Option<Self> {
+        Self::ALL.into_iter().find(|reason| {
+            let expected = reason.status();
+            expected.code() == status.code() && expected.message() == status.message()
+        })
+    }
+
     pub fn status(self) -> Status {
         match self {
             Self::Expired => Status::unauthenticated("Stream authorization expired"),
