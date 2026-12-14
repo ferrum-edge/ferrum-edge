@@ -568,7 +568,7 @@ Ferrum exposes these mesh identity series on the Prometheus endpoint
 
 | Metric | What it tracks |
 |---|---|
-| `ferrum_mesh_cert_expiry_seconds{spiffe_id,source}` | Seconds until the observed X.509-SVID expires. `source="spire_agent"` identifies the production SPIRE mesh path, `source="rotation"` identifies Ferrum's rotation manager, and `source="workload_api"` identifies generic Workload API fetch-loop consumers. |
+| `ferrum_mesh_cert_expiry_seconds{spiffe_id,source}` | Seconds until the observed X.509-SVID expires. `source="spire_agent"` identifies the production SPIRE mesh path, `source="internal"` identifies Ferrum's internal CA, and `source="workload_api"` identifies generic Workload API fetch-loop consumers. File-based SVIDs are not recorded here; watch `ferrum_tls_cert_expiry_seconds{surface="gateway_svid"}` for them. |
 | `ferrum_mesh_cert_rotation_failures_total{spiffe_id,source}` | Counter of failed SVID fetches or rotation attempts. |
 | `ferrum_mesh_ca_health{ca_type}` | `1` healthy, `0` unhealthy. `ca_type="spire_agent"` flips to `0` on stream disconnect or fetch failure. |
 | `ferrum_mesh_trust_bundle_version{trust_domain,source}` | Monotonic version incremented when the observed trust bundle roots change. |
