@@ -1625,6 +1625,20 @@ fn virtual_service_deferred_fields(spec: &Value) -> Vec<&'static str> {
              is translated)",
         );
     }
+    // `http[].route[].destination.subset` is parsed but no HTTP route selects
+    // a subset: the destination is the whole Service (issue #7862). The
+    // translator warns from the same predicate.
+    if http_routes.is_some_and(|routes| {
+        routes
+            .iter()
+            .any(crate::config_sources::k8s::virtual_service_route_subset_is_deferred)
+    }) {
+        deferred.push(
+            "http[].route[].destination.subset (not projected; Ferrum does not select \
+             DestinationRule subsets from an HTTP route, so the route is served by every \
+             endpoint of the destination Service — use one Service per version)",
+        );
+    }
     // `http[].headers.{request,response}.{set,add,remove}` IS translated onto
     // the emitted `mesh_route_dispatch` rules and consumed by the auto-attached
     // request/response transformer instances (issue #4304), so it is not

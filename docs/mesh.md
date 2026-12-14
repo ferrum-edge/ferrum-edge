@@ -3901,6 +3901,8 @@ DestinationRule `subsets` are preserved as named subsets in the Ferrum upstream.
 
 A DestinationRule subset whose labels match no current target is applied with **no admission-time warning** (unlike a phantom `portLevelSettings` port, which warns at apply time). A proxy bound to such a subset fails LB selection at request time (typically 503). Unknown subset *names* referenced by routes are still rejected by reference validation.
 
+**VirtualService `http[]` routes do not select subsets** (issue #7862). `http[].route[].destination.subset` is not translated: each destination resolves to the whole Service, so a subset-weighted canary (`v1` 90 / `v2` 10) is split between two legs that both reach every endpoint of the Service, a header match to one subset reaches every version, and a subset that selects no pod, or a name the DestinationRule does not define, is still served. The translator logs a warning, and the VirtualService stays `FerrumAccepted=True` with `http[].route[].destination.subset` listed in `status.ferrum.translation.deferred_fields`. To split or isolate traffic by version, use one Service per version and route to those Services. On `tcp[]`/`tls[]` routes a subset is refused instead (see "VirtualService L4 routes").
+
 ### Port-level and subset policy
 
 Top-level and per-subset DestinationRule TLS settings (`trafficPolicy.tls`, `subsets[].trafficPolicy.tls`) are translated onto the matching Ferrum upstream's `backend_tls_*` fields and `resolved_subset_tls` map at slice-apply time. Backend handshake SNI and SAN allow-list verification are enforced on the backend TLS paths; both settings — plus the selected subset name — are included in backend pool keys so distinct TLS identities never share connections.
