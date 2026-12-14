@@ -2628,10 +2628,15 @@ async fn connect_and_subscribe_with_startup_ready_inner(
                 }
                 config.normalize_fields();
                 config.resolve_upstream_tls();
-                if let Err(errors) = config.validate_all_fields_with_ip_policy(
-                    proxy_state.env_config.tls_cert_expiry_warning_days,
-                    &proxy_state.env_config.backend_allow_ips,
-                ) {
+                // Refuse only on field errors that are the same on every node.
+                // Backend TLS files (readable here? expired yet?) and this
+                // node's `FERRUM_BACKEND_ALLOW_IPS` are checked warn-only by the
+                // swap path (`ProxyState::validate_full_config`), exactly as for
+                // a DELTA. Refusing the snapshot on them would let the DP apply
+                // a proxy by DELTA and then refuse every later FULL_SNAPSHOT
+                // that still carries it, freezing the whole DP until the stale
+                // bound fails every route (issue #7858).
+                if let Err(errors) = config.validate_all_fields_without_node_local_checks() {
                     for msg in &errors {
                         error!("CP config rejected — {}", sanitize_startup_cause(msg, &[]));
                     }

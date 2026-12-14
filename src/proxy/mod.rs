@@ -13931,6 +13931,13 @@ impl ProxyState {
     ///     freeze the entire control plane.
     ///   - `validate_hosts` (hostname syntax). Same rationale.
     ///
+    ///   The DP FULL_SNAPSHOT pre-filter refuses on
+    ///   `validate_all_fields_without_node_local_checks` (every field check
+    ///   except backend TLS file reads/expiry and the node's egress policy)
+    ///   and on `validate_hosts`; the node-local checks are warn-only here
+    ///   for snapshots too, so a DP never applies by DELTA what it would
+    ///   refuse in its next FULL_SNAPSHOT for a node-local reason (#7858).
+    ///
     /// - *Reject* — accumulate into the returned error vector and abort
     ///   the reload:
     ///   - `validate_resource_ids` — delimiter-bearing or otherwise malformed

@@ -7460,6 +7460,20 @@ pub fn validate_pem_key_file(field_name: &str, path: &str) -> Result<(), String>
     Ok(())
 }
 
+/// Which whole-config field checks run and which load warnings they emit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FieldCheckScope {
+    /// Database, CP and DP loads and the pre-swap guard: every check,
+    /// including node-local TLS material and egress policy, plus the #5454
+    /// `allowed_ws_origins` grandfathering warning.
+    Load,
+    /// Operator admission (Admin API restore): every check, without the
+    /// grandfathering warning, because admission refuses those values.
+    Admission,
+    /// Only checks whose result is the same on every node (issue #7858).
+    NodeIndependent,
+}
+
 fn tls_validation_cache_key(kind: crate::tls::source::MaterialKind, path: &str) -> String {
     format!("{}:{path}", kind.as_str())
 }
@@ -9165,11 +9179,14 @@ impl Proxy {
     /// This validates field values only — uniqueness checks (listen_path conflicts,
     /// name uniqueness, upstream_id existence) are done separately in the admin handlers.
     pub fn validate_fields(&self) -> Result<(), Vec<String>> {
-        let mut errors =
-            match self.validate_fields_inner(None, crate::tls::DEFAULT_CERT_EXPIRY_WARNING_DAYS) {
-                Ok(()) => Vec::new(),
-                Err(errors) => errors,
-            };
+        let mut errors = match self.validate_fields_inner(
+            None,
+            crate::tls::DEFAULT_CERT_EXPIRY_WARNING_DAYS,
+            true,
+        ) {
+            Ok(()) => Vec::new(),
+            Err(errors) => errors,
+        };
         errors.extend(self.allowed_ws_origins_admission_errors());
         if errors.is_empty() {
             Ok(())
@@ -9186,13 +9203,24 @@ impl Proxy {
         validated_tls_paths: &mut std::collections::HashSet<String>,
         cert_expiry_warning_days: u64,
     ) -> Result<(), Vec<String>> {
-        self.validate_fields_inner(Some(validated_tls_paths), cert_expiry_warning_days)
+        self.validate_fields_inner(Some(validated_tls_paths), cert_expiry_warning_days, true)
+    }
+
+    /// The same field checks as [`Self::validate_fields_with_cache`] except
+    /// that the per-proxy backend TLS sources (`backend_tls_client_cert_path`,
+    /// `backend_tls_client_key_path`, `backend_tls_server_ca_cert_path`) are
+    /// not opened, parsed or checked for validity dates. Those results depend
+    /// on this node's filesystem and clock, not on the configuration itself
+    /// (issue #7858). Path syntax and cert/key pairing are still checked.
+    pub fn validate_fields_without_node_local_material(&self) -> Result<(), Vec<String>> {
+        self.validate_fields_inner(None, crate::tls::DEFAULT_CERT_EXPIRY_WARNING_DAYS, false)
     }
 
     fn validate_fields_inner(
         &self,
         mut validated_tls_paths: Option<&mut std::collections::HashSet<String>>,
         cert_expiry_warning_days: u64,
+        read_tls_material: bool,
     ) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
         if let Err(error) = validate_resource_labels(&self.labels) {
@@ -9671,8 +9699,9 @@ impl Proxy {
         // that were already validated by a prior proxy are skipped to avoid
         // redundant file I/O when many proxies share the same cert files.
         // Also checks certificate expiration: expired certs are rejected,
-        // near-expiry certs emit a warning log.
-        if let Some(ref path) = self.backend_tls_client_cert_path {
+        // near-expiry certs emit a warning log. Skipped when
+        // `read_tls_material` is false (node-independent checks only).
+        if read_tls_material && let Some(ref path) = self.backend_tls_client_cert_path {
             let cache_key = tls_validation_cache_key(crate::tls::source::MaterialKind::Cert, path);
             let already_validated = validated_tls_paths
                 .as_ref()
@@ -9694,7 +9723,7 @@ impl Proxy {
                 }
             }
         }
-        if let Some(ref path) = self.backend_tls_client_key_path {
+        if read_tls_material && let Some(ref path) = self.backend_tls_client_key_path {
             let cache_key = tls_validation_cache_key(crate::tls::source::MaterialKind::Key, path);
             let already_validated = validated_tls_paths
                 .as_ref()
@@ -9709,7 +9738,7 @@ impl Proxy {
                 }
             }
         }
-        if let Some(ref path) = self.backend_tls_server_ca_cert_path {
+        if read_tls_material && let Some(ref path) = self.backend_tls_server_ca_cert_path {
             let cache_key =
                 tls_validation_cache_key(crate::tls::source::MaterialKind::CaBundle, path);
             let already_validated = validated_tls_paths
@@ -11949,7 +11978,7 @@ impl GatewayConfig {
         self.validate_all_fields_with_ip_policy_inner(
             cert_expiry_warning_days,
             backend_allow_ips,
-            true,
+            FieldCheckScope::Load,
         )
     }
 
@@ -11967,7 +11996,30 @@ impl GatewayConfig {
         self.validate_all_fields_with_ip_policy_inner(
             cert_expiry_warning_days,
             backend_allow_ips,
-            false,
+            FieldCheckScope::Admission,
+        )
+    }
+
+    /// The field checks of [`Self::validate_all_fields_with_ip_policy`] whose
+    /// result depends only on the configuration, not on the node running them.
+    ///
+    /// Left out: opening, parsing and date-checking the backend TLS sources
+    /// that proxies and upstreams name (a file can be missing on one node, and
+    /// a certificate expires with no config change), and screening literal
+    /// backend IPs against this node's `FERRUM_BACKEND_ALLOW_IPS`. Path syntax,
+    /// cert/key pairing and every other per-resource check still run. No load
+    /// warning is emitted.
+    ///
+    /// A data plane screens a CP FULL_SNAPSHOT with this before refusing it
+    /// (issue #7858). The node-local checks still run warn-only in the swap
+    /// path (`ProxyState::validate_full_config`), exactly as for a DELTA, so a
+    /// per-proxy TLS file problem fails that proxy's requests instead of
+    /// freezing the data plane on its last snapshot.
+    pub fn validate_all_fields_without_node_local_checks(&self) -> Result<(), Vec<String>> {
+        self.validate_all_fields_with_ip_policy_inner(
+            crate::tls::DEFAULT_CERT_EXPIRY_WARNING_DAYS,
+            &crate::config::BackendEgressPolicy::unrestricted(),
+            FieldCheckScope::NodeIndependent,
         )
     }
 
@@ -11975,8 +12027,9 @@ impl GatewayConfig {
         &self,
         cert_expiry_warning_days: u64,
         backend_allow_ips: &crate::config::BackendEgressPolicy,
-        warn_legacy_allowed_ws_origins: bool,
+        scope: FieldCheckScope,
     ) -> Result<(), Vec<String>> {
+        let node_local = scope != FieldCheckScope::NodeIndependent;
         let mut errors = Vec::new();
 
         // Distributed frontend keys must pass this node's module policy even
@@ -12030,9 +12083,12 @@ impl GatewayConfig {
         // each file is opened and parsed only once during batch validation.
         let mut validated_tls_paths = std::collections::HashSet::new();
         for proxy in &self.proxies {
-            if let Err(errs) =
+            let result = if node_local {
                 proxy.validate_fields_with_cache(&mut validated_tls_paths, cert_expiry_warning_days)
-            {
+            } else {
+                proxy.validate_fields_without_node_local_material()
+            };
+            if let Err(errs) = result {
                 for e in errs {
                     errors.push(format!("Proxy {:?}: {}", proxy.id, e));
                 }
@@ -12043,10 +12099,15 @@ impl GatewayConfig {
             // them in `file_loader` before this runs (issue #7218), and
             // restore validates through the admission variant, which skips
             // the warning because it refuses the same values.
-            if warn_legacy_allowed_ws_origins {
-                proxy.warn_legacy_allowed_ws_origins();
+            match scope {
+                FieldCheckScope::Load => {
+                    proxy.warn_legacy_allowed_ws_origins();
+                    proxy.warn_unreachable_regex_path_parameters();
+                }
+                FieldCheckScope::Admission => proxy.warn_unreachable_regex_path_parameters(),
+                // The swap path re-runs the `Load` scope and warns there.
+                FieldCheckScope::NodeIndependent => {}
             }
-            proxy.warn_unreachable_regex_path_parameters();
         }
         for consumer in &self.consumers {
             if let Err(errs) = consumer.validate_fields() {
@@ -12056,9 +12117,13 @@ impl GatewayConfig {
             }
         }
         for upstream in &self.upstreams {
-            if let Err(errs) = upstream
-                .validate_fields_with_cache(&mut validated_tls_paths, cert_expiry_warning_days)
-            {
+            let result = if node_local {
+                upstream
+                    .validate_fields_with_cache(&mut validated_tls_paths, cert_expiry_warning_days)
+            } else {
+                upstream.validate_fields()
+            };
+            if let Err(errs) = result {
                 for e in errs {
                     errors.push(format!("Upstream {:?}: {}", upstream.id, e));
                 }
@@ -12073,8 +12138,9 @@ impl GatewayConfig {
         }
 
         // SSRF: validate literal IP backend_host / upstream target host values.
-        // Skipped only when the policy can never deny anything (fully open).
-        if !backend_allow_ips.is_fully_open() {
+        // Skipped when the policy can never deny anything (fully open), and
+        // for node-independent checks: the policy is this node's.
+        if node_local && !backend_allow_ips.is_fully_open() {
             for proxy in &self.proxies {
                 if let Err(errs) = proxy.validate_backend_egress_ips(backend_allow_ips) {
                     for e in errs {

@@ -3854,3 +3854,144 @@ fn malformed_credentials_keep_schema_names_when_rendered() {
         }
     }
 }
+
+// ---- Issue #7858: node-independent field checks for the DP snapshot gate ----
+
+/// A self-signed CA certificate whose validity window ended yesterday.
+fn expired_ca_pem() -> String {
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Expired Backend CA");
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::days(30);
+    params.not_after = now - time::Duration::days(1);
+    params.self_signed(&key_pair).unwrap().pem()
+}
+
+/// A config whose only field problems are node-local: backend TLS sources
+/// that are missing on this node or carry an expired certificate.
+fn config_with_node_local_tls_problems(expired_ca: &std::path::Path) -> GatewayConfig {
+    let mut missing = make_proxy("missing-files", "/missing");
+    missing.backend_scheme = Some(BackendScheme::Https);
+    missing.backend_tls_server_ca_cert_path = Some("/nonexistent/7858/ca.pem".into());
+    missing.backend_tls_client_cert_path = Some("/nonexistent/7858/client.pem".into());
+    missing.backend_tls_client_key_path = Some("/nonexistent/7858/client.key".into());
+
+    let mut expired = make_proxy("expired-ca", "/expired");
+    expired.backend_scheme = Some(BackendScheme::Https);
+    expired.backend_tls_server_ca_cert_path = Some(expired_ca.to_str().unwrap().to_string());
+
+    let mut upstream = make_upstream("missing-upstream-ca");
+    upstream.backend_tls_server_ca_cert_path = Some("/nonexistent/7858/upstream-ca.pem".into());
+
+    GatewayConfig {
+        proxies: vec![make_proxy("healthy", "/healthy"), missing, expired],
+        upstreams: vec![upstream],
+        ..Default::default()
+    }
+}
+
+/// Issue #7858: a DP refused a whole FULL_SNAPSHOT because one proxy's backend
+/// TLS file was missing or expired on that node, although the same proxy
+/// applied by DELTA with a warning. The snapshot gate must use checks whose
+/// result does not depend on the node's filesystem or clock.
+#[test]
+fn node_independent_field_checks_ignore_unreadable_or_expired_backend_tls_sources() {
+    let ca_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(ca_file.path(), expired_ca_pem()).unwrap();
+    let config = config_with_node_local_tls_problems(ca_file.path());
+
+    // The full (load) check still sees every node-local problem, so the swap
+    // path keeps warning about them.
+    let errors = config
+        .validate_all_fields_with_ip_policy(30, &BackendEgressPolicy::unrestricted())
+        .expect_err("the load check reads the TLS sources on this node");
+    for needle in [
+        "Proxy \"missing-files\"",
+        "Proxy \"expired-ca\"",
+        "Upstream \"missing-upstream-ca\"",
+    ] {
+        assert!(
+            errors.iter().any(|e| e.contains(needle)),
+            "expected a node-local error for {needle}: {errors:?}"
+        );
+    }
+
+    assert_eq!(
+        config.validate_all_fields_without_node_local_checks(),
+        Ok(()),
+        "node-local TLS material must not fail the node-independent checks"
+    );
+    for proxy in &config.proxies {
+        assert_eq!(
+            proxy.validate_fields_without_node_local_material(),
+            Ok(()),
+            "proxy {} has only node-local problems",
+            proxy.id
+        );
+    }
+}
+
+/// This node's `FERRUM_BACKEND_ALLOW_IPS` is node-local too: the request path
+/// enforces it per connection, and the DELTA path only warns about it.
+#[test]
+fn node_independent_field_checks_ignore_this_nodes_egress_policy() {
+    let config = GatewayConfig {
+        proxies: vec![Proxy {
+            backend_host: "169.254.169.254".to_string(),
+            ..make_proxy("metadata", "/meta")
+        }],
+        ..Default::default()
+    };
+    let default_policy =
+        BackendEgressPolicy::from_env(BackendAllowIps::Both, "", "", true).expect("valid");
+    assert!(
+        config
+            .validate_all_fields_with_ip_policy(30, &default_policy)
+            .is_err()
+    );
+    assert_eq!(
+        config.validate_all_fields_without_node_local_checks(),
+        Ok(())
+    );
+}
+
+/// Field errors that are the same on every node still fail the
+/// node-independent checks, so the DP keeps refusing such a snapshot (for
+/// example a keyauth key below the length floor, issue #6577).
+#[test]
+fn node_independent_field_checks_still_refuse_structural_errors() {
+    let mut unpaired = make_proxy("unpaired", "/unpaired");
+    unpaired.backend_tls_client_cert_path = Some("/nonexistent/7858/client.pem".into());
+    let mut short_key = make_consumer("legacy", "legacy-user");
+    short_key.credentials.insert(
+        "keyauth".to_string(),
+        serde_json::json!([{"key": "short-key"}]),
+    );
+    let config = GatewayConfig {
+        proxies: vec![unpaired],
+        consumers: vec![short_key],
+        ..Default::default()
+    };
+
+    let errors = config
+        .validate_all_fields_without_node_local_checks()
+        .expect_err("structural field errors must still be reported");
+    assert!(
+        errors.iter().any(|e| e.contains("Proxy \"unpaired\"")
+            && e.contains("backend_tls_client_key_path is missing")),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("Consumer \"legacy\"")),
+        "{errors:?}"
+    );
+    // The pairing error is not reported twice and no file was read for it.
+    assert!(
+        !errors.iter().any(|e| e.contains("failed to")),
+        "no TLS source may be loaded: {errors:?}"
+    );
+}

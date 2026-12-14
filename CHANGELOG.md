@@ -28,6 +28,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **A data plane no longer refuses every FULL_SNAPSHOT because one proxy's
+  backend TLS file is unreadable or expired on that node (#7858).** The DP
+  applied such a proxy by DELTA with a warning but refused any snapshot that
+  carried it, so after the next routine stream rotation it froze on its last
+  config, a restarted DP never became ready, and once
+  `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` passed every route answered `503`.
+  The snapshot pre-filter now refuses only on field errors that are the same
+  on every node; backend TLS file reads, certificate validity dates and this
+  node's `FERRUM_BACKEND_ALLOW_IPS` screening are warn-only, as on the DELTA
+  path and in database mode, and only the affected proxy fails per request.
+
 - **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
 
 - **Diagnostic reference records keep sub-millisecond timestamps (#7619).**
