@@ -332,7 +332,9 @@ fn charge_event_fields_registry_matches_struct() {
         "CHARGE_EVENT_FIELDS",
         "ChargeEvent + its serialize_native (src/plugins/api_chargeback_sink.rs)",
     );
-    // `received_at` is an epoch-nanosecond integer, not an RFC3339 string.
+    // `received_at` is a fixed decimal Unix-seconds string with 9 fractional
+    // digits for ClickHouse `DateTime64(9, 'UTC')`, not a configurable
+    // `timestamp_format` field.
     assert!(CHARGE_EVENT_FIELDS.iter().all(|f| !f.is_timestamp));
 
     // Struct-derived drift guard, mirroring `http_fields_registry_matches_struct`.

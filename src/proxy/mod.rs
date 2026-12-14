@@ -11306,10 +11306,14 @@ impl ProxyState {
         }
 
         let alt_svc_header: Option<Arc<str>> = if env_config.enable_http3 {
-            Some(Arc::from(format!(
-                "h3=\":{}\"; ma=86400",
-                env_config.proxy_https_port
-            )))
+            // Advertise the port clients reach the QUIC listener on, which a
+            // Service or load balancer may map away from the bind port
+            // (issue #7611); `0` keeps the bind port.
+            let advertised_port = match env_config.http3_advertised_port {
+                0 => env_config.proxy_https_port,
+                port => port,
+            };
+            Some(Arc::from(format!("h3=\":{advertised_port}\"; ma=86400")))
         } else {
             None
         };
@@ -14150,6 +14154,13 @@ impl ProxyState {
             return true;
         }
 
+        // Regex routes resolve first-match-wins in configuration order, so a
+        // pure permutation changes routing while every keyed proxy body below
+        // compares equal (issue #7606).
+        if Self::regex_route_order_changed(old_config, new_config) {
+            return true;
+        }
+
         // Keyed by `(namespace, id)`: a bare-id index would let one tenant's
         // same-id proxy stand in for another's, masking a real projected
         // route-content change (or inventing one that never happened).
@@ -14170,6 +14181,34 @@ impl ProxyState {
                     .is_some_and(|old_proxy| !Self::proxy_content_eq(old_proxy, new_proxy))
             })
             || Self::projected_mesh_stream_relay_dispatch_content_changed(old_config, new_config)
+    }
+
+    /// Whether the configuration order of route-indexed regex proxies changed.
+    ///
+    /// The route table keeps regex routes in configuration order and the first
+    /// matching pattern wins (`docs/routing.md`). A file reload that only
+    /// reorders proxies, with fixed `updated_at` values, yields an empty
+    /// `ConfigDelta` and identical per-`(namespace, id)` proxy content, so
+    /// without this check the stale table (and its cached regex matches) kept
+    /// routing by the old order while a restart on the same file routed by the
+    /// new one (issue #7606). Prefix routes are ordered by length and exact /
+    /// host-only routes are keyed, so permuting only those is not a routing
+    /// change and does not force a rebuild.
+    fn regex_route_order_changed(old_config: &GatewayConfig, new_config: &GatewayConfig) -> bool {
+        fn regex_route_keys(config: &GatewayConfig) -> impl Iterator<Item = (&str, &str)> {
+            config
+                .proxies
+                .iter()
+                .filter(|proxy| {
+                    !proxy.dispatch_kind.is_stream()
+                        && proxy
+                            .listen_path
+                            .as_deref()
+                            .is_some_and(|path| path.starts_with('~'))
+                })
+                .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
+        }
+        !regex_route_keys(old_config).eq(regex_route_keys(new_config))
     }
 
     /// Timestamp-neutral upstream content changes that require rebuilding

@@ -3531,6 +3531,15 @@ pub struct EnvConfig {
     // HTTP/3 / QUIC
     /// Enable HTTP/3 listener (default: false)
     pub enable_http3: bool,
+    /// Port advertised in the process-global `Alt-Svc: h3=":<port>"` header
+    /// (`FERRUM_HTTP3_ADVERTISED_PORT`). `0` (default) advertises
+    /// [`Self::proxy_https_port`], the QUIC bind port. Set it when clients
+    /// reach the UDP listener through a different public port (a Kubernetes
+    /// Service or load balancer mapping 443 to 8443), or HTTP/3 discovery
+    /// steers them to a port they cannot reach (issue #7611). It changes only
+    /// the advertisement: the listener still binds `proxy_https_port`, and
+    /// nothing is advertised until that listener has started.
+    pub http3_advertised_port: u16,
     /// HTTP/3 idle timeout in seconds (default: 30)
     pub http3_idle_timeout: u64,
     /// HTTP/3 max concurrent streams (default: 1000)
@@ -4730,6 +4739,7 @@ impl Default for EnvConfig {
             dtls_max_plaintext_bytes: 16_384,
             dtls_record_overhead_bytes: 64,
             enable_http3: false,
+            http3_advertised_port: 0,
             http3_idle_timeout: 30,
             http3_max_streams: 1000,
             http3_stream_receive_window: crate::http3::config::H3_FRONTEND_STREAM_RECEIVE_WINDOW,
@@ -5401,6 +5411,7 @@ impl EnvConfig {
             dtls_max_plaintext_bytes: usize = "FERRUM_DTLS_MAX_PLAINTEXT_BYTES" => 16_384usize;
             dtls_record_overhead_bytes: usize = "FERRUM_DTLS_RECORD_OVERHEAD_BYTES" => 64usize;
             enable_http3: bool = "FERRUM_ENABLE_HTTP3" => false;
+            http3_advertised_port: u16 = "FERRUM_HTTP3_ADVERTISED_PORT" => 0u16;
             http3_idle_timeout: u64 = "FERRUM_HTTP3_IDLE_TIMEOUT" => 30u64;
             http3_max_streams: u32 = "FERRUM_HTTP3_MAX_STREAMS" => 1000u32;
             http3_stream_receive_window: u64 = "FERRUM_HTTP3_STREAM_RECEIVE_WINDOW" => crate::http3::config::H3_FRONTEND_STREAM_RECEIVE_WINDOW;
@@ -6290,6 +6301,7 @@ impl EnvConfig {
             diagnostic_ref_replica_tag,
             admin_tls_no_verify,
             enable_http3,
+            http3_advertised_port,
             http3_idle_timeout,
             http3_max_streams,
             http3_stream_receive_window,

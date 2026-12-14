@@ -2669,8 +2669,8 @@ curl -H "Authorization: Bearer $DIAGNOSTICS_TOKEN" \
   "schema_version": "ferrum.diagnostic_ref.v1",
   "ref": "fd1_3f9c2a7e5b1d4c8a9e0f6b2d7c4a1e5f",
   "namespace": "ferrum",
-  "created_at": "2026-09-27T10:15:02.114Z",
-  "expires_at": "2026-09-27T10:30:02.114Z",
+  "created_at": "2026-09-27T10:15:02.114273Z",
+  "expires_at": "2026-09-27T10:30:02.114273Z",
   "protocol": "http2",
   "status": 502,
   "gateway_error": "connection_failure",
@@ -2690,6 +2690,11 @@ curl -H "Authorization: Bearer $DIAGNOSTICS_TOKEN" \
   }
 }
 ```
+
+`created_at` and `expires_at` are RFC 3339 UTC instants at the precision the
+gateway recorded: 3, 6 or 9 fractional digits, whichever is exact, and none on
+a whole second. They are never rounded, so a client that bracketed its request
+with its own clock can bind the record to that window (#7619).
 
 `detail.attempts` lists every backend attempt in dispatch order (at most 8;
 `detail.attempts_omitted` counts the rest), each with its dispatch outcome, the

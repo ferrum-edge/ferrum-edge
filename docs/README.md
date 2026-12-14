@@ -242,6 +242,9 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
   ([patch](upstream-hyper-patches/009-h2-client-conn-task-box/hyper-h2-client-conn-task-box.patch))
 - 010 — [reset only the stream on HTTP/2 CONNECT with nonzero Content-Length](upstream-hyper-patches/010-h2-connect-content-length-stream-reset/README.md)
   ([patch](upstream-hyper-patches/010-h2-connect-content-length-stream-reset/hyper-h2-connect-content-length-stream-reset.patch))
+- 011 — [flush HTTP/1 bytes buffered by the write re-check before yielding](upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/README.md)
+  (upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143),
+  [patch](upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/hyper-h1-flush-buffered-write-before-yield.patch))
 
 ### h2
 

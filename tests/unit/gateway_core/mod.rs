@@ -93,6 +93,7 @@ mod gso_batch_buf_tests;
 #[cfg(feature = "bench-h1-profile")]
 mod h1_profile_tests;
 mod h1_send_release_tests;
+mod h1_write_recheck_flush_tests;
 mod h2_client_builder_tests;
 mod h3_cors_preflight_end_of_stream_tests;
 mod h3_cross_protocol_backend_header_tests;
@@ -207,6 +208,7 @@ mod proxy_body_tests;
 mod proxy_hop_limit_tests;
 mod proxy_protocol_tests;
 mod proxy_tests;
+mod regex_route_reorder_reload_tests;
 mod relay_flush_progress_tests;
 mod relay_shards_tests;
 mod replay_prune_allocation_tests;

@@ -43718,7 +43718,9 @@ components:
         Projection of the exported charge-event record. Supports omit, rename,
         order, static_fields, and derived_fields. The summary_type,
         timestamp_format, metadata, and transforms keys are forbidden, even
-        with null or default values. received_at remains an epoch-nanosecond integer.
+        with null or default values. received_at is always serialized as a
+        decimal Unix-seconds string with 9 fractional digits (for ClickHouse
+        DateTime64(9, 'UTC') compatibility on ClickHouse 26.8+).
         Derived kinds are status_class (from billable status_code), summary_kind
         (always charge_event), and outcome (error for status_code >= 500 or a
         nonzero grpc_status, otherwise ok). backend_host is unavailable.
@@ -46183,10 +46185,16 @@ components:
         created_at:
           type: string
           format: date-time
+          description: |
+            When the reference was minted, as an RFC 3339 UTC instant at the
+            recorded precision (3, 6 or 9 fractional digits, whichever is
+            exact; none on a whole second). Never rounded or truncated.
         expires_at:
           type: string
           format: date-time
-          description: When the reference stops resolving (earlier if evicted).
+          description: |
+            When the reference stops resolving (earlier if evicted), at the
+            same precision as `created_at`.
         protocol:
           type: string
           enum: [http1, http2, http3]

@@ -130,6 +130,7 @@ spec:
           env:
             {{- include "ferrum-gateway.modeEnv" . | nindent 12 }}
             {{- include "ferrum-gateway.portEnv" . | nindent 12 }}
+            {{- include "ferrum-gateway.http3AdvertisedPortEnv" . | nindent 12 }}
             {{- include "ferrum-gateway.shutdownEnv" . | nindent 12 }}
             {{- include "ferrum-gateway.tlsEnv" . | nindent 12 }}
             {{- include "ferrum-gateway.metricsEnv" . | nindent 12 }}

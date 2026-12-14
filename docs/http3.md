@@ -48,6 +48,15 @@ listener has actually started. `FERRUM_ENABLE_HTTP3=true` without frontend TLS
 material, or with `FERRUM_PROXY_HTTPS_PORT=0`, starts no listener and so
 advertises nothing.
 
+When clients reach the QUIC listener through a different public port, for
+example a Kubernetes Service or load balancer that maps UDP 443 to container
+port 8443, set `FERRUM_HTTP3_ADVERTISED_PORT` to that public port so the
+`Alt-Svc` header names it instead of the bind port. `0` (default) advertises
+`FERRUM_PROXY_HTTPS_PORT`. The `ferrum-gateway` Helm chart sets it to
+`service.httpsPort` whenever its Service publishes the QUIC port; override it
+through `env` when a load balancer in front of the Service exposes yet another
+port. Gateway API listener ports keep advertising their own port.
+
 Under `FERRUM_FRONTEND_TLS_LIVE_RELOAD_ENABLED=true`, an mTLS H3 listener owns
 its own client-trust generation (`proxy_h3`). Because the QUIC endpoint applies a
 reload out of band, it adopts one whole accepted candidate — `ServerConfig`,

@@ -33,14 +33,15 @@ use ferrum_edge::diagnostic_ref::{
     DiagnosticRefLookupAudit, DiagnosticRefLookupResult, DiagnosticRefMode, DiagnosticRefStore,
     DiagnosticRefStoreConfig, DiagnosticRejection, DiagnosticRejectionSource, DiagnosticReplicaId,
     DiagnosticSlot, DiagnosticTlsDetail, MAX_RECORDED_ATTEMPTS, MAX_TRACKED_LOOKUP_SUBJECTS,
-    REPLICA_ID_HEX_LEN, authorize_lookup, backend_origin, duration_bucket, insert_owner_hint,
-    is_well_formed_ref, reference_replica, stamp_response_headers, strip_response_header,
-    tls_detail, tls_detail_from_rustls,
+    REPLICA_ID_HEX_LEN, authorize_lookup, backend_origin, diagnostic_timestamp, duration_bucket,
+    insert_owner_hint, is_well_formed_ref, reference_replica, stamp_response_headers,
+    strip_response_header, tls_detail, tls_detail_from_rustls,
 };
 use ferrum_edge::grpc::auth::AllowedNamespaces;
 use ferrum_edge::plugins::TransactionSummary;
 use ferrum_edge::proxy::headers::is_backend_response_strip_header;
 use ferrum_edge::retry::{ErrorClass, HTTP_OBSERVABILITY_ERROR_CLASSES};
+use ferrum_edge::time_compat::{SecondsFormat, UtcTimestamp, chrono_try_seconds, parse_rfc3339};
 
 const NAMESPACE: &str = "ferrum";
 const UNKNOWN_REF: &str = "fd1_00000000000000000000000000000000";
@@ -385,6 +386,63 @@ fn overflow_evicts_the_oldest_and_never_exceeds_capacity() {
         store.lookup_at(now, newest).is_some(),
         "the newest reference always survives its own insertion"
     );
+}
+
+#[test]
+fn record_timestamps_keep_sub_millisecond_precision() {
+    // Issue #7619: a client brackets its request with microsecond wall-clock
+    // captures and binds the record only when `created_at` falls inside that
+    // window. Truncating to milliseconds moves `created_at` up to 999 µs
+    // before the real instant, so a fast 404/502 lands before the client's
+    // own start time. Every serialized instant must round-trip exactly.
+    let store = store_with(10_000, Duration::from_secs(900), 10_000);
+    let now = Instant::now();
+    for _ in 0..64 {
+        let before = UtcTimestamp::now();
+        let reference = mint(&store, 502, "connection_failure");
+        let after = UtcTimestamp::now();
+        let view = store.lookup_at(now, &reference).expect("fresh reference");
+        let created = parse_rfc3339(&view.created_at).expect("RFC 3339 created_at");
+        let expires = parse_rfc3339(&view.expires_at).expect("RFC 3339 expires_at");
+        assert!(
+            before <= created && created <= after,
+            "created_at {} must lie inside the capture window [{}, {}]",
+            view.created_at,
+            before.to_rfc3339_opts(SecondsFormat::Nanos, true),
+            after.to_rfc3339_opts(SecondsFormat::Nanos, true),
+        );
+        assert_eq!(
+            expires,
+            created
+                .checked_add(chrono_try_seconds(900).expect("900 s"))
+                .expect("representable expiry"),
+            "expires_at is exactly created_at + TTL"
+        );
+    }
+}
+
+#[test]
+fn record_timestamp_serialization_is_precision_preserving() {
+    let at = |nanos: u32| UtcTimestamp::from_unix_timestamp_nanos(1_797_170_754, nanos).unwrap();
+    assert_eq!(
+        diagnostic_timestamp(at(653_020_000)),
+        "2026-12-13T14:05:54.653020Z"
+    );
+    assert_eq!(
+        diagnostic_timestamp(at(653_000_000)),
+        "2026-12-13T14:05:54.653Z"
+    );
+    assert_eq!(
+        diagnostic_timestamp(at(653_020_001)),
+        "2026-12-13T14:05:54.653020001Z"
+    );
+    assert_eq!(diagnostic_timestamp(at(0)), "2026-12-13T14:05:54Z");
+    for nanos in [0, 653_000_000, 653_020_000, 653_020_001] {
+        assert_eq!(
+            parse_rfc3339(&diagnostic_timestamp(at(nanos))).unwrap(),
+            at(nanos)
+        );
+    }
 }
 
 #[test]

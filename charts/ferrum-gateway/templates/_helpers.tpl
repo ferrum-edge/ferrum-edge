@@ -169,6 +169,50 @@ app.kubernetes.io/managed-by: {{ $ctx.Release.Service }}
 {{- if $enabled -}}true{{- end -}}
 {{- end -}}
 
+{{/* "true" when the proxy Service publishes the HTTPS port on UDP for QUIC.
+     Single source of truth for templates/service.yaml (the https-quic port) and
+     the Alt-Svc advertisement env (ferrum-gateway.http3AdvertisedPortEnv). */}}
+{{- define "ferrum-gateway.http3ServicePublished" -}}
+{{- $ports := .Values.ports | default dict -}}
+{{- $frontendTls := (.Values.tls | default dict).frontend | default dict -}}
+{{- $frontendTlsSet := include "ferrum-gateway.serverTlsConfigured" (dict "root" . "surface" $frontendTls "certSource" "FERRUM_FRONTEND_TLS_CERT_SOURCE" "keySource" "FERRUM_FRONTEND_TLS_KEY_SOURCE") -}}
+{{- $httpsListenerActive := or $frontendTlsSet (eq .Values.mode "dp") -}}
+{{- $hasHttps := and (hasKey $ports "proxyHttps") (ne ($ports.proxyHttps | toString) "0") $httpsListenerActive -}}
+{{- if and .Values.service.enabled (ne .Values.mode "cp") $hasHttps (eq (include "ferrum-gateway.http3Enabled" .) "true") -}}true{{- end -}}
+{{- end -}}
+
+{{/* FERRUM_HTTP3_ADVERTISED_PORT (issue #7611). The proxy advertises HTTP/3 as
+     Alt-Svc: h3=":<port>"; without this it names the container bind port
+     (ports.proxyHttps, 8443), which the Service does not expose (it publishes
+     UDP service.httpsPort, 443). When the chart publishes the QUIC Service port
+     it advertises that Service port. An operator-supplied
+     FERRUM_HTTP3_ADVERTISED_PORT in env/extraEnv (a load balancer or NodePort
+     exposing yet another port) wins, so the chart renders nothing then. That
+     includes an external-secret resolver suffix (_VAULT/_AWS/_AZURE/_GCP/_FILE)
+     or a secretFileMounts entry: those resolve into the base var before config
+     load, and a second, chart-rendered source would abort startup. */}}
+{{- define "ferrum-gateway.http3AdvertisedPortEnv" -}}
+{{- $base := "FERRUM_HTTP3_ADVERTISED_PORT" -}}
+{{- $names := list $base -}}
+{{- range $sfx := list "_VAULT" "_AWS" "_AZURE" "_GCP" "_FILE" -}}
+{{- $names = append $names (printf "%s%s" $base $sfx) -}}
+{{- end -}}
+{{- $userSet := false -}}
+{{- range $name, $_ := .Values.env | default dict -}}
+{{- if has $name $names -}}{{- $userSet = true -}}{{- end -}}
+{{- end -}}
+{{- range $entry := .Values.extraEnv | default list -}}
+{{- if has (toString $entry.name) $names -}}{{- $userSet = true -}}{{- end -}}
+{{- end -}}
+{{- range $mount := .Values.secretFileMounts | default list -}}
+{{- if eq (toString $mount.name) $base -}}{{- $userSet = true -}}{{- end -}}
+{{- end -}}
+{{- if and (eq (include "ferrum-gateway.http3ServicePublished" .) "true") (not $userSet) }}
+- name: FERRUM_HTTP3_ADVERTISED_PORT
+  value: {{ .Values.service.httpsPort | default 443 | quote }}
+{{- end }}
+{{- end -}}
+
 {{/* "true" when a TLS *_SOURCE variable is supplied through env/extraEnv or
      through one of Ferrum's external-secret resolver suffixes. A matching
      secretFileMounts base emits <name>_FILE and resolves into the same source
