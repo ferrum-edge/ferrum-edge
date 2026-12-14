@@ -474,14 +474,15 @@ source for the same key, and it outranks the same key in `ferrum.conf`:
 | What you want | What happens with the preset | Do this instead |
 |---|---|---|
 | `FERRUM_MODE_FILE` / `FERRUM_LOG_LEVEL_FILE` (or `_VAULT` / `_AWS` / `_AZURE` / `_GCP`) | `Multiple secret sources configured for FERRUM_<KEY>` | Also pass `-e FERRUM_<KEY>=` (empty), which the resolver treats as unset |
-| `FERRUM_MODE` or `FERRUM_LOG_LEVEL` in a mounted `ferrum.conf` | Ignored: the environment outranks the settings file | Pass `-e FERRUM_MODE=<mode>` (or `run --mode <mode>`) and `-e FERRUM_LOG_LEVEL=<level>` |
-| [File-mode inference](cli.md#mode-inference) from a spec path alone | Never happens: the container stays in `database` mode | Pass `-e FERRUM_MODE=file` or `run --mode file` |
+| `FERRUM_MODE` or `FERRUM_LOG_LEVEL` in a mounted `ferrum.conf` | Ignored: the environment outranks the settings file | Pass `-e FERRUM_MODE=<mode>` (or `run --mode <mode>`, or an empty `-e FERRUM_MODE=` so the file's mode applies) and `-e FERRUM_LOG_LEVEL=<level>` |
+| [File-mode inference](cli.md#mode-inference) from a spec path alone | Never happens: the container stays in `database` mode | Pass `-e FERRUM_MODE=file`, `run --mode file`, or an empty `-e FERRUM_MODE=` |
 
-An empty `-e FERRUM_MODE=` only clears the conflict with a suffixed source. It
-does not let `ferrum.conf` or inference supply the mode: the variable is still
-set, so startup reports `FERRUM_MODE is not set`. The same applies to
-`ferrum-edge validate` inside the image, for example the
-[deployment check](hardening.md#verifying-a-deployment).
+An empty `-e FERRUM_MODE=` configures no mode: it clears the conflict with a
+suffixed source and lets the mode in `ferrum.conf` or
+[file-mode inference](cli.md#mode-inference) apply. A whitespace-only value
+also configures no mode but is still refused next to a suffixed source as two
+sources. The same applies to `ferrum-edge validate` inside the image, for
+example the [deployment check](hardening.md#verifying-a-deployment).
 
 ### Setting Variables in Docker
 
