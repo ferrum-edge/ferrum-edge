@@ -32,6 +32,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   egress screen and gateway CRLs; the shared outbound client is unchanged. When the file is
   absent the previous trust store is used. Poll failures now log the transport
   cause chain without the request URL.
+- **`api_chargeback_sink` charge rows land in ClickHouse 26.8 and later
+  (#7643).** `received_at` was serialized as a bare epoch-nanosecond JSON
+  integer. ClickHouse 26.8 changed `input_format_read_datetime_number_as_raw_value`
+  to `0`, so that integer is read as Unix seconds, overflows `DateTime64(9)`, and
+  every INSERT failed with `Code: 407` (HTTP 500, rows retried from the spool
+  forever). `received_at` is now a JSON string of decimal Unix seconds with nine
+  fractional digits (`"1797217874.424645200"`), which ClickHouse 24.8 through
+  26.8+ all parse to the same nanosecond instant. **Wire change:** consumers that
+  read the JSONEachRow body or spool artifacts directly, or that insert into a
+  non-`DateTime64` `received_at` column, see a string instead of an integer.
+  Spool files written by an older build still carry the integer; drain them on
+  26.8+ with `insert_query_params: {input_format_read_datetime_number_as_raw_value: "1"}`
+  (see the plugin's JSONEachRow wire contract). Service Integration CI now also
+  runs the ClickHouse round trip against 26.8.
 
 - **Rebuild the route table when a reload only reorders regex routes.**
   Regex listen paths match first-wins in configuration order, but a file-mode

@@ -71,9 +71,9 @@ impl RecordFamily {
     ///
     /// The conversion operates on RFC3339 timestamp *strings*. A family with no
     /// such field has nothing to convert: the chargeback billing row carries no
-    /// timestamp at all, and a charge event's `received_at` is an epoch-
-    /// nanosecond integer whose representation is fixed by the ClickHouse
-    /// column it inserts into. Accepting the key there would either do nothing
+    /// timestamp at all, and a charge event's `received_at` is a decimal Unix
+    /// seconds string whose representation is fixed by the ClickHouse
+    /// `DateTime64(9)` column it inserts into. Accepting the key there would either do nothing
     /// or silently change a column's type, so it is rejected instead.
     pub const fn supports_timestamp_format(self) -> bool {
         matches!(self, Self::TransactionSummary | Self::DebugDiagnostic)
@@ -591,8 +591,9 @@ pub const CHARGEBACK_REPORT_FIELDS: &[FieldMeta] = &[
 /// Native keys of an `api_chargeback_sink` exported charge event, in
 /// declaration order on `ChargeEvent`.
 ///
-/// `received_at` is an epoch-nanosecond integer, not an RFC3339 string, and its
-/// representation is fixed by the ClickHouse column it inserts into — so it is
+/// `received_at` is a decimal Unix seconds string (`"1797217874.424645200"`),
+/// not an RFC3339 string, and its representation is fixed by the ClickHouse
+/// column it inserts into — so it is
 /// not a `timestamp_format` field and the key itself is rejected for this
 /// family.
 pub const CHARGE_EVENT_FIELDS: &[FieldMeta] = &[

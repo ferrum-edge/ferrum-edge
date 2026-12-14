@@ -27,7 +27,12 @@ use super::common::containers::{
 use super::common::host_ports::{allocate_host_port, retry_on_host_port_collision};
 
 const CLICKHOUSE_IMAGE: &str = "clickhouse/clickhouse-server";
+/// Oldest supported line, and the line `received_at` was first proven on.
 const CLICKHOUSE_TAG: &str = "24.8";
+/// First LTS where an unquoted number bound for a `DateTime64` column is read
+/// as Unix seconds (`input_format_read_datetime_number_as_raw_value` = 0), which
+/// broke the bare epoch-nanosecond `received_at` (issue #7643).
+const CLICKHOUSE_CURRENT_LTS_TAG: &str = "26.8";
 const CLICKHOUSE_HTTP_PORT: u16 = 8123;
 const CHARGES_DDL: &str = include_str!("../../schemas/clickhouse/charges.sql");
 const PRICING_VERSION: &str = "it-clickhouse-wire-4441";
@@ -66,7 +71,7 @@ async fn wait_clickhouse_ready(client: &reqwest::Client, url: &str) -> Result<()
     .into())
 }
 
-async fn start_clickhouse() -> Result<ClickHouseFixture, BoxError> {
+async fn start_clickhouse(tag: &'static str) -> Result<ClickHouseFixture, BoxError> {
     let (container, port) = retry_on_host_port_collision(|| async {
         let host_port = allocate_host_port()?;
         // The image pull + container start is the one phase that can block on
@@ -74,7 +79,7 @@ async fn start_clickhouse() -> Result<ClickHouseFixture, BoxError> {
         // bounds it (issue #4600) and retries transient pull failures;
         // host-port collisions surface to the outer retry.
         let container = start_within_deadline("ClickHouse", || {
-            GenericImage::new(CLICKHOUSE_IMAGE, CLICKHOUSE_TAG)
+            GenericImage::new(CLICKHOUSE_IMAGE, tag)
                 .with_exposed_port(CLICKHOUSE_HTTP_PORT.tcp())
                 .with_mapped_port(host_port, CLICKHOUSE_HTTP_PORT.tcp())
                 .with_env_var("CLICKHOUSE_SKIP_USER_SETUP", "1")
@@ -362,7 +367,9 @@ fn sink_config(clickhouse_url: &str, spool_dir: &str) -> Value {
 fn extreme_event() -> ChargeEvent {
     ChargeEvent {
         event_id: "evt-extreme-max".to_string(),
-        received_at: 1_774_000_000_000_000_000,
+        // Nonzero sub-second digits prove nanosecond precision survives the
+        // decimal-seconds wire form on every ClickHouse line under test.
+        received_at: 1_774_000_000_000_000_007,
         node_id: "node-a".to_string(),
         namespace: "ferrum".to_string(),
         consumer_id: "it-extreme".to_string(),
@@ -470,14 +477,26 @@ async fn select_row(fixture: &ClickHouseFixture, where_clause: &str) -> Result<V
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(api_chargeback_sink_active_sink)]
 async fn clickhouse_ddl_jsoneachrow_round_trip() {
-    let fixture = match start_clickhouse().await {
+    clickhouse_round_trip("clickhouse_ddl_jsoneachrow_round_trip", CLICKHOUSE_TAG).await;
+}
+
+/// Issue #7643: the same contract against the current LTS line, where the
+/// pre-fix bare-integer `received_at` failed every INSERT with `Code: 407`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(api_chargeback_sink_active_sink)]
+async fn clickhouse_current_lts_ddl_jsoneachrow_round_trip() {
+    clickhouse_round_trip(
+        "clickhouse_current_lts_ddl_jsoneachrow_round_trip",
+        CLICKHOUSE_CURRENT_LTS_TAG,
+    )
+    .await;
+}
+
+async fn clickhouse_round_trip(test: &str, tag: &'static str) {
+    let fixture = match start_clickhouse(tag).await {
         Ok(fixture) => fixture,
         Err(error) => {
-            fail_in_ci_else_skip(
-                "clickhouse_ddl_jsoneachrow_round_trip",
-                "ClickHouse 24.8",
-                &error,
-            );
+            fail_in_ci_else_skip(test, &format!("ClickHouse {tag}"), &error);
             return;
         }
     };
@@ -626,7 +645,7 @@ async fn clickhouse_ddl_jsoneachrow_round_trip() {
     assert_eq!(extreme_row["currency"], json!("EUR"));
     assert_eq!(
         json_i64(&extreme_row["received_at"]),
-        Some(1_774_000_000_000_000_000i64)
+        Some(1_774_000_000_000_000_007i64)
     );
     assert_eq!(extreme_row["snapshot_id"], json!("snap-extreme"));
 

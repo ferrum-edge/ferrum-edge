@@ -495,7 +495,7 @@ unprojected row is the 25-column `ferrum.charges_raw` contract:
 | JSON key | JSON kind | ClickHouse type |
 |---|---|---|
 | `event_id` | string | `String` |
-| `received_at` | integer (Unix epoch nanoseconds) | `DateTime64(9, 'UTC')` |
+| `received_at` | string (decimal Unix seconds, nine fractional digits, e.g. `"1797217874.424645200"`) | `DateTime64(9, 'UTC')` |
 | `node_id` | string | `LowCardinality(String)` |
 | `namespace` | string | `LowCardinality(String)` |
 | `consumer_id` | string | `String` |
@@ -520,11 +520,30 @@ unprojected row is the 25-column `ferrum.charges_raw` contract:
 | `trace_id` | string, omitted when unset | `String` |
 | `snapshot_id` | string, omitted when unset | `String` |
 
+`received_at` is a JSON **string** of decimal Unix seconds rather than a bare
+integer because ClickHouse 26.8 changed the default of
+`input_format_read_datetime_number_as_raw_value` from `1` to `0`: from 26.8 an
+unquoted number bound for a `DateTime64` column is read as Unix *seconds*, so an
+epoch-nanosecond integer overflows and the INSERT fails with
+`Code: 407 ... Numeric value is out of range for DateTime64`. Every supported
+ClickHouse line (24.8 through 26.8 and later) parses the decimal-seconds string
+to the same nanosecond instant regardless of that setting or the column's
+timezone. An all-digit string is not used: 26.8+ infers its unit from the digit
+count while earlier lines read raw ticks. Releases before #7643 sent the bare
+integer, so **spool artifacts written by an older build** still carry it and are
+replayed verbatim; to drain them into ClickHouse 26.8+, temporarily add
+`input_format_read_datetime_number_as_raw_value: "1"` to
+`clickhouse.insert_query_params` (the setting is unknown before 26.8, where the
+server answers `404 UNKNOWN_SETTING` and the sink dead-letters the batch, so do
+not set it against older servers). Query parameters are not part of the spool
+ownership identity, so adding and later removing it keeps the existing spool.
+
 A static integration test parses `schemas/clickhouse/charges.sql` at
 compile time and asserts that exact key set, plus JSON-kind vs declared-type
 compatibility, against the serializer output for a fully populated native
 event and for the identity (order-only) projection. Hosted CI also boots
-`clickhouse/clickhouse-server:24.8` in the Service Integration job and
+`clickhouse/clickhouse-server:24.8` and the current LTS
+`clickhouse/clickhouse-server:26.8` in the Service Integration job and
 round-trips HTTP, gRPC, stream (nullable statuses), Unicode, max-integer, and
 durable-artifact replay inserts. Adding, renaming, or retyping a native field
 without updating the DDL (or the other way around) fails required checks.
@@ -547,8 +566,9 @@ come from the native JSON keys above. Derived kinds are `status_class` (from
 billable `status_code`), `summary_kind` (always `charge_event`), and `outcome`
 (`error` for `status_code >= 500` or a nonzero `grpc_status`, otherwise `ok`).
 `backend_host` is rejected. The keys `summary_type`, `timestamp_format`, and
-`metadata` are forbidden even with null/default values; `received_at` remains
-an epoch-nanosecond integer.
+`metadata` are forbidden even with null/default values; `received_at` keeps
+its fixed decimal-seconds string form (renaming it is allowed, reformatting it
+is not).
 
 `schema` and `schema_ref` are mutually exclusive by key presence, including
 null values. `schema_ref` must be a nonempty registered name; the constructor
