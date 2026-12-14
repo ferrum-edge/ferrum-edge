@@ -111,6 +111,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Releases already spooling at the mount root should keep that path or migrate
   while stopped, as documented in the chart README.
 
+- **Breaking: Gateway API HTTPS listeners under `spec.tls.frontend` client certificate
+  validation are refused instead of served without it.** Ferrum does not
+  implement Gateway-level frontend client certificate validation. A Gateway
+  that set `spec.tls.frontend` (`default` or a `perPort` entry for the
+  listener's port) with a `validation` block was reported accepted and
+  programmed, and its `HTTPS` / `GRPCS` listeners served every client without
+  requesting a certificate. Those listeners, and the parent's ListenerSet
+  `HTTPS` listeners, are now refused: no certificate or route is materialized,
+  the listener reports `Accepted=False` / `Programmed=False` naming
+  `spec.tls.frontend`, and the translator logs a warning. Plaintext,
+  Passthrough and `protocol: TLS` listeners are outside the field's scope and
+  unaffected.
+  Upgrade note: after the control plane is upgraded, every `HTTPS` / `GRPCS`
+  listener of a Gateway whose `spec.tls.frontend.default.validation`, or the
+  `perPort[].tls.validation` entry for its port, is set stops serving at the
+  next reconcile, and routes attached only to those listeners report
+  `Accepted=False`. To serve such a listener again, remove the `validation`
+  block: it then serves without a client certificate check, which is what it
+  did before this release. Ferrum does not check client certificates per
+  Gateway; `docs/frontend_tls.md` describes the gateway-wide options.
+
 - **Rebuild the route table when a reload only reorders regex routes.**
   Regex listen paths match first-wins in configuration order, but a file-mode
   reload that only permuted proxies with fixed `updated_at` values produced an
