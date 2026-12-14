@@ -17,7 +17,7 @@ Every object below is closed: unknown keys are rejected with path-qualified diag
 | `capture.request` | Boolean | `true` | At least one of `capture.request`, `capture.response`, or `capture.streaming_response` must be enabled |
 | `capture.response` | Boolean | `true` | |
 | `capture.streaming_response` | Boolean or `"sampled"` | `false` | |
-| `capture.headers` | Boolean | `false` | Export the backend **response** headers in the record's `headers` field, with values of sensitive header names replaced by key. Takes effect only together with `privacy.include_raw_headers: true`; on its own it exports nothing. Request headers are never exported, and `hash_only` records carry no headers |
+| `capture.headers` | Boolean | `false` | Export the final client-visible **response** headers of a buffered (non-streamed) response in the record's `headers` field — normally the backend's headers, or the gateway's own on a synthetic response — with values of sensitive header names replaced by key. Takes effect only together with `privacy.include_raw_headers: true`; on its own it exports nothing. Request headers are never exported; streamed responses and `hash_only` records carry no headers |
 | `capture.tool_calls` | Boolean | `true` | |
 | `capture.stream_hash` | String | `capped` | `capped` or `full` |
 | `capture.mcp_tool_calls` | Boolean | `true` | |
