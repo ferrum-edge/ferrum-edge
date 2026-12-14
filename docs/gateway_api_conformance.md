@@ -563,11 +563,17 @@ without a restart. These bounds are deliberate and tested:
   that was withdrawn) retires that identity before the pass publishes. A
   replacement that binds in the same pass is admitted at once, so new
   connections are served under the new class as soon as that reconcile opens
-  its accept gate, not on the next retry tick. A request on a connection the
-  old listener accepted is answered `421 Misdirected Request` for as long as
-  that connection drains (gRPC `UNAVAILABLE`; HTTP/1 also closes the
-  connection), so the client retries on a new connection, which reaches the
-  replacement (issue #5921).
+  its accept gate, not on the next retry tick. Retiring the old listener also
+  shuts its connections down gracefully, as process shutdown does. A request
+  already in flight finishes under the class it was admitted with (HTTP/1
+  answers it with `Connection: close`). An idle HTTP/1 keep-alive connection is
+  closed with no response. HTTP/2 and HTTP/3 connections receive `GOAWAY`. A
+  request that still reaches an old connection after the retirement, racing
+  that close, is answered `421 Misdirected Request` (gRPC `UNAVAILABLE`; HTTP/1
+  also closes the connection) and is never routed under the old class. A
+  client that retries on a new connection reaches the replacement. A client
+  that does not retry a request whose idle keep-alive connection was closed
+  sees one failed request per such connection (issues #5921, #7804).
 - **A listener that stops serving is rebound.** A started listener whose accept
   loop later ends — cleanly, with an error, or by panic — is reaped on the next
   reconcile, surfaced as a bind failure, and rebound; finished drains are reaped
