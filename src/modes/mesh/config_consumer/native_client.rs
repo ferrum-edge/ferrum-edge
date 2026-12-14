@@ -85,6 +85,20 @@ enum NativeStreamEvent {
 /// unbounded retry loop.
 const STATUS_REPORT_RETRIES: u8 = 3;
 
+/// Whether a failed `MeshSubscribe` RPC's status is the control plane refusing
+/// this data plane's credential (issue #7760): `UNAUTHENTICATED` (a token it
+/// could not verify, such as one signed with the wrong
+/// `FERRUM_CP_DP_GRPC_JWT_SECRET`, or an expired one) or `PERMISSION_DENIED`
+/// (a verified token not admitted for the subscription, such as its namespace
+/// binding). Such an attempt is `auth_rejected`, never `transport_failure`:
+/// the control plane is alive and answering.
+pub fn subscribe_status_is_credential_refusal(code: tonic::Code) -> bool {
+    matches!(
+        code,
+        tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
+    )
+}
+
 /// Whether a failed `ReportMeshSliceStatus` RPC may be retried.
 ///
 /// The ONE predicate for both the initial failure and every later retry
@@ -362,12 +376,7 @@ pub async fn start_native_mesh_client_with_shutdown(
                 let auth_refusal = e
                     .downcast_ref::<tonic::Status>()
                     .map(tonic::Status::code)
-                    .filter(|code| {
-                        matches!(
-                            code,
-                            tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
-                        )
-                    });
+                    .filter(|code| subscribe_status_is_credential_refusal(*code));
                 if let Some(code) = auth_refusal {
                     error!(
                         cp_url = %crate::startup::sanitize_startup_cause(
