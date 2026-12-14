@@ -60,6 +60,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matching 404/502 record. The `ferrum.diagnostic_ref.v1` schema already types
   both fields as `date-time`, so the shape is unchanged.
 
+- **Security: a Kubernetes `AuthorizationPolicy` `action: CUSTOM` now reaches
+  the data plane together with its external authorization provider.** The
+  control plane's Kubernetes overlay composition dropped the root-namespace
+  `meshConfig.extensionProviders` entries the translator had bound, so the
+  published mesh carried the CUSTOM policy without its provider, and every
+  data plane it selected refused that slice and kept its previous one. The
+  overlay now layers the bound providers keyed by provider name (a Kubernetes
+  provider replaces a same-named provider from another source) and withdraws
+  them with the policy.
+
 - **Resource string limits are reported and documented in UTF-8 bytes
   (#7666).** Names, paths, hosts, usernames, tags and similar fields are
   enforced in UTF-8 bytes, but the error said "characters" and
