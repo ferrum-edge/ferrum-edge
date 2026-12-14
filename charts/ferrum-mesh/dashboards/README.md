@@ -34,6 +34,14 @@ runs the process-global `prometheus_metrics` exporter. Mesh mode does not
 inject it by default: set `observability.metrics.meshExporter.enabled=true`
 (`FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=true`), or those panels stay empty.
 
+In Ambient the destination data plane also records one sample per inbound
+HBONE CONNECT tunnel (`request_protocol="hbone"`, status `200` for an accepted
+tunnel, duration = tunnel lifetime). The mesh-overview request-rate,
+error-ratio, latency and mTLS-coverage queries and the policy-deny ratio
+denominator exclude those tunnel samples with `request_protocol!="hbone"`;
+the policy-deny `response_code="403"` panels keep them, because an Ambient
+denial is recorded on the destination's CONNECT.
+
 Names are emitted in `src/plugins/prometheus_metrics.rs`,
 `src/plugins/mesh/prometheus_helpers.rs`, and
 `src/modes/mesh/node_waypoint_observability.rs`; alert rules built on the
