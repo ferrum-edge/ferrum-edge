@@ -3156,11 +3156,15 @@ A background poller hits each `RemoteCluster.federation_endpoint` over HTTPS at
 `FERRUM_MESH_FEDERATION_POLL_INTERVAL_SECONDS` (default 300; `0` disables) and
 overlays the fetched bundle onto `TrustBundleSet.federated` for cross-cluster
 mTLS verification. The overlay needs a `TrustBundleSet` to land on: a slice that
-declares a `federation_endpoint` but no `mesh.trust_bundles` (with at least the
-local trust domain's bundle) still runs the pollers, but the polled bundles never
+declares a `federation_endpoint` but no `mesh.trust_bundles` still runs the
+pollers, but the polled bundles never
 join the effective trust set, so `/mesh/remote-clusters` reports
 `trust_source: none` and remote peers are refused. The mesh runtime logs a
-warning when an applied slice has that shape. The polled bundle is validated through the same invariants
+warning when an applied slice has that shape. To use polled federation, set
+`trust_bundles.local` to the local trust domain's bundle and list a federated
+bootstrap bundle for each remote trust domain (slice validation requires one per
+`RemoteCluster.trust_domain`; the poller then replaces it, subject to
+`FERRUM_MESH_FEDERATION_FAIL_OPEN` below). The polled bundle is validated through the same invariants
 the slice validator applies before swapping the `ArcSwap`-held snapshot, so a
 malformed remote response is rejected and the last-good bundle stays in
 service. Per-target failures use jittered exponential backoff (1s → 30s cap,

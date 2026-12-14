@@ -1226,6 +1226,24 @@ pub fn polled_federation_lacks_trust_bundle_set(
     trust_bundles.is_none() && !dynamic_federation_trust_domains(multi_cluster, true).is_empty()
 }
 
+/// Edge trigger for the unusable-federation warning (issue #7767): fires when
+/// an applied slice starts having running federation pollers and no
+/// `trust_bundles`, not on every apply while that holds, and again after the
+/// shape clears and returns.
+#[derive(Debug, Default)]
+pub struct UnusedFederationWarning {
+    active: bool,
+}
+
+impl UnusedFederationWarning {
+    /// Record the current state; `true` means the warning should be logged now.
+    pub fn observe(&mut self, unused_federation: bool) -> bool {
+        let fire = unused_federation && !self.active;
+        self.active = unused_federation;
+        fire
+    }
+}
+
 /// Merge the live federation snapshot into the static [`TrustBundleSet`] the
 /// control plane handed us. Used by the slice-apply path so the dispatched
 /// [`crate::config::types::GatewayConfig`] sees the currently active

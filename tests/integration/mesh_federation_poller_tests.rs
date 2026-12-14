@@ -678,3 +678,22 @@ fn polled_federation_without_a_trust_bundle_set_is_detected() {
     ));
     assert!(!polled_federation_lacks_trust_bundle_set(None, None));
 }
+
+/// Issue #7767: the runtime warning is edge-triggered. It fires when an applied
+/// slice enters the unusable shape, stays quiet while the shape holds across
+/// re-applies, and fires again only after the shape clears and returns.
+#[test]
+fn unused_federation_warning_fires_once_per_transition() {
+    use ferrum_edge::modes::mesh::federation::UnusedFederationWarning;
+
+    let mut warning = UnusedFederationWarning::default();
+    assert!(!warning.observe(false), "a usable slice never warns");
+    assert!(warning.observe(true), "entering the unusable shape warns");
+    assert!(
+        !warning.observe(true),
+        "re-applying the same shape stays quiet"
+    );
+    assert!(!warning.observe(true));
+    assert!(!warning.observe(false), "recovering does not warn");
+    assert!(warning.observe(true), "re-entering the shape warns again");
+}
