@@ -99,6 +99,20 @@ pub use router_cache::RouterCache;
 /// The leading underscore signals that this module is not part of the public API.
 #[doc(hidden)]
 pub mod _test_support {
+    /// `(contention error is recognised, a plain datastore error is not)` for
+    /// the namespace config admission lease (issue #7684): `GET /backup` keeps
+    /// `503` for the first and may fall back to the cached config for the second.
+    pub fn namespace_config_admission_lease_busy_classification_for_test() -> (bool, bool) {
+        (
+            crate::admin::crud::is_namespace_config_admission_lease_busy(
+                &crate::admin::crud::namespace_config_admission_lease_busy_error("ferrum"),
+            ),
+            crate::admin::crud::is_namespace_config_admission_lease_busy(&anyhow::anyhow!(
+                "pool timed out while waiting for an open connection"
+            )),
+        )
+    }
+
     /// `ferrum-edge reload`'s `/proc` scan over a fake procfs tree
     /// (issue #7577).
     #[cfg(feature = "test-support")]

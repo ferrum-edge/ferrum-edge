@@ -677,24 +677,44 @@ fn operator_safe_metadata_keys() -> &'static [String] {
                 "FERRUM_LOG_SAFE_METADATA_KEYS entry is credential-shaped and is ignored; its values stay redacted"
             );
         }
+        for payload in &parsed.payload {
+            tracing::warn!(
+                entry = %payload,
+                "FERRUM_LOG_SAFE_METADATA_KEYS entry names a payload field and is ignored; request and response bodies are never logged"
+            );
+        }
         parsed.accepted
     })
 }
 
+/// Parse the operator metadata allowlist and redaction extras now, so the
+/// warnings for ignored `FERRUM_LOG_SAFE_METADATA_KEYS` entries appear at
+/// startup (and in `validate`) instead of on the first request that logs a
+/// custom metadata key (issue #7693). Call once, after logging is initialized
+/// and the environment is final; later reads reuse the cached lists.
+pub fn init_operator_metadata_lists() {
+    let _ = operator_safe_metadata_keys();
+    let _ = extra_redacted_keys();
+}
+
 /// `FERRUM_LOG_SAFE_METADATA_KEYS` split into usable entries and entries the
-/// deny layer refuses (credential-shaped names cannot be allowlisted).
+/// deny layer refuses.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ParsedSafeMetadataKeys {
     /// Lowercased exact names, or prefixes ending in `*`.
     pub accepted: Vec<String>,
-    /// Entries ignored because the deny layer matches them.
+    /// Entries ignored because they are credential-shaped (the deny layer
+    /// matches them).
     pub rejected: Vec<String>,
+    /// Entries ignored because they name a payload field (`request_body`,
+    /// `response_body`), which is never emitted.
+    pub payload: Vec<String>,
 }
 
 /// Parse an already-resolved `FERRUM_LOG_SAFE_METADATA_KEYS` value
 /// (comma-separated). An entry ending in `*` allows that prefix; any other
-/// entry is an exact, case-insensitive name. Entries the deny layer matches
-/// are returned in `rejected`.
+/// entry is an exact, case-insensitive name. Credential-shaped entries the
+/// deny layer matches are returned in `rejected`, payload names in `payload`.
 pub fn parse_safe_metadata_keys(resolved: Option<String>) -> ParsedSafeMetadataKeys {
     let mut parsed = ParsedSafeMetadataKeys::default();
     let Some(raw) = resolved else {
@@ -706,7 +726,9 @@ pub fn parse_safe_metadata_keys(resolved: Option<String>) -> ParsedSafeMetadataK
         if name.is_empty() {
             continue;
         }
-        if is_sensitive_metadata_key(name) || is_payload_metadata_key(name) {
+        if is_payload_metadata_key(name) {
+            parsed.payload.push(entry);
+        } else if is_sensitive_metadata_key(name) {
             parsed.rejected.push(entry);
         } else {
             parsed.accepted.push(entry);
@@ -2616,7 +2638,8 @@ mod tests {
         let parsed = parse_safe_metadata_keys(Some(
             "request_body, response_body, request*, response*, *".into(),
         ));
-        assert_eq!(parsed.rejected, vec!["request_body", "response_body"]);
+        assert_eq!(parsed.payload, vec!["request_body", "response_body"]);
+        assert!(parsed.rejected.is_empty());
         for key in ["request_body", "response_body", "REQUEST_BODY"] {
             assert!(
                 metadata_value_is_redacted_with(key, &parsed.accepted, &none),

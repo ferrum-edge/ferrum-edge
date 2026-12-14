@@ -2433,8 +2433,14 @@ impl SchemaDraft {
     }
 }
 
-/// Maximum nesting depth of a configured JSON Schema document.
-const MAX_SCHEMA_DEPTH: usize = 32;
+/// Maximum nesting depth of a configured JSON Schema document. The generic
+/// plugin-config depth check admits schema subtrees up to this budget so this
+/// plugin's own audit is the one that bounds them (issue #7670).
+pub const MAX_SCHEMA_DEPTH: usize = 32;
+
+/// Config keys that carry a JSON Schema document audited against
+/// [`MAX_SCHEMA_DEPTH`].
+pub const JSON_SCHEMA_CONFIG_KEYS: &[&str] = &["json_schema", "response_json_schema"];
 
 /// Maximum number of JSON nodes inspected while auditing a configured schema.
 const MAX_SCHEMA_NODES: usize = 20_000;

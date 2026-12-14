@@ -1880,14 +1880,17 @@ impl AcmeSourceReference {
             None => match fallback_kind {
                 MaterialKind::Cert => AcmeMaterialPart::Cert,
                 MaterialKind::Key => AcmeMaterialPart::Key,
+                // Fixed rules over the material-kind vocabulary: reported as
+                // an incompatible reference so the rule renders unquoted in
+                // startup diagnostics (issue #7720).
                 MaterialKind::Unknown => {
-                    return Err(AcmeError::InvalidId(
+                    return Err(AcmeError::IncompatibleReference(
                         "ACME certificate source must include #cert or #key for unknown material kind"
                             .to_string(),
                     ));
                 }
                 other => {
-                    return Err(AcmeError::InvalidId(format!(
+                    return Err(AcmeError::IncompatibleReference(format!(
                         "ACME certificate source does not support {} material",
                         other.as_str()
                     )));
@@ -2078,6 +2081,111 @@ pub fn order_produced_certificate(
     order.status == AcmeOrderStatus::Valid
         && order.certificate_id.as_deref() == Some(certificate.id.as_str())
         && certificate.order_url.as_deref() == Some(order_url)
+}
+
+/// Whether an Admin finalize of `order` re-issues the existing certificate
+/// record `existing`, and so may replace it without the caller's
+/// `allow_overwrite` (issue #7689).
+///
+/// That holds when the order names `existing` as its own `certificate_id`
+/// (and the finalize request does not redirect it to another id), and asks the
+/// same ACME directory for the same domain set. That is exactly the order
+/// `POST /admin/tls/acme/renew/{cert_id}` creates, so the documented forced
+/// renewal publishes its certificate. A finalize that would put the
+/// certificate over an unrelated record still needs `allow_overwrite`.
+pub fn order_reissues_certificate(
+    order: &AcmeOrderRecord,
+    requested_certificate_id: Option<&str>,
+    existing: &AcmeCertificateRecord,
+) -> bool {
+    order.certificate_id.as_deref() == Some(existing.id.as_str())
+        && requested_certificate_id.is_none_or(|id| id == existing.id)
+        && order_matches_certificate_identity(order, existing)
+        // The record the order was created to replace, not one written after
+        // it: a stale order (say, retried after a newer renewal published)
+        // must never put an older certificate over a newer one.
+        && existing.updated_at <= order.created_at
+}
+
+/// The check the finalize handler runs under the certificate store's lock
+/// before an implicit re-issue write (no `allow_overwrite`): the id is free,
+/// or it still holds the record this order re-issues at exactly the revision
+/// read before CA I/O. A record rewritten meanwhile (another renewal, an
+/// operator) or one this same CA order already published is left alone.
+pub fn acme_finalize_reissue_write_allowed(
+    order: &AcmeOrderRecord,
+    requested_certificate_id: Option<&str>,
+    preflight_revision: Option<u64>,
+    existing: Option<&AcmeCertificateRecord>,
+) -> bool {
+    existing.is_none_or(|existing| Some(existing.revision) == preflight_revision)
+        && matches!(
+            acme_finalize_certificate_write(order, requested_certificate_id, false, existing),
+            AcmeFinalizeCertificateWrite::Create | AcmeFinalizeCertificateWrite::Reissue
+        )
+}
+
+/// Same ACME directory and same domain set (ASCII case and order ignored).
+fn order_matches_certificate_identity(
+    order: &AcmeOrderRecord,
+    certificate: &AcmeCertificateRecord,
+) -> bool {
+    fn domain_set(domains: &[String]) -> std::collections::BTreeSet<String> {
+        domains
+            .iter()
+            .map(|domain| domain.trim().to_ascii_lowercase())
+            .collect()
+    }
+    order.directory_url == certificate.directory_url
+        && domain_set(&order.domains) == domain_set(&certificate.domains)
+}
+
+/// How an Admin finalize of `order` may write its certificate over what is
+/// stored under the target id (issue #7689). Decided before any CA I/O, and
+/// again under the certificate store's lock for the final write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcmeFinalizeCertificateWrite {
+    /// Nothing is stored under the target id.
+    Create,
+    /// The caller sent `allow_overwrite`.
+    Overwrite,
+    /// The stored record is the one this order re-issues
+    /// ([`order_reissues_certificate`]): replace it.
+    Reissue,
+    /// This same CA order already published the stored record (a renewal or a
+    /// concurrent finalize completed it): leave it and answer as that success.
+    PublishedByThisOrder,
+    /// Any other stored record: `409` without `allow_overwrite`.
+    Conflict,
+}
+
+/// Classify a finalize write. `requested_certificate_id` is the finalize
+/// request's normalized `certificate_id` override, if any.
+pub fn acme_finalize_certificate_write(
+    order: &AcmeOrderRecord,
+    requested_certificate_id: Option<&str>,
+    allow_overwrite: bool,
+    existing: Option<&AcmeCertificateRecord>,
+) -> AcmeFinalizeCertificateWrite {
+    let Some(existing) = existing else {
+        return AcmeFinalizeCertificateWrite::Create;
+    };
+    if allow_overwrite {
+        return AcmeFinalizeCertificateWrite::Overwrite;
+    }
+    let published_by_this_order = order
+        .order_url
+        .as_deref()
+        .filter(|url| !url.trim().is_empty())
+        .is_some_and(|url| existing.order_url.as_deref() == Some(url))
+        && order_matches_certificate_identity(order, existing);
+    if published_by_this_order {
+        AcmeFinalizeCertificateWrite::PublishedByThisOrder
+    } else if order_reissues_certificate(order, requested_certificate_id, existing) {
+        AcmeFinalizeCertificateWrite::Reissue
+    } else {
+        AcmeFinalizeCertificateWrite::Conflict
+    }
 }
 
 /// The stored `(order, certificate)` pair when a finalize of `order_id` into
