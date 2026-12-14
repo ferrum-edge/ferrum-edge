@@ -188,39 +188,91 @@ const DB_HEALTH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(
 /// `SELECT 1` on a healthy path is sub-second.
 const DB_HEALTH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Return the cached DB connectivity signal, refreshing it when the entry is
-/// missing or older than `cache_ttl`. Fresh-cache hits are lock-free; on an
-/// empty or expired entry at most one caller invokes `probe_factory`
-/// (single-flight) while concurrent callers wait for and then share that
-/// result. Keeping the probe lazy avoids constructing an async-trait boxed
-/// future on either fresh-cache path. Probe failures and timeouts cache
-/// `false`, preserving the previous per-request error semantics.
+/// Return the cached DB connectivity signal without letting a slow database
+/// hold the readiness answer hostage (issue #7698).
+///
+/// * Fresh entry: returned lock-free, no probe.
+/// * Expired entry (stale-while-revalidate): the stale value is returned at
+///   once. If no refresh is in flight, this caller becomes the refresh owner
+///   and starts one detached, bounded probe; concurrent callers keep getting
+///   the stale value until the refresh stores its result.
+/// * No entry yet (cold start): the caller waits for one detached probe. The
+///   refresh runs in its own task, so a caller that is dropped mid-probe (a
+///   probe client hitting its own deadline) cannot cancel it: the result is
+///   still stored for the next caller.
+///
+/// Refreshes are single-flight across all three paths (`refresh_lock` is held
+/// by the refresh task until its result is stored), and `probe_factory` is
+/// invoked only by the refresh owner, so neither fresh- nor stale-cache hits
+/// construct a boxed async-trait probe future. Probe failures and timeouts
+/// cache `false`, preserving the previous per-request error semantics.
 pub async fn cached_db_health_connected<P, F, E>(
-    cache: &ArcSwap<Option<CachedDbHealthResult>>,
-    refresh_lock: &tokio::sync::Mutex<()>,
+    cache: &Arc<ArcSwap<Option<CachedDbHealthResult>>>,
+    refresh_lock: &Arc<tokio::sync::Mutex<()>>,
     cache_ttl: std::time::Duration,
     probe_timeout: std::time::Duration,
     probe_factory: P,
 ) -> bool
 where
     P: FnOnce() -> F,
+    F: std::future::Future<Output = Result<(), E>> + Send + 'static,
+    E: Send + 'static,
+{
+    if let Some(entry) = &**cache.load() {
+        if entry.checked_at.elapsed() < cache_ttl {
+            return entry.connected;
+        }
+        // Stale: answer with the last known value and refresh in the
+        // background. `try_lock_owned` fails only while another refresh is
+        // in flight, which will store a newer value shortly.
+        let stale = entry.connected;
+        if let Ok(guard) = Arc::clone(refresh_lock).try_lock_owned() {
+            // A refresh may have completed between the load above and taking
+            // the lock; do not start a second probe for the same window.
+            if let Some(entry) = &**cache.load()
+                && entry.checked_at.elapsed() < cache_ttl
+            {
+                return entry.connected;
+            }
+            drop(tokio::spawn(refresh_db_health_cache(
+                Arc::clone(cache),
+                guard,
+                probe_timeout,
+                probe_factory(),
+            )));
+        }
+        return stale;
+    }
+
+    // Cold cache: there is no previous answer to serve, so wait for one
+    // probe. Concurrent cold callers queue on the lock and share its result.
+    let guard = Arc::clone(refresh_lock).lock_owned().await;
+    if let Some(entry) = &**cache.load() {
+        // Another caller's refresh stored a result while we waited.
+        return entry.connected;
+    }
+    let refresh = tokio::spawn(refresh_db_health_cache(
+        Arc::clone(cache),
+        guard,
+        probe_timeout,
+        probe_factory(),
+    ));
+    // A join error means the probe task panicked; report not-connected.
+    refresh.await.unwrap_or(false)
+}
+
+/// Run one bounded database probe and store its result. Holds the
+/// single-flight `guard` until the result is stored, then releases it.
+async fn refresh_db_health_cache<F, E>(
+    cache: Arc<ArcSwap<Option<CachedDbHealthResult>>>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    probe_timeout: std::time::Duration,
+    probe: F,
+) -> bool
+where
     F: std::future::Future<Output = Result<(), E>>,
 {
-    if let Some(entry) = &**cache.load()
-        && entry.checked_at.elapsed() < cache_ttl
-    {
-        return entry.connected;
-    }
-    let _guard = refresh_lock.lock().await;
-    // Re-check after acquiring: a concurrent caller may have completed the
-    // refresh while we waited, in which case its result is shared without a
-    // second probe.
-    if let Some(entry) = &**cache.load()
-        && entry.checked_at.elapsed() < cache_ttl
-    {
-        return entry.connected;
-    }
-    let connected = match tokio::time::timeout(probe_timeout, probe_factory()).await {
+    let connected = match tokio::time::timeout(probe_timeout, probe).await {
         Ok(Ok(())) => true,
         Ok(Err(_error)) => {
             warn_persistence_failure_redacted("admin_health_database_query");
@@ -235,6 +287,7 @@ where
         connected,
         checked_at: Instant::now(),
     })));
+    drop(guard);
     connected
 }
 
@@ -4336,14 +4389,19 @@ async fn handle_admin_request_inner(
 
         // Check database connectivity if available (cached for 15s; refreshes
         // are single-flight so concurrent unauthenticated requests on an empty
-        // or expired cache cannot stampede the database pool)
+        // or expired cache cannot stampede the database pool). An expired
+        // entry is served stale while one detached probe refreshes it, so a
+        // hung database never stalls a readiness probe (issue #7698).
         if let Some(db) = &state.db {
             let db_connected = cached_db_health_connected(
                 &state.cached_db_health,
                 &state.db_health_refresh,
                 DB_HEALTH_CACHE_TTL,
                 DB_HEALTH_PROBE_TIMEOUT,
-                || db.health_check(),
+                || {
+                    let db = Arc::clone(db);
+                    async move { db.health_check().await }
+                },
             )
             .await;
 
