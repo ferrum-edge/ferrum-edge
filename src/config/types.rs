@@ -3618,16 +3618,20 @@ pub struct Consumer {
 ///
 /// Deserialized through [`PluginConfigWire`], which records whether `config`
 /// was present so an omitted `config` can take the documented default (see
-/// [`PluginConfig::config`]).
+/// [`PluginConfig::config`]). The field-level deserialization attributes below
+/// mirror the wire struct's (serde ignores them under `from`); keep the two in
+/// step.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(from = "PluginConfigWire")]
+#[serde(deny_unknown_fields, from = "PluginConfigWire")]
 pub struct PluginConfig {
     /// Operator metadata, independent of routing, credentials and API-spec ownership.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    #[serde(default)]
     pub id: String,
     pub plugin_name: String,
     /// Namespace this resource belongs to. Defaults to "ferrum".
+    #[serde(default = "default_namespace")]
     pub namespace: String,
     /// Plugin-specific configuration.
     ///
@@ -3639,14 +3643,16 @@ pub struct PluginConfig {
     /// rows and bodies that carry `null` load and admit as before.
     pub config: serde_json::Value,
     pub scope: PluginScope,
+    #[serde(default)]
     pub proxy_id: Option<String>,
+    #[serde(default = "default_true")]
     pub enabled: bool,
     /// Optional execution priority override. When set, replaces the plugin's
     /// built-in priority constant. Lower values execute first. Useful when
     /// multiple instances of the same plugin type are attached to a proxy
     /// (e.g., two `http_logging` instances for different log destinations)
     /// and you need to control their relative execution order.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority_override: Option<u16>,
     /// Optional declarative execution trigger for this one instance.
     ///
@@ -3660,14 +3666,20 @@ pub struct PluginConfig {
     /// See [`crate::config::plugin_trigger`] and
     /// `docs/plugin_execution_order.md` for the phase model and the
     /// fail-closed composition rules.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::util::json_object::deserialize_optional_object"
+    )]
     pub trigger: Option<PluginTrigger>,
     /// ID of the `ApiSpec` that created this plugin config via the spec-import admin API.
     /// `None` for hand-crafted plugin configs. Used to scope cascading DELETE when a
     /// spec is removed. NOT loaded by the gateway runtime — admin-only metadata.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_spec_id: Option<String>,
+    #[serde(default = "UtcTimestamp::now")]
     pub created_at: UtcTimestamp,
+    #[serde(default = "UtcTimestamp::now")]
     pub updated_at: UtcTimestamp,
 }
 
