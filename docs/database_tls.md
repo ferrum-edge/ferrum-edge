@@ -588,7 +588,13 @@ What the helper guarantees:
 - **No fixed credentials.** Passwords are generated per run and reach the
   containers as Compose file secrets (`*_PASSWORD_FILE`) and MySQL option files.
   They never appear on a command line, in the healthcheck configuration, or in
-  setup output, and setup failures do not dump container logs.
+  setup output, and setup failures do not dump container logs. When Compose
+  itself cannot start the fixtures (a host port already allocated, a bind
+  source the Docker host cannot see, an unreachable daemon), setup prints only
+  the matching Compose error lines, which carry no credentials; "readiness
+  failed" is reserved for containers that started but never passed their
+  `SELECT 1` healthcheck. A missing `docker compose` plugin is reported before
+  anything is generated.
 - **Private files.** The directory is mode `0700`; keys, passwords, option files
   and `connections.env` are `0600`. These are plain bind-mounted files, not
   encrypted secret storage, so anyone with Docker or root access on the host can
