@@ -118,6 +118,11 @@ An invalid run still prints its report, with `"valid": false`, the
 `run_payload_test.sh` keeps that report, marks the row `INVALID`, and never
 declares a winner from an invalid run.
 
+The table's arithmetic (winner, overhead and latency units) runs in
+`payload_report.py` under Python 3, so `bc` is not required. `TIE` means equal
+RPS; any difference names a winner. A malformed value stops the run with an
+error instead of printing a zero.
+
 ## Port conflicts and cleanup
 
 `run_payload_test.sh` requires `lsof` and refuses to start if any of its fixed
