@@ -9407,6 +9407,7 @@ fn authoritative_sidecar_l4_source<'a>(
         source,
         local_spiffe,
         &mesh_slice.labels,
+        mesh_slice.labels_ambiguous,
         local_cluster,
     );
     let first = *workloads.first()?;
@@ -11542,6 +11543,7 @@ fn materialize_sidecar_inbound_proxies(
         local_workload_src,
         local_spiffe,
         sidecar_labels,
+        mesh_slice.labels_ambiguous,
         local_cluster,
     ) {
         // Route inbound traffic for the service(s) this workload backs — its own
@@ -24259,6 +24261,7 @@ fn selectable_inbound_peer_auth_ports(
         local_workload_src,
         local_spiffe,
         &slice.labels,
+        slice.labels_ambiguous,
         local_cluster,
     );
 

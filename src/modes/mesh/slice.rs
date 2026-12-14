@@ -2602,11 +2602,16 @@ impl MeshSlice {
                 .multi_cluster
                 .as_ref()
                 .and_then(|mc| mc.local_cluster.as_deref());
-            let local_workloads: Vec<Workload> =
-                resolve_local_workloads(&workloads, spiffe, &effective_labels, local_cluster)
-                    .into_iter()
-                    .cloned()
-                    .collect();
+            let local_workloads: Vec<Workload> = resolve_local_workloads(
+                &workloads,
+                spiffe,
+                &effective_labels,
+                labels_ambiguous,
+                local_cluster,
+            )
+            .into_iter()
+            .cloned()
+            .collect();
             let local_keys: BTreeSet<(&str, &str)> = local_workloads
                 .iter()
                 .map(|w| (w.service_name.as_str(), w.attached_service_namespace()))
@@ -8959,17 +8964,37 @@ pub(crate) fn local_workload_label_gaps(
 /// — and returns empty rather than materialize inbound routes to the wrong
 /// loopback app. Replicas of one service share its `service_name` and collapse
 /// to a single distinct entry.
+///
+/// `labels_ambiguous` marks `sidecar_labels` as the INFERRED intersection of
+/// several same-SPIFFE workloads' divergent label sets (`MeshSlice::labels_ambiguous`,
+/// for example a canary that differs only in a `version` label, or the old and
+/// new ReplicaSet of a rolling update). The intersection is no real workload's
+/// label set, so the exact match above would reject every candidate and leave
+/// the local Service with no inbound route (issue #7861). Under ambiguity a
+/// same-identity workload is a candidate when it carries every inferred label
+/// (`workload_is_local_candidate`), and the result is kept only when it cannot
+/// be wrong for whichever candidate this pod is: the candidates back one
+/// Service (the guard below) and declare the same container ports (so every
+/// Service port resolves to the same local app port). Otherwise nothing is
+/// returned, as before.
 pub(crate) fn resolve_local_workloads<'a>(
     workloads: &'a [Workload],
     local_spiffe: &str,
     sidecar_labels: &BTreeMap<String, String>,
+    labels_ambiguous: bool,
     local_cluster: Option<&str>,
 ) -> Vec<&'a Workload> {
     let matched: Vec<&Workload> = workloads
         .iter()
-        .filter(|w| workload_is_local(w, local_spiffe, sidecar_labels, local_cluster))
+        .filter(|w| {
+            if labels_ambiguous {
+                workload_is_local_candidate(w, local_spiffe, sidecar_labels, local_cluster)
+            } else {
+                workload_is_local(w, local_spiffe, sidecar_labels, local_cluster)
+            }
+        })
         .collect();
-    if matched.is_empty() {
+    if matched.is_empty() && !labels_ambiguous {
         let gaps =
             local_workload_label_gaps(workloads, local_spiffe, sidecar_labels, local_cluster);
         if !gaps.is_empty() {
@@ -8999,7 +9024,48 @@ pub(crate) fn resolve_local_workloads<'a>(
         );
         return Vec::new();
     }
+    if labels_ambiguous && !candidates_share_container_ports(&matched) {
+        warn!(
+            local_spiffe = %sanitize_startup_cause(format!("{:?}", local_spiffe.to_string()), &[]),
+            candidates = matched.len(),
+            "Ambiguous local workload: workloads sharing this service-account SPIFFE have \
+             divergent labels and declare different container ports, so the local app port \
+             cannot be chosen; skipping inbound materialization. Set \
+             FERRUM_MESH_WORKLOAD_LABELS to the pod's complete label set."
+        );
+        return Vec::new();
+    }
     matched
+}
+
+/// The ambiguous-label counterpart of [`workload_is_local`] (issue #7861).
+/// `inferred_labels` is the intersection of the same-identity candidates'
+/// label sets, so every real candidate carries all of it: a workload qualifies
+/// when it has this sidecar's identity and every inferred label. The identity
+/// half is the same as [`workload_is_local`]'s, so remote and foreign-cluster
+/// records never qualify.
+fn workload_is_local_candidate(
+    workload: &Workload,
+    local_spiffe: &str,
+    inferred_labels: &BTreeMap<String, String>,
+    local_cluster: Option<&str>,
+) -> bool {
+    workload_has_local_identity(workload, local_spiffe, local_cluster)
+        && inferred_labels
+            .iter()
+            .all(|(key, value)| workload.selector.labels.get(key) == Some(value))
+}
+
+/// True when every candidate declares the same container ports, so a Service
+/// port resolves to the same local app port whichever candidate this pod is.
+fn candidates_share_container_ports(matched: &[&Workload]) -> bool {
+    let mut port_sets = matched
+        .iter()
+        .map(|workload| workload.ports.iter().collect::<HashSet<_>>());
+    let Some(first) = port_sets.next() else {
+        return true;
+    };
+    port_sets.all(|ports| ports == first)
 }
 
 /// True when every matched workload is the same local pod.
