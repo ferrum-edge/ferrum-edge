@@ -1321,7 +1321,11 @@ impl AiSemanticCache {
         // the root allowlist above; the shared parser does not close the object
         // so other Redis-backed plugins keep their own root keys.
         let default_redis_prefix = default_redis_key_prefix(http_client.namespace());
-        let redis_client = match RedisConfig::from_plugin_config(config, &default_redis_prefix)? {
+        let redis_client = match RedisConfig::from_plugin_config_for(
+            "ai_semantic_cache",
+            config,
+            &default_redis_prefix,
+        )? {
             Some(redis_config) => {
                 let dns_cache = http_client.dns_cache();
                 let tls_no_verify = http_client.tls_no_verify();
