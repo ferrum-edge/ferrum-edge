@@ -532,12 +532,16 @@ impl SummarySchema {
             .chain(static_specs.iter())
             .chain(derived_specs.iter())
             .collect();
-        let mut seen: HashMap<&str, &str> = HashMap::new();
+        let mut seen: HashMap<&str, &FieldSpec> = HashMap::new();
         for spec in &all_specs {
-            let (out, kind) = spec_out_key_and_kind(spec);
-            if let Some(prev_kind) = seen.insert(out, kind) {
+            let out = spec_out_key_and_kind(spec).0;
+            if let Some(prev) = seen.insert(out, spec) {
+                // Name both sources, not just their kinds: two renames onto
+                // one key would otherwise read "native and native" (#7692).
                 return Err(format!(
-                    "{plugin_name}: duplicate output key {out:?} produced by {prev_kind} and {kind}"
+                    "{plugin_name}: duplicate output key {out:?} produced by {} and {}",
+                    describe_spec_source(prev),
+                    describe_spec_source(spec)
                 ));
             }
         }
@@ -660,6 +664,20 @@ fn spec_out_key_and_kind(spec: &FieldSpec) -> (&str, &'static str) {
         FieldSpec::Native { out_key, .. } => (out_key.as_str(), "native"),
         FieldSpec::Static { out_key, .. } => (out_key.as_str(), "static_fields"),
         FieldSpec::Derived { out_key, .. } => (out_key.as_str(), "derived_fields"),
+    }
+}
+
+/// Operator-facing name of the config entry that produced a spec's output
+/// key, for compile errors: the native field (marked when renamed), the
+/// `static_fields` key, or the `derived_fields` key.
+fn describe_spec_source(spec: &FieldSpec) -> String {
+    match spec {
+        FieldSpec::Native {
+            source, out_key, ..
+        } if out_key.as_str() != *source => format!("native field {source:?} (renamed)"),
+        FieldSpec::Native { source, .. } => format!("native field {source:?}"),
+        FieldSpec::Static { out_key, .. } => format!("static_fields key {out_key:?}"),
+        FieldSpec::Derived { out_key, .. } => format!("derived_fields key {out_key:?}"),
     }
 }
 
