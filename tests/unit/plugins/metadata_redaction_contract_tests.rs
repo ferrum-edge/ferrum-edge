@@ -11,7 +11,7 @@ use ferrum_edge::plugins::utils::metadata_redaction::{
     INTERNAL_ONLY_METADATA_KEY_PREFIX, REDACTED_PLACEHOLDER, is_dedup_internal_metadata_key,
     is_internal_only_metadata_key, is_mesh_metrics_internal_metadata_key, is_sensitive_header_name,
     is_sensitive_metadata_key_with_extras, metadata_value_is_redacted, parse_extras_list,
-    strip_dedup_internal_metadata,
+    parse_safe_metadata_keys, strip_dedup_internal_metadata,
 };
 use ferrum_edge::plugins::{RequestContext, TransactionSummary};
 use serde_json::{Map, Value, json};
@@ -1006,4 +1006,50 @@ fn builtin_safe_metadata_keys_stay_sorted_unique_and_found() {
         assert!(is_gateway_published_metadata_name(key), "{key:?}");
     }
     assert!(!is_builtin_safe_metadata_name("a2a.unlisted_7150"));
+}
+
+/// Issue #7693: payload names in `FERRUM_LOG_SAFE_METADATA_KEYS` are reported
+/// as payload fields, not as credential-shaped names.
+#[test]
+fn safe_metadata_allowlist_separates_payload_from_credential_shaped_entries() {
+    let parsed = parse_safe_metadata_keys(Some(
+        "session_id, request_body, Response_Body, tenantx_*, key_private".into(),
+    ));
+    assert_eq!(parsed.accepted, vec!["tenantx_*"]);
+    assert_eq!(parsed.rejected, vec!["session_id", "key_private"]);
+    assert_eq!(parsed.payload, vec!["request_body", "response_body"]);
+}
+
+/// Issue #7693: both `run` and `validate` parse the metadata allowlist right
+/// after logging is initialized, so its ignored-entry warnings are startup
+/// output rather than appearing with the first request that logs a custom
+/// metadata key. `gateway_entry.rs` is compiled into the binary only, so this
+/// pins the two call sites in its source.
+#[test]
+fn run_and_validate_parse_the_metadata_allowlist_at_startup() {
+    let source = include_str!("../../../src/gateway_entry.rs");
+    let validate = source
+        .split("if let Some(cli::Command::Validate(args)) = &cli.command {")
+        .nth(1)
+        .expect("validate branch");
+    let (validate_branch, run_path) = validate
+        .split_once("// Resolve secrets before initializing non-blocking logging")
+        .expect("run path after the validate branch");
+    for (name, body) in [("validate", validate_branch), ("run", run_path)] {
+        let init = body
+            .find("init_logging()")
+            .unwrap_or_else(|| panic!("{name}: logging init"));
+        let parse = body
+            .find("metadata_redaction::init_operator_metadata_lists()")
+            .unwrap_or_else(|| panic!("{name} must parse the metadata allowlist at startup"));
+        assert!(parse > init, "{name}: parse after logging is initialized");
+    }
+    let validate_call = validate_branch
+        .find("metadata_redaction::init_operator_metadata_lists()")
+        .unwrap();
+    let execute = validate_branch.find("cli::execute_validate(args)").unwrap();
+    assert!(
+        validate_call < execute,
+        "validate reports it before validating"
+    );
 }

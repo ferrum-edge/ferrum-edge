@@ -709,3 +709,42 @@ fn x_ferrum_mcp_endpoint_overlap_work_is_bounded() {
     let config = generated_gateway(&document);
     assert_eq!(config["endpoint"]["path"], "/pets-api/mcp");
 }
+
+/// The Paths-key root `/` is the literal route key, trailing slash included,
+/// exactly as the `x-ferrum-validate` generator maps it. Under a listen path
+/// ending in `/`, a trimmed `/orders` would sit outside the route and every
+/// call of the tool would be refused (#7683).
+#[test]
+fn x_ferrum_mcp_root_operation_keeps_the_literal_listen_path() {
+    let paths = json!({
+        "/": { "get": { "operationId": "root", "responses": { "200": { "description": "ok" } } } },
+        "/items": { "get": { "operationId": "items", "responses": { "200": { "description": "ok" } } } }
+    });
+    for (listen_path, root_path, items_path, endpoint) in [
+        ("/orders/", "/orders/", "/orders/items", "/orders/mcp"),
+        ("/orders", "/orders", "/orders/items", "/orders/mcp"),
+    ] {
+        let mut document = spec(json!(true), paths.clone());
+        let object = document.as_object_mut().unwrap();
+        object.remove("servers");
+        object["x-ferrum-proxy"]["listen_path"] = json!(listen_path);
+        let config = generated_gateway(&document);
+        assert_eq!(
+            operation(&config, "root")["path"],
+            root_path,
+            "{listen_path}"
+        );
+        assert_eq!(
+            operation(&config, "items")["path"],
+            items_path,
+            "{listen_path}"
+        );
+        assert_eq!(config["endpoint"]["path"], endpoint, "{listen_path}");
+    }
+
+    // A server base still joins without the listen path's trailing slash.
+    let mut document = spec(json!(true), paths);
+    document["x-ferrum-proxy"]["listen_path"] = json!("/orders/");
+    let config = generated_gateway(&document);
+    assert_eq!(operation(&config, "root")["path"], "/orders/v1");
+}
