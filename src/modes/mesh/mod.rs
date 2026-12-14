@@ -16678,12 +16678,17 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
                     ports.dedup();
                     ports
                 } else {
-                    warn!(
-                        rule = %sanitize_startup_scalar(dr.name.to_string()),
-                        upstream = %sanitize_startup_scalar(upstream.id.to_string()),
-                        port = %sanitize_startup_scalar(port.to_string()),
-                        "DestinationRule portLevelSettings entry references a port not used by any target; skipping"
-                    );
+                    // Shares the per-rule dedup set with the per-port branch
+                    // above, so one phantom port warns once per rule even when
+                    // the rule also governs a per-port upstream.
+                    if phantom_ports_warned.insert(*port) {
+                        warn!(
+                            rule = %sanitize_startup_scalar(dr.name.to_string()),
+                            upstream = %sanitize_startup_scalar(upstream.id.to_string()),
+                            port = %sanitize_startup_scalar(port.to_string()),
+                            "DestinationRule portLevelSettings entry references a port not used by any target; skipping"
+                        );
+                    }
                     continue;
                 };
                 // Resolve per-port backend TLS over the upstream base, mirroring
