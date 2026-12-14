@@ -197,6 +197,7 @@
       "targets": [
         {
           "expr": "sum(rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", connection_security_policy=\"mutual_tls\"}[5m])) / (sum(rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\"}[5m])) > 0)",
+          "instant": true,
           "legendFormat": "mTLS coverage",
           "refId": "A"
         }

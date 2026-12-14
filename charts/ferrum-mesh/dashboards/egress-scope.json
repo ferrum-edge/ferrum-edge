@@ -83,6 +83,7 @@
       "targets": [
         {
           "expr": "sum(rate(ferrum_mesh_outbound_registry_decisions_total{mesh_namespace=~\"$mesh_namespace\", decision=\"deny\"}[5m])) / (sum(rate(ferrum_mesh_outbound_registry_decisions_total{mesh_namespace=~\"$mesh_namespace\"}[5m])) > 0)",
+          "instant": true,
           "legendFormat": "deny ratio",
           "refId": "A"
         }

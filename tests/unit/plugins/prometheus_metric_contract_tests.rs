@@ -1271,9 +1271,18 @@ fn bundled_grafana_dashboard_metric_refs_are_inventoried() {
     );
 }
 
-/// Every `percentunit` panel expression in the bundled dashboards, as
-/// `(dashboard, panel id, expr)`.
-fn bundled_percentunit_panel_exprs() -> Vec<(&'static str, u64, String)> {
+/// One `percentunit` panel target in a bundled dashboard.
+#[derive(Debug)]
+struct RatioPanelTarget {
+    dashboard: &'static str,
+    panel: u64,
+    panel_type: String,
+    instant: bool,
+    expr: String,
+}
+
+/// Every `percentunit` panel target in the bundled dashboards.
+fn bundled_percentunit_panel_exprs() -> Vec<RatioPanelTarget> {
     const DASHBOARDS: &[(&str, &str)] = &[
         (
             "ferrum-mesh/certificate-posture.json",
@@ -1300,7 +1309,7 @@ fn bundled_percentunit_panel_exprs() -> Vec<(&'static str, u64, String)> {
             include_str!("../../../charts/ferrum-gateway/dashboards/gateway-overview.json"),
         ),
     ];
-    fn walk(name: &'static str, panels: &[Value], out: &mut Vec<(&'static str, u64, String)>) {
+    fn walk(name: &'static str, panels: &[Value], out: &mut Vec<RatioPanelTarget>) {
         for panel in panels {
             if let Some(nested) = panel.get("panels").and_then(Value::as_array) {
                 walk(name, nested, out);
@@ -1320,7 +1329,17 @@ fn bundled_percentunit_panel_exprs() -> Vec<(&'static str, u64, String)> {
                 .flatten()
             {
                 if let Some(expr) = target.get("expr").and_then(Value::as_str) {
-                    out.push((name, id, expr.to_string()));
+                    out.push(RatioPanelTarget {
+                        dashboard: name,
+                        panel: id,
+                        panel_type: panel
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        instant: target.get("instant").and_then(Value::as_bool) == Some(true),
+                        expr: expr.to_string(),
+                    });
                 }
             }
         }
@@ -1345,6 +1364,9 @@ fn bundled_percentunit_panel_exprs() -> Vec<(&'static str, u64, String)> {
 /// unhealthy-target panel showed the target count (200%) instead of the ratio.
 /// The fixed forms were checked with `promtool test rules` at 6, 60 and 120
 /// requests/minute, with idle counters, and for 0/1/2 of 2 unhealthy targets.
+/// A ratio stat panel queries instantly: an idle window yields no sample, and a
+/// range query reduced with `lastNotNull` would keep showing the last ratio
+/// from before the traffic stopped.
 #[test]
 fn bundled_dashboard_ratio_panels_divide_by_a_positive_filtered_denominator() {
     let exprs = bundled_percentunit_panel_exprs();
@@ -1352,7 +1374,20 @@ fn bundled_dashboard_ratio_panels_divide_by_a_positive_filtered_denominator() {
         exprs.len() >= 9,
         "expected the bundled ratio panels, found {exprs:?}"
     );
-    for (dashboard, panel, expr) in &exprs {
+    for RatioPanelTarget {
+        dashboard,
+        panel,
+        panel_type,
+        instant,
+        expr,
+    } in &exprs
+    {
+        if panel_type == "stat" {
+            assert!(
+                *instant,
+                "{dashboard} panel {panel}: a ratio stat panel must be an instant query: {expr}"
+            );
+        }
         assert!(
             !expr.contains("clamp_min("),
             "{dashboard} panel {panel}: a clamped denominator understates low-volume ratios: {expr}"
@@ -1370,13 +1405,19 @@ fn bundled_dashboard_ratio_panels_divide_by_a_positive_filtered_denominator() {
     }
     let unhealthy: Vec<_> = exprs
         .iter()
-        .filter(|(_, _, expr)| expr.contains("ferrum_upstream_unhealthy_targets"))
+        .filter(|target| target.expr.contains("ferrum_upstream_unhealthy_targets"))
         .collect();
     assert!(
         !unhealthy.is_empty(),
         "the unhealthy-target ratio panel is bundled"
     );
-    for (dashboard, panel, expr) in unhealthy {
+    for RatioPanelTarget {
+        dashboard,
+        panel,
+        expr,
+        ..
+    } in unhealthy
+    {
         let numerator = expr.find("ferrum_upstream_unhealthy_targets");
         let divisor = expr.find("/ (ferrum_upstream_targets");
         assert!(

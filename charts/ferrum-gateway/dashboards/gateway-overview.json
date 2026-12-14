@@ -152,6 +152,7 @@
       "targets": [
         {
           "expr": "sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\", status_code=~\"5..\"}[5m])) / (sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\"}[5m])) > 0)",
+          "instant": true,
           "legendFormat": "5xx ratio",
           "refId": "A"
         }
@@ -207,6 +208,7 @@
       "targets": [
         {
           "expr": "sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\", status_code=~\"4..\"}[5m])) / (sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\"}[5m])) > 0)",
+          "instant": true,
           "legendFormat": "4xx ratio",
           "refId": "A"
         }

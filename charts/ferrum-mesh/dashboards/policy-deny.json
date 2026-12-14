@@ -93,6 +93,7 @@
       "targets": [
         {
           "expr": "sum(rate(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m])) / (sum(rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m])) > 0)",
+          "instant": true,
           "legendFormat": "deny ratio",
           "refId": "A"
         }
