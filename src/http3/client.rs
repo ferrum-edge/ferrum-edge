@@ -1908,6 +1908,55 @@ where
     Ok(())
 }
 
+/// Open the backend request stream, bounding the wait for stream credit
+/// (issue #7866).
+///
+/// `send_request` opens a QUIC bidirectional stream, and that waits until the
+/// backend's `MAX_STREAMS` credit allows one: a pooled connection whose
+/// streams are all held by long responses (SSE, long polls) parks every
+/// further request here. The response-header bound
+/// (`backend_read_timeout_ms`, `0` = unbounded) caps that wait the way it caps
+/// a pooled HTTP/1.1 checkout and an HTTP/2 stream parked at the peer's
+/// concurrent-stream limit, composed with the request's authorization
+/// lifetime and client deadline. Expiry is the typed read timeout (`504`,
+/// `ReadWriteTimeout`), conservatively counted as on the wire so it is never
+/// replayed on another connection, and it does not downgrade the target's
+/// HTTP/3 capability. The header wait that follows starts its own bound once
+/// the stream is open. The full-duplex gRPC opener is bounded by its caller's
+/// absolute dispatch deadline instead.
+async fn open_h3_backend_request_stream(
+    send_request: &mut H3SendRequest,
+    req: Request<()>,
+    stream_open_timeout_ms: u64,
+    auth: H3Authorization<'_>,
+) -> H3PoolResult<H3RequestStream> {
+    let protocol_at = if stream_open_timeout_ms > 0 {
+        tokio::time::Instant::now().checked_add(Duration::from_millis(stream_open_timeout_ms))
+    } else {
+        None
+    };
+    let opened = await_h3_dispatch(auth, false, protocol_at, async {
+        send_request
+            .send_request(req)
+            .await
+            .map(|stream| H3BackendStream::new(stream, send_request.clone()))
+            .map_err(|e| H3PoolError::pre_wire(anyhow::anyhow!("send_request failed: {}", e)))
+    })
+    .await;
+    match opened {
+        // Only the protocol bound produces a read timeout here: the open
+        // itself fails pre-wire, and lifetime expiries keep their own type.
+        Err(error) if error.is_read_timeout() && !error.lifetime_expired() => {
+            Err(H3PoolError::read_timeout(anyhow::anyhow!(
+                "timed out after {stream_open_timeout_ms}ms waiting for the HTTP/3 backend to \
+                 allow a new request stream (the pooled connection is at the backend's \
+                 concurrent-stream limit)"
+            )))
+        }
+        other => other,
+    }
+}
+
 async fn recv_h3_response_under_authorization(
     stream: &mut H3RequestStream,
     read_timeout_ms: u64,
@@ -3612,14 +3661,17 @@ impl Http3ConnectionPool {
 
         let req = req_builder.body(()).map_err(H3PoolError::pre_wire)?;
         // `send_request().await` opens the QUIC stream and commits the
-        // request headers. Failure here is pre-wire (no stream, no body
-        // delivery). Anything below this line is post-wire — the
+        // request headers. A failure here is pre-wire (no stream, no body
+        // delivery); a stream-credit wait past the read timeout is a read
+        // timeout (issue #7866). Anything below this line is post-wire — the
         // backend may already be processing the request.
-        let mut stream = send_request
-            .send_request(req)
-            .await
-            .map(|stream| H3BackendStream::new(stream, send_request.clone()))
-            .map_err(|e| H3PoolError::pre_wire(anyhow::anyhow!("send_request failed: {}", e)))?;
+        let mut stream = open_h3_backend_request_stream(
+            send_request,
+            req,
+            proxy.backend_read_timeout_ms,
+            H3Authorization::new(None, None),
+        )
+        .await?;
 
         let mut upload = H3UploadResetGuard::new(&mut stream);
         send_h3_buffered_request_body(upload.stream, body, proxy.backend_write_timeout_ms).await?;
@@ -3735,14 +3787,9 @@ impl Http3ConnectionPool {
         }
 
         let req = req_builder.body(()).map_err(H3PoolError::pre_wire)?;
-        let mut stream = await_h3_dispatch(auth, false, None, async {
-            send_request
-                .send_request(req)
-                .await
-                .map(|stream| H3BackendStream::new(stream, send_request.clone()))
-                .map_err(|e| H3PoolError::pre_wire(anyhow::anyhow!("send_request failed: {}", e)))
-        })
-        .await?;
+        let mut stream =
+            open_h3_backend_request_stream(send_request, req, proxy.backend_read_timeout_ms, auth)
+                .await?;
         let mut upload = H3UploadResetGuard::new(&mut stream);
         send_h3_buffered_body_under_authorization(
             upload.stream,
@@ -3842,14 +3889,8 @@ impl Http3ConnectionPool {
 
         let req =
             build_h3_backend_request_preserving_te(req_method, path_and_query, headers, None)?;
-        let mut backend_stream = await_h3_dispatch(auth, false, None, async {
-            send_request
-                .send_request(req)
-                .await
-                .map(|stream| H3BackendStream::new(stream, send_request.clone()))
-                .map_err(|e| H3PoolError::pre_wire(anyhow::anyhow!("send_request failed: {}", e)))
-        })
-        .await?;
+        let mut backend_stream =
+            open_h3_backend_request_stream(send_request, req, header_read_timeout_ms, auth).await?;
         // The stream is now open on the backend QUIC connection — the request has
         // reached the wire. Any failure from here on is post-wire (the caller's
         // dispatch `timeout_at` reads this to avoid misclassifying a slow upload /
@@ -4291,6 +4332,7 @@ impl Http3ConnectionPool {
             method,
             backend_url,
             headers,
+            proxy.backend_read_timeout_ms,
             auth,
         )
         .await
@@ -4324,6 +4366,9 @@ impl Http3ConnectionPool {
         method: &str,
         backend_url: &str,
         headers: &[(http::header::HeaderName, http::header::HeaderValue)],
+        // Bound of the stream-credit wait (issue #7866): the route's
+        // `backend_read_timeout_ms`; `0` leaves it unbounded.
+        stream_open_timeout_ms: u64,
         auth: H3Authorization<'_>,
     ) -> H3PoolResult<H3RequestStream> {
         let uri: http::Uri = backend_url
@@ -4348,14 +4393,7 @@ impl Http3ConnectionPool {
         }
 
         let req = req_builder.body(()).map_err(H3PoolError::pre_wire)?;
-        await_h3_dispatch(auth, false, None, async {
-            send_request
-                .send_request(req)
-                .await
-                .map(|stream| H3BackendStream::new(stream, send_request.clone()))
-                .map_err(|e| H3PoolError::pre_wire(anyhow::anyhow!("send_request failed: {}", e)))
-        })
-        .await
+        open_h3_backend_request_stream(send_request, req, stream_open_timeout_ms, auth).await
     }
 
     /// Post-wire phase of `do_request_streaming_incoming_body`: forward the

@@ -149,6 +149,11 @@ fn create_http3_test_gateway_config() -> GatewayConfig {
     }
 }
 
+// Pooled HTTP/3 backend at its concurrent-stream limit (issue #7866). A
+// submodule so the existing `http3_integration_tests` shard filter runs it.
+#[path = "http3_backend_client/stream_credit_tests.rs"]
+mod backend_stream_credit;
+
 /// Create a test environment configuration for HTTP/3
 fn create_http3_test_env_config() -> EnvConfig {
     EnvConfig {
