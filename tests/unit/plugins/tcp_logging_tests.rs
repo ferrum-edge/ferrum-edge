@@ -1147,16 +1147,13 @@ async fn test_tcp_logging_reconnects_after_close_with_a_budget_exhausting_batch(
     }
 }
 
-/// Over TLS the probe reads through rustls: TLS 1.3 session tickets the
-/// collector sends after the handshake must not force a reconnect per batch,
-/// while a `close_notify` from a restarting collector must.
-#[tokio::test]
-async fn test_tcp_logging_tls_reuses_live_connection_and_reconnects_after_close_notify() {
+/// A TLS 1.3 collector: its acceptor plus the CA file (kept alive by the
+/// returned temp dir) the sink trusts for `collector.test`.
+fn tls_collector() -> (tokio_rustls::TlsAcceptor, tempfile::TempDir, String) {
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use std::sync::Arc;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     use tokio_rustls::TlsAcceptor;
 
     ensure_crypto_provider();
@@ -1188,6 +1185,18 @@ async fn test_tcp_logging_tls_reuses_live_connection_and_reconnects_after_close_
     .with_single_cert(certs, key)
     .expect("server config");
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let ca_path = ca_path.to_str().expect("utf-8 path").to_string();
+    (acceptor, dir, ca_path)
+}
+
+/// Over TLS the probe reads through rustls: TLS 1.3 session tickets the
+/// collector sends after the handshake must not force a reconnect per batch,
+/// while a `close_notify` from a restarting collector must.
+#[tokio::test]
+async fn test_tcp_logging_tls_reuses_live_connection_and_reconnects_after_close_notify() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let (acceptor, _dir, ca_path) = tls_collector();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1203,7 +1212,7 @@ async fn test_tcp_logging_tls_reuses_live_connection_and_reconnects_after_close_
             "flush_interval_ms": 100,
             "max_retries": 0
         }),
-        client_with_ca(ca_path.to_str().expect("utf-8 path")),
+        client_with_ca(&ca_path),
     )
     .unwrap();
     plugin.start_background_tasks().expect("live start");
@@ -1244,4 +1253,70 @@ async fn test_tcp_logging_tls_reuses_live_connection_and_reconnects_after_close_
     let mut lines = tokio::io::BufReader::new(tls).lines();
     let line = next_line(&mut lines, "TLS batch after restart").await;
     assert_eq!(record_path(&line), "/tls-after-restart");
+}
+
+/// A collector can answer with application data and `close_notify` while its
+/// TCP socket stays open. rustls consumes both records in one read, so the
+/// probe must ask rustls whether the peer closed instead of trusting an empty
+/// kernel buffer.
+#[tokio::test]
+async fn test_tcp_logging_tls_reconnects_after_data_then_close_notify_without_fin() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let (acceptor, _dir, ca_path) = tls_collector();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind collector");
+    let addr = listener.local_addr().expect("collector addr");
+    let plugin = TcpLogging::new(
+        &json!({
+            "host": "127.0.0.1",
+            "port": addr.port(),
+            "tls": true,
+            "tls_server_name": "collector.test",
+            "batch_size": 1,
+            "flush_interval_ms": 100,
+            "max_retries": 0
+        }),
+        client_with_ca(&ca_path),
+    )
+    .unwrap();
+    plugin.start_background_tasks().expect("live start");
+    plugin.commit_background_tasks();
+
+    plugin.log(&summary_with_path("/tls-first")).await;
+    let (tcp, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+        .await
+        .expect("first TLS connection")
+        .expect("accept first TLS connection");
+    let tls = acceptor.accept(tcp).await.expect("TLS handshake");
+    let mut lines = tokio::io::BufReader::new(tls).lines();
+    let line = next_line(&mut lines, "first TLS batch").await;
+    assert_eq!(record_path(&line), "/tls-first");
+
+    // Application data and close_notify flushed together; the TCP connection
+    // stays open (no FIN) for the rest of the test.
+    let mut tls = lines.into_inner().into_inner();
+    tls.write_all(b"ack\n")
+        .await
+        .expect("queue application data");
+    tls.get_mut().1.send_close_notify();
+    tls.flush().await.expect("flush data and close_notify");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    plugin
+        .log(&summary_with_path("/tls-after-close-notify"))
+        .await;
+    let (tcp, _) = tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+        .await
+        .expect("close_notify behind application data must force a reconnect")
+        .expect("accept second TLS connection");
+    let reconnected = acceptor
+        .accept(tcp)
+        .await
+        .expect("TLS handshake after close_notify");
+    let mut lines = tokio::io::BufReader::new(reconnected).lines();
+    let line = next_line(&mut lines, "TLS batch after close_notify").await;
+    assert_eq!(record_path(&line), "/tls-after-close-notify");
+    drop(tls);
 }
