@@ -7477,7 +7477,12 @@ pub fn validate_pem_key_file(field_name: &str, path: &str) -> Result<(), String>
 /// Parse an inline PEM TLS source (no I/O, no clock) for node-independent
 /// validation (issue #7858). Any other source is node-local and passes here:
 /// whether a file, provider or managed entry resolves depends on the node.
-/// Validity dates are not checked, because they change with time alone.
+///
+/// The PEM is parsed in place rather than through the material loader, whose
+/// byte ceiling is this node's `FERRUM_TLS_MAX_MATERIAL_SIZE_BYTES`; the
+/// node-independent bound is the `MAX_TLS_INLINE_PEM_LENGTH` field length,
+/// which `validate_tls_material_source_field` already enforces. Validity
+/// dates are not checked, because they change with time alone.
 fn validate_inline_tls_material(
     field_name: &str,
     value: &str,
@@ -7490,10 +7495,24 @@ fn validate_inline_tls_material(
     {
         return Ok(());
     }
+    const INLINE_SOURCE_ID: &str = "inline-pem:<redacted>";
+    let bytes = value.as_bytes();
     match kind {
-        crate::tls::source::MaterialKind::Cert => validate_pem_cert_file(field_name, value),
-        crate::tls::source::MaterialKind::Key => validate_pem_key_file(field_name, value),
-        crate::tls::source::MaterialKind::CaBundle => validate_pem_ca_file(field_name, value),
+        crate::tls::source::MaterialKind::Cert => {
+            crate::tls::parse_pem_certificate_bundle(bytes, field_name, INLINE_SOURCE_ID)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+        crate::tls::source::MaterialKind::Key => {
+            crate::tls::parse_pem_private_key(bytes, field_name, INLINE_SOURCE_ID)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+        crate::tls::source::MaterialKind::CaBundle => {
+            crate::tls::root_cert_store_from_pem_bundle(bytes, field_name, INLINE_SOURCE_ID)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
         _ => Ok(()),
     }
 }

@@ -4033,3 +4033,24 @@ fn node_independent_field_checks_still_parse_inline_pem() {
         Ok(())
     );
 }
+
+/// The inline PEM check is node-independent too: it must not apply this
+/// node's `FERRUM_TLS_MAX_MATERIAL_SIZE_BYTES`, which can be lower on a DP
+/// than on the CP that admitted the bundle.
+#[test]
+fn node_independent_inline_pem_check_ignores_this_nodes_material_size_limit() {
+    let ca = expired_ca_pem();
+    let bundle = ca.repeat(((70 * 1024) / ca.len()) + 1);
+    assert!(bundle.len() > 64 * 1024);
+    let mut proxy = make_proxy("large-inline-ca", "/large-inline");
+    proxy.backend_scheme = Some(BackendScheme::Https);
+    proxy.backend_tls_server_ca_cert_path = Some(bundle);
+    // When no gateway installed a process ceiling, the material loader reads
+    // this variable; the node-independent check must not consult it at all.
+    crate::unit::env_lock::with_env_vars(
+        &[("FERRUM_TLS_MAX_MATERIAL_SIZE_BYTES", "65536")],
+        || {
+            assert_eq!(proxy.validate_fields_without_node_local_material(), Ok(()));
+        },
+    );
+}
