@@ -130,16 +130,54 @@ fn metrics_note_names_the_plugin_recorded_families() {
             doc.contains(&format!("`{family}`")),
             "the metrics note must name {family}"
         );
-        let row = inventory
-            .lines()
-            .find(|line| line.starts_with(&format!("| `{family}` |")))
-            .unwrap_or_else(|| panic!("prometheus_metrics.md must list {family}"));
         assert!(
-            row.contains("| `prometheus_metrics` |"),
-            "{family} is named as a plugin-recorded family, so its subsystem must be \
-             `prometheus_metrics`: {row}"
+            inventory
+                .lines()
+                .any(|line| line.starts_with(&format!("| `{family}` |"))),
+            "prometheus_metrics.md must list {family}"
         );
     }
+    // The inventory's `subsystem` column names the owning emitter, not whether
+    // a family needs the plugin: `ferrum_unmatched_requests_total` is owned by
+    // `prometheus_metrics` but recorded on every route miss without it.
+    assert!(
+        !text.contains("shows which families the `prometheus_metrics` plugin records"),
+        "the metrics note must not present the subsystem column as plugin dependency"
+    );
+    assert!(
+        text.contains(
+            "its `subsystem` column names the owning emitter, not whether a family needs the plugin"
+        ),
+        "the metrics note must say what the subsystem column means"
+    );
+    let route_miss = read("src/diagnostic_ref.rs");
+    let body = route_miss
+        .split("pub(crate) fn record_route_miss(")
+        .nth(1)
+        .expect("record_route_miss exists");
+    let body = &body[..body.find("\n}\n").expect("record_route_miss body ends")];
+    assert!(
+        body.contains("global_registry().record_unmatched_request("),
+        "the example family must stay recorded on every route miss, plugin or not"
+    );
+}
+
+#[test]
+fn raw_manifest_https_port_hints_are_valid_yaml() {
+    // The commented hint is meant to be uncommented as-is, so it must be block
+    // YAML, not `- name: x, containerPort: n` (a single scalar, not a mapping).
+    let doc = guide();
+    assert!(
+        !doc.contains(", containerPort:"),
+        "a container-port hint must not use the invalid inline `name: x, containerPort: n` form"
+    );
+    let text = normalized(&doc);
+    assert!(
+        text.contains(
+            "# - name: proxy-https # containerPort: 8443 # - name: admin-https # containerPort: 9443"
+        ),
+        "the single-node manifest must show the HTTPS container-port hint as block YAML"
+    );
 }
 
 #[test]

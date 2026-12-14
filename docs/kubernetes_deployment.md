@@ -210,10 +210,11 @@ gateway configuration. Without it `/metrics` still serves the always-on core
 families (process, connection pool, TLS, overload, config source and others),
 but the families the plugin records, such as `ferrum_requests_total`,
 `ferrum_request_duration_ms` and `ferrum_backend_duration_ms`, are declared
-with no samples, so request dashboards and alerts stay empty. The `subsystem`
-column of the
-[family inventory](prometheus_metrics.md#complete-family-inventory) shows which
-families the `prometheus_metrics` plugin records:
+with no samples, so request dashboards and alerts stay empty. The
+[family inventory](prometheus_metrics.md#complete-family-inventory) lists every
+family; its `subsystem` column names the owning emitter, not whether a family
+needs the plugin (`ferrum_unmatched_requests_total`, for example, is recorded
+on every route miss with or without it). Enable the plugin with:
 
 ```yaml
 plugin_configs:
@@ -927,10 +928,13 @@ spec:
           # Only the plaintext listeners run here: the HTTPS proxy listener
           # (8443) starts only with frontend TLS (FERRUM_FRONTEND_TLS_CERT_PATH /
           # FERRUM_FRONTEND_TLS_KEY_PATH, or the _SOURCE pair) and admin HTTPS
-          # (9443) only with admin TLS. When you configure them, add
-          # `- name: proxy-https, containerPort: 8443` / `- name: admin-https,
-          # containerPort: 9443` here and the matching Service ports below, as
-          # the chart does.
+          # (9443) only with admin TLS. When you configure them, add these
+          # entries here and the matching Service ports below, as the chart
+          # does:
+          #   - name: proxy-https
+          #     containerPort: 8443
+          #   - name: admin-https
+          #     containerPort: 9443
           ports:
             - name: proxy-http
               containerPort: 8000
