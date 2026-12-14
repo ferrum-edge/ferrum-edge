@@ -688,7 +688,7 @@ SNI, `on_stream_connect` plugin ordering, `tcp_idle_timeout_seconds`,
 the global half-close cap (`FERRUM_TCP_HALF_CLOSE_MAX_WAIT_SECONDS`), `backend_read_timeout_ms`,
 and `backend_write_timeout_ms` are configured and enforced identically on both
 paths — the kTLS socket carries plaintext to userspace, so it feeds the same
-splice loops as a plain-to-plain relay. Byte accounting and first-failure
+splice loops as a plain-to-plain relay. Enforcement timing, byte accounting, and first-failure
 attribution are **not** always identical: the cases below are classified
 differently, so the same client behaviour can produce different stream
 summaries on the two paths:
@@ -713,8 +713,16 @@ summaries on the two paths:
   half-close cap, `backend_read_timeout_ms`, and `backend_write_timeout_ms` all
   `0` and no authorization or revocation bound, the userspace relay uses a
   plain bidirectional copy (see above): a failure there is reported with an
-  unknown direction and zero byte counts, and the missing-`close_notify`
-  normalization above does not apply.
+  unknown direction, the bytes moved by the copy itself are reported as zero
+  (an inspected prefix forwarded before the copy is still counted), and the
+  missing-`close_notify` normalization above does not apply.
+- **A short half-close cap next to long timeouts.** The userspace relay picks
+  its watchdog tick from the half-close cap as well as the idle and backend
+  timeouts; the kTLS relay picks it from the idle and backend timeouts only.
+  With a cap under 30 s and all other active bounds at 30 s or more, the kTLS
+  path checks the cap every 5 s instead of every second, so a half-closed
+  connection can outlive the cap by a few seconds there and finish normally
+  where the userspace relay would have timed it out.
 
 One deliberate difference remains inside `backend_write_timeout_ms`, and it is
 about *when the watermark disarms*, not about the timer's meaning or its
