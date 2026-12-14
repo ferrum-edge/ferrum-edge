@@ -310,9 +310,16 @@ token. `FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH` points at a JSON document:
   `"secret_env": "FERRUM_CP_DP_GRPC_JWT_SECRET"` is rejected by variable name
   before the read, and an inline `secret` or a `secret_path` whose contents
   equal the effective fleet secret is rejected by resolved bytes. The
-  diagnostic names only the bundle path, the `kid`, and the variable name —
-  never key material. Generate one fresh secret per credential — or, better,
-  use an asymmetric key so the data plane cannot sign at all.
+  diagnostic states which check failed and names the variable
+  (`FERRUM_CP_DP_GRPC_JWT_SECRET`); like other configuration values, the
+  bundle path and the `kid` are withheld from logs (they render as
+  `<redacted scalar>`), and key material is never shown. The same applies to
+  the other bundle diagnostics, such as an unsupported `algorithm`. To find the
+  offending entry, list the bundle's entries
+  (`jq -r '.keys[] | .kid' "$FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH"`) and check
+  each one's `algorithm`, `secret`, `secret_env` and `secret_path`. Generate
+  one fresh secret per credential — or, better, use an asymmetric key so the
+  data plane cannot sign at all.
 - `material_sha256` is the lowercase hex SHA-256 of the exact bytes of that
   key's `secret_path` / `public_key_path` file, as `sha256sum` prints them. It
   binds the material to the document that names it — see
@@ -570,7 +577,7 @@ startup (see the note under it):
   |---|---|
   | `kid` (JWS header) | the trust-bundle credential to verify under; required on a trust-bundle CP |
   | `iss` | exactly one string, equal to `FERRUM_CP_DP_GRPC_JWT_ISSUER` (default `ferrum-edge-cp-dp`); arrays and other non-string shapes are rejected |
-  | `sub` | required; must equal the `node_id` the node sends (surrounding whitespace trimmed from `node_id`). Enforced on `ConfigSync.Subscribe`, unary `GetFullConfig`, and native `MeshSubscribe`, which refuse a mismatch with `PERMISSION_DENIED` before allocating any subscription state |
+  | `sub` | required; must equal the `node_id` the node sends, exactly (a `node_id` containing whitespace or other non-printable-ASCII bytes is refused with `INVALID_ARGUMENT`). Enforced on `ConfigSync.Subscribe`, unary `GetFullConfig`, and native `MeshSubscribe`, which refuse a mismatch with `PERMISSION_DENIED` before allocating any subscription state |
   | `iat` | required |
   | `exp` | required; accepted until `exp` + 60 s clock-skew allowance, which is also the effective stream lease (the maximum stream lifetime can end a stream earlier) |
   | `nbf` | optional; when present, accepted from `nbf` − 60 s |
@@ -615,19 +622,49 @@ not revoke keys already distributed.
    `FERRUM_NAMESPACE` and `FERRUM_CP_NAMESPACES` unset. Each CP serves
    a single namespace; verify with your existing single-namespace smoke tests.
 
-3. **Build the trust bundle**: create one verification credential per tenant
-   and write `FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH` (see
-   [Trust binding](#trust-binding-ghsa-3f2j-wwqw-grmg)). Asymmetric keys are
-   strongly preferred — the CP then stores only public material. This step is
-   mandatory before step 4: a multi-namespace CP will not start without it.
+3. **Build the trust bundle without cutting off existing data planes.**
+   Setting `FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH` switches the CP to `kid`-based
+   credential selection **immediately**, whatever its namespace scope and
+   whether or not `FERRUM_CP_DP_GRPC_JWT_SECRET` is still set: from then on
+   the fleet secret is no longer a verification credential, and every token
+   without a `kid` (every existing DP's token) is refused with
+   `UNAUTHENTICATED`. Per-tenant tokens cannot go first either, because a
+   CP without a bundle verifies only against the fleet secret. To keep DPs
+   subscribed, use a transition credential:
+
+   1. **Tag existing tokens.** Set `FERRUM_CP_DP_GRPC_JWT_KEY_ID=legacy` on
+      every DP/mesh node, keep its fleet secret, and roll the nodes. A CP
+      without a trust bundle ignores the `kid`, so nothing changes yet.
+   2. **Build the bundle with a transition entry.** Create one verification
+      credential per tenant (see
+      [Trust binding](#trust-binding-ghsa-3f2j-wwqw-grmg); asymmetric keys are
+      strongly preferred, because the CP then stores only public material), plus a
+      `legacy` entry that holds the current fleet value under a *different*
+      variable name and is bound only to the namespace this CP serves today:
+
+      ```json
+      {"kid": "legacy", "algorithm": "HS256", "secret_env": "LEGACY_FLEET_SECRET", "namespaces": ["<current namespace>"]}
+      ```
+
+      On the CP, set `LEGACY_FLEET_SECRET` to the old fleet value, **remove
+      `FERRUM_CP_DP_GRPC_JWT_SECRET`**, and set
+      `FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH`. Startup refuses a bundle entry
+      backed by the fleet secret while that variable is still set (see
+      [Trust binding](#trust-binding-ghsa-3f2j-wwqw-grmg)). The tagged DP
+      tokens now verify against `legacy`.
+
+   This step is mandatory before step 5: a multi-namespace CP will not start
+   without a trust bundle.
 
 4. **Point data planes at their credential**: give each DP/mesh node either
    `FERRUM_DP_CP_GRPC_TOKEN_FILE` (an externally issued short-lived token, so
    the node holds no signing key) or its own per-tenant secret plus
-   `FERRUM_CP_DP_GRPC_JWT_KEY_ID`. Stock DPs (`FERRUM_MODE=dp`) must use the
-   per-tenant secret: see the
-   [DP ConfigSync limitation](#data-plane-side) on external tokens. A token with no `kid` is rejected by a
-   trust-bundle CP, so roll data planes before flipping CP scope.
+   `FERRUM_CP_DP_GRPC_JWT_KEY_ID=<tenant kid>`. Stock DPs (`FERRUM_MODE=dp`)
+   must use the per-tenant secret: see the
+   [DP ConfigSync limitation](#data-plane-side) on external tokens. Once every
+   node has moved, **delete the `legacy` entry** (and `LEGACY_FLEET_SECRET`)
+   before step 5. Every node holds the old fleet value, so while that entry
+   exists, any of them can reach the namespace it is bound to.
 
 5. **Expand scope incrementally**: set `FERRUM_CP_NAMESPACES="ns-a,ns-b"`
    on one CP at a time. The CP startup log will print the resolved scope's
@@ -636,9 +673,10 @@ not revoke keys already distributed.
    whose credentials are bound to a matching namespace can now subscribe; unbound credentials, missing `kid`s,
    and wrong claims fail before snapshot serialisation.
 
-6. **Rotate the old secret**: every DP that held the shared secret has
-   fleet-wide signing authority. Rotate or retire
-   `FERRUM_CP_DP_GRPC_JWT_SECRET` once the trust bundle is serving.
+6. **Retire the old secret**: every DP that held the shared secret has
+   fleet-wide signing authority. Make sure the `legacy` transition entry from
+   step 3 is gone, then remove `FERRUM_CP_DP_GRPC_JWT_SECRET` from every node
+   that still carries it.
 
 7. **(Optional) Switch to `*`**: once you're comfortable with the explicit
    set, set `FERRUM_CP_NAMESPACES=*` so new namespaces are picked up
