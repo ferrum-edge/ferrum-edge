@@ -268,9 +268,30 @@ fn websocket_handshake_outcomes_reach_passive_health() {
                 }
             ))
             .unwrap_or_else(|| panic!("{label}: failed handshakes are reported"));
+        assert_eq!(
+            source
+                .matches("ifws_attempt_dispatched&&!ws_egress_denied{")
+                .count(),
+            1,
+            "{label}: one failure report per handshake attempt"
+        );
+        // Reported before the retry decision, so the attempt a retry rotates
+        // away from is reported too, against the target it was dialed to.
+        let retry_decision = failure
+            + source[failure..]
+                .find(if label == "H3" {
+                    "letretry_delay=proxy.retry.as_ref()"
+                } else {
+                    "letshould_retry_ws=ifletSome(retry_config)=&proxy.retry{"
+                })
+                .unwrap_or_else(|| panic!("{label}: the retry decision follows the report"));
         assert!(
-            source[failure..].contains(failure_args),
+            source[failure..retry_decision].contains(failure_args),
             "{label}: the failure report carries the attempt's own outcome"
+        );
+        assert!(
+            !source[failure..retry_decision].contains("current_target="),
+            "{label}: the report precedes any retry rotation"
         );
         let success = source
             .find(success_args)
