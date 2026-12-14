@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **eBPF: `ferrum_mesh_bpf_srtt_microseconds` records samples on kernels before 6.10.** The SOCK_OPS program read the smoothed RTT from the `RTT_CB` callback's second argument, which only Linux 6.10+ passes. Earlier kernels (for example 6.8), inside the documented >= 5.7 range, pass 0, so every sample was dropped and the histogram stayed empty. The program now reads the `bpf_sock_ops.srtt_us` context field (Linux 4.16+), which every supported kernel fills. (#7821)
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example

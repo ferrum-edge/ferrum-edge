@@ -211,13 +211,17 @@ fn handle_sock_ops(ctx: &SockOpsContext) {
             emit_state_transition(old_state, new_state);
         }
         BPF_SOCK_OPS_RTT_CB => {
-            // The kernel passes args[0] = the latest *measured* RTT sample
-            // (mrtt_us) and args[1] = the updated *smoothed* RTT (`srtt_us >> 3`)
-            // (`tcp_call_bpf_2arg(sk, RTT_CB, mrtt_us, tp->srtt_us >> 3)`). The
-            // userspace metric is the smoothed RTT (`srtt_sample_*`), so emit
-            // args[1]; reading args[0] would feed per-sample RTT into an SRTT
-            // metric and mislead dashboards.
-            let srtt_us = ctx.arg(1) as u64;
+            // Read the smoothed RTT from the `srtt_us` ctx field, never from the
+            // callback arguments (issue #7821). Only kernels that call
+            // `tcp_call_bpf_2arg(sk, RTT_CB, mrtt_us, tp->srtt_us >> 3)` (6.10+)
+            // pass it as args[1]; earlier kernels, inside the documented >= 5.7
+            // range, call `tcp_call_bpf(sk, RTT_CB, 0, NULL)`, so args[1] is 0
+            // and every sample was dropped. The ctx field (Linux 4.16+) holds
+            // `tp->srtt_us`, i.e. the smoothed RTT << 3 in microseconds, so
+            // `>> 3` yields the same value args[1] carries on newer kernels.
+            // The userspace metric is the smoothed RTT (`srtt_sample_*`); the
+            // measured sample (args[0] on 6.10+) would mislead dashboards.
+            let srtt_us = u64::from(read_ctx_u32(ctx, SK_OPS_SRTT_US_OFF) >> 3);
             if srtt_us > 0 {
                 emit(SockOpsRecord {
                     event_type: SOCK_OPS_EVENT_RTT_SAMPLE,
@@ -308,6 +312,12 @@ const SK_OPS_REMOTE_IP4_OFF: usize = 24;
 const SK_OPS_LOCAL_IP4_OFF: usize = 28;
 const SK_OPS_REMOTE_PORT_OFF: usize = 64;
 const SK_OPS_LOCAL_PORT_OFF: usize = 68;
+// `srtt_us` (smoothed RTT << 3, microseconds) follows `is_fullsock`@72 and
+// `snd_cwnd`@76. The kernel reads it from the full TCP socket; RTT_CB only
+// fires for one, and a non-full socket reads as 0 (no sample).
+const SK_OPS_SRTT_US_OFF: usize = 80;
+const _: () =
+    assert!(core::mem::offset_of!(aya_ebpf::bindings::bpf_sock_ops, srtt_us) == SK_OPS_SRTT_US_OFF);
 // `bytes_received` counts application-data bytes and is 8-byte aligned at 168
 // in `struct bpf_sock_ops`. If non-zero at passive-established, data arrived
 // before the sockhash handoff and there is no sound first-byte timestamp.
