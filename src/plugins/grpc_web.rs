@@ -4487,6 +4487,20 @@ pub(crate) fn first_emittable_grpc_status(value: &str) -> Option<u32> {
         .find_map(|occurrence| occurrence.trim().parse::<u32>().ok())
 }
 
+/// The terminal status of the trailer frame a buffered translated gRPC-Web
+/// response is reframed with: the frame
+/// [`sync_translated_body_trailer_frame_into`] writes (or found already
+/// identical) from `reconciled_trailers` and `http_status`. The buffered
+/// gRPC paths record this value once that sync validated the body's trailer
+/// frame, so the logged status is the one the client receives (#7811); the
+/// map-based refresh reads `grpc-status` without the frame's value checks.
+pub(crate) fn translated_trailer_frame_grpc_status(
+    reconciled_trailers: &HashMap<String, String>,
+    http_status: Option<u16>,
+) -> u32 {
+    TrailerFramePlan::new(reconciled_trailers, http_status, None, None, None).emitted_grpc_status()
+}
+
 /// Parse gRPC length-prefixed frames from a byte buffer.
 ///
 /// Returns a list of (flag, payload) tuples. Used to separate data frames

@@ -3112,10 +3112,12 @@ pub(crate) fn grpc_admission_status_from_maps(
 /// retaining HTTP 200 as the transport status.
 ///
 /// Buffered collection joins duplicate `grpc-status` occurrences with LF (see
-/// [`collect_buffered_grpc_trailers`]). Prefer the first valid numeric
-/// occurrence — the same rule gRPC-Web trailer-frame emission uses — and reject
-/// CR-bearing fields so a hostile value cannot inject an additional logical
-/// status line into the parse of a single joined field.
+/// [`collect_buffered_grpc_trailers`]). Prefer the first numeric occurrence and
+/// reject CR-bearing fields so a hostile value cannot inject an additional
+/// logical status line into the parse of a single joined field. This parse is
+/// looser than the gRPC-Web trailer frame, which also refuses non-printable
+/// occurrences: a translated gRPC-Web response records the frame's own status
+/// ([`crate::plugins::grpc_web::translated_trailer_frame_grpc_status`]), #7811.
 pub(crate) fn grpc_status_from_maps(
     trailers: &HashMap<String, String>,
     headers: &HashMap<String, String>,
@@ -3145,8 +3147,8 @@ pub(crate) fn parse_grpc_status_value(status: &str) -> u32 {
 
 /// Parse a possibly LF-joined `grpc-status` field from the buffered string map.
 fn parse_grpc_status_joined_value(status: &str) -> u32 {
-    // Match gRPC-Web trailer-frame encoding: CR is never part of the LF-join
-    // representation, so its presence means a hostile/malformed field.
+    // CR is never part of the LF-join representation, so its presence means a
+    // hostile/malformed field.
     if status.contains('\r') {
         return u32::MAX;
     }

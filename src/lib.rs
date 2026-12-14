@@ -9326,6 +9326,18 @@ pub mod _test_support {
         crate::plugins::grpc_web::build_trailer_frame(response_headers, http_status)
     }
 
+    /// The status a buffered translated gRPC-Web response records once its
+    /// body trailer frame was synced from `reconciled_trailers` (#7811).
+    pub fn translated_trailer_frame_grpc_status(
+        reconciled_trailers: &HashMap<String, String>,
+        http_status: Option<u16>,
+    ) -> u32 {
+        crate::plugins::grpc_web::translated_trailer_frame_grpc_status(
+            reconciled_trailers,
+            http_status,
+        )
+    }
+
     pub fn sync_translated_body_trailer_frame_from_trailers(
         body: &mut Vec<u8>,
         content_type: Option<&str>,

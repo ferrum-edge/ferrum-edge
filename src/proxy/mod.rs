@@ -46822,6 +46822,9 @@ async fn handle_proxy_request_inner(
                 // step below can distinguish a hook-contributed value from the
                 // backend's untouched trailer.
                 let original_trailer_set_cookie = response_trailers.get("set-cookie").cloned();
+                // Status of the reframed translated gRPC-Web trailer frame,
+                // recorded over the map-based refresh below (#7811).
+                let mut translated_frame_grpc_status: Option<u32> = None;
                 if !after_proxy_rejected {
                     // Reconcile hook mutations from the merged view back into
                     // the wire trailers: a trailer-originated key now absent
@@ -46882,6 +46885,16 @@ async fn handle_proxy_request_inner(
                             initial_response_header_policy_plugins,
                         );
                         if let Some((synced_len, true)) = stored {
+                            // The body's trailer frame now is exactly the one
+                            // built from these trailers: record its status, not
+                            // the looser map parse, so the log matches the
+                            // client (#7811).
+                            translated_frame_grpc_status = Some(
+                                crate::plugins::grpc_web::translated_trailer_frame_grpc_status(
+                                    &response_trailers,
+                                    http_status,
+                                ),
+                            );
                             plugin_response_headers
                                 .insert("content-length".to_string(), synced_len.to_string());
                         } else if stored.is_none() {
@@ -46939,6 +46952,10 @@ async fn handle_proxy_request_inner(
                     &response_headers,
                     terminal_metadata_is_body_framed,
                 );
+                if let Some(status) = translated_frame_grpc_status {
+                    ctx.metadata
+                        .insert("grpc_status".to_string(), status.to_string());
+                }
                 if response_body.is_empty() {
                     // True Trailers-Only encoding: no DATA frame, grpc-status
                     // and friends ride in the initial HEADERS with END_STREAM.
@@ -49812,6 +49829,16 @@ async fn handle_proxy_request_inner(
                 initial_response_header_policy_plugins,
             );
             if let Some((synced_len, true)) = stored {
+                // Record the status of the trailer frame the body now carries,
+                // as the direct gRPC and H3 buffered paths do (#7811).
+                ctx.metadata.insert(
+                    "grpc_status".to_string(),
+                    crate::plugins::grpc_web::translated_trailer_frame_grpc_status(
+                        &trailers,
+                        http_status,
+                    )
+                    .to_string(),
+                );
                 response_headers.insert("content-length".to_string(), synced_len.to_string());
                 // Mirror H1/H2/H3: after body-framing trailers, retire
                 // trailer-only application metadata from initial headers while
