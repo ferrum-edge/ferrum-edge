@@ -1010,7 +1010,8 @@ paths:
         (3) the shared ACME account store (`acme-accounts.json` via
         `certificate.account_id`), creating a new account only when none are available.
         Finalize the returned
-        order after the selected challenge is reachable. The same HTTPS,
+        order after the selected challenge is reachable; that finalize replaces
+        the existing certificate record without `allow_overwrite`. The same HTTPS,
         same-origin, shared 30-second fresh-DNS/TCP deadline, 64-address DNS limit,
         public-egress checks, and 1 MiB streaming response cap used for initial
         issuance apply to this renewal. An explicit `id` that names an existing
@@ -5784,6 +5785,12 @@ paths:
 
         Falls back to the in-memory cached configuration when the database is
         unavailable, indicated by the `X-Data-Source: cached` response header.
+        This includes a full export whose namespace config admission lease
+        cannot be acquired because the datastore is unreachable; the cached
+        export omits `api_specs`. A full database-backed export instead returns
+        `503` when another writer holds that lease for the whole acquisition
+        window, or when the acquisition fails and the cached config is missing
+        or holds no resources in the requested namespace.
 
         A durable security audit record is always admitted before the
         unredacted body is released (independent of
@@ -6239,7 +6246,11 @@ paths:
             admission guard is available. Guard contention or an intentionally
             retained uncertain operation instead returns the stable retryable
             namespace-admission error. Database mode with
-            `FERRUM_ADMIN_READ_ONLY=true` still returns `403`.
+            `FERRUM_ADMIN_READ_ONLY=true` still returns `403`. Once a database
+            poll has failed, the admin write gate refuses the restore before it
+            starts with `{"error": "Database is currently unavailable — admin
+            API is temporarily read-only", "failure_class": "connectivity"}`
+            until a poll succeeds; existing config was NOT deleted.
 
             When admission is lost after the clear committed (before import
             starts, during import rollback reacquisition, or after an
@@ -10771,6 +10782,16 @@ components:
             - no_durable_spool
             - destination_mismatch
             - prepare_failed
+        failure_class:
+          type: string
+          enum: [connectivity, data_integrity]
+          description: |
+            Retryability class. `connectivity` is present on the `503` the
+            admin write gate returns for every config-database mutation
+            (CRUD, specs, batch, restore) while the database is marked
+            unavailable after a failed poll, before the handler runs (issue
+            #7719), and on restore aborts caused by an unreachable database.
+            `data_integrity` marks stored data that could not be decoded.
         applied:
           type: boolean
           description: |
@@ -11176,7 +11197,13 @@ components:
         allow_overwrite:
           type: boolean
           default: false
-          description: Replace an existing ACME certificate record with the target id.
+          description: >-
+            Replace an existing ACME certificate record with the target id. Not
+            needed when the order re-issues that record (its own
+            `certificate_id`, the same ACME directory and the same domain set),
+            which is what `POST /admin/tls/acme/renew/{cert_id}` creates. Without
+            it, any other existing record returns `409` before any directory
+            request.
         allow_expired:
           type: boolean
           default: false
@@ -20948,8 +20975,11 @@ components:
           items:
             $ref: "#/components/schemas/AdminMetricsCircuitBreaker"
           description: |
-            Circuit breaker states for direct-backend proxies (no `target`) and
-            per-upstream-target breakers (`target` = `host:port`). Only proxies
+            Circuit breaker states. Upstream-backed proxies and direct-backend
+            HTTP-family proxies report one breaker per `host:port` `target`.
+            A per-proxy breaker without `target` comes from a direct-backend
+            stream proxy (`tcp`, `tcps`, `udp`, `dtls`), or from an
+            upstream-backed proxy when no upstream target was selected. Only proxies
             with circuit breaker config that have been accessed appear here.
         health_check:
           $ref: "#/components/schemas/AdminMetricsHealthCheck"
@@ -21128,9 +21158,15 @@ components:
         - **open**: Failures exceeded threshold, requests rejected with 503
         - **half_open**: Timeout elapsed, limited probe requests allowed to test recovery
 
-        Direct-backend proxies (no upstream) emit one per-proxy entry without
-        `target`. Proxies with upstream targets emit one independent breaker per
-        target and include `target` as `host:port`.
+        Proxies with upstream targets emit one independent breaker per target
+        and include `target` as `host:port`. Direct-backend HTTP-family proxies
+        (`backend_scheme` `http`/`https`, including gRPC and WebSocket traffic)
+        are keyed by the dispatched backend `host:port` (normally
+        `backend_host:backend_port`) and report it as `target` too. A
+        per-proxy entry without `target` comes from a direct-backend stream
+        proxy (`tcp`, `tcps`, `udp`, `dtls`), or from an upstream-backed proxy
+        when no upstream target was selected (for example a service-discovered
+        upstream with no endpoints).
 
         Runtime cache keys are namespace-qualified; authenticated admin output
         keeps the original resource id in `proxy_id` and exposes `namespace`
@@ -21147,9 +21183,12 @@ components:
         target:
           type: string
           description: |
-            Upstream target `host:port` this breaker is scoped to. Present for
-            per-target (upstream) breakers; omitted for direct-backend
-            (per-proxy) breakers.
+            Target `host:port` this breaker is scoped to: the upstream target,
+            or the dispatched backend (normally `backend_host:backend_port`) for
+            a direct-backend HTTP-family proxy. Omitted for a per-proxy
+            breaker: a direct-backend stream proxy (`tcp`, `tcps`, `udp`,
+            `dtls`), or an upstream-backed proxy when no upstream target was
+            selected.
           example: "10.0.2.1:8080"
         state:
           type: string
@@ -44092,7 +44131,15 @@ components:
               format: uri
               minLength: 1
               pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\s]+\]|[^/?#:\s]+)(?::[0-9]+)?(?:[/?#]\S*)?$'
-              description: ClickHouse HTTP endpoint. Must use http:// or https://, include a host, and must not contain user-info (use username/password_ref instead).
+              description: >-
+                ClickHouse HTTP endpoint. Must use http:// or https://, include
+                a host, and must not contain user-info (use
+                username/password_ref instead). A query string or fragment is
+                deprecated: the sink replaces the URL query with its own INSERT
+                parameters, so neither reaches ClickHouse. Such a URL is still
+                accepted with a configuration-load warning, and a future
+                release will refuse it; put ClickHouse settings in
+                `insert_query_params`.
             database:
               type: string
               minLength: 1
@@ -44333,8 +44380,11 @@ components:
               default: /var/lib/ferrum/chargeback-spool
               description: >-
                 Spool root. Constrained only while spooling is enabled (the
-                default): the constructor requires a nonempty, NUL-free path,
-                and ignores `dir`, `max_bytes`, `replay_interval_secs`, and
+                default): the constructor requires a nonempty, NUL-free path
+                that neither starts with a `.` component nor contains any `..`
+                component (an absolute path is recommended; a plain relative
+                path such as `spool` resolves against the gateway's working
+                directory), and ignores `dir`, `max_bytes`, `replay_interval_secs`, and
                 `delivery_queue_capacity` entirely when `enabled` is false.
             max_bytes:
               type: integer
