@@ -6430,4 +6430,12 @@ fn empty_upstream_selection_is_refused_before_the_breaker() {
     ));
     assert!(server.contains("}elseifno_upstream_target{Err(())}else{"));
     assert!(server.contains("Bytes::from_static(crate::proxy::NO_UPSTREAM_TARGET_REJECT_BODY)"));
+
+    // Diagnostic references name the phase instead of `other`.
+    let diagnostic = compact(include_str!("../../../src/diagnostic_ref.rs"));
+    let registry = diagnostic
+        .find("constGATEWAY_REJECTION_PHASES:&[&str]=&[")
+        .expect("gateway rejection phase registry");
+    let registry_end = registry + diagnostic[registry..].find("];").expect("registry end");
+    assert!(diagnostic[registry..registry_end].contains("crate::proxy::NO_UPSTREAM_TARGET_PHASE,"));
 }
