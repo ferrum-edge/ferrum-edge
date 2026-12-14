@@ -481,7 +481,7 @@ All string fields reject ASCII control characters (null bytes, escape sequences,
 - **Uniqueness**: Proxy IDs, consumer IDs, upstream IDs, plugin_config IDs, proxy names, upstream names, consumer usernames, consumer custom_ids, and consumer credentials are validated for uniqueness
 - **Referential integrity**: Proxy `upstream_id` must reference an existing upstream
 - **Plugin multiplicity**: A proxy may have multiple instances of the same plugin type (e.g., two `http_logging` for different destinations). Use `priority_override` to control execution order when needed
-- **Host/path uniqueness**: No two proxies can share overlapping host + listen_path combinations
+- **Host/path uniqueness**: No two proxies can share overlapping host + listen_path combinations. Overlap is checked within one namespace and `listen_port` scope. A catch-all proxy (empty `hosts`) overlaps every host list, so it cannot share a `listen_path` with any host-scoped proxy. An exact host and a wildcard host that covers it on the same path are accepted in file mode (the router tiers them) but refused by the Admin API in database mode. See [routing.md](routing.md#priority-rules-most-to-least-specific)
 - **Stream proxy rules**: TCP/UDP proxies require `listen_port` and must not set `listen_path`; HTTP proxies may set `listen_port` only to scope routing to one frontend port. In database mode, `listen_port` is also validated against gateway reserved ports (proxy/admin/gRPC) and checked for OS-level availability. In CP mode, local port checks are skipped since proxies run on remote DP nodes
 
 These limits are enforced during:
