@@ -829,6 +829,54 @@ extensionProviders:
     assert_eq!(mesh.ext_authz_providers[0].port, 7000);
 }
 
+/// `count` loopback ext-authz providers `p1`..`p<count>`, optionally followed
+/// by a conflicting redefinition of `p1`.
+fn numbered_providers_yaml(count: usize, conflicting_p1: bool) -> String {
+    let mut yaml = String::from("extensionProviders:\n");
+    for index in 1..=count {
+        yaml.push_str(&format!(
+            "- name: p{index}\n  envoyExtAuthzHttp:\n    service: 127.0.0.1\n    port: {}\n",
+            8000 + index
+        ));
+    }
+    if conflicting_p1 {
+        yaml.push_str("- name: p1\n  envoyExtAuthzHttp:\n    service: 127.0.0.1\n    port: 7999\n");
+    }
+    yaml
+}
+
+#[test]
+fn the_provider_ceiling_counts_admitted_providers_whatever_the_entry_order() {
+    use ferrum_edge::modes::mesh::config::MAX_MESH_EXT_AUTHZ_PROVIDERS;
+
+    // One provider over the ceiling still refuses the whole document.
+    let over = numbered_providers_yaml(MAX_MESH_EXT_AUTHZ_PROVIDERS + 1, false);
+    let error = translate(&[mesh_config_map(ROOT_NS, &over)])
+        .expect_err("more providers than the ceiling refuse the ConfigMap");
+    assert!(error.contains("more than"), "{error}");
+
+    // A later conflicting redefinition refuses `p1`, leaving exactly the
+    // ceiling admitted: the document is accepted, as it is when the
+    // redefinition comes first.
+    let at_ceiling = numbered_providers_yaml(MAX_MESH_EXT_AUTHZ_PROVIDERS + 1, true);
+    let mesh = translate(&[
+        mesh_config_map(ROOT_NS, &at_ceiling),
+        custom_policy(json!({ "name": "p2" })),
+    ])
+    .expect("the admitted providers fit the ceiling");
+    assert_eq!(
+        mesh.ext_authz_providers.len(),
+        1,
+        "only the bound provider is published"
+    );
+    let error = translate(&[
+        mesh_config_map(ROOT_NS, &at_ceiling),
+        custom_policy(json!({ "name": "p1" })),
+    ])
+    .expect_err("the refused name never binds");
+    assert!(error.contains("that entry was refused"), "{error}");
+}
+
 // ── Evaluation ordering ───────────────────────────────────────────────────
 
 fn provider(name: &str) -> MeshExtAuthzProvider {

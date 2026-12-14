@@ -244,11 +244,6 @@ fn collect_extension_providers(value: &Value, parsed: &mut ParsedMeshConfig) -> 
                     .registry
                     .ext_authz_providers
                     .insert(name.clone(), *provider);
-                if parsed.registry.ext_authz_providers.len() > MAX_MESH_EXT_AUTHZ_PROVIDERS {
-                    return Err(format!(
-                        "meshConfig.extensionProviders declares more than {MAX_MESH_EXT_AUTHZ_PROVIDERS} external authorization providers"
-                    ));
-                }
             }
             ExtensionProviderKind::UnsupportedExtAuthz => {
                 if !parsed.registry.tracing_providers.contains_key(&name) {
@@ -270,6 +265,15 @@ fn collect_extension_providers(value: &Value, parsed: &mut ParsedMeshConfig) -> 
                 }
             }
         }
+    }
+    // The ceiling counts the providers that end up admitted, checked once
+    // every entry has been classified, so a later refused redefinition that
+    // withdraws a name is counted the same whatever its position (issue
+    // #7864). Exceeding it still refuses the whole document.
+    if parsed.registry.ext_authz_providers.len() > MAX_MESH_EXT_AUTHZ_PROVIDERS {
+        return Err(format!(
+            "meshConfig.extensionProviders declares more than {MAX_MESH_EXT_AUTHZ_PROVIDERS} external authorization providers"
+        ));
     }
     Ok(())
 }
