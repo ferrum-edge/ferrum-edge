@@ -3242,4 +3242,22 @@ fn pollers_do_not_warn_on_the_standalone_full_reload_path() {
              then log it at DEBUG, never WARN:\n{standalone_arm}"
         );
     }
+
+    // A multi-namespace CP must not log the designed refusal as a
+    // per-namespace load failure: it escalates to the full-reload path the
+    // way a consumer-change refusal does.
+    let control_plane = include_str!("../../../src/modes/control_plane.rs");
+    let multi_loader = control_plane
+        .split("CP incremental load failed for namespace")
+        .next()
+        .expect("multi-namespace loader");
+    let escalation = multi_loader
+        .rsplit("Err(error) => {")
+        .next()
+        .expect("multi-namespace error arm");
+    assert!(
+        escalation.contains("is_incremental_full_reload_required(&error)")
+            && escalation.contains("is_standalone_mongo_incremental_refusal(&error)"),
+        "the multi-namespace loader must escalate the standalone refusal:\n{escalation}"
+    );
 }
