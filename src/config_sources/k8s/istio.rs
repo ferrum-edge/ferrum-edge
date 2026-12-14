@@ -8731,20 +8731,23 @@ fn telemetry_tracing_provider(
                  `{{name: \"...\"}}` (no extra fields) — provider skipped",
                 object.metadata.namespace, object.metadata.name, other
             );
-            // The Telemetry's namespace and name are the operator's own
-            // object identity (DNS-1123, validated by the API server) and are
-            // logged as-is so the affected resource can be found (issue
-            // #7814). The provider name is free-form and stays sanitized.
             tracing::warn!(
-                resource = %object.metadata.name,
-                namespace = %object.metadata.namespace,
+                resource = %sanitize_startup_cause(
+                    format!("{:?}", object.metadata.name.to_string()),
+                    &[]
+                ),
+                namespace = %sanitize_startup_cause(
+                    format!("{:?}", object.metadata.namespace.to_string()),
+                    &[]
+                ),
                 provider_name = %sanitize_startup_cause(format!("{:?}", other.to_string()), &[]),
-                "Telemetry tracing.providers[] entry is not a recognised inline provider type \
-                 (supported: zipkin/datadog/lightstep/opentelemetry); provider skipped"
+                "{}",
+                sanitize_startup_cause(&warning, &[])
             );
             record_skipped_tracing_provider(
                 acc,
                 object,
+                format!("spec.tracing[].providers[].name\0{other}"),
                 format!(
                     "spec.tracing[].providers[].name: {} is not a recognised inline provider \
                      type (supported: zipkin/datadog/lightstep/opentelemetry); provider skipped",
@@ -8784,7 +8787,7 @@ fn default_telemetry_tracing_providers(
 
 /// Longest provider name echoed into a Telemetry status entry; longer names
 /// are truncated so one object cannot bloat its own status.
-const STATUS_PROVIDER_NAME_MAX_CHARS: usize = 64;
+const STATUS_PROVIDER_NAME_MAX_CHARS: usize = 253;
 
 /// Render an operator-supplied provider name for a status entry: Debug-quoted
 /// (control characters escaped) and bounded.
@@ -8797,18 +8800,22 @@ fn status_provider_name(name: &str) -> String {
 }
 
 /// Record one skipped tracing provider for the Telemetry's status
-/// `deferred_fields` (issue #7814).
-fn record_skipped_tracing_provider(acc: &mut K8sAccumulator, object: &K8sObject, entry: String) {
-    let skipped = acc
-        .telemetry_skipped_tracing_providers
+/// `deferred_fields` (issue #7814). `key` identifies the reference in full
+/// (field and untruncated provider name) so two names that render alike are
+/// still counted separately.
+fn record_skipped_tracing_provider(
+    acc: &mut K8sAccumulator,
+    object: &K8sObject,
+    key: String,
+    entry: String,
+) {
+    acc.telemetry_skipped_tracing_providers
         .entry((
             object.metadata.namespace.clone(),
             object.metadata.name.clone(),
         ))
-        .or_default();
-    if !skipped.contains(&entry) {
-        skipped.push(entry);
-    }
+        .or_default()
+        .record(key, entry);
 }
 
 fn warn_missing_mesh_config_provider(
@@ -8833,25 +8840,16 @@ fn warn_missing_mesh_config_provider(
             object.metadata.namespace, object.metadata.name, name
         )
     };
-    // Namespace and name are logged as-is (operator's own object identity,
-    // issue #7814); the provider name stays sanitized.
-    if known_non_tracing {
-        tracing::warn!(
-            resource = %object.metadata.name,
-            namespace = %object.metadata.namespace,
-            provider_name = %sanitize_startup_cause(format!("{:?}", name.to_string()), &[]),
-            "Telemetry references a meshConfig extensionProvider that is declared but not a \
-             tracing provider type Ferrum supports (zipkin/datadog/lightstep/opentelemetry); \
-             provider skipped"
-        );
-    } else {
-        tracing::warn!(
-            resource = %object.metadata.name,
-            namespace = %object.metadata.namespace,
-            provider_name = %sanitize_startup_cause(format!("{:?}", name.to_string()), &[]),
-            "Telemetry references unknown meshConfig extensionProvider; provider skipped"
-        );
-    }
+    tracing::warn!(
+        resource = %sanitize_startup_cause(format!("{:?}", object.metadata.name.to_string()), &[]),
+        namespace = %sanitize_startup_cause(
+            format!("{:?}", object.metadata.namespace.to_string()),
+            &[]
+        ),
+        provider_name = %sanitize_startup_cause(format!("{:?}", name.to_string()), &[]),
+        "{}",
+        sanitize_startup_cause(&warning, &[])
+    );
     let reason = if known_non_tracing {
         "is declared in meshConfig.extensionProviders but is not a tracing provider type \
          Ferrum supports (zipkin/datadog/lightstep/opentelemetry)"
@@ -8861,6 +8859,7 @@ fn warn_missing_mesh_config_provider(
     record_skipped_tracing_provider(
         acc,
         object,
+        format!("{field}\0{name}"),
         format!(
             "{field}: {} {reason}; provider skipped",
             status_provider_name(name)

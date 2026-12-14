@@ -2567,7 +2567,13 @@ fn telemetry_status(
                 object.metadata.namespace.clone(),
                 object.metadata.name.clone(),
             )) {
-                deferred.extend(skipped.iter().cloned());
+                deferred.extend(skipped.entries.iter().cloned());
+                if skipped.omitted > 0 {
+                    deferred.push(format!(
+                        "{} more skipped tracing provider reference(s) not listed",
+                        skipped.omitted
+                    ));
+                }
             }
             let mut message = if sections.is_empty() {
                 "Ferrum accepted this Telemetry (no tracing/metrics/accessLogging sections)"

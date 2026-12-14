@@ -30,9 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an unrecognised type) was skipped, so no spans were exported, while the
   Telemetry reported `Accepted` with `deferred_fields: []`. Each skipped
   provider is now listed in `status.ferrum.translation.deferred_fields` and
-  summarized in the condition message. The translator warning now logs the
-  Telemetry's namespace and name instead of redacting them; the provider
-  name stays redacted in the log.
+  summarized in the condition message (at most 8 per Telemetry, then a count
+  of the rest), so the affected Telemetry identifies itself even though the
+  control-plane log keeps withholding resource and provider names.
 
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**

@@ -2357,3 +2357,33 @@ fn telemetry_unknown_tracing_provider_is_reported_as_deferred() {
         "a provider declared in meshConfig.extensionProviders is not deferred"
     );
 }
+
+/// Issue #7814: the skipped-provider report is bounded per Telemetry so one
+/// object cannot grow its own status without limit.
+#[test]
+fn telemetry_skipped_tracing_providers_are_bounded_in_status() {
+    let providers: Vec<Value> = (0..11)
+        .map(|index| json!({"name": format!("missing-{index}")}))
+        .collect();
+    let telemetry = object(
+        "telemetry.istio.io/v1",
+        "Telemetry",
+        "tel-many-unknown",
+        json!({"tracing": [{"providers": providers}]}),
+    );
+    let updates = plan_istio_status_updates(&[telemetry], options());
+    let update = update_for(&updates, "Telemetry", "tel-many-unknown");
+    let deferred: Vec<&str> =
+        update.ferrum_detail.as_ref().unwrap()["translation"]["deferred_fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+    assert_eq!(deferred.len(), 9, "{deferred:?}");
+    assert!(deferred[..8].iter().all(|f| f.contains("missing-")));
+    assert_eq!(
+        deferred[8],
+        "3 more skipped tracing provider reference(s) not listed"
+    );
+}
