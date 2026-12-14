@@ -2496,9 +2496,10 @@ impl K8sSecretReference {
             && let Some(selected) = well_known_material_key_kind(&data_key)
             && selected != kind
         {
-            return Err(MaterialError::InvalidSource {
+            // Closed-vocabulary rule: rendered unquoted (issue #7720).
+            return Err(MaterialError::IncompatibleSelector {
                 source_id,
-                details: format!(
+                rule: format!(
                     "Kubernetes Secret data key selects {selected} material, but this field \
                      expects {kind} material"
                 ),

@@ -634,6 +634,15 @@ fn selector_rules_survive_the_startup_diagnostic_sanitizer() {
             "file:///nonexistent/secret-id-7720.pem?kind=cert",
             "`kind` option selects cert material, but this field expects ca_bundle material",
         ),
+        (
+            "k8s://edge/secret-id-7720#tls.crt",
+            "Kubernetes Secret data key selects cert material, but this field expects \
+             ca_bundle material",
+        ),
+        (
+            "acme://certificates/secret-id-7720",
+            "ACME certificate source does not support ca_bundle material",
+        ),
     ] {
         let error = check(value, CA).expect_err("incompatible selector");
         assert_eq!(error.failure_class(), "invalid_source");
