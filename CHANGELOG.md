@@ -51,6 +51,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   egress screen and gateway CRLs; the shared outbound client is unchanged. When the file is
   absent the previous trust store is used. Poll failures now log the transport
   cause chain without the request URL.
+- **Every rate-limit plugin counts local-fallback decisions (#7663).**
+  `ferrum_rate_limit_local_fallback_decisions_total` only counted
+  `rate_limiting` decisions. `udp_rate_limiting`, `ws_rate_limiting`, the
+  `graphql` and `grpc_method_router` per-operation limits, and `ai_rate_limiter`
+  admission now record a decision whenever Redis is unavailable and the local
+  limiter decided.
+
 - **`api_chargeback_sink` charge rows land in ClickHouse 26.8 and later
   (#7643).** `received_at` was serialized as a bare epoch-nanosecond JSON
   integer. ClickHouse 26.8 changed `input_format_read_datetime_number_as_raw_value`

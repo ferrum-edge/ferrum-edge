@@ -406,6 +406,18 @@ pub struct RateLimitDecision {
 }
 
 impl RateLimitDecision {
+    /// Whether this decision was served on the per-process fallback budget,
+    /// by the backend's attribution or the outcome's own marker. Every
+    /// admission path counts such a decision in
+    /// `ferrum_rate_limit_local_fallback_decisions_total` (issue #7663).
+    pub fn served_on_local_fallback(&self) -> bool {
+        self.local_fallback
+            || self
+                .outcome
+                .as_ref()
+                .is_some_and(|outcome| outcome.local_fallback)
+    }
+
     /// A decision the centralized store (or a local-only backend) produced.
     fn centralized(outcome: RateLimitOutcome) -> Self {
         Self {
