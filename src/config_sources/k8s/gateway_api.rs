@@ -3655,6 +3655,7 @@ fn route_conflict_key_set(object: &K8sObject, acc: Option<&K8sAccumulator>) -> R
                         (
                             parent_ref,
                             without_catch_all_slot_listeners(
+                                object,
                                 acc,
                                 hostname,
                                 listener_keys,
@@ -5108,7 +5109,7 @@ fn route_allowed_parent_listeners_for_hostname(
     refs
 }
 
-/// The physical `(serving namespace, port)` slots on which a route attaches to
+/// The `(materialization namespace, port)` slots on which a route attaches to
 /// a hostname-less listener, i.e. where its effective hostname is the
 /// catch-all `*` (only a hostless route can intersect to `*`).
 ///
@@ -5139,18 +5140,24 @@ fn route_catch_all_listener_slots(
     )
     .into_values()
     .flatten()
-    .filter_map(|key| listener_catch_all_slot(acc, &key))
+    .filter_map(|key| listener_catch_all_slot(object, acc, &key))
     .collect()
 }
 
+/// `(materialization namespace, port)` of one listener claim: the namespace
+/// the route's proxy for this listener lands in (the same
+/// [`route_effective_serving_namespace`] mapping `route_materialization_namespaces`
+/// uses; the listener key carries its parent's namespace) and the listener
+/// port. Two claims collide in config validation only within one namespace.
 fn listener_catch_all_slot(
+    object: &K8sObject,
     acc: &K8sAccumulator,
     key: &GatewayApiListenerKey,
 ) -> Option<(String, u16)> {
     let policy = acc.gateway_api_listener_policies.get(key)?;
     let port = u16::try_from(policy.port?).ok()?;
     Some((
-        gateway_frontend_tls_slot_namespace(key, policy).to_string(),
+        route_effective_serving_namespace(object, key, policy, &key.namespace).to_string(),
         port,
     ))
 }
@@ -5158,6 +5165,7 @@ fn listener_catch_all_slot(
 /// Drop the hostnamed listener claims that share a slot with the route's own
 /// catch-all claim (see [`route_catch_all_listener_slots`]).
 fn without_catch_all_slot_listeners(
+    object: &K8sObject,
     acc: &K8sAccumulator,
     conflict_hostname: &str,
     listener_keys: BTreeSet<GatewayApiListenerKey>,
@@ -5169,7 +5177,8 @@ fn without_catch_all_slot_listeners(
     listener_keys
         .into_iter()
         .filter(|key| {
-            listener_catch_all_slot(acc, key).is_none_or(|slot| !catch_all_slots.contains(&slot))
+            listener_catch_all_slot(object, acc, key)
+                .is_none_or(|slot| !catch_all_slots.contains(&slot))
         })
         .collect()
 }
@@ -7579,6 +7588,7 @@ fn route_host_scopes_for_path(inputs: RouteHostScopeInputs<'_>) -> Vec<RouteHost
                 (
                     parent_ref,
                     without_catch_all_slot_listeners(
+                        object,
                         acc,
                         hostname,
                         listener_keys,
