@@ -3544,17 +3544,40 @@ async fn functional_cli_pool_shard_one_validates_and_starts_file_database_cp_and
 }
 
 /// Issue #7251: DP mode starts the ACME renewal scheduler, as file and
-/// database mode do. The scheduler entry point warns on a build without the
-/// `acme` feature and, with the feature, logs that it started. Either line in
-/// the DP's own output proves DP mode reached it, whichever feature set CI
-/// built. The challenge type must be valid: an unparseable one is refused at
-/// startup while auto-renew is enabled (issue #7194).
+/// database mode do, and logs that it started. The challenge type must be
+/// valid: an unparseable one is refused at startup while auto-renew is enabled
+/// (issue #7194). A build without the `acme` feature has no scheduler and
+/// refuses the flag at startup (issue #7705), so the DP must exit with that
+/// diagnostic instead of starting.
 #[ignore]
 #[tokio::test]
 async fn functional_dp_starts_acme_renewal_scheduler() {
-    const NO_FEATURE: &str =
-        "FERRUM_ACME_AUTO_RENEW_ENABLED=true but this binary was built without";
     const STARTED: &str = "ACME renewal scheduler started";
+    if !cfg!(feature = "acme") {
+        let directory = TempDir::new().unwrap();
+        let mut command = installed_cli_command(&directory, &["validate"]);
+        command
+            .env("FERRUM_MODE", "dp")
+            .env("FERRUM_DP_CP_GRPC_URLS", "http://127.0.0.1:50051")
+            .env("FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT", "true")
+            .env(
+                "FERRUM_CP_DP_GRPC_JWT_SECRET",
+                "functional-acme-feature-dp-secret-0123456789",
+            )
+            .env("FERRUM_ACME_AUTO_RENEW_ENABLED", "true")
+            .env("FERRUM_ACME_RENEW_CHALLENGE_TYPE", "http01");
+        let output = cli_contract_output(command).await;
+        let diagnostic = cli_contract_diagnostic(&output);
+        assert!(
+            !output.status.success(),
+            "a build without `acme` must refuse auto-renew: {diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("requires a build with the `acme` Cargo feature"),
+            "the refusal must name the missing feature: {diagnostic}"
+        );
+        return;
+    }
     let (mut cp, address) = start_gateway_with_one_pool_shard("cp", None).await;
     let cp_address = address.expect("cp fixture returns its gRPC listen address");
     let attempts = crate::scaffolding::ports::BIND_DROP_SPAWN_ATTEMPTS;
@@ -3579,14 +3602,11 @@ async fn functional_dp_starts_acme_renewal_scheduler() {
     }
     let mut dp = dp.expect("the final failed attempt panics");
     let output = dp
-        .wait_for_captured_output(
-            |output| output.contains(NO_FEATURE) || output.contains(STARTED),
-            Duration::from_secs(15),
-        )
+        .wait_for_captured_output(|output| output.contains(STARTED), Duration::from_secs(15))
         .await
         .expect("read dp captured output");
     assert!(
-        output.contains(NO_FEATURE) || output.contains(STARTED),
+        output.contains(STARTED),
         "DP mode must start the ACME renewal scheduler: {output}"
     );
     dp.shutdown();
