@@ -694,6 +694,11 @@ file. A `0` in the file now disables that listener. A deployment that
 mounts a `ferrum.conf` with, for example, `FERRUM_PROXY_HTTP_PORT = 8080` and
 still publishes `-p 80:8000` (or points a Service `targetPort` or probe at
 `8000`) stops receiving traffic after the image upgrade, with no startup error.
+A port from the file can also collide with another listener's default, for
+example `FERRUM_PROXY_HTTP_PORT = 9000` against the default admin HTTP port,
+which now stops startup. With HTTP/3 enabled, the QUIC (UDP) listener and the
+default `Alt-Svc` advertisement follow `FERRUM_PROXY_HTTPS_PORT`; when clients
+reach it on a different public port, set `FERRUM_HTTP3_ADVERTISED_PORT`.
 
 The built-in `HEALTHCHECK` runs `ferrum-edge health` as a separate process. It
 reads the container environment and `FERRUM_CONF_PATH` (or a default location:
@@ -713,8 +718,11 @@ is selected with `FERRUM_CONF_PATH`.
 `FERRUM_PROXY_HTTP_PORT`, `FERRUM_PROXY_HTTPS_PORT`, `FERRUM_ADMIN_HTTP_PORT` and
 `FERRUM_ADMIN_HTTPS_PORT`. Either remove those keys to keep the default ports,
 or update published ports, Service `targetPort`s and probes to the configured
-values. If a file sets `FERRUM_ADMIN_HTTP_PORT = 0`, also configure admin TLS
-or replace the built-in health check. Select the settings file with
+values. If a file sets `FERRUM_ADMIN_HTTP_PORT = 0`, configure admin TLS and
+override the built-in health check with one that can verify the admin
+certificate for its probe address, or use `ferrum-edge health --tls
+--tls-no-verify` for a self-signed certificate (see
+[docker.md](docker.md#health-check)). Select the settings file with
 `FERRUM_CONF_PATH` rather than `run -s` so the health check uses the same admin
 port as the gateway. Setting the ports with `-e` keeps the old behaviour,
 because the environment still outranks the settings file. See [docker.md → Variables the image presets](docker.md#variables-the-image-presets).
