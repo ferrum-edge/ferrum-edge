@@ -640,6 +640,7 @@ pub mod _test_support {
             local_spiffe,
             sidecar_labels,
             false,
+            &[],
             None,
         )
         .len();

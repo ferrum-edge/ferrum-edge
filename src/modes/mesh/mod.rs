@@ -9395,10 +9395,13 @@ fn authoritative_sidecar_l4_source<'a>(
     if mesh_slice.workload_spiffe_id.as_deref() != Some(local_spiffe) {
         return None;
     }
-    let source = mesh_slice
-        .local_inbound_workloads
-        .as_deref()
-        .unwrap_or(mesh_slice.workloads.as_slice());
+    let (source, services) = match mesh_slice.local_inbound_workloads.as_deref() {
+        Some(local) => (local, mesh_slice.local_inbound_services.as_slice()),
+        None => (
+            mesh_slice.workloads.as_slice(),
+            mesh_slice.services.as_slice(),
+        ),
+    };
     let local_cluster = mesh_slice
         .multi_cluster
         .as_ref()
@@ -9408,6 +9411,7 @@ fn authoritative_sidecar_l4_source<'a>(
         local_spiffe,
         &mesh_slice.labels,
         mesh_slice.labels_ambiguous,
+        services,
         local_cluster,
     );
     let first = *workloads.first()?;
@@ -11544,6 +11548,7 @@ fn materialize_sidecar_inbound_proxies(
         local_spiffe,
         sidecar_labels,
         mesh_slice.labels_ambiguous,
+        inbound_services,
         local_cluster,
     ) {
         // Route inbound traffic for the service(s) this workload backs — its own
@@ -24262,6 +24267,7 @@ fn selectable_inbound_peer_auth_ports(
         local_spiffe,
         &slice.labels,
         slice.labels_ambiguous,
+        services,
         local_cluster,
     );
 

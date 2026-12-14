@@ -15,12 +15,13 @@ use std::collections::HashMap;
 use ferrum_edge::config::types::GatewayConfig;
 use ferrum_edge::identity::spiffe::{SpiffeId, TrustDomain};
 use ferrum_edge::modes::mesh::config::{
-    AppProtocol, MeshConfig, MeshService, MeshSidecar, MeshSidecarEgress, ServicePort,
-    ServiceTargetPort, Workload, WorkloadPort, WorkloadRef, WorkloadSelector,
+    AppProtocol, MeshConfig, MeshService, MeshSidecar, MeshSidecarEgress, MultiClusterConfig,
+    ServicePort, ServiceTargetPort, Workload, WorkloadPort, WorkloadRef, WorkloadSelector,
 };
 use ferrum_edge::modes::mesh::slice::MeshSlice;
 use ferrum_edge::modes::mesh::{
-    MeshRuntimeConfig, MeshTopology, prepare_gateway_config_via_mesh_slice,
+    MeshRuntimeConfig, MeshTopology, prepare_gateway_config_from_mesh_slice,
+    prepare_gateway_config_via_mesh_slice,
 };
 
 use super::mesh_test_support::default_mesh_runtime;
@@ -132,6 +133,31 @@ fn runtime(sidecar_enforced: bool) -> MeshRuntimeConfig {
 }
 
 /// `(proxy id, backend port)` of every materialized inbound route.
+fn routes_of(prepared: &GatewayConfig) -> Vec<(String, u16)> {
+    prepared
+        .proxies
+        .iter()
+        .filter(|proxy| proxy.id.starts_with("__mesh-inbound-"))
+        .map(|proxy| (proxy.id.clone(), proxy.backend_port))
+        .collect()
+}
+
+fn canary_sidecar_with_empty_ingress() -> MeshSidecar {
+    MeshSidecar {
+        name: "canary".to_string(),
+        namespace: NAMESPACE.to_string(),
+        workload_selector: Some(WorkloadSelector {
+            labels: HashMap::from([("version".to_string(), "v2".to_string())]),
+            namespace: Some(NAMESPACE.to_string()),
+        }),
+        egress_inherits_defaults: true,
+        egress: Vec::new(),
+        ingress_declared: true,
+        ingress: Vec::new(),
+        outbound_traffic_policy: None,
+    }
+}
+
 fn inbound_routes(
     workloads: Vec<Workload>,
     services: Vec<MeshService>,
@@ -142,12 +168,7 @@ fn inbound_routes(
         &runtime(sidecars),
     )
     .expect("prepare");
-    prepared
-        .proxies
-        .iter()
-        .filter(|proxy| proxy.id.starts_with("__mesh-inbound-"))
-        .map(|proxy| (proxy.id.clone(), proxy.backend_port))
-        .collect()
+    routes_of(&prepared)
 }
 
 fn web_route() -> Vec<(String, u16)> {
@@ -247,15 +268,69 @@ fn ambiguous_candidates_with_different_container_ports_materialize_nothing() {
     // tell which candidate it is, so it does not guess a local app port.
     let mut pods = stable_pods();
     pods.push(pod("web", "v2", "uid-web-v2", "10.244.0.13", 9090));
-    let slice = MeshSlice::from_gateway_config(
-        &config(pods.clone(), vec![service("web")], false),
+    assert!(inbound_routes(pods, vec![service("web")], false).is_empty());
+}
+
+#[test]
+fn a_data_plane_with_its_own_labels_recovers_its_route_when_candidate_ports_differ() {
+    // An xDS data plane never sends its labels, so the control plane sees the
+    // ambiguity even when the pod sets `FERRUM_MESH_WORKLOAD_LABELS`. The
+    // control plane must publish the candidates rather than an empty view:
+    // the data plane merges its own labels onto the intersection, clears
+    // `labels_ambiguous`, and resolves exactly its own record.
+    let mut pods = stable_pods();
+    pods.push(pod("web", "v2", "uid-web-v2", "10.244.0.13", 9090));
+    let mut slice = MeshSlice::from_gateway_config(
+        &config(pods, vec![service("web")], false),
         runtime(false).mesh_slice_request(),
     );
+    assert!(slice.labels_ambiguous);
     assert_eq!(
         slice.local_inbound_workloads.as_ref().map(Vec::len),
-        Some(0)
+        Some(3),
+        "the control plane publishes every candidate, not an empty view"
     );
-    assert!(inbound_routes(pods, vec![service("web")], false).is_empty());
+
+    let own_labels = [
+        ("app".to_string(), "web".to_string()),
+        ("version".to_string(), "v2".to_string()),
+    ];
+    // What the xDS data plane does with a local label set
+    // (`pick_recovered_labels` / `recovered_labels_are_authoritative`).
+    slice.labels.extend(own_labels.iter().cloned());
+    slice.labels_ambiguous = false;
+    let mut runtime = runtime(false);
+    runtime.workload_labels = own_labels.into_iter().collect();
+    let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime).expect("prepare");
+    assert_eq!(
+        routes_of(&prepared),
+        vec![("__mesh-inbound-shop-web-80".to_string(), 9090)]
+    );
+}
+
+#[test]
+fn a_foreign_cluster_record_does_not_count_as_a_canary() {
+    // A same-identity record from another cluster is never a local candidate,
+    // so a Sidecar that only it would select cannot suppress the local route.
+    let mut foreign = pod("web", "v2", "uid-east-v2", "10.250.0.13", APP_PORT);
+    foreign.cluster = Some("east".to_string());
+    let mut pods = stable_pods();
+    pods.push(foreign);
+    let config = GatewayConfig {
+        mesh: Some(Box::new(MeshConfig {
+            workloads: pods,
+            services: vec![service("web")],
+            sidecars: vec![namespace_sidecar(), canary_sidecar_with_empty_ingress()],
+            multi_cluster: Some(MultiClusterConfig {
+                local_cluster: Some("west".to_string()),
+                ..MultiClusterConfig::default()
+            }),
+            ..MeshConfig::default()
+        })),
+        ..GatewayConfig::default()
+    };
+    let prepared = prepare_gateway_config_via_mesh_slice(config, &runtime(true)).expect("prepare");
+    assert_eq!(routes_of(&prepared), web_route());
 }
 
 #[test]
@@ -285,19 +360,7 @@ fn a_canary_with_its_own_sidecar_ingress_is_not_routed_from_the_intersection() {
     // the canary. Candidates that select different Sidecars stay unresolved.
     let mut pods = stable_pods();
     pods.push(pod("web", "v2", "uid-web-v2", "10.244.0.13", APP_PORT));
-    let canary_sidecar = MeshSidecar {
-        name: "canary".to_string(),
-        namespace: NAMESPACE.to_string(),
-        workload_selector: Some(WorkloadSelector {
-            labels: HashMap::from([("version".to_string(), "v2".to_string())]),
-            namespace: Some(NAMESPACE.to_string()),
-        }),
-        egress_inherits_defaults: true,
-        egress: Vec::new(),
-        ingress_declared: true,
-        ingress: Vec::new(),
-        outbound_traffic_policy: None,
-    };
+    let canary_sidecar = canary_sidecar_with_empty_ingress();
     let config = GatewayConfig {
         mesh: Some(Box::new(MeshConfig {
             workloads: pods,
@@ -340,14 +403,8 @@ fn explicit_labels_keep_the_exact_identity_rule() {
     let prepared =
         prepare_gateway_config_via_mesh_slice(config(pods, vec![service("web")], false), &runtime)
             .expect("prepare");
-    let routes: Vec<(String, u16)> = prepared
-        .proxies
-        .iter()
-        .filter(|proxy| proxy.id.starts_with("__mesh-inbound-"))
-        .map(|proxy| (proxy.id.clone(), proxy.backend_port))
-        .collect();
     assert_eq!(
-        routes,
+        routes_of(&prepared),
         vec![("__mesh-inbound-shop-web-80".to_string(), 9090)]
     );
 }
