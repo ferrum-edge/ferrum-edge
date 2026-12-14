@@ -147,6 +147,31 @@ generate_secrets() {
     unset pg_password mysql_password root_password
 }
 
+# Compose CLI errors raised before or while containers start (a host port that
+# is already allocated, a bind source the Docker host cannot see, an
+# unreachable daemon) carry no credentials: generated passwords reach Compose
+# only as file secrets. Print only lines matching these fixed patterns, never
+# the raw Compose output, and never container logs.
+readonly COMPOSE_ERROR_PATTERN='port is already allocated|address already in use|Bind for |bind source path|no such file or directory|permission denied|Cannot connect to the Docker daemon|pull access denied|manifest unknown|no space left on device'
+
+start_fixtures() {
+    local compose_log="$CERTS_DIR/compose-up.log" matched line
+    if compose up -d --wait --wait-timeout "$HEALTH_TIMEOUT" >/dev/null 2>"$compose_log"; then
+        rm -f "$compose_log"
+        return
+    fi
+    matched=$(grep -Ei -- "$COMPOSE_ERROR_PATTERN" "$compose_log" \
+        | LC_ALL=C tr -cd '[:print:]\n' | cut -c1-300 | head -n 5) || true
+    rm -f "$compose_log"
+    if [[ -n "$matched" ]]; then
+        while IFS= read -r line; do
+            printf 'docker compose: %s\n' "$line" >&2
+        done <<<"$matched"
+        die "docker compose could not start the SQL TLS fixtures (see the Compose error above)."
+    fi
+    die "SQL TLS SELECT 1 readiness failed within the startup budget."
+}
+
 main() {
     local cleanup_requested=0 allow_repo_dir=0 cert_dir name parent repo
     case "${1:-}" in
@@ -186,6 +211,8 @@ main() {
             ;;
     esac
     command -v openssl >/dev/null 2>&1 || die "openssl is not installed."
+    docker compose version >/dev/null 2>&1 || die \
+        "Docker Compose v2 is not available as 'docker compose'; install or repair the Compose CLI plugin."
     [[ ! -e "$CERTS_DIR" && ! -L "$CERTS_DIR" ]] || die \
         "Fixture directory already exists; clean up deliberately before generating fresh secrets."
     for name in "$PG_CONTAINER" "$MYSQL_CONTAINER"; do
@@ -199,8 +226,7 @@ main() {
     generate_certs
     generate_secrets
     log "Starting SQL TLS fixtures on 127.0.0.1:15432 and 127.0.0.1:13306."
-    compose up -d --wait --wait-timeout "$HEALTH_TIMEOUT" >/dev/null 2>&1 \
-        || die "SQL TLS SELECT 1 readiness failed within the startup budget."
+    start_fixtures
     log "Verified TLS SQL probes succeeded."
     log "Private credentials: $CERTS_DIR/connections.env (do not print or commit)."
     log "Certificates: $CERTS_DIR"
