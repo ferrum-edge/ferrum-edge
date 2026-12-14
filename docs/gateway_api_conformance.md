@@ -566,7 +566,9 @@ without a restart. These bounds are deliberate and tested:
   its accept gate, not on the next retry tick. Retiring the old listener also
   shuts its connections down gracefully, as process shutdown does: they take
   no new requests, an idle HTTP/1 keep-alive connection is closed with no
-  response, and HTTP/2 and HTTP/3 connections receive `GOAWAY`. A request
+  response, and HTTP/2 connections receive `GOAWAY`. HTTP/3 connections
+  receive `GOAWAY` too, except when `FERRUM_SHUTDOWN_DRAIN_SECONDS` is `0`,
+  where the QUIC endpoint can close before it is sent. A request
   already in flight keeps the class it was admitted with and runs to
   completion. HTTP/1 adds `Connection: close` to it if its response headers
   were not sent yet, and closes the connection afterwards. An HTTP/3 request

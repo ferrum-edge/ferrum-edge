@@ -40,10 +40,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connection the old listener accepted is answered `421 Misdirected Request`.
   Retiring the listener also shuts those connections down gracefully: an idle
   HTTP/1 keep-alive connection is closed with no response, HTTP/2 and HTTP/3
-  get `GOAWAY`, and an in-flight request finishes under its admitted class
-  (HTTP/3 only within the shutdown drain budget). Only a request racing that
-  close gets the `421`. No request is ever served under the old class; only
-  the documented client outcome changed.
+  get `GOAWAY` (HTTP/3 only with a non-zero shutdown drain budget), and an
+  in-flight request finishes under its admitted class (HTTP/3 only within that
+  budget). Only a request racing that close gets the `421`. No request is
+  admitted under the old class after the retirement; only the documented
+  client outcome changed.
 
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
