@@ -17,6 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
+  inbound routes unmaterialized (#7636).** A workload is local only when every
+  label on it (on Kubernetes, the Pod's complete label set) matches the
+  configured value, so the documented `app=…,version=…` example matched no
+  Deployment Pod — the controller adds `pod-template-hash` — and every inbound
+  request returned 404 with no diagnostic. The identity rule is unchanged; the
+  sidecar now logs a rate-limited `No local workload matches
+  FERRUM_MESH_WORKLOAD_LABELS` warning naming the label keys the value omits, and
+  `docs/mesh.md`, `docs/configuration.md` and `ferrum.conf` document supplying
+  the complete set (with a downward-API `pod-template-hash` example) or leaving
+  it unset.
+
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
   The HTTP/3 cross-protocol plain bridge's three remaining direct request-side
   error terminals — `413` for an oversized declared `Content-Length` on a

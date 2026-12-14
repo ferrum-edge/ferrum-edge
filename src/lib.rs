@@ -607,6 +607,30 @@ pub mod _test_support {
         crate::tls::source::open_resolved_tenant_file(root, resolved)
     }
 
+    /// Label keys that keep same-identity workloads from matching a sidecar's
+    /// configured labels (issue #7636), and whether any workload resolves as
+    /// local under them.
+    pub fn local_workload_label_gaps_for_test(
+        workloads: &[crate::modes::mesh::config::Workload],
+        local_spiffe: &str,
+        sidecar_labels: &std::collections::BTreeMap<String, String>,
+    ) -> (std::collections::BTreeSet<String>, usize) {
+        let gaps = crate::modes::mesh::slice::local_workload_label_gaps(
+            workloads,
+            local_spiffe,
+            sidecar_labels,
+            None,
+        );
+        let resolved = crate::modes::mesh::slice::resolve_local_workloads(
+            workloads,
+            local_spiffe,
+            sidecar_labels,
+            None,
+        )
+        .len();
+        (gaps, resolved)
+    }
+
     pub fn apply_destination_rules_with_tenant_roots_for_test(
         config: &mut crate::config::types::GatewayConfig,
         runtime: &crate::modes::mesh::MeshRuntimeConfig,
