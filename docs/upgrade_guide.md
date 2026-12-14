@@ -40,9 +40,11 @@ breaking: check each section below before deploying a build from `main`.
 
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 
-**Breaking.** When a `response_transformer` instance that has body rules (a
-rule with `"target": "body"`) applies to a request, a backend `HEAD` response
-is now sent without `Content-Length`. This happens whatever the response
+**Breaking.** When an enabled `response_transformer` instance that has body
+rules (a rule with `"target": "body"`) applies to a request, a backend `HEAD`
+response is now sent without `Content-Length`. (A mesh instance whose
+`runtime_overlay_scope` gate resolves to off runs no rules and keeps the
+length.) This happens whatever the response
 `Content-Type`, so it also covers non-JSON responses (files, images, archives)
 whose `HEAD` length was correct and equal to the `GET` length on 1.1.1. Body
 rules only ever rewrite JSON, but the length is removed on every backend
@@ -51,15 +53,17 @@ still change the `Content-Type` before a `GET`'s body rules decide.
 
 Unchanged: `GET` responses, instances with header rules only, and `HEAD`
 responses the gateway generates itself (a `serverless_function` terminate
-response, a `response_caching` replay, a plugin rejection), which keep the
-length the gateway derived from the body it holds. A `response_caching` `HEAD`
-entry stored without `Content-Length` is now replayed without the field
-instead of as `Content-Length: 0`.
+response, a plugin rejection, a `response_caching` replay), which keep the
+length the gateway derived from the body it holds, or the stored length for a
+cache replay. A `response_caching` `HEAD` entry stored without
+`Content-Length` (the origin omitted it, or body rules removed it on the miss)
+is now replayed without the field, on any route, instead of as
+`Content-Length: 0`.
 
-**Who is affected.** Routes covered by a `response_transformer` plugin config
-with body rules, either at `global` scope (every proxy in the namespace) or
-attached to a proxy (`proxy` / `proxy_group` scope, listed in the proxy's
-`plugins`), that also serve downloads or other non-JSON content to clients
+**Who is affected.** Routes covered by an enabled `response_transformer`
+plugin config with body rules, either at `global` scope or attached to a proxy
+(`proxy` / `proxy_group` scope, listed in the proxy's `plugins`), that also
+serve downloads or other non-JSON content to clients
 that read the length from `HEAD`: download managers, sync tools, resumable
 uploaders/downloaders, and object-storage `HeadObject`-style clients. Those
 clients get no length on such routes after the upgrade.
@@ -71,7 +75,7 @@ with a body rule:
 
   ```bash
   jq -r '.plugin_configs[]
-         | select(.plugin_name == "response_transformer"
+         | select(.plugin_name == "response_transformer" and .enabled
                   and any(.config.rules[]?; .target == "body"))
          | [.namespace, .id, .scope, (.proxy_id // "-"), .enabled] | @tsv' backup.json
   ```
@@ -80,7 +84,7 @@ with a body rule:
 
   ```sql
   SELECT namespace, id, scope, proxy_id, enabled FROM plugin_configs
-   WHERE plugin_name = 'response_transformer'
+   WHERE plugin_name = 'response_transformer' AND enabled = 1
      AND config LIKE '%"target":"body"%';
   ```
 
@@ -88,21 +92,26 @@ with a body rule:
 
   ```js
   db.plugin_configs.find(
-    { plugin_name: "response_transformer", "config.rules.target": "body" },
+    { plugin_name: "response_transformer", enabled: true, "config.rules.target": "body" },
     { _id: 0, namespace: 1, id: 1, scope: 1, proxy_id: 1, enabled: 1 })
   ```
 
 - File mode: look for `plugin_name: response_transformer` entries under
   `plugin_configs` whose `rules` contain `target: body`.
 
-A `global` result covers every proxy in its namespace; a `proxy` or
-`proxy_group` result covers the proxies whose `plugins` list names its `id`.
-Check whether any of those proxies serve downloads.
+A `proxy` or `proxy_group` result covers the proxies whose `plugins` list
+names its `id`. A `global` result covers every proxy in its namespace except
+those that attach their own `response_transformer`: a proxy-scoped instance
+of the same plugin replaces the global one on that proxy, so such a proxy is
+affected only if its own instance has body rules. Check whether any affected
+proxy serves downloads.
 
 **How to fix.** Keep `response_transformer` body rules off routes that serve
 downloads: scope the plugin to the JSON routes (`proxy` or `proxy_group`
-scope on those proxies only) instead of `global`, or move the download paths
-to a proxy that does not carry the body rules. Header-only
+scope on those proxies only) instead of `global`, give a download proxy its
+own header-only `response_transformer` (it replaces the global instance
+there), or move the download paths to a proxy that does not carry the body
+rules. Header-only
 `response_transformer` instances are not affected.
 
 ## Upgrading to 1.1.1

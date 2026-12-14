@@ -166,17 +166,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request (on the proxy or at global scope), the backend's `Content-Length` is
   removed from the `HEAD` response whatever its `Content-Type`, including
   non-JSON responses (files, images, archives) whose length was correct and
-  equal to the `GET` length. Header-only `response_transformer` instances,
-  `GET` responses and gateway-generated `HEAD` responses (a
-  `serverless_function` terminate response, a cache replay, a plugin
-  rejection) keep their length. Affected: clients that size or resume
+  equal to the `GET` length. Header-only `response_transformer` instances
+  (a proxy-scoped instance replaces a global one on that proxy), `GET`
+  responses and gateway-generated `HEAD` responses (a `serverless_function`
+  terminate response, a plugin rejection, a cache replay of a stored length)
+  keep their length. Affected: clients that size or resume
   downloads from `HEAD` (download managers, sync tools, object-storage
   `HeadObject`-style clients) get no length on such routes. Before upgrading,
-  list the `response_transformer` plugin configs with a `"target": "body"`
-  rule and check which routes they cover; keep body rules off routes that serve
+  list the enabled `response_transformer` plugin configs with a
+  `"target": "body"` rule and check which routes they cover; keep body rules off routes that serve
   downloads, or scope the plugin to the JSON routes only. A `response_caching`
   `HEAD` entry stored without `Content-Length` is now replayed without the
-  field instead of as `Content-Length: 0`. See
+  field, on any route, instead of as `Content-Length: 0`. See
   [docs/upgrade_guide.md](docs/upgrade_guide.md#head-responses-lose-content-length-under-response_transformer-body-rules-7652).
 
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
