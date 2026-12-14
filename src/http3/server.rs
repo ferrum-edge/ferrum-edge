@@ -552,6 +552,7 @@ fn boxed_finalize_h3_request_buffer_capacity_rejection<'a>(
         plugin_execution_ns,
         request_path,
         &H3_REQUEST_BUFFER_CAPACITY_REFUSAL,
+        "on_final_request_body",
     )
 }
 
@@ -583,6 +584,43 @@ fn boxed_finalize_h3_request_body_too_large_rejection<'a>(
         plugin_execution_ns,
         request_path,
         &H3_REQUEST_BODY_TOO_LARGE_REFUSAL,
+        "on_final_request_body",
+    )
+}
+
+/// A request body refused as too large before any backend dispatch: an
+/// oversized declared `Content-Length`, or an upload buffered for a plugin
+/// phase (`authenticate`, `authorize`, `before_proxy`) that outgrew its
+/// ceiling. The same `413` / gRPC `RESOURCE_EXHAUSTED` refusal as
+/// [`boxed_finalize_h3_request_body_too_large_rejection`], committed through
+/// the reject-path decorators, the committed-response hooks, and the
+/// transaction log under `phase`, as HTTP/1.1 and HTTP/2 commit it (#7744).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn boxed_finalize_h3_request_body_too_large_before_dispatch<'a>(
+    stream: &'a mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    state: &'a ProxyState,
+    plugins: &'a [Arc<dyn Plugin>],
+    ctx: &'a mut RequestContext,
+    http_flavor: HttpFlavor,
+    grpc_web_response_content_type: Option<&'a str>,
+    start_time: std::time::Instant,
+    plugin_execution_ns: &'a mut u64,
+    request_path: &'a str,
+    phase: &'static str,
+) -> BoxedH3RejectFuture<'a> {
+    boxed_finalize_h3_dispatch_body_refusal(
+        stream,
+        state,
+        plugins,
+        ctx,
+        http_flavor,
+        grpc_web_response_content_type,
+        start_time,
+        plugin_execution_ns,
+        request_path,
+        &H3_REQUEST_BODY_TOO_LARGE_REFUSAL,
+        phase,
     )
 }
 
@@ -598,6 +636,7 @@ fn boxed_finalize_h3_dispatch_body_refusal<'a>(
     plugin_execution_ns: &'a mut u64,
     request_path: &'a str,
     refusal: &'static H3DispatchBodyRefusal,
+    phase: &'static str,
 ) -> BoxedH3RejectFuture<'a> {
     Box::pin(async move {
         let mut headers = HashMap::new();
@@ -617,7 +656,7 @@ fn boxed_finalize_h3_dispatch_body_refusal<'a>(
             start_time,
             plugin_execution_ns,
             request_path,
-            "on_final_request_body",
+            phase,
             false,
         )
         .await;
@@ -5003,16 +5042,18 @@ async fn handle_h3_request(
                 return Ok(());
             }
             Ok(Err(RetainRejection::TooLarge)) => {
-                record_h3_flavor_aware_reject(&state, http_flavor, 413);
-                send_h3_error_flavor_aware_with_policy(
+                // Logged, counted and decorated as on HTTP/1.1 and HTTP/2 (#7744).
+                boxed_finalize_h3_request_body_too_large_before_dispatch(
                     &mut stream,
+                    &state,
+                    &plugins,
+                    &mut ctx,
                     http_flavor,
                     grpc_web_response_content_type,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    r#"{"error":"Request body exceeds maximum size"}"#,
-                    crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
-                    "Request body exceeds maximum size",
-                    initial_response_header_policy_plugins.as_ref(),
+                    start_time,
+                    &mut plugin_execution_ns,
+                    &path,
+                    "request_body_refused_before_authenticate",
                 )
                 .await?;
                 return Ok(());
@@ -5236,16 +5277,18 @@ async fn handle_h3_request(
                     return Ok(());
                 }
                 Ok(Err(RetainRejection::TooLarge)) => {
-                    record_h3_flavor_aware_reject(&state, http_flavor, 413);
-                    send_h3_error_flavor_aware_with_policy(
+                    // Logged, counted and decorated as on HTTP/1.1 and HTTP/2 (#7744).
+                    boxed_finalize_h3_request_body_too_large_before_dispatch(
                         &mut stream,
+                        &state,
+                        &plugins,
+                        &mut ctx,
                         http_flavor,
                         grpc_web_response_content_type,
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        r#"{"error":"Request body exceeds maximum size"}"#,
-                        crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
-                        "Request body exceeds maximum size",
-                        initial_response_header_policy_plugins.as_ref(),
+                        start_time,
+                        &mut plugin_execution_ns,
+                        &path,
+                        "request_body_refused_before_authorize",
                     )
                     .await?;
                     return Ok(());
@@ -5318,16 +5361,18 @@ async fn handle_h3_request(
 
         if let Some(body_data) = prebuffered_body_data.as_ref() {
             if body_limit > 0 && body_data.len() > body_limit {
-                record_h3_flavor_aware_reject(&state, http_flavor, 413);
-                send_h3_error_flavor_aware_with_policy(
+                // Logged, counted and decorated as on HTTP/1.1 and HTTP/2 (#7744).
+                boxed_finalize_h3_request_body_too_large_before_dispatch(
                     &mut stream,
+                    &state,
+                    &plugins,
+                    &mut ctx,
                     http_flavor,
                     grpc_web_response_content_type,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    r#"{"error":"Request body exceeds maximum size"}"#,
-                    crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
-                    "Request body exceeds maximum size",
-                    initial_response_header_policy_plugins.as_ref(),
+                    start_time,
+                    &mut plugin_execution_ns,
+                    &path,
+                    "request_body_refused_before_authorize",
                 )
                 .await?;
                 return Ok(());
@@ -5541,16 +5586,18 @@ async fn handle_h3_request(
                 return Ok(());
             }
             Ok(Err(RetainRejection::TooLarge)) => {
-                record_h3_flavor_aware_reject(&state, http_flavor, 413);
-                send_h3_error_flavor_aware_with_policy(
+                // Logged, counted and decorated as on HTTP/1.1 and HTTP/2 (#7744).
+                boxed_finalize_h3_request_body_too_large_before_dispatch(
                     &mut stream,
+                    &state,
+                    &plugins,
+                    &mut ctx,
                     http_flavor,
                     grpc_web_response_content_type,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    r#"{"error":"Request body exceeds maximum size"}"#,
-                    crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
-                    "Request body exceeds maximum size",
-                    initial_response_header_policy_plugins.as_ref(),
+                    start_time,
+                    &mut plugin_execution_ns,
+                    &path,
+                    "request_body_refused_before_before_proxy",
                 )
                 .await?;
                 return Ok(());
@@ -5624,16 +5671,18 @@ async fn handle_h3_request(
         && let Some(body_data) = prebuffered_body_data.as_ref()
     {
         if before_proxy_body_limit > 0 && body_data.len() > before_proxy_body_limit {
-            record_h3_flavor_aware_reject(&state, http_flavor, 413);
-            send_h3_error_flavor_aware_with_policy(
+            // Logged, counted and decorated as on HTTP/1.1 and HTTP/2 (#7744).
+            boxed_finalize_h3_request_body_too_large_before_dispatch(
                 &mut stream,
+                &state,
+                &plugins,
+                &mut ctx,
                 http_flavor,
                 grpc_web_response_content_type,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                r#"{"error":"Request body exceeds maximum size"}"#,
-                crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
-                "Request body exceeds maximum size",
-                initial_response_header_policy_plugins.as_ref(),
+                start_time,
+                &mut plugin_execution_ns,
+                &path,
+                "request_body_refused_before_before_proxy",
             )
             .await?;
             return Ok(());
@@ -6323,16 +6372,19 @@ async fn handle_h3_request(
             )
             .await?;
         } else {
-            record_h3_flavor_aware_reject(&state, http_flavor, 413);
-            send_h3_error_flavor_aware_with_policy(
+            // Logged, counted and decorated like every other request-body
+            // refusal, under the phase HTTP/1.1 and HTTP/2 use (#7744).
+            boxed_finalize_h3_request_body_too_large_before_dispatch(
                 &mut stream,
+                &state,
+                &plugins,
+                &mut ctx,
                 http_flavor,
                 grpc_web_response_content_type,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                r#"{"error":"Request body exceeds maximum size"}"#,
-                crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
-                "Request body exceeds maximum size",
-                initial_response_header_policy_plugins.as_ref(),
+                start_time,
+                &mut plugin_execution_ns,
+                &original_request_path,
+                crate::diagnostic_ref::REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE,
             )
             .await?;
         }

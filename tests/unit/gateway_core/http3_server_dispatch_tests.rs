@@ -6399,3 +6399,61 @@ fn h3_post_rewrite_rejections_log_the_original_request_path() {
         );
     }
 }
+
+/// Issue #7744: every H3 request-body `413` refused before dispatch (the
+/// declared `Content-Length` fast path and the uploads buffered for
+/// `authenticate`, `authorize` and `before_proxy`) commits through the shared
+/// finalizer, which runs the reject-path decorators and the committed-response
+/// hooks and writes the transaction log, under the phase HTTP/1.1 and HTTP/2
+/// use. None writes an unlogged, undecorated `413`.
+#[test]
+fn h3_pre_dispatch_request_body_413s_are_logged_and_decorated() {
+    let server = include_str!("../../../src/http3/server.rs");
+    assert!(
+        !server.contains("record_h3_flavor_aware_reject(&state, http_flavor, 413);"),
+        "a pre-dispatch 413 must not bypass the transaction log"
+    );
+    let helper = server
+        .split("fn boxed_finalize_h3_request_body_too_large_before_dispatch<'a>(")
+        .nth(1)
+        .expect("pre-dispatch 413 finalizer")
+        .split("\n}\n")
+        .next()
+        .expect("bounded pre-dispatch 413 finalizer");
+    assert!(helper.contains("&H3_REQUEST_BODY_TOO_LARGE_REFUSAL,"));
+    assert!(helper.contains("phase,"));
+    let refusal = server
+        .split("fn boxed_finalize_h3_dispatch_body_refusal<'a>(")
+        .nth(1)
+        .expect("shared dispatch-body refusal")
+        .split("\n}\n")
+        .next()
+        .expect("bounded shared dispatch-body refusal");
+    assert!(refusal.contains("finalize_h3_terminal_body_rejection_with_headers("));
+    assert!(refusal.contains("phase,"));
+
+    let fast_path = server
+        .split("// Enforce request body size limit via Content-Length fast path.")
+        .nth(1)
+        .expect("H3 Content-Length fast path")
+        .split("// Finalize a body that can affect response streaming")
+        .next()
+        .expect("bounded H3 Content-Length fast path");
+    assert!(fast_path.contains("boxed_finalize_h3_request_body_too_large_before_dispatch("));
+    assert!(
+        fast_path.contains("crate::diagnostic_ref::REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE")
+    );
+    assert!(!fast_path.contains("send_h3_error_flavor_aware_with_policy("));
+
+    for (phase, expected) in [
+        ("\"request_body_refused_before_authenticate\"", 1),
+        ("\"request_body_refused_before_authorize\"", 2),
+        ("\"request_body_refused_before_before_proxy\"", 2),
+    ] {
+        assert_eq!(
+            server.matches(phase).count(),
+            expected,
+            "the buffered pre-plugin 413s log under {phase}"
+        );
+    }
+}
