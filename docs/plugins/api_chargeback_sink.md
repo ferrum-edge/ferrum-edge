@@ -8,6 +8,11 @@ sinks on disjoint proxies are allowed; fan-out from one transaction is not.
 Independent sinks mint different `event_id` values, so ClickHouse cannot deduplicate
 their rows. A scoped sink replaces the global sink on that proxy.
 
+Only transactions with an identified consumer (a mapped gateway Consumer or an
+external authenticated identity) are charged: anonymous traffic produces no row,
+whatever its status or byte counts. Shadow/mirror transactions are never charged
+either. Put an authentication plugin on every proxy whose traffic must be billed.
+
 An explicitly configured `price_per_call: 0` meters matching calls with
 `call_count: 1` and zero call charge, even without bandwidth pricing. An unmatched
 status has no row unless bandwidth pricing applies. Successful WebSocket
@@ -1375,8 +1380,17 @@ Prometheus counters are cumulative. Metrics:
 - `chargeback_sink_spool_dead_letter_rows_total`
 - `chargeback_sink_spool_unbound_files` (records not bound to a live destination identity; never replayed or deleted; a lower bound when the rate-limited warning reports `scan_truncated=true`)
 - `chargeback_sink_spool_unbound_namespaces` (same bounded-scan lower-bound semantics)
+- `chargeback_sink_queue_retained_bytes` (retained export and spool-delivery bytes under `batch.buffer_max_bytes`)
+- `chargeback_sink_queue_byte_budget_exhausted_total` (export admissions refused by that retained-byte budget)
+- `chargeback_sink_spool_jobs_enqueued_total`, `chargeback_sink_spool_jobs_written_total` (jobs accepted and written by the async spool delivery worker)
+- `chargeback_sink_spool_jobs_lost_total`, `chargeback_sink_spool_events_lost_total` (spool delivery jobs, and the events in them, dropped under saturation or write failure)
 - `chargeback_sink_export_latency_seconds`
 - `chargeback_sink_snapshot_emits_total` in snapshot mode
+- `chargeback_sink_snapshot_entries`, `chargeback_sink_snapshot_retained_bytes` (snapshot accumulator identities and estimated retained bytes)
+- `chargeback_sink_snapshot_cardinality_rejections_total` (snapshot charges that could be neither accumulated nor overflow-spooled under the hard budgets)
+- `chargeback_sink_snapshot_overflow_spooled_total`, `chargeback_sink_snapshot_overflow_pending_total` (overflow charges durably spooled, or staged for the next emission)
+- `chargeback_sink_snapshot_late_charges_dropped_total` (snapshot charges whose record hook ran after the generation closed admission; see above)
+- `chargeback_sink_snapshot_finalizations_pending_bytes`, `chargeback_sink_snapshot_finalizations_oldest_age_seconds` (retained state and age of pending snapshot finalizations)
 
 Per-instance identity, generation, configuration, and counters are available
 from the authenticated status endpoint. Prometheus deliberately does not add a
@@ -1392,7 +1406,19 @@ certificate or hostname verification, so Basic Auth credentials are never sent
 over cleartext. Configure mTLS with `clickhouse.tls.client_cert_file`
 and `clickhouse.tls.client_key_file` when ClickHouse requires client
 authentication. Both files must be configured together; an incomplete pair is
-refused at admission rather than at serving startup. Keep `password_ref`
+refused at admission rather than at serving startup.
+
+Two settings relax server verification, and both default to the safe value:
+
+- `clickhouse.tls.verify_hostname` (default `true`): `false` skips the hostname
+  check. It requires `clickhouse.tls.ca_file` (the server certificate is still
+  verified against that pinned bundle) or `clickhouse.tls.insecure_skip_verify:
+  true`; without either it is refused at admission.
+- `clickhouse.tls.insecure_skip_verify` (default `false`): `true` disables
+  server certificate verification entirely.
+
+Either relaxation is refused when `clickhouse.password_ref` is set, and both are
+refused in FIPS `enforce` mode (see [fips.md](../fips.md)). Keep `password_ref`
 pointed at an environment variable resolved by Ferrum's existing secret
 materialization; do not place credentials directly in plugin config.
 
