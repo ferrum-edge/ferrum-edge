@@ -12236,9 +12236,9 @@ mod inner {
             after_sequence: u64,
         ) -> Result<IncrementalResult, anyhow::Error> {
             if !self.replica_set_configured() {
-                anyhow::bail!(
-                    "standalone MongoDB uses non-transactional config_changes writes; forcing full reload"
-                );
+                return Err(anyhow::Error::new(
+                    crate::config::db_backend::StandaloneMongoIncrementalUnsupported,
+                ));
             }
             let start = std::time::Instant::now();
             let poll_timestamp = crate::time_compat::UtcTimestamp::now();

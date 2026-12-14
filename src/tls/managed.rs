@@ -982,7 +982,7 @@ impl ManagedSourceReference {
                 MaterialKind::Crl => ManagedMaterialPart::Crl,
                 MaterialKind::Jwks => ManagedMaterialPart::Jwks,
                 MaterialKind::Ocsp => ManagedMaterialPart::Ocsp,
-                MaterialKind::Unknown => return Err(ManagedTlsError::InvalidId("managed TLS source must include #cert, #key, #ca-bundle, #crl, #ocsp, or #jwks for unknown material kind".to_string())),
+                MaterialKind::Unknown => return Err(ManagedTlsError::IncompatibleReference("managed TLS source must include #cert, #key, #ca-bundle, #crl, #ocsp, or #jwks for unknown material kind".to_string())),
             },
         };
         if fallback_kind != MaterialKind::Unknown && part.material_kind() != fallback_kind {
