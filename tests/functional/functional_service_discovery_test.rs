@@ -464,8 +464,8 @@ plugin_configs: []
     );
 }
 
-/// Answer 200 and count the requests whose request line names `/probe`, so
-/// startup traffic such as pool warmup is not counted.
+/// Answer 200 and count every request that reaches this listener, including
+/// startup traffic such as pool warmup or capability probes.
 async fn start_counting_probe_server_on(
     listener: TcpListener,
     probe_hits: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -476,12 +476,7 @@ async fn start_counting_probe_server_on(
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 4096];
                 let n = stream.read(&mut buf).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]);
-                if request
-                    .lines()
-                    .next()
-                    .is_some_and(|line| line.contains("/probe"))
-                {
+                if n > 0 {
                     probe_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 let body = r#"{"server":"legacy-backend-host"}"#;
@@ -574,7 +569,8 @@ plugin_configs: []
     assert_eq!(
         probe_hits.load(std::sync::atomic::Ordering::SeqCst),
         0,
-        "the proxy's own backend_host must never be dialed while upstream_id is set"
+        "the proxy's own backend_host must never be dialed while upstream_id is set, \
+         not by the request and not by startup pool warmup"
     );
 
     gw.shutdown();

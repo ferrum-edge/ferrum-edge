@@ -1665,8 +1665,10 @@ fn collect_reqwest_warmup_candidates_for_proxy(
     // is nothing to warm — do NOT synthesize a `:0` candidate from the empty
     // backend. A direct-backend proxy has no LB-selected target, so dispatch
     // resolves nothing either (`resolve_effective_proxy_for_target(_, None)`
-    // borrows the base proxy) — mirror that exactly.
-    if targets.is_empty() && !proxy.backend_host.is_empty() {
+    // borrows the base proxy) — mirror that exactly. A proxy bound to an
+    // upstream never dials its own `backend_host`, even while that upstream
+    // has no targets (#7778), so it warms nothing here either.
+    if targets.is_empty() && proxy.upstream_id.is_none() && !proxy.backend_host.is_empty() {
         targets.push((
             proxy.backend_host.clone(),
             proxy.backend_port,
@@ -12722,6 +12724,27 @@ impl ProxyState {
         }
         if let Some(tls) = destination.backend_tls.as_ref() {
             effective_proxy.resolved_tls = tls.clone();
+        }
+
+        // A rule that keeps the base proxy's upstream (for example a
+        // redirect-only rule) dispatches to that upstream's targets, never to
+        // the proxy's own `backend_host` (#7778): probe those targets, and
+        // nothing while the upstream has none.
+        if let Some(upstream_id) = effective_proxy.upstream_id.as_deref() {
+            if let Some(upstream) = upstream_map.get(&(base_proxy.namespace.as_str(), upstream_id))
+            {
+                for target in &upstream.targets {
+                    if crate::proxy::hbone_pool::target_hbone_cross_cluster(target) {
+                        continue;
+                    }
+                    let probe_target =
+                        BackendCapabilityProbeTarget::from_proxy(&effective_proxy, Some(target));
+                    if seen.insert(probe_target.key.clone()) {
+                        targets.push(probe_target);
+                    }
+                }
+            }
+            return;
         }
 
         let probe_target = BackendCapabilityProbeTarget::from_proxy(&effective_proxy, None);
