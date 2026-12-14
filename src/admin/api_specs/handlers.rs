@@ -2714,9 +2714,13 @@ async fn validate_bundle(
                     let transport_changed = existing_proxy
                         .map(|p| p.dispatch_kind.is_udp() != proxy.dispatch_kind.is_udp())
                         .unwrap_or(false);
+                    // Another fleet binds an unserved namespace's listeners
+                    // on other hosts, so this host's sockets say nothing about
+                    // them (issue #7716; same rule as Proxy::after_validate).
                     let should_probe =
                         (existing_proxy.is_none() || port_changed || transport_changed)
-                            && !shares_existing_stream_port;
+                            && !shares_existing_stream_port
+                            && crate::admin::namespace_served_by_local_data_plane(state, namespace);
                     if should_probe
                         && let Err(error) = crate::admin::crud::check_port_available(
                             port,

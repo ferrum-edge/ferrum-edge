@@ -3531,7 +3531,7 @@ fn active_data_plane_namespace(state: &AdminState) -> Option<&str> {
 /// own mode checks decide those cases) or `namespace` is the one it serves;
 /// `false` for a namespace this process stores but never routes (issue
 /// #7716), whose listeners another fleet binds on other hosts.
-fn namespace_served_by_local_data_plane(state: &AdminState, namespace: &str) -> bool {
+pub(crate) fn namespace_served_by_local_data_plane(state: &AdminState, namespace: &str) -> bool {
     active_data_plane_namespace(state).is_none_or(|active| active == namespace)
 }
 

@@ -623,5 +623,39 @@ async fn unserved_namespace_stream_proxy_skips_the_host_port_probe() {
     .await;
     assert_eq!(status, 201, "batch into an unserved namespace: {body}");
     assert_eq!(unserved.as_deref(), Some("true"));
+
+    // API specs manage stream proxies too and share the probe.
+    let spec = |proxy_id: &str| {
+        json!({
+            "openapi": "3.1.0",
+            "info": {"title": proxy_id, "version": "1.0.0"},
+            "x-ferrum-proxy": tcp_proxy_payload(proxy_id, port),
+        })
+    };
+    let (status, _, body) = request(
+        reqwest::Method::POST,
+        &base,
+        "/api-specs",
+        Some("ferrum"),
+        Some(&spec("served-spec-tcp")),
+    )
+    .await;
+    assert_eq!(
+        status, 422,
+        "a served-namespace spec keeps the probe: {body}"
+    );
+    assert!(
+        body.to_string().contains("is not available on the host"),
+        "{body}"
+    );
+    let (status, _, body) = request(
+        reqwest::Method::POST,
+        &base,
+        "/api-specs",
+        Some("other3"),
+        Some(&spec("spec-tcp")),
+    )
+    .await;
+    assert_eq!(status, 201, "a spec in an unserved namespace: {body}");
     drop(held);
 }
