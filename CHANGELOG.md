@@ -147,6 +147,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still succeeded. Helm CI now parses the rendered documents and requires one
   metrics Service per scraped Deployment.
 
+- **Security: a client-offered WebSocket subprotocol the backend does not select no
+  longer fails the backend handshake.** When a client offered a
+  `Sec-WebSocket-Protocol` and a direct `ws://`/`wss://` (or Unix-socket)
+  backend accepted the upgrade without selecting one, as RFC 6455 allows, the
+  gateway refused the backend's valid `101`, answered `502`, and counted the
+  attempt as a backend failure, so a few such upgrades could open the route's
+  circuit breaker for all of its traffic. The same happened when the backend
+  selected a token the client offered on a second `Sec-WebSocket-Protocol`
+  field line. The gateway now relays the `101` without a subprotocol (or with
+  the selected one); a backend that selects a subprotocol the client did not
+  offer is still refused. Carried as vendored tungstenite patch 006.
+  The `ws_logging` collector connection uses the same client, so a collector
+  that selects none of the offered subprotocols is now accepted too.
+
 - **`tcp_logging` no longer loses the first batch after the collector restarts
   (#7644).** Nothing read from the cached collector connection, so after the
   collector closed it (restart, crash, rolling deploy) the next batch was
