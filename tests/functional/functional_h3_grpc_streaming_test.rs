@@ -1327,3 +1327,126 @@ async fn h3_grpc_shutdown_completes_trailers_after_goaway() {
         "drain must not drop gRPC trailers, got {trailers:?}"
     );
 }
+
+/// Wait for the `stdout_logging` transaction entry of `proxy_id`.
+async fn wait_for_transaction_entry(harness: &GatewayHarness, proxy_id: &str) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let logs = harness.captured_combined().unwrap_or_default();
+        if let Some(entry) = logs
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+            .find(|entry| {
+                entry.get("proxy_id").and_then(serde_json::Value::as_str) == Some(proxy_id)
+            })
+        {
+            return entry;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("no transaction entry for {proxy_id}; captured output:\n{logs}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+// #7824: a gateway-authored gRPC failure on the HTTP/3 frontend (here the
+// backend refuses the connection) records the status the client receives,
+// UNAVAILABLE, and the `grpc_backend_error` phase, on both the streaming bridge
+// and the buffered bridge, as the HTTP/1.1 and HTTP/2 gRPC path does. Before
+// the fix the log said UNKNOWN (2) and `prometheus_metrics` had no status label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_grpc_gateway_backend_failure_logs_the_sent_status() {
+    // A port with nothing listening: every dial is refused.
+    let closed = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind closed backend port");
+    let backend_port = closed.local_addr().unwrap().port();
+    drop(closed);
+
+    let route = |id: &str, listen_path: &str, buffer_response: bool| {
+        let mut proxy = json!({
+            "id": id,
+            "listen_path": listen_path,
+            "backend_scheme": "https",
+            "backend_host": "127.0.0.1",
+            "backend_port": backend_port,
+            "strip_listen_path": true,
+            "backend_connect_timeout_ms": 2000,
+            "backend_read_timeout_ms": 5000,
+            "backend_write_timeout_ms": 5000,
+            "backend_tls_verify_server_cert": false,
+        });
+        if buffer_response {
+            proxy["response_body_mode"] = json!("buffer");
+        }
+        proxy
+    };
+    let config = json!({
+        "version": "1",
+        "proxies": [
+            route("h3-grpc-refused-streaming", "/streaming", false),
+            route("h3-grpc-refused-buffered", "/buffered", true),
+        ],
+        "consumers": [],
+        "upstreams": [],
+        "plugin_configs": [{
+            "id": "h3-grpc-refused-log",
+            "plugin_name": "stdout_logging",
+            "scope": "global",
+            "enabled": true,
+            "config": {},
+        }],
+    });
+    let yaml = serde_yaml::to_string(&config).expect("yaml serialize");
+    let (harness, https_port) = spawn_h3_grpc_gateway_with_yaml(yaml, &[]).await;
+    let client = Http3Client::insecure().expect("h3 client");
+
+    for (proxy_id, listen_path) in [
+        ("h3-grpc-refused-streaming", "/streaming"),
+        ("h3-grpc-refused-buffered", "/buffered"),
+    ] {
+        let url = format!("https://127.0.0.1:{https_port}{listen_path}/echo.Echo/Unary");
+        let mut stream = open_grpc_stream_with_retry(&client, &url).await;
+        stream.send_message(b"ping").await.expect("send message");
+        stream.finish().await.expect("finish");
+        let (status, headers) = stream.recv_response().await.expect("recv response");
+        let trailers = stream
+            .recv_body_and_trailers()
+            .await
+            .map(|(_, trailers)| trailers)
+            .unwrap_or_default();
+        assert_eq!(status.as_u16(), 200, "{proxy_id}: gRPC rides on HTTP 200");
+        let sent = headers
+            .get("grpc-status")
+            .or_else(|| trailers.get("grpc-status"))
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        assert_eq!(
+            sent.as_deref(),
+            Some("14"),
+            "{proxy_id}: a refused backend is answered UNAVAILABLE"
+        );
+
+        let entry = wait_for_transaction_entry(&harness, proxy_id).await;
+        assert_eq!(
+            entry.get("grpc_status").and_then(serde_json::Value::as_u64),
+            Some(14),
+            "{proxy_id}: the log must record the status the client received: {entry}"
+        );
+        assert_eq!(
+            entry
+                .pointer("/metadata/grpc_status")
+                .and_then(serde_json::Value::as_str),
+            Some("14"),
+            "{proxy_id}: {entry}"
+        );
+        assert_eq!(
+            entry
+                .pointer("/metadata/rejection_phase")
+                .and_then(serde_json::Value::as_str),
+            Some("grpc_backend_error"),
+            "{proxy_id}: {entry}"
+        );
+    }
+}
