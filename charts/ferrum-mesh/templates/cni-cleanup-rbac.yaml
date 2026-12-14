@@ -34,7 +34,8 @@
 {{- /* Also while CNI is off but the node-agent still removes an earlier
        revision's chain (issue #7853), so `helm uninstall` cleans a node that
        was down during the disabling rollout. */ -}}
-{{- $cniDisabledCleanup := eq (include "ferrum-mesh.nodeAgentCniDisabledCleanup" .) "true" }}
+{{- $cniCleanup := include "ferrum-mesh.nodeAgentCniDisabledCleanup" . | fromJson }}
+{{- $cniDisabledCleanup := $cniCleanup.cleanup }}
 {{- if and .Values.nodeAgent.enabled $cni (or $cni.enabled $cniDisabledCleanup) $uninstall.enabled }}
 apiVersion: v1
 kind: ServiceAccount

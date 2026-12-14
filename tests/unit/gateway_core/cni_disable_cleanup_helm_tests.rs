@@ -1,13 +1,21 @@
-//! Static ferrum-mesh chart contracts for removing a chained CNI configuration
-//! when `nodeAgent.cni.enabled` is turned off (issue #7853), without requiring
-//! a local `helm` binary. The live CNI lifecycle suite covers the node side.
+//! ferrum-mesh chart contracts for removing a chained CNI configuration when
+//! `nodeAgent.cni.enabled` is turned off (issue #7853). The static tests need no
+//! `helm` binary; `the_auto_decision_renders_from_the_installed_daemonset`
+//! renders the chart with `lookup` stubbed (helm is preinstalled on the CI
+//! runners, and the test fails on CI without it). The live CNI lifecycle suite
+//! covers the node side of `ferrum-cni uninstall`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const LOOKUP: &str = r#"lookup "apps/v1" "DaemonSet" .Release.Namespace "ferrum-mesh-node-agent""#;
+
+fn chart_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("charts/ferrum-mesh")
+}
 
 fn read_chart(rel: &str) -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("charts/ferrum-mesh")
-        .join(rel);
+    let path = chart_dir().join(rel);
     std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read charts/ferrum-mesh/{rel}: {e}"))
 }
@@ -17,92 +25,77 @@ fn define_body<'a>(helpers: &'a str, name: &str) -> &'a str {
         .find(&format!("{{{{- define \"{name}\" -}}}}"))
         .unwrap_or_else(|| panic!("missing define {name}"));
     let rest = &helpers[start..];
-    let end = rest.find("\n{{- define ").unwrap_or(rest.len());
+    let end = rest[1..]
+        .find("{{- define ")
+        .map(|i| i + 1)
+        .unwrap_or(rest.len());
     &rest[..end]
 }
 
-/// The disabled-cleanup decision only applies while CNI is off, honors all
-/// three modes, and in `auto` keys on the installed DaemonSet carrying either
-/// the installer (CNI being turned off now) or the cleanup step itself (sticky,
-/// so a node that missed the first disabling rollout is still cleaned).
+/// The decision applies only while CNI is off and the node-agent is on, and
+/// reads the installed DaemonSet through one `lookup`.
 #[test]
-fn disabled_cleanup_helper_detects_a_previous_cni_install() {
+fn disabled_cleanup_helpers_key_on_the_installed_daemonset() {
     let helpers = read_chart("templates/_helpers.tpl");
-    let body = define_body(&helpers, "ferrum-mesh.nodeAgentCniDisabledCleanup");
-    assert!(
-        body.contains("{{- if and .Values.nodeAgent.enabled (not $cni.enabled) -}}"),
-        "cleanup must never render while CNI is on:\n{body}"
-    );
-    for needle in [
-        r#"default "auto" $cni.cleanupWhenDisabled"#,
-        r#"eq $mode "always""#,
-        r#"eq $mode "auto""#,
-        r#"lookup "apps/v1" "DaemonSet" .Release.Namespace "ferrum-mesh-node-agent""#,
-        r#""ferrum-cni-installer" "ferrum-cni-disabled-cleanup""#,
-    ] {
-        assert!(body.contains(needle), "helper lost {needle}:\n{body}");
+    assert_eq!(helpers.matches(LOOKUP).count(), 1, "exactly one lookup");
+    let installed = define_body(&helpers, "ferrum-mesh.installedNodeAgentCni");
+    assert!(installed.contains(LOOKUP));
+    assert!(installed.contains(r#""ferrum-cni-installer" "ferrum-cni-disabled-cleanup""#));
+    for env in ["HOST_BIN_DIR", "HOST_CONF_DIR", "CONF_FILE_NAME"] {
+        assert!(installed.contains(env), "installed paths lose {env}");
     }
+    let decision = define_body(&helpers, "ferrum-mesh.nodeAgentCniDisabledCleanup");
+    assert!(
+        decision.contains("{{- if and .Values.nodeAgent.enabled (not $cni.enabled) -}}"),
+        "cleanup must never render while CNI is on:\n{decision}"
+    );
+    let validation = read_chart("templates/validation.yaml");
+    assert!(validation.contains(r#"{{- include "ferrum-mesh.validateNodeAgentCniRemoval" . -}}"#));
 }
 
-/// The node-agent DaemonSet runs `ferrum-cni uninstall` before the agent when
-/// CNI is off and cleanup is needed, scoped to this release's owner, with the
-/// host CNI directories mounted, and only in the branch where CNI is off.
+/// The node-agent DaemonSet runs an owner-scoped `ferrum-cni uninstall` in the
+/// CNI-off branch only, at the helper's (installed) paths.
 #[test]
 fn node_agent_runs_owner_scoped_uninstall_while_cni_is_disabled() {
     let ds = read_chart("templates/node-agent-daemonset.yaml");
-    let decision = r#"{{- $cniDisabledCleanup := eq (include "ferrum-mesh.nodeAgentCniDisabledCleanup" .) "true" }}"#;
-    assert!(
-        ds.contains(decision),
-        "DaemonSet must use the shared helper"
-    );
-
+    assert!(ds.contains(
+        r#"{{- $cniCleanup := include "ferrum-mesh.nodeAgentCniDisabledCleanup" . | fromJson }}"#
+    ));
     let start = ds
         .find("{{- else if $cniDisabledCleanup }}\n      initContainers:")
         .expect("cleanup init container is the else branch of the CNI installer");
-    let block = &ds[start
-        ..start
-            + ds[start..]
-                .find("containers:\n        - name: ferrum-edge")
-                .expect("main container follows")];
+    let len = ds[start..]
+        .find("containers:\n        - name: ferrum-edge")
+        .expect("main container follows");
+    let block = &ds[start..start + len];
     for needle in [
         "- name: ferrum-cni-disabled-cleanup",
         "- /app/ferrum-cni\n            - uninstall",
-        "- name: HOST_BIN_DIR",
-        "- name: HOST_CONF_DIR",
-        "- name: CONF_FILE_NAME",
+        "value: {{ $cniCleanup.hostBinDir | quote }}",
+        "value: {{ $cniCleanup.hostConfDir | quote }}",
+        "value: {{ $cniCleanup.confFileName | quote }}",
         "- name: EXPECTED_OWNER\n              value: {{ $cniOwnerId | quote }}",
         "allowPrivilegeEscalation: false",
         "drop: [\"ALL\"]",
-        "- name: host-cni-bin",
-        "- name: host-cni-conf",
     ] {
         assert!(
             block.contains(needle),
             "cleanup init container lost {needle}:\n{block}"
         );
     }
-    assert!(
-        !block.contains("EXPECTED_GENERATION"),
-        "the cleanup must remove whichever revision's chain this release owns:\n{block}"
-    );
-    assert!(
-        ds.contains("{{- else if $cniDisabledCleanup }}\n        - name: host-cni-bin"),
-        "the cleanup volumes must render with the cleanup container"
-    );
+    assert!(!block.contains("$cni.host") && !block.contains("$cni.confFileName"));
+    assert!(!block.contains("EXPECTED_GENERATION"));
 }
 
-/// `helm uninstall` must still clean a node that missed the disabling rollout,
-/// so the pre-delete hook and its RBAC render whenever the disabled cleanup is
-/// active, not only while CNI is on.
+/// `helm uninstall` still cleans a node that missed the disabling rollout.
 #[test]
 fn uninstall_hook_stays_while_disabled_cleanup_is_active() {
     for rel in [
         "templates/cni-uninstall-hook.yaml",
         "templates/cni-cleanup-rbac.yaml",
     ] {
-        let template = read_chart(rel);
         assert!(
-            template.contains(
+            read_chart(rel).contains(
                 "{{- if and .Values.nodeAgent.enabled $cni (or $cni.enabled $cniDisabledCleanup) $uninstall.enabled }}"
             ),
             "{rel} must render while the disabled cleanup is active"
@@ -110,11 +103,9 @@ fn uninstall_hook_stays_while_disabled_cleanup_is_active() {
     }
 }
 
-/// The value is a closed enum defaulting to `auto`.
 #[test]
 fn cleanup_when_disabled_is_a_documented_enum() {
-    let values = read_chart("values.yaml");
-    assert!(values.contains("    cleanupWhenDisabled: auto\n"));
+    assert!(read_chart("values.yaml").contains("    cleanupWhenDisabled: auto\n"));
     let schema: serde_json::Value =
         serde_json::from_str(&read_chart("values.schema.json")).expect("schema json");
     let field = schema
@@ -124,4 +115,155 @@ fn cleanup_when_disabled_is_a_documented_enum() {
         field.get("enum"),
         Some(&serde_json::json!(["auto", "always", "never"]))
     );
+}
+
+// ── Rendering with `lookup` stubbed ─────────────────────────────────────────
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("create dir");
+    for entry in std::fs::read_dir(from).expect("read chart dir") {
+        let entry = entry.expect("dir entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("file type").is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copy chart file");
+        }
+    }
+}
+
+/// A chart copy whose `lookup` returns `.Values.fakeInstalledDs` instead.
+fn stubbed_chart(root: &Path) -> PathBuf {
+    let chart = root.join("ferrum-mesh");
+    copy_dir(&chart_dir(), &chart);
+    let helpers_path = chart.join("templates/_helpers.tpl");
+    let helpers = std::fs::read_to_string(&helpers_path).expect("helpers");
+    assert_eq!(helpers.matches(LOOKUP).count(), 1);
+    std::fs::write(
+        &helpers_path,
+        helpers.replace(LOOKUP, "(.Values.fakeInstalledDs | default dict)"),
+    )
+    .expect("write helpers");
+    let schema_path = chart.join("values.schema.json");
+    let mut schema: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&schema_path).expect("schema"))
+            .expect("schema json");
+    schema["properties"]["fakeInstalledDs"] = serde_json::json!({"type": "object"});
+    std::fs::write(&schema_path, schema.to_string()).expect("write schema");
+    chart
+}
+
+fn installed(init_containers: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"fakeInstalledDs": {"spec": {"template": {"spec": {
+        "initContainers": init_containers
+    }}}}})
+}
+
+fn render(chart: &Path, values: &serde_json::Value, sets: &[&str]) -> Result<String, String> {
+    let file = chart.with_file_name(format!("values-{}.json", sets.join("_").replace('/', "-")));
+    std::fs::write(&file, values.to_string()).expect("write values");
+    let mut cmd = Command::new("helm");
+    cmd.args(["template", "ferrum"])
+        .arg(chart)
+        .args(["--namespace", "ferrum", "-f"])
+        .arg(&file);
+    for set in sets {
+        cmd.args(["--set", set]);
+    }
+    let out = cmd.output().expect("run helm");
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+fn helm_available() -> bool {
+    let found = Command::new("helm")
+        .arg("version")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    if !found {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "helm must be available on CI to exercise the lookup-driven chart decision"
+        );
+        eprintln!("skipping: no helm binary on PATH");
+    }
+    found
+}
+
+/// Issue #7853 review: the `auto` decision, the installed paths and the
+/// node-agent removal guard, rendered for real against a stubbed `lookup`.
+#[test]
+fn the_auto_decision_renders_from_the_installed_daemonset() {
+    if !helm_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let chart = stubbed_chart(tmp.path());
+    let with_installer = installed(serde_json::json!([
+        {"name": "ferrum-cni-rollback", "env": [{"name": "HOST_BIN_DIR", "value": "/wrong"}]},
+        {"name": "ferrum-cni-installer", "env": [
+            {"name": "HOST_BIN_DIR", "value": "/custom/bin"},
+            {"name": "HOST_CONF_DIR", "value": "/custom/net.d"},
+            {"name": "CONF_FILE_NAME", "value": "05-custom.conflist"}
+        ]}
+    ]));
+    let with_cleanup = installed(serde_json::json!([{"name": "ferrum-cni-disabled-cleanup"}]));
+    let without = installed(serde_json::json!([{"name": "something-else"}]));
+    let cleans = |rendered: &str| rendered.contains("- name: ferrum-cni-disabled-cleanup");
+    let hook = |rendered: &str| rendered.contains("name: ferrum-mesh-cni-cleanup\n");
+
+    for (values, mode, expected) in [
+        (&with_installer, "auto", true),
+        (&with_cleanup, "auto", true),
+        (&without, "auto", false),
+        (&without, "always", true),
+        (&with_installer, "never", false),
+    ] {
+        let mode_set = format!("nodeAgent.cni.cleanupWhenDisabled={mode}");
+        let rendered = render(&chart, values, &["nodeAgent.enabled=true", &mode_set])
+            .unwrap_or_else(|e| panic!("render {mode}: {e}"));
+        assert_eq!(cleans(&rendered), expected, "{mode} cleanup for {values}");
+        assert_eq!(
+            hook(&rendered),
+            expected,
+            "{mode} uninstall hook for {values}"
+        );
+    }
+
+    // The cleanup and the hook use the installed paths, never the rollback's.
+    let rendered = render(&chart, &with_installer, &["nodeAgent.enabled=true"]).expect("render");
+    assert!(rendered.contains("value: \"/custom/bin\""));
+    assert!(rendered.contains("value: \"05-custom.conflist\""));
+    assert!(rendered.contains("path: /custom/net.d"));
+    assert!(!rendered.contains("/wrong"));
+    assert!(!rendered.contains("00-ferrum.conflist"));
+
+    // CNI on: the installer, never the cleanup.
+    let rendered = render(
+        &chart,
+        &with_installer,
+        &["nodeAgent.enabled=true", "nodeAgent.cni.enabled=true"],
+    )
+    .expect("render");
+    assert!(!cleans(&rendered));
+
+    // Removing the node-agent while its installer is live is refused…
+    let error = render(&chart, &with_installer, &["nodeAgent.enabled=false"])
+        .expect_err("removing the node-agent with a live CNI installer must fail");
+    assert!(error.contains("issue #7853"), "{error}");
+    // …unless the operator opts out, or the chain was already being removed.
+    render(
+        &chart,
+        &with_installer,
+        &[
+            "nodeAgent.enabled=false",
+            "nodeAgent.cni.cleanupWhenDisabled=never",
+        ],
+    )
+    .expect("never skips the guard");
+    render(&chart, &with_cleanup, &["nodeAgent.enabled=false"]).expect("cleanup-only is fine");
 }

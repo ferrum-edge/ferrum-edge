@@ -52,7 +52,8 @@
 */ -}}
 {{- $cniOwnerId := printf "%s/%s" .Release.Namespace .Release.Name }}
 {{- $cniRollback := dict "enabled" false }}
-{{- $cniDisabledCleanup := eq (include "ferrum-mesh.nodeAgentCniDisabledCleanup" .) "true" }}
+{{- $cniCleanup := include "ferrum-mesh.nodeAgentCniDisabledCleanup" . | fromJson }}
+{{- $cniDisabledCleanup := $cniCleanup.cleanup }}
 {{- if and $cni $cni.enabled }}
 {{- $cniSocketPath = printf "%s/%s" $cni.hostSocketDir $cni.socketFileName }}
 {{- if $cni.rollback }}{{ $cniRollback = $cni.rollback }}{{ end }}
@@ -413,11 +414,11 @@ spec:
             - uninstall
           env:
             - name: HOST_BIN_DIR
-              value: {{ $cni.hostBinDir | quote }}
+              value: {{ $cniCleanup.hostBinDir | quote }}
             - name: HOST_CONF_DIR
-              value: {{ $cni.hostConfDir | quote }}
+              value: {{ $cniCleanup.hostConfDir | quote }}
             - name: CONF_FILE_NAME
-              value: {{ $cni.confFileName | quote }}
+              value: {{ $cniCleanup.confFileName | quote }}
             - name: EXPECTED_OWNER
               value: {{ $cniOwnerId | quote }}
           securityContext:
@@ -430,9 +431,9 @@ spec:
               drop: ["ALL"]
           volumeMounts:
             - name: host-cni-bin
-              mountPath: {{ $cni.hostBinDir }}
+              mountPath: {{ $cniCleanup.hostBinDir }}
             - name: host-cni-conf
-              mountPath: {{ $cni.hostConfDir }}
+              mountPath: {{ $cniCleanup.hostConfDir }}
       {{- end }}
       containers:
         - name: ferrum-edge
@@ -697,11 +698,11 @@ spec:
         {{- else if $cniDisabledCleanup }}
         - name: host-cni-bin
           hostPath:
-            path: {{ $cni.hostBinDir }}
+            path: {{ $cniCleanup.hostBinDir }}
             type: DirectoryOrCreate
         - name: host-cni-conf
           hostPath:
-            path: {{ $cni.hostConfDir }}
+            path: {{ $cniCleanup.hostConfDir }}
             type: DirectoryOrCreate
         {{- end }}
         {{- if $nodeAgentPublishesRegistry }}

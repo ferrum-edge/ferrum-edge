@@ -1681,8 +1681,39 @@ acknowledgement.
 {{- end -}}
 
 {{/*
+Find the CNI lifecycle init container (`ferrum-cni-installer` or
+`ferrum-cni-disabled-cleanup`) in the INSTALLED node-agent DaemonSet and
+return its CNI paths as JSON: {"found": bool, "installer": bool, "hostBinDir",
+"hostConfDir", "confFileName"} (issue #7853). `lookup` sees nothing under
+`helm template` or a client-side dry run, so there "found" is false.
+*/}}
+{{- define "ferrum-mesh.installedNodeAgentCni" -}}
+{{- $out := dict "found" false "installer" false -}}
+{{- $installed := lookup "apps/v1" "DaemonSet" .Release.Namespace "ferrum-mesh-node-agent" -}}
+{{- if $installed -}}
+{{- range (dig "spec" "template" "spec" "initContainers" (list) $installed) -}}
+{{- $name := toString (get . "name") -}}
+{{- if and (not $out.found) (has $name (list "ferrum-cni-installer" "ferrum-cni-disabled-cleanup")) -}}
+{{- $_ := set $out "found" true -}}
+{{- $_ := set $out "installer" (eq $name "ferrum-cni-installer") -}}
+{{- range (get . "env" | default (list)) -}}
+{{- $envName := toString (get . "name") -}}
+{{- $envValue := toString (get . "value" | default "") -}}
+{{- if and (eq $envName "HOST_BIN_DIR") $envValue -}}{{- $_ := set $out "hostBinDir" $envValue -}}{{- end -}}
+{{- if and (eq $envName "HOST_CONF_DIR") $envValue -}}{{- $_ := set $out "hostConfDir" $envValue -}}{{- end -}}
+{{- if and (eq $envName "CONF_FILE_NAME") $envValue -}}{{- $_ := set $out "confFileName" $envValue -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end -}}
+
+{{/*
 Whether the node-agent DaemonSet must remove a Ferrum-owned chained CNI
-configuration while `nodeAgent.cni.enabled` is false (issue #7853).
+configuration while `nodeAgent.cni.enabled` is false (issue #7853), and the
+host paths that cleanup must use. Returns JSON:
+{"cleanup": bool, "hostBinDir", "hostConfDir", "confFileName"}.
 
 Turning CNI off with `helm upgrade` removes the installer, the rollback watcher
 and the node-agent's CNI socket, but not the conflist on each node, which then
@@ -1694,33 +1725,50 @@ every node.
 - `auto` (default): only when the installed node-agent DaemonSet still carries
   the CNI installer (CNI is being turned off now) or this cleanup step (a
   previous disabling upgrade, kept until the operator says `never`, so a node
-  that was down during that rollout is still cleaned). `lookup` sees nothing
-  under `helm template` or a client-side dry run, so those render no cleanup.
-- `always`: render it whenever CNI is off, e.g. after disabling CNI with a chart
-  that predates this step, or under a GitOps tool that cannot `lookup`.
-- `never`: never render it.
+  that was down during that rollout is still cleaned).
+- `always`: whenever CNI is off, e.g. after disabling CNI with a chart that
+  predates this step, or under a GitOps tool that cannot `lookup`.
+- `never`: never.
 
-Returns "true" or "".
+The paths are the INSTALLED container's when `lookup` finds one, so changing
+`hostBinDir`/`hostConfDir`/`confFileName` in the same upgrade that turns CNI
+off still removes the chain where it was installed; otherwise the values'.
 */}}
 {{- define "ferrum-mesh.nodeAgentCniDisabledCleanup" -}}
 {{- $cni := .Values.nodeAgent.cni | default dict -}}
+{{- $out := dict "cleanup" false "hostBinDir" $cni.hostBinDir "hostConfDir" $cni.hostConfDir "confFileName" $cni.confFileName -}}
 {{- if and .Values.nodeAgent.enabled (not $cni.enabled) -}}
 {{- $mode := toString (default "auto" $cni.cleanupWhenDisabled) -}}
-{{- if eq $mode "always" -}}
-true
-{{- else if eq $mode "auto" -}}
-{{- $found := false -}}
-{{- $installed := lookup "apps/v1" "DaemonSet" .Release.Namespace "ferrum-mesh-node-agent" -}}
-{{- if $installed -}}
-{{- range (dig "spec" "template" "spec" "initContainers" (list) $installed) -}}
-{{- if has (toString (get . "name")) (list "ferrum-cni-installer" "ferrum-cni-disabled-cleanup") -}}
-{{- $found = true -}}
+{{- if ne $mode "never" -}}
+{{- $installed := include "ferrum-mesh.installedNodeAgentCni" . | fromJson -}}
+{{- if or (eq $mode "always") $installed.found -}}
+{{- $_ := set $out "cleanup" true -}}
+{{- end -}}
+{{- if $installed.found -}}
+{{- range $key := list "hostBinDir" "hostConfDir" "confFileName" -}}
+{{- if hasKey $installed $key -}}{{- $_ := set $out $key (get $installed $key) -}}{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- if $found -}}
-true
 {{- end -}}
+{{- toJson $out -}}
+{{- end -}}
+
+{{/*
+Refuse an upgrade that removes the node-agent while its installed DaemonSet
+still runs the CNI installer (issue #7853): nothing would then remove the
+chained conflist, and every pod ADD on every node would fail against a socket
+nothing serves. Turn CNI off first (the node-agent then removes the chain),
+then remove the node-agent. `nodeAgent.cni.cleanupWhenDisabled=never` skips
+this check. `lookup` sees nothing under `helm template`, so it never fires
+there.
+*/}}
+{{- define "ferrum-mesh.validateNodeAgentCniRemoval" -}}
+{{- $cni := .Values.nodeAgent.cni | default dict -}}
+{{- if and (not .Values.nodeAgent.enabled) (ne (toString (default "auto" $cni.cleanupWhenDisabled)) "never") -}}
+{{- $installed := include "ferrum-mesh.installedNodeAgentCni" . | fromJson -}}
+{{- if $installed.installer -}}
+{{- fail "nodeAgent.enabled=false would remove the node-agent while its DaemonSet still runs the CNI installer: the chained CNI configuration would stay on every node and fail every pod ADD (issue #7853). Upgrade with nodeAgent.enabled=true and nodeAgent.cni.enabled=false first and wait for the node-agent rollout (it removes the chain), then disable the node-agent; or set nodeAgent.cni.cleanupWhenDisabled=never and remove the chain yourself (docs/node_agent.md, Recovering a node)." -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

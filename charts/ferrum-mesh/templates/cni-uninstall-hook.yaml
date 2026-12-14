@@ -66,8 +66,12 @@
 {{- /* Also while CNI is off but the node-agent still removes an earlier
        revision's chain (issue #7853), so `helm uninstall` cleans a node that
        was down during the disabling rollout. */ -}}
-{{- $cniDisabledCleanup := eq (include "ferrum-mesh.nodeAgentCniDisabledCleanup" .) "true" }}
+{{- $cniCleanup := include "ferrum-mesh.nodeAgentCniDisabledCleanup" . | fromJson }}
+{{- $cniDisabledCleanup := $cniCleanup.cleanup }}
 {{- if and .Values.nodeAgent.enabled $cni (or $cni.enabled $cniDisabledCleanup) $uninstall.enabled }}
+{{- /* While CNI is off, clean where the chain was installed. */ -}}
+{{- $paths := $cni }}
+{{- if not $cni.enabled }}{{ $paths = $cniCleanup }}{{ end }}
 {{- $imageRepository := toString (default .Values.image.repository .Values.nodeAgent.image.repository) -}}
 {{- $imageTag := include "ferrum-mesh.resolveImageTag" (dict "root" . "override" .Values.nodeAgent.image.tag) -}}
 {{- if eq (lower (toString .Values.nodeAgent.captureMode)) "ebpf" -}}
@@ -135,11 +139,11 @@ spec:
             - uninstall
           env:
             - name: HOST_BIN_DIR
-              value: {{ $cni.hostBinDir | quote }}
+              value: {{ $paths.hostBinDir | quote }}
             - name: HOST_CONF_DIR
-              value: {{ $cni.hostConfDir | quote }}
+              value: {{ $paths.hostConfDir | quote }}
             - name: CONF_FILE_NAME
-              value: {{ $cni.confFileName | quote }}
+              value: {{ $paths.confFileName | quote }}
             {{- /* Owner only, no generation: whichever revision of THIS
                    release is currently installed on the node must go. */}}
             - name: EXPECTED_OWNER
@@ -158,9 +162,9 @@ spec:
               drop: ["ALL"]
           volumeMounts:
             - name: host-cni-bin
-              mountPath: {{ $cni.hostBinDir }}
+              mountPath: {{ $paths.hostBinDir }}
             - name: host-cni-conf
-              mountPath: {{ $cni.hostConfDir }}
+              mountPath: {{ $paths.hostConfDir }}
             - name: tmp
               mountPath: /tmp
           readinessProbe:
@@ -177,11 +181,11 @@ spec:
       volumes:
         - name: host-cni-bin
           hostPath:
-            path: {{ $cni.hostBinDir }}
+            path: {{ $paths.hostBinDir }}
             type: DirectoryOrCreate
         - name: host-cni-conf
           hostPath:
-            path: {{ $cni.hostConfDir }}
+            path: {{ $paths.hostConfDir }}
             type: DirectoryOrCreate
         - name: tmp
           emptyDir: {}

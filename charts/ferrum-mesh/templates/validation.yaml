@@ -1,5 +1,6 @@
 {{- include "ferrum-mesh.validateControlPlaneInputs" . -}}
 {{- include "ferrum-mesh.validateCrds" . -}}
+{{- include "ferrum-mesh.validateNodeAgentCniRemoval" . -}}
 {{- include "ferrum-mesh.validateInjectorTrust" . -}}
 {{- include "ferrum-mesh.validateInjectorKubeVersion" . -}}
 {{- include "ferrum-mesh.validateServingShutdowns" . -}}
