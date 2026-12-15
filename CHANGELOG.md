@@ -84,6 +84,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
 
+- **BREAKING: `FERRUM_ACME_AUTO_RENEW_ENABLED=true` is refused on a build
+  without the `acme` Cargo feature (issue #7705).** Such a binary has no ACME
+  renewal scheduler. In `database`, `file` and `dp` modes the flag used to
+  pass `ferrum-edge validate`, start healthy with one startup WARN, and never
+  renew, so `acme://` certificates expired silently. Every published 1.x
+  release image and binary (including the `-ebpf` and `-ebpf-tools` variants)
+  is built without `acme`, so **a `database`, `file` or `dp` deployment that
+  sets the flag to `true`, in the environment or in `ferrum.conf`, no longer
+  starts after this upgrade.** (The other modes already refused the flag
+  since #7251; on a build without `acme` they now report this message.)
+  `ferrum-edge validate` fails with ``Validation error: Settings validation
+  failed: FERRUM_ACME_AUTO_RENEW_ENABLED=true requires a build with the
+  `acme` Cargo feature; this binary was built without it, so it has no
+  renewal scheduler and certificates would silently stop renewing``, and
+  `ferrum-edge run` logs the same message after `Configuration error:` and
+  exits with status 1 before binding any listener. Before upgrading, remove
+  the variable or set it to `false` (on the published images it never renewed
+  anything) and keep renewing `acme://` certificates out of band. A build
+  with `--features acme,cloud-secrets` starts with the flag on, but it renews
+  only certificates whose ACME account credentials Ferrum has stored, so keep
+  the external renewal until it has renewed each one. See
+  [the upgrade guide](docs/upgrade_guide.md#acme-auto-renew-is-refused-on-a-build-without-the-acme-feature-7705).
+
 - **`ai_federation` / `ai_stream_router` diagnostics name the rule that failed
   (#7664).** An invalid `model_patterns` glob was reported as "at most 128
   model globs" and an over-long `tool_calls[].id` / `tool_call_id` as
