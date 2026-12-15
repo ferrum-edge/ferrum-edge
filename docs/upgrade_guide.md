@@ -76,10 +76,20 @@ destination principal" for the same reason.
 A Telemetry `tagOverrides` entry naming `reporter` is rejected. The bundled
 dashboards and the `FerrumMeshPolicyDenySpike` alert are already updated.
 
-Sidecar pods are still not scraped by default. To scrape them, set
-`observability.metrics.podMonitor.sidecars.enabled=true` with `allowedCidrs`
-(or `FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS` on the injector) and
-re-create the injected pods. The chart's Sidecar PodMonitor selects pods by the
+Sidecar pods are still not scraped by default. To have the chart open sidecars
+and render their PodMonitor, set all of `injector.enabled=true`,
+`observability.metrics.meshExporter.enabled=true` (without the exporter a
+sidecar records no mesh metrics, and render fails), `observability.enabled=true`,
+`observability.metrics.podMonitor.sidecars.enabled=true` and
+`observability.metrics.podMonitor.sidecars.allowedCidrs`, and keep
+`observability.metrics.podMonitor.enabled` at its default `true`. Without
+`observability.enabled` (or with `podMonitor.enabled=false`) the chart still
+opens the sidecars but renders no PodMonitor, for a scrape configuration you
+manage yourself. Outside the chart, set
+`FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS` (and optionally
+`FERRUM_INJECTOR_SIDECAR_METRICS_OWNER`) on the injector and
+`FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=true` for the sidecars. Then re-create
+the injected pods. The chart's Sidecar PodMonitor selects pods by the
 `ferrum.io/sidecar-metrics` label the injector stamps with this release's owner
 value, so pods injected before the setting was enabled are not scraped until
 they are re-created.

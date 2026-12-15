@@ -363,6 +363,28 @@ fn an_ipv6_source_binds_the_ipv6_wildcard_and_admits_both_loopbacks() {
 }
 
 #[test]
+fn an_ipv4_mapped_range_keeps_the_ipv4_listener() {
+    // The sidecar's allowlist parser reads `::ffff:10.42.0.0/112` as
+    // `10.42.0.0/16`, so it must not move the listener to the IPv6 wildcard.
+    let config = parse(&[(
+        "FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS",
+        "::ffff:10.42.0.0/112",
+    )])
+    .expect("config");
+    let ops = admit(&config);
+    let sidecar = sidecar(&ops);
+    assert_eq!(
+        env_value(sidecar, "FERRUM_ADMIN_BIND_ADDRESS"),
+        Some("0.0.0.0")
+    );
+    assert_eq!(
+        env_value(sidecar, "FERRUM_ADMIN_ALLOWED_CIDRS"),
+        Some("127.0.0.1/32,::ffff:10.42.0.0/112")
+    );
+    assert_eq!(probe_hosts(sidecar), ["127.0.0.1", "127.0.0.1"]);
+}
+
+#[test]
 fn a_list_that_admits_a_whole_family_or_is_malformed_is_refused() {
     for raw in [
         "0.0.0.0/0",

@@ -576,9 +576,15 @@ struct SidecarMetricsScrape {
 
 fn sidecar_metrics_scrape(config: &InjectorConfig) -> Option<SidecarMetricsScrape> {
     let metrics = config.sidecar_metrics.as_ref()?;
+    // The family is read the way the sidecar's allowlist parser reads it: an
+    // IPv4-mapped IPv6 network (`::ffff:10.42.0.0/112`) is an IPv4 range.
     let ipv6 = metrics.allowed_cidrs.iter().any(|cidr| {
         cidr.split_once('/')
-            .is_some_and(|(addr, _)| addr.contains(':'))
+            .and_then(|(addr, _)| addr.trim().parse::<std::net::IpAddr>().ok())
+            .is_some_and(|addr| match addr {
+                std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_none(),
+                std::net::IpAddr::V4(_) => false,
+            })
     });
     // An IPv6 source needs the IPv6 wildcard, which also accepts IPv4 on a
     // dual-stack pod; an IPv4-only list keeps the IPv4 wildcard so a pod without
