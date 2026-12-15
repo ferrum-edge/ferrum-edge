@@ -481,10 +481,11 @@ pub enum HbonePoolError {
         host: String,
         message: String,
         /// The shared DNS cache refused the address under the backend egress
-        /// policy (`dns::EgressPolicyDenied`). Carried as a flag rather than a
-        /// `source` so this error's own `error_class()` stays `DnsLookupError`;
-        /// the native-gRPC mesh mapping reads it to keep that path's
-        /// `DispatchPolicyRejected` class without matching `message` (#7811).
+        /// policy (`dns::EgressPolicyDenied`). Set from the typed marker, never
+        /// from `message`, so `error_class()` reports `DispatchPolicyRejected`
+        /// (no dial, non-retryable, backend-health neutral) on every mesh path
+        /// that classifies this error, and the native-gRPC mesh mapping
+        /// rebuilds the marker from it (#7811).
         egress_policy_denied: bool,
     },
     #[error("connect timeout after {timeout_ms}ms to {addr}")]
@@ -621,6 +622,13 @@ impl HbonePoolError {
             // every mesh destination the gateway was talking to at the instant
             // of the revocation (issue #3859).
             Self::TrustWithdrawn => ErrorClass::TrustWithdrawn,
+            // Gateway policy refused the resolved address: nothing was dialed
+            // and the destination said nothing, exactly as on the direct
+            // pools (#7811).
+            Self::DnsLookup {
+                egress_policy_denied: true,
+                ..
+            } => ErrorClass::DispatchPolicyRejected,
             Self::DnsLookup { .. } | Self::InvalidServerName { .. } => ErrorClass::DnsLookupError,
             Self::ConnectTimeout { .. } => ErrorClass::ConnectionTimeout,
             Self::Connect { source, .. } => {
