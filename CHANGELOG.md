@@ -477,6 +477,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `workloads`), keep only mesh-wide policies, or leave NodeWaypoint UDP/DTLS
     authorization to the mesh-injected `__mesh_authz`.
 
+- **ferrum-mesh chart: turning CNI off with `helm upgrade` now removes the chain.** Setting `nodeAgent.cni.enabled=false` on an existing release removed the installer and the node-agent's CNI socket but left the Ferrum conflist on every node, so every new pod there failed CNI ADD. While CNI is off, the node-agent now runs `ferrum-cni uninstall` (this release's artifacts only) as the `ferrum-cni-disabled-cleanup` init container, and the `helm uninstall` hook stays rendered. New `nodeAgent.cni.cleanupWhenDisabled` (`auto` default: only when the installed DaemonSet had CNI or this cleanup; `always`; `never`). (#7853)
+
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
   client, whose trust store holds only the platform roots (or the operator's
