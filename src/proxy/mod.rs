@@ -68600,6 +68600,16 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
     let buffered_grpc_shared_deadline_is_client = client_grpc_deadline_at.is_some_and(|client| {
         buffered_grpc_shared_deadline.is_some_and(|effective| client <= effective)
     });
+    // The uncapped client deadline above covers a still-open upload. Once the
+    // upload has ended, the rest of the header wait is the backend's, so
+    // `backend_read_timeout_ms` bounds it from that moment (issue #7810), as on
+    // the direct native-gRPC streaming dispatch.
+    let post_upload_read_ms = (is_grpc_flavored
+        && !translated_grpc_web_may_buffer
+        && client_grpc_deadline_at.is_some()
+        && proxy.backend_read_timeout_ms > 0)
+        .then_some(proxy.backend_read_timeout_ms);
+    let mesh_upload_end = post_upload_read_ms.map(|_| grpc_proxy::GrpcUploadEndSignal::new());
 
     let uri: hyper::Uri = match backend_url.parse() {
         Ok(uri) => uri,
@@ -68766,6 +68776,11 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                     Some(tap) => body.with_grpc_message_tap(tap),
                     None => body,
                 };
+                let body = match mesh_upload_end.as_ref() {
+                    Some(signal) => body
+                        .with_upload_end_guard(grpc_proxy::UploadEndGuard::new(Arc::clone(signal))),
+                    None => body,
+                };
                 (
                     parts,
                     mesh_mtls_pool::MeshMtlsRequestBody::Streaming(body),
@@ -68795,6 +68810,11 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                     trailers,
                     proxy.backend_write_timeout_ms,
                 );
+                // Already collected: nothing is left for the client to send, so
+                // the post-upload read bound starts now.
+                if let Some(signal) = mesh_upload_end.as_ref() {
+                    drop(grpc_proxy::UploadEndGuard::new(Arc::clone(signal)));
+                }
                 (
                     parts,
                     mesh_mtls_pool::MeshMtlsRequestBody::Replayable(body),
@@ -68985,12 +69005,30 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
             );
         }
     };
+    let mut post_upload_read_fired = false;
     let send_result = if let Some(deadline) = send_bound.at {
+        let send_fut = grpc_proxy::send_with_post_upload_read_bound(
+            send_fut,
+            mesh_upload_end,
+            post_upload_read_ms,
+            deadline,
+        );
         let bounded = await_upload_write_watermark_first(
             crate::plugins::await_deadline_first(Some(deadline), send_fut),
             upload_pump.as_mut(),
         )
         .await;
+        // The post-upload operator read bound fired: the same arm as the
+        // composed bound's timer, attributed to the operator bound.
+        let bounded = match bounded {
+            Ok(Ok(Ok(result))) => Ok(Ok(result)),
+            Ok(Ok(Err(_read_timeout_ms))) => {
+                post_upload_read_fired = true;
+                Ok(Err(()))
+            }
+            Ok(Err(())) => Ok(Err(())),
+            Err(()) => Err(()),
+        };
         // A send failure observed at/after the composed bound, before its timer
         // fired, settles exactly as that timer's arm below: the request-size
         // terminal first, then the authorization lifetime, then the client or
@@ -69075,6 +69113,11 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                                 .as_millis()
                         })
                         .unwrap_or(0),
+                    post_upload_read_bound_ms = if post_upload_read_fired {
+                        post_upload_read_ms.unwrap_or(0)
+                    } else {
+                        0
+                    },
                     is_grpc_flavored,
                     "sidecar mTLS timeout waiting for backend response"
                 );
@@ -69083,7 +69126,7 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                 // DEADLINE_EXCEEDED); plain HTTP keeps the JSON 504.
                 if is_grpc_flavored {
                     return (
-                        if grpc_send_deadline_is_client {
+                        if grpc_send_deadline_is_client && !post_upload_read_fired {
                             client_grpc_deadline_exceeded_response_for_request(
                                 request_ctx,
                                 headers,

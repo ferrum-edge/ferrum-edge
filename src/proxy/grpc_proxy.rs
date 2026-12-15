@@ -328,19 +328,43 @@ pub enum GrpcBody {
 /// Latch for the end of a streaming gRPC request upload (issue #7810).
 ///
 /// Installed as the body's [`GrpcUploadTerminationObserver`] (wrapping any
-/// observer already there), so it fires from the same `Drop` that ends the
-/// upload: clean EOF, an error, or hyper abandoning the body. The streaming
-/// dispatch's response-header wait starts the operator read bound from it.
+/// observer already there), or held by an [`UploadEndGuard`] inside another
+/// request-body type, so it fires from the same `Drop` that ends the upload:
+/// clean EOF, an error, or hyper abandoning the body. A streaming dispatch's
+/// response-header wait starts the operator read bound from it.
 pub(crate) struct GrpcUploadEndSignal {
     inner: Option<Arc<dyn GrpcUploadTerminationObserver>>,
-    ended: tokio::sync::Notify,
+    ended: AtomicBool,
+    notify: tokio::sync::Notify,
 }
 
 impl GrpcUploadEndSignal {
-    /// Resolves once the upload has terminated. Single waiter: the permit
-    /// `notify_one` stores covers a termination before the first poll.
-    async fn ended(&self) {
-        self.ended.notified().await;
+    /// A signal with no chained observer.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: None,
+            ended: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn fire(&self) {
+        self.ended.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Resolves once the upload has terminated, including before the first
+    /// poll.
+    pub(crate) async fn ended(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.ended.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -349,7 +373,23 @@ impl GrpcUploadTerminationObserver for GrpcUploadEndSignal {
         if let Some(inner) = self.inner.as_ref() {
             inner.on_upload_terminated();
         }
-        self.ended.notify_one();
+        self.fire();
+    }
+}
+
+/// Fires a [`GrpcUploadEndSignal`] when dropped, for request-body types that
+/// carry no upload observer (the sidecar mesh-mTLS upload adapter).
+pub(crate) struct UploadEndGuard(Arc<GrpcUploadEndSignal>);
+
+impl UploadEndGuard {
+    pub(crate) fn new(signal: Arc<GrpcUploadEndSignal>) -> Self {
+        Self(signal)
+    }
+}
+
+impl Drop for UploadEndGuard {
+    fn drop(&mut self) {
+        self.0.fire();
     }
 }
 
@@ -371,7 +411,8 @@ impl GrpcBody {
         };
         let signal = Arc::new(GrpcUploadEndSignal {
             inner: observer.take(),
-            ended: tokio::sync::Notify::new(),
+            ended: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
         });
         let chained: Arc<dyn GrpcUploadTerminationObserver> = signal.clone();
         *observer = Some(chained);
@@ -6408,7 +6449,7 @@ async fn proxy_grpc_streaming_dispatch(
 /// armed, so the client deadline keeps its own terminal.
 ///
 /// `Err(timeout_ms)` is the post-upload bound firing.
-async fn send_with_post_upload_read_bound<F, T>(
+pub(crate) async fn send_with_post_upload_read_bound<F, T>(
     send_fut: F,
     upload_end: Option<Arc<GrpcUploadEndSignal>>,
     read_timeout_ms: Option<u64>,
@@ -7714,6 +7755,115 @@ mod tests {
         assert!(
             key.contains("|/global/grpc-client.pem|/global/grpc-client.key|"),
             "runtime gRPC pool key must include global backend mTLS fallback: {key}"
+        );
+    }
+
+    /// Issue #7810: under a client deadline the operator read bound starts
+    /// only once the upload has ended, and never lands at or after the client
+    /// deadline (which keeps its own terminal).
+    #[tokio::test(start_paused = true)]
+    async fn post_upload_read_bound_arms_only_after_the_upload_ends() {
+        let far = tokio::time::Instant::now() + Duration::from_secs(3_600);
+
+        // Upload still open: the bound never arms.
+        let open = GrpcUploadEndSignal::new();
+        let waited = tokio::time::timeout(
+            Duration::from_secs(60),
+            send_with_post_upload_read_bound(
+                std::future::pending::<()>(),
+                Some(Arc::clone(&open)),
+                Some(100),
+                far,
+            ),
+        )
+        .await;
+        assert!(
+            waited.is_err(),
+            "an open upload keeps the client deadline alone"
+        );
+
+        // Upload ended (signal fired before the first poll, through the guard):
+        // cut 100 ms after.
+        let ended = GrpcUploadEndSignal::new();
+        drop(UploadEndGuard::new(Arc::clone(&ended)));
+        let started = tokio::time::Instant::now();
+        let result = send_with_post_upload_read_bound(
+            std::future::pending::<()>(),
+            Some(ended),
+            Some(100),
+            far,
+        )
+        .await;
+        assert_eq!(result, Err(100));
+        assert_eq!(started.elapsed(), Duration::from_millis(100));
+
+        // A ready response wins.
+        let ended = GrpcUploadEndSignal::new();
+        drop(UploadEndGuard::new(Arc::clone(&ended)));
+        let result =
+            send_with_post_upload_read_bound(std::future::ready(7), Some(ended), Some(100), far)
+                .await;
+        assert_eq!(result, Ok(7));
+
+        // A bound at/after the client deadline is not armed.
+        let near = tokio::time::Instant::now() + Duration::from_millis(50);
+        let ended = GrpcUploadEndSignal::new();
+        drop(UploadEndGuard::new(Arc::clone(&ended)));
+        let waited = tokio::time::timeout(
+            Duration::from_secs(60),
+            send_with_post_upload_read_bound(
+                std::future::pending::<()>(),
+                Some(ended),
+                Some(100),
+                near,
+            ),
+        )
+        .await;
+        assert!(
+            waited.is_err(),
+            "the client deadline owns an earlier expiry"
+        );
+    }
+
+    /// The signal chained onto a streaming body's upload observer fires from
+    /// the body's `Drop` and still runs the observer it wrapped.
+    #[tokio::test]
+    async fn upload_end_signal_chains_the_existing_upload_observer() {
+        struct Count(AtomicUsize);
+        impl GrpcUploadTerminationObserver for Count {
+            fn on_upload_terminated(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let (_tx, receiver) = tokio::sync::mpsc::channel(1);
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let observer: Arc<dyn GrpcUploadTerminationObserver> = count.clone();
+        let mut body = GrpcBody::Channel {
+            auth_deadline: None,
+            grpc_deadline_at: None,
+            receiver,
+            bytes_seen: 0,
+            max_bytes: 0,
+            exceeded: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            cancelled_terminal: false,
+            forwarded_bytes: Arc::new(AtomicU64::new(0)),
+            frontend_failure_relayed: None,
+            upload_observer: Some(observer),
+            grpc_messages: None,
+            grpc_scanner: None,
+            client_wait: Arc::new(AtomicBool::new(false)),
+        };
+        let signal = body.attach_upload_end_signal().expect("streaming body");
+        drop(body);
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(Duration::from_secs(1), signal.ended())
+            .await
+            .expect("the upload-end signal fired on drop");
+        assert!(
+            GrpcBody::Buffered(Full::new(Bytes::new()))
+                .attach_upload_end_signal()
+                .is_none()
         );
     }
 

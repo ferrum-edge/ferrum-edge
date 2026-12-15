@@ -1567,12 +1567,11 @@ server or bidirectional streams whose responses idle for longer than
 `backend_read_timeout_ms` need a larger value (or `0`) on their route, whether
 or not the client sets a deadline.
 
-Two dispatchers keep the old header-wait rule: native gRPC over a sidecar
-mesh-mTLS (or Unix-socket h2c) target, and native gRPC from an HTTP/3 client
-to an HTTP/3 backend, still bound their response-header wait by the client
-deadline alone (their response bodies follow the rule above). Use the
-`grpc_deadline` plugin's `max_deadline_ms` to cap the client deadline there;
-authenticated streams are also bounded by
+The same rule holds on every native gRPC dispatcher: the direct HTTP/2 pool
+(from HTTP/1.1, HTTP/2 and HTTP/3 clients), sidecar mesh-mTLS and Unix-socket
+h2c targets, and HTTP/3 backends. The `grpc_deadline` plugin's
+`max_deadline_ms` still caps how long a client deadline may keep a request
+whose upload is still open; authenticated streams are also bounded by
 `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`.
 
 `backend_write_timeout_ms` defaults to `30000` (30 seconds) and is the

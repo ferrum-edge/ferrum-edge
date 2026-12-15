@@ -584,7 +584,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ceiling beside the bound, as on the buffered path:
   - the response-header wait is still bounded by the client deadline alone
     while the request upload is open (a budgeted large upload is not cut), and
-    by `backend_read_timeout_ms` as well from the moment the upload ends;
+    by `backend_read_timeout_ms` as well from the moment the upload ends, on
+    the direct pool, sidecar mesh-mTLS / Unix-socket h2c, and HTTP/3 backends;
   - every streamed native gRPC response (direct HTTP/2 pool, sidecar
     mesh-mTLS, the HTTP/3-frontend bridge and native HTTP/3 backends) keeps
     the per-frame idle bound under a client deadline;
@@ -596,9 +597,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `backend_read_timeout_ms` apart (default 30 s) is now cut even when the
   client set a longer deadline, as it already was without one. Raise
   `backend_read_timeout_ms` (or set `0`) on routes that carry such idle
-  server or bidirectional streams. The sidecar mesh-mTLS and native HTTP/3
-  response-header waits still use the client deadline alone; cap it with
-  `grpc_deadline.max_deadline_ms` there.
+  server or bidirectional streams.
 
 - **Undirected mesh stream connections name the real source (#7830).** A
   stream accepted with no mesh direction (EgressGateway stream egress,

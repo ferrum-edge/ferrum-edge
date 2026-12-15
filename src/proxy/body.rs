@@ -3228,6 +3228,9 @@ pub struct SizeLimitedIncoming {
     /// Client-upload stall evidence for an UNPUMPED adapter. See
     /// [`SizeLimitedIncoming::with_unpumped_upload_wait`].
     unpumped_wait: Option<Arc<crate::proxy::upload_pump::UnpumpedUploadWait>>,
+    /// Fires when the transport drops this adapter (upload EOF, error, or
+    /// abandonment). See [`SizeLimitedIncoming::with_upload_end_guard`].
+    upload_end: Option<crate::proxy::grpc_proxy::UploadEndGuard>,
 }
 
 /// The error a frontend HTTP/2 upload yields when its EOF is not backed by the
@@ -3366,6 +3369,7 @@ impl SizeLimitedIncoming {
             client_fault: None,
             trailer_credential_header_names: None,
             unpumped_wait: None,
+            upload_end: None,
         }
     }
 
@@ -3399,6 +3403,7 @@ impl SizeLimitedIncoming {
             client_fault: None,
             trailer_credential_header_names: None,
             unpumped_wait: None,
+            upload_end: None,
         }
     }
 
@@ -3504,6 +3509,18 @@ impl SizeLimitedIncoming {
         latch: Arc<crate::proxy::upload_pump::ClientUploadFaultLatch>,
     ) -> Self {
         self.client_fault = Some(latch);
+        self
+    }
+
+    /// Fire `guard`'s upload-end signal when the transport drops this adapter,
+    /// which it does at upload EOF, on an upload error, or when it abandons the
+    /// body. The sidecar mesh-mTLS native-gRPC header wait arms the operator
+    /// read bound from that moment (issue #7810).
+    pub(crate) fn with_upload_end_guard(
+        mut self,
+        guard: crate::proxy::grpc_proxy::UploadEndGuard,
+    ) -> Self {
+        self.upload_end = Some(guard);
         self
     }
 
