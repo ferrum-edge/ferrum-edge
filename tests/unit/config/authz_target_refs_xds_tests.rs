@@ -477,3 +477,86 @@ fn native_target_refs_reject_over_limit_attachment_count() {
         "over-limit attachment count must reject: {errors:?}"
     );
 }
+
+/// A waypoint slice the CP builds with the shared slice builder (the one the
+/// xDS server uses) from a mesh holding `bindings` and a root-namespace
+/// `GatewayClass istio-waypoint` DENY.
+fn cp_built_waypoint_slice(
+    bindings: Vec<ferrum_edge::modes::mesh::config::MeshWaypointBinding>,
+) -> MeshSlice {
+    let config = ferrum_edge::config::types::GatewayConfig {
+        mesh: Some(Box::new(MeshConfig {
+            waypoint_bindings: bindings,
+            mesh_policies: vec![gateway_class_deny_policy("istio-waypoint")],
+            ..MeshConfig::default()
+        })),
+        ..ferrum_edge::config::types::GatewayConfig::default()
+    };
+    let mut slice = MeshSlice::from_gateway_config(
+        &config,
+        ferrum_edge::modes::mesh::slice::MeshSliceRequest {
+            node_id: "wp-node".to_string(),
+            namespace: NS.to_string(),
+            waypoint_name: Some(WAYPOINT.to_string()),
+            ..ferrum_edge::modes::mesh::slice::MeshSliceRequest::default()
+        },
+    );
+    slice.version = "v1".to_string();
+    slice
+}
+
+fn unclassed_binding_with_service() -> ferrum_edge::modes::mesh::config::MeshWaypointBinding {
+    ferrum_edge::modes::mesh::config::MeshWaypointBinding {
+        name: WAYPOINT.to_string(),
+        namespace: NS.to_string(),
+        waypoint_for: "service".to_string(),
+        gateway_class_name: None,
+        services: vec![ferrum_edge::modes::mesh::config::MeshWaypointServiceRef {
+            namespace: NS.to_string(),
+            name: "reviews".to_string(),
+        }],
+    }
+}
+
+/// A binding that records no class (the shape a Kubernetes Service-only
+/// binding has) carries the enforcing class policy through the CP's slice
+/// builder, and the xDS data plane refuses the response for the missing class
+/// carrier, keeping its last accepted slice.
+#[test]
+fn cp_built_slice_for_an_unclassed_binding_is_refused_over_xds() {
+    let native = cp_built_waypoint_slice(vec![unclassed_binding_with_service()]);
+    assert_eq!(native.waypoint_gateway_class, None);
+    assert_eq!(
+        native
+            .mesh_policies
+            .iter()
+            .map(|policy| policy.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["deny-class"]
+    );
+
+    let error = recover_from_snapshot(&translate_mesh_slice_to_snapshot(&native), Some(WAYPOINT))
+        .expect_err("an unclassed binding's enforcing class policy must refuse the xDS slice");
+    assert!(
+        error.contains("no authoritative WaypointGatewayClass carrier"),
+        "unexpected refusal: {error}"
+    );
+}
+
+/// With no binding at all the waypoint admits no destination, the CP's slice
+/// carries no class policy, and the xDS data plane accepts the slice.
+#[test]
+fn cp_built_slice_for_an_unbound_waypoint_is_accepted_over_xds() {
+    let native = cp_built_waypoint_slice(Vec::new());
+    assert!(native.mesh_policies.is_empty());
+    assert!(native.service_waypoint_bound_services.is_empty());
+
+    let recovered =
+        recover_from_snapshot(&translate_mesh_slice_to_snapshot(&native), Some(WAYPOINT))
+            .expect("an unbound waypoint's slice carries no class policy to refuse");
+    assert!(recovered.mesh_policies.is_empty());
+    assert!(
+        MeshAuthz::new(&json!({ "mesh_slice": recovered })).is_ok(),
+        "the recovered unbound waypoint slice must build"
+    );
+}

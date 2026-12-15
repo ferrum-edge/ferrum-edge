@@ -11,7 +11,7 @@
 //! it returns [`JwtError::NotConfigured`]; when the secret or a
 //! related setting (for example `FERRUM_ADMIN_JWT_MAX_TTL`) is present but
 //! invalid it returns [`JwtError::VerificationFailed`]. Read-only file/mesh/
-//! node_agent modes may generate a random secret only on `NotConfigured`, via
+//! node_agent/dp modes may generate a random secret only on `NotConfigured`, via
 //! [`random_read_only_jwt_manager`]; any other error must fail startup.
 //!
 //! # Role ceiling (`FERRUM_ADMIN_JWT_VIEWER_SECRET`)
@@ -1080,7 +1080,7 @@ fn with_viewer_secret_from_env(manager: JwtManager) -> Result<JwtManager, JwtErr
 }
 
 /// The read-only-mode fallback for an unset `FERRUM_ADMIN_JWT_SECRET`
-/// (`file`, `mesh`, `node_agent`): a random, unguessable primary secret, so no
+/// (`file`, `mesh`, `node_agent`, `dp`): a random, unguessable primary secret, so no
 /// externally minted token reaches `operator` or `admin`, plus
 /// `FERRUM_ADMIN_JWT_VIEWER_SECRET` when configured so viewer-tier readers
 /// still work. Call only on [`JwtError::NotConfigured`].

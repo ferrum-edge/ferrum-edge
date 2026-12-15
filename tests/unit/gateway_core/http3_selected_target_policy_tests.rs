@@ -1400,3 +1400,30 @@ fn h3_cross_protocol_http1_admission_keys_the_policy_port_not_the_dial_port() {
         );
     }
 }
+
+/// #7825: the HTTP/3 route-miss exits answer gRPC and gRPC-Web with the shared
+/// gateway-authored `404` mapping, `UNIMPLEMENTED`, as HTTP/1.1 and HTTP/2 do,
+/// never a hard-coded `NOT_FOUND`.
+#[test]
+fn h3_grpc_route_miss_uses_the_shared_404_mapping() {
+    for (name, source) in [
+        ("server.rs", include_str!("../../../src/http3/server.rs")),
+        (
+            "cross_protocol.rs",
+            include_str!("../../../src/http3/cross_protocol.rs"),
+        ),
+    ] {
+        assert!(
+            !source.contains("grpc_status::NOT_FOUND"),
+            "src/http3/{name} must not hard-code a gRPC NOT_FOUND route miss"
+        );
+    }
+    let server = include_str!("../../../src/http3/server.rs");
+    assert!(server.contains(
+        "const H3_ROUTE_MISS_GRPC_STATUS: u32 = crate::proxy::grpc_proxy::grpc_status::UNIMPLEMENTED;"
+    ));
+    assert_eq!(server.matches("H3_ROUTE_MISS_GRPC_STATUS,").count(), 3);
+    // The shared mapping the H1/H2 route miss uses names the same status.
+    let grpc_proxy = include_str!("../../../src/proxy/grpc_proxy.rs");
+    assert!(grpc_proxy.contains("StatusCode::NOT_FOUND => grpc_status::UNIMPLEMENTED,"));
+}

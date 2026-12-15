@@ -1349,6 +1349,134 @@ async fn retry_rotation_across_mixed_capability_targets_recomputes_dispatch() {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
+// An HTTP/3-only target keeps native HTTP/3 after a request-path failure.
+// ────────────────────────────────────────────────────────────────────────────
+//
+// The target listens on UDP only, so its HTTP/2 probe is refused and the
+// registry holds no TCP fallback for it. The backend closes each request's
+// connection with `H3_MESSAGE_ERROR`, the answer a strict origin gives a
+// header it considers malformed. A downgrade there used to move every later
+// request onto reqwest against the missing TCP listener (502 until the next
+// refresh). The downgrade must be refused:
+// the registry keeps `h3 = supported` and the next request reaches the HTTP/3
+// backend again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_only_target_stays_on_h3_after_a_request_path_failure() {
+    let ca = TestCa::new("retry-h3-only-no-downgrade").expect("ca");
+    let (cert, key) = ca.valid().expect("leaf");
+
+    // UDP only: hold the socket through the hand-off (no TCP listener).
+    let reservation = reserve_udp_port().await.expect("reserve h3-only udp port");
+    let backend_port = reservation.port;
+    let h3_backend =
+        ScriptedH3Backend::builder(reservation.into_socket(), H3TlsConfig::new(cert, key))
+            .step(H3Step::AcceptStream)
+            .step(H3Step::CloseConnectionWithCode(0x10e)) // H3_MESSAGE_ERROR
+            .spawn()
+            .expect("spawn h3-only backend");
+
+    let yaml_value = json!({
+        "version": "1",
+        "proxies": [{
+            "id": "h3-only-target",
+            "listen_path": "/api",
+            "backend_scheme": "https",
+            "backend_host": "127.0.0.1",
+            "backend_port": backend_port,
+            "strip_listen_path": true,
+            "backend_connect_timeout_ms": 2000,
+            "backend_read_timeout_ms": 5000,
+            "backend_write_timeout_ms": 5000,
+            "backend_tls_verify_server_cert": false,
+        }],
+        "consumers": [],
+        "upstreams": [],
+        "plugin_configs": [],
+    });
+    let yaml = serde_yaml::to_string(&yaml_value).expect("yaml serialize");
+
+    let harness = GatewayHarness::builder()
+        .file_config(yaml)
+        .log_level("info")
+        .capture_output()
+        .env("FERRUM_TLS_NO_VERIFY", "true")
+        .env("FERRUM_POOL_WARMUP_ENABLED", "true")
+        .spawn()
+        .await
+        .expect("spawn gateway");
+
+    let h3_class = |body: &serde_json::Value| -> Option<String> {
+        body["entries"]
+            .as_array()
+            .and_then(|entries| entries.first())
+            .and_then(|entry| entry["plain_http"]["h3"].as_str())
+            .map(str::to_string)
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut last_snapshot = serde_json::Value::Null;
+    while std::time::Instant::now() < deadline {
+        if let Ok(body) = harness.get_admin_json("/backend-capabilities").await {
+            let supported = h3_class(&body).as_deref() == Some("supported");
+            last_snapshot = body;
+            if supported {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert_eq!(
+        h3_class(&last_snapshot).as_deref(),
+        Some("supported"),
+        "warmup must classify the HTTP/3-only target h3=supported before the requests; \
+         snapshot={last_snapshot:#}"
+    );
+    assert_ne!(
+        last_snapshot["entries"][0]["plain_http"]["h2_tls"].as_str(),
+        Some("supported"),
+        "precondition: the target has no TCP listener, so no TCP fallback is proven"
+    );
+
+    let streams_baseline = h3_backend.received_requests().await.len();
+    let client = harness.http_client().expect("client");
+    for path in ["/api/first", "/api/second"] {
+        let resp = match client.get(&harness.proxy_url(path)).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                let logs = harness.captured_combined().unwrap_or_default();
+                panic!("send {path} failed: {e}\n=== gateway logs ===\n{logs}");
+            }
+        };
+        assert!(
+            resp.status.as_u16() >= 500,
+            "{path}: the backend closes every request's connection, got {resp:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    let streams = h3_backend.received_requests().await.len() - streams_baseline;
+    let after = harness
+        .get_admin_json("/backend-capabilities")
+        .await
+        .expect("capabilities after the requests");
+    if streams < 2 {
+        let logs = harness.captured_combined().unwrap_or_default();
+        panic!(
+            "both requests must reach the HTTP/3 backend; it recorded {streams}. A count \
+             of 1 means the first failure downgraded h3 and the second request went to \
+             reqwest against the missing TCP listener. capabilities={after:#}\n\
+             === gateway logs ===\n{logs}"
+        );
+    }
+    assert_eq!(
+        h3_class(&after).as_deref(),
+        Some("supported"),
+        "a request-path failure must not downgrade an HTTP/3-only target; \
+         capabilities={after:#}"
+    );
+}
+
+// ────────────────────────────────────────────────────────────────────────────
 // Test 8 — A streamed response that succeeds on a NON-FINAL retry attempt is
 // still streamed (issue #2949).
 // ────────────────────────────────────────────────────────────────────────────

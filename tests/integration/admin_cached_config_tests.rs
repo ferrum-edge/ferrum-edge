@@ -5132,6 +5132,396 @@ fn restore_fence_failing_import_payload() -> Value {
     })
 }
 
+/// A restore payload whose `secure` route carries a proxy-scoped `key_auth`
+/// plus a `proxy_group` `access_control` (attached only through the explicit
+/// association list, not implied by a `proxy_id`), behind `fillers` routes
+/// that each carry `key_auth`, plus one global plugin. Plugin configs are
+/// listed in id order, as a backup lists them, so the `secure-*` and
+/// `global-*` rows land after the first 1,000-row chunk.
+fn restore_guarded_routes_payload(fillers: usize) -> Value {
+    let route = |id: &str, path: String, plugins: &[String]| {
+        json!({
+            "id": id,
+            "listen_path": path,
+            "backend_scheme": "http",
+            "backend_host": "localhost",
+            "backend_port": 8080,
+            "strip_listen_path": true,
+            "plugins": plugins
+                .iter()
+                .map(|plugin| json!({"plugin_config_id": plugin}))
+                .collect::<Vec<_>>(),
+        })
+    };
+    let key_auth = |id: &str, proxy_id: &str| {
+        json!({
+            "id": id,
+            "plugin_name": "key_auth",
+            "scope": "proxy",
+            "proxy_id": proxy_id,
+            "enabled": true,
+            "config": {"key_location": "header:X-API-Key"}
+        })
+    };
+    let mut proxies = vec![route(
+        "secure",
+        "/secure".to_string(),
+        &["secure-keyauth".to_string(), "secure-acl".to_string()],
+    )];
+    let mut plugin_configs = vec![
+        key_auth("secure-keyauth", "secure"),
+        json!({
+            "id": "secure-acl",
+            "plugin_name": "access_control",
+            "scope": "proxy_group",
+            "enabled": true,
+            "config": {"allowed_consumers": ["alice"]}
+        }),
+        json!({
+            "id": "global-rate-limit",
+            "plugin_name": "rate_limiting",
+            "scope": "global",
+            "enabled": true,
+            "config": {
+                "limits": [{"scope": "default", "window_seconds": 60, "max_requests": 100}]
+            }
+        }),
+    ];
+    for index in 0..fillers {
+        let id = format!("filler-{index:05}");
+        let plugin = format!("{id}-ka");
+        proxies.push(route(
+            &id,
+            format!("/filler/{index}"),
+            std::slice::from_ref(&plugin),
+        ));
+        plugin_configs.push(key_auth(&plugin, &id));
+    }
+    let by_id = |value: &Value| value["id"].as_str().unwrap_or_default().to_string();
+    proxies.sort_by_key(by_id);
+    plugin_configs.sort_by_key(by_id);
+    json!({
+        "consumers": [{
+            "id": "alice",
+            "username": "alice",
+            "credentials": {"keyauth": [{"key": "alice-restore-test-key"}]}
+        }],
+        "proxies": proxies,
+        "plugin_configs": plugin_configs,
+    })
+}
+
+/// An unconditional restore must never commit a state in which a proxy is
+/// visible without the plugins the backup attaches to it. A database-mode
+/// poller or a control plane that reloads in such a window serves the route
+/// without its authentication and access control until its next reload.
+/// Every committed state the observer reads must hold either no route or the
+/// route with its full plugin set, and no route without the global plugin.
+#[tokio::test]
+async fn unconditional_restore_never_commits_a_proxy_without_its_plugins() {
+    let tc = TestConfig::default();
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("test_restore_guarded_routes.db");
+    let db_url = format!("sqlite:{}?mode=rwc", db_path.to_string_lossy());
+    let db = DatabaseStore::connect_with_pool_config("sqlite", &db_url, DbPoolConfig::default())
+        .await
+        .expect("Failed to connect to test database");
+    let pool = db.pool();
+    let state = db_admin_state(&tc, db, None);
+    let (base_url, _shutdown) = start_test_admin(state).await;
+    let token = generate_test_token(&tc);
+
+    let payload = restore_guarded_routes_payload(1_500);
+    let (status, body) = admin_post(&base_url, "/restore?confirm=true", &token, &payload).await;
+    assert_eq!(status, 200, "seed restore failed: {body:?}");
+
+    // One statement is one consistent read of committed state: proxies
+    // missing an association, whether routes exist without the global
+    // plugin, and how many proxies exist (zero only between the restore's
+    // clear and its import, which proves the reads overlapped the restore).
+    const UNGUARDED: &str = "SELECT \
+         (SELECT COUNT(*) FROM proxies p \
+           WHERE p.namespace = 'ferrum' \
+             AND (SELECT COUNT(*) FROM proxy_plugins pp \
+                  WHERE pp.namespace = p.namespace AND pp.proxy_id = p.id) \
+                 < (CASE WHEN p.id = 'secure' THEN 2 ELSE 1 END)), \
+         (CASE WHEN EXISTS (SELECT 1 FROM proxies WHERE namespace = 'ferrum') \
+                AND NOT EXISTS (SELECT 1 FROM plugin_configs \
+                                WHERE namespace = 'ferrum' AND id = 'global-rate-limit') \
+               THEN 1 ELSE 0 END), \
+         (SELECT COUNT(*) FROM proxies WHERE namespace = 'ferrum')";
+    let stop = Arc::new(AtomicBool::new(false));
+    let observer = {
+        let pool = pool.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let (mut saw_cleared, mut worst, mut without_global) = (false, 0i64, 0i64);
+            while !stop.load(Ordering::Acquire) {
+                let (unguarded, missing_global, proxies) =
+                    sqlx::query_as::<_, (i64, i64, i64)>(UNGUARDED)
+                        .fetch_one(&pool)
+                        .await
+                        .expect("observer read failed");
+                saw_cleared |= proxies == 0;
+                worst = worst.max(unguarded);
+                without_global = without_global.max(missing_global);
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            (saw_cleared, worst, without_global)
+        })
+    };
+
+    let (status, body) = admin_post(&base_url, "/restore?confirm=true", &token, &payload).await;
+    stop.store(true, Ordering::Release);
+    let (saw_cleared, worst, without_global) = observer.await.expect("observer task panicked");
+    assert_eq!(status, 200, "restore failed: {body:?}");
+    assert!(
+        saw_cleared,
+        "the observer must read committed state between the restore's clear and its import"
+    );
+    assert_eq!(
+        worst, 0,
+        "a committed intermediate state exposed {worst} proxies without their plugins"
+    );
+    assert_eq!(
+        without_global, 0,
+        "a committed intermediate state exposed routes without the global plugin"
+    );
+
+    let secure_plugins: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM proxy_plugins WHERE namespace = 'ferrum' AND proxy_id = 'secure'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("Failed to count secure associations");
+    assert_eq!(secure_plugins, 2, "the restored route keeps both plugins");
+}
+
+/// A store that cannot commit an unconditional restore atomically (standalone
+/// MongoDB; simulated here on SQLite with the `test-support` fault) refuses
+/// it with `409` before deleting anything, unless the caller passes
+/// `confirm_non_atomic=true`. The opt-in path still writes global and
+/// proxy-group plugin configs before any proxy: a trigger checks that at
+/// every proxy insert.
+#[tokio::test]
+async fn unconditional_restore_on_a_non_atomic_store_requires_confirmation() {
+    let tc = TestConfig::default();
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let db_path = temp_dir
+        .path()
+        .join("test_restore_non_atomic_confirmation.db");
+    let db_url = format!("sqlite:{}?mode=rwc", db_path.to_string_lossy());
+    let db = DatabaseStore::connect_with_pool_config("sqlite", &db_url, DbPoolConfig::default())
+        .await
+        .expect("Failed to connect to test database");
+    db.set_atomic_batch_unsupported_for_test(true);
+    let pool = db.pool();
+    let state = db_admin_state(&tc, db, None);
+    let (base_url, _shutdown) = start_test_admin(state).await;
+    let token = generate_test_token(&tc);
+
+    let payload = restore_guarded_routes_payload(1_500);
+    let (status, body) = admin_post(
+        &base_url,
+        "/restore?confirm=true&confirm_non_atomic=true",
+        &token,
+        &payload,
+    )
+    .await;
+    assert_eq!(status, 200, "seed restore failed: {body:?}");
+
+    let count_proxies = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM proxies WHERE namespace = 'ferrum'")
+            .fetch_one(&pool)
+            .await
+            .expect("Failed to count proxies")
+    };
+    assert_eq!(count_proxies().await, 1_501);
+
+    // Without the opt-in (or with anything but `true`) the restore is refused
+    // before the clear, and the error explains why.
+    for path in [
+        "/restore?confirm=true",
+        "/restore?confirm=true&confirm_non_atomic=false",
+        "/restore?confirm=true&confirm_non_atomic=true&confirm_non_atomic=false",
+    ] {
+        let (status, body) = admin_post(&base_url, path, &token, &json!({})).await;
+        assert_eq!(status, 409, "{path} must be refused: {body:?}");
+        assert_eq!(
+            body["error"].as_str(),
+            Some(ferrum_edge::_test_support::NON_ATOMIC_RESTORE_REFUSAL_MESSAGE),
+            "{path}: {body:?}"
+        );
+        assert_eq!(
+            body["confirmation_required"].as_str(),
+            Some("confirm_non_atomic=true"),
+            "{path}: {body:?}"
+        );
+        assert_eq!(
+            count_proxies().await,
+            1_501,
+            "{path}: a refused restore deletes nothing"
+        );
+    }
+
+    // The opt-in path. A trigger records, for every proxy row the import
+    // inserts, whether the global and proxy-group plugin configs were already
+    // there: the same check at every insert, independent of timing.
+    sqlx::query(
+        "CREATE TABLE proxy_insert_log (id TEXT NOT NULL, shared_present INTEGER NOT NULL)",
+    )
+    .execute(&pool)
+    .await
+    .expect("Failed to create the insert log");
+    sqlx::query(
+        "CREATE TRIGGER log_proxy_insert AFTER INSERT ON proxies \
+         BEGIN INSERT INTO proxy_insert_log (id, shared_present) VALUES (NEW.id, \
+           EXISTS (SELECT 1 FROM plugin_configs \
+                   WHERE namespace = NEW.namespace AND id = 'global-rate-limit') \
+           AND EXISTS (SELECT 1 FROM plugin_configs \
+                       WHERE namespace = NEW.namespace AND id = 'secure-acl')); END",
+    )
+    .execute(&pool)
+    .await
+    .expect("Failed to install the insert-log trigger");
+    let (status, body) = admin_post(
+        &base_url,
+        "/restore?confirm=true&confirm_non_atomic=true",
+        &token,
+        &payload,
+    )
+    .await;
+    assert_eq!(status, 200, "opt-in restore failed: {body:?}");
+    assert_eq!(body["restored"]["proxies"], 1_501, "{body:?}");
+    assert_eq!(body["restored"]["plugin_configs"], 1_503, "{body:?}");
+    let (logged, without_shared): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(1 - shared_present), 0) FROM proxy_insert_log",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("Failed to read the insert log");
+    assert_eq!(logged, 1_501, "every imported proxy insert must be logged");
+    assert_eq!(
+        without_shared, 0,
+        "{without_shared} proxies were inserted before the global or proxy-group plugin config"
+    );
+    let secure_plugins: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM proxy_plugins WHERE namespace = 'ferrum' AND proxy_id = 'secure'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("Failed to count secure associations");
+    assert_eq!(secure_plugins, 2, "the restored route keeps both plugins");
+}
+
+/// On a store without atomic batches, a failure writing the global and
+/// proxy-group plugin configs stops the import before any proxy is written,
+/// so the routes never exist without them; rollback then restores the
+/// snapshot.
+#[tokio::test]
+async fn non_atomic_restore_writes_no_proxy_when_shared_plugins_fail() {
+    let tc = TestConfig::default();
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let db_path = temp_dir
+        .path()
+        .join("test_restore_non_atomic_shared_plugin_failure.db");
+    let db_url = format!("sqlite:{}?mode=rwc", db_path.to_string_lossy());
+    let db = DatabaseStore::connect_with_pool_config("sqlite", &db_url, DbPoolConfig::default())
+        .await
+        .expect("Failed to connect to test database");
+    db.set_atomic_batch_unsupported_for_test(true);
+    let pool = db.pool();
+    let state = db_admin_state(&tc, db, None);
+    let (base_url, _shutdown) = start_test_admin(state).await;
+    let token = generate_test_token(&tc);
+
+    let (status, body) = admin_post(
+        &base_url,
+        "/restore?confirm=true&confirm_non_atomic=true",
+        &token,
+        &restore_guarded_routes_payload(2),
+    )
+    .await;
+    assert_eq!(status, 200, "seed restore failed: {body:?}");
+
+    sqlx::query("CREATE TABLE new_route_inserts (id TEXT NOT NULL)")
+        .execute(&pool)
+        .await
+        .expect("Failed to create the insert log");
+    sqlx::query(
+        "CREATE TRIGGER log_new_route AFTER INSERT ON proxies WHEN NEW.id = 'new-route' \
+         BEGIN INSERT INTO new_route_inserts (id) VALUES (NEW.id); END",
+    )
+    .execute(&pool)
+    .await
+    .expect("Failed to install the insert-log trigger");
+    sqlx::query(
+        "CREATE TRIGGER fail_new_global BEFORE INSERT ON plugin_configs \
+         WHEN NEW.id = 'new-global' \
+         BEGIN SELECT RAISE(FAIL, 'injected shared plugin persistence failure'); END",
+    )
+    .execute(&pool)
+    .await
+    .expect("Failed to install the fault-injection trigger");
+
+    let payload = json!({
+        "proxies": [{
+            "id": "new-route",
+            "listen_path": "/new-route",
+            "backend_scheme": "http",
+            "backend_host": "localhost",
+            "backend_port": 8080,
+            "strip_listen_path": true,
+            "plugins": [{"plugin_config_id": "new-route-ka"}]
+        }],
+        "plugin_configs": [
+            {
+                "id": "new-global",
+                "plugin_name": "rate_limiting",
+                "scope": "global",
+                "enabled": true,
+                "config": {
+                    "limits": [{"scope": "default", "window_seconds": 60, "max_requests": 100}]
+                }
+            },
+            {
+                "id": "new-route-ka",
+                "plugin_name": "key_auth",
+                "scope": "proxy",
+                "proxy_id": "new-route",
+                "enabled": true,
+                "config": {"key_location": "header:X-API-Key"}
+            }
+        ]
+    });
+    let (status, body) = admin_post(
+        &base_url,
+        "/restore?confirm=true&confirm_non_atomic=true",
+        &token,
+        &payload,
+    )
+    .await;
+    assert_eq!(
+        status, 500,
+        "the injected failure must fail the restore: {body:?}"
+    );
+    assert_eq!(body["rollback"].as_str(), Some("completed"), "{body:?}");
+    let inserted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM new_route_inserts")
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to read the insert log");
+    assert_eq!(
+        inserted, 0,
+        "no proxy may be written once the shared plugin configs failed"
+    );
+    let restored: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM proxies WHERE namespace = 'ferrum'")
+            .fetch_one(&pool)
+            .await
+            .expect("Failed to count proxies");
+    assert_eq!(restored, 3, "rollback restores the snapshot");
+}
+
 /// Issue #7032: clear, then an import with errors, then a compensating
 /// rollback that fails. The production finalizer must keep the durable fence
 /// (on the guard explicitly and on its Drop) instead of admitting writes over
