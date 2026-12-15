@@ -3636,10 +3636,7 @@ async fn handle_h3_request(
         &mut raw_headers,
         state.env_config.real_ip_header.as_deref(),
     );
-    // `Early-Data` is gateway-owned on HTTP/3 (RFC 8470 §5.2): drop every
-    // client spelling and record the gateway's own value before anything reads
-    // the block, so mesh dispatch, a retry rotated onto the HTTP/1.1 / HTTP/2
-    // boundary, and mirrors carry it too (issue #8053).
+    // H3 owns `Early-Data` (issue #8053); see `own_h3_early_data_request_header`.
     crate::proxy::headers::own_h3_early_data_request_header(&mut raw_headers, is_early_data);
     ctx.set_raw_headers(raw_headers);
     crate::proxy::stamp_original_request_metadata(&mut ctx);

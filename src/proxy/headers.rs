@@ -330,6 +330,8 @@ pub fn is_early_data_request_header(name: &str) -> bool {
 /// and rotated-retry dispatches that go through the HTTP/1.1 / HTTP/2 backend
 /// boundary (which forwards `Early-Data` because there it is an upstream CDN's
 /// statement), and secondary requests such as `request_mirror` (issue #8053).
+/// Call it after `confine_connection_nominated_request_headers`, so a client
+/// `Connection: early-data` nomination cannot remove the gateway's value.
 /// Scans the field names once; collects only when a client copy is present.
 pub fn own_h3_early_data_request_header(headers: &mut http::HeaderMap, is_early_data: bool) {
     if headers
