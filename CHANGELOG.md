@@ -43,9 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per-claim host+path arbitration (#8022), so an overlap withdraws only the
   losing claim (`Conflicted`). On a port that already carries the route's
   catch-all claim, that single catch-all proxy keeps serving both listeners;
-  the hostnamed claim still takes part in same-kind and cross-kind arbitration
-  on its listener, and is reported `Conflicted` when the catch-all claim
-  loses. Same-kind arbitration now identifies a claim by its resolved
+  the hostnamed claim then neither wins nor loses arbitration on its own and
+  is reported `Conflicted` exactly when the catch-all claim loses. Same-kind arbitration now identifies a claim by its resolved
   listener rather than the parentRef spelling, so a whole-Gateway route and a
   `sectionName` route making the same match on one listener contend (the
   older keeps it) instead of merging, which let the younger route's rules

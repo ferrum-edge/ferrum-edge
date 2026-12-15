@@ -426,9 +426,11 @@ distinguishable both in the route table and on the wire:
   the same path and port loses or wins on its own, and never takes the rest of
   the configuration down. Where the route's catch-all claim and a hostnamed
   claim would share one port, the single catch-all proxy serves both listeners
-  on that socket; if that proxy is refused or loses arbitration, the hostnamed
-  listener's claim on that port goes with it and is reported refused too
-  (issue #7845).
+  on that socket. That hostnamed claim has no arbitration weight of its own: it
+  cannot take the listener, hostname or path from another route, nor lose
+  them while the catch-all proxy keeps answering for it. If the catch-all
+  claim is refused or loses arbitration, the hostnamed listener's claim on
+  that port goes with it and is reported `Conflicted` too (issue #7845).
 - Two routes that share `(hostname, listen path)` on **different** listeners
   validate and serve independently. Routes whose hosts overlap on the same
   listen path and port in one serving namespace (one data-plane route table)

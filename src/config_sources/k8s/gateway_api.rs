@@ -2990,14 +2990,13 @@ pub(crate) fn route_conflicts<'a>(
             )
         })
     {
-        let resource = K8sResourceKey::from_object(object);
         let creation_timestamp = object
             .metadata
             .creation_timestamp
             .as_deref()
             .and_then(parse_k8s_timestamp);
         let candidate = GatewayApiRouteConflictCandidate {
-            resource: resource.clone(),
+            resource: K8sResourceKey::from_object(object),
             creation_timestamp,
         };
         if object.kind == "UDPRoute" {
@@ -3020,24 +3019,27 @@ pub(crate) fn route_conflicts<'a>(
             continue;
         }
         let key_set = route_conflict_key_set(object, acc);
-        for key in &key_set.keys {
-            candidates_by_key
-                .entry(same_kind_arbitration_key(key))
-                .or_default()
-                .push((
-                    GatewayApiRouteConflictCandidate {
-                        resource: resource.clone(),
-                        creation_timestamp,
-                    },
-                    key.clone(),
-                ));
-        }
         route_entries.push(CrossKindRouteEntry {
             candidate,
             keys: key_set.keys,
             listeners: key_set.listeners,
             publishing_matches: route_publishing_matches(object),
         });
+    }
+
+    // Covered claims take no part in arbitration; they share the fate of the
+    // catch-all claims covering them (`covered_claim_conflicts` below).
+    let covered_claims: Vec<CoveredRouteClaims> = route_entries
+        .iter_mut()
+        .filter_map(strip_covered_route_claims)
+        .collect();
+    for entry in &route_entries {
+        for key in &entry.keys {
+            candidates_by_key
+                .entry(same_kind_arbitration_key(key))
+                .or_default()
+                .push((entry.candidate.clone(), key.clone()));
+        }
     }
 
     let mut conflicts = cross_kind_route_conflicts(&route_entries);
@@ -3067,7 +3069,7 @@ pub(crate) fn route_conflicts<'a>(
             }
         }
     }
-    conflicts.extend(covered_claim_conflicts(&route_entries, &conflicts));
+    conflicts.extend(covered_claim_conflicts(&covered_claims, &conflicts));
     conflicts.sort_by(|left, right| {
         (&left.loser, &left.key, &left.winner).cmp(&(&right.loser, &right.key, &right.winner))
     });
@@ -3231,22 +3233,31 @@ fn same_kind_arbitration_key(key: &GatewayApiRouteConflictKey) -> GatewayApiRout
 }
 
 /// The hostnamed claims of one route that its own catch-all claim serves
-/// (issue #7845), each mapped to the catch-all claims covering it.
+/// (issue #7845), each with the catch-all claims covering it.
+struct CoveredRouteClaims {
+    route: K8sResourceKey,
+    claims: Vec<(GatewayApiRouteConflictKey, Vec<GatewayApiRouteConflictKey>)>,
+}
+
+/// Take a route's covered claims out of its arbitration entry.
 ///
 /// A hostless route attaches to every listener of its parent and claims each
 /// with that listener's effective hostname: `*` on a hostname-less listener,
 /// the listener hostname on a hostnamed one. When a hostname-less and a
 /// hostnamed listener share one route table (`(namespace, port, path)`), the
-/// single catch-all proxy already answers the hostnamed listener's hostname on
-/// that socket, so materialization emits no proxy of its own for the
+/// route's single catch-all proxy answers the hostnamed listener's hostname on
+/// that socket, and materialization emits no proxy of its own for the
 /// hostnamed claim ([`without_catch_all_slot_listeners`]). Such a covered
-/// claim still takes part in same-kind and cross-kind arbitration on its
-/// listener, but it occupies no route-table slot in host-overlap arbitration,
-/// and it loses whenever every catch-all claim covering it loses
-/// ([`covered_claim_conflicts`]).
-fn covered_route_claims(
-    entry: &CrossKindRouteEntry,
-) -> HashMap<&GatewayApiRouteConflictKey, Vec<&GatewayApiRouteConflictKey>> {
+/// claim therefore carries no arbitration weight of its own: it can neither
+/// win a listener, path or hostname from another route (it would block a
+/// route that could serve while the catch-all claim itself loses) nor lose
+/// one on its own (the catch-all proxy would keep serving it anyway). It is
+/// removed from same-kind, cross-kind and host-overlap arbitration, listener
+/// included, and [`covered_claim_conflicts`] reports it lost exactly when
+/// every catch-all claim covering it lost. Coverage is decided per
+/// `(route table, match)`, the same `(namespace, port)` slot materialization
+/// suppresses.
+fn strip_covered_route_claims(entry: &mut CrossKindRouteEntry) -> Option<CoveredRouteClaims> {
     let route = &entry.candidate.resource;
     let mut catch_all: HashMap<(RouteTableSlotDomain, &str), Vec<&GatewayApiRouteConflictKey>> =
         HashMap::new();
@@ -3262,9 +3273,9 @@ fn covered_route_claims(
         }
     }
     if catch_all.is_empty() {
-        return HashMap::new();
+        return None;
     }
-    entry
+    let claims: Vec<(GatewayApiRouteConflictKey, Vec<GatewayApiRouteConflictKey>)> = entry
         .keys
         .iter()
         .filter(|key| key.hostname != "*" && key.listener.is_some())
@@ -3274,38 +3285,67 @@ fn covered_route_claims(
                     RouteTableSlotDomain::of(route, key),
                     key.match_signature.as_str(),
                 ))
-                .map(|covering| (key, covering.clone()))
+                .map(|covering| {
+                    (
+                        key.clone(),
+                        covering.iter().map(|key| (*key).clone()).collect(),
+                    )
+                })
         })
-        .collect()
+        .collect();
+    if claims.is_empty() {
+        return None;
+    }
+    let covered: HashSet<&GatewayApiRouteConflictKey> = claims.iter().map(|(key, _)| key).collect();
+    entry.keys.retain(|key| !covered.contains(key));
+    // Cross-kind arbitration reads the listeners behind each remaining
+    // `(parentRef, hostname)` pair; a covered listener must not ride in on a
+    // sibling claim with the same pair.
+    for (key, _) in &claims {
+        if let Some(listener) = &key.listener
+            && let Some(listeners) = entry
+                .listeners
+                .get_mut(&key.parent_ref)
+                .and_then(|by_hostname| by_hostname.get_mut(&key.hostname))
+        {
+            listeners.remove(listener);
+        }
+    }
+    Some(CoveredRouteClaims {
+        route: route.clone(),
+        claims,
+    })
 }
 
-/// Report a covered claim (see [`covered_route_claims`]) lost when every
-/// catch-all claim covering it lost: the proxy that would have served it is
-/// not published, so status must not keep reporting that listener served.
+/// Report each covered claim (see [`strip_covered_route_claims`]) lost when
+/// every catch-all claim covering it lost: the proxy that would have served it
+/// is not published, so status must not keep reporting that listener served.
 fn covered_claim_conflicts(
-    entries: &[CrossKindRouteEntry],
+    covered_claims: &[CoveredRouteClaims],
     conflicts: &[GatewayApiRouteConflict],
 ) -> Vec<GatewayApiRouteConflict> {
+    if covered_claims.is_empty() {
+        return Vec::new();
+    }
     let losses: HashMap<(&K8sResourceKey, &GatewayApiRouteConflictKey), &K8sResourceKey> =
         conflicts
             .iter()
             .map(|conflict| ((&conflict.loser, &conflict.key), &conflict.winner))
             .collect();
     let mut covered_conflicts = Vec::new();
-    for entry in entries {
-        let route = &entry.candidate.resource;
-        for (covered, covering) in covered_route_claims(entry) {
+    for covered in covered_claims {
+        for (key, covering) in &covered.claims {
             let winners: Vec<&K8sResourceKey> = covering
                 .iter()
-                .filter_map(|key| losses.get(&(route, *key)).copied())
+                .filter_map(|covering_key| losses.get(&(&covered.route, covering_key)).copied())
                 .collect();
             if winners.len() == covering.len()
                 && let Some(winner) = winners.first()
             {
                 covered_conflicts.push(GatewayApiRouteConflict {
-                    key: covered.clone(),
+                    key: key.clone(),
                     winner: (*winner).clone(),
-                    loser: route.clone(),
+                    loser: covered.route.clone(),
                 });
             }
         }
@@ -3368,16 +3408,12 @@ fn host_overlap_route_conflicts(
     let mut claims = Vec::new();
     for entry in ordered {
         let route = &entry.candidate.resource;
-        let covered = covered_route_claims(entry);
         for key in &entry.keys {
             if *key_owners
                 .entry(same_kind_arbitration_key(key))
                 .or_insert(route)
                 != route
                 || cross_kind_losses.contains(&(route, key))
-                // Served by the route's own catch-all claim on this slot,
-                // which competes for the slot in its place.
-                || covered.contains_key(key)
                 || !claims_gateway_route_table(key)
                 || !entry
                     .publishing_matches
@@ -5819,8 +5855,8 @@ fn route_allowed_parent_listeners_for_hostname(
 /// config validation refuses. Materialization drops the hostnamed claims on
 /// these slots through [`without_catch_all_slot_listeners`] and credits them to
 /// the catch-all proxy; arbitration treats the same claims as covered
-/// ([`covered_route_claims`]), so they occupy no slot of their own and lose
-/// with the catch-all claim. The slots are recorded from attachment, before
+/// ([`strip_covered_route_claims`]), so they carry no arbitration weight of
+/// their own and lose with the catch-all claim. The slots are recorded from attachment, before
 /// conflict survival, so a port that had a catch-all attachment keeps exactly
 /// that one claim.
 fn route_catch_all_listener_slots(

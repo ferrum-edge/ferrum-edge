@@ -482,52 +482,130 @@ fn refusing_the_catch_all_proxy_also_refuses_the_hostnamed_listener_it_served() 
     }
 }
 
-#[test]
-fn covered_hostnamed_claim_still_takes_part_in_cross_kind_arbitration() {
-    // `plain` and `named` share 8080, so the hostless HTTPRoute's claim on
-    // `named` rides its catch-all proxy. It is still an attachment to `named`,
-    // so a younger GRPCRoute on `named` with an intersecting hostname loses
-    // that listener to it (Gateway API cross-kind rule).
+fn grpc_route(name: &str, section: &str, created: Option<&str>) -> K8sObject {
     let mut grpc = object(
         "GRPCRoute",
-        "rpc",
+        name,
         json!({
-            "parentRefs": [{"name": "edge", "sectionName": "named"}],
+            "parentRefs": [{"name": "edge", "sectionName": section}],
             "rules": [{
                 "matches": [{"method": {"service": "example.Echo", "method": "Get"}}],
                 "backendRefs": [{"name": "grpc-api", "port": 50051}]
             }]
         }),
     );
-    grpc.metadata.creation_timestamp = YOUNGER.map(str::to_string);
-    let objects = vec![
-        gateway_class(),
-        gateway(vec![
-            listener("plain", 8080, None),
-            listener("named", 8080, Some("h.example.test")),
-        ]),
-        route("web", json!([{"name": "edge"}]), OLDER),
-        grpc,
-    ];
-    let result = translate_admissible(&objects);
-    assert!(
-        result.route_conflicts.iter().any(|conflict| {
-            conflict.loser.name == "rpc"
-                && conflict.winner.name == "web"
-                && conflict
+    grpc.metadata.creation_timestamp = created.map(str::to_string);
+    grpc
+}
+
+fn shared_port_gateway() -> K8sObject {
+    gateway(vec![
+        listener("plain", 8080, None),
+        listener("named", 8080, Some("h.example.test")),
+    ])
+}
+
+fn losers(result: &K8sTranslation) -> Vec<(String, String)> {
+    let mut losers: Vec<(String, String)> = result
+        .route_conflicts
+        .iter()
+        .map(|conflict| {
+            (
+                conflict.loser.name.clone(),
+                conflict
                     .key
                     .listener
                     .as_ref()
-                    .is_some_and(|listener| listener.listener == "named")
-        }),
-        "the younger GRPCRoute loses `named` to the hostless HTTPRoute: {:?}",
-        result.route_conflicts
+                    .map_or_else(String::new, |listener| listener.listener.clone()),
+            )
+        })
+        .collect();
+    losers.sort();
+    losers.dedup();
+    losers
+}
+
+#[test]
+fn covered_claim_carries_no_cross_kind_weight_of_its_own() {
+    // `plain` and `named` share 8080, so the hostless HTTPRoute's claim on
+    // `named` rides its catch-all proxy, which keeps answering
+    // `h.example.test` on that socket whatever happens on `named`. The covered
+    // claim therefore neither takes `named` from a GRPCRoute nor loses it to
+    // one: status must match what the shared socket actually serves.
+    for (web_age, rpc_age) in [(OLDER, YOUNGER), (YOUNGER, OLDER)] {
+        let objects = vec![
+            gateway_class(),
+            shared_port_gateway(),
+            route("web", json!([{"name": "edge"}]), web_age),
+            grpc_route("rpc", "named", rpc_age),
+        ];
+        let result = translate_admissible(&objects);
+        assert!(
+            result.route_conflicts.is_empty(),
+            "no route loses anything here: {:?}",
+            losers(&result)
+        );
+        let proxies = gwapi_route_proxies(&result);
+        assert!(
+            proxies.iter().any(|proxy| proxy.id.contains("-web-")
+                && proxy.listen_port == Some(8080)
+                && proxy.hosts.is_empty()),
+            "web serves its catch-all on 8080: {proxies:?}"
+        );
+        assert!(
+            proxies.iter().any(|proxy| proxy.id.contains("-rpc-")
+                && proxy.listen_port == Some(8080)
+                && proxy.hosts == vec!["h.example.test".to_string()]),
+            "rpc serves its method on `named`: {proxies:?}"
+        );
+    }
+}
+
+#[test]
+fn covered_claim_does_not_block_a_route_after_its_catch_all_claim_loses() {
+    // The oldest GRPCRoute takes `plain` from the hostless HTTPRoute `web`
+    // (cross-kind), so `web` publishes nothing on 8080 and its covered claim
+    // on `named` is lost with it. That dead claim must not keep the younger
+    // HTTPRoute `named-route` (same `/hn` match, pinned to `named`) off
+    // `named`: it is the only route left that can serve `h.example.test/hn`.
+    let objects = vec![
+        gateway_class(),
+        shared_port_gateway(),
+        grpc_route("rpc", "plain", OLDER),
+        route(
+            "web",
+            json!([{"name": "edge"}]),
+            Some("2026-03-01T00:00:00Z"),
+        ),
+        route(
+            "named-route",
+            json!([{"name": "edge", "sectionName": "named"}]),
+            YOUNGER,
+        ),
+    ];
+    let result = translate_admissible(&objects);
+    let losers = losers(&result);
+    assert!(
+        losers.contains(&("web".to_string(), "plain".to_string()))
+            && losers.contains(&("web".to_string(), "named".to_string())),
+        "web loses `plain` and, with it, the claim on `named` it covered: {losers:?}"
     );
     assert!(
-        gwapi_route_proxies(&result)
+        losers.iter().all(|(loser, _)| loser == "web"),
+        "only web loses anything: {losers:?}"
+    );
+    let proxies = gwapi_route_proxies(&result);
+    assert!(
+        proxies
             .iter()
-            .all(|proxy| !proxy.id.contains("-rpc-")),
-        "the losing GRPCRoute publishes nothing on `named`"
+            .any(|proxy| proxy.id.contains("-named-route-")
+                && proxy.listen_port == Some(8080)
+                && proxy.hosts == vec!["h.example.test".to_string()]),
+        "named-route serves h.example.test/hn on 8080: {proxies:?}"
+    );
+    assert!(
+        proxies.iter().all(|proxy| !proxy.id.contains("-web-")),
+        "web publishes nothing: {proxies:?}"
     );
 }
 
