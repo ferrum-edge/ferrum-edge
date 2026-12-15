@@ -882,3 +882,77 @@ fn a_single_stage_chain_behaves_like_commit_probe() {
         UNSUPPORTED
     );
 }
+
+// ── Request-path H3 downgrade needs a proven TCP fallback ───────────────────
+//
+// The downgrade moves plain HTTPS onto the reqwest bridge, which is TCP. For
+// an HTTP/3-only target (its HTTP/2 probe never succeeded) that turns one
+// failed request into a 502 on every request until the next refresh. Such a
+// target must stay on HTTP/3.
+
+#[test]
+fn h3_downgrade_is_refused_for_a_target_without_a_tcp_fallback() {
+    let proxy = minimal_proxy();
+    let key = capability_key(&proxy);
+    for (h2_tls, h1) in [
+        (UNKNOWN, UNKNOWN),
+        (UNSUPPORTED, UNKNOWN),
+        (UNSUPPORTED, UNSUPPORTED),
+    ] {
+        let mut seed = caps(SUPPORTED, h2_tls, UNKNOWN);
+        seed.plain_http.h1 = h1;
+        let registry = registry_with(&key, seed);
+        let before = registry.get(&proxy, None).expect("seeded entry");
+
+        registry.mark_h3_unsupported(&proxy, None);
+
+        let after = registry.get(&proxy, None).expect("entry must exist");
+        assert_eq!(
+            after.plain_http.h3, SUPPORTED,
+            "h2_tls={h2_tls:?} h1={h1:?}: an HTTP/3-only target must stay on HTTP/3"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&before, &after),
+            "h2_tls={h2_tls:?} h1={h1:?}: a refused downgrade must not republish the \
+             record, so it cannot strand a concurrent probe"
+        );
+        assert!(after.last_probe_error.is_none());
+    }
+}
+
+#[test]
+fn h3_downgrade_lands_when_tcp_fallback_is_proven() {
+    let proxy = minimal_proxy();
+    let key = capability_key(&proxy);
+
+    // HTTP/2 over TLS proven.
+    let registry = registry_with(&key, caps(SUPPORTED, SUPPORTED, UNKNOWN));
+    registry.mark_h3_unsupported(&proxy, None);
+    let fetched = registry.get(&proxy, None).expect("entry must exist");
+    assert_eq!(fetched.plain_http.h3, UNSUPPORTED);
+    assert!(fetched.last_probe_error.is_some());
+
+    // HTTP/1.1 only (ALPN selected http/1.1).
+    let mut h1_only = caps(SUPPORTED, UNSUPPORTED, UNKNOWN);
+    h1_only.plain_http.h1 = SUPPORTED;
+    let registry = registry_with(&key, h1_only);
+    registry.mark_h3_unsupported(&proxy, None);
+    let fetched = registry.get(&proxy, None).expect("entry must exist");
+    assert_eq!(fetched.plain_http.h3, UNSUPPORTED);
+    assert_eq!(fetched.plain_http.h1, SUPPORTED);
+}
+
+#[test]
+fn plain_http_tcp_fallback_is_proven_only_by_a_supported_tcp_protocol() {
+    let mut plain = PlainHttpCapabilities::default();
+    assert!(!plain.has_proven_tcp_fallback());
+    plain.h3 = SUPPORTED;
+    plain.h2_tls = UNSUPPORTED;
+    plain.h1 = UNKNOWN;
+    assert!(!plain.has_proven_tcp_fallback());
+    plain.h1 = SUPPORTED;
+    assert!(plain.has_proven_tcp_fallback());
+    plain.h1 = UNKNOWN;
+    plain.h2_tls = SUPPORTED;
+    assert!(plain.has_proven_tcp_fallback());
+}

@@ -847,3 +847,179 @@ fn workload_selector_still_matches_without_target_refs() {
     assert!(cache.policy_applies(&selector));
     assert!(cache.policy_applies_for_destination(&selector, waypoint_a()));
 }
+
+// ── Slice building with an unclassed waypoint binding ──────────────────────
+
+/// The binding of `waypoint-a` (bound to Service `reviews`) recording `class`.
+fn reviews_binding(class: Option<&str>) -> MeshWaypointBinding {
+    let mut waypoint = binding(WAYPOINT_NS, WAYPOINT_A, class);
+    waypoint.services = vec![ferrum_edge::modes::mesh::config::MeshWaypointServiceRef {
+        namespace: WAYPOINT_NS.to_string(),
+        name: "reviews".to_string(),
+    }];
+    waypoint
+}
+
+/// A ServiceWaypoint slice for `waypoint-a`, built from a mesh holding
+/// `bindings` plus `waypoint-b` (which records the custom class
+/// `custom-waypoint`), and a root-namespace `GatewayClass <target_class>`
+/// policy for each of `actions`.
+fn class_policy_slice_with_bindings(
+    bindings: Vec<MeshWaypointBinding>,
+    target_class: &str,
+    actions: &[(&str, PolicyAction)],
+) -> ferrum_edge::modes::mesh::slice::MeshSlice {
+    let mut waypoint_bindings = bindings;
+    waypoint_bindings.push(binding(WAYPOINT_NS, WAYPOINT_B, Some("custom-waypoint")));
+    let mesh_policies = actions
+        .iter()
+        .map(|(name, action)| MeshPolicy {
+            namespace: "istio-system".to_string(),
+            ..policy(
+                name,
+                action.clone(),
+                target_refs(vec![class_ref(target_class)]),
+            )
+        })
+        .collect();
+    let config = ferrum_edge::config::types::GatewayConfig {
+        mesh: Some(Box::new(MeshConfig {
+            services: vec![mesh_service(WAYPOINT_NS, "reviews")],
+            waypoint_bindings,
+            mesh_policies,
+            ..MeshConfig::default()
+        })),
+        ..ferrum_edge::config::types::GatewayConfig::default()
+    };
+    ferrum_edge::modes::mesh::slice::MeshSlice::from_gateway_config(
+        &config,
+        ferrum_edge::modes::mesh::slice::MeshSliceRequest {
+            node_id: "waypoint-a-node".to_string(),
+            namespace: WAYPOINT_NS.to_string(),
+            waypoint_name: Some(WAYPOINT_A.to_string()),
+            ..ferrum_edge::modes::mesh::slice::MeshSliceRequest::default()
+        },
+    )
+}
+
+/// [`class_policy_slice_with_bindings`] with `waypoint-a` bound to `reviews`
+/// and recording `class`.
+fn class_policy_waypoint_slice(
+    class: Option<&str>,
+    target_class: &str,
+    actions: &[(&str, PolicyAction)],
+) -> ferrum_edge::modes::mesh::slice::MeshSlice {
+    class_policy_slice_with_bindings(vec![reviews_binding(class)], target_class, actions)
+}
+
+fn slice_policy_names(slice: &ferrum_edge::modes::mesh::slice::MeshSlice) -> Vec<&str> {
+    slice
+        .mesh_policies
+        .iter()
+        .map(|policy| policy.name.as_str())
+        .collect()
+}
+
+fn mesh_authz_error(slice: &ferrum_edge::modes::mesh::slice::MeshSlice) -> Option<String> {
+    ferrum_edge::plugins::mesh::authz::MeshAuthz::new(&serde_json::json!({
+        "mesh_slice": slice,
+    }))
+    .err()
+}
+
+fn enforcing_actions() -> [PolicyAction; 3] {
+    [
+        PolicyAction::Deny,
+        PolicyAction::Allow,
+        PolicyAction::Custom {
+            provider: "ext-authz".to_string(),
+        },
+    ]
+}
+
+/// A binding without `gateway_class_name` cannot tell whether a GatewayClass
+/// policy attaches to its waypoint. The slice carries every enforcing one
+/// (`DENY`, `ALLOW`, `CUSTOM`) and `MeshAuthz::new` refuses the generation
+/// until the class is recorded. A custom class another binding records is as
+/// admissible as a supported one, and the unclassed waypoint may be of it.
+#[test]
+fn unclassed_waypoint_slice_carries_an_enforcing_gateway_class_policy_and_is_refused() {
+    for target_class in [CLASS_ISTIO, CLASS_FERRUM, "custom-waypoint"] {
+        for action in enforcing_actions() {
+            let slice =
+                class_policy_waypoint_slice(None, target_class, &[("class-wide", action.clone())]);
+            assert_eq!(slice.waypoint_gateway_class, None);
+            assert_eq!(
+                slice_policy_names(&slice),
+                vec!["class-wide"],
+                "{target_class} {action:?}: the enforcing GatewayClass policy must reach the slice"
+            );
+            let error = mesh_authz_error(&slice).unwrap_or_else(|| {
+                panic!("{target_class} {action:?}: the unclassed slice must be refused")
+            });
+            assert!(
+                error.contains("no authoritative waypoint gateway class"),
+                "{target_class} {action:?}: unexpected refusal: {error}"
+            );
+        }
+    }
+}
+
+/// Audit-only GatewayClass policies never change the outcome, so an unclassed
+/// waypoint neither carries them nor is refused for them.
+#[test]
+fn unclassed_waypoint_slice_omits_an_audit_only_gateway_class_policy() {
+    let slice =
+        class_policy_waypoint_slice(None, CLASS_ISTIO, &[("class-audit", PolicyAction::Audit)]);
+    assert!(slice_policy_names(&slice).is_empty());
+    assert_eq!(mesh_authz_error(&slice), None);
+}
+
+/// With the class recorded the policy attaches as before and the generation is
+/// accepted.
+#[test]
+fn classed_waypoint_slice_keeps_its_gateway_class_policy_and_is_accepted() {
+    let slice = class_policy_waypoint_slice(
+        Some(CLASS_ISTIO),
+        CLASS_ISTIO,
+        &[("class-wide", PolicyAction::Deny)],
+    );
+    assert_eq!(slice.waypoint_gateway_class.as_deref(), Some(CLASS_ISTIO));
+    assert_eq!(slice_policy_names(&slice), vec!["class-wide"]);
+    assert_eq!(mesh_authz_error(&slice), None);
+}
+
+/// A waypoint with no binding at all (started before its control plane
+/// publishes one) admits no destination, so the slice carries no
+/// GatewayClass policy and its generation is accepted: the waypoint starts
+/// and picks the policy up together with its binding.
+#[test]
+fn unbound_waypoint_slice_carries_no_gateway_class_policy_and_is_accepted() {
+    for action in enforcing_actions() {
+        let slice =
+            class_policy_slice_with_bindings(Vec::new(), CLASS_ISTIO, &[("class-wide", action)]);
+        assert_eq!(slice.waypoint_name.as_deref(), Some(WAYPOINT_A));
+        assert_eq!(slice.waypoint_gateway_class, None);
+        assert!(
+            slice.service_waypoint_bound_services.is_empty(),
+            "an unbound waypoint must admit no destination"
+        );
+        assert!(slice_policy_names(&slice).is_empty());
+        assert_eq!(mesh_authz_error(&slice), None);
+    }
+}
+
+/// `waypoint_for: none` opts the waypoint out of every destination, and its
+/// targeted policies go with it, whether or not the binding records a class.
+#[test]
+fn opted_out_unclassed_waypoint_slice_carries_no_gateway_class_policy() {
+    let mut opted_out = reviews_binding(None);
+    opted_out.waypoint_for = "none".to_string();
+    let slice = class_policy_slice_with_bindings(
+        vec![opted_out],
+        CLASS_ISTIO,
+        &[("class-wide", PolicyAction::Deny)],
+    );
+    assert!(slice_policy_names(&slice).is_empty());
+    assert_eq!(mesh_authz_error(&slice), None);
+}

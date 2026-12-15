@@ -3437,6 +3437,112 @@ async fn test_h3_websocket_subprotocol_forwarding_and_none() {
     echo_handle.abort();
 }
 
+/// Send one raw H1 WebSocket upgrade with `extra_headers` (complete CRLF-ended
+/// field lines) and return the response head.
+async fn raw_h1_websocket_upgrade_head(gateway_port: u16, extra_headers: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{gateway_port}"))
+        .await
+        .expect("connect to gateway H1 port");
+    let request = format!(
+        "GET /ws-echo HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{extra_headers}\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("send H1 upgrade");
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .expect("read H1 upgrade response")
+            .expect("read H1 upgrade response bytes");
+        if read == 0 {
+            break;
+        }
+        head.extend_from_slice(&buf[..read]);
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+/// A client-offered subprotocol that the backend does not select is a valid
+/// RFC 6455 handshake (§4.1, §4.2.2): the gateway must relay the backend's 101
+/// (H1) / 200 (H3) without inventing a `Sec-WebSocket-Protocol`, and must not
+/// charge the client-chosen offer to the circuit breaker as a backend failure.
+/// `failure_threshold: 1`, so one misclassified handshake would open the
+/// breaker and refuse the plain upgrade at the end.
+#[ignore]
+#[tokio::test]
+async fn test_websocket_unselected_subprotocol_offer_is_not_a_backend_failure() {
+    let backend_port = free_port().await;
+    // Selects no subprotocol, whatever the client offers.
+    let echo_handle = tokio::spawn(start_ws_echo_server(backend_port));
+    sleep(Duration::from_millis(300)).await;
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let config_path = temp_dir.path().join("config.yaml");
+    write_ws_circuit_breaker_config(&config_path, backend_port);
+
+    let cert_path = "tests/certs/server.crt";
+    let key_path = "tests/certs/server.key";
+    build_gateway().expect("Failed to build gateway");
+    let (mut gateway, gateway_http_port, gateway_https_port) =
+        start_gateway_tls_with_retry(config_path.to_str().unwrap(), cert_path, key_path).await;
+
+    for offer in [
+        "Sec-WebSocket-Protocol: chat\r\n",
+        "Sec-WebSocket-Protocol: chat\r\nSec-WebSocket-Protocol: superchat\r\n",
+        "Sec-WebSocket-Protocol: \r\n",
+    ] {
+        let head = raw_h1_websocket_upgrade_head(gateway_http_port, offer).await;
+        assert!(
+            head.starts_with("HTTP/1.1 101"),
+            "offer {offer:?}: the backend's 101 must be relayed, got: {head}"
+        );
+        assert!(
+            !head
+                .to_ascii_lowercase()
+                .contains("sec-websocket-protocol:"),
+            "offer {offer:?}: the backend selected nothing, so no subprotocol \
+             may be answered: {head}"
+        );
+    }
+
+    let client = Http3Client::insecure().expect("H3 client");
+    let url = format!("https://localhost:{gateway_https_port}/ws-echo");
+    let mut h3_ws = client
+        .websocket(&url, WebSocketOptions::default().subprotocols(["chat"]))
+        .await
+        .expect("H3 WebSocket connect offering a subprotocol");
+    assert_eq!(h3_ws.status, StatusCode::OK);
+    assert!(h3_ws.headers.get("sec-websocket-protocol").is_none());
+    h3_ws.send_text("offered").await.expect("send text");
+    assert_eq!(h3_ws.recv_text().await.expect("echo"), "Echo: offered");
+    h3_ws.send_close().await.expect("close");
+
+    // The breaker stayed closed: an upgrade offering nothing still connects.
+    let plain_url = format!("ws://127.0.0.1:{gateway_http_port}/ws-echo");
+    let (mut plain_ws, _) = tokio_tungstenite::connect_async(&plain_url)
+        .await
+        .expect("the circuit breaker must not have opened");
+    plain_ws
+        .send(Message::Text("plain".into()))
+        .await
+        .expect("send text");
+    let reply = plain_ws
+        .next()
+        .await
+        .expect("No reply")
+        .expect("Error reading reply");
+    assert_eq!(reply, Message::Text("Echo: plain".into()));
+    plain_ws.close(None).await.expect("close plain WebSocket");
+
+    gateway.shutdown();
+    echo_handle.abort();
+}
+
 /// Origin allowlists are enforced before the H3 Extended CONNECT stream is
 /// upgraded to backend WebSocket transport.
 #[ignore]
