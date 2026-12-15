@@ -153,6 +153,7 @@ advisories against 0.4.20 manually.
 | `tungstenite-002-frame-limit-origin` | `tungstenite` | 0.29.0 | Distinct `FrameTooLong` origin for pre-reservation frame policy | **Deliberate fork** — unfiled upstream ([policy](#deliberate-fork-policy-and-sla)) | `@jeremyjpj0916` | Equal frame/message ceilings otherwise lose which parser boundary rejected input and can emit the wrong configured close reason | Upstream ships equivalent frame-vs-message capacity attribution, or the gateway no longer needs distinct policy reasons | [docs/upstream-tungstenite-patches/README.md](upstream-tungstenite-patches/README.md) |
 | `tungstenite-003-optional-auto-pong` | `tungstenite` | 0.29.0 | `WebSocketConfig::auto_pong` opt-out for transparent Ping relay | **Deliberate fork** — unfiled upstream ([policy](#deliberate-fork-policy-and-sla)) | `@jeremyjpj0916` | Stock framer auto-answers Ping while the gateway also forwards it, so one Ping yields two Pongs and a hung backend still looks healthy | Upstream ships equivalent default-true auto-Pong opt-out, or the gateway no longer needs transparent Ping/Pong | [docs/upstream-tungstenite-patches/003-…](upstream-tungstenite-patches/003-optional-auto-pong/README.md) |
 | `tungstenite-005-stray-continuation-ordering` | `tungstenite` | 0.29.0 | Reject a stray continuation opcode before frame-size policy | **Deliberate fork** — unfiled upstream ([policy](#deliberate-fork-policy-and-sla)) | `@jeremyjpj0916` | A malformed continuation with a valid 63-bit declared length otherwise trips the size ceiling first and is misclassified as policy Close 1009 instead of an RFC 6455 protocol violation | Upstream rejects unexpected continuation state before caller frame-size policy, or the gateway no longer needs distinct protocol-vs-capacity attribution | [docs/upstream-tungstenite-patches/README.md](upstream-tungstenite-patches/README.md) |
+| `tungstenite-006-client-subprotocol-verification` | `tungstenite` | 0.29.0 | Client handshake accepts a `101` that selects no offered subprotocol and reads the offer from every field line (RFC 6455 §4.1, §11.3.4) | **Deliberate fork** — unfiled upstream ([policy](#deliberate-fork-policy-and-sla)) | `@jeremyjpj0916` | A client-chosen `Sec-WebSocket-Protocol` otherwise turns a backend's valid `101` into a gateway `502` charged to the circuit breaker | Upstream accepts a `101` without a selected subprotocol and reads the offer from every field line | [docs/upstream-tungstenite-patches/README.md](upstream-tungstenite-patches/README.md) |
 | `tokio-tungstenite-001-lossless-takeover` | `tokio-tungstenite` | 0.29.0 | `WebSocketStream::into_inner_with_read_buffer()` | [snapview/tokio-tungstenite#380](https://github.com/snapview/tokio-tungstenite/pull/380) | Ferrum Edge maintainers | Same lossless-takeover gap on the async wrapper | **Both** this and tungstenite#556 ship in compatible releases | [docs/upstream-tungstenite-patches/README.md](upstream-tungstenite-patches/README.md) |
 | `tungstenite-004-fragment-accounting` | `tungstenite` | 0.29.0 | `FragmentMeter` + `max_incomplete_message_frames` / `max_incomplete_message_duration` (physical-fragment accounting and bounds) | **Deliberate fork** — unfiled upstream ([policy](#deliberate-fork-policy-and-sla)) | `@jeremyjpj0916` | The reader only sees reassembled messages, so fragmented (including zero-length continuation) frames bypass per-message admission policy and are unbounded in count and duration | Upstream ships an equivalent pre-reassembly fragment hook **and** independent incomplete-message count/duration bounds | [docs/upstream-tungstenite-patches/004-…](upstream-tungstenite-patches/004-fragment-accounting/README.md) |
 | `tokio-tungstenite-004-fragment-accounting-delegator` | `tokio-tungstenite` | 0.29.0 | `WebSocketStream::set_fragment_accounting()` | **Deliberate fork** — unfiled upstream ([policy](#deliberate-fork-policy-and-sla)) | `@jeremyjpj0916` | Same accounting gap on the async wrapper, which hides the codec behind `SplitStream` after `split()` | Upstream ships the equivalent delegator alongside the tungstenite hook | [docs/upstream-tungstenite-patches/004-…](upstream-tungstenite-patches/004-fragment-accounting/README.md) |
@@ -206,7 +207,7 @@ It has no public issue or PR to poll and carries no reaffirmation; it moves to
 marked **Deliberate fork** (`upstream.filing: deliberate_fork_unfiled` in the
 lifecycle JSON): sqlx-core 001, reqwest 002–004, h3 002–004, both h3-quinn
 patches, the tungstenite / tokio-tungstenite extensions other than lossless
-takeover (tungstenite 002–005, tokio-tungstenite 004), dimpl, Hyper 002–010,
+takeover (tungstenite 002–006, tokio-tungstenite 004), dimpl, Hyper 002–010,
 h2 003–004, and hyper-util 001–002 (001 has upstream issue
 [hyperium/hyper#4202](https://github.com/hyperium/hyper/issues/4202) but no
 upstream PR). These are not untracked TODOs; they are carried as
@@ -536,6 +537,13 @@ of the vendor copy and must keep passing after retirement:
   `tests/unit/gateway_core/websocket_fragment_metering_tests.rs`, which repeats
   every vendored case through the public API and covers the
   `tokio-tungstenite` delegator (`async_delegator_*`).
+- The tungstenite client subprotocol-verification regressions live in the
+  vendored crate (`handshake::client::tests::subprotocol_*`; the Vendored Patch
+  Regressions job compiles them but its filters do not select them yet), in
+  `tests/unit/gateway_core/websocket_backend_tests.rs` (the production backend
+  dialer against a backend that selects nothing, or a token from a second
+  offer line), and in `tests/functional/functional_websocket_test.rs`
+  (`test_websocket_unselected_subprotocol_offer_is_not_a_backend_failure`).
 - The dimpl credential regressions live in
   `vendor/dimpl-0.6.1-ferrum-patched/tests/auto/credential_security.rs`. They
   cover DTLS 1.2 and 1.3 chain transmission plus deterministic clone,

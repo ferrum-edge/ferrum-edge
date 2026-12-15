@@ -1009,7 +1009,8 @@ fn validate_backup_export(
     println!(
         "  Not checked offline (they depend on the target database): another namespace \
          owning prometheus_metrics, the confirm_api_spec_deletion confirmation a backup \
-         without api_specs needs, and a conditional restore's If-Match."
+         without api_specs needs, the confirm_non_atomic confirmation an unconditional \
+         restore into standalone MongoDB needs, and a conditional restore's If-Match."
     );
     println!("\nValidation passed.");
     Ok(())

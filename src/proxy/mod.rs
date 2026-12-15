@@ -7102,12 +7102,11 @@ pub(crate) fn apply_effective_backend_scheme_headers(
     let forwarded = add_forwarded_header
         .then(|| build_forwarded_value(client_ip, scheme, headers.get("host").map(String::as_str)));
     let peer_trusted = forwarding_peer_is_trusted(peer_ip, trusted_proxies);
+    // Same predicates as the canonical HTTP builders, so backend-equivalent
+    // `_` spellings of the regenerated family are removed here too.
     headers.retain(|name, _| {
-        !name.eq_ignore_ascii_case("x-forwarded-for")
-            && !name.eq_ignore_ascii_case("x-forwarded-proto")
-            && !name.eq_ignore_ascii_case("x-forwarded-host")
-            && (!add_forwarded_header || !name.eq_ignore_ascii_case("forwarded"))
-            && (peer_trusted || !name.eq_ignore_ascii_case("x-real-ip"))
+        !headers_mod::is_proxy_owned_forwarding_header(name, add_forwarded_header)
+            && !headers_mod::is_untrusted_real_ip_header(name, peer_trusted)
     });
     headers.insert("x-forwarded-for".to_string(), xff_val);
     headers.insert("x-forwarded-proto".to_string(), scheme.to_string());
@@ -7161,11 +7160,8 @@ impl SealedBackendForwardingHeaders {
 
     fn reapply(&self, headers: &mut HashMap<String, String>) {
         headers.retain(|name, _| {
-            !name.eq_ignore_ascii_case("x-forwarded-for")
-                && !name.eq_ignore_ascii_case("x-forwarded-proto")
-                && !name.eq_ignore_ascii_case("x-forwarded-host")
-                && (!self.add_forwarded_header || !name.eq_ignore_ascii_case("forwarded"))
-                && (self.peer_trusted || !name.eq_ignore_ascii_case("x-real-ip"))
+            !headers_mod::is_proxy_owned_forwarding_header(name, self.add_forwarded_header)
+                && !headers_mod::is_untrusted_real_ip_header(name, self.peer_trusted)
                 && self.rejected_real_ip.as_deref().is_none_or(|rejected| {
                     !headers_mod::field_names_equivalent_for_backends(name, rejected)
                 })
@@ -56432,6 +56428,9 @@ async fn proxy_to_backend(
     // streams, and the transport body owns the upload from that point — so
     // `cancel_on_drop` stays disarmed.
     let mut upload_pump: Option<upload_pump::UploadPumpJoin> = None;
+    // A streaming upload with NO pump records its client-upload stall
+    // evidence here instead; see `attach_unpumped_upload_wait`.
+    let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
     // Replay source for a PUMPED buffered upload (issue #4074). Pumping makes
     // reqwest's carrier streaming, which disables its own HTTP/2 protocol-NACK
     // replay; this is what lets Ferrum reproduce it. Streaming uploads leave it
@@ -56647,12 +56646,13 @@ async fn proxy_to_backend(
                     // response still streams, so the upload's lifetime stays
                     // the transport body's and `UploadPumpSource`'s abort guard
                     // ends the task when reqwest drops that body.
-                    let (limited, pump) = install_streaming_upload_authorization(
+                    let (limited, pump, wait) = install_streaming_upload_authorization(
                         limited,
                         upload_auth_deadline.as_ref(),
                         proxy.backend_write_timeout_ms,
                     );
                     upload_pump = pump;
+                    unpumped_upload_wait = wait;
                     let grpc_tap =
                         crate::plugins::grpc_web::request_stream_grpc_message_tap(request_ctx);
                     let limited = match grpc_tap {
@@ -56674,12 +56674,13 @@ async fn proxy_to_backend(
                     // Same pairing as the size-limited arm above; see there for
                     // why the join point is observed rather than awaited to
                     // completion.
-                    let (counting, pump) = install_counting_upload_authorization(
+                    let (counting, pump, wait) = install_counting_upload_authorization(
                         counting,
                         upload_auth_deadline.as_ref(),
                         proxy.backend_write_timeout_ms,
                     );
                     upload_pump = pump;
+                    unpumped_upload_wait = wait;
                     let grpc_tap =
                         crate::plugins::grpc_web::request_stream_grpc_message_tap(request_ctx);
                     let counting = match grpc_tap {
@@ -57133,10 +57134,25 @@ async fn proxy_to_backend(
         }
     };
     let Some(header_wait) = header_wait else {
+        // Judged before the cancel below: a response-header bound that fired
+        // while the transport was waiting on the client's own unfinished
+        // upload (pumped or not) is the client's timeout, not the backend's.
+        let client_upload_stalled = !write_watermark_expired
+            && crate::proxy::upload_pump::client_upload_stalled_at_header_bound(
+                upload_pump.as_ref(),
+                unpumped_upload_wait.as_deref(),
+            );
         if let Some(pump) = upload_pump.as_mut() {
             // Stop reading the client body now rather than leaving the task to
             // notice when the transport eventually drops its source.
             pump.cancel();
+        }
+        if client_upload_stalled {
+            return backend_dispatch_response(
+                client_upload_stall_backend_response(&proxy.id, "reqwest", resolved_ip),
+                retained_body,
+                backend_admission_permits,
+            );
         }
         // One macro, two attributions: `proxy_to_backend` is one of the two
         // deepest coroutines on the request path and every `warn!` site it
@@ -58369,6 +58385,9 @@ async fn proxy_to_backend_direct_h1(
     let body_size_exceeded = (effective_max_request_body_size_bytes > 0)
         .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let mut upload_pump: Option<upload_pump::UploadPumpJoin> = None;
+    // A streaming upload with NO pump records its client-upload stall
+    // evidence here instead; see `attach_unpumped_upload_wait`.
+    let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
     let mut retained_body: Option<Bytes> = None;
     let request_body = if !has_body {
         body::DirectH1RequestBody::Empty
@@ -58447,13 +58466,14 @@ async fn proxy_to_backend_direct_h1(
                     .with_trailer_credential_header_names(
                         request_ctx.request_trailer_credential_header_names(),
                     );
-                    let (limited, pump) =
+                    let (limited, pump, wait) =
                         install_streaming_upload_authorization_inline_for_direct_h1(
                             limited,
                             upload_auth_deadline.as_ref(),
                             proxy.backend_write_timeout_ms,
                         );
                     upload_pump = pump;
+                    unpumped_upload_wait = wait;
                     body::DirectH1RequestBody::Limited(match grpc_tap {
                         Some(tap) => limited.with_grpc_message_tap(tap),
                         None => limited,
@@ -58467,13 +58487,14 @@ async fn proxy_to_backend_direct_h1(
                     .with_trailer_credential_header_names(
                         request_ctx.request_trailer_credential_header_names(),
                     );
-                    let (counting, pump) =
+                    let (counting, pump, wait) =
                         install_counting_upload_authorization_inline_for_direct_h1(
                             counting,
                             upload_auth_deadline.as_ref(),
                             proxy.backend_write_timeout_ms,
                         );
                     upload_pump = pump;
+                    unpumped_upload_wait = wait;
                     body::DirectH1RequestBody::Counting(match grpc_tap {
                         Some(tap) => counting.with_grpc_message_tap(tap),
                         None => counting,
@@ -58725,6 +58746,14 @@ async fn proxy_to_backend_direct_h1(
             }
             // The response-header read bound, or the backend write watermark.
             Ok(Err(())) | Err(()) => {
+                // Judged before the cancel: the header bound fired while the
+                // transport was waiting on the client's own unfinished upload
+                // (pumped or not), so the client stalled, not the backend.
+                let client_upload_stalled = !write_watermark_expired
+                    && crate::proxy::upload_pump::client_upload_stalled_at_header_bound(
+                        upload_pump.as_ref(),
+                        unpumped_upload_wait.as_deref(),
+                    );
                 if let Some(pump) = upload_pump.as_mut() {
                     pump.cancel();
                 }
@@ -58734,6 +58763,13 @@ async fn proxy_to_backend_direct_h1(
                 {
                     return backend_dispatch_response(
                         direct_h1_request_body_too_large(resolved_ip),
+                        retained_body,
+                        backend_admission_permits,
+                    );
+                }
+                if client_upload_stalled {
+                    return backend_dispatch_response(
+                        client_upload_stall_backend_response(&proxy.id, "direct_h1", resolved_ip),
                         retained_body,
                         backend_admission_permits,
                     );
@@ -58827,8 +58863,28 @@ async fn proxy_to_backend_direct_h1(
                     .at
                     .is_some_and(|at| tokio::time::Instant::now() >= at)
                 {
+                    // The response-header bound with the client's own upload
+                    // still unfinished is the client's timeout, as in the
+                    // timer arm above.
+                    let client_upload_stalled = handoff_bound.source
+                        == BackendHandoffBoundSource::ResponseHeader
+                        && crate::proxy::upload_pump::client_upload_stalled_at_header_bound(
+                            upload_pump.as_ref(),
+                            unpumped_upload_wait.as_deref(),
+                        );
                     if let Some(pump) = upload_pump.as_mut() {
                         pump.cancel();
+                    }
+                    if client_upload_stalled {
+                        return backend_dispatch_response(
+                            client_upload_stall_backend_response(
+                                &proxy.id,
+                                "direct_h1",
+                                resolved_ip,
+                            ),
+                            retained_body,
+                            backend_admission_permits,
+                        );
                     }
                     return direct_h1_handoff_bound_expired(
                         proxy,
@@ -61057,6 +61113,33 @@ pub(crate) fn request_buffer_capacity_backend_response(
     }
 }
 
+/// The response-header bound fired while the CLIENT had not finished its own
+/// streaming upload: the gateway-owned pump was parked on the client's next
+/// body frame with backend capacity in hand.
+///
+/// A backend that waits for the complete request before answering is healthy,
+/// so this is the client's timeout: `408` with the health-neutral
+/// `ClientDisconnect` class, exactly like the buffered-upload read timeout
+/// below. It must never reach the circuit breaker, passive health, or the
+/// adaptive-concurrency limiter as a backend `504` / `ReadWriteTimeout`:
+/// the time spent waiting on the client is the client's, not the backend's.
+pub(crate) fn client_upload_stall_backend_response(
+    proxy_id: &str,
+    transport: &'static str,
+    resolved_ip: Option<String>,
+) -> retry::BackendResponse {
+    debug!(
+        proxy_id = %proxy_id,
+        transport,
+        error_kind = retry::error_class_log_kind(retry::ErrorClass::ClientDisconnect),
+        "Client had not finished its request upload when the response-header bound expired"
+    );
+    let mut response = request_body_timeout_backend_response(resolved_ip);
+    // Part of the request head (and possibly body) reached the backend.
+    response.request_on_wire = true;
+    response
+}
+
 fn request_body_timeout_backend_response(resolved_ip: Option<String>) -> retry::BackendResponse {
     retry::BackendResponse {
         status_code: StatusCode::REQUEST_TIMEOUT.as_u16(),
@@ -62809,6 +62892,41 @@ where
     raced
 }
 
+/// A streaming upload adapter that can carry the unpumped client-upload stall
+/// evidence ([`upload_pump::UnpumpedUploadWait`]).
+trait UnpumpedUploadWaitAdapter: http_body::Body + Sized {
+    fn attach_upload_wait(self, wait: Arc<upload_pump::UnpumpedUploadWait>) -> Self;
+}
+
+impl UnpumpedUploadWaitAdapter for body::SizeLimitedIncoming {
+    fn attach_upload_wait(self, wait: Arc<upload_pump::UnpumpedUploadWait>) -> Self {
+        body::SizeLimitedIncoming::with_unpumped_upload_wait(self, wait)
+    }
+}
+
+impl UnpumpedUploadWaitAdapter for body::CountingIncoming {
+    fn attach_upload_wait(self, wait: Arc<upload_pump::UnpumpedUploadWait>) -> Self {
+        body::CountingIncoming::with_unpumped_upload_wait(self, wait)
+    }
+}
+
+/// The no-pump branch of the streaming upload installers: the backend
+/// transport polls the adapter (and the adapter the client body) directly, so
+/// the adapter records whether the transport's latest poll found a client
+/// frame. A dispatcher whose response-header bound fires reads that through
+/// [`upload_pump::client_upload_stalled_at_header_bound`], exactly as it reads
+/// a pump's evidence, so a client that stalls its own upload is never charged
+/// to the backend. `None`, at no cost, for a body that has already ended.
+fn attach_unpumped_upload_wait<B: UnpumpedUploadWaitAdapter>(
+    body: B,
+) -> (B, Option<Arc<upload_pump::UnpumpedUploadWait>>) {
+    if http_body::Body::is_end_stream(&body) {
+        return (body, None);
+    }
+    let wait = Arc::new(upload_pump::UnpumpedUploadWait::default());
+    (body.attach_upload_wait(Arc::clone(&wait)), Some(wait))
+}
+
 /// Install the FULL upload lifecycle on a size-limited streaming client body
 /// (issue #3815 / #3816).
 ///
@@ -62842,6 +62960,7 @@ pub(crate) fn install_streaming_upload_authorization(
 ) -> (
     body::SizeLimitedIncoming,
     Option<upload_pump::UploadPumpJoin>,
+    Option<Arc<upload_pump::UnpumpedUploadWait>>,
 ) {
     let body = if let Some(plan) = auth {
         let (deadline, family, latch) = plan;
@@ -62850,9 +62969,11 @@ pub(crate) fn install_streaming_upload_authorization(
         body
     };
     if auth.is_none() && write_timeout_ms == 0 {
-        return (body, None);
+        let (body, wait) = attach_unpumped_upload_wait(body);
+        return (body, None, wait);
     }
-    body.with_gateway_upload_pump(auth, write_timeout_ms)
+    let (body, pump) = body.with_gateway_upload_pump(auth, write_timeout_ms);
+    (body, pump, None)
 }
 
 /// [`install_streaming_upload_authorization`] for the unlimited-size streaming
@@ -62864,6 +62985,7 @@ pub(crate) fn install_streaming_upload_authorization_inline_for_direct_h1(
 ) -> (
     body::SizeLimitedIncoming,
     Option<upload_pump::UploadPumpJoin>,
+    Option<Arc<upload_pump::UnpumpedUploadWait>>,
 ) {
     let body = if let Some(plan) = auth {
         let (deadline, family, latch) = plan;
@@ -62872,16 +62994,22 @@ pub(crate) fn install_streaming_upload_authorization_inline_for_direct_h1(
         body
     };
     if auth.is_none() && write_timeout_ms == 0 {
-        return (body, None);
+        let (body, wait) = attach_unpumped_upload_wait(body);
+        return (body, None, wait);
     }
-    body.with_gateway_upload_pump_inline_for_direct_h1(auth, write_timeout_ms)
+    let (body, pump) = body.with_gateway_upload_pump_inline_for_direct_h1(auth, write_timeout_ms);
+    (body, pump, None)
 }
 
 pub(crate) fn install_counting_upload_authorization(
     body: body::CountingIncoming,
     auth: Option<&RequestAuthLifetimePlan>,
     write_timeout_ms: u64,
-) -> (body::CountingIncoming, Option<upload_pump::UploadPumpJoin>) {
+) -> (
+    body::CountingIncoming,
+    Option<upload_pump::UploadPumpJoin>,
+    Option<Arc<upload_pump::UnpumpedUploadWait>>,
+) {
     let body = if let Some(plan) = auth {
         let (deadline, family, latch) = plan;
         body.with_authorization_deadline(*deadline, *family, latch.clone())
@@ -62889,16 +63017,22 @@ pub(crate) fn install_counting_upload_authorization(
         body
     };
     if auth.is_none() && write_timeout_ms == 0 {
-        return (body, None);
+        let (body, wait) = attach_unpumped_upload_wait(body);
+        return (body, None, wait);
     }
-    body.with_gateway_upload_pump(auth, write_timeout_ms)
+    let (body, pump) = body.with_gateway_upload_pump(auth, write_timeout_ms);
+    (body, pump, None)
 }
 
 pub(crate) fn install_counting_upload_authorization_inline_for_direct_h1(
     body: body::CountingIncoming,
     auth: Option<&RequestAuthLifetimePlan>,
     write_timeout_ms: u64,
-) -> (body::CountingIncoming, Option<upload_pump::UploadPumpJoin>) {
+) -> (
+    body::CountingIncoming,
+    Option<upload_pump::UploadPumpJoin>,
+    Option<Arc<upload_pump::UnpumpedUploadWait>>,
+) {
     let body = if let Some(plan) = auth {
         let (deadline, family, latch) = plan;
         body.with_authorization_deadline(*deadline, *family, latch.clone())
@@ -62906,9 +63040,11 @@ pub(crate) fn install_counting_upload_authorization_inline_for_direct_h1(
         body
     };
     if auth.is_none() && write_timeout_ms == 0 {
-        return (body, None);
+        let (body, wait) = attach_unpumped_upload_wait(body);
+        return (body, None, wait);
     }
-    body.with_gateway_upload_pump_inline_for_direct_h1(auth, write_timeout_ms)
+    let (body, pump) = body.with_gateway_upload_pump_inline_for_direct_h1(auth, write_timeout_ms);
+    (body, pump, None)
 }
 
 /// Install the gateway-owned backend write watermark on a fully BUFFERED
@@ -65120,6 +65256,9 @@ async fn proxy_to_backend_hbone_after_ready(
         &client_request_body,
         MeshClientRequestBody::Replayable { .. }
     );
+    // A streaming upload with NO pump records its client-upload stall
+    // evidence here instead; see `attach_unpumped_upload_wait`.
+    let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
     let (mut parts, body, mut upload_pump, client_fault_latch) = match client_request_body {
         MeshClientRequestBody::Streaming(request) => {
             let (parts, body) = request.into_parts();
@@ -65152,11 +65291,12 @@ async fn proxy_to_backend_hbone_after_ready(
                 Some(latch) => body.with_client_fault_latch(Arc::clone(latch)),
                 None => body,
             };
-            let (body, upload_pump) = install_streaming_upload_authorization(
+            let (body, upload_pump, wait) = install_streaming_upload_authorization(
                 body,
                 upload_auth.as_ref(),
                 proxy.backend_write_timeout_ms,
             );
+            unpumped_upload_wait = wait;
             let grpc_tap = ctx.and_then(crate::plugins::grpc_web::request_stream_grpc_message_tap);
             let body = match grpc_tap {
                 Some(tap) => body.with_grpc_message_tap(tap),
@@ -65435,6 +65575,22 @@ async fn proxy_to_backend_hbone_after_ready(
                         {
                             return (
                                 authorization_expired_dispatch_placeholder(resolved_ip, true),
+                                None,
+                                None,
+                            );
+                        }
+                        // The client had not finished its own upload: its
+                        // timeout, not the backend's.
+                        if crate::proxy::upload_pump::client_upload_stalled_at_header_bound(
+                            upload_pump.as_ref(),
+                            unpumped_upload_wait.as_deref(),
+                        ) {
+                            return (
+                                client_upload_stall_backend_response(
+                                    &proxy.id,
+                                    "hbone",
+                                    resolved_ip,
+                                ),
                                 None,
                                 None,
                             );
@@ -66270,6 +66426,9 @@ async fn proxy_to_backend_unix(
         &client_request_body,
         MeshClientRequestBody::Replayable { .. }
     );
+    // A streaming upload with NO pump records its client-upload stall
+    // evidence here instead; see `attach_unpumped_upload_wait`.
+    let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
     let (mut parts, body, mut upload_pump, client_fault_latch) = match client_request_body {
         MeshClientRequestBody::Streaming(request) => {
             let (parts, body) = request.into_parts();
@@ -66304,11 +66463,12 @@ async fn proxy_to_backend_unix(
                 Some(latch) => body.with_client_fault_latch(Arc::clone(latch)),
                 None => body,
             };
-            let (body, upload_pump) = install_streaming_upload_authorization(
+            let (body, upload_pump, wait) = install_streaming_upload_authorization(
                 body,
                 upload_auth,
                 proxy.backend_write_timeout_ms,
             );
+            unpumped_upload_wait = wait;
             let grpc_tap = ctx.and_then(crate::plugins::grpc_web::request_stream_grpc_message_tap);
             let body = match grpc_tap {
                 Some(tap) => body.with_grpc_message_tap(tap),
@@ -66567,6 +66727,22 @@ async fn proxy_to_backend_unix(
                         {
                             return (
                                 authorization_expired_dispatch_placeholder(resolved_ip, true),
+                                None,
+                                None,
+                            );
+                        }
+                        // The client had not finished its own upload: its
+                        // timeout, not the backend's.
+                        if crate::proxy::upload_pump::client_upload_stalled_at_header_bound(
+                            upload_pump.as_ref(),
+                            unpumped_upload_wait.as_deref(),
+                        ) {
+                            return (
+                                client_upload_stall_backend_response(
+                                    &proxy.id,
+                                    "unix",
+                                    resolved_ip,
+                                ),
                                 None,
                                 None,
                             );
@@ -67972,6 +68148,9 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         &client_request_body,
         MeshClientRequestBody::Replayable { .. }
     );
+    // A streaming upload with NO pump records its client-upload stall
+    // evidence here instead; see `attach_unpumped_upload_wait`.
+    let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
     let (mut parts, body, mut upload_pump, client_fault_latch, pipe_write_timeout) =
         match client_request_body {
             MeshClientRequestBody::Streaming(request) => {
@@ -68027,11 +68206,12 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                     Some(latch) => body.with_client_fault_latch(Arc::clone(latch)),
                     None => body,
                 };
-                let (body, upload_pump) = install_streaming_upload_authorization(
+                let (body, upload_pump, wait) = install_streaming_upload_authorization(
                     body,
                     upload_auth.as_ref(),
                     pumped_write_timeout_ms,
                 );
+                unpumped_upload_wait = wait;
                 let grpc_tap =
                     crate::plugins::grpc_web::request_stream_grpc_message_tap(request_ctx);
                 let body = match grpc_tap {
@@ -68308,6 +68488,31 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                 {
                     return (
                         authorization_expired_dispatch_placeholder(resolved_ip, true),
+                        None,
+                        None,
+                    );
+                }
+                // The client had not finished its own upload: its timeout, not
+                // the backend's. gRPC-flavored requests
+                // get the health-neutral client-deadline terminal.
+                if crate::proxy::upload_pump::client_upload_stalled_at_header_bound(
+                    upload_pump.as_ref(),
+                    unpumped_upload_wait.as_deref(),
+                ) {
+                    return (
+                        if is_grpc_flavored {
+                            client_grpc_deadline_exceeded_response_for_request(
+                                request_ctx,
+                                headers,
+                                resolved_ip,
+                            )
+                        } else {
+                            client_upload_stall_backend_response(
+                                &proxy.id,
+                                "sidecar_mtls",
+                                resolved_ip,
+                            )
+                        },
                         None,
                         None,
                     );
@@ -69049,6 +69254,11 @@ async fn proxy_to_backend_http2(
         observe_grpc.is_some(),
     );
     let mut passthrough_write_timeout: Option<hyper::ext::Http2BodyWriteTimeout> = None;
+    // Client-upload stall evidence when NO pump carries the upload: the
+    // limited arms' adapter flag (`attach_unpumped_upload_wait`), or the
+    // passthrough arm's, which rides its per-request bytes latch.
+    let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
+    let mut passthrough_upload_latch: Option<Arc<body::DirectH2BytesLatch>> = None;
     let (body, body_completion_rx, mut upload_pump) =
         if use_limit_adapter && needs_upload_completion_gate {
             let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
@@ -69075,11 +69285,12 @@ async fn proxy_to_backend_http2(
             // exit. Once that join returns, the pump task has published its
             // outcome, which it does after dropping the inbound client body: no
             // gateway-owned upload survives this function.
-            let (body, upload_pump) = install_streaming_upload_authorization(
+            let (body, upload_pump, wait) = install_streaming_upload_authorization(
                 body,
                 upload_auth_deadline.as_ref(),
                 proxy.backend_write_timeout_ms,
             );
+            unpumped_upload_wait = wait;
             (
                 body::DirectH2RequestBody::Limited(Box::new(body)),
                 Some(completion_rx),
@@ -69107,8 +69318,9 @@ async fn proxy_to_backend_http2(
             // dispatcher returns at response headers with the upload still
             // in flight, and arming it would truncate a healthy full-duplex
             // response.
-            let (body, upload_pump) =
+            let (body, upload_pump, wait) =
                 install_streaming_upload_authorization(body, None, proxy.backend_write_timeout_ms);
+            unpumped_upload_wait = wait;
             (
                 body::DirectH2RequestBody::Limited(Box::new(body)),
                 None,
@@ -69131,6 +69343,7 @@ async fn proxy_to_backend_http2(
             // deliberately None here. Summaries wait on `latch` instead.
             let latch = Arc::new(body::DirectH2BytesLatch::new());
             *passthrough_request_bytes = Some(Arc::clone(&latch));
+            passthrough_upload_latch = Some(Arc::clone(&latch));
             // `backend_write_timeout_ms` with no pump: hyper's HTTP/2 pipe
             // bounds how long a ready chunk may wait to be written and resets
             // the stream when it fires (vendored hyper patch 004, #5588).
@@ -69502,6 +69715,17 @@ async fn proxy_to_backend_http2(
                 // client upload, whatever the backend's flow-control window is
                 // doing. Bytes already handed to hyper before this point may
                 // still be transport-buffered; those are not ours to recall.
+                // Judged before the pump is cancelled,
+                // from the pump's evidence or, with no pump, the adapter's.
+                let client_upload_stalled =
+                    crate::proxy::upload_pump::client_upload_stalled_at_header_bound(
+                        upload_pump.as_ref(),
+                        unpumped_upload_wait.as_deref().or_else(|| {
+                            passthrough_upload_latch
+                                .as_deref()
+                                .map(body::DirectH2BytesLatch::upload_wait)
+                        }),
+                    );
                 if let Some(cancel_tx) = body_cancel_tx.take() {
                     let _ = cancel_tx.send(());
                 }
@@ -69533,6 +69757,18 @@ async fn proxy_to_backend_http2(
                             client_grpc_deadline_exceeded_response_for_optional_request(
                                 ctx,
                                 &headers,
+                                resolved_ip,
+                            ),
+                            None,
+                        );
+                    }
+                    // The client had not finished its own upload: its timeout,
+                    // not the backend's.
+                    ResponseHeaderDeadlineSource::Operator if client_upload_stalled => {
+                        return (
+                            client_upload_stall_backend_response(
+                                &proxy.id,
+                                "direct_h2",
                                 resolved_ip,
                             ),
                             None,
@@ -81520,6 +81756,8 @@ mod tests {
         let probe = BackendCapabilityProbeTarget::from_proxy(&proxy, Some(&target));
         let mut record = BackendCapabilityRecord::default();
         record.plain_http.h3 = ProtocolSupport::Supported;
+        // The downgrade needs a proven TCP fallback to land.
+        record.plain_http.h2_tls = ProtocolSupport::Supported;
         registry.upsert(probe.key.clone(), record);
 
         assert!(
