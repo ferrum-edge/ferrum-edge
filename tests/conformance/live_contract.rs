@@ -2520,6 +2520,50 @@ fn live_contract_multicluster_fixture_requires_exactly_the_enforced_rows() {
     );
 }
 
+/// The fixture's own comment over `REQUIRED_LIVE_ASSERTIONS` tells a
+/// maintainer what the array backs (issue #7793). It once said the suite had
+/// "intentionally NO ga_contract.yaml row", after five `maturity: ga` rows had
+/// started gating on it, which invites dropping an assertion as harmless. Keep
+/// the comment naming every GA capability this suite backs.
+#[test]
+fn live_contract_multicluster_fixture_comment_names_its_ga_rows() {
+    const RUN_SH: &str = include_str!("../k8s/multicluster-federation/run.sh");
+
+    assert!(
+        !RUN_SH.contains("intentionally NO ga_contract.yaml row"),
+        "run.sh must not claim the suite backs no GA contract row"
+    );
+    let contract = load_contract().expect("real contract loads");
+    let ga_rows: Vec<&str> = contract
+        .ga_capabilities()
+        .into_iter()
+        .filter(|capability| capability.live_suite == "multicluster-federation")
+        .map(|capability| capability.id.as_str())
+        .collect();
+    assert!(
+        !ga_rows.is_empty(),
+        "the multicluster-federation suite must back GA contract rows"
+    );
+    let comment_ids: BTreeSet<&str> = RUN_SH
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("#   mesh.multicluster."))
+        .collect();
+    for id in &ga_rows {
+        let suffix = id.strip_prefix("mesh.multicluster.").unwrap_or_else(|| {
+            panic!("multicluster GA row `{id}` left the mesh.multicluster. namespace")
+        });
+        assert!(
+            comment_ids.contains(suffix),
+            "run.sh's REQUIRED_LIVE_ASSERTIONS comment must name GA row `{id}`"
+        );
+    }
+    assert_eq!(
+        comment_ids.len(),
+        ga_rows.len(),
+        "run.sh's comment names a capability that is not a GA multicluster-federation row"
+    );
+}
+
 /// The second fail-closed gate: the `gate` job of
 /// `.github/workflows/multicluster-federation-live.yml` downloads the artifact
 /// the live run PUBLISHED and validates it with
