@@ -38,6 +38,141 @@ deploying a build from `main`.
 These changes are on `main` and ship in the next 1.x release. Some refuse a
 configuration that 1.1.1 accepted; check each section before upgrading.
 
+### Backend path with a query, fragment or whitespace is refused (#7678)
+
+**Breaking.** A proxy `backend_path` or an upstream target `path` that
+contains `?`, `#` or a whitespace character (including non-ASCII whitespace
+such as a no-break space) is now refused on every operator entry point.
+
+**Who is affected.** Any deployment with such a value in a file-mode config,
+in a database (database and CP modes), in a `GET /backup` export it may
+restore, or in the `x-ferrum-proxy` / `x-ferrum-upstream` extension of a
+stored API spec.
+
+**What 1.1.1 does with such a path.** The proxy appends the forwarded request
+path to the base path as text and then parses the result as a URL, so the
+value never worked as a base path:
+
+- `?`: everything after it, including the forwarded path, becomes the backend
+  query string. `backend_path: /base?k=v` sends a request for `/q/x?c=1` to
+  path `/base` with query `k=v/x?c=1`.
+- `#`: everything after it, including the forwarded path and the client's
+  query string, is a fragment and is not sent. `backend_path: /base#frag`
+  sends `/base`.
+- Whitespace: the HTTP/1.1 backend client removes an ASCII tab, CR or LF
+  (`/a<TAB>b` sends `/ab/...`), trims a space at the very end of the URL (a
+  trailing space on a fully stripped request with no query), and
+  percent-encodes any other space or non-ASCII whitespace (`%20`, ...). The
+  direct HTTP/2 and Unix-socket backend clients refuse an ASCII space, tab, CR
+  or LF in the URL and answer `502`.
+
+**What changes on upgrade.**
+
+- File mode: startup, SIGHUP reload and `ferrum-edge validate` fail with
+  ``Configuration validation failed: N backend path(s) are not a path prefix:
+  Proxy <redacted scalar>: backend_path must be a path prefix: it must not
+  contain `?`, `#` or whitespace (query strings and fragments are not
+  supported)`` (for a target: ``Upstream <redacted scalar>: targets[N].path
+  must be a path prefix: ...``). The startup diagnostic withholds the resource
+  id; the field name and rule are shown. A failed SIGHUP reload keeps serving
+  the previous config. No stored-row warning is logged for a refused file.
+- Admin API: `POST` / `PUT` of a proxy or upstream return `400` with
+  ``Invalid proxy fields: backend_path must be a path prefix: ...`` or
+  ``Invalid upstream fields: targets[N].path must be a path prefix: ...``.
+  A `PUT` of an existing row that still carries such a path is refused even
+  when it changes another field, so fix the path in the same request.
+  `POST /batch` returns `400` with `"error": "Batch validation failed"` and
+  the bare field error (without the `Invalid proxy fields:` /
+  `Invalid upstream fields:` prefix), prefixed ``Proxy '<id>':`` or
+  ``Upstream '<id>':``, in `validation_errors`. `POST /api-specs` and `PUT /api-specs/{id}` return
+  `422` with `"error": "Spec validation failed"` and the refusal in
+  `failures`.
+- `POST /restore` and `ferrum-edge validate -m database --backup <file>` (or
+  `-m cp`) refuse a backup that carries such a path, including inside a stored
+  API spec document.
+- Rows already stored in a database or received from a CP keep loading and
+  route exactly as on 1.1.1. Each database, CP and DP config load logs a WARN
+  for each affected proxy or upstream (never per request), for example
+  ``stored proxy `backend_path` contains `?`, `#` or whitespace, which is not a
+  path prefix (issue #7678); the stored value is still loaded, but the next
+  Admin API write to this proxy is refused until `backend_path` is fixed ...``
+  with `proxy_id` (or `upstream_id`, plus the first affected
+  `targets[N].path` and an `affected_targets` count), `namespace` and `field`.
+  The path value is not logged.
+
+**How to check before upgrading.**
+
+- File mode: run the new binary's `ferrum-edge validate -m file -c <config
+  file>` with the deployment's settings (`-s`) or environment.
+- Database and CP modes: take a `GET /backup` export and run the new binary's
+  `ferrum-edge validate -m database --backup backup.json` (`-m cp` on a control
+  plane) with the deployment's environment. This applies the `POST /restore`
+  admission checks that do not need the target database, which include this
+  one for proxies, upstream targets and stored API spec documents, with any
+  whitespace. `GET /backup` exports one namespace (the `X-Ferrum-Namespace`
+  header, default `ferrum`), so take and check one export per namespace in
+  use. Take each export while the database is reachable and without a
+  `resources` filter: an export served from the cached config during a
+  database outage has no `api_specs` section, so it cannot check stored specs.
+- Or query the database directly. These find `?`, `#` and ASCII whitespace
+  (space, tab, CR, LF) in proxy and upstream rows only. They do not look
+  inside stored API spec documents, which `POST /restore` also checks (a spec
+  can still carry the old path after its proxy was fixed directly), so use the
+  backup check above for every namespace that has API specs:
+
+  PostgreSQL:
+
+  ```sql
+  SELECT namespace, id FROM proxies WHERE backend_path ~ '[?#[:space:]]';
+  SELECT DISTINCT u.namespace, u.id
+    FROM upstreams u, json_array_elements(u.targets::json) AS t
+   WHERE t->>'path' ~ '[?#[:space:]]';
+  ```
+
+  MySQL:
+
+  ```sql
+  SELECT namespace, id FROM proxies WHERE backend_path REGEXP '[?#[:space:]]';
+  SELECT DISTINCT u.namespace, u.id
+    FROM upstreams u,
+         JSON_TABLE(u.targets, '$[*]' COLUMNS (path TEXT PATH '$.path')) AS t
+   WHERE t.path REGEXP '[?#[:space:]]';
+  ```
+
+  SQLite:
+
+  ```sql
+  SELECT namespace, id FROM proxies
+   WHERE backend_path GLOB '*[?#' || char(9, 10, 13, 32) || ']*';
+  SELECT DISTINCT u.namespace, u.id
+    FROM upstreams u, json_each(u.targets) AS t
+   WHERE json_extract(t.value, '$.path') GLOB '*[?#' || char(9, 10, 13, 32) || ']*';
+  ```
+
+  MongoDB (`mongosh`):
+
+  ```js
+  db.proxies.find({ backend_path: { $regex: "[?#\\s]" } }, { _id: 0, namespace: 1, id: 1 })
+  db.upstreams.find({ "targets.path": { $regex: "[?#\\s]" } }, { _id: 0, namespace: 1, id: 1 })
+  ```
+
+**How to fix.** A base path is a path only. If the character belongs to a path
+segment, percent-encode it (`%3F`, `%23`; `%20` for a space inside the path,
+which is what the HTTP/1.1 client already sent). A trailing space was sent as
+`%20` when a forwarded path followed it (`/base ` + `/x` sent `/base%20/x`)
+and trimmed only on a fully stripped request with no query: encode it as
+`%20` to keep the first behaviour, or remove it to keep the second. Remove any
+tab, CR or LF: the HTTP/1.1 client already dropped them. If you relied on a query string in the base path, add the
+parameter to the request instead (for example with a `request_transformer`
+query rule) and keep only the path in `backend_path` / `path`. Drop a
+fragment: it was never sent. Update the row with `PUT` (database/CP) or edit
+the file (file mode) before you upgrade, or right after it; a stored row keeps
+routing as before until you change it. A proxy or upstream created from an
+API spec (`api_spec_id` set) is fixed in the spec document's `x-ferrum-proxy`
+/ `x-ferrum-upstream` with `PUT /api-specs/{id}`, which recreates the
+spec-owned resources; fixing only the resource leaves the stored spec
+document, which `POST /restore` and `validate --backup` still refuse.
+
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
 **Who is affected:** every `database`, `file` or `dp` deployment that sets

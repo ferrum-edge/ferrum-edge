@@ -311,6 +311,265 @@ fn test_proxy_backend_host_contains_scheme() {
     assert!(errs.iter().any(|e| e.contains("scheme")));
 }
 
+/// Issue #7678: the proxy appends the forwarded path to `backend_path` as
+/// text, so `?`, `#` or whitespace would move the forwarded path into the
+/// backend query, drop it, or break the request line. Operator entry points
+/// refuse such a value; database/CP/DP loads keep loading a stored one.
+#[test]
+fn test_backend_path_must_be_a_path_prefix_on_operator_entry_points() {
+    for bad in [
+        "/base?k=v",
+        "/base#frag",
+        "/ba se",
+        "/base\u{a0}x",
+        "?",
+        "#",
+    ] {
+        let mut proxy = make_proxy("p", "/p");
+        proxy.backend_path = Some(bad.to_string());
+        let errs = proxy.validate_fields().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("backend_path must be a path prefix")),
+            "{bad:?}: {errs:?}"
+        );
+        // Stored-row loads are not refused.
+        let loaded = GatewayConfig {
+            proxies: vec![proxy.clone()],
+            ..Default::default()
+        };
+        assert!(loaded.validate_all_fields(30).is_ok(), "{bad:?}");
+        // File mode refuses it through the operator-provided pass.
+        let errs = loaded.validate_operator_provided_fields().unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.starts_with("Proxy \"p\":")
+                && e.contains("backend_path must be a path prefix")),
+            "{bad:?}: {errs:?}"
+        );
+
+        let mut upstream = make_upstream("u");
+        upstream.targets[0].path = Some(bad.to_string());
+        assert!(upstream.validate_fields().is_ok(), "{bad:?}");
+        let errs = upstream.validate_operator_provided_fields().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("targets[0].path must be a path prefix")),
+            "{bad:?}: {errs:?}"
+        );
+    }
+
+    for good in ["/base", "/base/", "base", "/a/b%3Fc", "/"] {
+        let mut proxy = make_proxy("p", "/p");
+        proxy.backend_path = Some(good.to_string());
+        assert!(proxy.validate_fields().is_ok(), "{good:?}");
+        let mut upstream = make_upstream("u");
+        upstream.targets[0].path = Some(good.to_string());
+        assert!(
+            upstream.validate_operator_provided_fields().is_ok(),
+            "{good:?}"
+        );
+    }
+
+    // Restore and `validate --backup` re-admit each stored API spec document;
+    // its embedded proxy and upstream get the same checks as a submission.
+    let extractor = include_str!("../../../src/admin/api_specs/extractor.rs");
+    let stored = extractor
+        .split("pub(crate) fn admit_stored_spec_extensions(")
+        .nth(1)
+        .and_then(|tail| tail.split("\n}\n").next())
+        .expect("stored-spec admission");
+    assert!(stored.contains("proxy.backend_path_admission_error()"));
+    assert!(stored.contains("upstream.validate_operator_provided_fields()"));
+}
+
+/// Issue #7678: file mode refuses a backend path that is not a path prefix
+/// before the validation pipeline runs, so a refused document never logs the
+/// stored-row warning ("the stored value is still loaded"), on load or reload.
+#[test]
+fn test_file_mode_refusal_of_backend_path_does_not_log_stored_row_warning() {
+    use std::io::Write;
+
+    let document = serde_json::json!({
+        "version": "1",
+        "proxies": [{
+            "id": "path-proxy",
+            "listen_path": "/p",
+            "backend_scheme": "http",
+            "backend_host": "localhost",
+            "backend_port": 3000,
+            "backend_path": "/base?token=zz9"
+        }],
+        "upstreams": [{
+            "id": "path-upstream",
+            "targets": [{"host": "localhost", "port": 3001, "path": "/x#frg"}]
+        }],
+        "consumers": [],
+        "plugin_configs": []
+    });
+    let mut file = tempfile::NamedTempFile::with_suffix(".json").unwrap();
+    write!(file, "{}", serde_json::to_string(&document).unwrap()).unwrap();
+    let path = file.path().to_str().unwrap();
+    let policy = ferrum_edge::config::BackendEgressPolicy::unrestricted();
+
+    let (logs, guard) = capture_ws_origin_logs();
+    let load = ferrum_edge::config::file_loader::load_config_from_file(path, 30, &policy, "ferrum");
+    let reload =
+        ferrum_edge::config::file_loader::reload_config_from_file(path, 30, &policy, "ferrum");
+    drop(guard);
+    for (operation, result) in [("load", load), ("reload", reload)] {
+        let error = format!("{:#}", result.expect_err(operation));
+        assert!(
+            error.contains("2 backend path(s) are not a path prefix")
+                && error.contains("backend_path must be a path prefix")
+                && error.contains("targets[0].path must be a path prefix"),
+            "{operation}: {error}"
+        );
+    }
+    let output = logs.contents();
+    assert!(
+        !output.contains("stored proxy `backend_path`")
+            && !output.contains("stored upstream target `path`")
+            && !output.contains("still loaded"),
+        "a refused file-mode document must not log the stored-row warning: {output}"
+    );
+}
+
+/// Issue #7678: the refusal's rule text must survive the startup / `validate`
+/// diagnostic sanitizer, which withholds every quoted span (issue #7720).
+#[test]
+fn test_backend_path_prefix_rule_survives_the_startup_sanitizer() {
+    let mut proxy = make_proxy("p", "/p");
+    proxy.backend_path = Some("/base?k=v".to_string());
+    let config = GatewayConfig {
+        proxies: vec![proxy],
+        ..Default::default()
+    };
+    let errors = config.validate_operator_provided_fields().unwrap_err();
+    let rendered = ferrum_edge::util::deserialization::sanitize_custom_message(&errors.join("; "));
+    assert!(
+        rendered.contains(
+            "backend_path must be a path prefix: it must not contain `?`, `#` or whitespace"
+        ),
+        "{rendered}"
+    );
+}
+
+/// Issue #7678: database, CP and DP loads keep loading a stored row whose
+/// `backend_path` / target `path` admission now refuses, and warn once per
+/// resource per validation pass, naming the resource and field but never the path value
+/// (a query string can carry a token). Restore (the admission variant) and
+/// clean paths do not warn.
+#[test]
+fn test_stored_backend_path_not_a_prefix_warns_on_load() {
+    let secret_path = "/hook?token=s3cr3t-value";
+
+    let mut proxy = make_proxy("bad-path-proxy", "/p");
+    proxy.backend_path = Some(secret_path.to_string());
+    let mut upstream = make_upstream("bad-path-upstream");
+    upstream.targets[0].path = Some("/ok".to_string());
+    for port in [3001, 3002] {
+        let mut target = upstream.targets[0].clone();
+        target.port = port;
+        target.path = Some("/x#frg-zz9".to_string());
+        upstream.targets.push(target);
+    }
+    let mut clean_proxy = make_proxy("clean-proxy", "/c");
+    clean_proxy.backend_path = Some("/a/b%3Fc".to_string());
+    let config = GatewayConfig {
+        proxies: vec![proxy.clone(), clean_proxy.clone()],
+        upstreams: vec![upstream.clone()],
+        ..Default::default()
+    };
+
+    // The load path warns and still accepts the rows.
+    let (logs, guard) = capture_ws_origin_logs();
+    assert!(config.validate_all_fields(30).is_ok());
+    drop(guard);
+    let output = logs.contents();
+    let proxy_warnings = output
+        .lines()
+        .filter(|line| line.contains("stored proxy `backend_path`"))
+        .count();
+    let upstream_warnings = output
+        .lines()
+        .filter(|line| line.contains("stored upstream target `path`"))
+        .count();
+    assert_eq!(proxy_warnings, 1, "one warning per proxy: {output}");
+    assert_eq!(upstream_warnings, 1, "one warning per upstream: {output}");
+    assert!(
+        output.contains("bad-path-proxy"),
+        "names the proxy: {output}"
+    );
+    assert!(
+        output.contains("bad-path-upstream"),
+        "names the upstream: {output}"
+    );
+    assert!(
+        output.contains("field=\"backend_path\"") || output.contains("field=backend_path"),
+        "names the proxy field: {output}"
+    );
+    assert!(
+        output.contains("targets[1].path") && output.contains("affected_targets=2"),
+        "names the first affected target and the count: {output}"
+    );
+    assert!(
+        output.contains("next Admin API write"),
+        "says the next write is refused: {output}"
+    );
+    assert!(!output.contains("clean-proxy"), "clean path: {output}");
+    assert!(
+        !output.contains("s3cr3t") && !output.contains("frg-zz9"),
+        "the path value is never logged: {output}"
+    );
+
+    // Direct triggers: exactly the values admission refuses.
+    for (path, warns) in [
+        ("/base?k=v", true),
+        ("/base#frag", true),
+        ("/ba se", true),
+        ("/base", false),
+        ("/a/b%3Fc", false),
+    ] {
+        let mut proxy = make_proxy("p", "/p");
+        proxy.backend_path = Some(path.to_string());
+        assert_eq!(
+            proxy.warn_stored_backend_path_not_a_prefix(),
+            warns,
+            "{path:?}"
+        );
+        assert_eq!(
+            proxy.backend_path_admission_error().is_some(),
+            warns,
+            "{path:?}"
+        );
+        let mut upstream = make_upstream("u");
+        upstream.targets[0].path = Some(path.to_string());
+        assert_eq!(
+            upstream.warn_stored_target_paths_not_a_prefix(),
+            warns,
+            "{path:?}"
+        );
+    }
+    let mut no_path = make_proxy("p", "/p");
+    no_path.backend_path = None;
+    assert!(!no_path.warn_stored_backend_path_not_a_prefix());
+
+    // Restore validates through the admission variant, which refuses these
+    // values elsewhere and must not claim they are still loaded.
+    let (logs, guard) = capture_ws_origin_logs();
+    let _ = config.validate_all_fields_for_admission_with_ip_policy(
+        30,
+        &ferrum_edge::config::BackendEgressPolicy::unrestricted(),
+    );
+    drop(guard);
+    let output = logs.contents();
+    assert!(
+        !output.contains("stored proxy `backend_path`")
+            && !output.contains("stored upstream target `path`"),
+        "restore must not warn: {output}"
+    );
+}
+
 #[test]
 fn test_proxy_backend_path_too_long() {
     let mut proxy = make_proxy("test", "/api");
