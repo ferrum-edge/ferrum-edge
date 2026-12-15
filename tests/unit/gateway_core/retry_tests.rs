@@ -3088,6 +3088,65 @@ fn test_h1_h2_frontend_to_native_h3_failures_follow_shared_mapper() {
 }
 
 #[test]
+fn test_http_backend_dispatch_maps_request_header_too_large_to_431_health_neutral_non_retryable() {
+    use ferrum_edge::_test_support::{
+        error_class_is_backend_failure_for_test, error_class_is_health_neutral_for_test,
+        h3_pool_failure_backend_response_for_test as h3,
+        http_backend_dispatch_error_response_for_test as map,
+        http_backend_failure_status_and_body_for_test as status_body,
+    };
+    use ferrum_edge::retry::{
+        http_observability_error_class, request_reached_wire, transport_failure_reached_wire,
+    };
+
+    let body = r#"{"error":"Request header fields too large"}"#;
+    assert_eq!(status_body(ErrorClass::RequestHeaderTooLarge), (431, body));
+
+    for resp in [
+        map(ErrorClass::RequestHeaderTooLarge, None),
+        h3(ErrorClass::RequestHeaderTooLarge, false, false),
+    ] {
+        assert_eq!(resp.status_code, 431);
+        assert_eq!(resp.body_bytes(), body.as_bytes());
+        assert_eq!(resp.error_class, Some(ErrorClass::RequestHeaderTooLarge));
+        assert!(!resp.connection_error);
+        assert!(!resp.request_on_wire);
+        assert_eq!(
+            http_observability_error_class(resp.connection_error, resp.status_code),
+            None,
+            "431 client refusal must not stamp X-Gateway-Error"
+        );
+
+        let retry_all = RetryConfig {
+            max_retries: 2,
+            retry_on_connect_failure: true,
+            retryable_status_codes: vec![431, 502, 503, 504],
+            retryable_methods: vec!["GET".to_string(), "POST".to_string()],
+            ..RetryConfig::default()
+        };
+        assert!(
+            !should_retry(&retry_all, "GET", &resp, 0),
+            "RequestHeaderTooLarge must never retry on GET"
+        );
+        assert!(
+            !should_retry(&retry_all, "POST", &resp, 0),
+            "RequestHeaderTooLarge must never retry on POST"
+        );
+    }
+
+    assert!(request_reached_wire(ErrorClass::RequestHeaderTooLarge));
+    assert!(!transport_failure_reached_wire(
+        ErrorClass::RequestHeaderTooLarge
+    ));
+    assert!(error_class_is_health_neutral_for_test(
+        ErrorClass::RequestHeaderTooLarge
+    ));
+    assert!(!error_class_is_backend_failure_for_test(
+        ErrorClass::RequestHeaderTooLarge
+    ));
+}
+
+#[test]
 fn test_websocket_backend_failure_status_follows_shared_mapper() {
     use ferrum_edge::_test_support::websocket_backend_failure_status_and_body_for_test as ws;
     assert_eq!(

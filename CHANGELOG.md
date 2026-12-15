@@ -45,6 +45,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Oversized request header sections on native HTTP/3 backends now return
+  `431` and stay neutral for backend health.** When a request's header section
+  exceeded an HTTP/3 backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE`,
+  the HTTP/3 client refused to open the stream before sending request bytes,
+  but dispatchers classified that error as `RequestError` (`502`) and charged
+  it against the backend's circuit breaker and passive health. Native HTTP/3
+  dispatch paths (buffered, streaming, HTTP/1.1–HTTP/2-to-HTTP/3 bridge,
+  retries, and native gRPC over HTTP/3) now classify it as the typed
+  `ErrorClass::RequestHeaderTooLarge`, answer HTTP `431 Request Header Fields
+  Too Large` (or Trailers-Only gRPC `RESOURCE_EXHAUSTED`) without
+  `X-Gateway-Error`, skip retries, preserve cached HTTP/3 capability, and
+  record a neutral outcome for circuit breakers, passive health, and adaptive
+  concurrency.
 - **Mesh `federation_endpoint` and `control_plane_url` screens now refuse
   the whole dangerous-range baseline (#8055).** The slice-apply SSRF screen
   for `multi_cluster.remote_clusters[].federation_endpoint` and

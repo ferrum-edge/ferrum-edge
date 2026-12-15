@@ -2984,6 +2984,7 @@ impl From<crate::pool::SharedPoolCreateError> for GrpcProxyError {
                     | ErrorClass::ResponseBodyTooLarge
                     | ErrorClass::GatewayBufferCapacity
                     | ErrorClass::RequestBodyTooLarge
+                    | ErrorClass::RequestHeaderTooLarge
                     | ErrorClass::GracefulRemoteClose
                     | ErrorClass::BackendConnectionLimit
                     | ErrorClass::RequestError => GrpcBackendUnavailableKind::Connect,

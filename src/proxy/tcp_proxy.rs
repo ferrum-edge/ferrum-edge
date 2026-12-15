@@ -1446,9 +1446,9 @@ pub(crate) fn pre_copy_disconnect_cause(
         ErrorClass::TlsError => DisconnectCause::RecvError,
         // Client-facing failure classes — the client is the problem or
         // the one that disconnected, so these are always recv-side.
-        ErrorClass::ClientDisconnect | ErrorClass::RequestBodyTooLarge => {
-            DisconnectCause::RecvError
-        }
+        ErrorClass::ClientDisconnect
+        | ErrorClass::RequestBodyTooLarge
+        | ErrorClass::RequestHeaderTooLarge => DisconnectCause::RecvError,
         // H3-only class: `H3_NO_ERROR` graceful close at the response
         // read boundary. Cannot reach a TCP relay in practice — TCP
         // never produces this — but the exhaustive match means we must
@@ -1519,9 +1519,9 @@ pub(crate) fn pre_copy_disconnect_direction(
         | ErrorClass::BackendConnectionLimit
         | ErrorClass::TrustWithdrawn => Direction::BackendToClient,
         // Client-facing classes attribute to the c2b half.
-        ErrorClass::ClientDisconnect | ErrorClass::RequestBodyTooLarge => {
-            Direction::ClientToBackend
-        }
+        ErrorClass::ClientDisconnect
+        | ErrorClass::RequestBodyTooLarge
+        | ErrorClass::RequestHeaderTooLarge => Direction::ClientToBackend,
         // Unknown side — leave it ambiguous so log consumers know the proxy
         // could not attribute the failure.
         ErrorClass::TlsError

@@ -9016,7 +9016,11 @@ async fn handle_h3_request(
                     record_request(&state, 413);
                     return Ok(());
                 }
-                error!("Backend request failed (HTTP/3 streaming body): {}", e);
+                if e.is_request_header_section_too_large() {
+                    debug!("Backend request refused (HTTP/3 streaming body): {}", e);
+                } else {
+                    error!("Backend request failed (HTTP/3 streaming body): {}", e);
+                }
                 // A client that reset or lost its upload before any response
                 // header takes the shared client-abort terminal (issue #6772):
                 // `499` / `ClientDisconnect` in the log and request metrics,
@@ -13241,6 +13245,7 @@ fn h3_connection_error(
             Some(
                 crate::retry::ErrorClass::DispatchPolicyRejected
                     | crate::retry::ErrorClass::ClientDisconnect
+                    | crate::retry::ErrorClass::RequestHeaderTooLarge
             )
         )
 }
@@ -13270,6 +13275,13 @@ fn h3_stream_result_connection_error(
 fn classify_h3_error(e: &crate::http3::client::H3PoolError) -> crate::retry::ErrorClass {
     if e.authorization_expiry().is_some() || e.client_deadline_expired() {
         return crate::retry::ErrorClass::ClientDisconnect;
+    }
+    // Request header section exceeded the backend's advertised
+    // `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2): h3 refused to open
+    // the stream before sending request bytes. Client-caused, health-neutral,
+    // non-retryable, and excluded from `is_h3_transport_error_class`.
+    if e.is_request_header_section_too_large() {
+        return crate::retry::ErrorClass::RequestHeaderTooLarge;
     }
     // A matched route rule's deadline (#5646) ended the attempt, not the
     // transport: `ReadWriteTimeout` when the backend held it, the
@@ -13344,7 +13356,7 @@ fn h3_backend_failure_status_body(
     }
     let (status_code, body) =
         crate::proxy::http_backend_failure_status_and_body(classify_h3_error(e));
-    // The shared mapper only yields 502 / 503 / 504, all valid status codes;
+    // The shared mapper only yields 431 / 502 / 503 / 504, all valid status codes;
     // 502 is the fail-safe should that ever change.
     let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
     (status, body)
@@ -13768,7 +13780,11 @@ async fn proxy_to_backend_h3_refined_response(
     let h3_resp = match streaming_resp {
         Ok(response) => response,
         Err(error) => {
-            error!("Backend request failed (HTTP/3 refined): {}", error);
+            if error.is_request_header_section_too_large() {
+                debug!("Backend request refused (HTTP/3 refined): {}", error);
+            } else {
+                error!("Backend request failed (HTTP/3 refined): {}", error);
+            }
             let handoff = error.handoff();
             let request_on_wire = handoff.request_on_wire();
             let h3_error_class = classify_h3_error(&error);
@@ -15738,6 +15754,7 @@ where
     let is_client_request_body_disconnect = is_h3_client_request_body_disconnect(&e);
     let is_oversize =
         e.client_request_fault() == Some(crate::http3::client::H3ClientRequestFault::BodyTooLarge);
+    let is_request_header_too_large = e.is_request_header_section_too_large();
     let is_read_timeout = e.is_read_timeout();
     // A malformed/undecodable client request body or trailer block is a bad
     // CLIENT request, not backend unavailability — surface INVALID_ARGUMENT so
@@ -15780,14 +15797,20 @@ where
 
     // gRPC error signalling mirrors the cross-protocol bridge's
     // dispatch-failure mapping: oversized upload -> RESOURCE_EXHAUSTED,
-    // malformed client body or trailers -> INVALID_ARGUMENT, a client abort ->
-    // CANCELLED, a gateway-closed upload -> UNAVAILABLE, read timeout / client
-    // deadline -> DEADLINE_EXCEEDED, gateway-internal (backend TLS config could
-    // not be built) -> INTERNAL, everything else -> UNAVAILABLE.
+    // oversized request header section -> RESOURCE_EXHAUSTED, malformed client
+    // body or trailers -> INVALID_ARGUMENT, a client abort -> CANCELLED, a
+    // gateway-closed upload -> UNAVAILABLE, read timeout / client deadline ->
+    // DEADLINE_EXCEEDED, gateway-internal (backend TLS config could not be
+    // built) -> INTERNAL, everything else -> UNAVAILABLE.
     let (grpc_status, grpc_message) = if is_oversize {
         (
             crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
             "Request body exceeds maximum size",
+        )
+    } else if is_request_header_too_large {
+        (
+            crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
+            "Request header fields too large",
         )
     } else if let Some(message) = malformed_request_message {
         (
@@ -15827,6 +15850,7 @@ where
     // oversized upload is client-caused, not a backend-capability signal.
     if !is_client_request_body_disconnect
         && !is_oversize
+        && !is_request_header_too_large
         && !is_gateway_internal
         && crate::proxy::is_h3_transport_error_class(h3_error_class)
     {
@@ -15863,6 +15887,14 @@ where
     // poisons the breaker / passive health / adaptive concurrency.
     let (health_status, outcome_error_class) = if is_oversize {
         (413, Some(crate::retry::ErrorClass::ClientDisconnect))
+    } else if is_request_header_too_large {
+        // Request header section exceeded the backend's advertised limit — wire
+        // is RESOURCE_EXHAUSTED; neutral for backend health (`RequestHeaderTooLarge`
+        // skips CB / passive health / admission).
+        (
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE.as_u16(),
+            Some(crate::retry::ErrorClass::RequestHeaderTooLarge),
+        )
     } else if let Some(terminal) = client_abort {
         // The client cancelled: health-neutral (`ClientDisconnect`), recorded
         // under the shared `499` rather than an upstream `502`.
@@ -18989,7 +19021,11 @@ async fn proxy_to_backend_h3_streaming(
     let h3_resp = match streaming_resp {
         Ok(r) => r,
         Err(e) => {
-            error!("Backend request failed (HTTP/3 streaming): {}", e);
+            if e.is_request_header_section_too_large() {
+                debug!("Backend request refused (HTTP/3 streaming): {}", e);
+            } else {
+                error!("Backend request failed (HTTP/3 streaming): {}", e);
+            }
             // Capture the typed body-on-wire signal BEFORE classifying so
             // the streaming-path `record_backend_outcome` can drive
             // `connection_error` from `H3PoolError::request_on_wire()`
@@ -19385,10 +19421,17 @@ async fn proxy_to_backend_h3(
             }
         }
         Err(e) => {
-            error!(
-                "Backend request failed (HTTP/3 frontend): connection error details: {}",
-                e
-            );
+            if e.is_request_header_section_too_large() {
+                debug!(
+                    "Backend request refused (HTTP/3 frontend): request header section too large: {}",
+                    e
+                );
+            } else {
+                error!(
+                    "Backend request failed (HTTP/3 frontend): connection error details: {}",
+                    e
+                );
+            }
             // Capture the typed body-on-wire signal BEFORE classifying
             // the error: it is the authoritative input to
             // `connection_error` at every consumer site (retry decision,
@@ -22427,6 +22470,43 @@ mod h3_streaming_outcome_tests {
                 .client_request_fault(),
             Some(crate::http3::client::H3ClientRequestFault::BodyTooLarge)
         );
+    }
+
+    #[test]
+    fn request_header_section_too_large_maps_to_431_without_connection_error() {
+        let e = crate::http3::client::H3PoolError::request_header_section_too_large_for_test();
+        let class = super::classify_h3_error(&e);
+        assert_eq!(class, ErrorClass::RequestHeaderTooLarge);
+        assert!(!crate::proxy::is_h3_transport_error_class(class));
+        assert!(!super::h3_connection_error(
+            e.request_on_wire(),
+            Some(class)
+        ));
+        assert_eq!(
+            super::h3_backend_failure_status_body(&e),
+            (
+                http::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                crate::proxy::REQUEST_HEADER_FIELDS_TOO_LARGE_ERROR_BODY,
+            )
+        );
+        let headers = super::h3_backend_failure_headers(
+            e.connection_error(),
+            http::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE.as_u16(),
+        );
+        assert!(
+            !headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("x-gateway-error")),
+            "431 client refusal must not stamp X-Gateway-Error: {headers:?}"
+        );
+        let (outcome_conn_err, outcome_class) = super::h3_streaming_body_failure_outcome(
+            false,
+            e.is_read_timeout(),
+            class,
+            e.request_on_wire(),
+        );
+        assert!(!outcome_conn_err);
+        assert_eq!(outcome_class, Some(ErrorClass::RequestHeaderTooLarge));
     }
 
     #[test]

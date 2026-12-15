@@ -25824,6 +25824,7 @@ components:
         - response_body_too_large
         - gateway_buffer_capacity
         - request_body_too_large
+        - request_header_too_large
         - connection_pool_error
         - port_exhaustion
         - graceful_remote_close
@@ -25864,6 +25865,15 @@ components:
         `backend_connection_limit` — withdrawing a root is gateway policy, not
         evidence about the destination workload — while staying pre-wire, so a
         retry re-dials under the freshly published trust generation.
+        `request_header_too_large` is a client request whose header section
+        exceeded a native HTTP/3 backend's advertised
+        `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), refused locally
+        before any request bytes reached the backend. It surfaces as HTTP `431`
+        (native gRPC Trailers-Only `RESOURCE_EXHAUSTED`) with no
+        `X-Gateway-Error`, is non-retryable, is health-neutral (no
+        circuit-breaker, passive-health, load-balancer-penalty, or
+        adaptive-concurrency effect), and does not downgrade cached HTTP/3
+        capabilities.
 
     DisconnectCause:
       type: string

@@ -116,6 +116,16 @@ pub fn classify_http3_error(err: &(dyn std::error::Error + 'static)) -> crate::r
 
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(node) = current {
+        if let Some(pool_err) = node.downcast_ref::<H3PoolError>()
+            && pool_err.is_request_header_section_too_large()
+        {
+            return ErrorClass::RequestHeaderTooLarge;
+        }
+        if let Some(open_failed) = node.downcast_ref::<H3RequestStreamOpenFailed>()
+            && open_failed.kind == H3RequestStreamOpenFailure::HeaderSectionTooLarge
+        {
+            return ErrorClass::RequestHeaderTooLarge;
+        }
         if let Some(ce) = node.downcast_ref::<quinn::ConnectionError>() {
             return match ce {
                 quinn::ConnectionError::TimedOut => ErrorClass::ConnectionTimeout,
@@ -1262,6 +1272,12 @@ pub(crate) enum H3AttemptHandoff {
     /// the gateway, and it is not a connection failure. This matches proxy
     /// core's `route_deadline_expiry_response` with `handed_to_backend == false`.
     NotDialed,
+    /// The client stack refused to send the request before any request byte
+    /// reached the backend's application layer (for example a header section
+    /// larger than the backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE`,
+    /// RFC 9114 §4.2.2). No request byte left the gateway, and it is not a
+    /// connect-phase connection failure.
+    RefusedPreWire,
     /// The request never reached the backend's application layer. DNS, TLS,
     /// connect, session setup, or `send_request` failed, or the gateway refused
     /// the target. The attempt is accounted as a connection failure.
@@ -1623,9 +1639,11 @@ impl H3PoolError {
     /// Whether this error is a connect-phase connection failure: the H3
     /// `BackendResponse::connection_error` before class-based neutralization.
     /// Equal to `!request_on_wire()` except for an attempt the gateway never
-    /// started (a route deadline spent before dispatch), which is neither.
+    /// started (a route deadline spent before dispatch) or refused locally
+    /// before sending request bytes (a header section over the backend's
+    /// advertised `SETTINGS_MAX_FIELD_SECTION_SIZE`), which are neither.
     pub(crate) fn connection_error(&self) -> bool {
-        self.handoff.connection_error()
+        self.handoff.connection_error() && !self.is_request_header_section_too_large()
     }
 
     /// How far the failed attempt got toward the backend.
@@ -1683,6 +1701,14 @@ impl H3PoolError {
             == Some(H3RequestStreamOpenFailure::HeaderSectionTooLarge)
     }
 
+    #[cfg(test)]
+    pub(crate) fn request_header_section_too_large_for_test() -> Self {
+        h3_send_request_error(h3::error::StreamError::HeaderTooBig {
+            actual_size: 4096,
+            max_size: 1024,
+        })
+    }
+
     /// Why h3 `send_request` failed to open this request's stream, when that
     /// is what ended the attempt.
     fn request_stream_open_failure(&self) -> Option<H3RequestStreamOpenFailure> {
@@ -1734,19 +1760,30 @@ impl std::error::Error for H3RequestStreamOpenFailed {}
 /// The pre-wire error for a failed h3 `send_request`. The text is unchanged
 /// for every cause; the cause is typed so the pool evicts a pooled connection
 /// only when the connection itself failed the open (see
-/// [`cached_h3_failure_evicts_connection`]).
+/// [`cached_h3_failure_evicts_connection`]), and so dispatchers classify an
+/// oversized request header section as the health-neutral client refusal
+/// (`ErrorClass::RequestHeaderTooLarge`, HTTP `431` / gRPC
+/// `RESOURCE_EXHAUSTED`) with `connection_error() == false` rather than a
+/// backend connect failure.
 fn h3_send_request_error(error: h3::error::StreamError) -> H3PoolError {
     let message = format!("send_request failed: {error}");
-    let kind = match error {
-        h3::error::StreamError::HeaderTooBig { .. } => {
-            H3RequestStreamOpenFailure::HeaderSectionTooLarge
-        }
-        h3::error::StreamError::RemoteTerminate { .. } => {
-            H3RequestStreamOpenFailure::StreamTerminatedByBackend
-        }
-        _ => H3RequestStreamOpenFailure::ConnectionUnusable,
+    let (kind, handoff) = match error {
+        h3::error::StreamError::HeaderTooBig { .. } => (
+            H3RequestStreamOpenFailure::HeaderSectionTooLarge,
+            H3AttemptHandoff::RefusedPreWire,
+        ),
+        h3::error::StreamError::RemoteTerminate { .. } => (
+            H3RequestStreamOpenFailure::StreamTerminatedByBackend,
+            H3AttemptHandoff::PreWire,
+        ),
+        _ => (
+            H3RequestStreamOpenFailure::ConnectionUnusable,
+            H3AttemptHandoff::PreWire,
+        ),
     };
-    H3PoolError::pre_wire(H3RequestStreamOpenFailed { kind, message })
+    let mut err = H3PoolError::pre_wire(H3RequestStreamOpenFailed { kind, message });
+    err.handoff = handoff;
+    err
 }
 
 /// Whether a failed request on a cached pooled connection proves that the
@@ -6616,6 +6653,49 @@ mod h3_pool_error_tests {
             classify_http3_error(err.as_ref()),
             crate::retry::ErrorClass::ConnectionTimeout,
             "backend connect timeout must classify as ConnectionTimeout regardless of phase substring"
+        );
+    }
+
+    #[test]
+    fn h3_send_request_header_too_big_is_typed_non_connection_client_error() {
+        let e = h3_send_request_error(h3::error::StreamError::HeaderTooBig {
+            actual_size: 4096,
+            max_size: 1024,
+        });
+        assert!(e.is_request_header_section_too_large());
+        assert!(
+            !e.request_on_wire(),
+            "refused header section never reached the backend"
+        );
+        assert!(
+            !e.connection_error(),
+            "refused header section is not a backend connect failure"
+        );
+        assert_eq!(
+            classify_http3_error(&e),
+            crate::retry::ErrorClass::RequestHeaderTooLarge
+        );
+        assert_eq!(
+            classify_http3_error(e.as_ref()),
+            crate::retry::ErrorClass::RequestHeaderTooLarge
+        );
+        assert_eq!(
+            classify_http3_error(e.as_error().as_ref()),
+            crate::retry::ErrorClass::RequestHeaderTooLarge
+        );
+
+        // Text alone (for example a backend response header exceeding our own
+        // decode limit via recv_response_err) must NOT classify as the typed
+        // client request-header refusal.
+        let response_header_too_big = recv_response_err(h3::error::StreamError::HeaderTooBig {
+            actual_size: 8192,
+            max_size: 4096,
+        });
+        assert!(!response_header_too_big.is_request_header_section_too_large());
+        assert!(response_header_too_big.request_on_wire());
+        assert_ne!(
+            classify_http3_error(&response_header_too_big),
+            crate::retry::ErrorClass::RequestHeaderTooLarge
         );
     }
 

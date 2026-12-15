@@ -176,6 +176,12 @@ mod backend_stream_credit;
 #[path = "http3_backend_client/request_fault_pool_retention_tests.rs"]
 mod backend_request_fault_pool_retention;
 
+// Request header sections exceeding a native HTTP/3 backend's advertised
+// `SETTINGS_MAX_FIELD_SECTION_SIZE` return 431 (or gRPC RESOURCE_EXHAUSTED)
+// and leave the circuit breaker closed across every native-H3 dispatch path.
+#[path = "http3_backend_client/header_section_too_large_tests.rs"]
+mod backend_header_section_too_large;
+
 /// Create a test environment configuration for HTTP/3
 fn create_http3_test_env_config() -> EnvConfig {
     EnvConfig {

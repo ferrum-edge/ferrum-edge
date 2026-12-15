@@ -1,0 +1,691 @@
+//! End-to-end native HTTP/3 request-header-section-too-large handling.
+//!
+//! When a request's header section exceeds a native HTTP/3 backend's advertised
+//! `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), h3 refuses to open the
+//! request stream before any bytes reach the backend. Every native-H3 dispatch
+//! path (HTTP/1.1–HTTP/2-to-HTTP/3 bridge, HTTP/3-to-HTTP/3 streaming, buffered
+//! + retry, and native gRPC over HTTP/3) must classify that refusal as the
+//! typed client error `ErrorClass::RequestHeaderTooLarge`, answer HTTP `431`
+//! (or Trailers-Only gRPC `RESOURCE_EXHAUSTED` under HTTP `200`) with no
+//! `X-Gateway-Error`, skip retries, preserve cached HTTP/3 capability, and keep
+//! the backend circuit breaker closed.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ferrum_edge::config::env_config::OperatingMode;
+use ferrum_edge::config::types::{
+    BackendScheme, BackendTlsConfig, BackoffStrategy, CircuitBreakerConfig, DispatchKind,
+    GatewayConfig, Proxy, RetryConfig,
+};
+use ferrum_edge::config::{BackendEgressPolicy, EnvConfig};
+use ferrum_edge::dns::{DnsCache, DnsConfig};
+use ferrum_edge::http3::config::Http3ServerConfig;
+use ferrum_edge::http3::server::{Http3ListenerOptions, start_http3_listener_with_signal};
+use ferrum_edge::proxy::backend_capabilities::{
+    BackendCapabilityRecord, ProtocolSupport, capability_key_for_proxy_target,
+};
+use ferrum_edge::proxy::{ProxyState, handle_proxy_request};
+use hyper::Request;
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+use crate::scaffolding::backends::H3TlsConfig;
+use crate::scaffolding::certs::TestCa;
+use crate::scaffolding::clients::bind_quinn_client_endpoint;
+use crate::scaffolding::port_registry::TestSocket;
+use crate::scaffolding::ports::reserve_udp_port;
+
+/// Advertised backend `SETTINGS_MAX_FIELD_SECTION_SIZE` — well below the
+/// gateway's default 64 KiB frontend header ceiling so oversized requests pass
+/// the frontend and are refused at the backend H3 stream-open boundary.
+const ORIGIN_MAX_FIELD_SECTION_SIZE: u64 = 1024;
+
+/// Header value size chosen to clear the frontend limit (8 KiB single-header
+/// default) while exceeding `ORIGIN_MAX_FIELD_SECTION_SIZE`.
+const OVERSIZED_HEADER_LEN: usize = 4 * ORIGIN_MAX_FIELD_SECTION_SIZE as usize;
+
+struct CountingH3Origin {
+    port: u16,
+    connections: Arc<AtomicUsize>,
+    requests: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for CountingH3Origin {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn start_counting_h3_origin() -> CountingH3Origin {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let ca = TestCa::new("h3-header-section-too-large-origin").expect("test CA");
+    let (cert, key) = ca.valid().expect("leaf cert");
+    let tls = H3TlsConfig::new(&cert, &key)
+        .build_server_config()
+        .expect("server TLS config");
+    let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("QUIC TLS");
+    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(
+        Duration::from_secs(30).try_into().expect("idle timeout"),
+    ));
+    server_config.transport_config(Arc::new(transport));
+
+    let udp = reserve_udp_port().await.expect("reserve udp port");
+    let port = udp.port;
+    let std_udp = udp.into_socket().into_std().expect("std udp socket");
+    std_udp.set_nonblocking(true).expect("nonblocking");
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_config),
+        std_udp,
+        quinn::default_runtime().expect("quinn runtime"),
+    )
+    .expect("quinn endpoint");
+
+    let connections = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let connections_task = connections.clone();
+    let requests_task = requests.clone();
+    let task = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let Ok(connection) = incoming.await else {
+                continue;
+            };
+            connections_task.fetch_add(1, Ordering::SeqCst);
+            let requests_conn = requests_task.clone();
+            tokio::spawn(async move {
+                let Ok(mut h3) = h3::server::builder()
+                    .max_field_section_size(ORIGIN_MAX_FIELD_SECTION_SIZE)
+                    .build::<_, Bytes>(h3_quinn::Connection::new(connection))
+                    .await
+                else {
+                    return;
+                };
+                while let Ok(Some(resolver)) = h3.accept().await {
+                    let Ok((request, mut stream)) = resolver.resolve_request().await else {
+                        continue;
+                    };
+                    requests_conn.fetch_add(1, Ordering::SeqCst);
+                    let is_grpc = request
+                        .headers()
+                        .get(http::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|ct| ct.starts_with("application/grpc"));
+                    tokio::spawn(async move {
+                        while let Ok(Some(_)) = stream.recv_data().await {}
+                        if is_grpc {
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .header("grpc-status", "0")
+                                .body(())
+                                .expect("grpc response");
+                            let _ = stream.send_response(response).await;
+                        } else {
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-length", "2")
+                                .body(())
+                                .expect("plain response");
+                            let _ = stream.send_response(response).await;
+                            let _ = stream.send_data(Bytes::from_static(b"ok")).await;
+                        }
+                        let _ = stream.finish().await;
+                    });
+                }
+            });
+        }
+    });
+
+    CountingH3Origin {
+        port,
+        connections,
+        requests,
+        task,
+    }
+}
+
+fn make_h3_proxy(id: &str, listen_path: &str, origin_port: u16, with_retry: bool) -> Proxy {
+    let value = serde_json::json!({
+        "id": id,
+        "namespace": "default",
+        "listen_path": listen_path,
+        "backend_scheme": "https",
+        "backend_host": "127.0.0.1",
+        "backend_port": origin_port,
+        "backend_tls_verify_server_cert": false,
+        "backend_connect_timeout_ms": 5000,
+        "backend_read_timeout_ms": 5000,
+        "backend_write_timeout_ms": 5000,
+        "pool_http3_connections_per_backend": 1
+    });
+    let mut proxy: Proxy = serde_json::from_value(value).expect("proxy config");
+    proxy.circuit_breaker = Some(CircuitBreakerConfig {
+        failure_threshold: 2,
+        success_threshold: 1,
+        timeout_seconds: 30,
+        failure_status_codes: vec![500, 502, 503, 504],
+        half_open_max_requests: 1,
+        trip_on_connection_errors: true,
+    });
+    if with_retry {
+        proxy.retry = Some(RetryConfig {
+            max_retries: 2,
+            retry_on_connect_failure: true,
+            retryable_status_codes: vec![502, 503, 504],
+            retryable_methods: vec!["GET".to_string(), "POST".to_string()],
+            backoff: BackoffStrategy::Fixed { delay_ms: 5 },
+        });
+    }
+    proxy.dispatch_kind = DispatchKind::from(BackendScheme::Https);
+    proxy.resolved_tls = BackendTlsConfig::from_proxy(&proxy);
+    proxy
+}
+
+fn seed_h3_supported(state: &ProxyState, proxy: &Proxy) {
+    let mut record = BackendCapabilityRecord::default();
+    record.plain_http.h3 = ProtocolSupport::Supported;
+    state
+        .backend_capabilities
+        .upsert(capability_key_for_proxy_target(proxy, None), record);
+}
+
+fn assert_breaker_closed_and_clean(state: &ProxyState, proxy: &Proxy, context: &str) {
+    let cb = state
+        .circuit_breaker_cache
+        .peek(&proxy.namespace, &proxy.id, None)
+        .unwrap_or_else(|| panic!("{context}: expected circuit breaker entry"));
+    assert_eq!(
+        cb.state_name(),
+        "closed",
+        "{context}: oversized request header section must not open the circuit breaker"
+    );
+    assert_eq!(
+        cb.failure_count(),
+        0,
+        "{context}: oversized request header section must not increment breaker failures"
+    );
+    let capability = state
+        .backend_capabilities
+        .get(proxy, None)
+        .unwrap_or_else(|| panic!("{context}: expected cached capability"));
+    assert_eq!(
+        capability.plain_http.h3,
+        ProtocolSupport::Supported,
+        "{context}: oversized request header section must not downgrade H3 capability"
+    );
+}
+
+fn test_env_config() -> EnvConfig {
+    EnvConfig {
+        mode: OperatingMode::File,
+        enable_http3: true,
+        tls_no_verify: true,
+        pool_warmup_enabled: false,
+        max_connections: 0,
+        shutdown_drain_seconds: 0,
+        backend_allow_ips: BackendEgressPolicy::unrestricted(),
+        ..EnvConfig::default()
+    }
+}
+
+fn frontend_server_tls_config(ca: &TestCa) -> Arc<rustls::ServerConfig> {
+    let (cert_pem, key_pem) = ca.valid().expect("frontend leaf cert");
+    let cert_chain: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+            .filter_map(|c| c.ok())
+            .collect();
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("frontend key");
+    let provider = rustls::crypto::ring::default_provider();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
+        .with_no_client_auth()
+        .with_single_cert(cert_chain, key)
+        .expect("with_single_cert");
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    Arc::new(config)
+}
+
+fn frontend_client_tls_config(ca: &TestCa) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert_der in CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes()).filter_map(|c| c.ok()) {
+        roots.add(cert_der).expect("add frontend CA");
+    }
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("TLS 1.3")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    client_tls.alpn_protocols = vec![b"h3".to_vec()];
+    Arc::new(client_tls)
+}
+
+fn frontend_tls_policy() -> ferrum_edge::tls::TlsPolicy {
+    ferrum_edge::tls::TlsPolicy {
+        protocol_versions: vec![&rustls::version::TLS13],
+        crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+        prefer_server_cipher_order: true,
+        session_cache_size: 4096,
+        early_data_max_size: 0,
+    }
+}
+
+/// Cross-protocol HTTP/1.1 → native HTTP/3 bridge (streaming and buffered +
+/// retry): repeated requests whose header section exceeds the H3 backend's
+/// advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` return `431` with no
+/// `X-Gateway-Error`, do not retry, do not downgrade H3 capability, do not
+/// evict the pooled QUIC connection, and leave the circuit breaker closed.
+#[tokio::test]
+async fn h1_to_native_h3_oversized_header_section_returns_431_and_keeps_breaker_closed() {
+    let origin = start_counting_h3_origin().await;
+    let stream_proxy = make_h3_proxy("h1-h3-stream", "/stream", origin.port, false);
+    let retry_proxy = make_h3_proxy("h1-h3-retry", "/retry", origin.port, true);
+
+    let mut gateway_config = GatewayConfig {
+        version: "1".to_string(),
+        proxies: vec![stream_proxy.clone(), retry_proxy.clone()],
+        ..Default::default()
+    };
+    gateway_config.normalize_fields();
+
+    let (state, _handles) = ProxyState::new(
+        gateway_config,
+        DnsCache::new(DnsConfig::default()),
+        test_env_config(),
+        None,
+        None,
+    )
+    .expect("proxy state");
+    seed_h3_supported(&state, &stream_proxy);
+    seed_h3_supported(&state, &retry_proxy);
+
+    let listener = tokio::net::TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind gateway");
+    let gateway_addr = listener.local_addr().expect("gateway addr");
+    let state_server = state.clone();
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, remote_addr)) = listener.accept().await else {
+                break;
+            };
+            let state = state_server.clone();
+            tokio::spawn(async move {
+                let _ = stream.set_nodelay(true);
+                let io = TokioIo::new(stream);
+                let mut builder =
+                    hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+                builder.http1().max_buf_size(state.max_header_size_bytes);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let state = state.clone();
+                    async move { handle_proxy_request(req, state, remote_addr, false, None, None).await }
+                });
+                let _ = builder.serve_connection_with_upgrades(io, svc).await;
+            });
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("http client");
+
+    let large_header = "h".repeat(OVERSIZED_HEADER_LEN);
+    for (label, path, use_post_body, proxy) in [
+        ("h1->h3 streaming GET", "/stream", false, &stream_proxy),
+        ("h1->h3 streaming POST", "/stream", true, &stream_proxy),
+        ("h1->h3 buffered+retry GET", "/retry", false, &retry_proxy),
+    ] {
+        let url = format!("http://{gateway_addr}{path}");
+
+        // Warm up so the backend's SETTINGS_MAX_FIELD_SECTION_SIZE is applied.
+        let warm = if use_post_body {
+            client.post(&url).body("ping").send().await
+        } else {
+            client.get(&url).send().await
+        }
+        .expect("warmup request");
+        assert_eq!(warm.status(), 200, "{label}: warmup must succeed");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let requests_before_oversized = origin.requests.load(Ordering::SeqCst);
+
+        // Exceed failure_threshold (2) with 4 consecutive oversized-header requests.
+        for i in 0..4 {
+            let req = if use_post_body {
+                client.post(&url).body("ping")
+            } else {
+                client.get(&url)
+            };
+            let resp = req
+                .header("x-large", &large_header)
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("{label} oversized request {i} transport error: {e}"));
+            assert_eq!(
+                resp.status(),
+                431,
+                "{label} oversized request {i} must return 431"
+            );
+            assert!(
+                resp.headers().get("x-gateway-error").is_none(),
+                "{label} oversized request {i} must not carry X-Gateway-Error"
+            );
+            let body = resp.text().await.expect("431 body");
+            assert_eq!(body, r#"{"error":"Request header fields too large"}"#);
+        }
+
+        assert_eq!(
+            origin.requests.load(Ordering::SeqCst),
+            requests_before_oversized,
+            "{label}: oversized header sections must never reach the backend"
+        );
+        assert_breaker_closed_and_clean(&state, proxy, label);
+
+        // Normal traffic continues to succeed on the healthy breaker and pooled connection.
+        let followup = if use_post_body {
+            client.post(&url).body("ping").send().await
+        } else {
+            client.get(&url).send().await
+        }
+        .expect("followup request");
+        assert_eq!(followup.status(), 200, "{label}: followup must succeed");
+    }
+
+    assert_eq!(
+        origin.connections.load(Ordering::SeqCst),
+        1,
+        "oversized header sections must neither evict the pooled QUIC connection nor dial retries"
+    );
+
+    server_task.abort();
+}
+
+async fn send_h3_client_request(
+    send_request: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    request: http::Request<()>,
+    body: Option<Bytes>,
+) -> http::Response<()> {
+    let mut stream = send_request
+        .send_request(request)
+        .await
+        .expect("send H3 request");
+    // The gateway may answer 431 and halt the request body (STOP_SENDING)
+    // before the client finishes sending a POST payload; ignore a send-side
+    // halt so we always observe the gateway's response head.
+    if let Some(bytes) = body {
+        let _ = stream.send_data(bytes).await;
+    }
+    let _ = stream.finish().await;
+    let response = tokio::time::timeout(Duration::from_secs(10), stream.recv_response())
+        .await
+        .expect("H3 response timed out")
+        .expect("H3 response");
+    while let Ok(Some(_)) = stream.recv_data().await {}
+    response
+}
+
+/// Native HTTP/3 → HTTP/3 dispatch across streaming, buffered + retry, and
+/// native gRPC over HTTP/3: an oversized request header section yields HTTP
+/// `431` (or gRPC Trailers-Only `RESOURCE_EXHAUSTED` under HTTP `200`) with no
+/// `X-Gateway-Error`, no retries, no capability downgrade, and a closed circuit
+/// breaker.
+#[tokio::test]
+async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_exhausted() {
+    let origin = start_counting_h3_origin().await;
+    let stream_proxy = make_h3_proxy("h3-h3-stream", "/h3-stream", origin.port, false);
+    let retry_proxy = make_h3_proxy("h3-h3-retry", "/h3-retry", origin.port, true);
+    let grpc_proxy = make_h3_proxy("h3-h3-grpc", "/h3-grpc", origin.port, false);
+
+    let mut gateway_config = GatewayConfig {
+        version: "1".to_string(),
+        proxies: vec![
+            stream_proxy.clone(),
+            retry_proxy.clone(),
+            grpc_proxy.clone(),
+        ],
+        ..Default::default()
+    };
+    gateway_config.normalize_fields();
+
+    let (state, _handles) = ProxyState::new(
+        gateway_config,
+        DnsCache::new(DnsConfig::default()),
+        test_env_config(),
+        None,
+        None,
+    )
+    .expect("proxy state");
+    seed_h3_supported(&state, &stream_proxy);
+    seed_h3_supported(&state, &retry_proxy);
+    seed_h3_supported(&state, &grpc_proxy);
+
+    let frontend_ca = TestCa::new("h3-header-section-too-large-frontend").expect("frontend CA");
+    let server_tls = frontend_server_tls_config(&frontend_ca);
+    let tls_policy = frontend_tls_policy();
+    let frontend_port = reserve_udp_port()
+        .await
+        .expect("reserve frontend udp port")
+        .drop_and_take_port();
+    let frontend_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, frontend_port));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let listener_state = state.clone();
+    let listener_task = tokio::spawn(async move {
+        let result = start_http3_listener_with_signal(
+            frontend_addr,
+            listener_state,
+            shutdown_rx,
+            server_tls,
+            Http3ServerConfig::default(),
+            &tls_policy,
+            Http3ListenerOptions {
+                started_tx: Some(started_tx),
+                ..Http3ListenerOptions::default()
+            },
+        )
+        .await;
+        if let Err(error) = result {
+            panic!("HTTP/3 listener failed: {error}");
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), started_rx)
+        .await
+        .expect("HTTP/3 listener did not start")
+        .expect("HTTP/3 listener exited before starting");
+
+    let client_tls = frontend_client_tls_config(&frontend_ca);
+    let quic_client =
+        quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).expect("QUIC client TLS");
+    let mut client_endpoint =
+        bind_quinn_client_endpoint(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind client endpoint");
+    client_endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client)));
+    let connection = client_endpoint
+        .connect(frontend_addr, "localhost")
+        .expect("start QUIC connect")
+        .await
+        .expect("QUIC handshake");
+    let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(connection))
+        .await
+        .expect("h3 client");
+    let driver_task = tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    let large_header = "h".repeat(OVERSIZED_HEADER_LEN);
+
+    // 1. Plain H3 streaming (both bodyless GET and streaming-body POST) and
+    //    buffered + retry paths.
+    for (label, path, method, body, proxy) in [
+        (
+            "h3->h3 streaming GET",
+            "/h3-stream",
+            http::Method::GET,
+            None,
+            &stream_proxy,
+        ),
+        (
+            "h3->h3 streaming POST",
+            "/h3-stream",
+            http::Method::POST,
+            Some(Bytes::from_static(b"ping")),
+            &stream_proxy,
+        ),
+        (
+            "h3->h3 buffered+retry GET",
+            "/h3-retry",
+            http::Method::GET,
+            None,
+            &retry_proxy,
+        ),
+    ] {
+        let uri = format!("https://localhost:{frontend_port}{path}");
+        let warm_req = http::Request::builder()
+            .method(method.clone())
+            .uri(&uri)
+            .body(())
+            .expect("warmup request");
+        let warm = send_h3_client_request(&mut send_request, warm_req, body.clone()).await;
+        assert_eq!(warm.status(), 200, "{label}: warmup must succeed");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let requests_before = origin.requests.load(Ordering::SeqCst);
+        for i in 0..4 {
+            let req = http::Request::builder()
+                .method(method.clone())
+                .uri(&uri)
+                .header("x-large", &large_header)
+                .body(())
+                .expect("oversized request");
+            let resp = send_h3_client_request(&mut send_request, req, body.clone()).await;
+            assert_eq!(
+                resp.status(),
+                431,
+                "{label} oversized request {i} must return 431"
+            );
+            assert!(
+                resp.headers().get("x-gateway-error").is_none(),
+                "{label} oversized request {i} must not carry X-Gateway-Error"
+            );
+        }
+        assert_eq!(
+            origin.requests.load(Ordering::SeqCst),
+            requests_before,
+            "{label}: oversized header sections must never reach the backend"
+        );
+        assert_breaker_closed_and_clean(&state, proxy, label);
+
+        let followup_req = http::Request::builder()
+            .method(method)
+            .uri(&uri)
+            .body(())
+            .expect("followup request");
+        let followup = send_h3_client_request(&mut send_request, followup_req, body).await;
+        assert_eq!(followup.status(), 200, "{label}: followup must succeed");
+    }
+
+    // 2. Native gRPC over H3: Trailers-Only RESOURCE_EXHAUSTED (8) under HTTP 200.
+    let grpc_uri = format!("https://localhost:{frontend_port}/h3-grpc");
+    let grpc_warm_req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(&grpc_uri)
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .expect("grpc warmup request");
+    let grpc_warm = send_h3_client_request(&mut send_request, grpc_warm_req, None).await;
+    assert_eq!(
+        grpc_warm.status(),
+        200,
+        "h3->h3 gRPC warmup must return 200"
+    );
+    assert_eq!(
+        grpc_warm
+            .headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("0"),
+        "h3->h3 gRPC warmup must return grpc-status: 0"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let grpc_requests_before = origin.requests.load(Ordering::SeqCst);
+    for i in 0..4 {
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(&grpc_uri)
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .header("x-large", &large_header)
+            .body(())
+            .expect("oversized grpc request");
+        let resp = send_h3_client_request(&mut send_request, req, None).await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "h3->h3 gRPC oversized request {i} must return Trailers-Only HTTP 200"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/grpc"),
+            "h3->h3 gRPC oversized request {i} must carry content-type: application/grpc"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("8"),
+            "h3->h3 gRPC oversized request {i} must return RESOURCE_EXHAUSTED (8)"
+        );
+    }
+    assert_eq!(
+        origin.requests.load(Ordering::SeqCst),
+        grpc_requests_before,
+        "h3->h3 gRPC oversized header sections must never reach the backend"
+    );
+    assert_breaker_closed_and_clean(&state, &grpc_proxy, "h3->h3 gRPC");
+
+    let grpc_followup_req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(&grpc_uri)
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .expect("grpc followup request");
+    let grpc_followup = send_h3_client_request(&mut send_request, grpc_followup_req, None).await;
+    assert_eq!(grpc_followup.status(), 200);
+    assert_eq!(
+        grpc_followup
+            .headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+
+    assert_eq!(
+        origin.connections.load(Ordering::SeqCst),
+        1,
+        "oversized header sections across plain and gRPC H3 routes must keep the pooled connection"
+    );
+
+    driver_task.abort();
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), listener_task).await;
+}

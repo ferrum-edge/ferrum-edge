@@ -116,6 +116,7 @@ impl SharedPoolCreateKind {
             | ErrorClass::ResponseBodyTooLarge
             | ErrorClass::GatewayBufferCapacity
             | ErrorClass::RequestBodyTooLarge
+            | ErrorClass::RequestHeaderTooLarge
             | ErrorClass::GracefulRemoteClose
             | ErrorClass::RequestError => Self::Other,
         }

@@ -490,6 +490,10 @@ fn test_error_class_serializes_all_variants() {
         (ErrorClass::ResponseBodyTooLarge, "response_body_too_large"),
         (ErrorClass::GatewayBufferCapacity, "gateway_buffer_capacity"),
         (ErrorClass::RequestBodyTooLarge, "request_body_too_large"),
+        (
+            ErrorClass::RequestHeaderTooLarge,
+            "request_header_too_large",
+        ),
         (ErrorClass::ConnectionPoolError, "connection_pool_error"),
         (ErrorClass::PortExhaustion, "port_exhaustion"),
         (ErrorClass::GracefulRemoteClose, "graceful_remote_close"),
