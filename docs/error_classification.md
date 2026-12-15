@@ -123,12 +123,15 @@ that classification.
 
 Every classifier recognizes an egress-policy denial by its typed marker,
 [`dns::EgressPolicyDenied`](../src/dns/mod.rs), never by error text (issue
-#7811). The DNS cache creates the marker, and every site that re-wraps a resolve
-error keeps it: as an `anyhow` error, as the payload of the `io::Error` the
+#7811). The DNS cache creates the marker, and every outbound dispatch path that
+re-wraps a resolve error keeps it: as an `anyhow` error, as the payload of the `io::Error` the
 reqwest resolver returns, as the gRPC `BackendUnavailable` source, as
 `BackendUnavailableSource::EgressPolicyDenied` in the direct HTTP/2 pool, or as
 the `egress_policy_denied` flag of `HbonePoolError::DnsLookup` in the HBONE and
-mesh-mTLS pools, whose `error_class()` then reports `DispatchPolicyRejected`. Text is
+mesh-mTLS pools, whose `error_class()` then reports `DispatchPolicyRejected`. The
+inbound HBONE CONNECT relay is the exception: it classifies every failed lookup of
+its local destination as `DnsLookupError` and charges it to the breaker, egress
+denials included, and has never matched error text. Text is
 not evidence because a formatted error chain also carries bytes the backend
 chose, such as HTTP/2 GOAWAY debug data or a QUIC CONNECTION_CLOSE reason. A
 backend that closed with "egress policy" in that text used to have its own
