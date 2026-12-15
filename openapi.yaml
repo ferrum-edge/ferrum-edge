@@ -5936,9 +5936,21 @@ paths:
         namespace holds specs require `?confirm_api_spec_deletion=true` in
         addition to `?confirm=true`.
 
+        An unconditional restore (no `If-Match`) on a store that cannot commit
+        it atomically (standalone MongoDB: neither `FERRUM_MONGO_REPLICA_SET`
+        nor a `?replicaSet=` URL option) is refused with `409` before anything
+        is deleted unless the request also carries `?confirm_non_atomic=true`.
+        Without multi-document transactions the proxies, plugin configs and
+        their associations are written in separate steps, so a gateway or data
+        plane that reloads during the restore may briefly serve routes without
+        their plugins. The clear deletes proxies before plugin configs and the
+        import writes global and proxy-group plugin configs (except
+        named-schema participants) before proxies; this narrows the window but
+        does not close it, and a route's proxy-scoped plugins still follow it.
+
         Accepts the same JSON format produced by `GET /backup`. Resources are
-        imported in dependency order (consumers & upstreams first, then proxies,
-        then plugin configs, then API specs). Every restored proxy, consumer,
+        imported in dependency order (consumers & upstreams first, then proxies
+        with their plugin configs and associations, then API specs). Every restored proxy, consumer,
         plugin config, and upstream must carry a non-empty `id` — the ids
         `GET /backup` always emits. `POST /batch` auto-generates omitted ids;
         restore does not, because repeating the same body would otherwise
@@ -6058,6 +6070,23 @@ paths:
             versioned `api_specs` section while the target namespace currently
             holds API specs. Without it, restore returns `409 Conflict` and
             deletes nothing.
+          schema:
+            type: boolean
+            enum: [true]
+        - name: confirm_non_atomic
+          in: query
+          required: false
+          description: |
+            Required (as `true`) for an unconditional restore (no `If-Match`)
+            on a store that cannot commit it atomically: standalone MongoDB
+            (neither `FERRUM_MONGO_REPLICA_SET` nor a `?replicaSet=` URL
+            option). Without it, restore returns `409 Conflict` and deletes
+            nothing, because a gateway or data plane that reloads during the
+            per-family writes may briefly serve routes without their plugins,
+            including authentication and access control. Ignored on stores
+            that commit atomically. A conditional restore (`If-Match`) on
+            standalone MongoDB is refused with `501` whether or not this
+            parameter is present.
           schema:
             type: boolean
             enum: [true]
@@ -6191,22 +6220,30 @@ paths:
           $ref: "#/components/responses/RequestTimeout"
         "409":
           description: >-
-            Restore refused because the backup omits the versioned `api_specs`
-            section while the target namespace currently holds API specs.
-            Nothing was deleted. Retry with `confirm_api_spec_deletion=true` or
-            restore from a backup that includes `api_specs`.
+            Restore refused before anything was deleted. Either the backup
+            omits the versioned `api_specs` section while the target namespace
+            currently holds API specs (retry with
+            `confirm_api_spec_deletion=true` or restore from a backup that
+            includes `api_specs`; the body carries `api_specs_at_risk`), or the
+            store cannot commit an unconditional restore atomically
+            (standalone MongoDB; retry with
+            `confirm_non_atomic=true` while no live gateway polls the database,
+            or configure a replica set). `confirmation_required` names the
+            query parameter that admits the restore.
           content:
             application/json:
               schema:
                 type: object
-                required: [error, api_specs_at_risk, confirmation_required]
+                required: [error, confirmation_required]
                 properties:
                   error:
                     type: string
                   api_specs_at_risk:
                     type: integer
+                    description: Present only on the `api_specs` refusal.
                   confirmation_required:
                     type: string
+                    enum: [confirm_api_spec_deletion=true, confirm_non_atomic=true]
                     example: confirm_api_spec_deletion=true
         "413":
           description: Request body too large (default max 100 MiB, configurable via FERRUM_ADMIN_RESTORE_MAX_BODY_SIZE_MIB), or on MongoDB backends a serialized `api_specs` document in a conditional restore exceeds the ~15 MiB BSON preflight limit
@@ -18854,7 +18891,10 @@ components:
         CP transport success, fenced/rejected snapshots, rejected deltas, and
         failed applies do not reset it; only an applied snapshot does. Once the
         age reaches `max_stale_seconds` while no control plane is authoritative
-        (`cp_authority: lost`), `stale` latches, `/health` reports
+        (`cp_authority: lost`), or once a connected CP has reported its own
+        configuration source unavailable for `max_stale_seconds` since its
+        last successful sync (`cp_source_stale_seconds`), `stale` latches,
+        `/health` reports
         `ready: false` with `status: "unavailable"`, and — under
         `stale_action: fail_closed` — new HTTP/1.1, HTTP/2, HTTP/3, TCP,
         UDP-session, and DTLS-session admissions are refused while
@@ -18878,6 +18918,7 @@ components:
           apply_failed_total,
           stale_transitions_total,
           cp_admission_refused_total,
+          cp_source_stale_seconds,
         ]
       properties:
         stale:
@@ -18893,6 +18934,7 @@ components:
               ok,
               awaiting_first_snapshot,
               cp_disconnected,
+              cp_source_unavailable,
               snapshot_stale,
               snapshot_rejected,
               snapshot_apply_failed,
@@ -18903,6 +18945,10 @@ components:
             trust side channel, or TLS staging); `snapshot_apply_failed` is one
             that was admitted and then failed to apply. `cp_disconnected` means
             no CP stream while the snapshot is still inside its bound.
+            `cp_source_unavailable` means a CP is connected but reports that
+            its own configuration source (database) is unavailable and it is
+            serving cached configuration, still inside the bound measured
+            from its last successful source sync.
         stale_action:
           type: string
           enum: [fail_closed, readiness_only]
@@ -18978,6 +19024,16 @@ components:
             `RESOURCE_EXHAUSTED` because a CP gRPC stream admission budget is
             saturated, since process start. Recorded as a reconnect, never as
             authority loss, so it never latches the bound.
+        cp_source_stale_seconds:
+          type: integer
+          format: uint64
+          description: >
+            While the attached CP reports its configuration source (database)
+            unavailable, how long ago that CP last loaded from it successfully;
+            `0` while the CP's source is reachable. The bound is measured from
+            that sync while a CP is connected or the DP is failing over, so a
+            CP serving cached configuration cannot keep the DP fresh
+            indefinitely (issue #7639).
 
     JwksTrustHealthSnapshot:
       type: object
@@ -26253,6 +26309,74 @@ components:
                 type: boolean
                 default: true
                 description: Whether to forward the token-bearing header or query parameter upstream
+              allow_id_tokens:
+                type: boolean
+                default: false
+                description: >-
+                  Admit tokens that identify themselves as OpenID Connect ID
+                  tokens. By default this provider refuses a verified token
+                  that carries an ID-token marker: a payload typ claim of ID
+                  (any case), a token_use claim of id (any case), an at_hash
+                  or c_hash claim, or a JOSE header typ of id_token+jwt (any
+                  case, optional application/ prefix). An ID token is
+                  addressed to the client that requested it, not to an API.
+                  The request gets the generic 401 unless another provider
+                  accepts the token, and the provider logs one warning the
+                  first time it refuses one. For an IdP whose ID tokens carry
+                  none of these markers, use required_token_types or
+                  required_claims to require the IdP's access-token shape. Set
+                  true only to keep admitting ID tokens as API credentials.
+                  Providers that share one exact issuer must agree on this
+                  value.
+              required_token_types:
+                type: array
+                minItems: 1
+                maxItems: 16
+                items:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                description: >-
+                  Accepted JOSE header typ values, for example ["at+jwt"]
+                  (RFC 9068 access tokens). Compared case-insensitively, with
+                  the optional application/ prefix ignored (RFC 7515 section
+                  4.1.9). A verified token whose header typ is absent or not
+                  listed is refused with the generic 401. Applies after
+                  signature, issuer, audience and expiry checks, and in
+                  addition to the allow_id_tokens refusal. Omit it to accept
+                  any header typ. Providers that share one exact issuer must
+                  declare the same set.
+              required_claims:
+                type: object
+                minProperties: 1
+                maxProperties: 16
+                propertyNames:
+                  minLength: 1
+                  maxLength: 256
+                additionalProperties:
+                  oneOf:
+                    - type: string
+                      minLength: 1
+                      maxLength: 256
+                    - type: array
+                      minItems: 1
+                      maxItems: 16
+                      items:
+                        type: string
+                        minLength: 1
+                        maxLength: 256
+                description: >-
+                  Top-level claims a verified token must carry, each mapped to
+                  one accepted string value or a list of accepted string
+                  values, for example {"token_use": "access"}. A string claim
+                  must equal an accepted value; an array claim must contain
+                  one. Comparison is exact. A claim name is a literal
+                  top-level key (a dot is part of the name). A token missing
+                  any named claim, or carrying it in another shape, is refused
+                  with the generic 401. Applies after signature, issuer,
+                  audience and expiry checks. Omit it to require no claim.
+                  Providers that share one exact issuer must declare the same
+                  map.
               require_exp:
                 type: boolean
                 description: >-
@@ -40922,7 +41046,7 @@ components:
     AiPromptShieldConfig:
       type: object
       additionalProperties: false
-      description: "Plugin: ai_prompt_shield — HTTP-only PII detection and redaction in bare JSON AI prompts. Native gRPC is unsupported (not registered for the Grpc protocol view). Framed gRPC-Web bodies (recognized by the proxy's delimiter-aware gRPC-Web classifier, so application/grpc-webhook+json is ordinary JSON) remain outside the JSON inspection scope and are skipped without decoding. In content/all mode every other POST, PUT, and PATCH is in scope whatever its Content-Type: a JSON media type is declared JSON, and a non-UTF-8 body, a body the strict JSON parser refuses, an oversized body, or a non-UTF-8 charset declaration is refused by reject/redact (400 ai_shield_rejected=non_utf8_body / malformed_json / unsupported_charset, 413 above max_scan_bytes) and recorded by warn; any other or missing Content-Type is sniffed and held to the same rules whenever the body may be a JSON document (strict JSON, a BOM, UTF-16/UTF-32, a leading comment, or a JSON root scalar), while text and binary uploads are left alone. Enforcing actions claim encoded sniffed bodies so the representation gate decodes them first. Inspection is scoped to POST/PUT/PATCH (mcp_arguments: POST) on every hook, including the request-body transform, so a co-located body plugin that forces buffering cannot extend redaction to another method. Every in-scope request — scope decided again from the final headers, so a header rewrite cannot carry a request past it — is re-decided in on_final_request_body over the exact backend-visible body after all request-body transforms; reject and warn re-decide there and redact fails closed, because that hook cannot rewrite wire bytes."
+      description: "Plugin: ai_prompt_shield — HTTP-only PII detection and redaction in bare JSON AI prompts. Native gRPC is unsupported (not registered for the Grpc protocol view). A native gRPC label (which a grpc_web translation stamps) is outside the inspection scope. Without a grpc_web translation, a body under a gRPC-Web label (recognized by the proxy's delimiter-aware gRPC-Web classifier, so application/grpc-webhook+json is ordinary JSON) is buffered and sniffed like any other non-JSON label: complete gRPC-Web frames are left alone, while a body under the label that can be read as a JSON document, or any body under a label that declares a non-UTF-8 charset, is judged like any JSON body, exactly as under text/plain. In content/all mode every other POST, PUT, and PATCH is in scope whatever its Content-Type: a JSON media type is declared JSON, and a non-UTF-8 body, a body the strict JSON parser refuses, an oversized body, or a non-UTF-8 charset declaration is refused by reject/redact (400 ai_shield_rejected=non_utf8_body / malformed_json / unsupported_charset, 413 above max_scan_bytes) and recorded by warn; any other or missing Content-Type is sniffed and held to the same rules whenever the body may be a JSON document (strict JSON, a BOM, UTF-16/UTF-32, a leading comment, or a JSON root scalar), while text and binary uploads are left alone. Enforcing actions claim encoded sniffed bodies so the representation gate decodes them first. Inspection is scoped to POST/PUT/PATCH (mcp_arguments: POST) on every hook, including the request-body transform, so a co-located body plugin that forces buffering cannot extend redaction to another method. Every in-scope request — scope decided again from the final headers, so a header rewrite cannot carry a request past it — is re-decided in on_final_request_body over the exact backend-visible body after all request-body transforms; reject and warn re-decide there and redact fails closed, because that hook cannot rewrite wire bytes."
       anyOf:
         - not:
             required: [patterns]
@@ -44114,7 +44238,15 @@ components:
               format: uri
               minLength: 1
               pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\s]+\]|[^/?#:\s]+)(?::[0-9]+)?(?:[/?#]\S*)?$'
-              description: ClickHouse HTTP endpoint. Must use http:// or https://, include a host, and must not contain user-info (use username/password_ref instead).
+              description: >-
+                ClickHouse HTTP endpoint. Must use http:// or https://, include
+                a host, and must not contain user-info (use
+                username/password_ref instead). A query string or fragment is
+                deprecated: the sink replaces the URL query with its own INSERT
+                parameters, so neither reaches ClickHouse. Such a URL is still
+                accepted with a configuration-load warning, and a future
+                release will refuse it; put ClickHouse settings in
+                `insert_query_params`.
             database:
               type: string
               minLength: 1
@@ -44355,8 +44487,11 @@ components:
               default: /var/lib/ferrum/chargeback-spool
               description: >-
                 Spool root. Constrained only while spooling is enabled (the
-                default): the constructor requires a nonempty, NUL-free path,
-                and ignores `dir`, `max_bytes`, `replay_interval_secs`, and
+                default): the constructor requires a nonempty, NUL-free path
+                that neither starts with a `.` component nor contains any `..`
+                component (an absolute path is recommended; a plain relative
+                path such as `spool` resolves against the gateway's working
+                directory), and ignores `dir`, `max_bytes`, `replay_interval_secs`, and
                 `delivery_queue_capacity` entirely when `enabled` is false.
             max_bytes:
               type: integer
