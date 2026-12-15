@@ -648,6 +648,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A gRPC-Web trailer block naming one of these spellings is now refused like
   the exact names.
 
+- **Gateway API status and fault bodies no longer blame a ReferenceGrant for an
+  EndpointSlice attribution refusal (#7806).** A backendRef Service whose
+  EndpointSlice endpoints attribution refuses keeps `ResolvedRefs=False` /
+  `RefNotPermitted`, but the condition message now names the backendRef and
+  the attribution cause, and the client's `500` body says the Service
+  endpoints are not permitted by EndpointSlice attribution. A missing
+  cross-namespace ReferenceGrant keeps its body, and its message now names the
+  backendRef too. Gateway and GAMMA (Service parent) route status both changed.
+
 - **Security: a Kubernetes `AuthorizationPolicy` `action: CUSTOM` now reaches
   the data plane together with its external authorization provider.** The
   control plane's Kubernetes overlay composition dropped the root-namespace
