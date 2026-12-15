@@ -26,6 +26,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gRPC-Web text decodes are charged to the gateway's memory budgets
+  (#7811).** The text-mode representation check that response body rules run
+  decoded the whole base64 body into a new buffer to answer yes or no; it now
+  decodes and parses the frames in fixed-size chunks with no body-sized
+  allocation. The request translation and the WAF's message inspection now
+  charge the decoded size to the request-decode budget (the WAF's response
+  inspection to the retained-response budget) before they allocate it. The
+  request translation no longer copies the decoded frames a second time when
+  it strips a trailer frame. When the budget cannot admit a decode, the
+  request translation, and the WAF under an enforcing body policy, answer
+  with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
+  a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode
@@ -33,6 +45,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Mesh `federation_endpoint` and `control_plane_url` screens now refuse
+  the whole dangerous-range baseline (#8055).** The slice-apply SSRF screen
+  for `multi_cluster.remote_clusters[].federation_endpoint` and
+  `control_plane_url` kept its own address list, which missed the AWS IPv6
+  metadata host `fd00:ec2::254`, the Alibaba Cloud metadata host
+  `100.100.100.200`, `0.0.0.0/8` and the IPv4-compatible / NAT64 encodings of
+  blocked addresses. Both screens now use the backend egress baseline
+  (`is_always_blocked_range`), so such an endpoint is dropped with the
+  existing warning instead of starting a poller. Loopback stays accepted.
+  The comments and docs now describe how hostnames are screened: federation
+  polls apply the backend egress policy to resolved addresses; the
+  remote-discovery dial does not.
+- **A request-path HTTP/3 failure no longer moves a target onto a TCP path
+  that has stopped answering.** The capability refresh carries a target's
+  HTTP/2-over-TLS verdict forward when the HTTP/2 probe gets no answer, and
+  that carried verdict used to count as a proven TCP fallback. A target that
+  had served HTTP/2 earlier and later served only HTTP/3 could then be moved
+  onto the TCP bridge by one HTTP/3 stream or protocol error, and every
+  request to it failed until the next refresh. A carried verdict is now
+  marked `tcp_verdict_unconfirmed` and no longer authorizes that downgrade;
+  an HTTP/2 probe that gets an answer, or request-path ALPN evidence, clears
+  the mark. Dual-stack targets whose TCP side answers still move to TCP as
+  before.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**

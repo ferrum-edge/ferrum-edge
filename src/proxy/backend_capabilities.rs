@@ -73,15 +73,25 @@ pub struct PlainHttpCapabilities {
     pub h1: ProtocolSupport,
     pub h2_tls: ProtocolSupport,
     pub h3: ProtocolSupport,
+    /// The `h2_tls` / `h1` verdicts were carried forward over the latest
+    /// HTTP/2-over-TLS probe, which got no answer from the target (refused,
+    /// timeout, DNS, port exhaustion, TLS setup). They still steer dispatch,
+    /// so a transient blip does not wipe a working classification, but they
+    /// no longer prove the TCP side serves: see
+    /// [`Self::has_proven_tcp_fallback`]. Cleared by the next probe that gets
+    /// an answer, and by request-path ALPN evidence.
+    pub tcp_verdict_unconfirmed: bool,
 }
 
 impl PlainHttpCapabilities {
-    /// Whether plain HTTPS to this target has been seen to work over TCP
-    /// (HTTP/2 or HTTP/1.1), so the reqwest bridge is a usable fallback when
-    /// native HTTP/3 fails.
+    /// Whether plain HTTPS to this target is proven to work over TCP (HTTP/2
+    /// or HTTP/1.1) by the latest evidence, so the reqwest bridge is a usable
+    /// fallback when native HTTP/3 fails. A verdict carried forward over an
+    /// HTTP/2 probe that got no answer is not that proof: the TCP side may
+    /// have stopped serving since it was last seen working.
     #[inline]
     pub fn has_proven_tcp_fallback(&self) -> bool {
-        self.h2_tls.is_supported() || self.h1.is_supported()
+        !self.tcp_verdict_unconfirmed && (self.h2_tls.is_supported() || self.h1.is_supported())
     }
 }
 
@@ -91,6 +101,7 @@ impl Default for PlainHttpCapabilities {
             h1: ProtocolSupport::Unknown,
             h2_tls: ProtocolSupport::Unknown,
             h3: ProtocolSupport::Unknown,
+            tcp_verdict_unconfirmed: false,
         }
     }
 }
@@ -439,6 +450,9 @@ fn mark_record_h2_tls_unsupported(record: &mut BackendCapabilityRecord) {
     // Backend still speaks HTTPS over HTTP/1.1 — record that explicitly so
     // operators can see "h1 only" when eyeballing the registry.
     record.plain_http.h1 = ProtocolSupport::Supported;
+    // A request just completed a TLS handshake over TCP: the TCP verdict is
+    // current again.
+    record.plain_http.tcp_verdict_unconfirmed = false;
     record.last_probe_at_unix_secs = now_unix_secs();
     record.last_probe_error = Some(
         "H2/TLS classified H1-only after ALPN-negotiated HTTP/1.1 on request path".to_string(),
@@ -604,12 +618,15 @@ impl BackendCapabilityRegistry {
     /// repeatedly failing against a backend whose QUIC listener rolled back
     /// between refresh cycles.
     ///
-    /// Also a no-op unless the record proves a TCP fallback (`h2_tls` or `h1`
-    /// `Supported`). The bridge is reqwest over TCP, so for an HTTP/3-only
-    /// target the downgrade cannot help: it would turn one failed request (a
-    /// stream reset, or a peer `H3_MESSAGE_ERROR`) into
-    /// a `502` on every request until the next refresh. Such a target stays on
-    /// HTTP/3 and the next request dials it again.
+    /// Also a no-op unless the record proves a current TCP fallback (`h2_tls`
+    /// or `h1` `Supported`, and not carried forward over an HTTP/2 probe that
+    /// got no answer: [`PlainHttpCapabilities::has_proven_tcp_fallback`]).
+    /// The bridge is reqwest over TCP, so for an HTTP/3-only target the
+    /// downgrade cannot help: it would turn one failed request (a stream
+    /// reset, or a peer `H3_MESSAGE_ERROR`) into a `502` on every request
+    /// until the next refresh. That includes a target that served TCP once
+    /// and no longer answers on it. Such a target stays on HTTP/3 and the
+    /// next request dials it again.
     pub fn mark_h3_unsupported(&self, proxy: &Proxy, target: Option<&UpstreamTarget>) {
         let key = capability_key_for_proxy_target(proxy, target);
         if let Some(mut entry) = self.entries.get_mut(&key)
@@ -643,17 +660,22 @@ impl BackendCapabilityRegistry {
     /// spill into unrelated proxies that share the target key.
     ///
     /// Returns `true` when the registry was mutated (including creation of
-    /// that initial H1-only record) and `false` when the key was already
-    /// marked H2/TLS-unsupported.
+    /// that initial H1-only record, and the confirmation of a TCP verdict
+    /// marked `tcp_verdict_unconfirmed`) and `false` when the key was already
+    /// marked H2/TLS-unsupported with a current TCP verdict.
     pub fn mark_h2_tls_unsupported(&self, proxy: &Proxy, target: Option<&UpstreamTarget>) -> bool {
         let key = capability_key_for_proxy_target(proxy, target);
         match self.entries.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                // Already H2/TLS-unsupported and the TCP verdict is current:
+                // nothing to learn. An unconfirmed verdict still takes the
+                // write, because this ALPN observation is fresh TCP evidence.
                 if matches!(entry.get().plain_http.h2_tls, ProtocolSupport::Unsupported)
                     && matches!(
                         entry.get().grpc_transport.h2_tls,
                         ProtocolSupport::Unsupported
                     )
+                    && !entry.get().plain_http.tcp_verdict_unconfirmed
                 {
                     return false;
                 }

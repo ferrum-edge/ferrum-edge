@@ -1760,10 +1760,13 @@ pub(crate) fn normalize_control_plane_url(url: &str) -> String {
 }
 
 /// Validate a `control_plane_url`: must parse, must be
-/// `http`/`https`/`grpc`/`grpcs`, and must carry a host. Cloud-metadata /
-/// link-local hosts are rejected (SSRF defense), mirroring
-/// [`super::federation::validate_federation_endpoint`]. Loopback is allowed
-/// for local development / integration-test control planes.
+/// `http`/`https`/`grpc`/`grpcs`, and must carry a host. An IP-literal host
+/// in the gateway's dangerous-range baseline
+/// ([`crate::config::is_always_blocked_range`]: cloud metadata, link-local,
+/// multicast, unspecified, broadcast) is rejected (SSRF defense), with the
+/// same screen as [`super::federation::validate_federation_endpoint`].
+/// Loopback is allowed for local development / integration-test control
+/// planes.
 ///
 /// `grpc://` and `grpcs://` are accepted and normalized to `http://` /
 /// `https://` by [`normalize_control_plane_url`] before dialing so that
@@ -1801,52 +1804,27 @@ pub(crate) fn validate_control_plane_url_with_posture(
     let Some(host) = parsed.host() else {
         return Err("control_plane_url has no host".to_string());
     };
-    // An IPv4-mapped literal (`[::ffff:169.254.169.254]`) is dialed over IPv4,
-    // so it must face the IPv4 screen rather than the IPv6 one.
-    let host = match host {
-        url::Host::Ipv6(ip) => match ip.to_ipv4_mapped() {
-            Some(v4) => url::Host::Ipv4(v4),
-            None => url::Host::Ipv6(ip),
-        },
-        other => other,
-    };
-    match host {
-        url::Host::Ipv4(ip) => {
-            if ip.is_loopback() {
-                return Ok(());
-            }
-            if ip.is_link_local() || ip.octets() == [169, 254, 169, 254] {
-                return Err(format!(
-                    "control_plane_url refuses link-local / cloud-metadata host \"{ip}\" (SSRF \
-                     defense)"
-                ));
-            }
-            if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
-                return Err(format!(
-                    "control_plane_url refuses non-unicast IPv4 host \"{ip}\""
-                ));
-            }
-        }
-        url::Host::Ipv6(ip) => {
-            if ip.is_loopback() {
-                return Ok(());
-            }
-            if ip.is_unspecified() || ip.is_multicast() {
-                return Err(format!(
-                    "control_plane_url refuses non-unicast IPv6 host \"{ip}\""
-                ));
-            }
-            if ip.segments()[0] & 0xffc0 == 0xfe80 {
-                return Err(format!(
-                    "control_plane_url refuses link-local IPv6 host \"{ip}\""
-                ));
-            }
-        }
+    let ip = match host {
+        url::Host::Ipv4(ip) => std::net::IpAddr::V4(ip),
+        url::Host::Ipv6(ip) => std::net::IpAddr::V6(ip),
         url::Host::Domain(_) => {
             // Hostnames resolve at dial time. Domain-based SSRF defense relies
             // on operator network controls; Ferrum does not resolve or validate
             // the resulting IP for tonic-dialed remote CPs (see F5).
+            return Ok(());
         }
+    };
+    // The same dangerous-range baseline the federation endpoint screen uses
+    // (`is_always_blocked_range`, which also canonicalizes IPv4-mapped,
+    // IPv4-compatible and NAT64 encodings). It never matches loopback, which
+    // stays accepted for local development / integration-test control planes.
+    // Unlike federation polls, the tonic dial applies no backend egress
+    // policy, so this is the only screen an IP literal faces.
+    if crate::config::is_always_blocked_range(&ip) {
+        return Err(format!(
+            "control_plane_url refuses cloud-metadata / link-local / multicast / unspecified / \
+             broadcast host \"{ip}\" (SSRF defense)"
+        ));
     }
     Ok(())
 }
@@ -2516,7 +2494,7 @@ mod tests {
         });
         assert!(logs.contains("no federated trust bundle"), "{logs}");
         assert!(
-            logs.contains("control_plane_url refuses link-local"),
+            logs.contains("control_plane_url refuses cloud-metadata / link-local"),
             "{logs}"
         );
         assert!(logs.contains("dropped_workloads=1"), "{logs}");
@@ -4393,10 +4371,49 @@ mod tests {
         assert!(err.contains("link-local"), "{err}");
         let err = validate_control_plane_url("http://[::ffff:0.0.0.0]:15012")
             .expect_err("IPv4-mapped unspecified literal must be rejected");
-        assert!(err.contains("non-unicast IPv4"), "{err}");
+        assert!(err.contains("SSRF defense"), "{err}");
         assert!(validate_control_plane_url("grpc://[::ffff:224.0.0.1]:15012").is_err());
         assert!(validate_control_plane_url("http://[::ffff:127.0.0.1]:15012").is_ok());
         assert!(validate_control_plane_url("https://[::ffff:203.0.113.10]:15012").is_ok());
+    }
+
+    /// Issue #8055: `control_plane_url` uses the same dangerous-range baseline
+    /// as the federation endpoint screen. The tonic dial applies no backend
+    /// egress policy, so this is the only screen an IP literal faces.
+    #[test]
+    fn validate_control_plane_url_refuses_the_dangerous_range_baseline() {
+        for url in [
+            "https://[fd00:ec2::254]:15012",
+            "grpcs://100.100.100.200:15012",
+            "http://[::ffff:100.100.100.200]:15012",
+            "grpc://[64:ff9b::a9fe:a9fe]:15012",
+            "https://[::a9fe:a9fe]:15012",
+            "http://0.1.2.3:15012",
+            "https://[ff02::1]:15012",
+            "https://[::]:15012",
+            "https://[fe80::1]:15012",
+            "https://255.255.255.255:15012",
+        ] {
+            let err = validate_control_plane_url(url)
+                .expect_err("dangerous-range literal must be refused");
+            assert!(err.contains("SSRF defense"), "{url}: {err}");
+            let err = validate_control_plane_url_with_posture(url, true)
+                .expect_err("dangerous-range literal must be refused in production too");
+            assert!(
+                err.contains("SSRF defense") || err.contains("production"),
+                "{url}: {err}"
+            );
+        }
+        for url in [
+            "http://127.0.0.1:15012",
+            "grpc://[::1]:15012",
+            "https://10.0.0.5:15012",
+            "https://[fd00:ec2::253]:15012",
+            "https://100.100.100.201:15012",
+        ] {
+            validate_control_plane_url(url)
+                .unwrap_or_else(|err| panic!("{url} must be accepted: {err}"));
+        }
     }
 
     #[test]
