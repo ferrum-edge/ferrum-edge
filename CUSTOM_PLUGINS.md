@@ -522,6 +522,7 @@ For TCP+TLS proxies, `on_stream_connect` runs **after** the frontend TLS handsha
 | `fn lifecycle_hooks(&self) -> PluginHooks` | `PluginHooks::ALL` | Optional. Names which of `on_request_received`, `before_proxy`, `after_proxy`, and `log` / `log_with_mesh_key` the plugin overrides, combined with `\|` (for example `PluginHooks::BEFORE_PROXY \| PluginHooks::LOG`), or `PluginHooks::NONE`. The gateway skips the omitted hooks instead of awaiting their boxed no-op defaults on every request. **The ordinary request path never calls an omitted hook** (the rarer rejection, charged-terminal, and cache-replay `after_proxy` passes still do), so leave the default unless you keep the declaration in step with the hooks you implement; an over-broad declaration only costs the skipped call. |
 | `fn supported_protocols(&self) -> &'static [ProxyProtocol]` | `HTTP_ONLY_PROTOCOLS` | Which proxy protocols this plugin supports. See protocol constants below. |
 | `fn is_auth_plugin(&self) -> bool` | `false` | Set to `true` if your plugin participates in the authentication phase. |
+| `fn gates_request_admission(&self) -> bool` | `is_auth_plugin()` | Set to `true` if your plugin refuses requests its routes must not serve (an authorization, ACL, quota, or validation check). On an HTTP-family route the client picks the request flavor, so a gRPC or WebSocket request runs only the plugins whose `supported_protocols()` include that flavor. When a flavor's view omits a plugin that declares this, the gateway refuses the request (`route_protocol_admission`) instead of serving it without the plugin. A policy plugin that keeps the HTTP-only default and leaves this `false` is **skipped silently** for gRPC and WebSocket requests: a client can bypass it with `Content-Type: application/grpc`. See [Protocol Constants](#protocol-constants). |
 | `fn modifies_request_headers(&self) -> bool` | `false` | Set to `true` if your plugin may insert, remove, or modify request headers (Host included) in **any** pre-proxy phase: `authenticate`, `authorize`, the pre-`before_proxy` body normalization, or `before_proxy`. |
 | `fn modified_request_header_names(&self) -> Option<Vec<String>>` | `None` | The lower-case names of every request header the plugin may change, when that set is fixed at construction. `None` means any header. Consulted only when `modifies_request_headers()` is `true`. |
 | `fn modifies_request_query(&self) -> bool` | `false` | Set to `true` if your plugin may rewrite the forwarded query in any pre-proxy phase. |
@@ -570,6 +571,8 @@ Only plugins that read the body (GraphQL validation, body validation, AI request
 ## Protocol Constants
 
 Use these constants in `supported_protocols()` to declare which proxy protocols your plugin supports:
+
+The default is `HTTP_ONLY_PROTOCOLS`. A plugin that enforces policy in `authenticate`, `authorize`, or `before_proxy` must either declare every HTTP-family flavor it handles or return `true` from `gates_request_admission()` (authentication plugins do by default). Otherwise a native gRPC or WebSocket request on the same route skips it without any refusal. [docs/plugin_execution_order.md](docs/plugin_execution_order.md) describes the refusal the gateway applies.
 
 | Constant | Protocols | Use Case |
 |----------|-----------|----------|

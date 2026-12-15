@@ -3920,6 +3920,13 @@ impl Plugin for ResponseCaching {
                 // replay: the entry was stored after transform_response_body
                 // and after_proxy header rules on the miss path.
                 ctx.finalized_response_replay = true;
+                // A HEAD entry stored without `Content-Length` (the origin
+                // omitted it, or `response_transformer` body rules withdrew a
+                // stale one) has no known length: replay it without the field
+                // rather than as the empty body's `0` (#7652).
+                ctx.head_replay_length_unknown = ctx.method.eq_ignore_ascii_case("HEAD")
+                    && entry.body.is_empty()
+                    && header_value(&headers, "content-length").is_none();
 
                 return PluginResult::RejectBinary {
                     status_code: entry.status_code,
