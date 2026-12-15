@@ -1007,3 +1007,58 @@ fn buffered_bridges_settle_a_gateway_close_without_a_client_abort() {
     assert!(writer.contains("abort:ProvenClientAbort,"));
     assert!(writer.contains("status_code:terminal.http_status,"));
 }
+
+// ── Gateway-authored gRPC backend failures (#7824) ─────────────────────────
+
+/// The HTTP/3 to gRPC bridge records the status it sends for a gateway-authored
+/// backend failure, and names the `grpc_backend_error` phase, on both the
+/// buffered and the streaming arm. The transaction log and
+/// `prometheus_metrics` read the status from `ctx.metadata`; without the stamp
+/// a refused or timed-out backend was logged as UNKNOWN and counted with no
+/// `grpc_status` label.
+#[test]
+fn h3_grpc_bridge_backend_failures_record_the_sent_status_and_phase() {
+    assert!(
+        CROSS_PROTOCOL
+            .contains("const GRPC_BACKEND_ERROR_REJECTION_PHASE: &str = \"grpc_backend_error\";")
+    );
+    let cross = compact(CROSS_PROTOCOL);
+    assert_eq!(
+        cross
+            .matches(
+                "\"rejection_phase\".to_string(),GRPC_BACKEND_ERROR_REJECTION_PHASE.to_string(),"
+            )
+            .count(),
+        2,
+        "the buffered and the streaming arm both name the phase"
+    );
+
+    // The request-aware writer stamps the status for native gRPC, not only
+    // inside the gRPC-Web translation branch.
+    let writer = region(
+        &cross,
+        "asyncfnwrite_grpc_error_for_request_with_recv_halt<S>(",
+        "translated_error_response(",
+    );
+    assert!(
+        writer.contains(
+            "crate::proxy::insert_grpc_error_metadata(&mutctx.metadata,grpc_status,grpc_message);"
+        ),
+        "the writer records the status it sends before choosing the representation"
+    );
+
+    // The streaming arm stamps every selected terminal except the
+    // authorization-expiry one, which its own writer records.
+    assert!(
+        !cross.contains("ifupload_terminal_selected{crate::proxy::insert_grpc_error_metadata(")
+    );
+    let streaming = region(
+        &cross,
+        "ifupload_terminal_selected||!matches!(&err,grpc_proxy::GrpcProxyError::AuthorizationExpired{..})",
+        "letgrpc_error_write=",
+    );
+    assert!(streaming.starts_with("{crate::proxy::insert_grpc_error_metadata(&mutctx.metadata,grpc_status_code,grpc_message,);}"));
+    assert!(streaming.contains(
+        "if!upload_terminal_selected&&!matches!(&err,grpc_proxy::GrpcProxyError::AuthorizationExpired{..})"
+    ));
+}

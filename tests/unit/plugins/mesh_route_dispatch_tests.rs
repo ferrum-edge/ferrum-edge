@@ -2863,7 +2863,7 @@ fn mesh_route_rendered_action_errors_keep_fields_bounds_and_fixed_suggestions() 
             json!({"fault": {"abort": {"percentage": 8675309, "status_code": 503}}}),
             vec![
                 "`mesh_route_dispatch.rules[0].fault.abort.percentage`",
-                "[0.0, 100.0]",
+                "(0.0, 100.0]",
                 "<redacted scalar>",
             ],
         ),
@@ -2879,6 +2879,42 @@ fn mesh_route_rendered_action_errors_keep_fields_bounds_and_fixed_suggestions() 
         rule["match"] = json!({"methods": ["GET"]});
         rule["destination"] = json!({"upstream_id": "MESH_DIAG_UPSTREAM"});
         assert_rendered_route_diagnostic(json!({"rules": [rule]}), &expected);
+    }
+}
+
+/// Issue #7789: the out-of-range message must state the documented half-open
+/// range `(0.0, 100.0]`, never `[0.0, 100.0]`, because `0.0` is refused too.
+#[test]
+fn mesh_route_fault_percentage_errors_state_the_documented_half_open_range() {
+    for action in ["delay", "abort"] {
+        for percentage in [100.1, -1.0, 0.0] {
+            let fault = if action == "delay" {
+                json!({"delay": {"duration_ms": 1, "percentage": percentage}})
+            } else {
+                json!({"abort": {"status_code": 503, "percentage": percentage}})
+            };
+            let error = MeshRouteDispatch::new(&json!({"rules": [{
+                "match": {"methods": ["GET"]},
+                "destination": {"upstream_id": "api"},
+                "fault": fault
+            }]}))
+            .expect_err("an out-of-range fault percentage is refused");
+            assert!(
+                error.contains(&format!(
+                    "`mesh_route_dispatch.rules[0].fault.{action}.percentage`"
+                )),
+                "{error}"
+            );
+            assert!(
+                !error.contains("[0.0, 100.0]"),
+                "the message must not advertise 0.0 as valid: {error}"
+            );
+            if percentage == 0.0 {
+                assert!(error.contains("must be > 0.0"), "{error}");
+            } else {
+                assert!(error.contains("must be in (0.0, 100.0]"), "{error}");
+            }
+        }
     }
 }
 
@@ -4003,4 +4039,90 @@ fn redirect_uri_query_admits_only_printable_ascii() {
     }
     MeshRouteDispatch::new(&redirect_rule(json!({"uri": "/new?x=%00&name=caf%C3%A9"})))
         .expect("percent-encoded query text is kept verbatim");
+}
+
+/// Issue #7735: a scheme-default port embedded in the redirect `authority`
+/// (configured or inherited from the request) is omitted from `Location`
+/// exactly like the equivalent `port` field, while a non-default port is kept
+/// and the original query is preserved.
+#[tokio::test]
+async fn redirect_omits_a_scheme_default_port_embedded_in_the_authority() {
+    async fn location(redirect: serde_json::Value, host: &str) -> String {
+        let plugin = MeshRouteDispatch::new(&json!({"rules": [{"redirect": redirect}]}))
+            .expect("redirect is admitted");
+        let mut ctx =
+            RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/a".to_string());
+        ctx.set_raw_query_string("filter=blue".to_string());
+        let mut headers = HashMap::from([("host".to_string(), host.to_string())]);
+        match plugin.before_proxy(&mut ctx, &mut headers).await {
+            PluginResult::Reject { headers, .. } => headers
+                .get("location")
+                .cloned()
+                .expect("redirect carries a Location"),
+            other => panic!("expected redirect Reject, got {other:?}"),
+        }
+    }
+
+    // Explicit authority: embedded default port and the port field agree.
+    for redirect in [
+        json!({"scheme": "https", "authority": "reviews.test:443", "uri": "/new"}),
+        json!({"scheme": "https", "authority": "reviews.test", "port": 443, "uri": "/new"}),
+    ] {
+        assert_eq!(
+            location(redirect.clone(), "store.test:80").await,
+            "https://reviews.test/new?filter=blue",
+            "{redirect}"
+        );
+    }
+    assert_eq!(
+        location(
+            json!({"scheme": "http", "authority": "reviews.test:80"}),
+            "store.test"
+        )
+        .await,
+        "http://reviews.test/a?filter=blue"
+    );
+    // Bracketed IPv6.
+    assert_eq!(
+        location(
+            json!({"scheme": "https", "authority": "[2001:db8::1]:443", "uri": "/new"}),
+            "store.test"
+        )
+        .await,
+        "https://[2001:db8::1]/new?filter=blue"
+    );
+    // A non-default port, or another scheme's default, is kept.
+    assert_eq!(
+        location(
+            json!({"scheme": "https", "authority": "reviews.test:8543", "uri": "/new"}),
+            "store.test"
+        )
+        .await,
+        "https://reviews.test:8543/new?filter=blue"
+    );
+    assert_eq!(
+        location(
+            json!({"scheme": "https", "authority": "reviews.test:80", "uri": "/new"}),
+            "store.test"
+        )
+        .await,
+        "https://reviews.test:80/new?filter=blue"
+    );
+    assert_eq!(
+        location(
+            json!({"scheme": "https", "authority": "[2001:db8::1]:8543"}),
+            "store.test"
+        )
+        .await,
+        "https://[2001:db8::1]:8543/a?filter=blue"
+    );
+    // Inherited request authority.
+    assert_eq!(
+        location(json!({"scheme": "https", "uri": "/new"}), "store.test:443").await,
+        "https://store.test/new?filter=blue"
+    );
+    assert_eq!(
+        location(json!({"scheme": "https", "uri": "/new"}), "store.test:80").await,
+        "https://store.test:80/new?filter=blue"
+    );
 }
