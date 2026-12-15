@@ -643,6 +643,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still succeeded. Helm CI now parses the rendered documents and requires one
   metrics Service per scraped Deployment.
 
+- **Bundled Grafana ratio panels report the true ratio at low traffic, and
+  the unhealthy-target panel no longer shows the target count (#7623,
+  #7626).** Eight `percentunit` panels across the `ferrum-gateway` and
+  `ferrum-mesh` dashboards divided by `clamp_min(total, 1)`, which replaced
+  any rate below one request per second with 1/s: two failures in six
+  requests a minute showed 3.33% instead of 33.33%. They now divide by
+  `(total > 0)`, which keeps every positive rate and shows no data for an idle
+  selection. The gateway overview's "Unhealthy upstream target ratio" used
+  `(total > 0) and (unhealthy / total)`, and `and` keeps its left operand, so a
+  healthy two-target upstream showed 200%; it now divides unhealthy by the
+  positive total.
+
 - **`request_size_limiting` and `request_mirror` log metadata is no longer
   redacted (#7654).** The value-free fields these plugins document for
   transaction logs (`request_size_limiting.reason` / `.instance` /
