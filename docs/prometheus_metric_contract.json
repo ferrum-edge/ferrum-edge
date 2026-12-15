@@ -3533,6 +3533,7 @@
     "type": "histogram",
     "help": "Mesh HTTP/gRPC request body size in bytes.",
     "labels": [
+      "reporter",
       "source_workload",
       "source_namespace",
       "source_principal",
@@ -3561,6 +3562,7 @@
     "type": "histogram",
     "help": "Mesh request duration in milliseconds.",
     "labels": [
+      "reporter",
       "source_workload",
       "source_namespace",
       "source_principal",
@@ -3589,6 +3591,7 @@
     "type": "counter",
     "help": "Mesh gRPC request messages.",
     "labels": [
+      "reporter",
       "source_workload",
       "source_namespace",
       "source_principal",
@@ -3616,6 +3619,7 @@
     "type": "counter",
     "help": "Mesh requests by Istio/GAMMA identity labels.",
     "labels": [
+      "reporter",
       "source_workload",
       "source_namespace",
       "source_principal",
@@ -3643,6 +3647,7 @@
     "type": "histogram",
     "help": "Mesh HTTP/gRPC response body size in bytes.",
     "labels": [
+      "reporter",
       "source_workload",
       "source_namespace",
       "source_principal",
@@ -3671,6 +3676,7 @@
     "type": "counter",
     "help": "Mesh gRPC response messages.",
     "labels": [
+      "reporter",
       "source_workload",
       "source_namespace",
       "source_principal",
@@ -3775,6 +3781,7 @@
     "type": "counter",
     "help": "Mesh TCP connections closed.",
     "labels": [
+      "reporter",
       "source_workload",
       "source_namespace",
       "source_principal",
@@ -3800,6 +3807,7 @@
     "type": "counter",
     "help": "Mesh TCP connections opened.",
     "labels": [
+      "reporter",
       "source_workload",
       "source_namespace",
       "source_principal",
@@ -3839,6 +3847,7 @@
     "type": "counter",
     "help": "Mesh TCP request bytes received client->backend on closed connections.",
     "labels": [
+      "reporter",
       "source_workload",
       "source_namespace",
       "source_principal",
@@ -3864,6 +3873,7 @@
     "type": "counter",
     "help": "Mesh TCP response bytes sent backend->client on closed connections.",
     "labels": [
+      "reporter",
       "source_workload",
       "source_namespace",
       "source_principal",
