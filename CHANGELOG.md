@@ -995,6 +995,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plugin's own schema audit; other `body_validator` fields keep the 10-level
   limit.
 
+- **The node-agent no longer takes a degraded node offline with
+  `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` (#7851, #7790).** The node-agent
+  runs `hostNetwork: true`, and this fallback installed the injector's
+  pod-netns TCP capture chains in the host network namespace: every
+  host-originated TCP connection (kubelet, container runtime, loopback, the
+  agent's own probes) was redirected to `:15001` and every inbound one to
+  `:15006`, where no host-netns listener exists. The value is now
+  **deprecated**: it still parses, logs a deprecation warning, removes any
+  Ferrum host capture rules an earlier release left behind, and then refuses
+  startup exactly like `fail`. Its CNI passthrough is gone with it. The
+  fallback warning no longer points at an injector "NodeSelector" that does
+  not exist; the docs give the supported workaround (keep capture-dependent
+  workloads off degraded nodes).
+
 - **`GET /api-specs` rejects malformed percent-encoding in its filters
   (#7657).** A recognized filter value (`proxy_id`, `spec_version`,
   `title_contains`, `has_tag`, `limit`, ...) with a `%` that is not followed by
