@@ -16,7 +16,7 @@ Job and gateway pins on the same build.
 | Database | `database` | yes | read/write | `database.*`, `admin.jwtSecret` (>=32) |
 | File | `file` | yes | read-only | `file.inlineConfig` or `file.existingConfigMap` |
 | Control plane | `cp` | no | read/write | `database.*`, `admin.jwtSecret`, `grpc.jwtSecret` (>=32) or `cp.trustBundlePath` |
-| Data plane | `dp` | yes | read-only | `dp.cpGrpcUrls`, `admin.jwtSecret`, `grpc.jwtSecret` (>=32, plus `grpc.jwtKeyId` against a trust-bundle CP); optional `dp.configMaxStaleSeconds` / `dp.configStaleAction` |
+| Data plane | `dp` | yes | read-only | `dp.cpGrpcUrls`, `grpc.jwtSecret` (>=32, plus `grpc.jwtKeyId` against a trust-bundle CP); optional `dp.configMaxStaleSeconds` / `dp.configStaleAction` |
 
 ### Multi-tenant control planes
 
@@ -29,6 +29,16 @@ credentials — and the chart fails render without it. Data planes then present
 a per-tenant secret selected by `grpc.jwtKeyId` (a stock DP cannot present an
 externally issued token; the binary refuses one in dp mode). See
 [docs/cp_namespace_tenancy.md](../../docs/cp_namespace_tenancy.md).
+
+### Data-plane admin credentials
+
+A `dp` release does not need `admin.jwtSecret`, and must **never** be given the
+control plane's: the admin secret mints fleet-global `admin` tokens every CP
+sharing it accepts, so one compromised data plane would gain read/write admin
+over every namespace. Without it the DP's read-only admin API generates a
+random key at startup. To query a DP, supply a viewer secret that no CP uses as
+`FERRUM_ADMIN_JWT_VIEWER_SECRET` (for example via `extraEnv` from a DP-only
+Secret).
 
 Tenancy enforcement spans both planes: set **`cp.requireNamespaceClaim: true`**
 and **`admin.requireNamespaceClaim: true`** together so CP↔DP gRPC JWTs and
@@ -179,7 +189,7 @@ and operator-controlled `up` / `config` workflows.
 - **Graceful shutdown** wires `terminationGracePeriodSeconds` to the WHOLE
   termination sequence (enforced at render): `preStop + preDrain + shutdown
   budget`, where the shutdown budget sums in-flight drain, transport pool tail
-  (6s), background join (5s), audit flush `clamp(drain, 5, 60)` (database/cp),
+  (6s), background join (5s), audit flush `clamp(drain, 5, 60)` (every mode),
   observability delivery (2s default), and 5s finalizer slack. With default
   `shutdownDrainSeconds: 30` that budget is `30 + 6 + 5 + 30 + 2 + 5 = 78s`,
   and the default 30s `preStop` window brings the minimum grace to `108s`; the
@@ -236,7 +246,8 @@ terminationGracePeriodSeconds >= shutdownPreStopSeconds
 
 The post-SIGTERM budget is more than `shutdownDrainSeconds`: after the in-flight
 drain the binary still releases transport pools, joins background tasks, flushes
-the admin audit spool (`database`/`cp`), drains observability delivery, and
+admin audit delivery (to the database in `database`/`cp`, from local retention
+in `file`/`dp`), drains observability delivery, and
 finalizes plugin generations — roughly **78s** at the defaults. See
 [docs/graceful_shutdown.md](../../docs/graceful_shutdown.md). The chart default
 of `110` covers the full sequence plus the 30s `preStop` window.
@@ -306,11 +317,12 @@ serde default and deserialization uses `deny_unknown_fields`. The default
 ### Control plane + data plane pair
 
 ```bash
-# Shared gRPC JWT secret + CP database + admin secret
+# CP database + CP-only admin secret + shared gRPC JWT secret
 kubectl -n ferrum create secret generic ferrum-cp-db \
   --from-literal=url='postgres://ferrum:<pw>@postgres.ferrum.svc:5432/ferrum'
+kubectl -n ferrum create secret generic ferrum-cp-admin-credentials \
+  --from-literal=admin-jwt-secret="$(openssl rand -hex 32)"
 kubectl -n ferrum create secret generic ferrum-grpc-credentials \
-  --from-literal=admin-jwt-secret="$(openssl rand -hex 32)" \
   --from-literal=cp-dp-grpc-jwt-secret="$(openssl rand -hex 32)"
 
 helm install ferrum-cp ./charts/ferrum-gateway -n ferrum \
@@ -322,8 +334,19 @@ helm install ferrum-dp ./charts/ferrum-gateway -n ferrum \
 The CP example release renders the gRPC Service
 `ferrum-cp-ferrum-gateway-grpc:50051`; the paired DP example targets that exact
 DNS name. In general the name is `<chart-fullname>-grpc`, truncated as one DNS
-label. The quickstart pair explicitly opts into plaintext ClusterIP gRPC for
-development. Production control planes should remove that opt-in, serve gRPC
+label. The DP example's `dp.cpGrpcUrls`
+(`http://ferrum-cp-ferrum-gateway-grpc.ferrum.svc:50051`) embeds both the CP
+release name and its namespace: if you install the CP under another release
+name or in another namespace, set `dp.cpGrpcUrls` to
+`http://<cp-fullname>-grpc.<cp-namespace>.svc:50051`, or the DP never receives
+config and stays NotReady. The CP fullname is `<cp-release>-<chart name>`,
+where the chart name is `ferrum-gateway` or the CP's `nameOverride`; it is
+just `<cp-release>` when the release name already contains that chart name, and
+the CP's `fullnameOverride` replaces it outright. Long names are truncated to 63
+characters with the `-grpc` suffix kept. The CP release's install NOTES print
+the Service host and port, not the scheme: use `http://` for plaintext CP gRPC
+and `https://` when it serves TLS. The quickstart pair explicitly opts into
+plaintext ClusterIP gRPC for development. Production control planes should remove that opt-in, serve gRPC
 over TLS (`tls.cpGrpc` or a complete CP cert/key SOURCE pair), and have DPs pin
 CP trust (`tls.dpGrpc`).
 
@@ -388,6 +411,19 @@ Secret or a complete admin cert/key SOURCE pair is configured. If no proxy port
 would be published (all proxy ports `0`, no frontend TLS, no `service: true`
 stream port), the proxy Service is skipped entirely rather than rendering an
 API-server-rejected empty `ports:` block.
+The pod's container ports follow the same rules: `proxy-https` (and
+`proxy-h3-udp`) only when the HTTPS proxy listener runs, `admin-https` only with
+admin TLS, and no `proxy-http`/`proxy-https` or `streamPorts` in `cp` mode, which
+runs no proxy (the NetworkPolicy does not open `streamPorts` there either).
+When the pod may hand the binary a `ferrum.conf`, `proxy-https`, `proxy-h3-udp`
+and `admin-https` stay declared whenever their port is nonzero, because that
+file can supply TLS the chart cannot read. The chart counts `FERRUM_CONF_PATH`
+in `env` or `extraEnv` (or one of its `_VAULT`/`_AWS`/`_AZURE`/`_GCP`/`_FILE`
+resolver suffixes), a `secretFileMounts` entry for it, and an
+`extraVolumeMounts` (or `secretFileMounts`) mount covering a path the binary
+discovers by itself: `/app/ferrum.conf`, `/app/config/ferrum.conf` or
+`/etc/ferrum/ferrum.conf`. A `ferrum.conf` baked into a custom image is
+invisible to Helm; declare its ports through a TLS value or `FERRUM_CONF_PATH`.
 
 Enabling HTTP/3 through the supported env passthrough (`env.FERRUM_ENABLE_HTTP3:
 "true"`) starts a QUIC listener on the same `ports.proxyHttps` port over UDP. The
