@@ -820,6 +820,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   create/update with a message that names the problem; absolute paths and
   plain relative paths such as `spool` are unchanged.
 
+- **Bound the HTTP/3 backend stream-credit wait** (#7866). A request whose pooled HTTP/3 backend connection was at the backend's concurrent-stream limit waited with no timeout until another stream ended. That wait is now bounded by the route's `backend_read_timeout_ms` (and the request's authorization lifetime and client deadline) and ends with a 504.
+
 - **A SIGHUP to a `file` or `stock_xds` mesh data plane no longer logs that the
   signal is ignored (#7759).** The process-wide SIGHUP task logged
   `WARN ... This process is ignoring the signal` for every mesh data plane, even

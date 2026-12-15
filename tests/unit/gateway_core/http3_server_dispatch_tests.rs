@@ -6412,6 +6412,106 @@ fn h3_post_rewrite_rejections_log_the_original_request_path() {
     }
 }
 
+/// Issue #7866: the stream-credit bound covers only the wait for QUIC to
+/// grant a request stream. Once h3 holds the stream it is writing HEADERS,
+/// and dropping it then would finish the stream after a truncated frame (a
+/// connection error for every request on it), so the open runs to completion.
+#[test]
+fn h3_stream_credit_bound_never_cancels_an_opened_request_stream() {
+    let client = include_str!("../../../src/http3/client.rs");
+    let opener = compact_code(source_region(
+        client,
+        "async fn open_h3_backend_request_stream(",
+        "\n}\n",
+    ));
+    let first = opener.find("ifcredit_first{").expect("credit-first branch");
+    let first_wait = opener[first..]
+        .find("await_h3_stream_credit(open.as_mut(),credit_deadline,stream_open_timeout_ms).await")
+        .expect("the credit-first branch waits under the credit bound");
+    let first_finish = opener[first..]
+        .find("returnawait_h3_dispatch(auth,false,None,open).await;")
+        .expect("an opened stream finishes under the lifetime bound");
+    assert!(first_wait < first_finish);
+    let lifetime = opener
+        .find("await_h3_dispatch(auth,false,None,async{matchawait_h3_stream_credit(open.as_mut(),credit_deadline,stream_open_timeout_ms).await{Some(settled)=>settled,None=>open.await,}")
+        .expect("the lifetime-first branch waits under both bounds and finishes an opened stream");
+    assert!(first < lifetime);
+
+    let credit = compact_code(source_region(
+        client,
+        "async fn await_h3_stream_credit<F>(",
+        "\n}\n",
+    ));
+    let checked = credit
+        .find("iftokio::time::Instant::now()>=deadline{returnstd::task::Poll::Ready(None);}")
+        .expect("the deadline is checked before every poll");
+    let polled = credit
+        .find("std::future::Future::poll(open.as_mut(),cx)")
+        .expect("the open is polled");
+    assert!(
+        checked < polled,
+        "a late wake must not open a stream past the bound"
+    );
+    for settle in [
+        "Some(Err(error))if!late=>Some(Err(error)),",
+        "Some(Err(error))=>Some(ifh3_request_stream_opened(open.as_mut()){Err(error)}else{timed_out()}),",
+        "Noneifh3_request_stream_opened(open.as_mut())=>None,",
+        "None=>Some(timed_out()),",
+    ] {
+        assert!(credit.contains(settle), "missing settlement arm {settle}");
+    }
+    assert!(credit.contains("H3PoolError::read_timeout(H3StreamCreditTimeout{timeout_ms"));
+    assert!(opener.contains("H3_REQUEST_STREAM_OPENED.scope(AtomicBool::new(false),"));
+
+    let poll_open = compact_code(source_region(
+        client,
+        "impl h3::quic::OpenStreams<bytes::Bytes> for H3BackendOpenStreams {",
+        "\n}\n",
+    ));
+    assert!(
+        poll_open.contains("ifopened.is_ok(){")
+            && poll_open.contains(
+                "H3_REQUEST_STREAM_OPENED.try_with(|flag|flag.store(true,Ordering::Relaxed));"
+            ),
+        "the pooled opener must report each granted request stream"
+    );
+    assert_eq!(
+        client
+            .matches("builder.build(H3BackendQuicConnection::new(connection))")
+            .count(),
+        2,
+        "both pooled constructors build sessions on the reporting connection"
+    );
+}
+
+/// Issue #7866: a stream-credit timeout means the cached connection is healthy
+/// and only at the backend's concurrent-stream limit. The streaming-body entry
+/// points evict a cached connection on other failures; they must keep this
+/// one, or a `maxConnections`-capped destination loses its only shard while
+/// the streams holding it stay open.
+#[test]
+fn h3_streaming_body_entry_points_keep_a_connection_after_a_credit_timeout() {
+    let client = include_str!("../../../src/http3/client.rs");
+    for entry in [
+        "pub(crate) async fn request_streaming_body_under_authorization<TlsFut>(",
+        "pub(crate) async fn request_streaming_incoming_body_under_authorization<TlsFut>(",
+        "pub(crate) async fn request_with_target_streaming_body_under_authorization<TlsFut>(",
+        "pub(crate) async fn request_with_target_streaming_incoming_body_under_authorization<TlsFut>(",
+    ] {
+        let body = compact_code(source_region(client, entry, "\n    }\n"));
+        let kept = body
+            .find("e.lifetime_expired()||e.is_stream_credit_timeout()")
+            .unwrap_or_else(|| panic!("{entry} must return a credit timeout unevicted"));
+        let evicted = body
+            .find("self.pool.invalidate(&key);")
+            .unwrap_or_else(|| panic!("{entry} evicts other cached failures"));
+        assert!(
+            kept < evicted,
+            "{entry}: the credit-timeout return must precede the eviction"
+        );
+    }
+}
+
 /// Issue #7744: every H3 request-body `413` refused before dispatch (the
 /// declared `Content-Length` fast path and the uploads buffered for
 /// `authenticate`, `authorize` and `before_proxy`) commits through the shared

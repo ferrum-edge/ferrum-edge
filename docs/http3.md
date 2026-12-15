@@ -396,6 +396,35 @@ For faster recovery than "one failed attempt to detect H3 broke", the right tool
 
 Pool-key identity must stay aligned with the capability registry for this to work correctly. Capability keys and direct backend pool keys both carry host, port, `dns_override`, and the effective backend TLS identity (CA, client cert/key, SNI, SAN digest, verify flag, the `svidg=` segment, and optional `tlsrefused`/`noglobalid` markers), so two proxies with different resolver pinning or TLS material never share a classified / pooled QUIC connection; the exact layout is internal and may change. HBONE-capable targets add the HBONE port, dial host, and peer SPIFFE identity to the capability key so tunnel probes and downgrades do not bleed across targets that share the same application host/port. `Http3ConnectionPool::pool_key_for_target` takes `&Proxy` (not just host/port) for the same reason, and `create_connection_to_target` honors `proxy.dns_override` / `dns_cache_ttl_seconds`.
 
+### Backend stream-credit wait (issue #7866)
+
+The pool keeps `FERRUM_HTTP3_CONNECTIONS_PER_BACKEND` QUIC connections per
+backend (or the proxy's `pool_http3_connections_per_backend`) and picks one
+round-robin. Opening a request stream on a connection waits until the
+backend's `MAX_STREAMS` credit allows a new one, so when the picked connection
+is at the backend's concurrent-stream limit (for example, long-lived SSE or
+long-poll responses hold every stream) the request waits for one of them to
+end. That wait is bounded by the route's `backend_read_timeout_ms`, the same
+bound that applies to a pooled HTTP/1.1 checkout and to an HTTP/2 stream
+parked at the peer's limit, and by the request's authorization lifetime and
+client deadline. On expiry the request fails with the typed read timeout
+(`504`, `ReadWriteTimeout`). It is counted as on the wire, so it is never
+replayed on another connection, and it does not downgrade the target's HTTP/3
+capability. The connection stays pooled: it is healthy, only busy.
+`backend_read_timeout_ms: 0` leaves the wait unbounded.
+
+The bound covers only the wait for credit. Once QUIC grants the stream, the
+request's HEADERS frame is being written, and cancelling then would end the
+stream after a truncated frame, which the backend treats as a connection
+error for every request on it. So the write is allowed to finish. The
+response-head wait then starts its own `backend_read_timeout_ms` bound, so a
+request can wait up to twice the read timeout in total.
+
+The pool does not yet steer requests away from a connection that is out of
+stream credit. Size the per-backend connection count against the backend's
+`MAX_STREAMS` and the number of long-lived streams it serves. The full-duplex
+gRPC opener is bounded by its own dispatch deadline.
+
 ### Graceful close handling (`H3_NO_ERROR` / GOAWAY after the response)
 
 Two spec-legal signals can land on the response read path **after** the body is complete and look indistinguishable from an error to a naive consumer:
@@ -1914,7 +1943,7 @@ The frontend HTTP/2 listener applies the same conservative-by-default philosophy
 | `FERRUM_HTTP3_BACKEND_STREAM_RECEIVE_WINDOW` | `8,388,608` | **Backend** pool per-stream QUIC flow-control window (8 MiB). Independent of the frontend knob — see [Flow-control window tuning](#flow-control-window-tuning). Must be in `[1, 2^62-1]`. |
 | `FERRUM_HTTP3_BACKEND_RECEIVE_WINDOW` | `33,554,432` | **Backend** pool connection-level QUIC flow-control window (32 MiB), the aggregate governor for every multiplexed stream on one backend connection. Must be in `[1, 2^62-1]`. |
 | `FERRUM_HTTP3_BACKEND_SEND_WINDOW` | `8,388,608` | **Backend** pool connection-level send window (8 MiB). Must be greater than 0. |
-| `FERRUM_HTTP3_CONNECTIONS_PER_BACKEND` | `4` | H3 backend pool connections per target |
+| `FERRUM_HTTP3_CONNECTIONS_PER_BACKEND` | `4` | H3 backend pool connections per target. A request waiting for stream credit on a connection at the backend's concurrent-stream limit fails at `backend_read_timeout_ms` ([details](#backend-stream-credit-wait-issue-7866)) |
 | `FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS` | `120` | H3 backend connection idle eviction |
 | `FERRUM_HTTP3_COALESCE_MIN_BYTES` | `32,768` | Response coalesce flush target. Clamped to `[H3_COALESCE_MIN_FLOOR=1 KiB, H3_COALESCE_MAX_CAP=1 MiB]`. |
 | `FERRUM_HTTP3_COALESCE_MAX_BYTES` | `32,768` | Response coalesce buffer capacity. Same H3-specific bounds — see [docs/response_body_streaming.md](response_body_streaming.md#response-body-coalescing) for the cross-protocol coalescing architecture. |

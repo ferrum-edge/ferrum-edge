@@ -1056,7 +1056,7 @@ Admin listener TLS and mTLS variables are listed in [Admin API](#admin-api).
 | `FERRUM_HTTP3_BACKEND_STREAM_RECEIVE_WINDOW` | No | `8388608` | HTTP/3 **backend** pool per-stream receive window in bytes (default: 8 MiB). Governs the gateway's own QUIC connections to upstreams, independently of the hardened frontend windows, so raising backend throughput does not re-open the untrusted-client amplification surface. Must be in `[1, 2^62-1]`. |
 | `FERRUM_HTTP3_BACKEND_RECEIVE_WINDOW` | No | `33554432` | HTTP/3 **backend** pool connection-level receive window in bytes (default: 32 MiB). Aggregate governor across every multiplexed stream on one backend QUIC connection. Must be in `[1, 2^62-1]`. |
 | `FERRUM_HTTP3_BACKEND_SEND_WINDOW` | No | `8388608` | HTTP/3 **backend** pool per-connection send window in bytes (default: 8 MiB). Must be greater than 0. |
-| `FERRUM_HTTP3_CONNECTIONS_PER_BACKEND` | No | `4` | QUIC connections per H3 backend (pool sharding) |
+| `FERRUM_HTTP3_CONNECTIONS_PER_BACKEND` | No | `4` | QUIC connections per H3 backend (pool sharding). Requests are spread round-robin; a request whose connection is at the backend's concurrent-stream limit waits for stream credit up to the route's `backend_read_timeout_ms`, then fails with a 504. Size this against the backend's `MAX_STREAMS` and its long-lived (SSE, long-poll) streams |
 | `FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS` | No | `120` | H3 backend connection idle eviction in seconds |
 | `FERRUM_HTTP3_COALESCE_MIN_BYTES` | No | `32768` | Response coalesce flush target (native H3 + cross-protocol bridge) |
 | `FERRUM_HTTP3_COALESCE_MAX_BYTES` | No | `32768` | Response coalesce buffer capacity and `min_bytes` clamp. Clamped to `1024..=1048576` |
