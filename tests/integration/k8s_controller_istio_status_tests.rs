@@ -2790,7 +2790,7 @@ fn refused_target_refs_authorization_policy_names_its_waypoint_reach() {
         Some("target_refs")
     );
     assert!(
-        message.contains("1 resolvable targetRefs attachment(s) at their waypoints")
+        message.contains("1 targetRefs attachment(s) at their waypoints")
             && message.contains("sidecars are not affected"),
         "{message}"
     );

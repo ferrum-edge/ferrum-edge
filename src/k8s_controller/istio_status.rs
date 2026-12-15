@@ -882,8 +882,8 @@ fn refused_target_refs_marker_reach(
         RefusedTargetRefsReach::Attachments(attachments) => Some((
             "target_refs",
             format!(
-                "its {} resolvable targetRefs attachment(s) at their waypoints (sidecars are \
-                 not affected, as for a valid targetRefs policy)",
+                "its {} targetRefs attachment(s) at their waypoints (sidecars are not \
+                 affected, as for a valid targetRefs policy)",
                 attachments.len()
             ),
         )),

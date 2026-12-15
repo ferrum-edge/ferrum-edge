@@ -618,14 +618,16 @@ enum TargetRefResolution {
 /// applies (issue #7863).
 ///
 /// A valid `targetRefs` policy applies at the waypoints of its targets only,
-/// never on a sidecar. Its marker keeps that reach: it is scoped to the arms
-/// that still resolve against the snapshot, so a refused DENY keeps denying
+/// never on a sidecar. Its marker keeps that reach: it is scoped to the same
+/// arms a valid policy would carry (missing arms retained beside a resolved
+/// one), so a refused DENY keeps denying
 /// (and a refused ALLOW keeps its allow-nothing floor) wherever the policy
 /// would have applied, and nowhere else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefusedTargetRefsReach {
     /// The marker is published with `PolicyScope::TargetRefs` over these
-    /// resolvable attachments.
+    /// attachments: every arm that resolves, plus the missing arms a valid
+    /// policy would retain beside them.
     Attachments(Vec<PolicyTargetAttachment>),
     /// No arm can apply anywhere (every target is missing, or names a waypoint
     /// class no Ferrum waypoint carries): the policy applies to nothing, as in
@@ -651,17 +653,30 @@ pub(crate) fn refused_target_refs_reach(
     let kind = "AuthorizationPolicy";
     let entries = authorization_policy_target_ref_entries(object, kind).ok()?;
     let mut attachments = Vec::with_capacity(entries.len());
+    let mut placed = 0usize;
     for (path, entry) in entries {
         match resolve_one_authorization_policy_target_ref(acc, object, kind, &path, entry).ok()? {
             TargetRefResolution::Resolved(attachment)
             | TargetRefResolution::Refused {
                 attachment: Some(attachment),
                 ..
-            } => attachments.push(attachment),
-            TargetRefResolution::Missing { .. } | TargetRefResolution::Refused { .. } => {}
+            } => {
+                placed += 1;
+                attachments.push(attachment);
+            }
+            // Retained beside a placed arm, exactly as the valid policy keeps
+            // it: it matches nothing in this snapshot, but a target the
+            // merged native/file mesh layer supplies still gets the marker.
+            TargetRefResolution::Missing { attachment, .. } => attachments.push(attachment),
+            TargetRefResolution::Refused {
+                attachment: None, ..
+            } => {}
         }
     }
-    Some(if attachments.is_empty() {
+    // With no placed arm the attachment list could not pass mesh admission
+    // (`validate_mesh_policy_target_refs_scope` refuses a list with no
+    // resolved arm), and nothing in this snapshot can match it.
+    Some(if placed == 0 {
         RefusedTargetRefsReach::Nothing
     } else {
         RefusedTargetRefsReach::Attachments(attachments)

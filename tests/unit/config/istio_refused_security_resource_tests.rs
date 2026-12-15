@@ -863,9 +863,11 @@ fn target_refs_policy_with_one_missing_target_stays_accepted() {
     );
 }
 
-/// A policy refused for its rules while its target exists keeps failing
-/// closed, but only where it applies: the marker is scoped to the resolvable
-/// target, so the target's waypoint denies and sidecars are untouched.
+/// A policy refused for its rules while a target exists keeps failing closed,
+/// but only where it applies: the marker carries the same attachments the
+/// valid policy would (the missing arm retained beside the resolved one, so a
+/// target the native/file mesh layer supplies is still covered), and sidecars
+/// are untouched.
 #[test]
 fn refused_target_refs_policy_marker_is_scoped_to_its_resolvable_targets() {
     let policy = authorization_policy(
@@ -885,7 +887,7 @@ fn refused_target_refs_policy_marker_is_scoped_to_its_resolvable_targets() {
     assert_eq!(
         marker.scope,
         PolicyScope::TargetRefs {
-            attachments: vec![service_attachment("srva")]
+            attachments: vec![service_attachment("srva"), service_attachment("retired")]
         },
         "the marker keeps the policy's waypoint-only reach"
     );
