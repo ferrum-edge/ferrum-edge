@@ -122,6 +122,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     configuration from a control plane to data planes that run an earlier
     release.
 
+- **Ambient UDP host-netns `stable` phase: the node preflight now finds enrolled pods' processes.** The unprivileged `ambient-udp-preflight` init container runs in a private cgroup namespace, where procfs reports other tasks' cgroups as `0::/../../../…pod<uid>.slice/…`. The matcher never accepted that form, so every target stayed unresolvable, the preflight exited after its 300 s ceiling, and the Ambient proxy never started. Leading `..` components are now dropped before the component-aligned match; a `..` after an ordinary component is still refused. (#7854)
+
 - **Transformer docs and the body `rename` diagnostic no longer recommend
   `remove` + `add` to move an array element (#7734).** Body `add` never
   inserts into an array: it skips an occupied index and cannot append past the
