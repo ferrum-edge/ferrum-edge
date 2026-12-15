@@ -608,6 +608,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spuriously. One context per module path is now shared for the life of the
   process.
 
+- **EgressGateway mTLS listeners require a client certificate under
+  PERMISSIVE.** EgressGateway resolves PeerAuthentication PERMISSIVE with a
+  trust anchor to required client authentication, but the SPIFFE client
+  verifier was built from the raw PERMISSIVE mode and so admitted clients that
+  presented no certificate on the `:15090` listener and the stream egress
+  listeners. The verifier is now built from the topology-effective (STRICT)
+  mode, and the mesh TLS builder refuses a required-client-auth listener whose
+  verifier does not mandate a client certificate.
+  Upgrade note: a client that connected to an EgressGateway without a
+  certificate under PERMISSIVE is now refused at the TLS handshake, as
+  `docs/mesh.md` already described.
+
 - **A control plane that has lost its database no longer keeps its data
   planes fresh indefinitely (#7639).** A CP whose database is unreachable keeps
   its ConfigSync streams up and serves cached configuration, so revocations
