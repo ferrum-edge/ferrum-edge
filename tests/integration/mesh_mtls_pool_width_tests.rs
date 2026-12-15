@@ -29,6 +29,7 @@ use ferrum_edge::dns::{DnsCache, DnsConfig};
 use ferrum_edge::identity::spiffe::{SpiffeId, TrustDomain, spiffe_id_to_san};
 use ferrum_edge::identity::{SharedSvidBundle, SvidBundle, TrustBundle, TrustBundleSet};
 use ferrum_edge::proxy::grpc_proxy::GrpcBody;
+use ferrum_edge::proxy::hbone_pool::HbonePoolError;
 use ferrum_edge::proxy::mesh_mtls_pool::{
     MESH_MTLS_GROWTH_PENDING_PER_CONNECTION, MeshMtlsConnectionPool, MeshMtlsRequestBody,
     MeshMtlsSender,
@@ -75,6 +76,15 @@ fn synthetic_root(td: &TrustDomain) -> (Vec<u8>, String, String) {
 }
 
 fn issue_svid(spiffe_id: &SpiffeId, root_pem: &str, root_key_pem: &str) -> (Vec<u8>, Vec<u8>) {
+    issue_svid_valid_for(spiffe_id, root_pem, root_key_pem, time::Duration::hours(1))
+}
+
+fn issue_svid_valid_for(
+    spiffe_id: &SpiffeId,
+    root_pem: &str,
+    root_key_pem: &str,
+    lifetime: time::Duration,
+) -> (Vec<u8>, Vec<u8>) {
     let issuer_key = KeyPair::from_pem(root_key_pem).expect("issuer key");
     let issuer = Issuer::from_ca_cert_pem(root_pem, issuer_key).expect("issuer");
     let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
@@ -94,8 +104,8 @@ fn issue_svid(spiffe_id: &SpiffeId, root_pem: &str, root_key_pem: &str) -> (Vec<
         ExtendedKeyUsagePurpose::ClientAuth,
     ];
     let now = time::OffsetDateTime::now_utc();
-    params.not_before = now;
-    params.not_after = now + time::Duration::hours(1);
+    params.not_before = now - time::Duration::minutes(1);
+    params.not_after = now + lifetime;
 
     let cert = params.signed_by(&leaf_key, &issuer).expect("leaf cert");
     (cert.der().to_vec(), leaf_key.serialize_der())
@@ -345,13 +355,22 @@ async fn fixture_with_pool_config(
     pool_config: PoolConfig,
     max_connections: Option<u32>,
 ) -> Fixture {
+    fixture_with_peer_lifetime(pool_config, max_connections, time::Duration::hours(1)).await
+}
+
+async fn fixture_with_peer_lifetime(
+    pool_config: PoolConfig,
+    max_connections: Option<u32>,
+    peer_lifetime: time::Duration,
+) -> Fixture {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let td = TrustDomain::new("cluster.local").unwrap();
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
     let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").unwrap();
     let peer_id = SpiffeId::from_parts(&td, "ns/default/sa/orders").unwrap();
     let (gateway_leaf, gateway_key) = issue_svid(&gateway_id, &root_pem, &root_key_pem);
-    let (peer_leaf, peer_key) = issue_svid(&peer_id, &root_pem, &root_key_pem);
+    let (peer_leaf, peer_key) =
+        issue_svid_valid_for(&peer_id, &root_pem, &root_key_pem, peer_lifetime);
     let gateway_slot = svid_slot(bundle_for(
         gateway_id,
         gateway_leaf,
@@ -820,4 +839,52 @@ async fn a_peer_that_stops_reading_trips_the_h2_pipe_write_timeout() {
         "the reset must be attributed to the HTTP/2 pipe write bound"
     );
     fixture.peer.release_all();
+}
+
+/// A pooled connection is never handed to a new request once the peer's SVID
+/// has passed its `notAfter`, matching the raw-TCP tunnel lane and the HBONE
+/// pool. Before the fix the warm connection kept serving: the checkout below
+/// returned it although a fresh dial to the same peer is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_peer_certificate_never_reuses_its_pooled_http_connection() {
+    let fixture =
+        fixture_with_peer_lifetime(PoolConfig::default(), None, time::Duration::seconds(3)).await;
+    let (_sender, future) = dispatch(&fixture).await;
+    expect_ok(future).await;
+    assert_eq!(fixture.peer.accepted(), 1);
+    assert_eq!(fixture.pool.pool_size(), 1);
+
+    // Past the peer leaf's `notAfter` the pooled connection is skipped and
+    // evicted; the next checkout dials, and the expired certificate fails
+    // verification.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(15),
+        fixture.pool.get_sender(
+            &fixture.proxy,
+            "127.0.0.1",
+            APP_PORT,
+            APP_PORT,
+            fixture.peer.addr.port(),
+            Some(&fixture.peer_id),
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("timely checkout");
+    let err = match outcome {
+        Ok(_) => panic!("an expired peer must not get a pooled connection"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, HbonePoolError::TlsHandshake { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        fixture.peer.accepted(),
+        2,
+        "the expired connection was not reused; a fresh dial was attempted"
+    );
+    assert_eq!(fixture.pool.pool_size(), 0, "the expired entry was evicted");
 }
