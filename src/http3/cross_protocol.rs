@@ -648,7 +648,9 @@ struct PlainBackendTimeoutTerminalCtx<'a> {
     backend_admission_elapsed: Duration,
     bytes_sent: u64,
     current_url: &'a str,
-    /// The request's plugins, for the decorated client-stall `408`.
+    /// The request's plugins: the reject-path `after_proxy` decorators run over
+    /// the backend-timeout `504` (#7743) and the client-stall `408`, as over
+    /// every other gateway-built dispatch failure.
     plugins: &'a [Arc<dyn Plugin>],
     /// The response-header bound fired while the upload reader was waiting
     /// on the client and the backend had taken every chunk relayed so far:
@@ -725,15 +727,24 @@ where
     } else {
         r#"{"error":"Backend timeout"}"#
     };
-    let mut outcome = match write_plain_gateway_error(
+    // The decorated gateway terminal writer (#7743): the reject-path
+    // `after_proxy` decorators (CORS, correlation ID, security headers) run over
+    // this `504` as HTTP/1.1 and HTTP/2 run them, and the authoritative
+    // `X-Gateway-Error` token (`backend_timeout`; never `request_timeout`, since
+    // a backend held this request) is written after them. No committed
+    // observers: this terminal never ran them. Boxed so the hook runner does
+    // not widen `dispatch_plain`'s frame.
+    let mut outcome = match Box::pin(write_plain_gateway_error_terminal(
         stream,
+        args.plugins,
         request_ctx,
         StatusCode::GATEWAY_TIMEOUT,
-        body,
-        Some(("x-gateway-error", "backend_timeout")),
+        Bytes::from_static(body.as_bytes()),
+        false,
+        false,
         args.backend_start,
         args.bytes_sent,
-    )
+    ))
     .await
     {
         Ok(outcome) => outcome,
@@ -13591,13 +13602,15 @@ where
 /// unavailable, a backend timeout), the route's own deadline, an oversized
 /// response, or a request-side upload terminal (`413` oversized declared
 /// `Content-Length`, `413` mid-body streaming upload overflow, `408` upload
-/// read timeout). For a gRPC-Web client it is a final reject that the
-/// reject-path `after_proxy` decorators run over in the bounded
-/// charged-terminal mode, as over proxy core's native gRPC-Web terminals: a
-/// browser client needs the CORS headers to read its gRPC status, no replacer
-/// may rewrite the terminal, and a hook still pending after its one poll
-/// detaches alone under the credential's lifetime. Every other client keeps the
-/// undecorated terminal.
+/// read timeout), or a backend timeout before the response head. It is a final
+/// reject that the reject-path `after_proxy` decorators run over in the bounded
+/// charged-terminal mode, for every client flavor this bridge serves (plain
+/// HTTP and gRPC-Web), as HTTP/1.1 and HTTP/2 decorate the same gateway-built
+/// failure (#7743): a browser client needs the CORS headers to read the status
+/// (a gRPC-Web client its gRPC status), the correlation ID and security headers
+/// belong on the gateway's own errors too, no replacer may rewrite the
+/// terminal, and a hook still pending after its one poll detaches alone under
+/// the credential's lifetime.
 ///
 /// An elapsed credential makes the hooks select the authorization terminal in
 /// place of the gateway's own. That terminal is written as every other
@@ -13638,7 +13651,7 @@ where
 {
     let mut status_code = status.as_u16();
     let mut headers = HashMap::new();
-    if !plugins.is_empty() && crate::plugins::grpc_web::client_uses_grpc_web(ctx) {
+    if !plugins.is_empty() {
         // Boxed: the hook runner is large, and `dispatch_plain` awaits this
         // helper from cold arms whose inline temporaries are frame slots.
         Box::pin(
@@ -13805,8 +13818,8 @@ where
 /// Write a classified HTTP-family backend dispatch failure to the H3 client.
 /// Preserves the status/body/`X-Gateway-Error` mapping H1/H2 already emit
 /// instead of collapsing every classified failure to generic 502 Bad Gateway.
-/// A gRPC-Web client's terminal is decorated through
-/// [`write_plain_gateway_error_terminal`] (#5747).
+/// The terminal is decorated through [`write_plain_gateway_error_terminal`]
+/// (#5747, #7743).
 async fn write_classified_backend_dispatch_error<S>(
     stream: &mut RequestStream<S, Bytes>,
     plugins: &[Arc<dyn Plugin>],
@@ -18454,13 +18467,15 @@ mod tests {
         }
 
         /// A plain client's pool-failure terminal is the fixed `502` with the
-        /// `connection_failure` token; only a gRPC-Web terminal runs the hooks.
+        /// `connection_failure` token. Like the gRPC-Web terminal, it runs the
+        /// reject-path `after_proxy` hooks first (#7743), and they never see
+        /// the gateway token.
         #[tokio::test]
         async fn plain_pool_client_failure_writes_the_connection_failure_502() {
             let state = minimal_proxy_state();
             let mut proxy = minimal_proxy();
             proxy.id = "h3-pool-client-fault-plain".to_string();
-            let (plugins, ran, _) = probe();
+            let (plugins, ran, saw_token) = probe();
             let mut ctx = RequestContext::new(
                 "127.0.0.1".to_string(),
                 "POST".to_string(),
@@ -18480,7 +18495,14 @@ mod tests {
 
             assert!(outcome.connection_error);
             assert_eq!(outcome.response_status, 502);
-            assert!(!ran.load(Ordering::Acquire));
+            assert!(
+                ran.load(Ordering::Acquire),
+                "a plain terminal runs the after_proxy hooks"
+            );
+            assert!(
+                !saw_token.load(Ordering::Acquire),
+                "the hooks must run before the gateway token is written"
+            );
             assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
             assert_eq!(gateway_tokens(&response), ["connection_failure"]);
             assert_eq!(

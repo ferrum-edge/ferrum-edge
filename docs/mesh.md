@@ -3620,7 +3620,7 @@ Shared fields for both lanes:
 - **hosts** (HTTP only) — the union of the local workload's own service FQDN variants (`{name}`, `{name}.{ns}`, `{name}.{ns}.svc`, `{name}.{ns}.svc.{cluster_domain}`). Istio only configures ingress "if and only if the workload is associated with a service"; when no local service resolves (e.g. EndpointSlice lag), the listener is dropped fail-closed (no host-less catch-all route).
 - **backend** — the entry's `defaultEndpoint`, resolved to a loopback `host:port` (see supported forms below).
 - **listen path** (HTTP only) — `/` (the route is selected by host, then disambiguated by port).
-- **port disambiguation** — on Ferrum's shared `:15006` inbound listener, the captured original destination (the port the client dialed) **and** (HTTP) a peer sidecar's request authority are matched against the **declared listener port** (not the `defaultEndpoint` port, which is the separate forward target). HTTP reuses `select_mesh_inbound_port_route`; stream reuses the `mesh_tcp_inbound` orig-dst table. A request that addresses no declared listener port fails closed rather than being routed to an arbitrary backend.
+- **port disambiguation** — `port.number` is the **workload (container) port**, as in Istio. On Ferrum's shared `:15006` inbound listener, the captured original destination (the container port a plaintext caller's Service dial is DNATed to) is matched against the **declared listener port**. A peer sidecar dials the pod directly and names the Service port in its request authority, so for HTTP the authority matches the declared listener port **or** a port of the local Service whose `targetPort` resolves to it (for Service `80 → 8080` and `port.number: 8080`, both `Host: svc:80` and `Host: svc:8080` select the listener). Neither is the `defaultEndpoint` port, which is the separate forward target. HTTP reuses `select_mesh_inbound_port_route`; stream reuses the `mesh_tcp_inbound` orig-dst table. A request that addresses no declared listener port fails closed rather than being routed to an arbitrary backend.
 - **authorization port** — `mesh_authz` authorizes an ingress listener on its **declared listener port** (e.g. `8443`), not the `defaultEndpoint` backend port (e.g. `8080`). An `AuthorizationPolicy` `to.operation.ports` / `when: destination.port` rule scoped to the listener port therefore matches; authorizing on the backend port would let an ALLOW miss and — worse — a port-scoped **DENY fail open**. (Service-port default inbound routes keep authorizing on the container/backend port, matching Istio inbound authz.)
 
 ### Two inbound arrival shapes (both remap to `defaultEndpoint`)
@@ -4477,6 +4477,17 @@ spiffe://{TRUST_DOMAIN}/ns/{NAMESPACE}/sa/{SERVICE_ACCOUNT}
 
 `FERRUM_INJECTOR_TRUST_DOMAIN` (default `cluster.local`) sets the trust domain.
 
+### Workload Identity And Key Id
+
+The derived SPIFFE ID is the identity the sidecar must hold, not a credential. Mesh mode refuses to start without an identity source ("mesh mode has no workload identity"), so configure one on the injector:
+
+- **SPIRE Agent socket (recommended).** Set `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH` to the node directory that holds the SPIRE Agent Workload API socket, or `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER` (for example `csi.spiffe.io`) where Pod Security forbids `hostPath`. The injector adds a pod volume named `ferrum-spire-agent-socket` (`hostPath` with `type: Directory`, or a read-only `csi` volume), mounts it read-only in the sidecar at `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_MOUNT_PATH` (default `/run/spire/sockets`), and sets `FERRUM_MESH_CA_BACKEND=spire_agent` and `FERRUM_MESH_SPIRE_AGENT_SOCKET=<mount path>/<FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_FILE_NAME>` (default file `agent.sock`). The sidecar then fetches the X.509-SVID for its injected `FERRUM_MESH_WORKLOAD_SPIFFE_ID` and pins it to that ID. Register SPIRE entries for each workload's `spiffe://{TRUST_DOMAIN}/ns/{NAMESPACE}/sa/{SERVICE_ACCOUNT}`. A pod that already defines a volume with the reserved name is refused.
+- **No source configured.** The injector adds no identity wiring, and the sidecar exits at startup unless something else supplies an identity.
+
+A control plane that verifies bearers with a trust bundle (the multi-namespace setup in [CP namespace tenancy](cp_namespace_tenancy.md)) refuses a token without a `kid`. Set `FERRUM_INJECTOR_JWT_KEY_ID` for one fleet-wide key id, or `FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY` to read the key id from the same Secret as the signing secret (`FERRUM_INJECTOR_JWT_SECRET_REF_NAME`). That Secret resolves in each pod's own namespace, so every tenant namespace can hold its own signing secret and matching key id. The two settings are mutually exclusive.
+
+In the `ferrum-mesh` chart, set these through `injector.env`.
+
 ### Sidecar Container
 
 The injected Ferrum proxy is a **Kubernetes native sidecar**: an `initContainers` entry named `ferrum-edge` with `restartPolicy: Always`. Native sidecars start before later init containers and application containers, do not block Job completion, and keep running while the workload drains. The iptables capture init (`ferrum-edge-init`, run-once) is inserted immediately after Ferrum so capture rules are installed only once the proxy's startup probe has succeeded.
@@ -4492,6 +4503,8 @@ The container runs `ferrum-edge run` with environment variables:
 - `FERRUM_MESH_WORKLOAD_SPIFFE_ID=spiffe://...`
 - CP connection variables forwarded from `FERRUM_DP_CP_GRPC_URLS`, TLS paths, etc.
 - `FERRUM_CP_DP_GRPC_JWT_SECRET` via `valueFrom.secretKeyRef` (never plaintext)
+- `FERRUM_MESH_CA_BACKEND=spire_agent` and `FERRUM_MESH_SPIRE_AGENT_SOCKET`, plus a read-only socket volume mount, when a SPIRE Agent socket source is configured (see [Workload Identity And Key Id](#workload-identity-and-key-id))
+- `FERRUM_CP_DP_GRPC_JWT_KEY_ID`, plain or via `valueFrom.secretKeyRef`, when a key id is configured
 
 The container runs as `FERRUM_MESH_PROXY_UID` (default 1337) with `allowPrivilegeEscalation: false`.
 

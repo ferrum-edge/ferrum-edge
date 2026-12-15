@@ -2863,7 +2863,7 @@ fn mesh_route_rendered_action_errors_keep_fields_bounds_and_fixed_suggestions() 
             json!({"fault": {"abort": {"percentage": 8675309, "status_code": 503}}}),
             vec![
                 "`mesh_route_dispatch.rules[0].fault.abort.percentage`",
-                "[0.0, 100.0]",
+                "(0.0, 100.0]",
                 "<redacted scalar>",
             ],
         ),
@@ -2879,6 +2879,42 @@ fn mesh_route_rendered_action_errors_keep_fields_bounds_and_fixed_suggestions() 
         rule["match"] = json!({"methods": ["GET"]});
         rule["destination"] = json!({"upstream_id": "MESH_DIAG_UPSTREAM"});
         assert_rendered_route_diagnostic(json!({"rules": [rule]}), &expected);
+    }
+}
+
+/// Issue #7789: the out-of-range message must state the documented half-open
+/// range `(0.0, 100.0]`, never `[0.0, 100.0]`, because `0.0` is refused too.
+#[test]
+fn mesh_route_fault_percentage_errors_state_the_documented_half_open_range() {
+    for action in ["delay", "abort"] {
+        for percentage in [100.1, -1.0, 0.0] {
+            let fault = if action == "delay" {
+                json!({"delay": {"duration_ms": 1, "percentage": percentage}})
+            } else {
+                json!({"abort": {"status_code": 503, "percentage": percentage}})
+            };
+            let error = MeshRouteDispatch::new(&json!({"rules": [{
+                "match": {"methods": ["GET"]},
+                "destination": {"upstream_id": "api"},
+                "fault": fault
+            }]}))
+            .expect_err("an out-of-range fault percentage is refused");
+            assert!(
+                error.contains(&format!(
+                    "`mesh_route_dispatch.rules[0].fault.{action}.percentage`"
+                )),
+                "{error}"
+            );
+            assert!(
+                !error.contains("[0.0, 100.0]"),
+                "the message must not advertise 0.0 as valid: {error}"
+            );
+            if percentage == 0.0 {
+                assert!(error.contains("must be > 0.0"), "{error}");
+            } else {
+                assert!(error.contains("must be in (0.0, 100.0]"), "{error}");
+            }
+        }
     }
 }
 

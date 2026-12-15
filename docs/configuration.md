@@ -743,6 +743,12 @@ For NodeWaypoint discovery, `FERRUM_K8S_CONTROLLER_NAMESPACE` identifies the nam
 | `FERRUM_INJECTOR_TRUST_DOMAIN` | No | `cluster.local` | Trust domain used to derive injected sidecar `FERRUM_MESH_WORKLOAD_SPIFFE_ID` from pod namespace and service account |
 | `FERRUM_INJECTOR_JWT_SECRET_REF_NAME` | No | — | Kubernetes Secret name used as the injected sidecar `FERRUM_CP_DP_GRPC_JWT_SECRET` source |
 | `FERRUM_INJECTOR_JWT_SECRET_REF_KEY` | No | — | Key inside `FERRUM_INJECTOR_JWT_SECRET_REF_NAME` used as the injected sidecar `FERRUM_CP_DP_GRPC_JWT_SECRET` source |
+| `FERRUM_INJECTOR_JWT_KEY_ID` | No | — | JWS key id injected as the sidecar's plain `FERRUM_CP_DP_GRPC_JWT_KEY_ID`. A trust-bundle (multi-namespace) control plane refuses a bearer without a `kid`. Mutually exclusive with `FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY`; at most 128 bytes, no control characters |
+| `FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY` | No | — | Key inside the Secret named by `FERRUM_INJECTOR_JWT_SECRET_REF_NAME` that holds the sidecar's `FERRUM_CP_DP_GRPC_JWT_KEY_ID`, injected via `valueFrom.secretKeyRef`. The Secret resolves in the pod's own namespace, so each tenant namespace can carry its own key id beside its own signing secret. Requires the secret ref; must differ from `FERRUM_INJECTOR_JWT_SECRET_REF_KEY` |
+| `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH` | No | — | Node directory holding the SPIRE Agent Workload API socket. When set, the injector adds a `hostPath` (`type: Directory`) volume `ferrum-spire-agent-socket`, mounts it read-only in the sidecar, and sets `FERRUM_MESH_CA_BACKEND=spire_agent` plus `FERRUM_MESH_SPIRE_AGENT_SOCKET`, so the sidecar fetches the SVID for its injected `FERRUM_MESH_WORKLOAD_SPIFFE_ID`. Without this or `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER` injected sidecars have no identity source and refuse to start. Absolute path, no `..`. Mutually exclusive with the CSI driver |
+| `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER` | No | — | CSI driver that provides the SPIRE Agent socket directory (for example `csi.spiffe.io`), for namespaces whose Pod Security level forbids `hostPath`. Same sidecar wiring as `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH`, with a read-only `csi` volume |
+| `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_MOUNT_PATH` | No | `/run/spire/sockets` | Directory the SPIRE Agent socket volume is mounted at inside the sidecar. Requires a socket volume source |
+| `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_FILE_NAME` | No | `agent.sock` | Socket file name inside `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_MOUNT_PATH`; the sidecar's `FERRUM_MESH_SPIRE_AGENT_SOCKET` is `<mount path>/<file name>`. Requires a socket volume source |
 | `FERRUM_MESH_EXCLUDE_OUTBOUND_PORTS` | No | — | Comma-separated destination ports that the injector excludes from outbound iptables capture, for TCP and, when UDP capture is enabled, UDP. Merged additively with the pod's `traffic.sidecar.istio.io/excludeOutboundPorts` / `ferrum.io/excludeOutboundPorts` annotations. This is the injector's setting; `FERRUM_MESH_CAPTURE_EXCLUDE_PORTS` is not read by the injector |
 | `FERRUM_INJECTOR_SIDECAR_CPU_REQUEST` | No | `25m` | CPU request injected for the Ferrum sidecar container |
 | `FERRUM_INJECTOR_SIDECAR_MEMORY_REQUEST` | No | `64Mi` | Memory request injected for the Ferrum sidecar container |
@@ -758,7 +764,7 @@ For NodeWaypoint discovery, `FERRUM_K8S_CONTROLLER_NAMESPACE` identifies the nam
 | `FERRUM_MESH_IP6TABLES_ENABLED` | No | `auto` | IPv6 iptables fan-out (`auto`, `true`, or `false`). See the full description under [Mesh Runtime](#mesh-runtime). |
 | `FERRUM_MESH_CAPTURE_IPV6_ENABLED` | No | derived | Whether IPv6 capture rules exist in this pod's network namespace. See the full description under [Mesh Runtime](#mesh-runtime). |
 
-The injector copies non-secret mesh sidecar control-plane env vars from its own environment into injected containers when set: `FERRUM_DP_CP_GRPC_URLS`, `FERRUM_CP_DP_GRPC_JWT_ISSUER`, DP gRPC TLS vars, and `FERRUM_MESH_CONFIG_PROTOCOL`. It does not copy plaintext `FERRUM_CP_DP_GRPC_JWT_SECRET`; set `FERRUM_INJECTOR_JWT_SECRET_REF_NAME` and `FERRUM_INJECTOR_JWT_SECRET_REF_KEY` to inject that variable via `valueFrom.secretKeyRef`.
+The injector copies non-secret mesh sidecar control-plane env vars from its own environment into injected containers when set: `FERRUM_DP_CP_GRPC_URLS`, `FERRUM_CP_DP_GRPC_JWT_ISSUER`, DP gRPC TLS vars, and `FERRUM_MESH_CONFIG_PROTOCOL`. It does not copy plaintext `FERRUM_CP_DP_GRPC_JWT_SECRET`; set `FERRUM_INJECTOR_JWT_SECRET_REF_NAME` and `FERRUM_INJECTOR_JWT_SECRET_REF_KEY` to inject that variable via `valueFrom.secretKeyRef`. It does not copy `FERRUM_CP_DP_GRPC_JWT_KEY_ID` either; set `FERRUM_INJECTOR_JWT_KEY_ID` or `FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY`. Injected sidecars need an identity source to start: set `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH` or `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER` so the injector wires the SPIRE Agent socket and `FERRUM_MESH_CA_BACKEND=spire_agent`.
 
 Outbound capture can be narrowed per pod with `traffic.sidecar.istio.io/includeOutboundPorts` or `ferrum.io/includeOutboundPorts`, using comma-separated TCP destination ports or `*` for all outbound ports. When explicit ports are present without an explicit include-CIDR annotation, the init container suppresses the implicit `0.0.0.0/0` catch-all and renders per-port outbound REDIRECT rules. When explicit include CIDRs are also set, capture is additive: all ports inside those CIDRs are captured, plus the listed ports to any destination. The `*` wildcard captures all outbound ports to any destination, even when explicit include CIDRs are also configured. IPv6 port rules are rendered through `ip6tables` whenever an IPv6 include or exclude CIDR activates the IPv6 address family. The eBPF per-cgroup port list supports 16 distinct ports after alias merging and deduplication; overflow selects capture-all with a warning, subject to earlier capture exclusions. The iptables path retains every explicit port without this cap.
 
@@ -1518,6 +1524,27 @@ proxies it has three roles:
   `408 Request Timeout` or gRPC `DEADLINE_EXCEEDED`, even if the client is
   still making progress; increase the value for legitimate slow buffered
   uploads.
+
+On native gRPC, a client RPC deadline (the `grpc-timeout` the client sends, or
+the budget a `grpc_deadline` policy sets) is not capped by
+`backend_read_timeout_ms` in two places:
+
+- When the request upload is streamed (no retry and no request body
+  buffering), the deadline alone bounds the upload and the header wait
+  together, so a client that budgeted time for a large upload is not cut at
+  `backend_read_timeout_ms`. A buffered request's header wait takes the
+  earlier of the two.
+- Whenever the response body is streamed, the deadline replaces the
+  per-frame idle bound: no idle bound applies, whether the request was
+  streamed or buffered. Only a buffered response collects its body under the
+  earlier of the two.
+
+As a result, a client that sends a very long `grpc-timeout` (the wire format
+allows up to `99999999H`) keeps a stalled backend stream open until that
+deadline. To keep an operator ceiling on gRPC, configure the `grpc_deadline`
+plugin with `max_deadline_ms` (and `default_deadline_ms` for clients that send
+no deadline); authenticated streams are also bounded by
+`FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`.
 
 `backend_write_timeout_ms` defaults to `30000` (30 seconds) and is the
 per-direction *idle* bound on writing the request body to the backend. HTTP-family

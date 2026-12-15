@@ -163,7 +163,10 @@ streamPorts: []
 #   - admin.allowedCidrs (an IP allowlist)
 #   - admin TLS (tls.admin Secret or complete cert/key SOURCE pair) with
 #     ports.adminHttp=0 (drop plaintext)
-#   - admin.allowInsecureHttp=true (local/dev; always pair with networkPolicy.enabled=true)
+#   - admin.allowInsecureHttp=true (local/dev) together with networkPolicy.enabled=true,
+#     or with admin.externalNetworkPolicy=true when a NetworkPolicy you manage
+#     outside this chart restricts admin ingress. allowInsecureHttp alone fails
+#     render.
 # The chart mirrors this and fails render early instead of shipping a pod that
 # crash-loops. Every comma-separated allowlist entry is strictly validated; a
 # typo or empty segment fails render. Any list that covers a whole address family
@@ -191,6 +194,13 @@ admin:
   bindAddress: ""
   allowedCidrs: ""
   allowInsecureHttp: false
+  # Acknowledge that a NetworkPolicy managed outside this chart (for example a
+  # Cilium/Calico policy or a platform default-deny) restricts ingress to the
+  # admin ports. Only consulted when admin.allowInsecureHttp=true is the sole
+  # protection for a non-loopback plaintext admin bind in database/cp mode; it
+  # lets that combination render without networkPolicy.enabled=true. The chart
+  # cannot verify the external policy exists.
+  externalNetworkPolicy: false
   # Require a JWT `ns` claim on namespace-scoped admin routes
   # (FERRUM_ADMIN_REQUIRE_NAMESPACE_CLAIM). Set together with
   # cp.requireNamespaceClaim for tenancy on a single-namespace CP.

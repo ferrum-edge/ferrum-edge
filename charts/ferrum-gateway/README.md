@@ -96,7 +96,11 @@ and operator-controlled `up` / `config` workflows.
   set one of `admin.allowedCidrs`, admin TLS (`tls.admin` or a complete
   `FERRUM_ADMIN_TLS_{CERT,KEY}_SOURCE` pair, with `ports.adminHttp=0`), or
   `admin.allowInsecureHttp=true` with `networkPolicy.enabled=true`; TLS on
-  9443 does not protect a still-live plaintext listener on 9000. Any allowlist that covers a whole address family
+  9443 does not protect a still-live plaintext listener on 9000.
+  `admin.allowInsecureHttp=true` alone fails render: pair it with
+  `networkPolicy.enabled=true`, or set `admin.externalNetworkPolicy=true` to
+  acknowledge a NetworkPolicy you manage outside the chart (the chart cannot
+  check that it exists). Any allowlist that covers a whole address family
   is rejected as ineffective protection, including `/0`, mapped IPv6 `/96`
   spellings that canonicalize to IPv4 `/0`, and full-coverage CIDR unions.
   Every entry is strictly validated so a typo fails at render instead of

@@ -41,6 +41,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   therefore reported a different `ai_model` and a different `model_pricing`
   cost depending only on buffering. The buffered parser now selects the first
   publishable model too.
+- **A multi-CP data plane no longer fails closed while a healthy fallback CP
+  is still untried (#7829).** The DP always tries the primary CP first, and
+  its first failed connect marked CP authority `lost`. With the applied
+  snapshot already older than `FERRUM_DP_CONFIG_MAX_STALE_SECONDS`, every
+  failover, primary retry and fallback stream rotation while the primary was
+  down answered `503` (and failed readiness) for about a second until the
+  fallback's snapshot applied. An attempt that ends without config (a failed
+  connect, or a stream that closes or fails before any config) now counts as
+  authority loss only once the CP URL the DP tries next has also failed since
+  an attempt last delivered config (an admission refusal fails no URL), and
+  the wait for a Subscribe response is bounded by the 150 s stream-silence
+  budget. A single-CP DP is unchanged.
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example
@@ -83,6 +96,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     key. Remove those keys before rolling back, and before pushing such a
     configuration from a control plane to data planes that run an earlier
     release.
+
+- **Docs: a Gateway listener class flip closes the old listener's connections
+  (#7804).** `docs/gateway_api_conformance.md` said every request on a
+  connection the old listener accepted is answered `421 Misdirected Request`.
+  Retiring the listener also shuts those connections down gracefully: an idle
+  HTTP/1 keep-alive connection is closed with no response, HTTP/2 and HTTP/3
+  get `GOAWAY` (HTTP/3 only with a non-zero shutdown drain budget), and an
+  in-flight request finishes under its admitted class (HTTP/3 only within that
+  budget). Only a request racing that close gets the `421`. No request is
+  admitted under the old class after the retirement; only the documented
+  client outcome changed.
 
 - **The egress-scope diagnostics apply Sidecar identity narrowing (#7841).**
   With Sidecar enforcement and `FERRUM_MESH_SIDECAR_IDENTITY_NARROWING` on,
@@ -132,16 +156,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hard-coded `NOT_FOUND` (5) after the shared gateway-authored `404` mapping
   moved to `UNIMPLEMENTED`; they now use the same status.
 
-- **Docs: a Gateway listener class flip closes the old listener's connections
-  (#7804).** `docs/gateway_api_conformance.md` said every request on a
-  connection the old listener accepted is answered `421 Misdirected Request`.
-  Retiring the listener also shuts those connections down gracefully: an idle
-  HTTP/1 keep-alive connection is closed with no response, HTTP/2 and HTTP/3
-  get `GOAWAY` (HTTP/3 only with a non-zero shutdown drain budget), and an
-  in-flight request finishes under its admitted class (HTTP/3 only within that
-  budget). Only a request racing that close gets the `421`. No request is
-  admitted under the old class after the retirement; only the documented
-  client outcome changed.
+- **A data plane no longer refuses every FULL_SNAPSHOT because one proxy's
+  backend TLS file is unreadable or expired on that node (#7858).** The DP
+  applied such a proxy by DELTA with a warning but refused any snapshot that
+  carried it, so after the next routine stream rotation it froze on its last
+  config, a restarted DP never became ready, and once
+  `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` passed every route answered `503`.
+  The snapshot pre-filter now refuses only on field errors that are the same
+  on every node (inline PEM is still parsed); backend TLS file and provider
+  loads, certificate validity dates, PKCS#11 module resolution and this
+  node's `FERRUM_BACKEND_ALLOW_IPS` screening are warn-only, as on the DELTA
+  path and in database mode, so only the affected proxy is affected.
 
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
@@ -307,6 +332,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only that route (`Accepted=False`, reason `UnsupportedValue`); every other
   route keeps applying.
 
+- **Documented that a client `grpc-timeout` replaces `backend_read_timeout_ms`
+  on streamed native gRPC (#7810).** The client deadline alone bounds a
+  streamed upload's header wait, and a streamed response has no per-frame idle
+  bound under it, so a very long client deadline keeps a stalled backend
+  stream open.
+  `docs/configuration.md` and the `grpc_deadline` section of `docs/plugins.md`
+  now say so and name `max_deadline_ms` as the operator ceiling. Behaviour is
+  unchanged.
+
 - **Security: NodeWaypoint UDP/DTLS sessions are now authorized against the
   policies of their destination.** With
   `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, `mesh_authz` judges
@@ -352,6 +386,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   egress screen and gateway CRLs; the shared outbound client is unchanged. When the file is
   absent the previous trust store is used. Poll failures now log the transport
   cause chain without the request URL.
+- **Native HTTP/3 backend requests carry `:authority` (#7827).** Requests
+  the gateway sends to an HTTP/3 backend had `host` and no `:authority`
+  pseudo-header, which Envoy and aioquic / hypercorn origins reject: every
+  request to such a backend failed with `502`, and the target then flapped
+  between HTTP/3 and HTTP/2. The outbound `Host` value is now sent as
+  `:authority` (RFC 9114 §4.3.1) and not repeated as a `host` field.
+
 - **Every rate-limit plugin counts local-fallback decisions (#7663).**
   `ferrum_rate_limit_local_fallback_decisions_total` only counted
   `rate_limiting` decisions. `udp_rate_limiting`, `ws_rate_limiting`, the
@@ -443,6 +484,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [ServiceWaypoint bindings without a class](docs/upgrade_guide.md#servicewaypoint-bindings-without-a-class-refuse-enforcing-gatewayclass-policies)
   for how to find and fix affected waypoints before upgrading.
 
+- **Mesh: a Sidecar `ingress[]` listener now accepts mesh callers that name
+  the Service port (#7813).** `ingress[].port.number` is the workload
+  (container) port, as in Istio, and a plaintext caller reaching the pod
+  through the Service arrives with that port as its original destination. A
+  peer sidecar dials the pod directly and names the Service port in `Host`, so
+  with Service `80 -> 8080` and `port.number: 8080` every mesh caller sending
+  `Host: svc:80` got a 502. The listener now also accepts, as its authority
+  port, a local Service port whose `targetPort` resolves to it.
+
 - **`openapi_validator` reports an unmatched request once (#7655).** In
   `log_only` with `fail_on_unknown_operation`, a request matching no operation
   was logged on the request side and then again on the response side, which
@@ -510,6 +560,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Clients still send plain HTTP to the gateway inside the mesh mTLS hop: the
   gateway has no opaque SNI passthrough on `HTTPS` or `TLS` ports, so a
   workload that originates its own TLS is not relayed through it, as before.
+
+- **The gateway's own `502` / `504` to an HTTP/3 client carry the reject-path
+  decorators (#7743, #7857).** A backend dispatch failure answered by the
+  gateway (backend refused, backend read timeout, backend closed the
+  connection), and the native HTTP/3 path's `502` for a backend response whose
+  declared `Content-Length` exceeds the response ceiling, now runs the reject-path `after_proxy` decorators for plain HTTP
+  clients on the HTTP/3 frontend, as on HTTP/1.1 and HTTP/2: `cors`,
+  `correlation_id` and `security_headers` decorate it on the bridge to
+  HTTP/1.1 and HTTP/2 backends and on the native HTTP/3 backend path. Before,
+  only gRPC-Web clients (and native HTTP/3 routes with a `retry` block) got
+  them, so a browser on HTTP/3 saw a gateway error as an opaque CORS failure.
+  Status, body and `X-Gateway-Error` are unchanged.
 
 - **Security: client-sent underscore spellings of the forwarding headers no longer reach
   the backend.** The always-on strip of `X-Forwarded-For`,
@@ -596,6 +658,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   force reconnects, and a `close_notify` behind application data does), and
   reconnects when the peer has closed it.
 
+- **`mesh_route_dispatch` fault percentage errors state the documented
+  range (#7789).** An out-of-range `delay.percentage` / `abort.percentage`
+  was refused with "must be in [0.0, 100.0]", although `0.0` is refused too.
+  The message now reads `(0.0, 100.0]`, matching
+  `docs/plugins/mesh_route_dispatch.md`. The rejected value stays withheld in
+  rendered diagnostics, as for every other document value.
+
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
   The HTTP/3 cross-protocol plain bridge's three remaining direct request-side
   error terminals — `413` for an oversized declared `Content-Length` on a
@@ -658,6 +727,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     backend attempt span records it as `client_disconnect` instead of
     `read_write_timeout`.
 
+- **The published images now ship the default admin audit spool directory
+  (#7677).** `/var/lib/ferrum/audit-spool` (the `FERRUM_ADMIN_AUDIT_SPOOL_DIR`
+  default) did not exist in `Dockerfile` / `Dockerfile.release` images and the
+  non-root user could not create it, so `FERRUM_ADMIN_AUDIT_ENABLED=true` fell
+  back to memory-only delivery, and a named volume mounted at that path was
+  created root-owned. Both images now pre-create it owned by `65532:65532`
+  with mode `0700`, like `/data`. A volume an older image already created
+  there keeps its root ownership; see `docs/docker.md`.
+
 - **`body_validator` accepts JSON Schemas up to its documented 32-level depth
   (#7670).** The generic 10-level plugin-config depth check ran first, so any
   `json_schema` / `response_json_schema` deeper than 9 levels (a payload only
@@ -671,6 +749,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two hex digits (`%ZZ`, `%`, `a%2`) was decoded leniently and silently matched
   nothing; it now gets the documented `400`, like invalid UTF-8 already did.
   Malformed unknown parameter names are still ignored.
+
+- **Injected sidecars can hold a workload identity and present a JWT key id
+  (#7860).** The injector derived `FERRUM_MESH_WORKLOAD_SPIFFE_ID` but gave
+  the sidecar no identity source, so every injected sidecar exited with "mesh
+  mode has no workload identity", and it had no way to pass
+  `FERRUM_CP_DP_GRPC_JWT_KEY_ID`, which a trust-bundle (multi-namespace) control
+  plane requires. New injector settings
+  `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH` /
+  `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER` (with `_MOUNT_PATH` and
+  `_FILE_NAME`) mount the SPIRE Agent socket read-only into the sidecar and set
+  `FERRUM_MESH_CA_BACKEND=spire_agent`; `FERRUM_INJECTOR_JWT_KEY_ID` or
+  `FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY` injects the key id, as a value or from the
+  signing-secret Secret. All are opt-in; existing injector configurations
+  produce the same patch as before.
 
 - **Security: a hostless and a hostname Gateway API route on one path no
   longer stop every data plane from taking new configuration.** An HTTPRoute
@@ -689,6 +781,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operators should know that a hostless default route and a hostname route on
   the same path and port are not both served.
 
+- **Container images no longer preset the listener port variables (#7676).**
+  The published images (`Dockerfile.release`, and the `-ebpf` / `-ebpf-tools`
+  images) set `FERRUM_PROXY_HTTP_PORT`, `FERRUM_PROXY_HTTPS_PORT`,
+  `FERRUM_ADMIN_HTTP_PORT` and `FERRUM_ADMIN_HTTPS_PORT` in their environment.
+  As process environment they outranked `ferrum.conf`, conflicted with a
+  `FERRUM_<PORT>_FILE` (or `_VAULT` / `_AWS` / `_AZURE` / `_GCP`) source, and
+  made the node-agent admin opt-in without TLS fail on the inherited
+  `FERRUM_ADMIN_HTTPS_PORT`. The presets are removed; the binary defaults are
+  the same ports (`8000`, `8443`, `9000`, `9443`), so a container that sets its
+  ports with `-e`, chart values or not at all listens exactly as before.
+  **Upgrade note:** a port key in a mounted settings file was ignored up to
+  1.1.1 and now takes effect, so published ports, Service `targetPort`s and
+  probes must match it. The built-in `HEALTHCHECK` does not see a file passed
+  to `run -s`; select the settings file with `FERRUM_CONF_PATH` so the probe
+  uses the gateway's admin port. See `docs/upgrade_guide.md`.
+
 - **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
   `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
   named in the process-global `Alt-Svc: h3=":<port>"` header, for deployments
@@ -696,6 +804,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ferrum-gateway` chart now sets it to `service.httpsPort` whenever its Service
   publishes the QUIC port, so the default install advertises UDP 443 instead of
   the unreachable container port 8443; an `env`/`extraEnv` value overrides it.
+
+- **`ferrum-gateway` chart: `admin.allowInsecureHttp=true` needs a NetworkPolicy
+  (#7801).** In `database`/`cp` mode a non-loopback plaintext admin bind with
+  `admin.allowInsecureHttp=true` and no NetworkPolicy used to render, publishing
+  the writable admin API in plaintext to every pod in the cluster, although the
+  README, values and render error present the opt-in as paired with
+  `networkPolicy.enabled=true`. The chart now fails render with a dedicated
+  message unless `networkPolicy.enabled=true` is set or the new
+  `admin.externalNetworkPolicy=true` acknowledges a NetworkPolicy managed outside
+  the chart. **Upgrade note:** releases that relied on `allowInsecureHttp` alone
+  must add one of the two before upgrading.
 
 - **Security: one failed request can no longer take an HTTP/3-only backend offline
   until the next capability refresh.** A transport-class failure on the

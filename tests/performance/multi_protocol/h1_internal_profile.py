@@ -32,7 +32,8 @@ REVISION_LABEL = "org.opencontainers.image.revision"
 OBSERVER_LABEL = "ferrum.h1-profile"
 CONFIG_DESTINATION = "/etc/ferrum/config.yaml"
 CUTOFF_ENV = "FERRUM_RESPONSE_BUFFER_CUTOFF_BYTES"
-# Dockerfile.release defaults plus start_ferrum's explicit settings. Unknown
+# Dockerfile.release presets (FERRUM_MODE, FERRUM_LOG_LEVEL) plus start_ferrum's
+# explicit settings. Unknown
 # FERRUM_* settings (including secret-provider suffixes) fail closed without
 # retaining their names/values. Non-Ferrum environment values are hash-only.
 RUNTIME_ENV = {
