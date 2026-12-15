@@ -649,6 +649,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   regex routes now counts as a route-table change and is applied on reload
   (issue #7606). Reordering only prefix, exact, or host-only routes remains a
   no-op, since their precedence does not depend on configuration order.
+- **The admin HTTPS fail-closed error names the setting that requested HTTPS
+  (#7784).** With `FERRUM_ADMIN_HTTPS_PORT` unset, a TLS intent setting alone
+  (`FERRUM_ADMIN_TLS_NO_VERIFY=true`, `FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH`
+  or `FERRUM_ADMIN_TLS_OCSP_RESPONSE_SOURCE`) correctly fails startup without
+  server cert/key, but the error claimed "FERRUM_ADMIN_HTTPS_PORT is
+  explicitly configured". It now names the setting(s) by name, never value
+  (a path setting with a `_SOURCE` spelling is named with both),
+  and suggests removing them as well as setting both TLS paths or
+  `FERRUM_ADMIN_HTTPS_PORT=0`. An explicitly configured port keeps the
+  original message.
+
 - **`serverless_function` `pre_proxy` no longer injects gateway-owned request
   headers (#7650).** Headers a function returned were filtered only for
   hop-by-hop names, so `Host`, `X-Forwarded-Host` / `-For` / `-Proto`, the
