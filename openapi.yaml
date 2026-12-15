@@ -39816,7 +39816,7 @@ components:
         fail_on_uninspectable_body:
           type: boolean
           default: true
-          description: When true, missing, empty, malformed, encoded, oversized (above the 10 MiB inspection ceiling), governed LLM JSON with no extractable content, or a body yielding more than 1024 segments is handled through on_error (rejecting by default in enforce mode). In enforce mode with on_error=reject this also caps buffered governed request bodies at 10 MiB, refused at collection. Set false only as an explicit compatibility opt-out on a generic shared JSON proxy that intentionally forwards such bodies uninspected.
+          description: When true, missing, empty, malformed, non-UTF-8, encoded, oversized (above the 10 MiB inspection ceiling), governed LLM JSON with no extractable content, or a body yielding more than 1024 segments is handled through on_error (rejecting by default in enforce mode). A body under a missing or non-JSON Content-Type that may be a JSON document to some decoder (strict JSON, a BOM, UTF-16/UTF-32, NUL bytes or Unicode whitespace ahead of a JSON-shaped character, a leading comment, a root array or scalar) is held to the same rules, so one the strict parser refuses is uninspectable rather than forwarded. In enforce mode with on_error=reject this also caps buffered governed request bodies at 10 MiB, refused at collection. Set false only as an explicit compatibility opt-out on a generic shared JSON proxy that intentionally forwards such bodies uninspected.
         streaming_response:
           type: string
           enum: [skip, reject, buffer, inspect]
@@ -40854,7 +40854,7 @@ components:
         fail_on_uninspectable_body:
           type: boolean
           default: true
-          description: Reject in-scope POST requests whose body cannot be inspected because the buffered body is missing, empty, non-UTF-8, malformed JSON, ambiguous JSON (duplicate object member names, including escaped spellings, or a document over the duplicate-scan budgets), or still compressed after request transforms (no compression/decompress_request decoded it). Set false only for compatibility when the backend must handle such uninspectable bodies itself.
+          description: Reject in-scope POST requests whose body cannot be inspected because the buffered body is missing, empty, non-UTF-8, malformed JSON, ambiguous JSON (duplicate object member names, including escaped spellings, or a document over the duplicate-scan budgets), or still compressed after request transforms (no compression/decompress_request decoded it). In scope are declared-JSON bodies, bodies under a missing or non-JSON Content-Type that may be a JSON document to some decoder (strict JSON, a BOM, UTF-16/UTF-32, NUL bytes or Unicode whitespace ahead of a JSON-shaped character, a leading comment, a root array or scalar; the same sniff ai_prompt_shield and ai_semantic_firewall use), and native gRPC requests with a +json subtype (application/grpc+json), whose body must be a complete sequence of uncompressed gRPC frames (malformed_grpc_frames / compressed_grpc_message otherwise) and whose every message is evaluated as a JSON request; protobuf native gRPC is not inspected. Set false only for compatibility when the backend must handle such uninspectable bodies itself.
 
     AiRateLimiterConfig:
       type: object

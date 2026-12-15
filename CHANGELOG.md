@@ -33,6 +33,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **The AI body policies share one check for JSON sent without a JSON
+  `Content-Type`.** `ai_prompt_shield`, `ai_request_guard`,
+  `ai_semantic_firewall` and the MCP `tools/call` recognizer used by
+  `rate_limiting`, `ai_prompt_shield` (`mcp_arguments`) and
+  `ai_transcript_audit` each had their own idea of which bodies under a
+  missing or non-JSON label might be JSON. They now share one predicate
+  (`plugins::utils::json_sniff`), which also reads UTF-16 / UTF-32 text that
+  starts with Unicode whitespace. `ai_request_guard` and
+  `ai_semantic_firewall` hold such a body to the declared-JSON rules: one the
+  strict parser refuses (UTF-16 / UTF-32, NUL-padded, `NaN`, comments,
+  trailing commas) is now uninspectable (`malformed_json` / `non_utf8_body`)
+  instead of being forwarded unevaluated. `ai_request_guard` also inspects
+  native gRPC `application/grpc+json` requests: the body must be complete
+  uncompressed gRPC frames (`malformed_grpc_frames` /
+  `compressed_grpc_message` otherwise), and each message is evaluated like a
+  JSON request. Protobuf gRPC is still not inspected. See the upgrade guide.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**

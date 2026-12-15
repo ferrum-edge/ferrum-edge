@@ -38,6 +38,48 @@ deploying a build from `main`.
 These changes are on `main` and ship in the next 1.x release. Some refuse a
 configuration that 1.1.1 accepted; check each section before upgrading.
 
+### AI request policies judge JSON sent without a JSON `Content-Type`
+
+**Behavior change.** `ai_request_guard`, `ai_semantic_firewall`,
+`ai_prompt_shield` and the MCP tool-call detection used by `rate_limiting`,
+`ai_prompt_shield` and `ai_transcript_audit` now share one check for "this body
+may be a JSON document" when the request carries no JSON `Content-Type`. The
+check recognizes UTF-8 JSON with any leading JSON or Unicode whitespace, NUL
+bytes, a byte-order mark, comments, root arrays, strings and scalars, and
+UTF-16 / UTF-32 documents (with or without a byte-order mark, including ones
+led by Unicode whitespace).
+
+**Who is affected.** Routes with `ai_request_guard` or `ai_semantic_firewall`
+whose clients send JSON-shaped bodies under `text/plain`, a form label, or no
+`Content-Type`:
+
+- A body the check flags that does not parse as strict UTF-8 JSON is now
+  refused as uninspectable (`malformed_json`, or `non_utf8_body` for a wide or
+  otherwise non-UTF-8 body) instead of passing uninspected. 1.1.1's
+  `ai_semantic_firewall` let such a body through when the label was not JSON;
+  it now applies its `on_error` disposition (`reject`, the `enforce` default,
+  refuses; `warn` / `allow` record the reason and pass).
+- `ai_request_guard` now evaluates root arrays, strings and scalars it sniffs,
+  as it already did for a declared JSON body, so a sniffed `["o3"]` on a route
+  that requires `model` is refused.
+- Text bodies that start with `{`, `[`, `"`, `/` or `#` under a non-JSON label
+  are judged as JSON and refused when they do not parse.
+
+**Native gRPC with a `+json` subtype.** On a route with `ai_request_guard`, a
+request labelled `application/grpc+json` is no longer skipped. The guard
+buffers it (bidirectional streams included), requires the body to be a complete sequence of uncompressed gRPC
+frames, and applies the policy to each message. A body that is not a valid
+frame sequence is refused with `malformed_grpc_frames`, a compressed message
+with `compressed_grpc_message`; the proxy returns these to gRPC clients as
+`INVALID_ARGUMENT`. `clamp` and `default` rules cannot rewrite a framed message
+and refuse it instead. Protobuf gRPC (`application/grpc`,
+`application/grpc+proto`) stays out of scope.
+
+**What to do.** Send JSON with `Content-Type: application/json` and in UTF-8.
+To keep passing bodies the plugins cannot inspect, set
+`fail_on_uninspectable_body: false` on the plugin (the request is then not
+inspected).
+
 ### Backend path with a query, fragment or whitespace is refused (#7678)
 
 **Breaking.** A proxy `backend_path` or an upstream target `path` that

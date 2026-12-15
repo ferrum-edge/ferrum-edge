@@ -6787,3 +6787,64 @@ async fn deferred_compressed_body_with_duplicate_members_is_refused() {
         Some("ambiguous_json")
     );
 }
+
+/// UTF-16 JSON led by a Unicode whitespace character whose code unit has
+/// neither a NUL nor an ASCII whitespace byte (U+3000 in UTF-16LE is `00 30`,
+/// U+2028 is `28 20`) is still a possible JSON document under every sniffed
+/// label, so enforcing actions refuse it exactly as they refuse the same
+/// bytes under `application/json`.
+#[tokio::test]
+async fn wide_json_led_by_unicode_whitespace_is_judged_as_json() {
+    let plugin = AiPromptShield::new(&json!({"action": "reject", "patterns": ["email"]})).unwrap();
+    let document = r#"{"prompt":"alice@example.com"}"#;
+    for whitespace in [
+        '\u{00A0}', '\u{0085}', '\u{1680}', '\u{2001}', '\u{2004}', '\u{2008}', '\u{2028}',
+        '\u{2029}', '\u{205F}', '\u{3000}',
+    ] {
+        let text = format!("{whitespace}{document}");
+        for body in [
+            utf16le_bytes(&text),
+            text.encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect::<Vec<u8>>(),
+        ] {
+            for content_type in [
+                None,
+                Some("text/plain"),
+                Some("application/grpc-web+json"),
+                Some("application/json"),
+            ] {
+                let mut ctx = create_test_context();
+                ctx.method = "POST".to_string();
+                let headers = optional_content_type_headers(content_type);
+                assert_reject(
+                    plugin
+                        .on_final_request_body_with_context(&mut ctx, &headers, &body)
+                        .await,
+                    Some(400),
+                );
+                let reason = shield_metadata(&ctx, "ai_shield_rejected");
+                assert!(
+                    matches!(reason, Some("malformed_json" | "non_utf8_body")),
+                    "U+{:04X} {content_type:?}: {reason:?}",
+                    u32::from(whitespace)
+                );
+            }
+            // A declared UTF-16 charset is refused before any parse.
+            let mut ctx = create_test_context();
+            ctx.method = "POST".to_string();
+            let headers =
+                optional_content_type_headers(Some("application/grpc-web+json; charset=utf-16"));
+            assert_reject(
+                plugin
+                    .on_final_request_body_with_context(&mut ctx, &headers, &body)
+                    .await,
+                Some(400),
+            );
+            assert_eq!(
+                shield_metadata(&ctx, "ai_shield_rejected"),
+                Some("unsupported_charset")
+            );
+        }
+    }
+}

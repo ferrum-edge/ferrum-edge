@@ -11022,7 +11022,7 @@ async fn mislabeled_json_request_bodies_are_buffered_and_inspected() {
     assert!(!firewall.should_buffer_request_body(&grpc_ctx));
 
     // A genuinely non-JSON body under a non-JSON label is left alone.
-    for raw in ["hello there", "{not json at all"] {
+    for raw in ["hello there", "model=o3&prompt=hi", "2024 report"] {
         let mut ctx = make_post_ctx(&injection);
         ctx.metadata
             .insert("request_body".to_string(), raw.to_string());
@@ -11032,6 +11032,19 @@ async fn mislabeled_json_request_bodies_are_buffered_and_inspected() {
                 .contains_key("ai_semantic_firewall.uninspectable_body")
         );
     }
+    // A body that may be a JSON document but that the strict parser refuses is
+    // uninspectable under a non-JSON label too (recorded here, under
+    // `on_error: warn`).
+    let mut ctx = make_post_ctx(&injection);
+    ctx.metadata
+        .insert("request_body".to_string(), "{not json at all".to_string());
+    assert_continue(firewall.before_proxy(&mut ctx, &mut text_headers()).await);
+    assert_eq!(
+        ctx.metadata
+            .get("ai_semantic_firewall.uninspectable_body")
+            .map(String::as_str),
+        Some("malformed_json")
+    );
     // So is a binary (non-UTF-8) upload.
     let mut binary_ctx = make_post_ctx(&injection);
     binary_ctx.metadata.remove("request_body");
@@ -12644,4 +12657,126 @@ async fn ungoverned_duplicate_member_event_stream_is_left_alone() {
             .metadata
             .contains_key("ai_semantic_firewall.uninspectable_body")
     );
+}
+
+fn utf16le_bytes(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// Under a missing or non-JSON label the firewall sniffs with the shared
+/// predicate: a body that may be a JSON document to a lenient decoder (NUL
+/// bytes or Unicode whitespace ahead of it, a comment, UTF-16 / UTF-32 code
+/// units, a non-strict literal) is held to the declared-JSON rules, so a
+/// strict-parse refusal fails closed instead of passing uninspected.
+#[tokio::test]
+async fn lenient_and_wide_json_under_non_json_labels_fails_closed() {
+    let mut config = request_shape_config();
+    config["on_error"] = json!("reject");
+    let firewall = plugin(&config);
+    let injection = json!({"messages": [{"role": "user", "content": PROVIDER_SHAPE_INJECTION}]});
+    let document = serde_json::to_string(&injection).unwrap();
+
+    let mut utf8_bodies: Vec<String> = vec![
+        format!("\u{0}{document}"),
+        format!("\u{0}\u{a0}{document}"),
+        format!("\u{a0}{document}"),
+        format!("\u{3000}{document}"),
+        format!("/* note */{document}"),
+        r#"{"messages":[{"role":"user","content":"hi"}],"temperature":NaN}"#.to_string(),
+        r#"{"messages":[{"role":"user","content":"hi"}],}"#.to_string(),
+    ];
+    // UTF-16LE of ASCII JSON, also when led by U+3000 or U+2028, is valid
+    // UTF-8 (ASCII bytes and NULs).
+    for lead in ["", "\u{3000}", "\u{2028}"] {
+        utf8_bodies.push(String::from_utf8(utf16le_bytes(&format!("{lead}{document}"))).unwrap());
+    }
+    for content_type in [None, Some("text/plain"), Some("application/grpc-web+json")] {
+        let labelled = || {
+            content_type
+                .map(|value| HashMap::from([("content-type".to_string(), value.to_string())]))
+                .unwrap_or_default()
+        };
+        for body in &utf8_bodies {
+            let mut ctx = create_test_context();
+            ctx.method = "POST".to_string();
+            ctx.headers = labelled();
+            ctx.metadata
+                .insert("request_body".to_string(), body.clone());
+            assert_reject(
+                firewall.before_proxy(&mut ctx, &mut labelled()).await,
+                Some(400),
+            );
+            assert_eq!(
+                ctx.metadata
+                    .get("ai_semantic_firewall.uninspectable_body")
+                    .map(String::as_str),
+                Some("malformed_json"),
+                "{content_type:?} {body:?}"
+            );
+
+            let mut final_ctx = create_test_context();
+            final_ctx.method = "POST".to_string();
+            assert_reject(
+                firewall
+                    .on_final_request_body_with_context(
+                        &mut final_ctx,
+                        &labelled(),
+                        body.as_bytes(),
+                    )
+                    .await,
+                Some(400),
+            );
+        }
+
+        // Bytes that are not UTF-8 have no text view in `before_proxy`; the
+        // final hook judges them and refuses a possible JSON document.
+        let mut with_bom = vec![0xFF, 0xFE];
+        with_bom.extend(utf16le_bytes(&document));
+        for body in [
+            with_bom,
+            utf16le_bytes(&format!("\u{a0}{document}")),
+            utf16le_bytes(&format!("\u{85}{document}")),
+        ] {
+            assert!(std::str::from_utf8(&body).is_err());
+            let mut ctx = create_test_context();
+            ctx.method = "POST".to_string();
+            ctx.metadata.insert(
+                "request_body_size_bytes".to_string(),
+                body.len().to_string(),
+            );
+            assert_continue(firewall.before_proxy(&mut ctx, &mut labelled()).await);
+            assert_reject(
+                firewall
+                    .on_final_request_body_with_context(&mut ctx, &labelled(), &body)
+                    .await,
+                Some(400),
+            );
+            assert_eq!(
+                ctx.metadata
+                    .get("ai_semantic_firewall.uninspectable_body")
+                    .map(String::as_str),
+                Some("non_utf8_body")
+            );
+        }
+
+        // Text and binary uploads are still left alone on both hooks.
+        for body in [
+            &b"hello there"[..],
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\xff",
+            b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\xff",
+        ] {
+            let mut final_ctx = create_test_context();
+            final_ctx.method = "POST".to_string();
+            assert_continue(
+                firewall
+                    .on_final_request_body_with_context(&mut final_ctx, &labelled(), body)
+                    .await,
+            );
+            assert!(
+                !final_ctx
+                    .metadata
+                    .contains_key("ai_semantic_firewall.uninspectable_body")
+            );
+        }
+    }
 }
