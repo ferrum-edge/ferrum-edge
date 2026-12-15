@@ -1916,6 +1916,23 @@ mod ordinary_profile {
         }
     }
 
+    /// `backend`'s provider for a QUIC handshake that negotiates `suite`.
+    ///
+    /// QUIC protects Initial packets with `TLS13_AES_128_GCM_SHA256` whatever
+    /// suite the handshake then negotiates (RFC 9001 §5.2), and rustls (since
+    /// 0.23.47) and quinn both refuse a QUIC connection whose provider lacks a
+    /// QUIC-capable one. So `suite` comes first, and the same backend's
+    /// `TLS13_AES_128_GCM_SHA256` follows only to protect Initial packets;
+    /// both peers list `suite` first, so the handshake still negotiates it.
+    fn quic_suite(backend: AeadBackend, suite: CipherSuite) -> CryptoProvider {
+        let mut narrowed = single_suite(backend, suite);
+        if suite != CipherSuite::TLS13_AES_128_GCM_SHA256 {
+            let initial = single_suite(backend, CipherSuite::TLS13_AES_128_GCM_SHA256);
+            narrowed.cipher_suites.extend(initial.cipher_suites);
+        }
+        narrowed
+    }
+
     fn version_for(suite: CipherSuite) -> &'static rustls::SupportedProtocolVersion {
         if TLS13_SUITES.contains(&suite) {
             &rustls::version::TLS13
@@ -2173,6 +2190,7 @@ mod ordinary_profile {
     fn quic_one_rtt_keys(
         server: rustls::ServerConfig,
         client: rustls::ClientConfig,
+        expected_suite: CipherSuite,
     ) -> (Keys, Keys) {
         let name = ServerName::try_from(HOST).expect("server name");
         let mut client = rustls::quic::ClientConnection::new(
@@ -2223,6 +2241,16 @@ mod ordinary_profile {
             }
         }
         assert!(!client.is_handshaking() && !server.is_handshaking());
+        assert_eq!(
+            client.negotiated_cipher_suite().map(|suite| suite.suite()),
+            Some(expected_suite),
+            "client negotiated the suite under test"
+        );
+        assert_eq!(
+            server.negotiated_cipher_suite().map(|suite| suite.suite()),
+            Some(expected_suite),
+            "server negotiated the suite under test"
+        );
         (
             server_keys.expect("server 1-RTT keys"),
             client_keys.expect("client 1-RTT keys"),
@@ -2344,13 +2372,13 @@ mod ordinary_profile {
         for suite in TLS13_SUITES {
             for (server_backend, client_backend) in BACKEND_PAIRS {
                 let mut server_config =
-                    peer.server(single_suite(server_backend, suite), &rustls::version::TLS13);
+                    peer.server(quic_suite(server_backend, suite), &rustls::version::TLS13);
                 let mut client_config =
-                    peer.client(single_suite(client_backend, suite), &rustls::version::TLS13);
+                    peer.client(quic_suite(client_backend, suite), &rustls::version::TLS13);
                 server_config.alpn_protocols = vec![b"h3".to_vec()];
                 client_config.alpn_protocols = vec![b"h3".to_vec()];
 
-                let (server, client) = quic_one_rtt_keys(server_config, client_config);
+                let (server, client) = quic_one_rtt_keys(server_config, client_config, suite);
                 let label =
                     format!("{suite:?} server={server_backend:?} client={client_backend:?}");
 
