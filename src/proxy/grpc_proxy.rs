@@ -334,7 +334,9 @@ pub enum GrpcBody {
 /// response-header wait starts the operator read bound from it.
 pub(crate) struct GrpcUploadEndSignal {
     inner: Option<Arc<dyn GrpcUploadTerminationObserver>>,
-    ended: AtomicBool,
+    /// When the upload terminated: the post-upload bound counts from here,
+    /// not from when a waiter observed it.
+    ended_at: std::sync::OnceLock<tokio::time::Instant>,
     notify: tokio::sync::Notify,
 }
 
@@ -343,13 +345,13 @@ impl GrpcUploadEndSignal {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: None,
-            ended: AtomicBool::new(false),
+            ended_at: std::sync::OnceLock::new(),
             notify: tokio::sync::Notify::new(),
         })
     }
 
     fn fire(&self) {
-        self.ended.store(true, Ordering::Release);
+        let _ = self.ended_at.set(tokio::time::Instant::now());
         self.notify.notify_waiters();
     }
 
@@ -360,7 +362,7 @@ impl GrpcUploadEndSignal {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.ended.load(Ordering::Acquire) {
+            if self.ended_at.get().is_some() {
                 return;
             }
             notified.await;
@@ -411,7 +413,7 @@ impl GrpcBody {
         };
         let signal = Arc::new(GrpcUploadEndSignal {
             inner: observer.take(),
-            ended: AtomicBool::new(false),
+            ended_at: std::sync::OnceLock::new(),
             notify: tokio::sync::Notify::new(),
         });
         let chained: Arc<dyn GrpcUploadTerminationObserver> = signal.clone();
@@ -6481,25 +6483,36 @@ where
     let (Some(upload_end), Some(read_timeout_ms)) = (upload_end, read_timeout_ms) else {
         return Ok(send_fut.await);
     };
-    tokio::pin!(send_fut);
-    tokio::select! {
-        biased;
-        result = &mut send_fut => return Ok(result),
-        () = upload_end.ended() => {}
-    }
-    let Some(read_at) =
-        tokio::time::Instant::now().checked_add(Duration::from_millis(read_timeout_ms))
-    else {
-        return Ok(send_fut.await);
+    // Counted from the upload's own end, not from when this waiter observed
+    // it; `None` while the upload is open or when it would land at or after
+    // the client deadline.
+    let read_at = || {
+        upload_end
+            .ended_at
+            .get()?
+            .checked_add(Duration::from_millis(read_timeout_ms))
+            .filter(|read_at| *read_at < client_deadline)
     };
-    if read_at >= client_deadline {
-        return Ok(send_fut.await);
-    }
-    let result = tokio::time::timeout_at(read_at, send_fut)
-        .await
-        .map_err(|_| read_timeout_ms)?;
+    tokio::pin!(send_fut);
+    let observed = tokio::select! {
+        biased;
+        result = &mut send_fut => Some(result),
+        () = upload_end.ended() => None,
+    };
+    let result = match observed {
+        Some(result) => result,
+        None => match read_at() {
+            Some(read_at) => tokio::time::timeout_at(read_at, send_fut)
+                .await
+                .map_err(|_| read_timeout_ms)?,
+            None => send_fut.await,
+        },
+    };
     let now = tokio::time::Instant::now();
-    if now >= read_at && now < client_deadline && backend_failure(&result) {
+    if now < client_deadline
+        && read_at().is_some_and(|read_at| now >= read_at)
+        && backend_failure(&result)
+    {
         return Err(read_timeout_ms);
     }
     Ok(result)
@@ -7887,6 +7900,23 @@ mod tests {
             .await;
             assert_eq!(result, expected, "outcome {outcome:?}, backend {backend}");
         }
+
+        // The bound counts from the upload's own end, not from when the waiter
+        // first observed it.
+        let ended = GrpcUploadEndSignal::new();
+        drop(UploadEndGuard::new(Arc::clone(&ended)));
+        tokio::time::advance(Duration::from_millis(60)).await;
+        let started = tokio::time::Instant::now();
+        let result = send_with_post_upload_read_bound(
+            std::future::pending::<()>(),
+            Some(ended),
+            Some(100),
+            far,
+            |_| true,
+        )
+        .await;
+        assert_eq!(result, Err(100));
+        assert_eq!(started.elapsed(), Duration::from_millis(40));
     }
 
     /// The signal chained onto a streaming body's upload observer fires from
