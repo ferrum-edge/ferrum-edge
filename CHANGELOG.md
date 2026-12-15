@@ -1493,7 +1493,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refusal (#7679). Four are kept:
   - case-insensitive `:protocol` tokens (RFC 9110 §7.8; h3 0.0.9 resets
     `:protocol = WebSocket`);
-  - buffered-trailer peek;
+  - buffered-trailer peek, which now also reports a trailer read after a
+    body interrupted mid-frame as an incomplete stream;
   - the per-stream `STOP_SENDING` watch;
   - the frame ceiling derived from `FERRUM_MAX_HEADER_SIZE_BYTES`. It now
     only narrows h3's fixed limits and no longer applies to unknown frames.

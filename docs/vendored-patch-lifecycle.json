@@ -294,7 +294,8 @@
         }
       },
       "regression_tests": [
-        "tests/integration/http3_integration_tests.rs (delayed-FIN trailer preservation)"
+        "tests/integration/http3_integration_tests.rs (delayed-FIN trailer preservation)",
+        "vendor/h3-0.0.9-ferrum-patched (--lib frame: poll_next_reamining_data, unfinished DATA payload reported as an incomplete frame)"
       ]
     },
     {

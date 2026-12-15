@@ -145,7 +145,7 @@ index 73be59c..99bdd83 100644
  
          for stream in self.pending_recv_streams.iter_mut().filter(|s| s.is_some()) {
 diff --git a/h3/src/frame.rs b/h3/src/frame.rs
-index e804301..a41fe23 100644
+index c56fa74..b62ccab 100644
 --- a/h3/src/frame.rs
 +++ b/h3/src/frame.rs
 @@ -48,6 +48,25 @@ impl<S, B> FrameStream<S, B> {
@@ -174,7 +174,7 @@ index e804301..a41fe23 100644
      pub(crate) fn set_shared(&mut self, shared: Arc<SharedState>) {
          self.shared = shared;
      }
-@@ -261,10 +280,11 @@ where
+@@ -264,10 +283,11 @@ where
  {
      pub(crate) fn split(self) -> (FrameStream<S::SendStream, B>, FrameStream<S::RecvStream, B>) {
          let (send, recv) = self.stream.split();
@@ -187,7 +187,7 @@ index e804301..a41fe23 100644
                  remaining_data: Some(0),
                  shared: self.shared.clone(),
              },
-@@ -278,13 +298,40 @@ where
+@@ -281,13 +301,40 @@ where
      }
  }
  
@@ -229,7 +229,7 @@ index e804301..a41fe23 100644
      fn decode<B: Buf>(
          &mut self,
          src: &mut BufList<B>,
-@@ -330,7 +377,7 @@ impl FrameDecoder {
+@@ -333,7 +380,7 @@ impl FrameDecoder {
                      }
                  }
                  let mut cur = src.cursor();
@@ -238,7 +238,7 @@ index e804301..a41fe23 100644
                  (cur.position(), decoded)
              };
  
-@@ -525,6 +572,153 @@ mod tests {
+@@ -528,6 +575,153 @@ mod tests {
          assert_matches!(decode(&mut decoder, &mut buf), Ok(None));
      }
  
@@ -392,7 +392,7 @@ index e804301..a41fe23 100644
      // FrameStream
  
      macro_rules! assert_poll_matches {
-@@ -542,6 +736,24 @@ mod tests {
+@@ -545,6 +739,24 @@ mod tests {
          }
      }
  

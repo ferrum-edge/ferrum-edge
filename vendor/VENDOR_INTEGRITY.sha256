@@ -222,7 +222,7 @@ dfce994dd0f6eb61e5e325ad3ed28ef811864246d625aa7611a5d42aa102da1d  vendor/h3-0.0.
 6cd7c498a629972aa6339ade5a6bb6e8dc352e7d78d69acbce0ed8b4dc627603  vendor/h3-0.0.9-ferrum-patched/src/error/internal_error.rs
 22580c223dc9abf36a238bc1b21d7493e63e24eaba3411c13e3295c504c40c64  vendor/h3-0.0.9-ferrum-patched/src/error/mod.rs
 69419e5dc131726fd68f822abf5928df6903a63adc35738f6bdd6c2157aac6db  vendor/h3-0.0.9-ferrum-patched/src/ext.rs
-4eab64d2dbac32078513e1803c9a612c9a21a27f3a6817f20bb9fa68c018a009  vendor/h3-0.0.9-ferrum-patched/src/frame.rs
+5f0fb474767bbae320e625d076659cc7b9d9460e50545edac44a5844b07f160f  vendor/h3-0.0.9-ferrum-patched/src/frame.rs
 d187dcc836482bcfcc89de2014b5d2d1851d641bafedd1fedbcb42077f0bf8c6  vendor/h3-0.0.9-ferrum-patched/src/lib.rs
 4aeba7ac74e07d184d5c0cdebefdca7f4eb46b967f98c4afcc185edbb95c9e83  vendor/h3-0.0.9-ferrum-patched/src/proto/coding.rs
 1999f1069d711cfeb49ca6b180aea956707130a248ab5ffcd2f217fedc8f0a85  vendor/h3-0.0.9-ferrum-patched/src/proto/frame.rs

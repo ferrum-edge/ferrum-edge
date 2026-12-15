@@ -29,7 +29,7 @@ index 3ec9130..73be59c 100644
  where
      S: quic::RecvStream,
 diff --git a/h3/src/frame.rs b/h3/src/frame.rs
-index 214be9c..e804301 100644
+index abeb1de..c56fa74 100644
 --- a/h3/src/frame.rs
 +++ b/h3/src/frame.rs
 @@ -1,4 +1,5 @@

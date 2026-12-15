@@ -122,10 +122,13 @@ where
         if matches!(self.remaining_data, Some(1..)) && self.is_eos() {
             return Poll::Ready(Err(FrameStreamError::UnexpectedEnd));
         }
-        assert!(
-            !self.has_data(),
-            "There is still data to read, please call poll_data() until it returns None."
-        );
+        // FERRUM PATCH 003: a frame header requested while a DATA payload is
+        // unfinished (for example a trailer read after a connection close
+        // interrupted the body) reports the frame as incomplete instead of
+        // asserting the caller drained it.
+        if self.has_data() {
+            return Poll::Ready(Err(FrameStreamError::UnexpectedEnd));
+        }
 
         // Yield even when the transport has more buffered data ready to read.
         let mut steps = 64;
@@ -834,10 +837,9 @@ mod tests {
         );
     }
 
+    // FERRUM PATCH 003: upstream asserted here; an unfinished DATA payload is
+    // now reported as an incomplete frame.
     #[tokio::test]
-    #[should_panic(
-        expected = "There is still data to read, please call poll_data() until it returns None"
-    )]
     async fn poll_next_reamining_data() {
         let mut recv = FakeRecv::default();
         let mut buf = BytesMut::with_capacity(64);
@@ -852,8 +854,11 @@ mod tests {
             Ok(Some(Frame::Data(PayloadLen(4))))
         );
 
-        // There is still data to consume, poll_next should panic
-        let _ = poll_fn(|cx| stream.poll_next(cx)).await;
+        // There is still data to consume, so poll_next reports an incomplete frame.
+        assert!(matches!(
+            poll_fn(|cx| stream.poll_next(cx)).await,
+            Err(FrameStreamError::UnexpectedEnd)
+        ));
     }
 
     #[tokio::test]

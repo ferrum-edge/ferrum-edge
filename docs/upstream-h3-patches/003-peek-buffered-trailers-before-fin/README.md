@@ -31,6 +31,25 @@ decodes a clone of the internally buffered trailer block, does not consume it,
 and does not alter normal `poll_recv_trailers` validation for callers that keep
 polling until FIN.
 
+## Trailer read after an interrupted body (h3 0.0.9)
+
+The patch also changes `FrameStream::poll_next_frame` (`src/frame.rs`). A frame
+header requested while a DATA payload is still unfinished now returns
+`FrameStreamError::UnexpectedEnd` (an `H3_FRAME_ERROR` "incomplete frame",
+unless the connection already carries an error). Previously this was an
+assertion that the caller had drained the payload.
+
+Ferrum reaches that state legitimately. A response whose received byte count
+already satisfies its `content-length` is recovered as complete when the
+connection closes gracefully, and the gateway then reads trailers. If the close
+interrupted a DATA frame, the read must report an incomplete stream. On a
+gracefully closed connection the stored connection error is returned, which
+Ferrum treats as "no trailers".
+
+Upstream's `poll_next_reamining_data` test now asserts the error instead of
+the assertion message. It runs in the `Vendored Patch Regressions` job
+(`--lib frame`).
+
 ## Files
 
 | File | Purpose |
