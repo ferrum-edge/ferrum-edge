@@ -631,6 +631,62 @@ async fn h3_cross_protocol_drain_oversize_runs_reject_hooks_and_logs() {
     backend_task.abort();
 }
 
+/// Issue #7744: a declared `Content-Length` over the request ceiling is refused
+/// by the H3 frontend's fast path before any dispatch. The `413` commits through
+/// the reject hooks and is written to the transaction log under the phase
+/// HTTP/1.1 and HTTP/2 use, exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_declared_content_length_oversize_runs_reject_hooks_and_logs() {
+    let (backend_port, hits, backend_task) = spawn_counting_http1_backend(UPLOAD_PATH).await;
+    let yaml = gateway_yaml(base_proxy("http", backend_port), Vec::new());
+    let env = [("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", SMALL_LIMIT)];
+    let (harness, https_port) = spawn_h3_gateway(yaml, &env).await;
+
+    let declared = OVERSIZED_UPLOAD_BYTES.to_string();
+    let mut stream = open_upload_stream_with_headers(
+        &proxy_url(https_port, UPLOAD_PATH),
+        "application/octet-stream",
+        &[("content-length", declared.as_str())],
+    )
+    .await;
+    // The refusal is decided from the declared length; the upload itself may
+    // be stopped before it is sent.
+    let _ = stream.send_raw_data(Bytes::from(vec![b'u'; 64])).await;
+    let (status, headers) = stream.recv_response().await.expect("response head");
+    let body = stream
+        .recv_body_and_trailers()
+        .await
+        .map(|(body, _)| body)
+        .unwrap_or_default();
+    let answer = Answer {
+        status,
+        headers,
+        body,
+    };
+
+    assert_eq!(
+        answer.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        answer.body_text()
+    );
+    assert_reject_hook_ran(&answer);
+    let entry = wait_for_rejection_phase(&harness, "request_body_refused_before_dispatch").await;
+    assert_eq!(
+        entry.get("response_status_code").and_then(Value::as_u64),
+        Some(413),
+        "{entry}"
+    );
+    assert_transaction_count(&harness, UPLOAD_PATH, 1).await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "the refused upload must never reach the backend"
+    );
+    backend_task.abort();
+}
+
 /// The same drain on the native-H3 backend path: a replayable upload bound for
 /// an H3-capable backend is drained before the native pool dispatches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

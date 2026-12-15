@@ -899,6 +899,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing, so a 90/10 subset canary looked applied while traffic split evenly
   across all pods (#7862).
 
+- **An HTTP/3 `413` for an oversized request body is logged and decorated
+  (#7744).** A request refused on the HTTP/3 frontend because its declared
+  `Content-Length` exceeds `FERRUM_MAX_REQUEST_BODY_SIZE_BYTES`, or because an
+  upload buffered for `authenticate`, `authorize` or `before_proxy` outgrew its
+  ceiling, now goes through the shared rejection path: the reject-path
+  `after_proxy` decorators (CORS, correlation ID) and `response_committed`
+  observers run, and the transaction log records it, so log sinks and
+  `proxy_alerts` see it as on HTTP/1.1 and HTTP/2. Before, the `413` was
+  counted but never logged and carried no CORS header.
+
 - **An Istio `ServiceEntry` port declared `protocol: HTTPS` gets TLS at the
   EgressGateway.** The Kubernetes Istio translator classified `HTTPS` as an
   unrecognized protocol, so the EgressGateway dialed such a port in plaintext

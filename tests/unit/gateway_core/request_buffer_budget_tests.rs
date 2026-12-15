@@ -1100,8 +1100,9 @@ fn every_body_replacement_is_charged_before_a_later_phase_keeps_it() {
     assert_eq!(count(bridge, "prebuffered_body_charge.as_mut(),\n"), 1);
     // A refusal that awaits a writer first drops the charge it still owns: the
     // three H3 transforms and the H3 normalization, beside the two existing
-    // rejection paths that already released it.
-    assert_eq!(count(server, "drop(retained_request_charge.take());"), 6);
+    // rejection paths that already released it and the two reused-body 413
+    // refusals before `authorize` and `before_proxy` (#7744).
+    assert_eq!(count(server, "drop(retained_request_charge.take());"), 8);
     assert_eq!(count(bridge, "drop(prebuffered_body_charge.take());"), 1);
 }
 
