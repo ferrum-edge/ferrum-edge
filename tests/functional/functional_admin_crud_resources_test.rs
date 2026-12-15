@@ -590,7 +590,7 @@ async fn test_admin_restore_persists_normalized_canonical_fields_mongodb() {
     let restore = admin_post_json(
         &client,
         &gateway,
-        "/restore?confirm=true",
+        "/restore?confirm=true&confirm_non_atomic=true",
         &auth,
         noncanonical,
     )
@@ -764,7 +764,14 @@ x-ferrum-proxy:
         "MongoDB backup must include the YAML format: {backup}"
     );
 
-    let restore = admin_post_json(&client, &gateway, "/restore?confirm=true", &auth, backup).await;
+    let restore = admin_post_json(
+        &client,
+        &gateway,
+        "/restore?confirm=true&confirm_non_atomic=true",
+        &auth,
+        backup,
+    )
+    .await;
     assert_eq!(
         restore["restored"]["api_specs"], 2,
         "mongodb restore must recreate api_specs: {restore}"

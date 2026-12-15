@@ -32,6 +32,10 @@ pub const CONFIGSYNC_HEARTBEAT_INTERVAL_SECS: u64 = 60;
 /// this bound. Sized above the application heartbeat so healthy idle streams
 /// are not treated as dead.
 pub const CONFIGSYNC_MAX_SILENCE_SECS: u64 = 150;
+/// While every configured CP reports an unavailable configuration source, a
+/// multi-CP DP stays on one of them and re-probes the others this often
+/// (issue #7639).
+pub const CONFIGSYNC_SOURCE_REPROBE_SECS: u64 = 60;
 
 /// Per-connection ConfigSync stream timing policy.
 ///
@@ -48,6 +52,10 @@ pub struct ConfigSyncStreamTimings {
     /// Reconnect when a stream delivers no message (config or heartbeat) for
     /// this long.
     pub max_silence: std::time::Duration,
+    /// How long a multi-CP DP stays on a CP whose configuration source is
+    /// unavailable, once every CP has reported the same, before it looks for a
+    /// CP whose source has recovered (issue #7639).
+    pub source_reprobe: std::time::Duration,
 }
 
 impl ConfigSyncStreamTimings {
@@ -55,6 +63,7 @@ impl ConfigSyncStreamTimings {
     pub const fn production() -> Self {
         Self {
             max_silence: std::time::Duration::from_secs(CONFIGSYNC_MAX_SILENCE_SECS),
+            source_reprobe: std::time::Duration::from_secs(CONFIGSYNC_SOURCE_REPROBE_SECS),
         }
     }
 }
@@ -994,7 +1003,11 @@ pub fn check_peer_version_compatibility(
 /// Revision 11: `GatewayConfig` gained `stream_tls_alpn_disabled_ports` for
 /// Gateway API `TLSRoute` Terminate listeners, which a pre-change peer's
 /// closed `GatewayConfig` refuses.
-pub const CONFIG_SYNC_PROTOCOL_REVISION: u32 = 11;
+///
+/// Revision 12: `ConfigUpdate` gained `config_source_stale_ms` (issue #7639),
+/// the CP's configuration-source staleness, which the DP's
+/// `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` bound and multi-CP failover now read.
+pub const CONFIG_SYNC_PROTOCOL_REVISION: u32 = 12;
 
 /// Leading text of every ConfigSync build-mismatch refusal. The DP recognises
 /// the CP's `FAILED_PRECONDITION` Subscribe status by this prefix.
@@ -1128,6 +1141,12 @@ pub enum ConfigSyncAttemptOutcome {
     /// backoff, and reconnect to the same CP for a fresh authoritative snapshot
     /// (issues #2394 / mid-stream snapshot failure).
     ResyncAfterAcceptedConfig,
+    /// The CP reported that its configuration source (database) is
+    /// unavailable, so it is serving cached configuration, and another CP may
+    /// still reach its source (issue #7639). Move to the next CP at once: the
+    /// CP is alive, so this neither sleeps nor grows backoff, and
+    /// [`CpSourceFailoverState`] bounds how many CPs one round visits.
+    CpSourceUnavailable,
 }
 
 /// Advance multi-CP index/backoff after one attempt.
@@ -1141,6 +1160,12 @@ pub fn advance_multi_cp_backoff(
     match outcome {
         ConfigSyncAttemptOutcome::IntentionalDisconnect => {
             state.backoff_secs = BACKOFF_INITIAL_SECS;
+            false
+        }
+        ConfigSyncAttemptOutcome::CpSourceUnavailable => {
+            if cp_count > 1 {
+                state.current_cp_index = (state.current_cp_index + 1) % cp_count;
+            }
             false
         }
         ConfigSyncAttemptOutcome::CleanCloseAfterConfig
@@ -1169,6 +1194,210 @@ pub fn advance_multi_cp_backoff(
             // Callers sleep first, then invoke `grow_backoff_after_sleep`.
             true
         }
+    }
+}
+
+/// Multi-CP preference for a CP whose configuration source is reachable
+/// (issue #7639).
+///
+/// A CP that has lost its database keeps its ConfigSync streams up and serves
+/// cached configuration by design, so a single-CP deployment keeps working.
+/// With several CPs, a DP should instead be attached to one that can still read
+/// the source, because only that one delivers revocations. This records which
+/// CPs the DP has tried since its configuration last came from a CP with a
+/// reachable source, whatever the attempt's outcome (an unreachable CP counts
+/// as tried): the DP leaves a CP that reports an unavailable source while some
+/// CP is still untried, and once every CP has been tried it stays where it is
+/// (the stale-config bound still applies) and re-probes on
+/// [`ConfigSyncStreamTimings::source_reprobe`]. Counting only CPs that
+/// reported an unavailable source would make a DP whose other CPs are down
+/// abandon the one usable CP forever.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CpSourceFailoverState {
+    /// Indexes of the CPs attempted in this round.
+    tried: std::collections::BTreeSet<usize>,
+    /// When the DP first stayed on a source-stale CP in this round. The
+    /// re-probe is due a fixed interval after it, across reconnects, so a
+    /// primary-retry timer shorter than the re-probe interval cannot keep
+    /// postponing it.
+    staying_since: Option<std::time::Instant>,
+}
+
+impl CpSourceFailoverState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The DP is about to attempt the CP at `index`.
+    pub fn note_attempt(&mut self, index: usize) {
+        self.tried.insert(index);
+    }
+
+    /// Whether the DP should leave a CP that reports an unavailable source for
+    /// the next configured CP. Never with a single CP, and not once every CP
+    /// has been tried in this round.
+    pub fn should_leave(&self, cp_count: usize) -> bool {
+        cp_count > 1 && self.tried.len() < cp_count
+    }
+
+    /// A CP with a reachable source delivered usable configuration, or the
+    /// re-probe interval elapsed: start a fresh round.
+    pub fn reset(&mut self) {
+        self.tried.clear();
+        self.staying_since = None;
+    }
+
+    /// The DP stays on a source-stale CP: when to re-probe the others. The
+    /// first stay of a round fixes the deadline at `now + after`.
+    pub fn reprobe_deadline(
+        &mut self,
+        now: std::time::Instant,
+        after: std::time::Duration,
+    ) -> std::time::Instant {
+        let since = *self.staying_since.get_or_insert(now);
+        since.checked_add(after).unwrap_or(since)
+    }
+
+    /// CPs attempted in this round.
+    pub fn tried_count(&self) -> usize {
+        self.tried.len()
+    }
+}
+
+/// Floor of the poll-stall threshold of [`CpConfigSourceFreshness`]: a CP
+/// reports its source stale once no poll has completed for three poll
+/// intervals, and never sooner than this.
+pub const CONFIGSYNC_SOURCE_STALL_FLOOR_SECS: u64 = 60;
+
+/// CP-side freshness of its own configuration source (issue #7639).
+///
+/// The CP keeps serving cached configuration when its database is unreachable.
+/// It stamps every ConfigSync frame with how long ago it last loaded from the
+/// source successfully, so a DP can bound how long it serves that
+/// configuration and prefer a CP whose source is reachable.
+///
+/// `available` is the CP's shared `db_available` flag (the same atomic behind
+/// `ferrum_database_config_source_connected`). The poll loop calls
+/// [`Self::observe`] after every poll, which records the instant of the last
+/// poll that left the source available. The source is reported stale when the
+/// flag is down, when no poll has completed for the stall threshold (a poll
+/// hung on a database that stopped answering leaves the flag up), and, for one
+/// namespace, while that namespace's loads keep failing even though others
+/// succeed ([`Self::record_namespace_load_failures`]). Stamps are monotonic
+/// offsets from `epoch`, so a wall-clock step cannot move them.
+#[derive(Debug)]
+pub struct CpConfigSourceFreshness {
+    epoch: std::time::Instant,
+    available: std::sync::Arc<AtomicBool>,
+    /// Offset in milliseconds from `epoch` of the last observation that found
+    /// the source available. Starts at `0`: the CP reaches this point only
+    /// after its initial load.
+    last_available_ms: AtomicU64,
+    /// No completed poll for longer than this reports the source stale even
+    /// while `available` is still set.
+    stall_after_ms: u64,
+    /// Namespaces whose most recent load failed, each with the offset of the
+    /// last observation before its failures began.
+    namespace_failures: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+}
+
+impl CpConfigSourceFreshness {
+    /// `poll_interval` is the CP's `FERRUM_DB_POLL_INTERVAL`; the stall
+    /// threshold is three of them, floored at
+    /// [`CONFIGSYNC_SOURCE_STALL_FLOOR_SECS`].
+    pub fn new(available: std::sync::Arc<AtomicBool>, poll_interval: std::time::Duration) -> Self {
+        Self::new_at(std::time::Instant::now(), available, poll_interval)
+    }
+
+    /// [`Self::new`] with an explicit monotonic base (tests).
+    pub fn new_at(
+        epoch: std::time::Instant,
+        available: std::sync::Arc<AtomicBool>,
+        poll_interval: std::time::Duration,
+    ) -> Self {
+        let stall_after = poll_interval
+            .saturating_mul(3)
+            .max(std::time::Duration::from_secs(
+                CONFIGSYNC_SOURCE_STALL_FLOOR_SECS,
+            ));
+        Self {
+            epoch,
+            available,
+            last_available_ms: AtomicU64::new(0),
+            stall_after_ms: u64::try_from(stall_after.as_millis()).unwrap_or(u64::MAX),
+            namespace_failures: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn offset_ms(&self, now: std::time::Instant) -> u64 {
+        u64::try_from(now.saturating_duration_since(self.epoch).as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Record a completed poll: if the source is available now, it was last
+    /// synced successfully at `now`.
+    pub fn observe(&self) {
+        self.observe_at(std::time::Instant::now());
+    }
+
+    /// [`Self::observe`] with an explicit instant (tests).
+    pub fn observe_at(&self, now: std::time::Instant) {
+        if self.available.load(Ordering::Relaxed) {
+            self.last_available_ms
+                .fetch_max(self.offset_ms(now), Ordering::Relaxed);
+        }
+    }
+
+    /// Record which namespaces failed to load in a poll that covered every
+    /// namespace the CP serves (an incremental poll or a full reload that
+    /// otherwise succeeded). A namespace that keeps failing keeps the date its
+    /// failures began; any namespace not listed loaded and is cleared.
+    pub fn record_namespace_load_failures<'a>(&self, failed: impl IntoIterator<Item = &'a str>) {
+        let since = self.last_available_ms.load(Ordering::Relaxed);
+        let mut failures = self
+            .namespace_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut next = std::collections::HashMap::new();
+        for namespace in failed {
+            let began = failures.get(namespace).copied().unwrap_or(since);
+            next.insert(namespace.to_string(), began);
+        }
+        *failures = next;
+    }
+
+    /// The `ConfigUpdate.config_source_stale_ms` value for a frame sent now to
+    /// a DP of `namespace`: `0` while its configuration is current, otherwise
+    /// the milliseconds since its last successful sync (at least `1`, so it
+    /// never reads as available).
+    pub fn stale_ms_for(&self, namespace: &str) -> u64 {
+        self.stale_ms_for_at(namespace, std::time::Instant::now())
+    }
+
+    /// [`Self::stale_ms_for`] with an explicit instant (tests).
+    pub fn stale_ms_for_at(&self, namespace: &str, now: std::time::Instant) -> u64 {
+        let source = self.stale_ms_at(now);
+        let namespace_failed_since = self
+            .namespace_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(namespace)
+            .copied();
+        match namespace_failed_since {
+            Some(since) => source.max(self.offset_ms(now).saturating_sub(since).max(1)),
+            None => source,
+        }
+    }
+
+    /// Source-wide staleness, ignoring per-namespace failures: `0` while the
+    /// source is available and polls keep completing.
+    pub fn stale_ms_at(&self, now: std::time::Instant) -> u64 {
+        let elapsed = self
+            .offset_ms(now)
+            .saturating_sub(self.last_available_ms.load(Ordering::Relaxed));
+        if self.available.load(Ordering::Relaxed) && elapsed <= self.stall_after_ms {
+            return 0;
+        }
+        elapsed.max(1)
     }
 }
 
