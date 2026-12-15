@@ -1143,6 +1143,26 @@ async fn a_grpc_web_text_decode_the_budget_refuses_is_a_capacity_terminal() {
     );
     assert_ne!(meta(&request, "waf.action"), Some("blocked"));
 
+    // An enforcing JSON-path rule would fail closed on the undecoded
+    // messages; the capacity terminal is answered before the scan instead.
+    let clean = base64::engine::general_purpose::STANDARD
+        .encode(grpc_frame(0, br#"{"user":{"bio":"hello"}}"#));
+    let mut json_path = waf(json_path_bio_rule()).unwrap();
+    bind_waf_grpc_decode_budget_for_test(&mut json_path, probe);
+    let (result, request) =
+        final_request_body(&json_path, "POST", &headers, clean.as_bytes()).await;
+    assert!(
+        matches!(
+            &result,
+            PluginResult::Reject {
+                status_code: 503,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    assert_eq!(meta(&request, "waf.rule_hits"), None);
+
     // Monitoring: recorded, not refused.
     let mut monitor = waf(enforcing_body_text_rule("monitor")).unwrap();
     bind_waf_grpc_decode_budget_for_test(&mut monitor, probe);

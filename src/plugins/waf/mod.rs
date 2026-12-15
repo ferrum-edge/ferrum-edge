@@ -1068,6 +1068,27 @@ impl Waf {
         Err(self.reject())
     }
 
+    /// A gRPC-Web text decode the budget refused, under an enforcing body
+    /// policy, is answered BEFORE the scan with the capacity terminal. The scan
+    /// would read the undecoded body as unreadable messages, and a JSON-path
+    /// rule failing closed on them would turn gateway memory pressure into a
+    /// WAF block of a clean body.
+    fn grpc_decode_capacity_terminal(
+        &self,
+        ctx: &mut RequestContext,
+        direction: BodyDirection,
+        grpc_messages: Option<&grpc::GrpcMessages<'_>>,
+    ) -> Option<PluginResult> {
+        let reason = grpc_messages?.uninspectable()?;
+        if reason != grpc::GrpcUninspectable::DecodeCapacity
+            || !self.has_enforcing_body_policy(direction, ctx)
+        {
+            return None;
+        }
+        self.decide_uninspectable_grpc_body(ctx, direction, reason)
+            .err()
+    }
+
     /// Apply the uninspectable-gRPC decision AFTER the scan: hits always
     /// decide first (a matched rule, or a JSON-path rule failing closed on an
     /// unreadable message, keeps its own `waf.block_reason`), and a body the
@@ -2330,6 +2351,11 @@ impl Plugin for Waf {
             truncated,
             self.grpc_decode_budget(BodyDirection::Request),
         );
+        if let Some(result) =
+            self.grpc_decode_capacity_terminal(ctx, BodyDirection::Request, grpc_messages.as_ref())
+        {
+            return result;
+        }
         let mut outcome = self
             .run_body_scan_with_budget_for_len(body.len(), || {
                 self.run_request_body_scan(
@@ -2681,6 +2707,11 @@ impl Plugin for Waf {
             truncated,
             self.grpc_decode_budget(BodyDirection::Response),
         );
+        if let Some(result) =
+            self.grpc_decode_capacity_terminal(ctx, BodyDirection::Response, grpc_messages.as_ref())
+        {
+            return result;
+        }
         let mut outcome = self
             .run_body_scan_with_budget_for_len(body.len(), || {
                 self.run_response_body_scan(ctx, body, scope_content_type, grpc_messages.as_ref())
