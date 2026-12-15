@@ -54,6 +54,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the wait for a Subscribe response is bounded by the 150 s stream-silence
   budget. A single-CP DP is unchanged.
 
+- **The HTTP/3 frontend refuses malformed requests instead of forwarding them
+  (#7679).** RFC 9114 §4.1.2 forbids an intermediary from forwarding a
+  malformed request, and the HTTP/2 frontend already refused these. A request
+  whose header section repeats a pseudo-header, puts a pseudo-header after a
+  regular field, or carries more than one `host` field is now reset with
+  `H3_MESSAGE_ERROR` before routing (vendored h3 patch 006, a backport of
+  hyperium/h3#395 and #359 from h3 0.0.9). A request whose DATA adds up to more
+  or less than its declared `content-length` is now refused on every HTTP/3
+  request-body path (buffered drains, the streamed H3-to-HTTP bridge, native
+  HTTP/3 uploads, and both gRPC upload pumps): `STOP_SENDING(H3_MESSAGE_ERROR)`
+  and a `400` (gRPC `INVALID_ARGUMENT`), or an `H3_MESSAGE_ERROR` reset of the
+  response stream where the path writes no response head. The backend request
+  is aborted, never completed. Before, a repeated pseudo-header silently replaced the earlier
+  value, an overrun body was forwarded, and a short body was forwarded as
+  complete.
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example

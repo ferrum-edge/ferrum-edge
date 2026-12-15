@@ -535,8 +535,10 @@ fn h3_terminal_body_read_failures_commit_dedup_cleanup_once() {
         .split("H3RequestBodyReadError::TimedOut")
         .next()
         .expect("bounded terminal upload branch");
+    // `halt_failed_h3_upload` is `halt_cancelled_h3_upload` plus the
+    // `H3_MESSAGE_ERROR` response reset of a content-length mismatch (#7679).
     let disconnected_halt = disconnected
-        .find("halt_cancelled_h3_upload(")
+        .find("halt_failed_h3_upload(")
         .expect("disconnected terminal upload must STOP_SENDING");
     let disconnected_finalize = disconnected
         .find("boxed_finalize_h3_upload_read_failure(")
@@ -3721,8 +3723,10 @@ fn h3_cross_protocol_grpc_upload_pump_halts_the_frontend_receive_half_gracefully
 
     // Cancellation itself is untouched: every await still races the shutdown
     // signal, and a cancelled upload still RSTs the backend request direction.
+    // Six forwarding awaits plus the two content-length refusals (issue #7679),
+    // which hand the malformed-body failure to the channel body.
     let cancellable = pump.matches("pump_shutdown_signal.notified()").count();
-    assert_eq!(cancellable, 6, "every pump await must remain cancellable");
+    assert_eq!(cancellable, 8, "every pump await must remain cancellable");
     for cancellable_await in ["recv_half.recv_data()", "recv_half.recv_trailers()"] {
         let Some(at) = pump.find(cancellable_await) else {
             panic!("cross-protocol pump must forward {cancellable_await}");

@@ -15969,6 +15969,10 @@ pub mod _test_support {
         .await
     }
 
+    /// RFC 9114 §4.1.2 request `content-length` accounting shared by every
+    /// native-H3 request-body reader (issue #7679).
+    pub use crate::http3::stream_util::{H3ContentLengthMismatch, H3RequestBodyLength};
+
     /// Race one H3 streaming response HEADERS write against a composed
     /// authorization bound, matching the native-H3 streaming relays.
     pub use crate::http3::stream_util::H3AuthorizedHeadersWrite;
