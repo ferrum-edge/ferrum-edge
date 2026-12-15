@@ -60,6 +60,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workloads of admitted services, as the slice does, and the dry-run preview
   shows the narrowing enforcement would apply.
 
+- **Security: `ai_request_guard`, `ai_prompt_shield` and `ai_semantic_firewall` judge
+  an untranslated gRPC-Web request body by its bytes.** On a route without the
+  `grpc_web` plugin, a request labelled `application/grpc-web`,
+  `application/grpc-web+json`, `application/grpc-web-text` or
+  `application/grpc-web-text+json` was treated as framed gRPC and skipped
+  without buffering. These labels are now buffered and judged by their bytes,
+  like any other non-JSON label: genuine gRPC-Web frames pass through
+  unchanged, and a JSON body under the label is evaluated. Routes with
+  `grpc_web` are unchanged. Under any sniffed label, `ai_prompt_shield` also
+  recognises a few more lenient encodings of a JSON document, so `reject` and
+  `redact` refuse such a body when it is not strict JSON.
+
+  Upgrade note: on a route that carries any of these plugins but not
+  `grpc_web`, untranslated gRPC-Web uploads change as follows.
+  - They are held in memory before dispatch instead of streaming, so they
+    count against the buffered-request limits
+    (`FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES`, and
+    `FERRUM_REQUEST_BUFFER_FALLBACK_MAX_BYTES` when
+    `FERRUM_MAX_REQUEST_BODY_SIZE_BYTES` is `0`).
+  - `ai_semantic_firewall` in `mode: enforce` with `on_error: reject` and
+    `fail_on_uninspectable_body: true` refuses one above its 10 MiB collection
+    ceiling (about 7.5 MiB of payload in `-text` mode); such uploads used to
+    stream through.
+  - `ai_prompt_shield` with `action: reject` or `redact` refuses one whose
+    `Content-Encoding` the gateway cannot decode. It also judges one exactly
+    as under `text/plain` when the label declares a `charset` other than
+    UTF-8, and may refuse a genuine frame, or a body of several frames,
+    whose bytes can also be read as a JSON document.
+
+  To keep genuine gRPC-Web traffic out of these plugins' scope, add the
+  `grpc_web` plugin to the route: the backend then receives native gRPC,
+  which these plugins leave alone (`grpc_web` still buffers each request to
+  validate its frames). Otherwise keep large gRPC-Web uploads off routes that
+  carry these plugins.
+
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
   `soap_ws_security` and the rate-limit plugins share one Redis config parser,
