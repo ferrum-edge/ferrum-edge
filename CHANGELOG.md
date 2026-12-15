@@ -345,6 +345,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the external renewal until it has renewed each one. See
   [the upgrade guide](docs/upgrade_guide.md#acme-auto-renew-is-refused-on-a-build-without-the-acme-feature-7705).
 
+- **An HBONE CONNECT naming the local service's FQDN on an unrouted port is a
+  relay refusal, not a pre-plugin `502` (#7755).** On the Sidecar inbound
+  listener such a CONNECT matched the local service's inbound route by host and
+  failed inbound port selection with
+  `502 {"error":"Request port is not a mesh-routable port of the local service"}`,
+  with no `mesh.relay.*` metadata and no transaction record. A CONNECT whose
+  port matches no inbound route is now a route miss, so relay synthesis decides
+  it: an undeclared name gets the documented `403`
+  `{"error":"HBONE relay destination not allowed"}` with
+  `mesh.relay.denial_reason=unresolvable_authority` and a transaction record.
+
 - **`ai_federation` / `ai_stream_router` diagnostics name the rule that failed
   (#7664).** An invalid `model_patterns` glob was reported as "at most 128
   model globs" and an over-long `tool_calls[].id` / `tool_call_id` as

@@ -39798,6 +39798,25 @@ async fn handle_proxy_request_inner(
                     ctx.mesh_inbound_listener_authz_port = ingress_authz_port;
                     Some(rm)
                 }
+                Err(reason) if is_hbone_connect_any => {
+                    // An HBONE CONNECT's authority is a relay target, not an
+                    // HTTP host (issue #7755). One whose host names the local
+                    // service but whose port no inbound route serves is a
+                    // route miss: relay synthesis decides it below, so it gets
+                    // the documented relay terminal (`unresolvable_authority`
+                    // for an undeclared name, the unauthenticated-peer `403`
+                    // for a peerless CONNECT) and a transaction record, never
+                    // a pre-plugin `502`. Synthesis is the same open-relay
+                    // guard every other unmatched CONNECT authority faces.
+                    debug!(
+                        proxy_id = %representative_id.id,
+                        authority_port = ?authority_port,
+                        reason = ?reason,
+                        "Mesh inbound port selection matched no route for an HBONE CONNECT; \
+                         deciding it as a relay"
+                    );
+                    None
+                }
                 Err(reason) => {
                     debug!(
                         proxy_id = %representative_id.id,
