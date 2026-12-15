@@ -124,7 +124,7 @@ fn start_host_echo_http_backend_on(
 }
 
 #[derive(Debug)]
-enum RawH3Outcome {
+pub(super) enum RawH3Outcome {
     Response(Vec<u8>),
     StreamError(String),
 }
@@ -199,7 +199,7 @@ async fn send_raw_h3_get(
     Ok(outcome)
 }
 
-fn insecure_h3_endpoint() -> Result<Endpoint, Box<dyn std::error::Error + Send + Sync>> {
+pub(super) fn insecure_h3_endpoint() -> Result<Endpoint, Box<dyn std::error::Error + Send + Sync>> {
     let provider = rustls::crypto::ring::default_provider();
     let verifier = Arc::new(DangerousAcceptAnyServer);
     let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
@@ -231,7 +231,7 @@ fn encode_qpack_h3_get_headers(authority: Option<&str>, path: &str, host: Option
     block
 }
 
-fn encode_qpack_literal(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+pub(super) fn encode_qpack_literal(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     encode_qpack_string(buf, 4, 0b0010, name);
     encode_qpack_string(buf, 8, 0, value);
 }
@@ -258,7 +258,7 @@ fn encode_prefixed_int(buf: &mut Vec<u8>, size: u8, flags: u8, value: u64) {
     buf.push(remaining as u8);
 }
 
-fn encode_h3_varint(value: u64, buf: &mut Vec<u8>) {
+pub(super) fn encode_h3_varint(value: u64, buf: &mut Vec<u8>) {
     if value < 64 {
         buf.push(value as u8);
     } else if value < 16_384 {
@@ -270,7 +270,7 @@ fn encode_h3_varint(value: u64, buf: &mut Vec<u8>) {
     }
 }
 
-fn h3_data_payload(raw: &[u8]) -> Vec<u8> {
+pub(super) fn h3_data_payload(raw: &[u8]) -> Vec<u8> {
     let mut offset = 0usize;
     let mut body = Vec::new();
     while offset < raw.len() {

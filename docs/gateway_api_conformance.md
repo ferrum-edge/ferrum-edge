@@ -578,11 +578,31 @@ without a restart. These bounds are deliberate and tested:
   that was withdrawn) retires that identity before the pass publishes. A
   replacement that binds in the same pass is admitted at once, so new
   connections are served under the new class as soon as that reconcile opens
-  its accept gate, not on the next retry tick. A request on a connection the
-  old listener accepted is answered `421 Misdirected Request` for as long as
-  that connection drains (gRPC `UNAVAILABLE`; HTTP/1 also closes the
-  connection), so the client retries on a new connection, which reaches the
-  replacement (issue #5921).
+  its accept gate, not on the next retry tick. Retiring the old listener also
+  shuts its connections down gracefully, as process shutdown does: they take
+  no new requests, an idle HTTP/1 keep-alive connection is closed with no
+  response, and HTTP/2 connections receive `GOAWAY`. HTTP/3 connections
+  receive `GOAWAY` too, except when `FERRUM_SHUTDOWN_DRAIN_SECONDS` is `0`,
+  where the QUIC endpoint can close before it is sent. A request
+  already in flight keeps the class it was admitted with and runs to
+  completion. HTTP/1 adds `Connection: close` to it if its response headers
+  were not sent yet, and closes the connection afterwards. An HTTP/3 request
+  still running when the old listener's `FERRUM_SHUTDOWN_DRAIN_SECONDS` budget
+  ends is cut off when its QUIC endpoint closes (at once when that budget is
+  `0`). A request that still reaches an old connection after the retirement,
+  racing that close, is answered `421 Misdirected Request` (gRPC
+  `UNAVAILABLE`; HTTP/1 also closes the connection), or, for an HTTP/3 stream
+  that arrives after the server sent `GOAWAY`, refused with
+  `H3_REQUEST_REJECTED`. It is never routed under the old class. A client that
+  retries on a new connection with the replacement's protocol (HTTPS after an
+  HTTP→HTTPS flip, plaintext HTTP/1.1 or HTTP/2 after an HTTPS→HTTP flip, since
+  only an HTTPS listener serves HTTP/3) reaches the replacement once it is
+  bound, normally in the same reconcile. If the old
+  listener does not finish retiring within 10 seconds (for example while its
+  HTTP/3 connections drain), the replacement is deferred to the next reconcile
+  and an early retry can be refused. A client that does not retry a request
+  whose idle keep-alive connection was closed sees that request fail (issues
+  #5921, #7804).
 - **A listener that stops serving is rebound.** A started listener whose accept
   loop later ends — cleanly, with an error, or by panic — is reaped on the next
   reconcile, surfaced as a bind failure, and rebound; finished drains are reaped

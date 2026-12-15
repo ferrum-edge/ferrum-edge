@@ -179,6 +179,9 @@ pub struct InjectorConfig {
     pub udp_outbound_port: u16,
     /// Firewall mark stamped on TPROXY'd UDP datagrams.
     pub tproxy_mark: u32,
+    /// Keep UDP port 53 captured (`FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED`);
+    /// by default the UDP chains let DNS through (issue #7852).
+    pub udp_dns_capture_enabled: bool,
     pub trust_domain: String,
     pub tls_cert_path: Option<String>,
     pub tls_key_path: Option<String>,
@@ -249,6 +252,7 @@ impl InjectorConfig {
             // no injector representation.
             udp_host_netns_enabled: _,
         } = udp_capture_settings_from_env()?;
+        let udp_dns_capture_enabled = crate::capture::udp_dns_capture_enabled_from_env()?;
         let trust_domain = resolve_ferrum_var("FERRUM_INJECTOR_TRUST_DOMAIN")
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_INJECTOR_TRUST_DOMAIN.to_string());
@@ -287,6 +291,7 @@ impl InjectorConfig {
             udp_capture_enabled,
             udp_outbound_port,
             tproxy_mark,
+            udp_dns_capture_enabled,
             trust_domain,
             tls_cert_path,
             tls_key_path,
@@ -2219,6 +2224,7 @@ fn capture_config(config: &InjectorConfig, pod: &Value) -> Result<CaptureConfig,
     capture.udp_capture_enabled = sidecar_udp_capture_active(config);
     capture.udp_outbound_port = config.udp_outbound_port;
     capture.tproxy_mark = config.tproxy_mark;
+    capture.udp_dns_capture_enabled = config.udp_dns_capture_enabled;
 
     // CIDR resolution layered on top of injector-level defaults:
     //   - `includeOutboundIPRanges` REPLACES the env-derived include list when
@@ -2796,6 +2802,7 @@ mod tests {
             udp_capture_enabled: false,
             udp_outbound_port: crate::capture::DEFAULT_UDP_OUTBOUND_PORT,
             tproxy_mark: crate::capture::DEFAULT_TPROXY_MARK,
+            udp_dns_capture_enabled: false,
             trust_domain: "cluster.local".to_string(),
             tls_cert_path: None,
             tls_key_path: None,

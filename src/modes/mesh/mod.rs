@@ -1542,28 +1542,14 @@ impl MeshRuntimeConfig {
         // emits NO listener here (a second, inert host-netns listener on the same
         // port would be misleading and receive no pod traffic).
         //
-        // Any OTHER topology has no UDP relay at all: warn ONCE and capture
-        // nothing — UDP passes through un-captured rather than being black-holed.
-        // `listener_plan()` is called many times (serving, predicates, tests), so
-        // the warn is gated behind a `Once` to avoid log spam.
+        // Any OTHER topology has no UDP relay at all and captures nothing — UDP
+        // passes through un-captured rather than being black-holed. Its one-time
+        // warning is logged at mesh startup
+        // ([`warn_if_udp_capture_has_no_relay`], issue #7786): `listener_plan()`
+        // only reaches this helper from the Sidecar and Ambient arms.
         match self.topology {
             MeshTopology::Sidecar => {}
-            MeshTopology::Ambient => return None,
-            _ => {
-                static UDP_RELAY_UNSUPPORTED_WARN: std::sync::Once = std::sync::Once::new();
-                UDP_RELAY_UNSUPPORTED_WARN.call_once(|| {
-                    warn!(
-                        topology = %sanitize_startup_scalar(format!("{:?}", self.topology)),
-                        "FERRUM_MESH_CAPTURE_UDP_ENABLED is set but UDP egress is only supported on \
-                         the Ambient (per-pod-netns producer, datagram-over-HBONE over :15008) and \
-                         Sidecar (current-netns listener, datagram-over-mesh-mTLS over :15006) \
-                         topologies. This topology has no UDP relay, so no UDP capture is emitted — \
-                         UDP egress passes through un-captured rather than being captured and \
-                         dropped. Disable the flag to silence this warning."
-                    );
-                });
-                return None;
-            }
+            _ => return None,
         }
         // Bind the capture port on the DUAL-STACK IPv6 WILDCARD (`[::]`), not the
         // configured outbound IP (codex r1 P2) and not a family-following v4/v6
@@ -3101,6 +3087,9 @@ fn node_waypoint_udp_resource_id(
 ///   Kubernetes identity bound (the generated proxy/upstream id would be
 ///   invalid or another collision class),
 /// - a port already claimed by a mesh runtime listener (`listener_plan()`),
+/// - a port the stream-proxy validator reserves for the gateway's own
+///   proxy/admin/CP gRPC listeners (`publish_gateway_reserved_ports`, issue
+///   #7855): materializing it would fail validation for the whole slice,
 /// - a port already claimed by another stream proxy in this generation,
 /// - a port whose claimants disagree on frontend posture (`udp` beside `dtls`):
 ///   a shared socket is built from ONE posture before any route can be
@@ -3131,6 +3120,23 @@ fn node_waypoint_udp_resource_id(
 /// live process-global steering datapath. Preparation is not commit —
 /// `apply_destination_rules`, validation, and revision acceptance can still
 /// reject the candidate, and read-only callers reach this path too.
+/// The ports this process's stream-proxy validator reserves
+/// ([`EnvConfig::reserved_gateway_ports`]: proxy HTTP/HTTPS, admin HTTP/HTTPS,
+/// CP gRPC, and the mesh UDP capture port where it binds), published by mesh
+/// startup from the same `EnvConfig` the serving `ProxyState` validates with
+/// (issue #7855). Empty until published, so read-only callers that never serve
+/// keep the previous behavior.
+static GATEWAY_RESERVED_PORTS: std::sync::LazyLock<arc_swap::ArcSwap<HashSet<u16>>> =
+    std::sync::LazyLock::new(|| arc_swap::ArcSwap::from_pointee(HashSet::new()));
+
+/// Publish the gateway-reserved ports the NodeWaypoint UDP/DTLS materializer
+/// must skip (issue #7855). Mesh startup calls this with
+/// [`EnvConfig::reserved_gateway_ports`].
+#[doc(hidden)]
+pub fn publish_gateway_reserved_ports(ports: HashSet<u16>) {
+    GATEWAY_RESERVED_PORTS.store(Arc::new(ports));
+}
+
 fn materialize_node_waypoint_udp_listeners(
     config: &mut GatewayConfig,
     runtime: &MeshRuntimeConfig,
@@ -3171,6 +3177,19 @@ fn materialize_node_waypoint_udp_listeners(
         .map(|listener| listener.addr.port())
         .filter(|port| *port != 0)
         .collect();
+    // Ports the proxy's own stream-proxy validator reserves (proxy/admin/CP
+    // gRPC listeners, issue #7855). A Service on one of them would be
+    // materialized and then fail `validate_stream_proxy_port_conflicts`, which
+    // is fatal outside DP mode: the WHOLE slice would be rejected, freezing the
+    // node's config (policy changes included) until the Service went away.
+    // Skipping only that claimant keeps the rest of the slice applying.
+    reserved_ports.extend(
+        GATEWAY_RESERVED_PORTS
+            .load()
+            .iter()
+            .copied()
+            .filter(|port| *port != 0),
+    );
     // Ports already claimed by a stream proxy in THIS generation (VirtualService
     // L4 routes, sidecar ingress binds, …). Those were materialized earlier and
     // win; a datagram listener never shares a port with them.
@@ -3229,7 +3248,8 @@ fn materialize_node_waypoint_udp_listeners(
                     namespace = %sanitize_startup_scalar(service.namespace.to_string()),
                     service_port = %sanitize_startup_scalar(service_port.port.to_string()),
                     "Skipping NodeWaypoint UDP/DTLS listener: the port is already claimed by a \
-                     mesh runtime listener or another stream proxy in this generation"
+                     mesh runtime listener, a gateway proxy/admin listener, or another stream \
+                     proxy in this generation"
                 );
                 continue;
             }
@@ -9450,10 +9470,13 @@ fn authoritative_sidecar_l4_source<'a>(
     if mesh_slice.workload_spiffe_id.as_deref() != Some(local_spiffe) {
         return None;
     }
-    let source = mesh_slice
-        .local_inbound_workloads
-        .as_deref()
-        .unwrap_or(mesh_slice.workloads.as_slice());
+    let (source, services) = match mesh_slice.local_inbound_workloads.as_deref() {
+        Some(local) => (local, mesh_slice.local_inbound_services.as_slice()),
+        None => (
+            mesh_slice.workloads.as_slice(),
+            mesh_slice.services.as_slice(),
+        ),
+    };
     let local_cluster = mesh_slice
         .multi_cluster
         .as_ref()
@@ -9462,6 +9485,8 @@ fn authoritative_sidecar_l4_source<'a>(
         source,
         local_spiffe,
         &mesh_slice.labels,
+        mesh_slice.labels_ambiguous,
+        services,
         local_cluster,
     );
     let first = *workloads.first()?;
@@ -11693,6 +11718,8 @@ fn materialize_sidecar_inbound_proxies(
         local_workload_src,
         local_spiffe,
         sidecar_labels,
+        mesh_slice.labels_ambiguous,
+        inbound_services,
         local_cluster,
     ) {
         // Route inbound traffic for the service(s) this workload backs — its own
@@ -21914,6 +21941,10 @@ pub async fn run(
         .to_string();
     let runtime = MeshRuntimeConfig::from_env_config(&env_config)
         .map_err(|e| anyhow::anyhow!("invalid mesh runtime configuration: {e}"))?;
+    // Issue #7855: the NodeWaypoint UDP/DTLS materializer must skip every port
+    // the proxy's stream-proxy validator reserves, or one Service on such a
+    // port fails validation for the whole slice.
+    publish_gateway_reserved_ports(env_config.reserved_gateway_ports());
 
     // Issue #4249: arm the authoritative node-local enrolled-pod registry
     // BEFORE the bootstrap config is built, so the very first applied
@@ -22419,6 +22450,31 @@ type PreparedMeshRuntimeBeforeOwner = (
 /// Ambient is the only topology whose proxy runs OUTSIDE the workload pod netns,
 /// which is the entire premise of the placement; every other topology either
 /// captures UDP from inside the pod netns (Sidecar) or has no UDP relay at all.
+/// Log the one-time startup warning for `FERRUM_MESH_CAPTURE_UDP_ENABLED=true`
+/// on a topology with no UDP relay (issue #7786). Returns whether it warned.
+///
+/// Only Sidecar (current-netns listener) and Ambient (per-pod-netns or host
+/// producer) relay captured UDP. Every other topology emits no capture
+/// listener, so UDP passes through un-captured. The warning used to live in
+/// `udp_capture_listener()`, which `listener_plan()` reaches only from the
+/// Sidecar and Ambient arms, so it was never logged. Called once from
+/// `prepare_mesh_runtime_before_owner`.
+fn warn_if_udp_capture_has_no_relay(topology: MeshTopology, udp_capture_enabled: bool) -> bool {
+    if !udp_capture_enabled || matches!(topology, MeshTopology::Sidecar | MeshTopology::Ambient) {
+        return false;
+    }
+    warn!(
+        topology = topology.as_str(),
+        "FERRUM_MESH_CAPTURE_UDP_ENABLED is set but UDP egress is only supported on \
+         the Ambient (per-pod-netns producer, datagram-over-HBONE over :15008) and \
+         Sidecar (current-netns listener, datagram-over-mesh-mTLS over :15006) \
+         topologies. This topology has no UDP relay, so no UDP capture is emitted — \
+         UDP egress passes through un-captured rather than being captured and \
+         dropped. Disable the flag to silence this warning."
+    );
+    true
+}
+
 pub fn validate_udp_host_netns_placement(
     topology: MeshTopology,
     settings: &crate::capture::UdpCaptureSettings,
@@ -22456,6 +22512,7 @@ fn prepare_mesh_runtime_before_owner(
     // a non-Helm deployment.
     validate_udp_host_netns_placement(runtime.topology, &udp_capture_settings)
         .map_err(|e| anyhow::anyhow!("Invalid mesh UDP capture settings: {e}"))?;
+    warn_if_udp_capture_has_no_relay(runtime.topology, udp_capture_settings.udp_capture_enabled);
 
     // Same contract for the NodeWaypoint transparent inbound capture listener
     // (issue #3287). `transparent_inbound_capture_listener()` feeding
@@ -24424,6 +24481,8 @@ fn selectable_inbound_peer_auth_ports(
         local_workload_src,
         local_spiffe,
         &slice.labels,
+        slice.labels_ambiguous,
+        services,
         local_cluster,
     );
 
@@ -24509,10 +24568,13 @@ fn slice_resolves_local_workload(slice: &MeshSlice, runtime: &MeshRuntimeConfig)
     let Some(local_spiffe) = runtime.workload_spiffe_id.as_deref() else {
         return false;
     };
-    let local_workload_src = slice
-        .local_inbound_workloads
-        .as_deref()
-        .unwrap_or(slice.workloads.as_slice());
+    let (services, local_workload_src): (
+        &[crate::modes::mesh::config::MeshService],
+        &[crate::modes::mesh::config::Workload],
+    ) = match slice.local_inbound_workloads.as_deref() {
+        Some(workloads) => (slice.local_inbound_services.as_slice(), workloads),
+        None => (slice.services.as_slice(), slice.workloads.as_slice()),
+    };
     let local_cluster = slice
         .multi_cluster
         .as_ref()
@@ -24521,6 +24583,8 @@ fn slice_resolves_local_workload(slice: &MeshSlice, runtime: &MeshRuntimeConfig)
         local_workload_src,
         local_spiffe,
         &slice.labels,
+        slice.labels_ambiguous,
+        services,
         local_cluster,
     )
     .is_empty()
@@ -27460,6 +27524,9 @@ fn start_federation_poller_reconcile_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut updates = mesh_state.subscribe_applied();
+        // Edge-triggered: warn when an applied slice starts polling federation
+        // it cannot use, not on every apply while it stays that way.
+        let mut unused_federation_warning = federation::UnusedFederationWarning::default();
         loop {
             if *shutdown_rx.borrow() {
                 manager.shutdown();
@@ -27472,6 +27539,26 @@ fn start_federation_poller_reconcile_task(
                 .as_ref()
                 .and_then(|slice| slice.multi_cluster.as_ref());
             manager.reconcile(multi_cluster);
+
+            let unused_federation = manager.running_cluster_count() > 0
+                && federation::polled_federation_lacks_trust_bundle_set(
+                    snapshot
+                        .as_ref()
+                        .as_ref()
+                        .and_then(|slice| slice.trust_bundles.as_ref()),
+                    multi_cluster,
+                );
+            if unused_federation_warning.observe(unused_federation) {
+                warn!(
+                    "Mesh config declares RemoteCluster.federation_endpoint but no \
+                     trust_bundles: polled federation bundles are fetched but cannot join \
+                     the effective trust set, so remote trust domains stay untrusted. Add \
+                     mesh.trust_bundles with the local trust domain's bundle and a federated \
+                     bootstrap bundle for each distinct remote trust domain other than the \
+                     local one to use polled federation, and drop federation_endpoint from \
+                     any remote cluster in the local trust domain"
+                );
+            }
 
             tokio::select! {
                 changed = updates.changed() => {
@@ -29723,6 +29810,10 @@ fn spawn_orig_dst_bridge_task(
 #[cfg(test)]
 #[path = "../../../tests/support/mesh_diagnostic_capture.rs"]
 mod diagnostic_capture;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/gateway_core/mesh_udp_capture_no_relay_tests.rs"]
+mod udp_capture_no_relay_tests;
 
 #[cfg(test)]
 mod tests {
