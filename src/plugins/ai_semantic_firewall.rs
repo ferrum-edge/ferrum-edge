@@ -2703,14 +2703,17 @@ impl Plugin for AiSemanticFirewall {
     /// whatever `Content-Type` the client declared: a backend that parses JSON
     /// regardless of the header would otherwise receive a mislabeled prompt
     /// that was never buffered, so never inspected. The hooks below sniff the
-    /// buffered bytes and leave a genuinely non-JSON body alone.
+    /// buffered bytes and leave a genuinely non-JSON body alone. Only a native
+    /// gRPC label (a `grpc_web` translation) is left unbuffered: a body under
+    /// an untranslated gRPC-Web label is sniffed too (see
+    /// `declares_json_document`).
     fn should_buffer_request_body(&self, ctx: &RequestContext) -> bool {
         self.requires_request_body_before_before_proxy()
             && is_inspected_request_method(&ctx.method)
             && !ctx
                 .headers
                 .get("content-type")
-                .is_some_and(|content_type| is_framed_grpc_content_type(content_type))
+                .is_some_and(|content_type| is_native_grpc_label(content_type))
     }
 
     /// When an oversized governed body would be refused anyway (enforce mode,
@@ -2736,10 +2739,10 @@ impl Plugin for AiSemanticFirewall {
             return PluginResult::Continue;
         }
         let content_type = headers.get("content-type").map(String::as_str);
-        if content_type.is_some_and(is_framed_grpc_content_type) {
+        if content_type.is_some_and(is_native_grpc_label) {
             return PluginResult::Continue;
         }
-        let json_content_type = content_type.is_some_and(is_json_content_type);
+        let json_content_type = content_type.is_some_and(declares_json_document);
         // Request decompression runs later in `transform_request_body`. Defer
         // encoded JSON to the final backend-visible hook, where it is either
         // plaintext and inspectable or still encoded and failed closed.
@@ -2843,12 +2846,12 @@ impl Plugin for AiSemanticFirewall {
             return PluginResult::Continue;
         }
         let content_type = header_value(headers, "content-type");
-        if content_type.is_some_and(is_framed_grpc_content_type) {
+        if content_type.is_some_and(is_native_grpc_label) {
             return PluginResult::Continue;
         }
 
         let was_governed = self.request_hash(ctx).is_some();
-        let json_content_type = content_type.is_some_and(is_json_content_type);
+        let json_content_type = content_type.is_some_and(declares_json_document);
         if !json_content_type && !looks_like_json(body) && !was_governed {
             return PluginResult::Continue;
         }
@@ -9066,6 +9069,22 @@ fn skip_streaming_marker_set(ctx: &RequestContext) -> bool {
         .get(STREAM_SKIP_REQUESTED_KEY)
         .map(String::as_str)
         == Some("true")
+}
+
+/// A native gRPC request label: the request (or a `grpc_web` translation,
+/// which stamps this label before any body hook runs) carries length-prefixed
+/// frames owned by the gRPC machinery, never a bare JSON prompt.
+fn is_native_grpc_label(content_type: &str) -> bool {
+    crate::proxy::backend_dispatch::is_native_grpc_content_type(content_type.as_bytes())
+}
+
+/// Whether a request label declares a bare JSON document. Framed gRPC and
+/// gRPC-Web media types end in `+json` but carry frames, so an UNTRANSLATED
+/// gRPC-Web label is not declared JSON: like any other non-JSON label it is
+/// sniffed, so genuine frames pass and a bare JSON prompt under it is
+/// inspected.
+fn declares_json_document(content_type: &str) -> bool {
+    is_json_content_type(content_type) && !is_framed_grpc_content_type(content_type)
 }
 
 /// Body-bearing methods whose request bodies this plugin inspects.
