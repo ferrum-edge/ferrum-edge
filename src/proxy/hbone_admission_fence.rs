@@ -1848,10 +1848,51 @@ impl HboneAdmissionFence {
         if self.sweeps_requested.load(Ordering::SeqCst) != admission_sweep_epoch {
             self.request_sweep();
         }
+        // The maximum is anchored at CONNECT receipt, and the request path
+        // spends a full backend dial before reaching here: with a short
+        // maximum and a slow backend, a tunnel can arrive already past it.
+        // Revoke it NOW rather than through the watcher, so the token is
+        // cancelled before the relay starts and the relay — which polls the
+        // revocation ahead of either direction — moves no byte (issue #7764).
+        // Every refusal gate was just applied by the CONNECT path, so the
+        // lifetime is the attribution; a leaf that has ALSO lapsed is left to
+        // the watcher's `peer_expired` path, as before.
+        if tunnel.inner.lifetime_elapsed()
+            && !tunnel
+                .inner
+                .leaf_deadline()
+                .is_some_and(|leaf| tokio::time::Instant::now() >= leaf)
+        {
+            let reason = HboneRevocationReason::AuthenticatedStreamMaxLifetime;
+            if tunnel.claim_revocation(reason) {
+                self.account_revocation(&tunnel, reason);
+                debug!(
+                    proxy_id = %tunnel.inner.snapshot.proxy.id,
+                    reason = reason.as_str(),
+                    "Revoked an HBONE tunnel at admission: its authenticated-stream maximum \
+                     lifetime elapsed before the tunnel was registered"
+                );
+                tunnel.publish_revocation();
+            }
+            return tunnel;
+        }
         if let Some(deadline) = tunnel.authorization_deadline() {
             self.arm_expiry_watcher(deadline);
         }
         tunnel
+    }
+
+    /// Count one claimed revocation on the fence's own counters and on
+    /// `ferrum_mesh_hbone_tunnel_revocations_total`. Called BEFORE the
+    /// cancellation edge is published: the relay and every `revocations()`
+    /// reader wake on that edge, so a counter incremented afterwards is
+    /// observably missing exactly when someone looks. `Release` pairs with the
+    /// `Acquire` load in `revocations()` through the cancellation's own
+    /// ordering.
+    fn account_revocation(&self, tunnel: &AdmittedHboneTunnel, reason: HboneRevocationReason) {
+        self.revocations[reason.index()].fetch_add(1, Ordering::Release);
+        crate::plugins::prometheus_metrics::global_registry()
+            .record_hbone_tunnel_revocation(&tunnel.inner.snapshot.proxy.id, reason);
     }
 
     /// Make sure the bounded expiry watcher is running and will not sleep past
@@ -2192,14 +2233,8 @@ impl HboneAdmissionFence {
             };
             if tunnel.claim_revocation(reason) {
                 revoked += 1;
-                // Account BEFORE the cancellation edge is published: the relay
-                // and every `revocations()` reader wake on that edge, so a
-                // counter incremented afterwards is observably missing exactly
-                // when someone looks. `Release` pairs with the `Acquire` load in
-                // `revocations()` through the cancellation's own ordering.
-                self.revocations[reason.index()].fetch_add(1, Ordering::Release);
-                crate::plugins::prometheus_metrics::global_registry()
-                    .record_hbone_tunnel_revocation(&tunnel.inner.snapshot.proxy.id, reason);
+                // Account BEFORE the cancellation edge is published.
+                self.account_revocation(&tunnel, reason);
                 // Per-TUNNEL record at `debug`: a namespace-wide DENY across a
                 // few thousand live tunnels emits one of these each, which is
                 // drill-down, not an operator event. The per-SWEEP `info!`
