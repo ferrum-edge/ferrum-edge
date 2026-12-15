@@ -1023,8 +1023,9 @@ impl<R: NodeWaypointUdpInterfaceResolver> NodeWaypointUdpSourceIndexManager<R> {
         };
         info!(
             poll_interval_ms = self.poll_interval.as_millis() as u64,
-            "NodeWaypoint UDP/DTLS source-identity index started; scoped AuthorizationPolicy is \
-             enforced per source pod for captured UDP/DTLS instead of disabling the ports"
+            "NodeWaypoint UDP/DTLS source-identity index started; captured UDP/DTLS sessions are \
+             attributed per source pod and authorized against their destination workloads' scoped \
+             AuthorizationPolicy instead of disabling the ports"
         );
         let mut ticker = tokio::time::interval(self.poll_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

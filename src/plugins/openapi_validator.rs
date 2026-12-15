@@ -1227,6 +1227,11 @@ impl OpenapiValidator {
         ctx: &mut RequestContext,
         side: ValidationSide,
     ) -> PluginResult {
+        if side == ValidationSide::Request {
+            ctx.plugin_state_mut()
+                .openapi_validator_unknown_operation_reported
+                .insert(self.instance_id);
+        }
         self.handle_violation_with_status(
             ctx,
             side,
@@ -1235,6 +1240,16 @@ impl OpenapiValidator {
             None,
             Some(UNMATCHED_OPERATION_TITLE),
         )
+    }
+
+    /// Whether this instance's request side already reported "no operation
+    /// matched" for this request.
+    fn request_reported_unknown_operation(&self, ctx: &RequestContext) -> bool {
+        ctx.plugin_state().is_some_and(|state| {
+            state
+                .openapi_validator_unknown_operation_reported
+                .contains(&self.instance_id)
+        })
     }
 
     /// `status_override` selects a protocol-appropriate status for a violation
@@ -1880,7 +1895,15 @@ impl Plugin for OpenapiValidator {
             return PluginResult::Continue;
         }
         let Some(matched) = self.operation_for_context(ctx) else {
-            if self.fail_on_unknown_operation {
+            // An unmatched operation is a request-contract fact. When the
+            // request side already reported it (`block` refuses the request,
+            // so only `log_only` gets here), reporting it again would
+            // overwrite `openapi_validator.action` with
+            // `logged_response_mismatch` and blame a response that was never
+            // validated against anything (issue #7655). Record the skip
+            // instead; report it here only if this instance's request side
+            // did not.
+            if self.fail_on_unknown_operation && !self.request_reported_unknown_operation(ctx) {
                 return self.handle_unknown_operation_violation(ctx, ValidationSide::Response);
             }
             self.mark_skip(ctx, "no_match");

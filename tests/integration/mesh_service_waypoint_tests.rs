@@ -1061,6 +1061,128 @@ fn slice_filter_does_not_stamp_service_binding_evidence_for_unknown_waypoint_for
     );
 }
 
+/// A root-namespace policy targeting `GatewayClass istio-waypoint` with `action`.
+fn class_wide_policy(
+    action: ferrum_edge::modes::mesh::config::PolicyAction,
+) -> ferrum_edge::modes::mesh::config::MeshPolicy {
+    ferrum_edge::modes::mesh::config::MeshPolicy {
+        name: "class-wide".to_string(),
+        namespace: "istio-system".to_string(),
+        scope: ferrum_edge::modes::mesh::config::PolicyScope::TargetRefs {
+            attachments: vec![
+                ferrum_edge::modes::mesh::config::PolicyTargetAttachment::GatewayClass {
+                    name: "istio-waypoint".to_string(),
+                },
+            ],
+        },
+        rules: vec![ferrum_edge::modes::mesh::config::MeshRule {
+            action,
+            ..ferrum_edge::modes::mesh::config::MeshRule::default()
+        }],
+    }
+}
+
+/// The `api-waypoint` slice built from translated objects plus `policy`.
+fn translated_waypoint_slice_with_policy(
+    objects: Vec<K8sObject>,
+    policy: ferrum_edge::modes::mesh::config::MeshPolicy,
+) -> MeshSlice {
+    let mut cfg = translate_objects(objects);
+    cfg.mesh
+        .as_mut()
+        .expect("mesh config emitted")
+        .mesh_policies
+        .push(policy);
+    let request = MeshSliceRequest {
+        namespace: "default".to_string(),
+        ..Default::default()
+    }
+    .with_waypoint_name(Some("api-waypoint".to_string()));
+    MeshSlice::from_gateway_config(&cfg, request)
+}
+
+/// A Service naming its waypoint with `istio.io/use-waypoint` while no
+/// waypoint-class Gateway of that name is translated yields a binding with the
+/// Service bound and no class. The waypoint serves that Service, so an
+/// enforcing GatewayClass-targeted policy rides its slice and `mesh_authz`
+/// refuses the generation until the Gateway records the class.
+#[test]
+fn k8s_service_only_waypoint_binding_carries_an_enforcing_class_policy_and_is_refused() {
+    use ferrum_edge::modes::mesh::config::PolicyAction;
+
+    let cfg = translate_objects(vec![service_with_use_waypoint("reviews", "api-waypoint")]);
+    let binding = cfg
+        .mesh
+        .as_ref()
+        .expect("mesh config emitted")
+        .waypoint_bindings
+        .iter()
+        .find(|b| b.name == "api-waypoint")
+        .expect("Service-only binding present");
+    assert_eq!(binding.gateway_class_name, None);
+    assert_eq!(
+        binding.services,
+        vec![MeshWaypointServiceRef {
+            namespace: "default".to_string(),
+            name: "reviews".to_string(),
+        }]
+    );
+
+    for action in [
+        PolicyAction::Deny,
+        PolicyAction::Allow,
+        PolicyAction::Custom {
+            provider: "ext-authz".to_string(),
+        },
+    ] {
+        let slice = translated_waypoint_slice_with_policy(
+            vec![service_with_use_waypoint("reviews", "api-waypoint")],
+            class_wide_policy(action.clone()),
+        );
+        assert_eq!(slice.waypoint_gateway_class, None);
+        assert_eq!(
+            slice
+                .mesh_policies
+                .iter()
+                .map(|policy| policy.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["class-wide"],
+            "{action:?}: the enforcing class policy must ride the Service-only binding's slice"
+        );
+        let error = ferrum_edge::plugins::mesh::authz::MeshAuthz::new(
+            &serde_json::json!({ "mesh_slice": slice }),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{action:?}: the Service-only binding's slice must be refused"));
+        assert!(
+            error.contains("no authoritative waypoint gateway class"),
+            "{action:?}: unexpected refusal: {error}"
+        );
+    }
+
+    // Once the waypoint-class Gateway is translated, the binding records the
+    // class and the policy attaches through it.
+    let slice = translated_waypoint_slice_with_policy(
+        vec![
+            waypoint_gateway("api-waypoint", HashMap::new()),
+            service_with_use_waypoint("reviews", "api-waypoint"),
+        ],
+        class_wide_policy(PolicyAction::Deny),
+    );
+    assert_eq!(
+        slice.waypoint_gateway_class.as_deref(),
+        Some("istio-waypoint")
+    );
+    assert_eq!(
+        slice
+            .mesh_policies
+            .iter()
+            .map(|policy| policy.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["class-wide"]
+    );
+}
+
 /// ServiceWaypoint L7 termination on HBONE `:15008` over real tunnels
 /// (issue #7501).
 mod l7_termination;
