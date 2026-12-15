@@ -341,6 +341,9 @@ time = "0.3"
 instant-acme = { version = "0.8.5", default-features = false, features = ["hyper-rustls", "rcgen", "time", "x509-parser"], optional = true }
 cryptoki = { version = "0.12", optional = true }
 vaultrs = { version = "0.8", optional = true }
+# Already in the graph through `vaultrs`; named directly only so a Vault
+# transport failure can be classified by its typed variant (issue #7711).
+rustify = { version = "0.7", default-features = false, optional = true }
 # aws-config >= 1.12 and aws-sdk-secretsmanager >= 1.120 are the first lines whose
 # whole SDK graph (sts/sso/ssooidc included) requires aws-smithy-json ^0.63, so
 # the direct `aws-smithy-json` floor below unifies with the SDK (issue #6755).
@@ -536,7 +539,7 @@ test-support = []
 acme = ["dep:instant-acme", "dep:hyper-rustls"]
 pkcs11 = ["dep:cryptoki"]
 cloud-secrets = ["secrets-vault", "secrets-aws", "secrets-gcp", "secrets-azure"]
-secrets-vault = ["dep:vaultrs"]
+secrets-vault = ["dep:vaultrs", "dep:rustify"]
 secrets-aws = ["dep:aws-config", "dep:aws-sdk-secretsmanager", "dep:aws-smithy-json"]
 secrets-gcp = [
     "dep:google-cloud-secretmanager-v1",
@@ -701,7 +704,7 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 # 0-RTT read) surfaces ahead of buffered bytes, as in stock h3.
 #
 # Retirement plan: when h3 ships a release with the fix, bump the `h3` floor.
-# The vendor copy also carries h3 patches 002-005 (co-retirement group
+# The vendor copy also carries h3 patches 002-006 (co-retirement group
 # `h3-all`; production uses patch 005's `max_buffered_frame_len`), so only once
 # all of them are upstream remove the `h3` entry from every `[patch.crates-io]`
 # table (here, in `fuzz/Cargo.toml` and in `tests/performance/mesh/Cargo.toml`),

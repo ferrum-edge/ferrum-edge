@@ -2741,6 +2741,12 @@ pub struct RequestContext {
     /// or framing headers. Kept out of public metadata so a client or plugin
     /// cannot forge cache eligibility.
     replay_request_body_empty_proven: bool,
+    /// The `content-length` an HTTP/3 client declared on the wire, read once at
+    /// admission before any plugin can rewrite request headers (issue #7679).
+    /// Every native-H3 request-body reader checks the DATA it receives against
+    /// it (RFC 9114 §4.1.2). `None` when no usable length was declared or the
+    /// request is not HTTP/3; HTTP/1.1 framing and h2 enforce their own.
+    h3_wire_request_content_length: Option<u64>,
     /// Whether query-param materialization has already populated
     /// `query_params`. Keeps materialization one-shot while preserving
     /// `raw_query_string` for inspection.
@@ -3210,6 +3216,11 @@ pub struct RequestContext {
     /// Kept private so request metadata cannot suppress transforms or inspection,
     /// and unrelated synthetic short-circuits cannot opt into the skip.
     pub(crate) finalized_response_replay: bool,
+    /// Set by a `response_caching` HIT that replays a `HEAD` response stored
+    /// without `Content-Length`. The representation length is unknown, so the
+    /// shared synthetic finalizer must not advertise the empty replay body's
+    /// `0` (#7652). Private, like `finalized_response_replay`.
+    pub(crate) head_replay_length_unknown: bool,
     /// A semantic-cache hit contains decoded JSON, so its transport encoding
     /// must be planned after the synthetic response's final header rules.
     /// Private provenance keeps ordinary rejection responses out of this path.
@@ -5013,6 +5024,7 @@ impl RequestContext {
             query_credential_scans: None,
             outbound_query_string: None,
             replay_request_body_empty_proven: false,
+            h3_wire_request_content_length: None,
             query_params_materialized: false,
             query_params: HashMap::new(),
             matched_proxy: None,
@@ -5088,6 +5100,7 @@ impl RequestContext {
             json_scan_memo: crate::util::json_dup_keys::JsonScanMemo::default(),
             governed_request_body_plaintext: None,
             finalized_response_replay: false,
+            head_replay_length_unknown: false,
             semantic_cache_response_replay: false,
             response_policy_stamp: None,
             response_presentation_policy_digest: None,
@@ -6729,6 +6742,7 @@ impl RequestContext {
             query_credential_scans: None,
             outbound_query_string: self.outbound_query_string.clone(),
             replay_request_body_empty_proven: self.replay_request_body_empty_proven,
+            h3_wire_request_content_length: self.h3_wire_request_content_length,
             // Carry the materialization state with the query strings. Leaving
             // the flag `false` next to a published outbound query would let a
             // later materialization pass resurrect the *pre-transform* raw
@@ -6877,6 +6891,7 @@ impl RequestContext {
             // not describe the bytes it was given.
             governed_request_body_plaintext: None,
             finalized_response_replay: self.finalized_response_replay,
+            head_replay_length_unknown: self.head_replay_length_unknown,
             semantic_cache_response_replay: self.semantic_cache_response_replay,
             response_policy_stamp: self.response_policy_stamp.clone(),
             response_presentation_policy_digest: self.response_presentation_policy_digest,
@@ -8568,6 +8583,20 @@ impl RequestContext {
     #[inline]
     pub(crate) fn replay_request_body_empty_proven(&self) -> bool {
         self.replay_request_body_empty_proven
+    }
+
+    /// Record the `content-length` the HTTP/3 client declared, at admission
+    /// (issue #7679). Only the H3 frontend calls this.
+    #[inline]
+    pub(crate) fn set_h3_wire_request_content_length(&mut self, declared: Option<u64>) {
+        self.h3_wire_request_content_length = declared;
+    }
+
+    /// The client's own declared request `content-length` on HTTP/3, for the
+    /// RFC 9114 §4.1.2 DATA-length check (`H3RequestBodyLength`).
+    #[inline]
+    pub(crate) fn h3_wire_request_content_length(&self) -> Option<u64> {
+        self.h3_wire_request_content_length
     }
 
     /// Record the client's original request target after canonicalization
