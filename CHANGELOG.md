@@ -269,6 +269,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `response_committed` observers (releasing pre-wire `request_deduplication`
   in-flight ownership on the two pre-wire refusals).
 
+- **Security: the Sidecar SVID-mTLS HTTP pool no longer reuses a connection past its
+  credentials' lifetime.** On a `Sidecar`-topology mesh data plane (and the
+  Gateway-to-Mesh bridge with `topology: sidecar`), a pooled outbound
+  connection to a destination sidecar kept carrying new requests after the
+  destination's SVID had expired, for as long as traffic kept it warm, while
+  a fresh dial to the same peer was refused. The pool now records the
+  earliest of the peer leaf's `notAfter`, the gateway leaf's `notAfter` and
+  the CRL `nextUpdate` at the handshake, and never hands the connection to a
+  new request past it, matching the HBONE pool and the raw-TCP tunnel lane.
+  Behaviour change: when a CRL in the configured list passes its `nextUpdate`
+  without a reload, connections of this pool are no longer reused, so each
+  request dials until the CRL is refreshed.
+
 - **`body_validator` accepts JSON Schemas up to its documented 32-level depth
   (#7670).** The generic 10-level plugin-config depth check ran first, so any
   `json_schema` / `response_json_schema` deeper than 9 levels (a payload only
