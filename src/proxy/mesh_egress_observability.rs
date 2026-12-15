@@ -199,6 +199,19 @@ impl CapturedMeshEgressLifecycle {
                 .and_then(|ctx| ctx.metadata.as_mut())
         {
             metadata.insert("mesh.destination.principal".to_string(), identity.clone());
+            // Report the pinned destination workload, as the HTTP dispatch
+            // overlay does (issue #7768).
+            if let Some((workload, app)) =
+                crate::plugins::mesh::telemetry_facts::pinned_destination_workload_labels(
+                    &target.tags,
+                )
+            {
+                metadata.insert(
+                    "mesh.destination.workload".to_string(),
+                    workload.into_owned(),
+                );
+                metadata.insert("mesh.destination.app".to_string(), app.into_owned());
+            }
         }
         // Selected target metadata is now stamped; finalize TCP opened once so
         // opened and closed share `mesh.destination.principal` when present.

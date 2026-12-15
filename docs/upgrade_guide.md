@@ -777,6 +777,56 @@ it. After adoption, leave `crds.install=true`. Do not set `crds.install=false`
 to silence the error. (The chart's former `crds.adoptExisting` confirmation
 value was removed; removed in #7299.)
 
+### Container images no longer preset listener ports (issue [#7676](https://github.com/ferrum-edge/ferrum-edge/issues/7676))
+
+Images up to 1.1.1 (`Dockerfile.release` and the `-ebpf` / `-ebpf-tools`
+images) set `FERRUM_PROXY_HTTP_PORT=8000`, `FERRUM_PROXY_HTTPS_PORT=8443`,
+`FERRUM_ADMIN_HTTP_PORT=9000` and `FERRUM_ADMIN_HTTPS_PORT=9443` in their
+environment. Environment variables outrank `ferrum.conf`, so a port key in a
+mounted settings file was ignored and the container still listened on the
+default ports. Images built after this change no longer preset these keys. The
+binary defaults are the same four ports, so a container that sets its ports
+with `-e`, chart values or not at all listens exactly as before.
+
+A port key in a mounted settings file now takes effect, unless the container
+environment (`-e`, chart values) sets the same key, which still outranks the
+file. A `0` in the file now disables that listener. A deployment that
+mounts a `ferrum.conf` with, for example, `FERRUM_PROXY_HTTP_PORT = 8080` and
+still publishes `-p 80:8000` (or points a Service `targetPort` or probe at
+`8000`) stops receiving traffic after the image upgrade, with no startup error.
+A port from the file can also collide with another listener's default, for
+example `FERRUM_PROXY_HTTP_PORT = 9000` against the default admin HTTP port,
+which now stops startup. With HTTP/3 enabled, the QUIC (UDP) listener and the
+default `Alt-Svc` advertisement follow `FERRUM_PROXY_HTTPS_PORT`; when clients
+reach it on a different public port, set `FERRUM_HTTP3_ADVERTISED_PORT`.
+
+The built-in `HEALTHCHECK` runs `ferrum-edge health` as a separate process. It
+reads the container environment and `FERRUM_CONF_PATH` (or a default location:
+`/app/ferrum.conf`, `/app/config/ferrum.conf`, `/etc/ferrum/ferrum.conf`), not
+a settings file passed to `run -s`. If that `-s` file sets
+`FERRUM_ADMIN_HTTP_PORT` (or sets it to `0` with an admin HTTPS port), the
+gateway now listens on the new admin port while the health check still probes
+`9000`, and the container reports unhealthy.
+
+A settings file that sets `FERRUM_ADMIN_HTTP_PORT = 0` without admin TLS
+(`FERRUM_ADMIN_TLS_CERT_PATH` and `FERRUM_ADMIN_TLS_KEY_PATH`) now leaves the
+gateway with no admin listener at all. The health check, which then tries
+HTTPS on the admin HTTPS port, finds nothing listening, so the container reports unhealthy even when the file
+is selected with `FERRUM_CONF_PATH`.
+
+**Operator action:** before upgrading, check every mounted settings file for
+`FERRUM_PROXY_HTTP_PORT`, `FERRUM_PROXY_HTTPS_PORT`, `FERRUM_ADMIN_HTTP_PORT` and
+`FERRUM_ADMIN_HTTPS_PORT`. Either remove those keys to keep the default ports,
+or update published ports, Service `targetPort`s and probes to the configured
+values. If a file sets `FERRUM_ADMIN_HTTP_PORT = 0`, configure admin TLS and
+override the built-in health check with one that can verify the admin
+certificate for its probe address, or use `ferrum-edge health --tls
+--tls-no-verify` for a self-signed certificate (see
+[docker.md](docker.md#health-check)). Select the settings file with
+`FERRUM_CONF_PATH` rather than `run -s` so the health check uses the same admin
+port as the gateway. Setting the ports with `-e` keeps the old behaviour,
+because the environment still outranks the settings file. See [docker.md → Variables the image presets](docker.md#variables-the-image-presets).
+
 ### Enabled mesh injector requires a webhook CA trust source (issue [#4433](https://github.com/ferrum-edge/ferrum-edge/issues/4433))
 
 `injector.enabled=true` with empty `injector.caBundle` previously omitted

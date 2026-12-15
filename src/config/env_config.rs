@@ -6734,6 +6734,37 @@ impl EnvConfig {
             || self.admin_tls_no_verify
     }
 
+    /// The settings that make [`Self::admin_https_explicitly_requested`] true,
+    /// by name (never value), in a fixed order, so a fail-closed diagnostic
+    /// can name the setting that actually requested admin HTTPS (#7784). A
+    /// path field that its `_SOURCE` spelling also populates names both, since
+    /// the resolved value does not record which one was set.
+    pub fn admin_https_request_signals(&self) -> Vec<&'static str> {
+        [
+            (self.admin_https_port_configured, "FERRUM_ADMIN_HTTPS_PORT"),
+            (
+                self.admin_tls_cert_path.is_some(),
+                "FERRUM_ADMIN_TLS_CERT_PATH (or FERRUM_ADMIN_TLS_CERT_SOURCE)",
+            ),
+            (
+                self.admin_tls_key_path.is_some(),
+                "FERRUM_ADMIN_TLS_KEY_PATH (or FERRUM_ADMIN_TLS_KEY_SOURCE)",
+            ),
+            (
+                self.admin_tls_client_ca_bundle_path.is_some(),
+                "FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH (or FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_SOURCE)",
+            ),
+            (
+                self.admin_tls_ocsp_response_source.is_some(),
+                "FERRUM_ADMIN_TLS_OCSP_RESPONSE_SOURCE",
+            ),
+            (self.admin_tls_no_verify, "FERRUM_ADMIN_TLS_NO_VERIFY=true"),
+        ]
+        .into_iter()
+        .filter_map(|(present, name)| present.then_some(name))
+        .collect()
+    }
+
     /// Classify the network exposure of the **plaintext** admin HTTP listener
     /// (`FERRUM_ADMIN_HTTP_PORT`). This is independent of whether an admin
     /// HTTPS listener is also configured: a TLS listener on the HTTPS port does

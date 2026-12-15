@@ -519,14 +519,17 @@ pub fn parse_body_rules(config: &Value) -> Result<Vec<BodyRule>, String> {
                 // arrays are inherently ambiguous (move? swap? overwrite?), and
                 // the forward path combined with `Vec::remove`'s leftward shift
                 // silently drops data when both paths target the same array.
-                // Users who need array mutation can compose `remove` + `add`.
+                // `remove` + `add` is no substitute: `add` never inserts into an
+                // array (an occupied index is skipped, a past-the-end index
+                // fails), so the removed element would be lost (#7734). A known
+                // array can be replaced whole with `update`.
                 let new_key_ref = new_key.as_deref().unwrap_or("");
                 let new_has_numeric_segment = new_key_path
                     .as_ref()
                     .is_some_and(|path| path.has_numeric_segment);
                 if key_path.has_numeric_segment || new_has_numeric_segment {
                     return Err(format!(
-                        "`rule[{idx}]`: body `rename` does not support array indices in `key` or `new_key` (got key={key:?}, new_key={new_key_ref:?}); use `remove` + `add` instead"
+                        "`rule[{idx}]`: body `rename` does not support array indices in `key` or `new_key` (got key={key:?}, new_key={new_key_ref:?}); body rules cannot move array elements (`add` never inserts into an array), so replace the whole array with `update` instead"
                     ));
                 }
             }
