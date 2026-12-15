@@ -39,7 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   body trailer frame from the backend trailers but never recorded the status,
   so transaction logs and the gRPC status metrics carried none. The mesh
   reframe now records the status that trailer frame carries, as the direct
-  gRPC and HTTP/3 bridge buffered reframes already did (#7811).
+  gRPC and HTTP/3 bridge buffered reframes already did (#7811). When a later
+  gateway terminal replaces that response (the gateway deadline, the final
+  authorization gate, or a response-phase plugin rejection), logs and metrics
+  now record the replacement's status instead of the replaced response's.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**

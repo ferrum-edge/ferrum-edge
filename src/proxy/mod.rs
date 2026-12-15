@@ -29403,6 +29403,37 @@ fn rebuild_plugin_rejection_response_headers(
     reject.body
 }
 
+/// A response-phase plugin rejection replaces a response whose gRPC status
+/// may already be recorded (a buffered gRPC-Web reframe records the rebuilt
+/// trailer frame's status, #8060). That status describes a response the client
+/// no longer receives, so drop it and record the rejection's own: a
+/// trailers-only `grpc-status` header, else the final trailer frame of a
+/// gRPC-Web body. A rejection with neither leaves the status unrecorded for the
+/// later buffered recorders, never the replaced response's.
+fn record_response_rejection_grpc_status<MS: std::hash::BuildHasher>(
+    metadata: &mut HashMap<String, String, MS>,
+    response_headers: &HashMap<String, String>,
+    body: &[u8],
+) {
+    metadata.remove("grpc_status");
+    metadata.remove("grpc_message");
+    metadata.remove(grpc_proxy::GRPC_STATUS_UNREADABLE_METADATA_KEY);
+    if let Some(grpc_status) = grpc_proxy::grpc_status_from_headers(response_headers) {
+        insert_grpc_error_metadata(
+            metadata,
+            grpc_status,
+            response_headers
+                .get("grpc-message")
+                .map(String::as_str)
+                .unwrap_or(""),
+        );
+    } else if let Some(outcome) =
+        crate::plugins::grpc_web::grpc_web_body_trailer_status(response_headers, body)
+    {
+        outcome.record(metadata);
+    }
+}
+
 pub(crate) async fn apply_plugin_rejection_response(
     plugins: &[Arc<dyn Plugin>],
     ctx: &mut RequestContext,
@@ -29412,6 +29443,7 @@ pub(crate) async fn apply_plugin_rejection_response(
 ) -> Bytes {
     let mut body =
         rebuild_plugin_rejection_response_headers(ctx, response_status, response_headers, reject);
+    record_response_rejection_grpc_status(&mut ctx.metadata, response_headers, &body);
     // Seed, then re-assert over the final map, the `WWW-Authenticate`
     // guarantee for a gateway `401` (issue #6774); see
     // `apply_reject_after_proxy_and_synthetic_body_hooks`.
@@ -64707,6 +64739,17 @@ pub(crate) fn apply_precommit_authorization_terminal(
     *response_status = terminal_status;
     *response_headers = terminal_headers;
     *response_body = terminal_body;
+    // Every gRPC-family terminal rides HTTP 200 with UNAUTHENTICATED; the
+    // plain-HTTP terminal is the `401`. The replaced response may already have
+    // recorded its own gRPC status (a buffered gRPC-Web reframe does, #8060),
+    // so logs and metrics take the terminal's, as the buffered builder does.
+    if terminal_status != StatusCode::UNAUTHORIZED.as_u16() {
+        insert_grpc_error_metadata(
+            &mut ctx.metadata,
+            grpc_proxy::grpc_status::UNAUTHENTICATED,
+            termination.grpc_message(),
+        );
+    }
     // Bounded class into the transaction summary through the ordinary latch.
     // First writer wins, so a relay that already classified this request keeps
     // its classification.

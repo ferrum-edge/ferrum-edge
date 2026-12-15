@@ -3775,6 +3775,25 @@ pub(crate) fn passthrough_body_trailer_status(
     observer.outcome()
 }
 
+/// The terminal status the final trailer frame of a complete gRPC-Web body
+/// names, read in the framing its own `content-type` declares, whether the
+/// exchange is pass-through or translated. `None` when the headers do not
+/// declare gRPC-Web or the body has no final trailer frame naming a status.
+pub(crate) fn grpc_web_body_trailer_status(
+    response_headers: &HashMap<String, String>,
+    body: &[u8],
+) -> Option<PassthroughGrpcStatus> {
+    let content_type = response_headers.get("content-type")?;
+    if !is_grpc_web_content_type(content_type) {
+        return None;
+    }
+    let mut observer =
+        PassthroughFraming::from_response(is_grpc_web_text(content_type), response_headers)
+            .observer();
+    observer.push(body);
+    observer.outcome()
+}
+
 /// Record the authoritative response message count for a complete, buffered
 /// backend body, when the transaction observes gRPC messages.
 ///
