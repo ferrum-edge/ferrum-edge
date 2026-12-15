@@ -5709,7 +5709,9 @@ fn dp_snapshot_gate_refuses_only_on_node_independent_field_errors() {
     }
 
     // The pre-swap guard still runs the full check, warn-only, before any
-    // refusing validator, for snapshots and deltas alike.
+    // refusing validator, for snapshots and deltas alike. It uses the
+    // `_for_generated` form of the load variant, which only skips the trusted
+    // mesh-generated plaintext verify finding (issue #7770).
     let proxy = source("src/proxy/mod.rs");
     let guard = item_body(
         &proxy,
@@ -5717,7 +5719,7 @@ fn dp_snapshot_gate_refuses_only_on_node_independent_field_errors() {
         "\n    }\n",
     );
     let full = guard
-        .find(".validate_all_fields_with_ip_policy(")
+        .find(".validate_all_fields_with_ip_policy_for_generated(")
         .expect("the pre-swap guard runs the node-local field checks");
     let warn = guard[full..]
         .find("warn!(")
