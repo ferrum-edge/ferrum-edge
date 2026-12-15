@@ -4812,7 +4812,7 @@ const H3_REQUEST_FIN_ENTRY_POINTS: [(&str, &str, &str, &str, &str); 5] = [
         "/// Send an HTTP/3 request to the specified backend.\n    pub async fn request(",
         "\n}\n\n/// Create a shared QUIC endpoint",
         H3_STANDALONE_FIN,
-        "letresponse=stream.recv_response().await?;",
+        "letresponse=recv_h3_final_response(&mutstream).await?;",
     ),
     (
         "streaming request body",
@@ -6253,14 +6253,17 @@ fn h3_native_streaming_oversize_exits_log_a_transaction_summary() {
     let write = response
         .find("send_h3_response_too_large(")
         .expect("502 write");
+    // The status written: the gateway's `502`, or the authorization terminal
+    // the reject-path decorators selected (#7857).
+    assert!(response.contains("size_reject.map_or(502, |status| status.as_u16())"));
     let summary = response
-        .find("response_status_code: 502,")
+        .find("response_status_code: size_reject_status,")
         .expect("502 transaction summary");
     let log = response
         .find("crate::plugins::log_with_mirror(")
         .expect("502 summary is logged");
     let count = response
-        .find("record_request(&state, 502);")
+        .find("record_request(&state, size_reject_status);")
         .expect("502 is counted");
     assert!(write < summary && summary < log && log < count);
     assert!(response.contains("error_class: Some(crate::retry::ErrorClass::ResponseBodyTooLarge)"));
@@ -6503,4 +6506,103 @@ fn h3_streaming_body_entry_points_keep_a_connection_after_a_credit_timeout() {
             "{entry}: the credit-timeout return must precede the eviction"
         );
     }
+}
+
+/// Issues #7743 and #7857: the gateway's own HTTP/3 dispatch-failure terminals
+/// run the reject-path `after_proxy` decorators for every client flavor, before
+/// the authoritative `X-Gateway-Error` token is written, as HTTP/1.1 and
+/// HTTP/2 do. Functional coverage lives in
+/// `functional_h3_drain_refusal_hooks_test.rs`.
+#[test]
+fn h3_gateway_dispatch_failure_terminals_run_reject_path_decorators() {
+    let cross = include_str!("../../../src/http3/cross_protocol.rs");
+    let server = include_str!("../../../src/http3/server.rs");
+
+    // Plain bridge terminal: no gRPC-Web-only gate on the decorators.
+    let terminal = cross
+        .split("async fn write_plain_gateway_error_terminal<S>(")
+        .nth(1)
+        .expect("plain bridge gateway terminal")
+        .split("\n}\n")
+        .next()
+        .expect("bounded plain bridge gateway terminal");
+    let gate = terminal
+        .find("if !plugins.is_empty() {")
+        .expect("the decorators run whenever the route has plugins");
+    let hooks = terminal
+        .find("apply_after_proxy_hooks_to_gateway_error_terminal(")
+        .expect("the terminal runs the reject-path decorators");
+    let token = terminal
+        .find("apply_authoritative_gateway_error_header_for_response(")
+        .expect("the terminal writes the token");
+    assert!(gate < hooks && hooks < token);
+    assert!(
+        !terminal[..hooks].contains("client_uses_grpc_web(ctx)"),
+        "plain HTTP/3 clients must not be excluded from the decorators (#7743)"
+    );
+
+    // Plain bridge response-head timeout: written through the decorated
+    // terminal, never the plugin-free writer.
+    let timeout = cross
+        .split("async fn write_plain_backend_timeout_terminal<S>(")
+        .nth(1)
+        .expect("plain bridge backend timeout terminal")
+        .split("\n}\n")
+        .next()
+        .expect("bounded backend timeout terminal");
+    assert!(timeout.contains("write_plain_gateway_error_terminal("));
+    assert!(timeout.contains("args.plugins"));
+    assert!(!timeout.contains("write_plain_gateway_error("));
+
+    // Native HTTP/3 backend failure writer: decorators, then the token.
+    let native = server
+        .split("async fn send_h3_decorated_gateway_terminal(")
+        .nth(1)
+        .expect("native H3 decorated gateway terminal")
+        .split("\n}\n")
+        .next()
+        .expect("bounded native H3 decorated gateway terminal");
+    assert!(native.contains("plugins: &[Arc<dyn Plugin>],"));
+    let hooks = native
+        .find("apply_after_proxy_hooks_to_gateway_error_terminal(")
+        .expect("the native writer runs the reject-path decorators (#7857)");
+    let strip = native
+        .find("strip_gateway_owned_diagnostic_response_headers(")
+        .expect("decorator-authored gateway headers are stripped");
+    let token = native
+        .find("apply_authoritative_gateway_error_header_for_response(")
+        .expect("the native writer writes the token");
+    assert!(hooks < strip && strip < token);
+    assert!(
+        native.contains("elapsed_authorization()"),
+        "a credential elapsed after the hooks gets the authorization terminal"
+    );
+    assert!(
+        native.contains("await_deadline_first(deadline.at, write)"),
+        "a decorated terminal's write is bounded deadline-first by the credential's lifetime"
+    );
+    // The thin failure writer and the oversized-response `502` share it.
+    let failure = server
+        .split("async fn send_h3_backend_failure_response(")
+        .nth(1)
+        .expect("native H3 backend failure writer")
+        .split("\n}\n")
+        .next()
+        .expect("bounded native H3 backend failure writer");
+    assert!(failure.contains("send_h3_decorated_gateway_terminal("));
+    let too_large = server
+        .split("async fn send_h3_response_too_large(")
+        .nth(1)
+        .expect("native H3 oversized-response writer")
+        .split("\n}\n")
+        .next()
+        .expect("bounded native H3 oversized-response writer");
+    assert!(too_large.contains("plugins: &[Arc<dyn Plugin>],"));
+    assert!(too_large.contains("send_h3_decorated_gateway_terminal("));
+    // Every caller hands over the route's plugins and logs the written status.
+    assert_eq!(
+        server.matches("send_h3_backend_failure_response(").count(),
+        4,
+        "one definition and three callers"
+    );
 }

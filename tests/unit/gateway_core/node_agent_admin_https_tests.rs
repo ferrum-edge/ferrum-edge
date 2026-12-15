@@ -724,3 +724,109 @@ async fn https_bind_failure_rolls_back_http_listener() {
         .expect("HTTP port must be released after partial-start rollback");
     drop(reclaim);
 }
+
+/// Issue #7784: when admin HTTPS was requested by a TLS setting other than the
+/// port, the fail-closed error names that setting (never its value) instead
+/// of claiming `FERRUM_ADMIN_HTTPS_PORT is explicitly configured`. An
+/// explicitly configured port keeps the original message.
+#[test]
+fn admin_https_fail_closed_error_names_the_signal_that_requested_https() {
+    ensure_crypto_provider();
+    let policy = load_tls_policy(&EnvConfig::default()).unwrap();
+    let crls = load_crls_from_env(&EnvConfig::default()).unwrap();
+    let base = || EnvConfig {
+        node_agent_admin_enabled: true,
+        admin_http_port: 9000,
+        admin_https_port: 9443,
+        admin_https_port_configured: false,
+        ..EnvConfig::default()
+    };
+    let cases: Vec<(EnvConfig, Vec<&str>)> = vec![
+        (
+            EnvConfig {
+                admin_tls_no_verify: true,
+                ..base()
+            },
+            vec!["FERRUM_ADMIN_TLS_NO_VERIFY=true"],
+        ),
+        (
+            EnvConfig {
+                admin_tls_client_ca_bundle_path: Some("/tmp/admin-client-ca.pem".into()),
+                ..base()
+            },
+            vec![
+                "FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH (or FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_SOURCE)",
+            ],
+        ),
+        (
+            EnvConfig {
+                admin_tls_ocsp_response_source: Some("/tmp/admin-ocsp.der".into()),
+                ..base()
+            },
+            vec!["FERRUM_ADMIN_TLS_OCSP_RESPONSE_SOURCE"],
+        ),
+        (
+            EnvConfig {
+                admin_tls_no_verify: true,
+                admin_tls_client_ca_bundle_path: Some("/tmp/admin-client-ca.pem".into()),
+                ..base()
+            },
+            vec![
+                "FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH (or FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_SOURCE)",
+                "FERRUM_ADMIN_TLS_NO_VERIFY=true",
+            ],
+        ),
+    ];
+    for (env, signals) in cases {
+        assert_eq!(env.admin_https_request_signals(), signals);
+        let err = match load_admin_https_tls_fail_closed(
+            &env,
+            &policy,
+            &crls,
+            "Invalid node_agent admin TLS configuration",
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("{signals:?} without server cert/key must fail closed"),
+        };
+        let msg = format!("{err:#}");
+        for signal in &signals {
+            assert!(msg.contains(signal), "{signals:?}: {msg}");
+        }
+        assert!(
+            !msg.contains("FERRUM_ADMIN_HTTPS_PORT is explicitly configured"),
+            "{signals:?}: the port was never set: {msg}"
+        );
+        assert!(
+            msg.contains("FERRUM_ADMIN_TLS_CERT_PATH") && msg.contains("FERRUM_ADMIN_TLS_KEY_PATH"),
+            "{signals:?}: {msg}"
+        );
+        assert!(
+            !msg.contains("/tmp/admin-"),
+            "{signals:?}: the error must not echo setting values: {msg}"
+        );
+    }
+
+    let explicit_port = EnvConfig {
+        admin_https_port_configured: true,
+        admin_tls_no_verify: true,
+        ..base()
+    };
+    assert_eq!(
+        explicit_port.admin_https_request_signals(),
+        vec!["FERRUM_ADMIN_HTTPS_PORT", "FERRUM_ADMIN_TLS_NO_VERIFY=true"]
+    );
+    let err = match load_admin_https_tls_fail_closed(
+        &explicit_port,
+        &policy,
+        &crls,
+        "Invalid node_agent admin TLS configuration",
+    ) {
+        Err(err) => err,
+        Ok(_) => panic!("an explicit port without server cert/key must fail closed"),
+    };
+    assert!(
+        format!("{err:#}").contains("FERRUM_ADMIN_HTTPS_PORT is explicitly configured"),
+        "{err:#}"
+    );
+    assert!(base().admin_https_request_signals().is_empty());
+}

@@ -3638,3 +3638,62 @@ fn retry_rotation_attributes_mesh_metadata_and_h3_summary_to_the_final_attempt()
     );
     assert!(server_squeezed.contains("crate::proxy::boxed_resolve_summary_backend_ip("));
 }
+
+/// Issue #7742: every HTTP-family retry loop reports a failed attempt it
+/// retries to passive health and least-latency (breaker skipped, it is settled
+/// beside it), and the terminal record never reports that attempt a second
+/// time. The plain H1/H2 path is also covered end to end by the functional
+/// test `test_retried_failures_reach_passive_health`.
+#[test]
+fn retried_failed_attempts_reach_passive_health_exactly_once() {
+    fn compact(source: &str) -> String {
+        source.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+    let proxy = compact(include_str!("../../../src/proxy/mod.rs"));
+    let server = compact(include_str!("../../../src/http3/server.rs"));
+    let cross = compact(include_str!("../../../src/http3/cross_protocol.rs"));
+
+    // H1/H2: reported at the intermediate site, skipped by the post-loop and
+    // deferred-streaming records for an attempt the loop already reported.
+    assert_eq!(
+        proxy
+            .matches(
+                "backend_dispatch::record_backend_outcome_no_conn_end(&state,&proxy,&epoch.load_balancer,upstream_balancer.as_ref(),current_target.as_deref(),current_cb_target_key.as_deref(),result.status_code,result.connection_error,result.error_class,BreakerSettlement::none(),true,backend_admission_started_at.elapsed(),);"
+            )
+            .count(),
+        1
+    );
+    assert!(proxy.contains(
+        "letfinal_health_target=iflast_attempt_recorded{None}else{final_upstream_target.as_deref()};"
+    ));
+    assert_eq!(
+        proxy
+            .matches("&&!last_attempt_recorded&&streaming_dispatch_should_defer(")
+            .count(),
+        2
+    );
+
+    // Native H3 loop.
+    assert!(server.contains(
+        "crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(&state,&proxy,&epoch.load_balancer,upstream_balancer.as_ref(),current_target.as_deref(),current_cb_target_key.as_deref(),result.status,h3_connection_error(result.handoff.request_on_wire(),result.error_class),result.error_class,crate::proxy::BreakerSettlement::none(),true,backend_admission_start.elapsed(),);"
+    ));
+    assert!(server.contains(
+        "letfinal_health_target=iflast_attempt_recorded{None}else{final_target.as_deref()};"
+    ));
+
+    // H3 cross-protocol bridge: reported once the attempt is known not to be
+    // served (next attempt admitted, backoff expiry, refused rotated target),
+    // so an open next-target breaker that serves it leaves the terminal
+    // record as its only report. Three plain loops, each at two sites.
+    assert_eq!(
+        cross.matches("record_unserved_attempt_health();").count(),
+        6
+    );
+    // The helper, the three plain-loop closures, and three gRPC-loop sites.
+    assert_eq!(
+        cross
+            .matches("record_cross_protocol_unserved_attempt_health(")
+            .count(),
+        7
+    );
+}
