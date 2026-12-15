@@ -95,6 +95,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   validate its frames). Otherwise keep large gRPC-Web uploads off routes that
   carry these plugins.
 
+- **A gRPC or gRPC-Web route miss on HTTP/3 answers `UNIMPLEMENTED` (12), as
+  on HTTP/1.1 and HTTP/2 (#7825).** The HTTP/3 route-miss exits still passed a
+  hard-coded `NOT_FOUND` (5) after the shared gateway-authored `404` mapping
+  moved to `UNIMPLEMENTED`; they now use the same status.
+
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
   `soap_ws_security` and the rate-limit plugins share one Redis config parser,
