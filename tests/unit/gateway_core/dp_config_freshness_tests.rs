@@ -17,11 +17,12 @@ use ferrum_edge::dp_config_freshness::{
 const MAX_STALE: Duration = Duration::from_secs(600);
 
 /// The complete closed label sets the projection may ever carry.
-const REASON_LABELS: [&str; 6] = [
+const REASON_LABELS: [&str; 7] = [
     "ok",
     "awaiting_first_snapshot",
     "cp_disconnected",
     "snapshot_stale",
+    "cp_source_unavailable",
     "snapshot_rejected",
     "snapshot_apply_failed",
 ];
@@ -770,4 +771,270 @@ fn admission_refusal_does_not_mask_a_cold_start_that_never_seated() {
         "a cold start that never got seated still degrades on schedule"
     );
     assert_eq!(snapshot.cp_admission_refused_total, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #7639: a connected CP that has lost its own configuration source.
+// ---------------------------------------------------------------------------
+
+fn secs(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
+}
+
+/// The issue's shape: the DP stays connected to a CP whose database is gone.
+/// Before #7639 the DP stayed `ok` forever; now the bound runs from the CP's
+/// last successful source sync and latches exactly at it.
+#[test]
+fn a_connected_cp_without_its_source_latches_at_the_bound_from_its_last_sync() {
+    let epoch = epoch();
+    let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_snapshot_applied_at(epoch);
+
+    // Healthy heartbeats for a while: a quiet config is not stale.
+    freshness.record_cp_source_status_at(at(epoch, 1_000), Duration::ZERO);
+    assert!(!freshness.evaluate_at(at(epoch, 1_000)).stale);
+
+    // At t=1_030 the CP reports its last successful sync was 30s ago (t=1_000).
+    freshness.record_cp_source_status_at(at(epoch, 1_030), secs(30));
+    let inside = freshness.evaluate_at(at(epoch, 1_599));
+    assert!(!inside.stale, "inside the bound from the CP's last sync");
+    assert_eq!(inside.cp_authority, CpAuthority::Connected.as_str());
+    assert_eq!(inside.reason, FreshnessReason::CpSourceUnavailable.as_str());
+    assert_eq!(inside.cp_source_stale_seconds, 599);
+
+    // Later heartbeats keep reporting the same sync point.
+    freshness.record_cp_source_status_at(at(epoch, 1_590), secs(590));
+    let at_bound = freshness.evaluate_at(at(epoch, 1_600));
+    assert!(
+        at_bound.stale,
+        "stale exactly at the bound, while connected"
+    );
+    assert!(at_bound.new_traffic_blocked);
+    assert_eq!(at_bound.reason, FreshnessReason::SnapshotStale.as_str());
+    assert_eq!(at_bound.stale_transitions_total, 1);
+}
+
+/// A CP that does not report (a source-less test CP) or that reports a
+/// reachable source keeps today's behaviour: connected is never stale.
+#[test]
+fn a_reachable_or_unreported_cp_source_keeps_a_connected_dp_fresh() {
+    let epoch = epoch();
+    let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_snapshot_applied_at(epoch);
+    freshness.record_cp_source_status_at(at(epoch, 10), Duration::ZERO);
+
+    let snapshot = freshness.evaluate_at(at(epoch, 50_000));
+    assert!(!snapshot.stale);
+    assert_eq!(snapshot.reason, FreshnessReason::Ok.as_str());
+    assert_eq!(snapshot.cp_source_stale_seconds, 0);
+    assert!(
+        freshness
+            .next_stale_deadline_at(at(epoch, 50_000))
+            .is_none()
+    );
+}
+
+/// The source recovering before the bound clears the CP-source base, so the
+/// connected DP stops accruing.
+#[test]
+fn a_recovered_cp_source_before_the_bound_stops_the_clock() {
+    let epoch = epoch();
+    let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_snapshot_applied_at(epoch);
+    freshness.record_cp_source_status_at(at(epoch, 100), secs(50));
+    assert_eq!(
+        freshness.next_stale_deadline_at(at(epoch, 100)),
+        Some(at(epoch, 50) + MAX_STALE),
+        "the deadline is the CP's last source sync plus the bound"
+    );
+
+    freshness.record_cp_source_status_at(at(epoch, 200), Duration::ZERO);
+    assert!(freshness.next_stale_deadline_at(at(epoch, 200)).is_none());
+    let snapshot = freshness.evaluate_at(at(epoch, 10_000));
+    assert!(!snapshot.stale);
+    assert_eq!(snapshot.reason, FreshnessReason::Ok.as_str());
+}
+
+/// A snapshot a source-stale CP serves from its cache is only as fresh as that
+/// CP's last sync: it neither resets the age nor clears a latched state, and a
+/// later loss of every CP measures from that sync too.
+#[test]
+fn a_snapshot_from_a_source_stale_cp_is_dated_at_its_last_sync() {
+    let epoch = epoch();
+    let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_snapshot_applied_at(epoch);
+
+    // Inside the bound: the apply is dated at the CP's sync (t=100).
+    freshness.record_cp_source_status_at(at(epoch, 400), secs(300));
+    freshness.record_snapshot_applied_at(at(epoch, 400));
+    assert_eq!(
+        freshness.evaluate_at(at(epoch, 400)).snapshot_age_seconds,
+        300
+    );
+
+    // Past the bound: latch, then a cached re-send must not clear it.
+    let latched = freshness.evaluate_at(at(epoch, 700));
+    assert!(latched.stale);
+    freshness.record_cp_source_status_at(at(epoch, 800), secs(700));
+    freshness.record_snapshot_applied_at(at(epoch, 800));
+    let after_resend = freshness.evaluate_at(at(epoch, 800));
+    assert!(
+        after_resend.stale,
+        "a cached snapshot cannot restore admission"
+    );
+    assert!(after_resend.new_traffic_blocked);
+    assert_eq!(
+        after_resend.stale_transitions_total, 1,
+        "keeping the latch is not a new transition"
+    );
+
+    // A CP whose source is reachable delivers a snapshot that does clear it.
+    freshness.record_cp_source_status_at(at(epoch, 900), Duration::ZERO);
+    freshness.record_snapshot_applied_at(at(epoch, 900));
+    let recovered = freshness.evaluate_at(at(epoch, 900));
+    assert!(!recovered.stale);
+    assert!(!recovered.new_traffic_blocked);
+    assert_eq!(recovered.reason, FreshnessReason::Ok.as_str());
+}
+
+/// After applying a source-stale CP's cached snapshot, losing every CP measures
+/// the bound from that CP's last sync, not from the apply.
+#[test]
+fn losing_every_cp_after_a_source_stale_apply_measures_from_the_sync() {
+    let epoch = epoch();
+    let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_cp_source_status_at(at(epoch, 300), secs(200));
+    freshness.record_snapshot_applied_at(at(epoch, 300));
+    freshness.record_cp_authority_lost_at(at(epoch, 310));
+    assert!(!freshness.evaluate_at(at(epoch, 699)).stale);
+    assert!(freshness.evaluate_at(at(epoch, 700)).stale);
+}
+
+/// Failing over away from a source-stale CP is a handoff (`reconnecting`), and
+/// the handoff neither suspends nor restarts the CP-source clock.
+#[test]
+fn a_handoff_away_from_a_source_stale_cp_keeps_its_clock() {
+    let epoch = epoch();
+    let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_snapshot_applied_at(epoch);
+    freshness.record_cp_source_status_at(at(epoch, 100), secs(100));
+    freshness.record_cp_reconnecting_at(at(epoch, 100));
+    assert!(!freshness.evaluate_at(at(epoch, 599)).stale);
+    assert!(
+        freshness.evaluate_at(at(epoch, 600)).stale,
+        "cycling between source-stale CPs cannot postpone the bound"
+    );
+}
+
+/// A reported sync older than this process keeps its real age (review of
+/// #7639): it is not clamped to process start.
+#[test]
+fn a_cp_source_sync_older_than_the_process_keeps_its_age() {
+    // A freshly (re)started DP attaches to a CP that lost its source two hours
+    // ago. Its cached snapshot is two hours old: the DP must not grant it a new
+    // bound from its own start, or restarts would extend revoked access.
+    let epoch = epoch();
+    let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_cp_source_status_at(at(epoch, 5), secs(7_200));
+    freshness.record_snapshot_applied_at(at(epoch, 5));
+    let snapshot = freshness.evaluate_at(at(epoch, 6));
+    assert!(snapshot.stale);
+    assert_eq!(snapshot.cp_source_stale_seconds, 7_201);
+    assert!(freshness.next_stale_deadline_at(at(epoch, 6)).is_none());
+
+    // An absurd reported age neither wraps nor un-latches.
+    let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_snapshot_applied_at(epoch);
+    freshness.record_cp_source_status_at(at(epoch, 5), Duration::from_secs(u64::MAX / 2));
+    assert!(freshness.evaluate_at(at(epoch, 6)).stale);
+}
+
+/// A restarted DP applies a snapshot from a CP whose source has been down for
+/// 500 s of a 600 s bound, then loses every CP. The applied stamp cannot
+/// predate the process, so the CP's sync age decides: the DP latches 100 s
+/// later, not 600 s later (review of #7639).
+#[test]
+fn losing_every_cp_after_a_pre_start_source_stale_apply_keeps_the_sync_age() {
+    let epoch = epoch();
+    let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_cp_source_status_at(at(epoch, 1), secs(500));
+    freshness.record_snapshot_applied_at(at(epoch, 1));
+    freshness.record_cp_authority_lost_at(at(epoch, 2));
+    assert_eq!(
+        freshness.next_stale_deadline_at(at(epoch, 2)),
+        Some(at(epoch, 101))
+    );
+    assert!(!freshness.evaluate_at(at(epoch, 100)).stale);
+    assert!(freshness.evaluate_at(at(epoch, 101)).stale);
+}
+
+/// Before the bound, a source age that predates the process schedules the
+/// latch from the CP's real sync, not from the DP's start.
+#[test]
+fn a_cp_source_sync_older_than_the_process_schedules_from_the_sync() {
+    let epoch = epoch();
+    let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_snapshot_applied_at(epoch);
+    freshness.record_cp_source_status_at(at(epoch, 10), secs(500));
+    assert_eq!(
+        freshness.next_stale_deadline_at(at(epoch, 10)),
+        Some(at(epoch, 110))
+    );
+    assert!(!freshness.evaluate_at(at(epoch, 109)).stale);
+    assert!(freshness.evaluate_at(at(epoch, 110)).stale);
+}
+
+/// A disabled bound never latches on a source-stale CP either.
+#[test]
+fn a_disabled_bound_ignores_cp_source_staleness() {
+    let epoch = epoch();
+    let freshness = DpConfigFreshness::new_at(epoch, Duration::ZERO, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_snapshot_applied_at(epoch);
+    freshness.record_cp_source_status_at(at(epoch, 10_000), secs(10_000));
+    assert!(!freshness.evaluate_at(at(epoch, 20_000)).stale);
+    assert!(
+        freshness
+            .next_stale_deadline_at(at(epoch, 20_000))
+            .is_none()
+    );
+}
+
+/// A change of the CP's source state bumps the state word's generation (and
+/// keeps the stale bit), so a deadline-monitor verdict computed against the
+/// previous source state cannot commit a latch after a recovery (review of
+/// #7639).
+#[test]
+fn a_cp_source_change_invalidates_in_flight_verdicts() {
+    let epoch = epoch();
+    let freshness = DpConfigFreshness::new_at(epoch, MAX_STALE, StaleAction::FailClosed);
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_snapshot_applied_at(epoch);
+    let before = freshness.state_word();
+    freshness.record_cp_source_status_at(at(epoch, 10), secs(10));
+    let stale_source = freshness.state_word();
+    assert_ne!(before >> 1, stale_source >> 1);
+    assert_eq!(stale_source & 1, 0);
+
+    // Latch, then recover: the generation moves again and the stale bit stays
+    // until an applied snapshot clears it.
+    assert!(freshness.evaluate_at(at(epoch, 600)).stale);
+    let latched = freshness.state_word();
+    freshness.record_cp_source_status_at(at(epoch, 601), Duration::ZERO);
+    let recovered = freshness.state_word();
+    assert_ne!(latched >> 1, recovered >> 1);
+    assert_eq!(recovered & 1, 1);
+    assert!(freshness.evaluate_at(at(epoch, 602)).stale);
+    freshness.record_snapshot_applied_at(at(epoch, 603));
+    assert!(!freshness.evaluate_at(at(epoch, 603)).stale);
 }
