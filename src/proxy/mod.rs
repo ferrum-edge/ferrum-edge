@@ -28614,6 +28614,15 @@ fn replace_rejection_with_gateway_deadline(
         &[],
     );
     ctx.sync_deadline_response_terminal_headers(response_headers);
+    // The replaced response may already have recorded the backend's own
+    // status (a buffered gRPC-Web reframe records the trailer frame's status,
+    // #8060). Logs and metrics follow the terminal the client receives, as the
+    // authorization terminal above records its own.
+    insert_grpc_error_metadata(
+        &mut ctx.metadata,
+        grpc_proxy::grpc_status::DEADLINE_EXCEEDED,
+        GATEWAY_DEADLINE_EXCEEDED_MESSAGE,
+    );
 }
 
 pub(crate) const DETACHED_REJECTION_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
