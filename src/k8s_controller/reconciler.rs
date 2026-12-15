@@ -10,7 +10,10 @@ use tokio::sync::{broadcast, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::config::types::{GatewayConfig, K8sMeshOverlay};
-use crate::config::validation_pipeline::collect_duplicate_resource_id_errors;
+use crate::config::validation_pipeline::{
+    collect_duplicate_resource_id_errors,
+    collect_rejecting_runtime_config_errors_with_cluster_domain, effective_k8s_cluster_domain,
+};
 use crate::config_sources::k8s::{
     K8sObject, K8sTranslateError, K8sTranslation, K8sTranslationOptions, NodeWaypointInventory,
     PodClaimInventory, translate_k8s_objects_collecting_skips,
@@ -835,6 +838,30 @@ pub fn publish_k8s_reconcile(
             return None;
         }
 
+        // Every ConfigSync data plane runs the CP's rejecting contract on its
+        // namespace's view and refuses the WHOLE snapshot when it fails,
+        // freezing that namespace on its last accepted configuration (issue
+        // #8052). Run the same contract on every namespace view this
+        // translation changes. A namespace that fails keeps its last accepted
+        // Kubernetes resources, so one conflicting tenant never blocks
+        // another's publication; see `admit_k8s_overlay_for_data_planes`.
+        let contained_translation = match admit_k8s_overlay_for_data_planes(
+            config_arc.load().as_ref(),
+            effective_translation,
+            previous
+                .as_ref()
+                .as_ref()
+                .map(|overlay| &overlay.translation),
+            managed_namespaces,
+        ) {
+            K8sOverlayAdmission::Admitted => None,
+            K8sOverlayAdmission::Contained(contained) => Some(contained),
+            K8sOverlayAdmission::Refused => return None,
+        };
+        let effective_translation = contained_translation
+            .as_ref()
+            .unwrap_or(effective_translation);
+
         // Validate the exact composed candidate before retaining the overlay
         // or making it visible. Kubernetes translation can synthesize plugin
         // configurations, so without this gate it could bypass the CP full and
@@ -895,6 +922,246 @@ pub fn publish_k8s_reconcile(
         );
         Some(new_config)
     })
+}
+
+/// Outcome of [`admit_k8s_overlay_for_data_planes`].
+enum K8sOverlayAdmission {
+    /// Every namespace view the translation changes passes the data plane's
+    /// rejecting contract: publish the translation as it is.
+    Admitted,
+    /// Publish this translation instead: the namespaces whose new view a data
+    /// plane would refuse carry their previously accepted Kubernetes resources.
+    Contained(GatewayConfig),
+    /// Even the contained translation would newly break a namespace a data
+    /// plane accepts today: publish nothing and keep the last accepted overlay.
+    Refused,
+}
+
+/// Hold a Kubernetes translation to the rejecting contract every data plane
+/// applies to its namespace view before it can be published (issue #8052).
+///
+/// A data plane that receives a namespace snapshot the contract rejects
+/// (`Overlapping host+listen_path`, a stream port no shared listener can
+/// serve, a dangling upstream reference, an unconstructible plugin, ...)
+/// refuses it whole, keeps serving its last accepted configuration, and
+/// applies no later change to that namespace — including changes that have
+/// nothing to do with Kubernetes. The translator arbitrates every conflict it
+/// can attribute to a route object; this gate is the backstop for the rest,
+/// including a Kubernetes route that conflicts with a database-authored one.
+///
+/// Validation runs on the exact composed candidate, filtered per namespace as
+/// `ConfigSync` sends it, and only for namespaces this translation can change
+/// (where it publishes resources, or withdraws previously published ones).
+/// Mirroring the CP incremental poll's per-namespace isolation (#2983), a
+/// failing namespace is contained rather than allowed to block every other
+/// namespace: its Kubernetes-owned proxies, upstreams, plugin configs and
+/// listener-port flags are taken from the last accepted overlay. A namespace
+/// whose contained view still fails is published only when a data plane
+/// already refuses that namespace's current view, because the publication
+/// then leaves it no worse; otherwise the whole translation is refused.
+fn admit_k8s_overlay_for_data_planes(
+    active: &GatewayConfig,
+    translation: &GatewayConfig,
+    previous: Option<&GatewayConfig>,
+    managed_namespaces: &BTreeSet<String>,
+) -> K8sOverlayAdmission {
+    let cluster_domain = effective_k8s_cluster_domain();
+    let namespaces = k8s_overlay_namespaces(active, translation, managed_namespaces);
+    let rejected = k8s_overlay_namespace_rejections(
+        active,
+        translation,
+        managed_namespaces,
+        &namespaces,
+        &cluster_domain,
+    );
+    if rejected.is_empty() {
+        return K8sOverlayAdmission::Admitted;
+    }
+    for (namespace, errors) in &rejected {
+        for message in errors {
+            error!(
+                namespace = %crate::startup::sanitize_startup_scalar(namespace),
+                "Kubernetes configuration rejected for namespace — a data plane would refuse \
+                 it; keeping the namespace's last accepted Kubernetes resources: {}",
+                crate::startup::sanitize_startup_cause(message, &[])
+            );
+        }
+    }
+
+    let rejected_namespaces: BTreeSet<String> = rejected
+        .into_iter()
+        .map(|(namespace, _)| namespace)
+        .collect();
+    let contained = contain_k8s_overlay_namespaces(translation, previous, &rejected_namespaces);
+    let still_rejected = k8s_overlay_namespace_rejections(
+        active,
+        &contained,
+        managed_namespaces,
+        &rejected_namespaces,
+        &cluster_domain,
+    );
+    let mut newly_rejected = false;
+    for (namespace, errors) in &still_rejected {
+        let active_view = CpGrpcServer::filter_config_to_namespace(active, namespace);
+        let already_rejected = !collect_rejecting_runtime_config_errors_with_cluster_domain(
+            &active_view,
+            &cluster_domain,
+        )
+        .is_empty();
+        newly_rejected |= !already_rejected;
+        for message in errors {
+            error!(
+                namespace = %crate::startup::sanitize_startup_scalar(namespace),
+                already_rejected,
+                "Kubernetes configuration rejected for namespace — its last accepted Kubernetes \
+                 resources do not pass either: {}",
+                crate::startup::sanitize_startup_cause(message, &[])
+            );
+        }
+    }
+    if newly_rejected {
+        error!(
+            "Kubernetes configuration rejected — publishing it would make a data plane refuse a \
+             namespace it accepts today; keeping the last accepted Kubernetes configuration"
+        );
+        return K8sOverlayAdmission::Refused;
+    }
+    K8sOverlayAdmission::Contained(contained)
+}
+
+/// Namespaces whose data-plane view composing `translation` onto `active` can
+/// change: every namespace the translation publishes a resource in, plus every
+/// managed namespace holding a previously published Kubernetes resource the
+/// composition withdraws.
+fn k8s_overlay_namespaces(
+    active: &GatewayConfig,
+    translation: &GatewayConfig,
+    managed_namespaces: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut namespaces = BTreeSet::new();
+    namespaces.extend(translation.proxies.iter().map(|p| p.namespace.clone()));
+    namespaces.extend(translation.upstreams.iter().map(|u| u.namespace.clone()));
+    namespaces.extend(
+        translation
+            .plugin_configs
+            .iter()
+            .map(|pc| pc.namespace.clone()),
+    );
+    let withdrawn = |namespace: &str, id: &str, prefixes: &[&str]| {
+        namespace_is_managed(namespace, managed_namespaces) && has_any_prefix(id, prefixes)
+    };
+    namespaces.extend(
+        active
+            .proxies
+            .iter()
+            .filter(|p| withdrawn(&p.namespace, &p.id, K8S_MANAGED_PROXY_ID_PREFIXES))
+            .map(|p| p.namespace.clone()),
+    );
+    namespaces.extend(
+        active
+            .upstreams
+            .iter()
+            .filter(|u| withdrawn(&u.namespace, &u.id, K8S_MANAGED_UPSTREAM_ID_PREFIXES))
+            .map(|u| u.namespace.clone()),
+    );
+    namespaces.extend(
+        active
+            .plugin_configs
+            .iter()
+            .filter(|pc| withdrawn(&pc.namespace, &pc.id, K8S_MANAGED_PLUGIN_CONFIG_ID_PREFIXES))
+            .map(|pc| pc.namespace.clone()),
+    );
+    namespaces.retain(|namespace| !namespace.trim().is_empty());
+    namespaces
+}
+
+/// The rejecting-contract errors of each of `namespaces`' views of `active`
+/// composed with `translation`, for the namespaces that have any.
+fn k8s_overlay_namespace_rejections(
+    active: &GatewayConfig,
+    translation: &GatewayConfig,
+    managed_namespaces: &BTreeSet<String>,
+    namespaces: &BTreeSet<String>,
+    cluster_domain: &str,
+) -> Vec<(String, Vec<String>)> {
+    if namespaces.is_empty() {
+        return Vec::new();
+    }
+    let mut candidate = merge_k8s_translation(active, translation, managed_namespaces);
+    candidate.resolve_upstream_tls();
+    namespaces
+        .iter()
+        .filter_map(|namespace| {
+            let view = CpGrpcServer::filter_config_to_namespace(&candidate, namespace);
+            let errors =
+                collect_rejecting_runtime_config_errors_with_cluster_domain(&view, cluster_domain);
+            (!errors.is_empty()).then(|| (namespace.clone(), errors))
+        })
+        .collect()
+}
+
+/// `translation` with the Kubernetes-owned resources of `namespaces` replaced
+/// by those of the last accepted overlay (none, before the first one).
+fn contain_k8s_overlay_namespaces(
+    translation: &GatewayConfig,
+    previous: Option<&GatewayConfig>,
+    namespaces: &BTreeSet<String>,
+) -> GatewayConfig {
+    let contained_namespace = |namespace: &str| namespaces.contains(namespace);
+    let mut contained = translation.clone();
+    contained
+        .proxies
+        .retain(|proxy| !contained_namespace(&proxy.namespace));
+    contained
+        .upstreams
+        .retain(|upstream| !contained_namespace(&upstream.namespace));
+    contained
+        .plugin_configs
+        .retain(|plugin| !contained_namespace(&plugin.namespace));
+    contained
+        .http_tls_listen_ports
+        .retain(|(namespace, _)| !contained_namespace(namespace));
+    contained
+        .stream_tls_alpn_disabled_ports
+        .retain(|(namespace, _)| !contained_namespace(namespace));
+    if let Some(previous) = previous {
+        contained.proxies.extend(
+            previous
+                .proxies
+                .iter()
+                .filter(|proxy| contained_namespace(&proxy.namespace))
+                .cloned(),
+        );
+        contained.upstreams.extend(
+            previous
+                .upstreams
+                .iter()
+                .filter(|upstream| contained_namespace(&upstream.namespace))
+                .cloned(),
+        );
+        contained.plugin_configs.extend(
+            previous
+                .plugin_configs
+                .iter()
+                .filter(|plugin| contained_namespace(&plugin.namespace))
+                .cloned(),
+        );
+        contained.http_tls_listen_ports.extend(
+            previous
+                .http_tls_listen_ports
+                .iter()
+                .filter(|(namespace, _)| contained_namespace(namespace))
+                .cloned(),
+        );
+        contained.stream_tls_alpn_disabled_ports.extend(
+            previous
+                .stream_tls_alpn_disabled_ports
+                .iter()
+                .filter(|(namespace, _)| contained_namespace(namespace))
+                .cloned(),
+        );
+    }
+    contained
 }
 
 /// Outcome of [`bind_k8s_mesh_revision_publication`]: the revision that must

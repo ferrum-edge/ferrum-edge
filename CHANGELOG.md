@@ -33,6 +33,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **The Kubernetes controller no longer publishes a route table that makes
+  data planes refuse a namespace (#8052).** Two Istio VirtualServices with
+  overlapping hosts on one `http` path, two TCPRoutes on one TCP Gateway
+  listener, a TCPRoute with several rules on a listener, or a VirtualService
+  `tcp[]` route and a passthrough `tls[]` route on one port were all
+  published, and every data plane of the namespace then refused the snapshot
+  and stopped applying any change to it. The translator now runs the data
+  plane's own listen-path and stream-port checks per namespace: of two
+  conflicting route objects the older one keeps its routes and the newer one
+  is refused (`FerrumAccepted=False` / `Accepted=False`); a newer TCPRoute on
+  a taken listener stays attached but unprogrammed (`Conflicted`), as
+  UDPRoutes already did; a multi-rule TCPRoute on a listener is refused as
+  `UnsupportedValue`. The publish step also runs the CP's full rejecting
+  contract on each namespace the translation changes, and a namespace that
+  fails keeps its last accepted Kubernetes resources while the others
+  publish. See the [upgrade guide](docs/upgrade_guide.md).
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**

@@ -12,6 +12,7 @@ mod gateway_class;
 mod istio;
 pub(crate) mod listenerset;
 mod mesh_config;
+mod route_table_admission;
 // Public so external tests import translation-status types from this module
 // instead of a binary-unused `pub use` re-export.
 pub mod udp_amplification_policy;
@@ -2557,6 +2558,14 @@ where
     // now published: re-check the route tables with the data plane's own
     // host-overlap rule so no overlapping pair can reach a data plane.
     gateway_api::refuse_overlapping_route_table_proxies(&mut acc, &included_objects);
+
+    // Then hold every namespace's translated proxies to the data plane's own
+    // route-table validators (issue #8052). Two VirtualServices sharing a
+    // host and path, two stream routes on one port, or any other pair the
+    // data plane would refuse as a whole snapshot refuses the newer route
+    // object here instead, so the published snapshot stays one every data
+    // plane of the namespace accepts.
+    route_table_admission::refuse_data_plane_rejected_route_owners(&mut acc, &included_objects)?;
 
     // Resolve `ServiceEntry.workloadSelector` unconditionally before
     // `core::finalize` appends Service/identity-only Pod workloads into
