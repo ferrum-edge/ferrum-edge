@@ -837,7 +837,7 @@ Tags: `method`, `status`, `status_class`, `grpc_status` (gRPC only), `proxy`, `b
 
 - Standard codes `0`–`16` retain their decimal label
 - Malformed or non-standard codes collapse to `OTHER` (cardinality bound)
-- Missing terminal status on a known gRPC transaction normalizes to `2` (`UNKNOWN`), matching the shared `TransactionSummary::grpc_status` contract. A status present on the wire but unreadable by the gateway (`metadata.grpc_status_unreadable`, e.g. a pass-through gRPC-Web compressed trailer frame) is not missing: it omits both the tag and the counter
+- Missing terminal status on a known gRPC transaction normalizes to `2` (`UNKNOWN`), matching the shared `TransactionSummary::grpc_status` contract. A call the client cancelled after the response headers is recorded `1` (`CANCELLED`) instead (see [request lifetime → client-abort terminal convention](request_lifetime_dispatch.md#client-abort-terminal-convention)). A status present on the wire but unreadable by the gateway (`metadata.grpc_status_unreadable`, e.g. a pass-through gRPC-Web compressed trailer frame) is not missing: it omits both the tag and the counter
 - Ordinary backend failures and gateway-generated gRPC rejections use the same tag/counter family
 - Plain HTTP / non-gRPC transactions omit both the tag and the counter
 
@@ -1213,7 +1213,7 @@ All logging plugins (`stdout_logging`, `http_logging`, `ws_logging`, `tcp_loggin
 | `backend_target` | String or null | Backend the request was forwarded to. For HTTP this is the full URL (`scheme://host:port/path`); `null` when the request was rejected before backend selection. Same JSON key as `StreamTransactionSummary.backend_target` (which uses `host:port` form because stream proxies have no path). |
 | `backend_resolved_ip` | String or null | DNS-resolved backend IP; omitted from JSON when null |
 | `response_status_code` | u16 | HTTP status code |
-| `grpc_status` | u32 | Final normalized gRPC application status, separate from HTTP transport status; emitted for gRPC transactions. Missing terminal status normalizes to `2` (UNKNOWN); malformed input uses the existing `u32::MAX` invalid-status sentinel. A status present on the wire but unreadable by the gateway is omitted, and `metadata.grpc_status_unreadable` names why (see `grpc_web`) |
+| `grpc_status` | u32 | Final normalized gRPC application status, separate from HTTP transport status; emitted for gRPC transactions. Missing terminal status normalizes to `2` (UNKNOWN), or to `1` (CANCELLED) when the client disconnected after the response headers (`client_disconnected: true`); malformed input uses the existing `u32::MAX` invalid-status sentinel. A status present on the wire but unreadable by the gateway is omitted, and `metadata.grpc_status_unreadable` names why (see `grpc_web`) |
 | `latency_total_ms` | f64 | Total request-to-response time (for streamed responses: request receipt → body terminal) |
 | `latency_gateway_processing_ms` | f64 | Total time excluding attributed backend communication; `-1.0` when streaming backend total is unknown |
 | `latency_backend_ttfb_ms` | f64 | Time to first byte / response headers from backend; `-1.0` when no backend first byte or response headers were observed (including failures before response headers) |

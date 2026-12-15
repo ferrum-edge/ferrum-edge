@@ -18686,7 +18686,15 @@ async fn dispatch_grpc_native_h3(
                     .as_deref()
                     .map(crate::proxy::grpc_proxy::parse_grpc_status_value)
             })
-            .unwrap_or(crate::proxy::grpc_proxy::grpc_status::UNKNOWN);
+            .unwrap_or_else(|| {
+                // No terminal status reached the gateway: a client that went
+                // away after the response head cancelled the call (issue
+                // #7826). An authorization-lifetime terminal is the gateway's
+                // own, never the client's cancellation.
+                crate::proxy::client_abort::missing_post_header_grpc_status(
+                    client_disconnected && ctx.authorization_termination().is_none(),
+                )
+            });
         ctx.metadata
             .insert("grpc_status".to_string(), grpc_status.to_string());
     }

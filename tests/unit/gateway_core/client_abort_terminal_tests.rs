@@ -816,6 +816,61 @@ fn native_h3_grpc_post_header_abort_logs_the_status_the_client_got() {
     assert!(!admission.contains("gateway_grpc_terminal"));
 }
 
+// ── Post-header client cancellation (issue #7826) ──────────────────────────
+
+#[test]
+fn a_missing_post_header_status_is_cancelled_only_for_a_departed_client() {
+    use ferrum_edge::proxy::client_abort::missing_post_header_grpc_status;
+    assert_eq!(
+        missing_post_header_grpc_status(true),
+        grpc_status::CANCELLED
+    );
+    assert_eq!(
+        missing_post_header_grpc_status(true),
+        CLIENT_ABORT_GRPC_STATUS
+    );
+    assert_eq!(missing_post_header_grpc_status(false), grpc_status::UNKNOWN);
+}
+
+/// Every terminal that records a native gRPC status after the response head
+/// falls back through the one shared rule, keyed on the record's own
+/// `client_disconnected`, never on a bare `UNKNOWN`: the H1/H2 deferred logger,
+/// the HTTP/3 to gRPC streaming bridge, and the native HTTP/3 gRPC relay.
+#[test]
+fn every_post_header_grpc_terminal_falls_back_through_the_shared_rule() {
+    let deferred = compact(include_str!("../../../src/proxy/deferred_log.rs"));
+    assert!(deferred.contains(
+        "crate::proxy::client_abort::missing_post_header_grpc_status(outcome.client_disconnected,)"
+    ));
+    assert!(!deferred.contains("or_insert_with(||crate::proxy::grpc_proxy::grpc_status::UNKNOWN"));
+
+    let bridge = compact(region(
+        CROSS_PROTOCOL,
+        "async fn handle_h3_grpc_streaming_response<S>(",
+        "\nfn resolve_h3_grpc_transport<'a>(",
+    ));
+    assert!(bridge.contains(
+        "crate::proxy::client_abort::missing_post_header_grpc_status(final_client_disconnected,)"
+    ));
+    assert!(!bridge.contains("unwrap_or(grpc_proxy::grpc_status::UNKNOWN)"));
+
+    let server = compact(SERVER);
+    assert!(server.contains(
+        "crate::proxy::client_abort::missing_post_header_grpc_status(client_disconnected&&ctx.authorization_termination().is_none(),)"
+    ));
+
+    // A gateway-selected terminal hyper drops before polling keeps its own
+    // status instead of reading as the client's cancellation.
+    let drop_arm = compact(region(
+        include_str!("../../../src/proxy/body.rs"),
+        "} else if !outcome.body_completed && client_deadline_fired {",
+        "}))",
+    ));
+    assert!(drop_arm.contains(
+        "outcome.with_grpc_status(Some(ifauth_deadline_termination.is_some(){crate::proxy::grpc_proxy::grpc_status::UNAUTHENTICATED}else{crate::proxy::grpc_proxy::grpc_status::DEADLINE_EXCEEDED"
+    ));
+}
+
 // ── HTTP/3 to HTTP bridge ──────────────────────────────────────────────────
 
 #[test]

@@ -9034,9 +9034,16 @@ where
             .pre_header_terminal()
             .grpc_status
     } else {
+        // No terminal status reached the gateway. A client that went away
+        // after the response head (the request already half-closed, so no
+        // upload fault was relayed) cancelled the call (issue #7826).
         grpc_trailer_status
             .or(client_header_grpc_status)
-            .unwrap_or(grpc_proxy::grpc_status::UNKNOWN)
+            .unwrap_or_else(|| {
+                crate::proxy::client_abort::missing_post_header_grpc_status(
+                    final_client_disconnected,
+                )
+            })
     };
     ctx.metadata
         .insert("grpc_status".to_string(), terminal_grpc_status.to_string());

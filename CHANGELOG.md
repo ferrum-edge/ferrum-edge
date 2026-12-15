@@ -26,6 +26,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A streaming gRPC call the client cancels after the response headers is
+  logged `CANCELLED` (1), not `UNKNOWN` (2) (#7826).** On HTTP/1.1 and HTTP/2,
+  and on HTTP/3 once the request had ended, a client that cancelled a
+  server-streaming or bidirectional call mid-response (a closed watch or
+  subscription) was recorded with `grpc_status: 2` beside
+  `client_disconnected: true`, so `ferrum_requests_total{grpc_status="2"}`,
+  StatsD, `proxy_alerts` and chargeback counted ordinary client cancellations
+  as server failures. Such a terminal is now `CANCELLED`, as the HTTP/3 upload
+  abort already was and as the client-abort convention documents. A status
+  that reached the gateway first is kept (backend trailers, a Trailers-Only
+  status, a client deadline, an authorization expiry), and a stream that ends
+  without a status while the client is still connected stays `UNKNOWN`.
+
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode

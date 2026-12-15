@@ -2469,6 +2469,15 @@ impl Drop for ProxyBody {
                 outcome
                     .with_grpc_status(passthrough.status())
                     .with_grpc_status_unreadable(passthrough.unreadable())
+            } else if !outcome.body_completed && client_deadline_fired {
+                // A gateway-selected terminal hyper dropped before it was
+                // polled keeps its own status, as the error arm records it,
+                // rather than the client-disconnect fallback (issue #7826).
+                outcome.with_grpc_status(Some(if auth_deadline_termination.is_some() {
+                    crate::proxy::grpc_proxy::grpc_status::UNAUTHENTICATED
+                } else {
+                    crate::proxy::grpc_proxy::grpc_status::DEADLINE_EXCEEDED
+                }))
             } else {
                 outcome
             };
