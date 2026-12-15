@@ -21,9 +21,9 @@ pub use core::{NodeWaypointInventory, POD_CLAIM_GRACE_WINDOW, PodClaimInventory}
 pub(crate) use gateway_api::{
     TlsListenerMode, allowed_route_namespaces as parse_gateway_listener_allowed_route_namespaces,
     backend_lb_policy_conflict_losers, backend_lb_policy_status, gateway_api_section_name_is_valid,
-    listener_protocol_mode_is_supported, merge_backend_lb_policy_status,
-    namespace_selector_matches, parse_gateway_api_duration_ms, parse_reference_grant_permissions,
-    parse_tls_listener_mode,
+    gateway_frontend_client_validation_error, listener_protocol_mode_is_supported,
+    merge_backend_lb_policy_status, namespace_selector_matches, parse_gateway_api_duration_ms,
+    parse_reference_grant_permissions, parse_tls_listener_mode,
 };
 pub use gateway_class::{
     FERRUM_GATEWAY_CONTROLLER_NAME, FERRUM_MESH_CONTROLLER_NAME, GatewayClassAuthority,
@@ -1503,8 +1503,28 @@ impl K8sAccumulator {
         service: &str,
         service_port: u16,
         weight: u32,
+        pin_cluster_ip_endpoints: bool,
     ) -> Vec<RouteBackend> {
-        core::endpoint_route_backends_for_service(self, namespace, service, service_port, weight)
+        core::endpoint_route_backends_for_service(
+            self,
+            namespace,
+            service,
+            service_port,
+            weight,
+            pin_cluster_ip_endpoints,
+        )
+    }
+
+    /// Why a session-pinned Service backendRef keeps its Service DNS target,
+    /// for the translation warning. `None` when the pinned expansion has
+    /// endpoints.
+    pub(crate) fn pinned_service_endpoint_fallback(
+        &self,
+        namespace: &str,
+        service: &str,
+        service_port: u16,
+    ) -> Option<core::ServiceEndpointFallback> {
+        core::service_endpoint_expansion(self, namespace, service, service_port, 1, true).err()
     }
 
     pub(crate) fn service_dns_fallback_dial_port(
@@ -2502,6 +2522,11 @@ where
     // GAMMA precedence (issue #7538) needs the complete snapshot: every
     // mesh-bound VirtualService binding and every Service-parent route.
     gateway_api::finalize_gamma_routes(&mut acc);
+
+    // Every HTTPRoute / GRPCRoute proxy (and every GAMMA proxy beside it) is
+    // now published: re-check the route tables with the data plane's own
+    // host-overlap rule so no overlapping pair can reach a data plane.
+    gateway_api::refuse_overlapping_route_table_proxies(&mut acc, &included_objects);
 
     // Resolve `ServiceEntry.workloadSelector` unconditionally before
     // `core::finalize` appends Service/identity-only Pod workloads into

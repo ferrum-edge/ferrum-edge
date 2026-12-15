@@ -499,3 +499,507 @@ fn x_backend_traffic_policy_full_foreign_ancestors_applies_and_writes_no_ferrum_
         "XBackendTrafficPolicy",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issues #7835 / #7846: session persistence on an ordinary (selector-backed
+// ClusterIP) Service must bind a Pod, not the Service VIP. Without persistence
+// the Service keeps its Service DNS target and kube-proxy picks the Pod.
+// ---------------------------------------------------------------------------
+
+const CLUSTER_IP_POD_IPS: [&str; 3] = ["10.1.0.20", "10.1.0.21", "10.1.0.22"];
+
+/// A selector-backed ClusterIP Service on port 80 -> targetPort 8080, its
+/// ready EndpointSlice, and the Pods the slice names.
+fn cluster_ip_service_objects() -> Vec<K8sObject> {
+    cluster_ip_service_objects_for(&CLUSTER_IP_POD_IPS)
+}
+
+/// [`cluster_ip_service_objects`] with one ready, attributed Pod per address.
+fn cluster_ip_service_objects_for<S: AsRef<str>>(pod_ips: &[S]) -> Vec<K8sObject> {
+    let service = object(
+        "Service",
+        "v1",
+        "echo",
+        json!({
+            "clusterIP": "10.96.0.50",
+            "selector": {"app": "echo"},
+            "ports": [{"name": "http", "port": 80, "targetPort": 8080}]
+        }),
+    );
+    let mut slice = object(
+        "EndpointSlice",
+        "discovery.k8s.io/v1",
+        "echo-abcde",
+        json!({
+            "addressType": "IPv4",
+            "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}],
+            "endpoints": pod_ips
+                .iter()
+                .map(|ip| json!({"addresses": [ip.as_ref()], "conditions": {"ready": true}}))
+                .collect::<Vec<_>>()
+        }),
+    );
+    slice
+        .metadata
+        .labels
+        .insert("kubernetes.io/service-name".to_string(), "echo".to_string());
+    let mut objects = vec![service, slice];
+    for (index, ip) in pod_ips.iter().enumerate() {
+        let mut pod = object("Pod", "v1", &format!("echo-{index}"), json!({}));
+        pod.metadata
+            .labels
+            .insert("app".to_string(), "echo".to_string());
+        pod.status = json!({"phase": "Running", "podIP": ip.as_ref()});
+        objects.push(pod);
+    }
+    objects
+}
+
+fn route_to_echo(session_persistence: Option<Value>) -> K8sObject {
+    let mut rule = json!({
+        "matches": [{"path": {"type": "PathPrefix", "value": "/sticky"}}],
+        "backendRefs": [{"name": "echo", "port": 80}]
+    });
+    if let Some(session_persistence) = session_persistence {
+        rule["sessionPersistence"] = session_persistence;
+    }
+    object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "sticky",
+        json!({"hostnames": ["sticky.example.com"], "rules": [rule]}),
+    )
+}
+
+fn sorted_targets(upstream: &Upstream) -> Vec<(String, u16)> {
+    let mut targets: Vec<(String, u16)> = upstream
+        .targets
+        .iter()
+        .map(|target| (target.host.clone(), target.port))
+        .collect();
+    targets.sort();
+    targets
+}
+
+fn pod_targets() -> Vec<(String, u16)> {
+    CLUSTER_IP_POD_IPS
+        .iter()
+        .map(|ip| (ip.to_string(), 8080))
+        .collect()
+}
+
+fn assert_cookie_upstream_binds_pods(objects: &[K8sObject]) {
+    let result = translate_k8s_objects(objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(
+        result.config.upstreams.len(),
+        1,
+        "{:?}",
+        result.config.upstreams
+    );
+    let upstream = &result.config.upstreams[0];
+    assert_eq!(upstream.algorithm, LoadBalancerAlgorithm::ConsistentHashing);
+    assert!(
+        upstream
+            .hash_on
+            .as_deref()
+            .is_some_and(|hash_on| hash_on.starts_with("cookie:")),
+        "session persistence must hash on the session cookie: {:?}",
+        upstream.hash_on
+    );
+    assert_eq!(
+        sorted_targets(upstream),
+        pod_targets(),
+        "the session must bind a Pod endpoint (targetPort), never the Service VIP \
+         `echo.default.svc.cluster.local:80`, which kube-proxy re-balances per connection"
+    );
+
+    // Every Pod the initial response could come from is reachable again by
+    // the token issued for it.
+    let cookie_name = upstream
+        .hash_on
+        .as_deref()
+        .and_then(|value| value.strip_prefix("cookie:"))
+        .expect("cookie hash strategy");
+    let cookie_config = upstream
+        .hash_on_cookie_config
+        .clone()
+        .expect("cookie config projected");
+    let cache = LoadBalancerCache::new(&result.config);
+    let lb = cache
+        .load()
+        .get_balancer(&upstream.namespace, &upstream.id)
+        .expect("translated upstream must be in LB cache");
+    for target in &upstream.targets {
+        let header = ferrum_edge::_test_support::build_sticky_cookie_header_for_test(
+            cookie_name,
+            &upstream.namespace,
+            &upstream.id,
+            target,
+            &cookie_config,
+        );
+        let token = set_cookie_value(&header, cookie_name);
+        let bound = lb
+            .select_sticky(&token, None, None, None)
+            .expect("emitted token must resolve to its Pod");
+        assert_eq!(bound.host, target.host);
+        assert_eq!(bound.port, target.port);
+    }
+}
+
+#[test]
+fn route_rule_session_persistence_on_cluster_ip_service_binds_pods() {
+    let mut objects = cluster_ip_service_objects();
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    assert_cookie_upstream_binds_pods(&objects);
+}
+
+#[test]
+fn backend_traffic_policy_session_persistence_on_cluster_ip_service_binds_pods() {
+    let mut objects = cluster_ip_service_objects();
+    objects.push(route_to_echo(None));
+    objects.push(object(
+        "XBackendTrafficPolicy",
+        "gateway.networking.x-k8s.io/v1alpha1",
+        "sticky",
+        json!({
+            "targetRefs": [{"group": "", "kind": "Service", "name": "echo"}],
+            "sessionPersistence": {"type": "Cookie", "sessionName": "lb-affinity"}
+        }),
+    ));
+    assert_cookie_upstream_binds_pods(&objects);
+}
+
+#[test]
+fn cluster_ip_service_without_session_persistence_keeps_service_dns_target() {
+    let mut objects = cluster_ip_service_objects();
+    objects.push(route_to_echo(None));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert!(result.config.upstreams.is_empty());
+    assert_eq!(result.config.proxies.len(), 1);
+    assert_eq!(
+        result.config.proxies[0].backend_host,
+        "echo.default.svc.cluster.local"
+    );
+    assert_eq!(result.config.proxies[0].backend_port, 80);
+}
+
+#[test]
+fn session_persistence_without_pod_discovery_keeps_service_dns_and_warns() {
+    let mut objects = cluster_ip_service_objects();
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    let result = translate_k8s_objects(&objects, options()).expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    assert_eq!(
+        sorted_targets(&result.config.upstreams[0]),
+        vec![("echo.default.svc.cluster.local".to_string(), 80)],
+    );
+    assert!(
+        result.warnings.iter().any(|warning| warning
+            .contains("sessionPersistence cannot pin a Pod")
+            && warning.contains("pod discovery is disabled")),
+        "an unpinnable session must be reported with its cause: {:?}",
+        result.warnings
+    );
+}
+
+fn cluster_ip_service(name: &str, ports: Value) -> K8sObject {
+    object(
+        "Service",
+        "v1",
+        name,
+        json!({"clusterIP": "10.96.0.60", "selector": {"app": name}, "ports": ports}),
+    )
+}
+
+#[test]
+fn persistent_traffic_split_keeps_service_targets() {
+    // The consistent-hash ring does not weight targets, so expanding a split
+    // onto Pods would skew it by Pod count; a split keeps one target per
+    // Service.
+    let mut objects = cluster_ip_service_objects();
+    objects.push(cluster_ip_service(
+        "echo-v2",
+        json!([{"name": "http", "port": 80, "targetPort": 8080}]),
+    ));
+    objects.push(object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "split",
+        json!({
+            "hostnames": ["split.example.com"],
+            "rules": [{
+                "backendRefs": [
+                    {"name": "echo", "port": 80, "weight": 50},
+                    {"name": "echo-v2", "port": 80, "weight": 50}
+                ],
+                "sessionPersistence": {"sessionName": "sid", "type": "Cookie"}
+            }]
+        }),
+    ));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    assert_eq!(
+        sorted_targets(&result.config.upstreams[0]),
+        vec![
+            ("echo-v2.default.svc.cluster.local".to_string(), 80),
+            ("echo.default.svc.cluster.local".to_string(), 80),
+        ],
+    );
+}
+
+#[test]
+fn zero_weight_backend_policy_does_not_pin_the_active_service() {
+    // A zero-weight canary's BackendLBPolicy neither gives the rule session
+    // persistence nor changes how the active Service is dialed.
+    let mut objects = cluster_ip_service_objects();
+    objects.push(cluster_ip_service(
+        "canary",
+        json!([{"name": "http", "port": 80, "targetPort": 8080}]),
+    ));
+    objects.push(object(
+        "HTTPRoute",
+        "gateway.networking.k8s.io/v1",
+        "canary",
+        json!({
+            "hostnames": ["canary.example.com"],
+            "rules": [{
+                "backendRefs": [
+                    {"name": "echo", "port": 80},
+                    {"name": "canary", "port": 80, "weight": 0}
+                ]
+            }]
+        }),
+    ));
+    objects.push(object(
+        "XBackendTrafficPolicy",
+        "gateway.networking.x-k8s.io/v1alpha1",
+        "canary-sticky",
+        json!({
+            "targetRefs": [{"group": "", "kind": "Service", "name": "canary"}],
+            "sessionPersistence": {"type": "Cookie", "sessionName": "canary"}
+        }),
+    ));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert!(
+        result.config.upstreams.is_empty(),
+        "{:?}",
+        result.config.upstreams
+    );
+    assert_eq!(result.config.proxies.len(), 1);
+    assert_eq!(
+        result.config.proxies[0].backend_host,
+        "echo.default.svc.cluster.local"
+    );
+}
+
+#[test]
+fn pinned_cluster_ip_expansion_uses_the_tcp_service_port() {
+    // `80/UDP` listed before `80/TCP`: the HTTP backendRef is TCP, so the
+    // pinned Pods are dialed on the TCP port's slice port.
+    let mut objects = cluster_ip_service_objects();
+    objects[0] = cluster_ip_service(
+        "echo",
+        json!([
+            {"name": "quic", "port": 80, "protocol": "UDP", "targetPort": 8443},
+            {"name": "http", "port": 80, "protocol": "TCP", "targetPort": 8080}
+        ]),
+    );
+    objects[0].spec["selector"] = json!({"app": "echo"});
+    objects[1].spec["ports"] = json!([
+        {"name": "quic", "port": 8443, "protocol": "UDP"},
+        {"name": "http", "port": 8080, "protocol": "TCP"}
+    ]);
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    assert_eq!(sorted_targets(&result.config.upstreams[0]), pod_targets());
+}
+
+#[test]
+fn pinned_cluster_ip_expansion_skips_an_sctp_port_of_the_same_number() {
+    // `80/SCTP` listed before `80/TCP`: SCTP has no mesh transport model, but
+    // the HTTP backendRef must still take the TCP port's slice port.
+    let mut objects = cluster_ip_service_objects();
+    objects[0] = cluster_ip_service(
+        "echo",
+        json!([
+            {"name": "sig", "port": 80, "protocol": "SCTP", "targetPort": 9090},
+            {"name": "http", "port": 80, "protocol": "TCP", "targetPort": 8080}
+        ]),
+    );
+    objects[0].spec["selector"] = json!({"app": "echo"});
+    objects[1].spec["ports"] = json!([
+        {"name": "sig", "port": 9090, "protocol": "SCTP"},
+        {"name": "http", "port": 8080, "protocol": "TCP"}
+    ]);
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    assert_eq!(sorted_targets(&result.config.upstreams[0]), pod_targets());
+}
+
+#[test]
+fn pinned_cluster_ip_expansion_ignores_a_stale_udp_slice_port_of_the_same_name() {
+    // The Service port `http` moved from UDP to TCP; a stale slice still
+    // carries `http` as UDP. Only the TCP slice port supplies the dial port.
+    let mut objects = cluster_ip_service_objects();
+    let mut stale = object(
+        "EndpointSlice",
+        "discovery.k8s.io/v1",
+        "echo-stale",
+        json!({
+            "addressType": "IPv4",
+            "ports": [{"name": "http", "port": 5353, "protocol": "UDP"}],
+            "endpoints": CLUSTER_IP_POD_IPS
+                .iter()
+                .map(|ip| json!({"addresses": [ip], "conditions": {"ready": true}}))
+                .collect::<Vec<_>>()
+        }),
+    );
+    stale
+        .metadata
+        .labels
+        .insert("kubernetes.io/service-name".to_string(), "echo".to_string());
+    objects.push(stale);
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    assert_eq!(sorted_targets(&result.config.upstreams[0]), pod_targets());
+}
+
+/// `count` distinct Pod addresses.
+fn pod_ips(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|index| format!("10.2.{}.{}", index / 250, index % 250 + 1))
+        .collect()
+}
+
+#[test]
+fn pinned_cluster_ip_expansion_at_the_upstream_target_limit_binds_every_pod() {
+    let ips = pod_ips(ferrum_edge::config::types::MAX_TARGETS_PER_UPSTREAM);
+    let mut objects = cluster_ip_service_objects_for(&ips);
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    let upstream = &result.config.upstreams[0];
+    assert_eq!(
+        upstream.targets.len(),
+        ferrum_edge::config::types::MAX_TARGETS_PER_UPSTREAM
+    );
+    assert!(
+        upstream.validate_fields().is_ok(),
+        "an Upstream at the target limit must validate"
+    );
+}
+
+#[test]
+fn pinned_cluster_ip_expansion_over_the_upstream_target_limit_keeps_service_dns_and_warns() {
+    // 1001 ready Pods would become an Upstream every data plane refuses,
+    // freezing the whole snapshot; the rule keeps the Service DNS target.
+    let ips = pod_ips(ferrum_edge::config::types::MAX_TARGETS_PER_UPSTREAM + 1);
+    let mut objects = cluster_ip_service_objects_for(&ips);
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    let upstream = &result.config.upstreams[0];
+    assert_eq!(
+        sorted_targets(upstream),
+        vec![("echo.default.svc.cluster.local".to_string(), 80)],
+    );
+    assert!(upstream.validate_fields().is_ok());
+    assert!(
+        result.warnings.iter().any(|warning| {
+            warning.contains("sessionPersistence cannot pin a Pod")
+                && warning.contains("per-upstream target limit")
+        }),
+        "the warning must name the target limit: {:?}",
+        result.warnings
+    );
+}
+
+#[test]
+fn internal_traffic_policy_local_keeps_service_dns_target_and_warns() {
+    // kube-proxy keeps a `Local` Service's traffic on the client's Node;
+    // dialing Pods directly would send it to other Nodes, so the rule keeps
+    // the Service DNS target.
+    let mut objects = cluster_ip_service_objects();
+    objects[0].spec["internalTrafficPolicy"] = json!("Local");
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    assert_eq!(
+        sorted_targets(&result.config.upstreams[0]),
+        vec![("echo.default.svc.cluster.local".to_string(), 80)],
+    );
+    assert!(
+        result.warnings.iter().any(|warning| warning
+            .contains("sessionPersistence cannot pin a Pod")
+            && warning.contains("internalTrafficPolicy: Local")),
+        "an unpinnable session must be reported with its cause: {:?}",
+        result.warnings
+    );
+}
+
+#[test]
+fn pinned_cluster_ip_expansion_dials_the_slice_port_not_the_target_port() {
+    // The slice port named like the Service port is the dial port, even when
+    // the numeric `targetPort` differs; a slice with only an unrelated port
+    // name contributes nothing.
+    let mut objects = cluster_ip_service_objects();
+    objects[0].spec["ports"] = json!([{"name": "http", "port": 80, "targetPort": 7000}]);
+    let mut extra_pod = object("Pod", "v1", "echo-extra", json!({}));
+    extra_pod
+        .metadata
+        .labels
+        .insert("app".to_string(), "echo".to_string());
+    extra_pod.status = json!({"phase": "Running", "podIP": "10.1.0.30"});
+    objects.push(extra_pod);
+    let mut metrics_slice = object(
+        "EndpointSlice",
+        "discovery.k8s.io/v1",
+        "echo-metrics",
+        json!({
+            "addressType": "IPv4",
+            "ports": [{"name": "metrics", "port": 9100, "protocol": "TCP"}],
+            "endpoints": [{"addresses": ["10.1.0.30"], "conditions": {"ready": true}}]
+        }),
+    );
+    metrics_slice
+        .metadata
+        .labels
+        .insert("kubernetes.io/service-name".to_string(), "echo".to_string());
+    objects.push(metrics_slice);
+    objects.push(route_to_echo(Some(
+        json!({"sessionName": "sid", "type": "Cookie"}),
+    )));
+    let result = translate_k8s_objects(&objects, options().with_pod_discovery_enabled(true))
+        .expect("translation succeeds");
+    assert_eq!(result.config.upstreams.len(), 1);
+    assert_eq!(sorted_targets(&result.config.upstreams[0]), pod_targets());
+}
