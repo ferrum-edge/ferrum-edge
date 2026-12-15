@@ -41,6 +41,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   therefore reported a different `ai_model` and a different `model_pricing`
   cost depending only on buffering. The buffered parser now selects the first
   publishable model too.
+- **A multi-CP data plane no longer fails closed while a healthy fallback CP
+  is still untried (#7829).** The DP always tries the primary CP first, and
+  its first failed connect marked CP authority `lost`. With the applied
+  snapshot already older than `FERRUM_DP_CONFIG_MAX_STALE_SECONDS`, every
+  failover, primary retry and fallback stream rotation while the primary was
+  down answered `503` (and failed readiness) for about a second until the
+  fallback's snapshot applied. An attempt that ends without config (a failed
+  connect, or a stream that closes or fails before any config) now counts as
+  authority loss only once the CP URL the DP tries next has also failed since
+  an attempt last delivered config (an admission refusal fails no URL), and
+  the wait for a Subscribe response is bounded by the 150 s stream-silence
+  budget. A single-CP DP is unchanged.
+
 - **`request_deduplication` no longer refuses a byte-identical retry when a
   `correlation_id` instance generated a custom correlation header (#7621).**
   A `correlation_id` instance with a custom `header_name` (for example
