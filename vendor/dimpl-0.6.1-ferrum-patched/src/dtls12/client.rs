@@ -18,6 +18,7 @@ use std::time::Instant;
 use arrayvec::ArrayVec;
 use subtle::ConstantTimeEq;
 
+use crate::auto::HybridClientHello;
 use crate::buffer::{Buf, ToBuf};
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Server;
@@ -49,6 +50,9 @@ pub struct Client {
     /// Cookie is sent by the server in the optional HelloVerifyRequest.
     /// It might remain null if there is no HelloVerifyRequest.
     cookie: Option<Cookie>,
+
+    /// Original auto-sense offer, retained for cookie retries.
+    hybrid: Option<Box<HybridClientHello>>,
 
     /// Storage for extension data
     extension_data: Buf,
@@ -100,6 +104,7 @@ impl Client {
             random: None,
             session_id: None,
             cookie: None,
+            hybrid: None,
             extension_data: Buf::new(),
             negotiated_srtp_profile: None,
             server_random: None,
@@ -123,8 +128,7 @@ impl Client {
     /// If the server does send HVR, `reset_client_for_hello_verify_request`
     /// clears the transcript anyway, so the injected bytes are harmless.
     pub(crate) fn new_from_hybrid(
-        random: Random,
-        handshake_fragment: &[u8],
+        hybrid: HybridClientHello,
         config: std::sync::Arc<Config>,
         certificate: DtlsCertificateChain,
         now: Instant,
@@ -155,16 +159,19 @@ impl Client {
         engine.set_next_handshake_seq_no(1);
         // Inject the hybrid CH into the transcript so it matches the server's
         // transcript when the server skips HelloVerifyRequest.
-        engine.transcript.extend_from_slice(handshake_fragment);
+        engine
+            .transcript
+            .extend_from_slice(&hybrid.handshake_fragment);
         // Advance epoch-0 record sequence past the hybrid CH record.
         engine.advance_epoch_0_sequence();
 
         let mut client = Client {
             state: State::AwaitHelloVerifyRequest,
             engine,
-            random: Some(random),
+            random: Some(hybrid.random),
             session_id: None,
             cookie: None,
+            hybrid: Some(Box::new(hybrid)),
             extension_data: Buf::new(),
             negotiated_srtp_profile: None,
             server_random: None,
@@ -350,6 +357,11 @@ impl State {
         client
             .engine
             .create_handshake(MessageType::ClientHello, |body, engine| {
+                if let Some(hybrid) = &mut client.hybrid {
+                    hybrid.set_legacy_cookie(cookie);
+                    hybrid.serialize(body);
+                    return Ok(());
+                }
                 handshake_create_client_hello(
                     body,
                     engine,
@@ -498,6 +510,11 @@ impl State {
 
         for extension in extensions {
             if extension.extension_type == ExtensionType::UseSrtp {
+                if !client.engine.config().offer_srtp() {
+                    return Err(Error::SecurityError(
+                        "Server selected use_srtp that was not offered".to_string(),
+                    ));
+                }
                 // Parse the use_srtp extension to get the selected profile
                 let extension_data = extension.extension_data(&client.defragment_buffer);
                 if let Ok((_, use_srtp)) = UseSrtpExtension::parse(extension_data) {
@@ -533,6 +550,8 @@ impl State {
             debug!("Negotiated SRTP profile: {:?}", profile);
         }
         trace!("Extended Master Secret enabled");
+
+        client.hybrid = None;
 
         // PSK suites skip Certificate; go directly to ServerKeyExchange
         if cs.is_psk() {
