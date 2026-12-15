@@ -6331,6 +6331,55 @@ async fn list_with_invalid_percent_encoding_returns_400() {
     );
 }
 
+/// Issue #7657: a `%` that is not followed by two hex digits is malformed
+/// percent-encoding and must be a 400 on a *recognized* filter, exactly like an
+/// escape that decodes to invalid UTF-8. It used to be copied through as
+/// literal text, so the request answered 200 and filtered on `%ZZ`.
+#[tokio::test]
+async fn list_with_malformed_percent_escape_returns_400() {
+    let dir = TempDir::new().unwrap();
+    let store = make_store(&dir).await;
+    let (base, _shutdown) = start_admin(make_admin_state(store, 25)).await;
+    let client = AdminClient::new(base);
+
+    for query in [
+        "/api-specs?proxy_id=%ZZ",
+        "/api-specs?proxy_id=%",
+        "/api-specs?proxy_id=%Z",
+        "/api-specs?proxy_id=a%2",
+        "/api-specs?proxy_id=a%2G",
+        "/api-specs?spec_version=3.1%",
+        "/api-specs?title_contains=My%Api",
+        "/api-specs?has_tag=%zz",
+        "/api-specs?limit=1%",
+    ] {
+        let (status, body) = client.get_json(query).await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST,
+            "{query}: malformed percent-encoding on a recognized filter must be a 400: {body}"
+        );
+    }
+
+    // A malformed escape on an unrecognized name or value is still ignored.
+    for query in [
+        "/api-specs?tracking%ZZ=1",
+        "/api-specs?tracking_id=%ZZ",
+        "/api-specs?limit=7&tracking_id=%",
+    ] {
+        let (status, body) = client.get_json(query).await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::OK,
+            "{query}: an ignored parameter must never fail the request: {body}"
+        );
+    }
+
+    // Well-formed escapes, including lowercase hex, still decode.
+    let (status, body) = client.get_json("/api-specs?proxy_id=%61%62c").await;
+    assert_eq!(status, reqwest::StatusCode::OK, "body: {body}");
+}
+
 /// `?has_tag=` accepts arbitrary input AT QUERY TIME — and the SQL `has_tag`
 /// filter embeds it directly into a `LIKE '%"<input>"%'` pattern with no
 /// `ESCAPE` clause. SQL `LIKE` treats `%` as a multi-char wildcard and `_`

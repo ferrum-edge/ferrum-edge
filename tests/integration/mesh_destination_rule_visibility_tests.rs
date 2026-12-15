@@ -2011,7 +2011,8 @@ fn an_unrelated_namespace_rule_never_reaches_the_synthesized_egress_upstream() {
 // Issue #7236, Istio semantics: an external `HTTP`, `HTTP2` or `GRPC`
 // ServiceEntry port is plaintext (gRPC dials h2c) unless a DestinationRule
 // `tls.mode` of `SIMPLE`, `MUTUAL` or `ISTIO_MUTUAL` asks the gateway to
-// originate TLS. `DISABLE` or no `tls` keeps it plaintext. A `TLS` port stays a
+// originate TLS. `DISABLE` or no `tls` keeps it plaintext. A `TLS` port, and an
+// Istio `HTTPS` port (which translates to `TLS`), stays a
 // terminate-and-re-originate port whatever the rule says.
 
 /// The owner's DestinationRule for [`EXTERNAL_HOST`] with only a top-level
@@ -2134,6 +2135,78 @@ fn egress_gateway_tls_port_always_originates_tls() {
         ),
         BackendScheme::Https,
         "a TLS port is a terminate-and-re-originate port; DISABLE does not downgrade it"
+    );
+}
+
+/// The `AppProtocol` the Kubernetes Istio translator gives a `ServiceEntry`
+/// port declaring `protocol` (translated in [`k8s_options`]'s namespace).
+fn translated_service_entry_port_protocol(protocol: &str) -> AppProtocol {
+    let object = K8sObject {
+        api_version: "networking.istio.io/v1beta1".to_string(),
+        kind: "ServiceEntry".to_string(),
+        metadata: K8sMetadata {
+            name: "external-api".to_string(),
+            namespace: "beta".to_string(),
+            ..K8sMetadata::default()
+        },
+        spec: json!({
+            "hosts": [EXTERNAL_HOST],
+            "location": "MESH_EXTERNAL",
+            "resolution": "DNS",
+            "ports": [{"number": 443, "name": "https", "protocol": protocol}]
+        }),
+        status: Value::Object(serde_json::Map::new()),
+    };
+    let result = translate_k8s_objects(&[object], k8s_options()).expect("translation succeeds");
+    result
+        .config
+        .mesh
+        .expect("mesh config")
+        .service_entries
+        .into_iter()
+        .next()
+        .expect("one ServiceEntry")
+        .ports[0]
+        .protocol
+}
+
+/// An Istio `protocol: HTTPS` port is classified like `TLS`, so the gateway
+/// always originates verified TLS to it: with no DestinationRule, and with a
+/// `DISABLE` rule, it is never dialed in plaintext.
+#[test]
+fn egress_gateway_https_port_always_originates_tls() {
+    let https = translated_service_entry_port_protocol("HTTPS");
+    assert_eq!(
+        https,
+        AppProtocol::Tls,
+        "an Istio HTTPS ServiceEntry port classifies as TLS, not the Unknown catch-all"
+    );
+    assert_eq!(
+        egress_scheme_for(https, Vec::new()),
+        BackendScheme::Https,
+        "an HTTPS port with no DestinationRule is not dialed in plaintext"
+    );
+    assert_eq!(
+        egress_scheme_for(https, vec![external_tls_mode_rule(MtlsMode::Disable)]),
+        BackendScheme::Https,
+        "DISABLE does not downgrade an HTTPS port to plaintext"
+    );
+    assert_eq!(
+        egress_scheme_for(https, vec![external_tls_mode_rule(MtlsMode::Simple)]),
+        BackendScheme::Https
+    );
+    // Control: a translated HTTP port still follows the rule (plaintext with
+    // DISABLE, TLS with SIMPLE), so the HTTPS result above is the port's own
+    // classification, not a rule that failed to reach the upstream.
+    let http = translated_service_entry_port_protocol("HTTP");
+    assert_eq!(http, AppProtocol::Http);
+    assert_eq!(
+        egress_scheme_for(http, vec![external_tls_mode_rule(MtlsMode::Disable)]),
+        BackendScheme::Http
+    );
+    assert_eq!(
+        egress_scheme_for(http, vec![external_tls_mode_rule(MtlsMode::Simple)]),
+        BackendScheme::Https
     );
 }
 
