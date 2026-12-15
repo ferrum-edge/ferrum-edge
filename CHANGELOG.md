@@ -566,6 +566,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not close it; a route's proxy-scoped plugins can still trail it. Pass the flag only while no live node polls the
   database, as `docs/admin_backup_restore.md` describes.
 
+- **One non-numeric MongoDB `config_changes.sequence` no longer fails every
+  Admin write with `503 sequence_unavailable` (#7727).** BSON sorts a string
+  (or any non-numeric value) above every number, so a single hand-written row
+  became the "newest" change on every read. Each committed Admin write then
+  failed its live-apply watermark, and the list revision, deployment snapshot
+  and CP boundaries failed the same way. Every newest/oldest `sequence` reader
+  now considers numeric rows only; an out-of-contract numeric value still fails
+  closed.
+
 - **Helm audit-spool overlay no longer crash-loops on a root-owned claim
   (#7610).** `examples/audit-spool-values.yaml` now spools to
   `/var/lib/ferrum/audit-spool/state`, a child of the claim mount, because the
