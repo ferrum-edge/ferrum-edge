@@ -237,7 +237,17 @@ controlPlane:
 # create only when you manage the object out of band. `name` may be a
 # non-default class; `controllerName` must stay Ferrum's controller identity.
 # Independent ferrum-mesh releases in one cluster must use unique `name`
-# values; Helm will not import another release's GatewayClass.
+# values; Helm will not import another release's GatewayClass. A unique name
+# only avoids that Helm ownership conflict: it does not isolate releases.
+# Every Ferrum control plane accepts every GatewayClass whose controllerName is
+# ferrum.io/gateway-controller, whatever its name, and programs the Gateways of
+# any such class in the namespaces it watches. Separate releases with
+# non-overlapping control-plane namespace scopes covering their own Gateways
+# (FERRUM_NAMESPACE, which defaults to `ferrum` in every release rather than
+# the release namespace, or FERRUM_CP_NAMESPACES) and leave
+# FERRUM_K8S_WATCH_NAMESPACES unset: it changes only what the controller
+# watches, not which namespaces the control plane serves. Two Gateway API
+# control planes watching the same namespace are unsupported.
 gatewayClass:
   create: true
   name: ferrum

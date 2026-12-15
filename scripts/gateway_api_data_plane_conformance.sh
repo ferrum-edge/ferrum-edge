@@ -224,8 +224,8 @@ spec:
               value: "true"
             - name: FERRUM_CP_DP_GRPC_JWT_SECRET
               value: ${JWT_SECRET}
-            - name: FERRUM_ADMIN_JWT_SECRET
-              value: ${ADMIN_SECRET}
+            # No FERRUM_ADMIN_JWT_SECRET: the DP's read-only admin API needs
+            # none, and a DP must never hold the CP's admin signing secret.
             - name: FERRUM_PROXY_HTTP_PORT
               value: "8000"
             - name: FERRUM_PROXY_HTTPS_PORT
