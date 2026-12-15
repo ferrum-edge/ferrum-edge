@@ -19131,14 +19131,18 @@ fn build_http_egress_for_entry(
             backend_port,
             numeric_target_port,
             crate::modes::mesh::config::service_port_endpoint_map_key(port_spec),
+            service_port_has_named_target_port(port_spec),
         );
 
         if targets.is_empty() {
-            debug!(
+            warn!(
                 service_entry = %sanitize_startup_scalar(&entry.name),
+                namespace = %sanitize_startup_scalar(entry.namespace.to_string()),
                 host = %sanitize_startup_scalar(host.to_string()),
                 port = %sanitize_startup_scalar(port_spec.port),
-                "Skipping egress host with no resolvable targets"
+                "Skipping egress ServiceEntry host with no resolvable targets: no endpoint is \
+                 usable (all drained with weight 0, or each endpoint's ports map lacks this \
+                 port's name / named targetPort)"
             );
             continue;
         }
@@ -19283,15 +19287,19 @@ fn build_stream_egress_for_entry(
         backend_port,
         numeric_target_port,
         crate::modes::mesh::config::service_port_endpoint_map_key(port_spec),
+        service_port_has_named_target_port(port_spec),
     );
 
     if targets.is_empty() {
-        debug!(
+        warn!(
             service_entry = %sanitize_startup_scalar(&entry.name),
+            namespace = %sanitize_startup_scalar(entry.namespace.to_string()),
             host = %sanitize_startup_scalar(representative_host.to_string()),
             port = %sanitize_startup_scalar(port_spec.port),
             protocol = %sanitize_startup_scalar(format!("{:?}", port_spec.protocol)),
-            "Skipping stream egress port with no resolvable targets"
+            "Skipping stream egress ServiceEntry port with no resolvable targets: no endpoint \
+             is usable (all drained with weight 0, or each endpoint's ports map lacks this \
+             port's name / named targetPort)"
         );
         return;
     }
@@ -19408,6 +19416,17 @@ fn egress_health_checks() -> Option<HealthCheckConfig> {
     })
 }
 
+/// Whether a ServiceEntry port declares a non-empty named `targetPort`. Such a
+/// port's endpoint dial port must come from the endpoint's `ports` map, so an
+/// endpoint without that entry is unresolved rather than dialed on the
+/// service port.
+fn service_port_has_named_target_port(port_spec: &crate::modes::mesh::config::ServicePort) -> bool {
+    matches!(
+        port_spec.target_port.as_ref(),
+        Some(crate::modes::mesh::config::ServiceTargetPort::Name(name)) if !name.is_empty()
+    )
+}
+
 /// Build upstream targets from a `ServiceEntry`. Static resolution uses only
 /// operator-declared endpoints and therefore yields no targets when none are
 /// usable. DNS and None resolution use each host as a target.
@@ -19418,8 +19437,26 @@ fn build_egress_upstream_targets(
     backend_port: u16,
     numeric_target_port: Option<u16>,
     port_lookup_key: Option<&str>,
+    named_target_port: bool,
 ) -> Vec<UpstreamTarget> {
     if entry.resolution == Resolution::Static {
+        // The empty-map fallback below needs an unambiguous lookup key. When
+        // two declared ports share it (for example a TCP and a UDP port with
+        // the same name), the workload-selector resolver deliberately leaves
+        // the key out of every selected endpoint, and an operator-authored
+        // empty map cannot say which port it meant either, so the endpoint
+        // stays unresolved instead of guessing the service port.
+        let lookup_key_is_unique = port_lookup_key.is_some_and(|key| {
+            entry
+                .ports
+                .iter()
+                .filter(|port| {
+                    crate::modes::mesh::config::service_port_endpoint_map_key(port) == Some(key)
+                })
+                .count()
+                == 1
+        });
+        let empty_map_dials_service_port = lookup_key_is_unique && !named_target_port;
         entry
             .endpoints
             .iter()
@@ -19432,13 +19469,23 @@ fn build_egress_upstream_targets(
                 // for explicit `endpoints[]` ServiceEntries (1.1.1 behavior).
                 // Workload-selected ServiceEntries already resolved per-workload
                 // overrides into `ep.ports[key]` and cleared numeric `target_port`.
-                // When no numeric `targetPort` is declared, named endpoint ports
-                // (or unnamed ports carrying a named `target_port`) must be
-                // present on each endpoint so partial/unresolved maps never
-                // route to an unrelated port.
+                // When no numeric `targetPort` is declared, a named endpoint
+                // port is looked up in the endpoint's `ports` map. An endpoint
+                // with NO map at all dials the service port, as in Istio
+                // (`WorkloadEntry.ports` is optional; issue #7849). A map that
+                // lacks the key, a named `targetPort` (unresolved for this
+                // endpoint), or a key shared by two declared ports stays
+                // unresolved, so partial/unresolved maps never route to an
+                // unrelated port.
                 let target_port = match (numeric_target_port, port_lookup_key) {
                     (Some(numeric), _) => Some(numeric),
-                    (None, Some(key)) => ep.ports.get(key).copied(),
+                    (None, Some(key)) => match ep.ports.get(key) {
+                        Some(port) => Some(*port),
+                        None if ep.ports.is_empty() && empty_map_dials_service_port => {
+                            Some(backend_port)
+                        }
+                        None => None,
+                    },
                     (None, None) => Some(backend_port),
                 }?;
 
@@ -49275,7 +49322,8 @@ mod tests {
         assert_eq!(upstreams.len(), 1);
 
         let upstream = &upstreams[0];
-        assert_eq!(upstream.targets.len(), 1);
+        // 10.0.0.2 has no ports map, so it dials the service port (#7849).
+        assert_eq!(upstream.targets.len(), 2);
 
         assert_eq!(upstream.targets[0].host, "10.0.0.1");
         assert_eq!(upstream.targets[0].port, 8080);
@@ -49283,6 +49331,8 @@ mod tests {
             upstream.targets[0].tags.get("az").map(String::as_str),
             Some("us-east-1a")
         );
+        assert_eq!(upstream.targets[1].host, "10.0.0.2");
+        assert_eq!(upstream.targets[1].port, 80);
     }
 
     #[test]

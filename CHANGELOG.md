@@ -991,6 +991,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The `ws_logging` collector connection uses the same client, so a collector
   that selects none of the offered subprotocols is now accepted too.
 
+- **Mesh: the EgressGateway materializes a STATIC ServiceEntry whose port is
+  named and whose endpoints have no `ports` map (#7849, #7844).** The usual
+  Istio shape (`ports: [{number: 443, name: https}]`,
+  `endpoints: [{address: ...}]`) produced no HTTP route and no TCP listener,
+  logged only at DEBUG. An endpoint with no `ports` map now dials the service
+  port, as in Istio and as the UDP egress builder already did. An endpoint
+  whose map lacks the port's name, or that does not resolve a named
+  `targetPort`, or whose port name is shared by another declared port, is
+  still skipped, and a host or port left with no usable
+  endpoint is now skipped with a WARN naming the ServiceEntry.
+
 - **DestinationRule `h2UpgradePolicy: DO_NOT_UPGRADE` now applies when the same
   rule sets `tls.sni` (#7762).** The dispatch fork let a backend TLS SNI
   override win over `DO_NOT_UPGRADE`, a leftover from before the reqwest/HTTP/1.1
