@@ -916,6 +916,11 @@ pub struct DatabaseStore {
     /// When true, [`Self::latest_change_sequence`] fails closed so tests can
     /// prove `sequence_unavailable` after a durable commit (issue #3926).
     latest_change_sequence_test_fault: Arc<AtomicBool>,
+    /// When true, [`DatabaseBackend::ensure_atomic_batch_supported`] refuses
+    /// as standalone MongoDB does, so tests can drive the non-atomic restore
+    /// path on SQLite. Exists only in `test-support` builds.
+    #[cfg(feature = "test-support")]
+    atomic_batch_unsupported_test_fault: Arc<AtomicBool>,
     db_type: String,
     failover_urls: Vec<String>,
     pool_config: DbPoolConfig,
@@ -2065,6 +2070,8 @@ impl DatabaseStore {
             topology_epoch: Arc::new(AtomicU64::new(1)),
             reconnect_transition_test_hooks: Arc::new(std::sync::Mutex::new(None)),
             latest_change_sequence_test_fault: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "test-support")]
+            atomic_batch_unsupported_test_fault: Arc::new(AtomicBool::new(false)),
             db_type: db_type.to_string(),
             failover_urls: Vec::new(),
             pool_config,
@@ -2164,6 +2171,8 @@ impl DatabaseStore {
             topology_epoch: Arc::new(AtomicU64::new(1)),
             reconnect_transition_test_hooks: Arc::new(std::sync::Mutex::new(None)),
             latest_change_sequence_test_fault: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "test-support")]
+            atomic_batch_unsupported_test_fault: Arc::new(AtomicBool::new(false)),
             db_type: db_type.to_string(),
             failover_urls: failover_urls.to_vec(),
             pool_config,
@@ -9758,6 +9767,15 @@ impl DatabaseStore {
             .store(fail, Ordering::Release);
     }
 
+    /// Make [`DatabaseBackend::ensure_atomic_batch_supported`] refuse, as on
+    /// standalone MongoDB, so a test can exercise the non-atomic paths.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_atomic_batch_unsupported_for_test(&self, unsupported: bool) {
+        self.atomic_batch_unsupported_test_fault
+            .store(unsupported, Ordering::Release);
+    }
+
     /// Re-arm the offline-bootstrap deferred-migration flag so reconnect tests
     /// can drive a failback whose deferred migrations fail (issue #7033).
     pub(crate) fn set_migrations_pending_for_test(&self, pending: bool) {
@@ -13734,6 +13752,21 @@ impl NamespaceConfigAdmissionLeaseBackend for DatabaseStore {
 
 #[async_trait]
 impl DatabaseBackend for DatabaseStore {
+    fn ensure_atomic_batch_supported(
+        &self,
+    ) -> Result<(), crate::config::db_backend::AtomicBatchUnsupported> {
+        #[cfg(feature = "test-support")]
+        if self
+            .atomic_batch_unsupported_test_fault
+            .load(Ordering::Acquire)
+        {
+            return Err(crate::config::db_backend::AtomicBatchUnsupported::new(
+                "test fault: atomic batches disabled for this store",
+            ));
+        }
+        Ok(())
+    }
+
     async fn health_check(&self) -> Result<(), anyhow::Error> {
         sqlx::query("SELECT 1").fetch_one(&self.pool()).await?;
         Ok(())

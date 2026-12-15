@@ -257,7 +257,6 @@ impl AiTokenMetrics {
         let body_str = std::str::from_utf8(body).ok()?;
         let body_str = strip_sse_boms(body_str);
 
-        let mut model: Option<String> = None;
         let mut final_usage: Option<AiTokenUsage> = None;
         let mut detected_provider: Option<AiProvider> = None;
         let fixed_provider = self.fixed_provider;
@@ -323,15 +322,6 @@ impl AiTokenMetrics {
                 &json
             };
 
-            if model.is_none() {
-                model = payload
-                    .get("model")
-                    .or_else(|| payload.get("modelVersion"))
-                    .and_then(Value::as_str)
-                    .filter(|candidate| is_publishable_model_name(candidate))
-                    .map(String::from);
-            }
-
             // An Anthropic Messages event is authoritative by its own shape
             // (as in the shared streaming accumulator), even under a
             // configured provider such as `bedrock` that wraps it; otherwise
@@ -396,7 +386,7 @@ impl AiTokenMetrics {
                     snapshot.provider = Some(AiProvider::Bedrock);
                 }
             }
-            for mut extracted in snapshots {
+            for extracted in snapshots {
                 // A category-bearing snapshot is merged even when it folds to no
                 // counter: a malformed (or cache-only) update must still reach
                 // `merge_cumulative` to invalidate (or extend) the running state.
@@ -408,9 +398,6 @@ impl AiTokenMetrics {
                 {
                     continue;
                 }
-                if extracted.model.is_none() {
-                    extracted.model = model.clone();
-                }
                 match &mut final_usage {
                     Some(current) => current.merge_cumulative(extracted),
                     None => final_usage = Some(extracted),
@@ -418,7 +405,18 @@ impl AiTokenMetrics {
             }
         }
 
-        final_usage
+        let mut usage = final_usage?;
+        // The reported model is selected by the same bounded extractor the
+        // live stream observer runs (the first publishable model, under its
+        // event-size cap and event-shape rules), so buffering never changes the
+        // published model or its `model_pricing` cost (#7733). A later usage
+        // event naming a different model (a provider-resolved alias) does not
+        // override it. Runs only for a body that reported usage.
+        let mut observer = UsageStreamExtractor::new(UsageStreamFormat::Sse, fixed_provider);
+        observer.push(body);
+        observer.finish();
+        usage.model = observer.usage().token_usage().model;
+        Some(usage)
     }
 
     /// The `(prompt, completion)` rates for a response: the first

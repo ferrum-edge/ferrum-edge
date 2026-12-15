@@ -4270,6 +4270,12 @@ pub(crate) struct PluginRequestState {
     /// bytes (`GHSA-896v-jx23-9g6p`). Kept out of public metadata: it is
     /// per-instance lifecycle bookkeeping, not observability.
     pub(crate) openapi_validator_client_contract_enforced: HashSet<usize>,
+    /// OpenAPI validator instances that already reported "no operation
+    /// matched" on the request side, so their response side records a skip
+    /// instead of reporting the same request-contract fact again (#7655).
+    /// Per instance, so a sibling's report never suppresses another
+    /// instance's own decision.
+    pub(crate) openapi_validator_unknown_operation_reported: HashSet<usize>,
     /// Per-`ai_tool_governor`-instance internal correlation markers staged between
     /// `on_response_body` / `transform_response_body` and the
     /// `on_final_response_body` re-check. Kept out of public `metadata` so this
