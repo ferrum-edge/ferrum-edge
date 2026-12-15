@@ -4338,3 +4338,67 @@ fn cross_namespace_listenerset_route_is_arbitrated_in_the_gateway_route_table() 
         translation.route_conflicts
     );
 }
+
+/// A port-less `RequestRedirect` redirects to the port of the listener that
+/// received the request. A route attached to a Gateway listener and to a
+/// cross-namespace ListenerSet listener of another port now materializes both
+/// proxies in the Gateway namespace, so the redirect port must come from each
+/// proxy's own listener rather than a namespace-wide default that two ports
+/// leave unresolved.
+#[test]
+fn cross_namespace_listenerset_redirect_keeps_each_listener_port() {
+    let listenerset = cross_ns_listenerset(
+        "ls-team",
+        "team",
+        json!([{
+            "name": "team",
+            "port": 8090,
+            "protocol": "HTTP",
+            "hostname": "team.example.test",
+            "allowedRoutes": { "namespaces": { "from": "Same" } }
+        }]),
+    );
+    let route = in_namespace(
+        object(
+            "HTTPRoute",
+            "redirect",
+            json!({
+                "parentRefs": [
+                    { "name": "gw-ls", "namespace": "infra", "sectionName": "base" },
+                    {
+                        "group": "gateway.networking.k8s.io",
+                        "kind": "ListenerSet",
+                        "name": "ls-team",
+                        "sectionName": "team"
+                    }
+                ],
+                "hostnames": ["base.example.test", "team.example.test"],
+                "rules": [{
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/old" } }],
+                    "filters": [{
+                        "type": "RequestRedirect",
+                        "requestRedirect": { "hostname": "new.example.test" }
+                    }]
+                }]
+            }),
+        ),
+        "team",
+    );
+    let objects = vec![gateway_class(), cross_ns_gateway(), listenerset, route];
+    let translation = translate_k8s_objects(&objects, cross_ns_options()).expect("translate");
+
+    let mut redirect_ports: Vec<Option<u64>> = translation
+        .config
+        .plugin_configs
+        .iter()
+        .filter(|plugin| plugin.plugin_name == "mesh_route_dispatch" && plugin.namespace == "infra")
+        .map(|plugin| plugin.config["rules"][0]["redirect"]["port"].as_u64())
+        .collect();
+    redirect_ports.sort();
+    assert_eq!(
+        redirect_ports,
+        vec![Some(8089), Some(8090)],
+        "each listener's redirect must keep that listener's port: {:?}",
+        translation.config.plugin_configs
+    );
+}

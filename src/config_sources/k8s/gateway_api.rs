@@ -8083,6 +8083,23 @@ fn http_route_resources(
                         &descriptors_for_path,
                         &losing_conflict_keys,
                     );
+                    // A `RequestRedirect` without a port redirects to the
+                    // port of the listener that received the request. Each
+                    // listener-scoped proxy knows that port; the route-wide
+                    // default only resolves when every attached listener in
+                    // this namespace shares one port (a route on a Gateway
+                    // listener and a ListenerSet listener of another port, for
+                    // one, has none).
+                    let scope_redirect = match host_scope.listen_port {
+                        Some(port) if redirect.is_some() && default_redirect_port != Some(port) => {
+                            gateway_request_redirect_value(object, rule, Some(port))?
+                        }
+                        _ => None,
+                    };
+                    let scope_rule_actions = RouteRuleActions {
+                        redirect: scope_redirect.as_ref().or(redirect.as_ref()),
+                        ..rule_actions
+                    };
                     let (rules, has_path_only_match) = http_route_dispatch_rules_for_proxy(
                         object,
                         rule,
@@ -8096,7 +8113,7 @@ fn http_route_resources(
                         },
                         &skipped_descriptors,
                         &entry_descriptors_for_path,
-                        rule_actions,
+                        scope_rule_actions,
                     );
                     let rules_have_request_transform =
                         dispatch_rules_carry_field(&rules, "request_transform");
