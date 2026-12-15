@@ -217,7 +217,9 @@ Behaviour:
   namespace already owning the process-global `prometheus_metrics` instance,
   the `confirm_api_spec_deletion` confirmation for a backup without an
   `api_specs` section when the target holds specs, a conditional
-  restore's `If-Match`, and on standalone MongoDB whether the
+  restore's `If-Match`, the `confirm_non_atomic` confirmation an
+  unconditional restore into standalone MongoDB needs (`409`), and on
+  standalone MongoDB whether the
   `namespace_registry` section would change the registry row (`501`). On a control plane whose cached configuration carries a
   mesh model, restore also checks mesh references against that model.
 

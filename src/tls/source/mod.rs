@@ -820,6 +820,19 @@ pub enum MaterialError {
         source_id: String,
         details: String,
     },
+    /// A source selector (`?kind=`, a `managed://`/`acme://` fragment or
+    /// collection, or a well-known secret field) contradicts the material kind
+    /// its field expects (issue #7720).
+    ///
+    /// `rule` is fixed text built only from closed vocabulary (material kinds,
+    /// collection names) and never from operator input, so it is rendered
+    /// unquoted: the startup diagnostic sanitizer withholds every quoted span,
+    /// and the rule is exactly what the operator must change. The source itself
+    /// stays quoted and withheld. Same failure class as `InvalidSource`.
+    IncompatibleSelector {
+        source_id: String,
+        rule: String,
+    },
     /// Source material exceeded `FERRUM_TLS_MAX_MATERIAL_SIZE_BYTES`.
     ///
     /// The Display form is intentionally source-redacted: it never includes
@@ -857,6 +870,9 @@ impl fmt::Display for MaterialError {
             Self::InvalidSource { source_id, details } => {
                 write!(f, "invalid TLS material source {source_id:?}: {details:?}")
             }
+            Self::IncompatibleSelector { source_id, rule } => {
+                write!(f, "invalid TLS material source {source_id:?}: {rule}")
+            }
             Self::Oversized { kind, max_bytes } => write!(
                 f,
                 "TLS {kind} material exceeds the configured maximum of \"{max_bytes}\" bytes"
@@ -888,7 +904,7 @@ impl MaterialError {
             Self::Io { .. } => "io",
             Self::UnsupportedScheme { .. } => "unsupported_scheme",
             Self::Secret { .. } => "secret",
-            Self::InvalidSource { .. } => "invalid_source",
+            Self::InvalidSource { .. } | Self::IncompatibleSelector { .. } => "invalid_source",
             Self::Oversized { .. } => "oversized",
             Self::DeadlineExceeded => "deadline_exceeded",
             Self::ExecutorUnavailable => "executor_unavailable",
@@ -1547,13 +1563,33 @@ pub fn validate_source_field_kind(
         }
     }
     match uri.scheme {
+        // Only a kind/collection contradiction is a fixed rule. Any other
+        // parse failure (an invalid id, an unknown fragment) echoes part of the
+        // reference, so it keeps the quoted, withheld `InvalidSource` form.
         SourceScheme::Managed => {
             crate::tls::managed::validate_source_reference_kind(&uri.identifier, field_kind)
-                .map_err(|error| incompatible_source_selector(uri, error.to_string()))
+                .map_err(|error| match error {
+                    crate::tls::managed::ManagedTlsError::IncompatibleReference(_) => {
+                        incompatible_source_selector(uri, error.to_string())
+                    }
+                    other => MaterialError::InvalidSource {
+                        source_id: uri.redacted_source_id(),
+                        details: other.to_string(),
+                    },
+                })
         }
         SourceScheme::Acme => {
-            crate::tls::acme::validate_source_reference_kind(&uri.identifier, field_kind)
-                .map_err(|error| incompatible_source_selector(uri, error.to_string()))
+            crate::tls::acme::validate_source_reference_kind(&uri.identifier, field_kind).map_err(
+                |error| match error {
+                    crate::tls::acme::AcmeError::IncompatibleReference(_) => {
+                        incompatible_source_selector(uri, error.to_string())
+                    }
+                    other => MaterialError::InvalidSource {
+                        source_id: uri.redacted_source_id(),
+                        details: other.to_string(),
+                    },
+                },
+            )
         }
         SourceScheme::K8sSecret => K8sSecretReference::parse(uri, field_kind).map(|_| ()),
         // Vault and AWS select a field of the stored secret with `#<field>`.
@@ -1587,10 +1623,12 @@ pub fn validate_source_field_kind(
     }
 }
 
-fn incompatible_source_selector(uri: &CertSourceUri, details: String) -> MaterialError {
-    MaterialError::InvalidSource {
+/// `rule` must be fixed text from closed vocabulary; see
+/// [`MaterialError::IncompatibleSelector`].
+fn incompatible_source_selector(uri: &CertSourceUri, rule: String) -> MaterialError {
+    MaterialError::IncompatibleSelector {
         source_id: uri.redacted_source_id(),
-        details,
+        rule,
     }
 }
 
@@ -2458,9 +2496,10 @@ impl K8sSecretReference {
             && let Some(selected) = well_known_material_key_kind(&data_key)
             && selected != kind
         {
-            return Err(MaterialError::InvalidSource {
+            // Closed-vocabulary rule: rendered unquoted (issue #7720).
+            return Err(MaterialError::IncompatibleSelector {
                 source_id,
-                details: format!(
+                rule: format!(
                     "Kubernetes Secret data key selects {selected} material, but this field \
                      expects {kind} material"
                 ),

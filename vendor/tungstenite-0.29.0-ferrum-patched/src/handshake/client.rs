@@ -199,11 +199,24 @@ pub fn generate_request(mut request: Request) -> Result<(Vec<u8>, String)> {
 }
 
 fn extract_subprotocols_from_request(request: &Request) -> Result<Option<Vec<String>>> {
-    if let Some(subprotocols) = request.headers().get("Sec-WebSocket-Protocol") {
-        Ok(Some(subprotocols.to_str()?.split(',').map(|s| s.trim().to_string()).collect()))
-    } else {
-        Ok(None)
+    // Ferrum local patch: RFC 6455 section 11.3.4 lets the field appear more
+    // than once in a request, so the offer is the union of every field line
+    // (upstream read only the first). A value that is not visible ASCII is
+    // read lossily instead of failing the handshake: no token in it can match
+    // a valid server selection, and the other tokens on the line still can.
+    let mut offered = Vec::new();
+    let mut present = false;
+    for subprotocols in request.headers().get_all("Sec-WebSocket-Protocol") {
+        present = true;
+        offered.extend(
+            String::from_utf8_lossy(subprotocols.as_bytes())
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        );
     }
+    Ok(present.then_some(offered))
 }
 
 /// Information for handshake verification.
@@ -269,12 +282,12 @@ impl VerifyData {
         // not present in the client's handshake (the server has indicated a
         // subprotocol not requested by the client), the client MUST _Fail
         // the WebSocket Connection_. (RFC 6455)
-        if headers.get("Sec-WebSocket-Protocol").is_none() && self.subprotocols.is_some() {
-            return Err(Error::Protocol(ProtocolError::SecWebSocketSubProtocolError(
-                SubProtocolError::NoSubProtocol,
-            )));
-        }
-
+        //
+        // Ferrum local patch: a server that selects none of the offered
+        // subprotocols omits the field (RFC 6455 section 4.2.2, /subprotocol/
+        // null). Section 4.1 only fails the connection for a subprotocol the
+        // client did not offer, so an answer without one is accepted here and
+        // the caller decides whether it can continue without a subprotocol.
         if headers.get("Sec-WebSocket-Protocol").is_some() && self.subprotocols.is_none() {
             return Err(Error::Protocol(ProtocolError::SecWebSocketSubProtocolError(
                 SubProtocolError::ServerSentSubProtocolNoneRequested,
@@ -335,8 +348,97 @@ pub fn generate_key() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::machine::TryParse, generate_key, generate_request, Response};
-    use crate::client::IntoClientRequest;
+    use super::{
+        super::machine::TryParse, extract_subprotocols_from_request, generate_key,
+        generate_request, Response, VerifyData,
+    };
+    use crate::{
+        client::IntoClientRequest,
+        error::{Error, ProtocolError, SubProtocolError},
+    };
+
+    /// Ferrum local patch: verify a `101` answer against the subprotocols a
+    /// request offered on `offer_lines` (one entry per field line).
+    fn subprotocol_verify(
+        offer_lines: &[&[u8]],
+        selected: Option<&str>,
+    ) -> crate::error::Result<Response> {
+        let mut request = "ws://localhost/path".into_client_request().unwrap();
+        for line in offer_lines {
+            request
+                .headers_mut()
+                .append("Sec-WebSocket-Protocol", http::HeaderValue::from_bytes(line).unwrap());
+        }
+        let verify = VerifyData {
+            accept_key: "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".to_string(),
+            subprotocols: extract_subprotocols_from_request(&request).unwrap(),
+        };
+        let mut raw = String::from(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n",
+        );
+        if let Some(selected) = selected {
+            raw.push_str(&format!("Sec-WebSocket-Protocol: {selected}\r\n"));
+        }
+        raw.push_str("\r\n");
+        let (_, response) = Response::try_parse(raw.as_bytes()).unwrap().unwrap();
+        verify.verify_response(response)
+    }
+
+    fn is_subprotocol_error(
+        result: &crate::error::Result<Response>,
+        kind: SubProtocolError,
+    ) -> bool {
+        matches!(
+            result,
+            Err(Error::Protocol(ProtocolError::SecWebSocketSubProtocolError(e))) if *e == kind
+        )
+    }
+
+    #[test]
+    fn subprotocol_offered_but_none_selected_is_accepted() {
+        // RFC 6455 section 4.2.2: the server may select none of the offered
+        // subprotocols; section 4.1 does not make that a failure.
+        let response = subprotocol_verify(&[b"chat"], None).expect("no selection is valid");
+        assert!(response.headers().get("Sec-WebSocket-Protocol").is_none());
+        subprotocol_verify(&[b"chat, superchat"], None).expect("no selection is valid");
+    }
+
+    #[test]
+    fn subprotocol_offer_spans_every_field_line() {
+        // RFC 6455 section 11.3.4: the field may appear more than once.
+        let response = subprotocol_verify(&[b"chat", b"superchat, v2"], Some("superchat"))
+            .expect("a token from the second line was offered");
+        assert_eq!(response.headers().get("Sec-WebSocket-Protocol").unwrap(), "superchat");
+        subprotocol_verify(&[b"chat", b"superchat, v2"], Some("v2"))
+            .expect("every token of every line was offered");
+    }
+
+    #[test]
+    fn subprotocol_empty_or_non_ascii_offer_does_not_fail_the_handshake() {
+        subprotocol_verify(&[b""], None).expect("an empty offer selected nothing");
+        subprotocol_verify(&[b" , "], None).expect("an offer of empty tokens selected nothing");
+        subprotocol_verify(&[b"caf\xe9, chat"], None).expect("non-ASCII offer, no selection");
+        subprotocol_verify(&[b"caf\xe9, chat"], Some("chat"))
+            .expect("the ASCII token on a non-ASCII line was offered");
+        assert!(is_subprotocol_error(
+            &subprotocol_verify(&[b""], Some("chat")),
+            SubProtocolError::InvalidSubProtocol
+        ));
+    }
+
+    #[test]
+    fn subprotocol_unoffered_selection_still_fails() {
+        assert!(is_subprotocol_error(
+            &subprotocol_verify(&[b"chat"], Some("superchat")),
+            SubProtocolError::InvalidSubProtocol
+        ));
+        assert!(is_subprotocol_error(
+            &subprotocol_verify(&[], Some("chat")),
+            SubProtocolError::ServerSentSubProtocolNoneRequested
+        ));
+        subprotocol_verify(&[], None).expect("no offer, no selection");
+    }
 
     #[test]
     fn random_keys() {
