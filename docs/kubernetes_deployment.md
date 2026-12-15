@@ -1208,8 +1208,10 @@ behaviour is:
   That is never auto-adopted inside one authority (it is indistinguishable from a
   rollback attack). Set `FERRUM_MESH_CONFIG_K8S_AUTHORITY_ID` to a new value and
   roll the control plane: data planes see a new ordering domain and adopt it
-  after `FERRUM_MESH_CONFIG_REVISION_ADOPT_SECS`. `POST /mesh/config-revision/reset`
-  on each data plane is the per-DP alternative.
+  after `FERRUM_MESH_CONFIG_REVISION_ADOPT_SECS`.
+  `POST /mesh/config-revision/reset?confirm=true` on each data plane is the
+  per-DP alternative (without `?confirm=true` it is refused `400`; see
+  [admin_api.md](admin_api.md#mesh-config-revision-reset-mesh-mode)).
 - **`FERRUM_MESH_CONFIG_AUTHORITY_ID=`** (empty) disables revision publication
   entirely, on either shape. Data planes then apply no cross-CP ordering — only
   do this deliberately.

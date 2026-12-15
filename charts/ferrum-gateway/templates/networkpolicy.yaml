@@ -20,8 +20,11 @@
      configured we emit no restricted rule at all: the policy still selects this
      pod with policyTypes[Ingress], so those ports stay denied. Fail closed. */}}
 {{- $hasRestricted := and $hasSelectors (or $hasAdminHttp $hasAdminHttps $hasCpGrpc) -}}
+{{/* A control plane runs no proxy, so it binds no stream listener either
+     (issue #7787): streamPorts are not opened in cp mode. */}}
+{{- $streamPorts := ternary list (.Values.streamPorts | default list) (eq .Values.mode "cp") -}}
 {{- $hasStreamSvc := false -}}
-{{- range .Values.streamPorts -}}{{- if .service -}}{{- $hasStreamSvc = true -}}{{- end -}}{{- end -}}
+{{- range $streamPorts -}}{{- if .service -}}{{- $hasStreamSvc = true -}}{{- end -}}{{- end -}}
 {{- $hasOpen := or $hasProxyHttp $hasProxyHttps $hasStreamSvc -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -51,7 +54,7 @@ spec:
           port: {{ $ports.proxyHttps }}
         {{- end }}
         {{- end }}
-        {{- range .Values.streamPorts }}
+        {{- range $streamPorts }}
         {{- if .service }}
         - protocol: {{ .protocol | default "TCP" }}
           port: {{ .containerPort }}
