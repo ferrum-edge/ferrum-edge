@@ -413,6 +413,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   create/update with a message that names the problem; absolute paths and
   plain relative paths such as `spool` are unchanged.
 
+- **Security, behaviour change: a ServiceWaypoint whose binding records no
+  class refuses its configuration while an enforcing `GatewayClass`-targeted
+  AuthorizationPolicy is visible to it.** An `ALLOW`, `DENY` or `CUSTOM`
+  policy that targets a `GatewayClass` can only be judged against the
+  waypoint's class. The slice builder now carries such a policy into the slice
+  of a waypoint whose binding has no `gateway_class_name`, and `mesh_authz`
+  refuses that generation, as `docs/mesh.md` describes. This applies on every
+  configuration source: a file, native or embedded binding without the field,
+  and a Kubernetes binding made only from Services labelled or annotated
+  `istio.io/use-waypoint` while no `istio-waypoint` / `ferrum-waypoint`
+  Gateway of that name exists; an xDS data plane rejects the response. A
+  running waypoint keeps its last accepted configuration. After a restart or
+  upgrade, an affected waypoint does not serve until its binding records a
+  class or the policy is removed or made `AUDIT`. `AUDIT`-only policies, a
+  binding with `waypoint_for: none`, and a waypoint with no binding at all
+  (which admits no destination) are unchanged. See
+  [ServiceWaypoint bindings without a class](docs/upgrade_guide.md#servicewaypoint-bindings-without-a-class-refuse-enforcing-gatewayclass-policies)
+  for how to find and fix affected waypoints before upgrading.
+
 - **`openapi_validator` reports an unmatched request once (#7655).** In
   `log_only` with `fail_on_unknown_operation`, a request matching no operation
   was logged on the request side and then again on the response side, which
