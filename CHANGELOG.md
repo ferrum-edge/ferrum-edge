@@ -418,6 +418,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matching 404/502 record. The `ferrum.diagnostic_ref.v1` schema already types
   both fields as `date-time`, so the shape is unchanged.
 
+- **UDP capture no longer drops cluster DNS.** Enabling Ambient UDP capture (either placement) captured every enrolled pod's DNS queries to the cluster resolver, found no mesh UDP destination for them and dropped them, so enrolled pods could not resolve names while health stayed green. Sidecar UDP capture did the same. Every UDP capture chain and fail-closed guard now lets destination port 53 through uncaptured, and the Sidecar inbound chain lets the replies through. New `FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED=true` (Ambient proxy and injector) keeps DNS captured for a mesh UDP Service on port 53. (#7852)
+
 - **Security: gRPC-Web translation no longer relays a trailer frame the backend wrote
   into its message stream.** When `grpc_web` translated a native gRPC
   response, backend DATA bytes were forwarded as-is ahead of the gateway's

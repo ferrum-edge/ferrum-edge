@@ -4591,7 +4591,14 @@ length-delimited datagrams (`[u16 big-endian len][payload]`). Replies are sent f
 per-session transparent socket bound to the original destination, so they appear sourced
 from the VIP:port the pod dialed. The destination terminator unframes the tunnel into a
 local `UdpSocket` behind the [Inbound Relay Destination Guard](#inbound-relay-destination-guard).
-A datagram matching no declared mesh UDP destination is dropped.
+A datagram matching no declared mesh UDP destination is dropped. For that reason every UDP
+capture chain (Sidecar, both Ambient placements, and their fail-closed guards) lets
+destination port 53 through uncaptured, so pods keep resolving names through cluster DNS
+(issue #7852). Sidecar also lets the conntrack-established replies through its inbound
+catch-all. To mesh a UDP Service on port 53, set `FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED=true` on the
+Ambient proxy or the injector. The Ambient node-agent's BPF UDP-not-ready gate is not an
+iptables chain: until a pod's UDP capture is ready it still drops all of that pod's UDP,
+DNS included ([UDP capture](mesh_udp_capture.md)).
 
 **Fail-closed guarantees.**
 
