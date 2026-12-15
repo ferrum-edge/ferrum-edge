@@ -116,7 +116,7 @@ Replaces the entire gateway configuration with the provided backup payload. This
 2. **Validates** the normalized payload for internal consistency (config version compatibility, resource ID uniqueness, consumer identity/credential uniqueness, proxy and upstream `name` uniqueness, regex listen_path compilation and length limits, listen_path+hosts uniqueness, stream proxy configuration including response_body_mode, stream `mtls_auth` transport compatibility, upstream references, and plugin-config admission — plugin name and definition, including `enabled: false` rows, exactly as `POST /batch` validates them). Upstream fields are checked as `POST /upstreams` checks them: an upstream's `backend_tls_*_path` is validated syntactically and never opened, because the data plane, not necessarily the admin host, resolves it; a backup holding a path that does not exist on the restoring host therefore restores unchanged, and a missing file stays a runtime backend-TLS failure (issue #7714). Proxy fields keep the `POST /proxies` rules. If validation fails, the request returns `400` with detailed errors and **existing config is NOT deleted**.
 3. **Snapshots** the current namespace configuration for recovery (fail-safe — see below)
 4. **Deletes** all existing proxies, consumers, plugin configs, upstreams, junction table entries, and API specs
-5. **Imports** the provided resources in dependency order (consumers & upstreams → proxies → plugin configs → associations → API specs)
+5. **Imports** the provided resources in dependency order (consumers & upstreams → proxies, plugin configs and their associations → API specs). Proxies, plugin configs and proxy↔plugin associations commit together in one transaction on every store that supports it (PostgreSQL, MySQL, SQLite, MongoDB with `FERRUM_MONGO_REPLICA_SET`), so no reload can see a route without the plugins that guard it
 6. **Rolls back** to the snapshot if the delete or any import persistence step fails
 
 **Availability during an unconditional restore.** Without `If-Match`, step 4
@@ -126,7 +126,20 @@ separate transactions (on SQL backends, chunks of up to 1,000 records; see
 that reloads from the same database while that runs can load an intermediate
 state that is neither the old nor the new configuration: for example, routes
 answer `404` (even routes that exist both before and after the restore) while
-the namespace is empty. Each node keeps that state until its next successful
+the namespace is empty. On PostgreSQL, MySQL, SQLite and replica-set MongoDB
+(`FERRUM_MONGO_REPLICA_SET` set) a route is never visible without its plugins:
+proxies, plugin configs and their associations commit in one transaction.
+MongoDB without `FERRUM_MONGO_REPLICA_SET` has no multi-document transactions,
+so an unconditional restore there is refused with `409` before anything is
+deleted unless the request also carries `?confirm_non_atomic=true` (see
+[Safety Guard](#safety-guard)). With that flag the families are written one
+after another. The clear deletes proxies before plugin configs, and the import
+writes global and proxy-group plugin configs (except named-schema
+participants) before any proxy. That narrows the window but does not close it:
+a full reload reads proxies and plugin configs separately and can straddle
+those writes, and a route's proxy-scoped plugins (for example its `key_auth`)
+are still written after the route itself, so a reload in that gap can serve it
+without them until the next reload. Each node keeps that state until its next successful
 configuration reload after the import has finished (normally its next poll,
 `FERRUM_DB_POLL_INTERVAL`, default 30 s), so how long it lasts varies by node.
 Use an unconditional restore only on a target that serves no live traffic. On
@@ -481,6 +494,8 @@ The `?confirm=true` query parameter is required. Without it, the endpoint return
 
 When restoring a legacy backup that omits the `api_specs` section while the target namespace still holds API specs, also pass `?confirm_api_spec_deletion=true`. Without that second flag the endpoint returns `409 Conflict` and deletes nothing.
 
+On standalone MongoDB (neither `FERRUM_MONGO_REPLICA_SET` nor a `?replicaSet=` URL option), an unconditional restore (no `If-Match`) cannot be committed atomically: the proxies, plugin configs and their associations are written in separate steps, so a gateway or data plane that reloads during the restore may briefly serve routes without their plugins, including authentication and access control. The endpoint therefore returns `409 Conflict` with `"confirmation_required": "confirm_non_atomic=true"` and deletes nothing unless the request also passes `?confirm_non_atomic=true`. Pass it only while no live gateway or control plane polls the database, or configure `FERRUM_MONGO_REPLICA_SET` instead. The flag is ignored on stores that commit atomically; a conditional restore on standalone MongoDB is still refused with `501`.
+
 ### Request Format
 
 Accepts the same JSON format produced by `GET /backup`. All resource arrays are optional — omitted types are treated as empty (meaning existing resources of that type will be deleted but not replaced). Every included proxy, consumer, plugin config, and upstream must carry a non-empty `id` — the ids `GET /backup` always emits. `POST /batch` auto-generates omitted ids; restore does not, because a second restore of the same body would otherwise invent different identities on a destructive replacement. A batch-shaped body without ids returns `400` with `validation_errors` and does not delete existing config.
@@ -537,7 +552,7 @@ For deployments exceeding the body limit, use partial backups via `?resources=` 
 
 **Restore** deserializes the request body directly into typed structs — again skipping the `Value` intermediate. Peak memory is body bytes + parsed structs.
 
-**Database inserts** during unconditional restores (without `If-Match`) use backend- and resource-dependent batching: SQL backends chunk independent resources into 1,000-record transactions while keeping graph-dependent plugin batches coherent, replica-set MongoDB imports plugin batches atomically in a transaction, and standalone MongoDB uses bulk writes. Conditional restores (with `If-Match`) commit the complete namespace replacement in one atomic transaction without chunked fallback.
+**Database inserts** during unconditional restores (without `If-Match`) use backend- and resource-dependent batching: consumers and upstreams commit in 1,000-record transactions on SQL backends; proxies, plugin configs and proxy↔plugin associations commit together in one transaction on SQL backends and replica-set MongoDB (internally still written in 1,000-record chunks), so that phase is bounded by the store's transaction limits exactly as a conditional restore is (for example MongoDB's transaction lifetime limit, 60 s by default); standalone MongoDB (only with `confirm_non_atomic=true`) uses bulk writes per resource family, global and proxy-group plugin configs before proxies. Conditional restores (with `If-Match`) commit the complete namespace replacement in one atomic transaction without chunked fallback.
 
 ### Example: Backup & Restore Workflow
 
@@ -557,6 +572,8 @@ echo "Backed up $(cat backup.json | jq '.counts')"
 # 2a. Target serving no live traffic only: unconditional restore (left
 #     commented out). Gateways that reload from the target's database while
 #     it runs can serve an intermediate configuration (for example 404s).
+#     MongoDB without FERRUM_MONGO_REPLICA_SET also needs
+#     &confirm_non_atomic=true (see Safety Guard).
 # curl -s -X POST "$TARGET/restore?confirm=true" \
 #   -H "Authorization: Bearer $TOKEN" \
 #   -H "Content-Type: application/json" \
