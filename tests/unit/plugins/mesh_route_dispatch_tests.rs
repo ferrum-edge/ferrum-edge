@@ -4040,3 +4040,89 @@ fn redirect_uri_query_admits_only_printable_ascii() {
     MeshRouteDispatch::new(&redirect_rule(json!({"uri": "/new?x=%00&name=caf%C3%A9"})))
         .expect("percent-encoded query text is kept verbatim");
 }
+
+/// Issue #7735: a scheme-default port embedded in the redirect `authority`
+/// (configured or inherited from the request) is omitted from `Location`
+/// exactly like the equivalent `port` field, while a non-default port is kept
+/// and the original query is preserved.
+#[tokio::test]
+async fn redirect_omits_a_scheme_default_port_embedded_in_the_authority() {
+    async fn location(redirect: serde_json::Value, host: &str) -> String {
+        let plugin = MeshRouteDispatch::new(&json!({"rules": [{"redirect": redirect}]}))
+            .expect("redirect is admitted");
+        let mut ctx =
+            RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/a".to_string());
+        ctx.set_raw_query_string("filter=blue".to_string());
+        let mut headers = HashMap::from([("host".to_string(), host.to_string())]);
+        match plugin.before_proxy(&mut ctx, &mut headers).await {
+            PluginResult::Reject { headers, .. } => headers
+                .get("location")
+                .cloned()
+                .expect("redirect carries a Location"),
+            other => panic!("expected redirect Reject, got {other:?}"),
+        }
+    }
+
+    // Explicit authority: embedded default port and the port field agree.
+    for redirect in [
+        json!({"scheme": "https", "authority": "reviews.test:443", "uri": "/new"}),
+        json!({"scheme": "https", "authority": "reviews.test", "port": 443, "uri": "/new"}),
+    ] {
+        assert_eq!(
+            location(redirect.clone(), "store.test:80").await,
+            "https://reviews.test/new?filter=blue",
+            "{redirect}"
+        );
+    }
+    assert_eq!(
+        location(
+            json!({"scheme": "http", "authority": "reviews.test:80"}),
+            "store.test"
+        )
+        .await,
+        "http://reviews.test/a?filter=blue"
+    );
+    // Bracketed IPv6.
+    assert_eq!(
+        location(
+            json!({"scheme": "https", "authority": "[2001:db8::1]:443", "uri": "/new"}),
+            "store.test"
+        )
+        .await,
+        "https://[2001:db8::1]/new?filter=blue"
+    );
+    // A non-default port, or another scheme's default, is kept.
+    assert_eq!(
+        location(
+            json!({"scheme": "https", "authority": "reviews.test:8543", "uri": "/new"}),
+            "store.test"
+        )
+        .await,
+        "https://reviews.test:8543/new?filter=blue"
+    );
+    assert_eq!(
+        location(
+            json!({"scheme": "https", "authority": "reviews.test:80", "uri": "/new"}),
+            "store.test"
+        )
+        .await,
+        "https://reviews.test:80/new?filter=blue"
+    );
+    assert_eq!(
+        location(
+            json!({"scheme": "https", "authority": "[2001:db8::1]:8543"}),
+            "store.test"
+        )
+        .await,
+        "https://[2001:db8::1]:8543/a?filter=blue"
+    );
+    // Inherited request authority.
+    assert_eq!(
+        location(json!({"scheme": "https", "uri": "/new"}), "store.test:443").await,
+        "https://store.test/new?filter=blue"
+    );
+    assert_eq!(
+        location(json!({"scheme": "https", "uri": "/new"}), "store.test:80").await,
+        "https://store.test:80/new?filter=blue"
+    );
+}

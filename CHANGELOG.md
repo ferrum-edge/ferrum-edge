@@ -786,6 +786,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `response_committed` observers (releasing pre-wire `request_deduplication`
   in-flight ownership on the two pre-wire refusals).
 
+- **`mesh_route_dispatch` redirects omit a scheme-default port written into
+  `authority` (#7735).** With neither `port` nor `derive_port` set, the
+  redirect `authority` (configured, or inherited from the request) was copied
+  verbatim, so `authority: reviews.test:443` under `scheme: https` produced
+  `Location: https://reviews.test:443/...` while the equivalent `authority:
+  reviews.test` + `port: 443` produced `https://reviews.test/...`. An embedded
+  port equal to the effective scheme's default is now omitted too (bracketed
+  IPv6 included); other ports are kept.
+
 - **Security: the Sidecar SVID-mTLS HTTP pool no longer reuses a connection past its
   credentials' lifetime.** On a `Sidecar`-topology mesh data plane (and the
   Gateway-to-Mesh bridge with `topology: sidecar`), a pooled outbound
