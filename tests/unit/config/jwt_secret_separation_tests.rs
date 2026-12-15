@@ -88,8 +88,12 @@ fn dp_mode_rejects_identical_admin_and_cp_dp_jwt_secrets() {
 }
 
 #[test]
-fn dp_mode_rejects_cp_dp_secret_without_admin_secret() {
-    // Admission must enforce the same admin credential requirement as DP startup.
+fn dp_mode_accepts_cp_dp_secret_without_admin_secret() {
+    // A DP's admin plane is read-only, so it must not be forced to hold an
+    // admin signing secret: the only value operators had to hand it was the
+    // control plane's, which lets a compromised DP mint fleet-global CP admin
+    // tokens. An unset secret falls back to a random read-only primary key at
+    // startup, as in file/mesh/node_agent mode.
     with_env_vars(
         &[
             ("FERRUM_MODE", "dp"),
@@ -101,8 +105,31 @@ fn dp_mode_rejects_cp_dp_secret_without_admin_secret() {
             unsafe {
                 std::env::remove_var("FERRUM_ADMIN_JWT_SECRET");
             }
-            let error = EnvConfig::from_env().expect_err("DP requires an admin secret");
-            assert!(error.contains("FERRUM_ADMIN_JWT_SECRET"));
+            let config =
+                EnvConfig::from_env().expect("DP must start without an admin signing secret");
+            assert_eq!(config.mode, OperatingMode::DataPlane);
+            assert_eq!(config.admin_jwt_secret, None);
+        },
+    );
+}
+
+#[test]
+fn dp_mode_rejects_short_admin_secret_when_configured() {
+    // Optional, but a configured DP admin secret must still clear the minimum
+    // length so `validate` agrees with `run`.
+    with_env_vars(
+        &[
+            ("FERRUM_MODE", "dp"),
+            ("FERRUM_DP_CP_GRPC_URLS", "http://control-plane:50051"),
+            ("FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT", "true"),
+            ("FERRUM_CP_DP_GRPC_JWT_SECRET", CP_DP_SECRET),
+            ("FERRUM_ADMIN_JWT_SECRET", "too-short-admin-secret"),
+        ],
+        || {
+            let error = EnvConfig::from_env().expect_err("short DP admin secret must fail");
+            assert!(error.contains("FERRUM_ADMIN_JWT_SECRET"), "{error}");
+            assert!(error.contains("at least"), "{error}");
+            assert!(!error.contains("too-short-admin-secret"), "{error}");
         },
     );
 }

@@ -620,6 +620,14 @@ struct GrpcWebStreamingBody {
     /// is emitted. Decided once from the pristine backend response by
     /// `grpc_web::unframed_backend_error_entity` — never from these bytes.
     suppress_backend_entity: bool,
+    /// Frame boundaries of the native backend DATA relayed so far, as the
+    /// gRPC-Web client will parse them.
+    backend_frames: crate::plugins::grpc_web::BackendFrameBoundaryTracker,
+    /// The backend wrote a trailer frame into its message stream. Nothing from
+    /// that frame on is relayed; the next poll emits the gateway's `INTERNAL`
+    /// terminal instead, so the client never reads backend-authored trailers
+    /// in place of the governed trailer frame.
+    backend_trailer_frame_rejected: bool,
 }
 
 impl GrpcWebStreamingBody {
@@ -665,6 +673,24 @@ impl GrpcWebStreamingBody {
         self.terminal_emitted = true;
         Poll::Ready(Some(Ok(Frame::data(data))))
     }
+
+    /// Terminal for a backend that wrote a trailer frame into its message
+    /// stream: a fixed `INTERNAL` status that carries none of its metadata.
+    fn backend_trailer_frame_terminal(
+        &mut self,
+    ) -> Poll<Option<Result<Frame<Bytes>, ProxyBodyError>>> {
+        let trailers = std::collections::HashMap::from([
+            (
+                "grpc-status".to_string(),
+                crate::proxy::grpc_proxy::grpc_status::INTERNAL.to_string(),
+            ),
+            (
+                "grpc-message".to_string(),
+                crate::plugins::grpc_web::BACKEND_TRAILER_FRAME_REJECTED_MESSAGE.to_string(),
+            ),
+        ]);
+        self.terminal_data(trailers)
+    }
 }
 
 impl http_body::Body for GrpcWebStreamingBody {
@@ -678,6 +704,9 @@ impl http_body::Body for GrpcWebStreamingBody {
         let this = self.get_mut();
         if this.terminal_emitted || this.failed {
             return Poll::Ready(None);
+        }
+        if this.backend_trailer_frame_rejected {
+            return this.backend_trailer_frame_terminal();
         }
 
         loop {
@@ -719,6 +748,24 @@ impl http_body::Body for GrpcWebStreamingBody {
                     if this.suppress_backend_entity {
                         continue;
                     }
+                    // A frame the client would read as trailers never leaves
+                    // the gateway: relay the whole frames ahead of it, then end
+                    // with the gateway's own terminal (see
+                    // `BackendFrameBoundaryTracker`).
+                    let data = match this.backend_frames.find_trailer_frame(&data) {
+                        None => data,
+                        Some(offset) => {
+                            this.backend_trailer_frame_rejected = true;
+                            crate::warn_sampled!(
+                                "gRPC-Web translation ended the response: backend wrote a \
+                                 trailer frame into its message stream"
+                            );
+                            if offset == 0 {
+                                return this.backend_trailer_frame_terminal();
+                            }
+                            data.slice(..offset)
+                        }
+                    };
                     let encoded =
                         crate::plugins::grpc_web::encode_streaming_data(data, this.text_mode);
                     return this.release_data(encoded);
@@ -1066,6 +1113,8 @@ impl ProxyBody {
             max_response_body_size_bytes,
             emitted_bytes: 0,
             suppress_backend_entity,
+            backend_frames: crate::plugins::grpc_web::BackendFrameBoundaryTracker::default(),
+            backend_trailer_frame_rejected: false,
         };
         let mut body = Self::streaming(Box::pin(adapter));
         body._backend_admission_permits = backend_admission_permits;
@@ -3176,6 +3225,9 @@ pub struct SizeLimitedIncoming {
     /// request TRAILERS frame. See
     /// [`SizeLimitedIncoming::with_trailer_credential_header_names`].
     trailer_credential_header_names: Option<Arc<Vec<String>>>,
+    /// Client-upload stall evidence for an UNPUMPED adapter. See
+    /// [`SizeLimitedIncoming::with_unpumped_upload_wait`].
+    unpumped_wait: Option<Arc<crate::proxy::upload_pump::UnpumpedUploadWait>>,
 }
 
 /// The error a frontend HTTP/2 upload yields when its EOF is not backed by the
@@ -3313,6 +3365,7 @@ impl SizeLimitedIncoming {
             require_end_stream: false,
             client_fault: None,
             trailer_credential_header_names: None,
+            unpumped_wait: None,
         }
     }
 
@@ -3345,6 +3398,7 @@ impl SizeLimitedIncoming {
             require_end_stream: false,
             client_fault: None,
             trailer_credential_header_names: None,
+            unpumped_wait: None,
         }
     }
 
@@ -3450,6 +3504,20 @@ impl SizeLimitedIncoming {
         latch: Arc<crate::proxy::upload_pump::ClientUploadFaultLatch>,
     ) -> Self {
         self.client_fault = Some(latch);
+        self
+    }
+
+    /// Record, on every transport poll, whether the client's body had a frame
+    /// ready ([`crate::proxy::upload_pump::UnpumpedUploadWait`]). Only for an
+    /// adapter that no gateway-owned pump will feed: a pump keeps the same
+    /// evidence itself, and an adapter over a pumped source would report the
+    /// bridge, not the client.
+    #[must_use]
+    pub(crate) fn with_unpumped_upload_wait(
+        mut self,
+        wait: Arc<crate::proxy::upload_pump::UnpumpedUploadWait>,
+    ) -> Self {
+        self.unpumped_wait = Some(wait);
         self
     }
 
@@ -3587,9 +3655,15 @@ pub(crate) fn direct_h2_uses_limit_adapter(
 /// latch instead of snapshotting `bytes_sent_observed` at header flush.
 /// The hot path still tallies frames into a plain `u64`; this notify is
 /// signaled once at EOS / error / cancel / Drop, not per DATA frame.
+///
+/// It also carries the passthrough upload's client-upload stall evidence
+/// (`crate::proxy::upload_pump::UnpumpedUploadWait`): this arm has no pump,
+/// and the latch is the one per-request object it already shares with the
+/// dispatcher, so the evidence costs no extra allocation on this hot path.
 pub struct DirectH2BytesLatch {
     done: std::sync::atomic::AtomicBool,
     notify: tokio::sync::Notify,
+    upload_wait: crate::proxy::upload_pump::UnpumpedUploadWait,
 }
 
 impl Default for DirectH2BytesLatch {
@@ -3603,7 +3677,13 @@ impl DirectH2BytesLatch {
         Self {
             done: std::sync::atomic::AtomicBool::new(false),
             notify: tokio::sync::Notify::new(),
+            upload_wait: crate::proxy::upload_pump::UnpumpedUploadWait::default(),
         }
+    }
+
+    /// The passthrough upload's client-upload stall evidence.
+    pub(crate) fn upload_wait(&self) -> &crate::proxy::upload_pump::UnpumpedUploadWait {
+        &self.upload_wait
     }
 
     pub fn is_done(&self) -> bool {
@@ -3764,7 +3844,10 @@ impl http_body::Body for DirectH2RequestBody {
                 // `http_body::Body`, so the call must name the trait (E0034).
                 // `http_body::Body` is the one whose error converts into
                 // `BoxError` below.
-                match poll_nonempty_frame(Pin::new(inner), cx) {
+                let polled = poll_nonempty_frame(Pin::new(inner), cx);
+                // Client-upload stall evidence; see `DirectH2BytesLatch`.
+                latch.upload_wait().record_poll(polled.is_pending());
+                match polled {
                     Poll::Ready(Some(Ok(frame))) => {
                         if let Some(data) = frame.data_ref() {
                             *seen = seen.saturating_add(data.len() as u64);
@@ -3936,6 +4019,11 @@ impl http_body::Body for SizeLimitedIncoming {
                 other => break other,
             }
         };
+        // Client-upload stall evidence: `Pending` here means the transport
+        // has taken everything the client sent and is waiting for more.
+        if let Some(wait) = this.unpumped_wait.as_ref() {
+            wait.record_poll(polled.is_pending());
+        }
         match polled {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
@@ -4031,6 +4119,8 @@ pub struct CountingIncoming {
     /// The route's configured credential header locations. See
     /// [`SizeLimitedIncoming::with_trailer_credential_header_names`].
     trailer_credential_header_names: Option<Arc<Vec<String>>>,
+    /// See [`SizeLimitedIncoming::with_unpumped_upload_wait`].
+    unpumped_wait: Option<Arc<crate::proxy::upload_pump::UnpumpedUploadWait>>,
 }
 
 impl CountingIncoming {
@@ -4055,6 +4145,7 @@ impl CountingIncoming {
             auth_deadline: None,
             require_end_stream: false,
             trailer_credential_header_names: None,
+            unpumped_wait: None,
         }
     }
 
@@ -4124,6 +4215,17 @@ impl CountingIncoming {
         self
     }
 
+    /// Identical contract to [`SizeLimitedIncoming::with_unpumped_upload_wait`],
+    /// for the unlimited-size streaming upload path.
+    #[must_use]
+    pub(crate) fn with_unpumped_upload_wait(
+        mut self,
+        wait: Arc<crate::proxy::upload_pump::UnpumpedUploadWait>,
+    ) -> Self {
+        self.unpumped_wait = Some(wait);
+        self
+    }
+
     /// Enable authoritative gRPC length-prefixed message counting while
     /// streaming the request body. Incomplete trailing frames are ignored.
     pub fn with_grpc_message_counter(
@@ -4187,6 +4289,11 @@ impl http_body::Body for CountingIncoming {
                 other => break other,
             }
         };
+        // Client-upload stall evidence: `Pending` here means the transport
+        // has taken everything the client sent and is waiting for more.
+        if let Some(wait) = this.unpumped_wait.as_ref() {
+            wait.record_poll(polled.is_pending());
+        }
         match polled {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {

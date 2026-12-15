@@ -30,7 +30,8 @@
 # command starts only the stack it names; `docker-compose up ferrum-sqlite`
 # enables the sqlite profile by naming its service. Compose interpolates the
 # WHOLE file before it selects profiles, so only FERRUM_ADMIN_JWT_SECRET (used
-# by every gateway service) is a `:?` compose-time requirement. Profile-specific
+# by every database-mode and control-plane service; data planes deliberately
+# do not receive it) is a `:?` compose-time requirement. Profile-specific
 # secrets (POSTGRES_PASSWORD, MONGO_PASSWORD, FERRUM_CP_DP_GRPC_JWT_SECRET)
 # default to empty here and are refused at startup by the service that needs
 # them, so a single-node stack never needs another profile's secrets.
@@ -293,7 +294,10 @@ services:
       # Read-only admin API binds to loopback by default and is not published.
     environment:
       FERRUM_MODE: dp
-      FERRUM_ADMIN_JWT_SECRET: ${FERRUM_ADMIN_JWT_SECRET:?Set FERRUM_ADMIN_JWT_SECRET to a strong secret}
+      # No FERRUM_ADMIN_JWT_SECRET: a DP must never hold the CP's admin signing
+      # secret (it can mint fleet-global admin tokens the CP accepts). The DP's
+      # read-only admin API generates a random key; set a DP-only
+      # FERRUM_ADMIN_JWT_VIEWER_SECRET to query it.
       FERRUM_DP_CP_GRPC_URLS: http://ferrum-cp:50051
       # Local demo: plaintext CP/DP gRPC on the compose network (use TLS in production).
       FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT: "true"
@@ -328,7 +332,10 @@ services:
       # Read-only admin API binds to loopback by default and is not published.
     environment:
       FERRUM_MODE: dp
-      FERRUM_ADMIN_JWT_SECRET: ${FERRUM_ADMIN_JWT_SECRET:?Set FERRUM_ADMIN_JWT_SECRET to a strong secret}
+      # No FERRUM_ADMIN_JWT_SECRET: a DP must never hold the CP's admin signing
+      # secret (it can mint fleet-global admin tokens the CP accepts). The DP's
+      # read-only admin API generates a random key; set a DP-only
+      # FERRUM_ADMIN_JWT_VIEWER_SECRET to query it.
       FERRUM_DP_CP_GRPC_URLS: http://ferrum-cp:50051
       # Local demo: plaintext CP/DP gRPC on the compose network (use TLS in production).
       FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT: "true"
