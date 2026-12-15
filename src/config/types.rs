@@ -116,6 +116,9 @@ pub const MAX_COUNTRY_MMDB_AGGREGATE_SIZE_BYTES: u64 = MAX_COUNTRY_MMDB_SIZE_BYT
 pub const MAX_OPENAPI_VALIDATOR_CONFIG_SIZE: usize = 14_680_064; // 14 MiB
 /// Maximum OpenAPI validator config JSON nesting depth.
 pub const MAX_OPENAPI_VALIDATOR_CONFIG_DEPTH: usize = 64;
+
+/// Maximum JSON nesting depth of an ordinary plugin `config` object.
+pub const MAX_PLUGIN_CONFIG_DEPTH: usize = 10;
 /// Default OpenAPI validator media types for generated and direct configs.
 pub const OPENAPI_VALIDATOR_DEFAULT_CONTENT_TYPES: &[&str] = &[
     "application/json",
@@ -1387,9 +1390,15 @@ pub(crate) fn dispatch_port_overrides_for_selected_subset(
                 passive.unhealthy_window_seconds = inherited.unhealthy_window_seconds;
                 passive.healthy_after_seconds = inherited.healthy_after_seconds;
                 passive.max_ejection_percent = inherited.max_ejection_percent;
+                passive.min_health_percent = inherited.min_health_percent;
                 passive.consecutive_error_mode = inherited.consecutive_error_mode;
                 passive.consecutive_5xx_ejection_disabled =
                     inherited.consecutive_5xx_ejection_disabled;
+                passive.consecutive_gateway_errors = inherited.consecutive_gateway_errors;
+                passive.consecutive_local_origin_failures =
+                    inherited.consecutive_local_origin_failures;
+                passive.split_external_local_origin_errors =
+                    inherited.split_external_local_origin_errors;
                 crate::modes::mesh::apply_outlier_detection_to_passive(&mut passive, outlier);
                 resolved.passive_health_check = Some(passive);
             }
@@ -1817,6 +1826,11 @@ fn default_healthy_status_codes() -> Vec<u16> {
 ///    (e.g., via the all-unhealthy fallback path), it is immediately
 ///    marked healthy.
 ///
+/// Maximum representable consecutive failure streak threshold in the packed
+/// 24-bit streak field of `TargetHealth`'s lock-free `AtomicU64` state.
+pub const MAX_CONSECUTIVE_OUTLIER_THRESHOLD: u32 = (1 << 24) - 1;
+
+/// Passive health check configuration for an upstream.
 /// Unknown keys are rejected (`deny_unknown_fields`) so a misspelled or
 /// removed field fails admission instead of being silently ignored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1841,6 +1855,15 @@ pub struct PassiveHealthCheck {
     /// `None` (default) = no cap (existing behavior).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ejection_percent: Option<u8>,
+    /// Minimum percentage of targets (0-100) that must remain healthy for
+    /// passive outlier detection to stay active (Envoy / Istio
+    /// `outlierDetection.minHealthPercent`). When applying passive ejections
+    /// would leave the pool's healthy percentage strictly below this floor,
+    /// passive outlier ejections are disabled for that selection and all
+    /// passive-only ejections are re-admitted. `None` or `Some(0)` disables
+    /// the floor (default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_health_percent: Option<u8>,
     /// Evaluate `unhealthy_threshold` against the target's CONSECUTIVE failure
     /// streak instead of the sliding-window failure count (issue #4292).
     ///
@@ -1856,14 +1879,33 @@ pub struct PassiveHealthCheck {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub consecutive_error_mode: bool,
     /// When true, the Istio consecutive-5xx detector is disabled
-    /// (`consecutive5xxErrors: 0`). Matching `unhealthy_status_codes` and
-    /// locally originated `connection_error` values are ignored (Envoy's
-    /// default `splitExternalLocalOriginErrors=false` puts those connection
-    /// failures in the same 5xx bucket; Ferrum has no split local-origin
-    /// bucket). Normally set by translated DestinationRules; direct native
-    /// configuration may opt into the same sentinel explicitly.
+    /// (`consecutive5xxErrors: 0`). Matching `unhealthy_status_codes` (and
+    /// locally originated `connection_error` values when
+    /// `split_external_local_origin_errors` is false) do not increment the 5xx
+    /// bucket. Gateway-error and split local-origin detectors, if configured,
+    /// remain independent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub consecutive_5xx_ejection_disabled: bool,
+    /// Number of consecutive gateway errors (`502`, `503`, `504`, plus locally
+    /// originated `connection_error` when `split_external_local_origin_errors`
+    /// is false) before ejecting a target (Istio `consecutiveGatewayErrors`).
+    /// `None` or `Some(0)` disables the gateway-error bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consecutive_gateway_errors: Option<u32>,
+    /// Number of consecutive locally originated transport failures
+    /// (`connection_error == true`) before ejecting a target when
+    /// `split_external_local_origin_errors` is true (Istio
+    /// `consecutiveLocalOriginFailures`). `None` or `Some(0)` disables the
+    /// local-origin bucket; ignored when `split_external_local_origin_errors`
+    /// is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consecutive_local_origin_failures: Option<u32>,
+    /// When true, locally originated failures (`connection_error == true`) are
+    /// tracked in the dedicated `consecutive_local_origin_failures` bucket and
+    /// excluded from the external `5xx` and `gateway` buckets (Istio
+    /// `splitExternalLocalOriginErrors`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split_external_local_origin_errors: bool,
 }
 
 impl Default for PassiveHealthCheck {
@@ -1874,8 +1916,12 @@ impl Default for PassiveHealthCheck {
             unhealthy_window_seconds: default_passive_window(),
             healthy_after_seconds: default_passive_healthy_after(),
             max_ejection_percent: None,
+            min_health_percent: None,
             consecutive_error_mode: false,
             consecutive_5xx_ejection_disabled: false,
+            consecutive_gateway_errors: None,
+            consecutive_local_origin_failures: None,
+            split_external_local_origin_errors: false,
         }
     }
 }
@@ -3844,6 +3890,15 @@ pub struct GatewayConfig {
     /// set is never consulted on the request path.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub http_tls_listen_ports: BTreeSet<(String, u16)>,
+    /// `(namespace, listen_port)` pairs whose terminating TCP/TLS stream
+    /// listener disables HTTP ALPN advertisement (populated for Gateway API
+    /// `TLSRoute` Terminate listeners so arbitrary non-HTTP protocols over TLS
+    /// succeed without depending on proxy ID naming conventions).
+    ///
+    /// Empty for non-Kubernetes / manually authored configs so pre-existing
+    /// native/mesh terminating TCP listeners preserve their exact ALPN list.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub stream_tls_alpn_disabled_ports: BTreeSet<(String, u16)>,
     /// Authoritative mesh config revision for this snapshot (issue #2473).
     ///
     /// DERIVED, CP-in-memory only: `#[serde(skip)]`, so it never rides the
@@ -4287,6 +4342,73 @@ pub(crate) fn listen_path_requires_path_parameters(path: &str) -> bool {
 }
 
 const LISTEN_PATH_PARAMETER_ERROR: &str = "listen_path with `;` requires `allow_path_parameters`";
+
+/// Every rule a data plane enforces on one HTTP-family proxy's `listen_path`
+/// in [`Proxy::validate_fields`]: length, control characters, prefix shape,
+/// canonical policy-path encoding, and `;` path parameters.
+///
+/// A data plane refuses a whole configuration snapshot when ANY proxy fails
+/// one of these rules, so a translator that copies a user-controlled path into
+/// `listen_path` must run the same check per source object and refuse only
+/// that object (the report). Keep this the single definition so the
+/// two can never drift. Messages never echo the path itself.
+pub(crate) fn listen_path_field_errors(path: &str, allow_path_parameters: bool) -> Vec<String> {
+    let mut errors = Vec::new();
+    if path.len() > MAX_LISTEN_PATH_LENGTH {
+        errors.push(format!(
+            "listen_path must not exceed {} bytes (UTF-8) (got {} bytes)",
+            MAX_LISTEN_PATH_LENGTH,
+            path.len()
+        ));
+    }
+    if contains_control_chars(path) {
+        errors.push("listen_path must not contain control characters".to_string());
+    }
+    if path.is_empty() {
+        errors.push(
+                "listen_path must not be an empty string — omit the field entirely for host-only routing"
+                    .to_string(),
+            );
+    } else if let Some(pattern) = path.strip_prefix('~') {
+        if pattern.is_empty() {
+            errors.push("regex listen_path `~` has empty pattern".to_string());
+        }
+    } else if let Some(exact) = path.strip_prefix('=') {
+        if !exact.starts_with('/') {
+            errors
+                .push("exact listen_path must start with `=/` (for example, `=/api`)".to_string());
+        }
+    } else if !path.starts_with('/') {
+        errors.push("listen_path must start with `/`, `~` (regex), or `=/` (exact)".to_string());
+    }
+    if let Some(reason) = non_canonical_listen_path_reason(path) {
+        errors.push(format!(
+            "listen_path must already be a canonical policy path ({reason}); \
+                 request paths are canonicalized before route lookup, so a \
+                 non-canonical listen_path is unreachable and creates a routing/auth bypass"
+        ));
+    }
+    if listen_path_requires_path_parameters(path) && !allow_path_parameters {
+        errors.push(LISTEN_PATH_PARAMETER_ERROR.to_string());
+    }
+    errors
+}
+
+/// Why a `~regex` `listen_path` would be refused by
+/// [`GatewayConfig::validate_regex_listen_paths`], or `None` when it compiles
+/// (or is not a regex path). Shared with translators for the same reason as
+/// [`listen_path_field_errors`].
+pub(crate) fn regex_listen_path_error(path: &str) -> Option<&'static str> {
+    let pattern = path.strip_prefix('~')?;
+    if pattern.is_empty() {
+        return Some("regex listen_path `~` has empty pattern");
+    }
+    let anchored = anchor_regex_pattern(pattern);
+    if Regex::new(&anchored).is_err() {
+        return Some("invalid regex listen_path or complexity limit exceeded");
+    }
+    None
+}
 
 /// Return the stable logical identity used by H1 pending-admission scopes.
 ///
@@ -4817,21 +4939,8 @@ impl GatewayConfig {
             let Some(path) = proxy.listen_path.as_deref() else {
                 continue;
             };
-            if let Some(pattern) = path.strip_prefix('~') {
-                if pattern.is_empty() {
-                    errors.push(format!(
-                        "Proxy {:?}: regex listen_path `~` has empty pattern",
-                        proxy.id
-                    ));
-                    continue;
-                }
-                let anchored = anchor_regex_pattern(pattern);
-                if Regex::new(&anchored).is_err() {
-                    errors.push(format!(
-                        "Proxy {:?}: invalid regex listen_path or complexity limit exceeded",
-                        proxy.id
-                    ));
-                }
+            if let Some(reason) = regex_listen_path_error(path) {
+                errors.push(format!("Proxy {:?}: {reason}", proxy.id));
             }
         }
         if errors.is_empty() {
@@ -5847,15 +5956,23 @@ impl GatewayConfig {
     /// If two consumers share the same credential, the ConsumerIndex silently
     /// overwrites one, causing the wrong consumer to be authenticated.
     pub fn validate_unique_consumer_credentials(&self) -> Result<(), Vec<String>> {
-        let mut seen_keyauth: HashMap<&str, &str> = HashMap::new();
+        // keyauth key -> (index of the owning consumer, its id). The index, not
+        // the id, decides "same consumer": ids are only unique per namespace.
+        let mut seen_keyauth: HashMap<&str, (usize, &str)> = HashMap::new();
         let mut seen_basicauth: HashMap<&str, &str> = HashMap::new();
         let mut duplicates = Vec::new();
 
-        for consumer in &self.consumers {
-            // Check all keyauth entries.
+        for (consumer_index, consumer) in self.consumers.iter().enumerate() {
+            // Check all keyauth entries. A key repeated inside one consumer's
+            // own array is harmless (both copies authenticate the same
+            // consumer), and the Admin API stores it, so it is not a conflict:
+            // refusing it here would make that namespace's own `GET /backup`
+            // unrestorable (issue #7688). The same rule as hmac_auth / jwt.
             for entry in consumer.credential_entries("keyauth") {
                 if let Some(key) = entry.get("key").and_then(|s| s.as_str())
-                    && let Some(existing_id) = seen_keyauth.insert(key, &consumer.id)
+                    && let Some((existing_index, existing_id)) =
+                        seen_keyauth.insert(key, (consumer_index, consumer.id.as_str()))
+                    && existing_index != consumer_index
                 {
                     // Do NOT include the API key value in the error message for security
                     duplicates.push(format!(
@@ -6451,11 +6568,12 @@ impl GatewayConfig {
                 // silently inert — the operator believed the listener admitted
                 // one hostname while it actually admitted every connection on
                 // the port. Reject with a field-specific diagnostic instead.
-                if !proxy.hosts.is_empty() && !proxy.joins_opaque_tls_sni_plane() {
+                if !proxy.hosts.is_empty() && !proxy.joins_tls_sni_plane() {
                     errors.push(format!(
                         "Stream proxy {:?} (scheme {}) sets hosts but cannot route by SNI — \
-                         hosts is a TLS server_name predicate and requires an opaque listener \
-                         (passthrough: true, or backend_scheme tcp with frontend_tls: false)",
+                         hosts is a TLS server_name predicate and requires a TLS SNI listener \
+                         (passthrough: true, backend_scheme tcp with frontend_tls: false, or \
+                         backend_scheme tcp/tcps with frontend_tls: true)",
                         proxy.id,
                         proxy.scheme_display()
                     ));
@@ -6522,6 +6640,17 @@ impl GatewayConfig {
                     .iter()
                     .all(|p| !p.passthrough && p.joins_opaque_tls_sni_plane())
                 && proxies_on_port.iter().any(|p| !p.hosts.is_empty());
+            // Terminating-TLS SNI group (e.g. Gateway API TLSRoute Terminate):
+            // every candidate terminates frontend TLS (`frontend_tls: true`,
+            // `passthrough: false`) on `tcp`/`tcps` and at least one declares
+            // `hosts`. The listener peeks ClientHello SNI non-destructively to
+            // pick the route, terminates TLS via `TlsAcceptor`, verifies
+            // post-handshake `server_name()`, and relays to the backend.
+            let terminating_sni_group = !all_passthrough
+                && proxies_on_port
+                    .iter()
+                    .all(|p| p.joins_terminating_tls_sni_plane())
+                && proxies_on_port.iter().any(|p| !p.hosts.is_empty());
             let stream_match_group = proxies_on_port.iter().all(|p| {
                 !p.passthrough
                     && matches!(p.dispatch_kind, DispatchKind::TcpRaw | DispatchKind::TcpTls)
@@ -6548,7 +6677,11 @@ impl GatewayConfig {
                 continue;
             }
 
-            if !all_passthrough && !opaque_sni_group && !stream_match_group {
+            if !all_passthrough
+                && !opaque_sni_group
+                && !terminating_sni_group
+                && !stream_match_group
+            {
                 let mixed_passthrough = proxies_on_port.iter().any(|p| p.passthrough);
                 if mixed_passthrough {
                     errors.push(format!(
@@ -6560,16 +6693,28 @@ impl GatewayConfig {
                     ));
                     continue;
                 }
+                let mixed_frontend_tls = proxies_on_port.iter().any(|p| p.frontend_tls)
+                    && proxies_on_port.iter().any(|p| !p.frontend_tls);
+                if mixed_frontend_tls {
+                    errors.push(format!(
+                        "Duplicate listen_port \"{}\" mixes frontend_tls settings — every \
+                         candidate sharing a port must agree on frontend_tls before route \
+                         resolution",
+                        port
+                    ));
+                    continue;
+                }
                 let non_sni: Vec<&str> = proxies_on_port
                     .iter()
-                    .filter(|p| !p.joins_opaque_tls_sni_plane())
+                    .filter(|p| !p.joins_tls_sni_plane())
                     .map(|p| p.id.as_str())
                     .collect();
                 errors.push(format!(
                     "Duplicate listen_port \"{}\" — proxies sharing a port must form one shared \
                      listener: \
-                     all passthrough: true, all opaque tcp listeners with at least one declaring hosts \
-                     (SNI routing), or an L4 stream_match group. Offending: {}",
+                     all passthrough: true, all opaque tcp listeners with at least one declaring \
+                     hosts (SNI routing), all terminating tcp/tcps listeners (frontend_tls: true) \
+                     with at least one declaring hosts, or an L4 stream_match group. Offending: {}",
                     port,
                     if non_sni.is_empty() {
                         "no candidate declares hosts or stream_match".to_string()
@@ -6656,7 +6801,8 @@ impl GatewayConfig {
                 }
             }
 
-            if stream_match_group && !all_passthrough && !opaque_sni_group {
+            if stream_match_group && !all_passthrough && !opaque_sni_group && !terminating_sni_group
+            {
                 // Non-passthrough L4 match groups: at most one catch-all
                 // (empty / absent stream_match) so OR selection stays deterministic.
                 let catch_all = proxies_on_port
@@ -6792,7 +6938,7 @@ pub fn validate_host_entry(host: &str) -> Result<(), String> {
     }
     if host.len() > MAX_HOST_LENGTH {
         return Err(format!(
-            "host {:?} must not exceed {} characters (got {})",
+            "host {:?} must not exceed {} bytes (UTF-8) (got {} bytes)",
             host,
             MAX_HOST_LENGTH,
             host.len()
@@ -7012,11 +7158,14 @@ fn contains_control_chars(s: &str) -> bool {
 }
 
 /// Validate a string field length and reject control characters.
-/// Returns `Err(message)` if the value exceeds `max_len` or contains control characters.
+/// Returns `Err(message)` if the value exceeds `max_len` UTF-8 bytes or
+/// contains control characters. The bound is in bytes (storage widths are
+/// byte-bounded), so the message says bytes: a 200-character non-ASCII value
+/// can exceed a 255 limit (issue #7666).
 fn validate_string_field(field_name: &str, value: &str, max_len: usize) -> Result<(), String> {
     if value.len() > max_len {
         return Err(format!(
-            "{} must not exceed {} characters (got {})",
+            "{} must not exceed {} bytes (UTF-8) (got {} bytes)",
             field_name,
             max_len,
             value.len()
@@ -8855,6 +9004,29 @@ impl Proxy {
         self.passthrough || (!self.frontend_tls && self.effective_scheme() == BackendScheme::Tcp)
     }
 
+    /// Whether this stream proxy belongs to the **terminating-TLS SNI routing
+    /// plane** (e.g. Gateway API `TLSRoute` Terminate mode): it terminates
+    /// frontend TLS (`frontend_tls: true`, `passthrough: false`) on a TCP or
+    /// TCPS stream listener, peeks ClientHello SNI non-destructively to select
+    /// the route, verifies post-handshake `server_name()`, and relays decrypted
+    /// bytes to the backend.
+    #[inline]
+    pub fn joins_terminating_tls_sni_plane(&self) -> bool {
+        !self.passthrough
+            && self.frontend_tls
+            && matches!(
+                self.effective_scheme(),
+                BackendScheme::Tcp | BackendScheme::Tcps
+            )
+    }
+
+    /// Whether this stream proxy can route by TLS ClientHello SNI (`hosts`),
+    /// either on the opaque-TLS plane or the terminating-TLS plane.
+    #[inline]
+    pub fn joins_tls_sni_plane(&self) -> bool {
+        self.joins_opaque_tls_sni_plane() || self.joins_terminating_tls_sni_plane()
+    }
+
     /// Whether this proxy belongs to the **NodeWaypoint UDP destination
     /// routing plane** (issue #3861): a Ferrum-generated
     /// `__mesh-nw-udp-*` plain-UDP listener whose route is selected from the
@@ -9167,9 +9339,10 @@ impl Proxy {
         for host in &self.hosts {
             if host.len() > MAX_HOST_LENGTH {
                 errors.push(format!(
-                    "host entry {:?} (truncated) must not exceed {} characters",
+                    "host entry {:?} (truncated) must not exceed {} bytes (UTF-8) (got {} bytes)",
                     host.chars().take(40).collect::<String>(),
-                    MAX_HOST_LENGTH
+                    MAX_HOST_LENGTH,
+                    host.len()
                 ));
             }
         }
@@ -9200,48 +9373,7 @@ impl Proxy {
                     }
                 }
                 Some(path) => {
-                    if path.len() > MAX_LISTEN_PATH_LENGTH {
-                        errors.push(format!(
-                            "listen_path must not exceed {} characters (got {})",
-                            MAX_LISTEN_PATH_LENGTH,
-                            path.len()
-                        ));
-                    }
-                    if contains_control_chars(path) {
-                        errors.push("listen_path must not contain control characters".to_string());
-                    }
-                    if path.is_empty() {
-                        errors.push(
-                            "listen_path must not be an empty string — omit the field entirely for host-only routing"
-                                .to_string(),
-                        );
-                    } else if let Some(pattern) = path.strip_prefix('~') {
-                        if pattern.is_empty() {
-                            errors.push("regex listen_path `~` has empty pattern".to_string());
-                        }
-                    } else if let Some(exact) = path.strip_prefix('=') {
-                        if !exact.starts_with('/') {
-                            errors.push(
-                                "exact listen_path must start with '=/' (for example, '=/api')"
-                                    .to_string(),
-                            );
-                        }
-                    } else if !path.starts_with('/') {
-                        errors.push(
-                            "listen_path must start with '/', '~' (regex), or '=/' (exact)"
-                                .to_string(),
-                        );
-                    }
-                    if let Some(reason) = non_canonical_listen_path_reason(path) {
-                        errors.push(format!(
-                            "listen_path must already be a canonical policy path ({reason}); \
-                             request paths are canonicalized before route lookup, so a \
-                             non-canonical listen_path is unreachable and creates a routing/auth bypass"
-                        ));
-                    }
-                    if listen_path_requires_path_parameters(path) && !self.allow_path_parameters {
-                        errors.push(LISTEN_PATH_PARAMETER_ERROR.to_string());
-                    }
+                    errors.extend(listen_path_field_errors(path, self.allow_path_parameters));
                 }
             }
         }
@@ -10637,13 +10769,13 @@ impl Upstream {
             for (key, val) in &target.tags {
                 if key.len() > MAX_TAG_LENGTH {
                     errors.push(format!(
-                        "targets[{}].tags key must not exceed {} characters",
+                        "targets[{}].tags key must not exceed {} bytes (UTF-8)",
                         i, MAX_TAG_LENGTH
                     ));
                 }
                 if val.len() > MAX_TAG_LENGTH {
                     errors.push(format!(
-                        "targets[{}].tags value must not exceed {} characters",
+                        "targets[{}].tags value must not exceed {} bytes (UTF-8)",
                         i, MAX_TAG_LENGTH
                     ));
                 }
@@ -10739,13 +10871,13 @@ impl Upstream {
                 for (key, val) in &subset.labels {
                     if key.len() > MAX_TAG_LENGTH {
                         errors.push(format!(
-                            "subsets[{}].labels key must not exceed {} characters",
+                            "subsets[{}].labels key must not exceed {} bytes (UTF-8)",
                             i, MAX_TAG_LENGTH
                         ));
                     }
                     if val.len() > MAX_TAG_LENGTH {
                         errors.push(format!(
-                            "subsets[{}].labels value must not exceed {} characters",
+                            "subsets[{}].labels value must not exceed {} bytes (UTF-8)",
                             i, MAX_TAG_LENGTH
                         ));
                     }
@@ -11295,9 +11427,32 @@ impl PluginConfig {
         let max_config_depth = if generated_openapi_config {
             MAX_OPENAPI_VALIDATOR_CONFIG_DEPTH
         } else {
-            10
+            MAX_PLUGIN_CONFIG_DEPTH
         };
-        if json_depth(&self.config) > max_config_depth {
+        if self.plugin_name == "body_validator"
+            && let Some(map) = self.config.as_object()
+        {
+            // `json_schema` / `response_json_schema` are bounded by the
+            // plugin's own documented schema audit (`MAX_SCHEMA_DEPTH`
+            // levels), which runs at construction. Every other field keeps the
+            // ordinary budget (issue #7670).
+            use crate::plugins::body_validator::{JSON_SCHEMA_CONFIG_KEYS, MAX_SCHEMA_DEPTH};
+            for (key, value) in map {
+                let (depth, max_depth) = if JSON_SCHEMA_CONFIG_KEYS.contains(&key.as_str()) {
+                    // The audit admits an (empty) container at schema depth
+                    // `MAX_SCHEMA_DEPTH`, i.e. `MAX_SCHEMA_DEPTH + 1` container
+                    // levels; the `config` object adds one more.
+                    (json_depth(value) + 1, MAX_SCHEMA_DEPTH + 2)
+                } else {
+                    (json_depth(value) + 1, max_config_depth)
+                };
+                if depth > max_depth {
+                    errors.push(format!(
+                        "config JSON nesting depth must not exceed {max_depth} (in `{key}`)"
+                    ));
+                }
+            }
+        } else if json_depth(&self.config) > max_config_depth {
             errors.push(format!(
                 "config JSON nesting depth must not exceed {}",
                 max_config_depth
@@ -11547,6 +11702,31 @@ impl HealthCheckConfig {
                 errors.push(format!(
                     "`passive.max_ejection_percent` must be between 0 and 100 (got \"{}\")",
                     pct
+                ));
+            }
+            // min_health_percent: 0-100
+            if let Some(pct) = passive.min_health_percent
+                && pct > 100
+            {
+                errors.push(format!(
+                    "`passive.min_health_percent` must be between 0 and 100 (got \"{}\")",
+                    pct
+                ));
+            }
+            if let Some(threshold) = passive.consecutive_gateway_errors
+                && threshold > MAX_CONSECUTIVE_OUTLIER_THRESHOLD
+            {
+                errors.push(format!(
+                    "`passive.consecutive_gateway_errors` must be between 0 and {} (got \"{}\")",
+                    MAX_CONSECUTIVE_OUTLIER_THRESHOLD, threshold
+                ));
+            }
+            if let Some(threshold) = passive.consecutive_local_origin_failures
+                && threshold > MAX_CONSECUTIVE_OUTLIER_THRESHOLD
+            {
+                errors.push(format!(
+                    "`passive.consecutive_local_origin_failures` must be between 0 and {} (got \"{}\")",
+                    MAX_CONSECUTIVE_OUTLIER_THRESHOLD, threshold
                 ));
             }
         }
@@ -11822,6 +12002,12 @@ impl GatewayConfig {
     /// (Admin API restore). It returns the same errors but does not emit the
     /// #5454 grandfathering warning: that warning says the config "is still
     /// loaded", which is false for a candidate admission refuses.
+    ///
+    /// Upstreams are checked exactly as `POST /upstreams` and `/batch` admit
+    /// them ([`Upstream::validate_fields`]): their `backend_tls_*_path` values
+    /// are checked syntactically and never opened (issue #7714). Those paths
+    /// are resolved by the data plane, which need not be the admin host, so a
+    /// restore must not refuse a backup that the ordinary write path created.
     pub fn validate_all_fields_for_admission_with_ip_policy(
         &self,
         cert_expiry_warning_days: u64,
@@ -11919,9 +12105,16 @@ impl GatewayConfig {
             }
         }
         for upstream in &self.upstreams {
-            if let Err(errs) = upstream
-                .validate_fields_with_cache(&mut validated_tls_paths, cert_expiry_warning_days)
-            {
+            // Admission (restore) uses the write-path rules; see
+            // `validate_all_fields_for_admission_with_ip_policy` (#7714). Loads
+            // still open the files, warning where the material is missing.
+            let result = if warn_legacy_allowed_ws_origins {
+                upstream
+                    .validate_fields_with_cache(&mut validated_tls_paths, cert_expiry_warning_days)
+            } else {
+                upstream.validate_fields()
+            };
+            if let Err(errs) = result {
                 for e in errs {
                     errors.push(format!("Upstream {:?}: {}", upstream.id, e));
                 }

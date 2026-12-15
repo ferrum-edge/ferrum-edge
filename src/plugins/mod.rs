@@ -2893,6 +2893,11 @@ pub struct RequestContext {
     /// Single monotonic absolute deadline shared by request phases, backend
     /// attempts, retry backoff, and streaming response bodies.
     pub(crate) grpc_deadline_at: Option<tokio::time::Instant>,
+    /// Explicit compiled-in diagnostic rejection phase staged by an H3
+    /// plain-bridge request-side upload terminal (e.g., `408` upload timeout or
+    /// `413` upload oversize) and consumed by `write_plain_gateway_error_terminal`
+    /// right before the wire write.
+    pub(crate) pending_h3_terminal_rejection_phase: Option<&'static str>,
     /// Route-scoped total request deadline for a NON-gRPC request, armed once
     /// by [`Self::arm_route_request_deadline`] from the matched rule's
     /// [`Self::route_override_request_timeout_ms`] and anchored to the same
@@ -4265,6 +4270,12 @@ pub(crate) struct PluginRequestState {
     /// bytes (`GHSA-896v-jx23-9g6p`). Kept out of public metadata: it is
     /// per-instance lifecycle bookkeeping, not observability.
     pub(crate) openapi_validator_client_contract_enforced: HashSet<usize>,
+    /// OpenAPI validator instances that already reported "no operation
+    /// matched" on the request side, so their response side records a skip
+    /// instead of reporting the same request-contract fact again (#7655).
+    /// Per instance, so a sibling's report never suppresses another
+    /// instance's own decision.
+    pub(crate) openapi_validator_unknown_operation_reported: HashSet<usize>,
     /// Per-`ai_tool_governor`-instance internal correlation markers staged between
     /// `on_response_body` / `transform_response_body` and the
     /// `on_final_response_body` re-check. Kept out of public `metadata` so this
@@ -5030,6 +5041,7 @@ impl RequestContext {
             grpc_deadline_ceiling_ms: None,
             grpc_deadline_headroom_ms: 0,
             grpc_deadline_at: None,
+            pending_h3_terminal_rejection_phase: None,
             route_request_deadline_at: None,
             route_attempt_timeout: None,
             grpc_route_attempt_timeout: None,
@@ -5346,13 +5358,24 @@ impl RequestContext {
     /// that a retained-result partition must not bind: a generated correlation
     /// id, published rate-limit telemetry, or the gateway trace owner's minted
     /// `traceparent`, each proven by private provenance.
+    ///
+    /// Each exemption also requires the field to be a single line in
+    /// `headers`: a case-variant duplicate folds into one combined value on
+    /// egress, so every line of that field — the minted one included — stays
+    /// bound (issue #7621 review: an added `X-Billing-Id` beside a generated
+    /// `x-billing-id` must not let the generated line drop out).
     pub(crate) fn is_gateway_minted_request_header(
         &self,
         headers: &HashMap<String, String>,
         name: &str,
         value: &str,
     ) -> bool {
-        self.is_gateway_generated_correlation_header(name, value)
+        (self.is_gateway_generated_correlation_header(name, value)
+            && headers
+                .keys()
+                .filter(|key| key.eq_ignore_ascii_case(name))
+                .count()
+                == 1)
             || self.is_gateway_published_rate_limit_header(headers, name, value)
             || self.is_gateway_minted_traceparent_header(headers, name, value)
     }
@@ -6744,6 +6767,7 @@ impl RequestContext {
             grpc_deadline_ceiling_ms: self.grpc_deadline_ceiling_ms,
             grpc_deadline_headroom_ms: self.grpc_deadline_headroom_ms,
             grpc_deadline_at: self.grpc_deadline_at,
+            pending_h3_terminal_rejection_phase: None,
             route_request_deadline_at: self.route_request_deadline_at,
             route_attempt_timeout: self.route_attempt_timeout,
             grpc_route_attempt_timeout: self.grpc_route_attempt_timeout,
@@ -10720,7 +10744,7 @@ impl Serialize for TransactionSummary {
     where
         S: serde::Serializer,
     {
-        use crate::plugins::utils::metadata_redaction::RedactedMetadata;
+        use crate::plugins::utils::metadata_redaction::RedactedSummaryMetadata;
 
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("namespace", &self.namespace)?;
@@ -10797,7 +10821,13 @@ impl Serialize for TransactionSummary {
         if self.mirror {
             map.serialize_entry("mirror", &true)?;
         }
-        map.serialize_entry("metadata", &RedactedMetadata(&self.metadata))?;
+        map.serialize_entry(
+            "metadata",
+            &RedactedSummaryMetadata {
+                metadata: &self.metadata,
+                mirror: self.mirror,
+            },
+        )?;
         map.end()
     }
 }

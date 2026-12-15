@@ -9,15 +9,17 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
+use http::header::{HeaderName, HeaderValue};
 use serde_json::Value;
 use url::Url;
 
 use crate::config::BackendEgressPolicy;
-use crate::plugins::utils::http_client::PluginHttpClient;
+use crate::plugins::utils::http_client::{PluginHttpClient, PluginHttpFailure};
 use crate::plugins::utils::plugin_secret_env::validate_plugin_secret_env_name;
 use crate::plugins::utils::response_body::{BoundedReadError, measure_response_body_bounded};
-use crate::retry::{ErrorClass, classify_reqwest_error};
+use crate::retry::ErrorClass;
 use crate::util::unknown_keys::{near_miss_for_missing_key, reject_unknown_keys};
 
 use super::notification::Notification;
@@ -25,6 +27,8 @@ use super::outcome::{DeliveryAttempt, FailureClass, http_status_failure};
 
 pub mod discord;
 pub mod email;
+pub mod opsgenie;
+pub mod pagerduty;
 pub mod slack;
 pub mod teams;
 pub mod webhook;
@@ -65,6 +69,14 @@ pub use discord::DiscordChannel;
 #[allow(unused_imports)]
 pub use email::{EMAIL_CHANNEL_KEYS, EMAIL_TEMPLATE_VARS, EmailChannel, TlsMode};
 #[allow(unused_imports)]
+pub use opsgenie::{
+    OPSGENIE_CHANNEL_KEYS, OPSGENIE_EU_API_URL, OPSGENIE_US_API_URL, OpsgenieChannel,
+};
+#[allow(unused_imports)]
+pub use pagerduty::{
+    PAGERDUTY_CHANNEL_KEYS, PAGERDUTY_EU_EVENTS_URL, PAGERDUTY_US_EVENTS_URL, PagerDutyChannel,
+};
+#[allow(unused_imports)]
 pub use slack::SlackChannel;
 #[allow(unused_imports)]
 pub use teams::TeamsChannel;
@@ -82,6 +94,8 @@ pub enum NotificationChannel {
     /// webhook-shaped variants, and every channel is already handled behind an
     /// `Arc`, so the indirection costs nothing on the dispatch path.
     Email(Box<EmailChannel>),
+    PagerDuty(PagerDutyChannel),
+    Opsgenie(OpsgenieChannel),
 }
 
 #[allow(dead_code)] // Public dispatch surface for non-plugin callers + tests.
@@ -93,6 +107,8 @@ impl NotificationChannel {
             Self::Discord(c) => c.name(),
             Self::Webhook(c) => c.name(),
             Self::Email(c) => c.name(),
+            Self::PagerDuty(c) => c.name(),
+            Self::Opsgenie(c) => c.name(),
         }
     }
 
@@ -103,6 +119,8 @@ impl NotificationChannel {
             Self::Discord(_) => "discord",
             Self::Webhook(_) => "webhook",
             Self::Email(_) => "email",
+            Self::PagerDuty(_) => "pagerduty",
+            Self::Opsgenie(_) => "opsgenie",
         }
     }
 
@@ -115,6 +133,8 @@ impl NotificationChannel {
             // The SMTP endpoint is a bare host, not a credential-bearing URL,
             // so warmup exposes the hostname without any redaction concern.
             Self::Email(c) => c.warmup_hostnames(),
+            Self::PagerDuty(c) => hostname_from_url(c.endpoint_url()),
+            Self::Opsgenie(c) => hostname_from_url(c.base_url()),
         }
     }
 
@@ -191,6 +211,8 @@ impl NotificationChannel {
                     .await
             }
             Self::Email(c) => c.dispatch_classified(notification, extras, http).await,
+            Self::PagerDuty(c) => c.dispatch_classified(notification, http).await,
+            Self::Opsgenie(c) => c.dispatch_classified(notification, http).await,
         }
     }
 }
@@ -289,8 +311,20 @@ fn build_channel(
                 backend_allow_ips,
             )?)))
         }
+        "pagerduty" => {
+            reject_unknown_keys(obj, &path, PAGERDUTY_CHANNEL_KEYS, "`channels`: ")?;
+            Ok(NotificationChannel::PagerDuty(PagerDutyChannel::new(
+                name, def,
+            )?))
+        }
+        "opsgenie" => {
+            reject_unknown_keys(obj, &path, OPSGENIE_CHANNEL_KEYS, "`channels`: ")?;
+            Ok(NotificationChannel::Opsgenie(OpsgenieChannel::new(
+                name, def,
+            )?))
+        }
         other => Err(format!(
-            "channel {name:?}: unknown `type` {other:?} (expected one of: slack, teams, discord, webhook, email)"
+            "channel {name:?}: unknown `type` {other:?} (expected one of: slack, teams, discord, webhook, email, pagerduty, opsgenie)"
         )),
     }
 }
@@ -361,6 +395,118 @@ pub(super) fn resolve_optional_string_with_lookup(
     Ok(None)
 }
 
+pub(super) fn resolve_exclusive_string_with_lookup(
+    value: &Value,
+    key: &str,
+    env_key: &str,
+    channel: &str,
+    env_lookup: EnvVarLookup<'_>,
+) -> Result<Option<String>, String> {
+    if value.get(key).is_some() && value.get(env_key).is_some() {
+        return Err(format!(
+            "channel {channel:?}: `{key}` and `{env_key}` are mutually exclusive"
+        ));
+    }
+    resolve_optional_string_with_lookup(value, key, env_key, channel, env_lookup)
+}
+
+pub(super) fn take_optional_nonempty_string(
+    value: &Value,
+    key: &str,
+    channel: &str,
+    kind: &str,
+) -> Result<Option<String>, String> {
+    match value.get(key) {
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| format!("channel {channel:?} ({kind}): `{key}` must be a string"))?;
+            if s.is_empty() {
+                return Err(format!(
+                    "channel {channel:?} ({kind}): `{key}` must not be empty"
+                ));
+            }
+            Ok(Some(s.to_string()))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Truncate `input` to at most `max_chars` Unicode scalar values, appending
+/// `"..."` when truncated and `max_chars > 3`.
+pub(super) fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    if max_chars <= 3 {
+        return input.chars().take(max_chars).collect();
+    }
+    let mut out: String = input.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+/// Preserve `raw` when it fits within `max_chars`; otherwise deterministically
+/// hash it (`<prefix>-<sha256-hex>`) so Trigger and Resolve always produce the
+/// exact same bounded correlation key without truncation collisions.
+pub(super) fn normalize_correlation_key(raw: &str, max_chars: usize, prefix: &str) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_string();
+    }
+    hash_correlation_key(raw, prefix)
+}
+
+/// Deterministically hash `raw` into a fixed-length ASCII correlation key
+/// (`<prefix>-<64 lowercase hex chars>`).
+pub(super) fn hash_correlation_key(raw: &str, prefix: &str) -> String {
+    use crate::fips::approved::Sha256;
+    let mut hasher = Sha256::new();
+    hasher.update(b"ferrum-edge/notifications/correlation-key/v1");
+    hasher.update(prefix.as_bytes());
+    hasher.update((raw.len() as u64).to_le_bytes());
+    hasher.update(raw.as_bytes());
+    format!("{prefix}-{}", hex::encode(hasher.finalize()))
+}
+
+/// Return the exact serialized UTF-8 byte length of `ch` inside a JSON string
+/// literal (excluding the surrounding quotes).
+#[inline]
+pub(super) fn json_escaped_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\u{0008}' | '\u{000C}' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6, // `\u00XX`
+        c => c.len_utf8(),
+    }
+}
+
+/// Truncate `input` so its JSON-serialized string representation (including the
+/// two surrounding `"` quotes) fits within `max_json_bytes`, preserving valid
+/// UTF-8 boundaries and appending `"..."` when truncated and room permits.
+pub(super) fn truncate_json_string_to_bytes(input: &str, max_json_bytes: usize) -> String {
+    if max_json_bytes < 2 {
+        return String::new();
+    }
+    let content_budget = max_json_bytes - 2;
+    let total_escaped: usize = input.chars().map(json_escaped_char_len).sum();
+    if total_escaped <= content_budget {
+        return input.to_string();
+    }
+    let ellipsis = if content_budget >= 3 { "..." } else { "" };
+    let target = content_budget - ellipsis.len();
+    let mut used = 0usize;
+    let mut out = String::new();
+    for ch in input.chars() {
+        let len = json_escaped_char_len(ch);
+        if used + len > target {
+            break;
+        }
+        used += len;
+        out.push(ch);
+    }
+    out.push_str(ellipsis);
+    out
+}
+
 pub(super) fn validate_webhook_url(url: &str, channel: &str, kind: &str) -> Result<(), String> {
     validate_notification_url(url, channel, kind, "webhook_url")
 }
@@ -392,6 +538,91 @@ pub(super) fn validate_notification_url(
         ));
     }
     Ok(())
+}
+
+/// Strict lexical + parser HTTP(S) URL validation for native channel `api_url`
+/// overrides (PagerDuty, Opsgenie), matching `ProxyAlertsHttpUrl` and
+/// `ProxyAlertsBaseHttpUrl` in `openapi.yaml` without changing acceptance rules
+/// for legacy Slack/Teams/Discord/Webhook channels.
+pub(super) fn validate_native_api_url(
+    url: &str,
+    channel: &str,
+    kind: &str,
+    field: &str,
+) -> Result<(), String> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "channel {channel:?} ({kind}): invalid `{field}`: URL must not contain whitespace or control characters"
+        ));
+    }
+    let after_scheme = if url
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        &url[7..]
+    } else if url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        &url[8..]
+    } else {
+        if let Ok(parsed) = Url::parse(url)
+            && !matches!(parsed.scheme(), "http" | "https")
+        {
+            return Err(format!(
+                "channel {channel:?} ({kind}): `{field}` must use http:// or https:// (got {:?})",
+                parsed.scheme()
+            ));
+        }
+        return Err(format!(
+            "channel {channel:?} ({kind}): `{field}` must use http:// or https://"
+        ));
+    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() || authority.contains('\\') || authority.contains('%') {
+        return Err(format!(
+            "channel {channel:?} ({kind}): `{field}` must include a valid hostname"
+        ));
+    }
+    if authority.contains('@') {
+        return Err(format!(
+            "channel {channel:?} ({kind}): `{field}` must not include username or password credentials"
+        ));
+    }
+    let port_part = if let Some(rest) = authority.strip_prefix('[') {
+        let Some(close) = rest.find(']') else {
+            return Err(format!(
+                "channel {channel:?} ({kind}): invalid `{field}`: malformed IPv6 host"
+            ));
+        };
+        let after_bracket = &rest[close + 1..];
+        if after_bracket.is_empty() {
+            None
+        } else if let Some(port) = after_bracket.strip_prefix(':') {
+            Some(port)
+        } else {
+            return Err(format!(
+                "channel {channel:?} ({kind}): invalid `{field}`: invalid authority"
+            ));
+        }
+    } else if let Some((_, port)) = authority.rsplit_once(':') {
+        Some(port)
+    } else {
+        None
+    };
+    if let Some(port) = port_part
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return Err(format!(
+            "channel {channel:?} ({kind}): invalid `{field}`: invalid port"
+        ));
+    }
+    validate_notification_url(url, channel, kind, field)
 }
 
 /// Redact a webhook endpoint for logs/errors. Incoming webhook credentials
@@ -429,19 +660,59 @@ pub(super) async fn dispatch_json_payload_classified(
     payload: &Value,
     http: &PluginHttpClient,
 ) -> DeliveryAttempt {
-    let redacted_url = redacted_endpoint_url(webhook_url);
+    dispatch_json_request_classified(webhook_url, channel, client_label, payload, &[], http).await
+}
+
+pub(super) async fn dispatch_json_request_classified(
+    url: &str,
+    channel: &'static str,
+    client_label: &'static str,
+    payload: &Value,
+    extra_headers: &[(HeaderName, HeaderValue)],
+    http: &PluginHttpClient,
+) -> DeliveryAttempt {
+    let redacted_url = redacted_endpoint_url(url);
     let Ok(client) = http.get() else {
         return client_unavailable(channel, &redacted_url);
     };
-    let req = client.post(webhook_url).json(payload);
+    let mut req = client.post(url);
+    for (name, value) in extra_headers {
+        req = req.header(name.clone(), value.clone());
+    }
+    let req = req.json(payload);
+    let latency = AtomicU64::new(0);
     let resp = match http
-        .execute_with_redacted_url(req, client_label, &redacted_url)
+        .execute_redacted_tracked_classified_single_attempt(
+            req,
+            client_label,
+            &redacted_url,
+            &latency,
+        )
         .await
     {
         Ok(resp) => resp,
-        Err(error) => return transport_failure(channel, &error, &redacted_url),
+        Err(failure) => return classified_transport_failure(channel, &failure, &redacted_url),
     };
     finalize_dispatch_response_classified(resp, channel, &redacted_url).await
+}
+
+pub(super) fn classified_transport_failure(
+    channel: &str,
+    failure: &PluginHttpFailure,
+    redacted_url: &str,
+) -> DeliveryAttempt {
+    let class = if failure.error_class == ErrorClass::DispatchPolicyRejected {
+        FailureClass::Permanent
+    } else {
+        FailureClass::Transient
+    };
+    DeliveryAttempt::failed(
+        class,
+        format!(
+            "{channel} dispatch failed ({}) calling {redacted_url}",
+            failure.error_class
+        ),
+    )
 }
 
 pub(super) fn client_unavailable(channel: &str, redacted_url: &str) -> DeliveryAttempt {
@@ -450,25 +721,6 @@ pub(super) fn client_unavailable(channel: &str, redacted_url: &str) -> DeliveryA
         format!(
             "{channel} dispatch failed (plugin HTTP client unavailable) calling {redacted_url}"
         ),
-    )
-}
-
-pub(super) fn transport_failure(
-    channel: &str,
-    error: &reqwest::Error,
-    redacted_url: &str,
-) -> DeliveryAttempt {
-    let error_class = classify_reqwest_error(error);
-    let class = if error.is_builder() || error_class == ErrorClass::DispatchPolicyRejected {
-        FailureClass::Permanent
-    } else {
-        FailureClass::Transient
-    };
-    // Never render `reqwest::Error`: its Display includes the complete request
-    // URL, whose path/query commonly contains webhook credentials.
-    DeliveryAttempt::failed(
-        class,
-        format!("{channel} dispatch failed ({error_class}) calling {redacted_url}"),
     )
 }
 

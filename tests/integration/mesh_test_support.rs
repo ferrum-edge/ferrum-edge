@@ -483,6 +483,7 @@ pub fn gateway_config_with_mesh(
         trust_bundles: None,
         mesh: Some(Box::new(mesh)),
         http_tls_listen_ports: Default::default(),
+        stream_tls_alpn_disabled_ports: Default::default(),
         mesh_revision: None,
         node_waypoint_udp_steer_destinations: Vec::new(),
         node_waypoint_udp_destination_routes: Vec::new(),

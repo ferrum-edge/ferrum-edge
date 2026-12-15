@@ -11,7 +11,8 @@ protection. The lightweight static contracts for this lane (workflow verifier
 self-test + repository contract, evaluator self-test, and a
 `python3 -m py_compile` check of the scenario harness) run first in the
 `Performance Regression Check` job of `.github/workflows/performance-regression.yml`,
-which runs daily against the tip of `main` and on manual dispatch. That job
+which runs twice a week (Monday, Thursday) against the tip of `main` and on
+manual dispatch. That job
 also runs the measured HTTP/1 overhead check
 (`tests/performance/ci_overhead_bench.py`). It has read-only contents
 permission, does not persist checkout credentials, and caches both the root
@@ -112,12 +113,12 @@ python3 tests/performance/multi_protocol/evaluate_protocol_perf_budgets.py --sel
 python3 -m py_compile tests/performance/multi_protocol/run_protocol_regression_scenarios.py
 ```
 
-The daily `Performance Regression Check` job runs the same static set
+The scheduled `Performance Regression Check` job runs the same static set
 immediately after checkout.
 
 ## Historical-baseline H1 TLS POST check
 
-`.github/workflows/h1-tls-post-regression.yml` (daily, plus manual dispatch)
+`.github/workflows/h1-tls-post-regression.yml` (weekly, plus manual dispatch)
 answers the question the scheduled lanes above cannot: *is today's `main`
 slower than a known historical revision on the HTTP/1.1 TLS POST/echo
 workload?* Issue [#5505](https://github.com/ferrum-edge/ferrum-edge/issues/5505)
@@ -175,23 +176,23 @@ python3 .github/scripts/h1_tls_post_comparison.py self-test
 bash -n .github/scripts/run_h1_tls_post_comparison.sh
 ```
 
-## Daily full-matrix gateways benchmark
+## Weekly full-matrix gateways benchmark
 
 `.github/workflows/gateways-protocol-benchmark-daily.yml` dispatches
-`gateways-protocol-benchmark.yml` on `main` once a day (08:29 UTC) with the
+`gateways-protocol-benchmark.yml` on `main` once a week (Wednesday 08:29 UTC) with the
 inputs earlier full `main` runs used: every protocol and gateway, 30 s per
 payload size, 100 connections, 3 iterations, and no `ferrum-baseline` arm. A
 baseline arm at three iterations would push the six-arm `http1-tls` job past
-its step timeout. The dispatcher skips a day while an earlier bot-dispatched
+its step timeout. The dispatcher skips a tick while an earlier bot-dispatched
 run is still queued or running. It exists because the benchmark's `benchmark`
 job is frozen by the trusted Cross policy and reads its workload from
 `inputs.*`, which a `schedule` trigger would leave empty.
 
 Reading the series:
 
-- Find the daily runs with
+- Find the scheduled runs with
   `gh run list --workflow gateways-protocol-benchmark.yml --user github-actions[bot]`.
-- Do not compare absolute RPS across days. Each protocol job gets its own
+- Do not compare absolute RPS across runs. Each protocol job gets its own
   hosted runner, and the CPU class varies (Intel Xeon 8370C/8573C, AMD EPYC
   7763/9V74/9V45 were all seen in October and November 2026). Between
   classes Ferrum ÷ Envoy moved by 10–25% with no code change. Compare

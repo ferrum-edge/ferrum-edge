@@ -552,3 +552,170 @@ fn admin_builder_fallback_is_500_not_default_200() {
         }
     }
 }
+
+/// A backend DNS failure on the H3 cross-protocol path answers the documented
+/// generic 502 body, the same as the HTTP/1.1 and HTTP/2 DNS preflight
+/// (issue #7691).
+#[test]
+fn h3_cross_protocol_dns_failure_uses_the_generic_unavailable_body() {
+    use ferrum_edge::_test_support::h3_cross_protocol_classified_error_response_for_test;
+    use ferrum_edge::retry::{ErrorClass, ResponseBody};
+
+    let resp =
+        h3_cross_protocol_classified_error_response_for_test(ErrorClass::DnsLookupError, None);
+    assert_eq!(resp.status_code, 502);
+    assert!(resp.connection_error);
+    let ResponseBody::Buffered(body) = &resp.body else {
+        panic!("buffered body expected");
+    };
+    assert_eq!(body.as_ref(), br#"{"error":"Backend unavailable"}"#);
+}
+
+#[test]
+fn h3_cross_protocol_dispatch_policy_rejected_reads_connection_failure_and_stays_neutral() {
+    use ferrum_edge::_test_support::{
+        error_class_is_backend_failure_for_test, error_class_is_health_neutral_for_test,
+        h3_cross_protocol_classified_error_response_for_test,
+        h3_plain_attempt_failed_x_gateway_error_for_test, record_backend_dispatch_outcome_for_test,
+        response_policy_observability_for_test,
+    };
+    use ferrum_edge::config::types::RetryConfig;
+    use ferrum_edge::plugins::RequestContext;
+    use ferrum_edge::retry::{ErrorClass, OBS_BACKEND_ERROR, OBS_CONNECTION_FAILURE, should_retry};
+
+    let resp = h3_cross_protocol_classified_error_response_for_test(
+        ErrorClass::DispatchPolicyRejected,
+        None,
+    );
+    assert_eq!(resp.status_code, 502);
+    assert_eq!(resp.error_class, Some(ErrorClass::DispatchPolicyRejected));
+    assert!(
+        !resp.connection_error,
+        "H3 cross-protocol DispatchPolicyRejected must keep connection_error=false"
+    );
+    assert!(
+        !resp.request_on_wire,
+        "H3 cross-protocol DispatchPolicyRejected never put request bytes on the wire"
+    );
+    assert!(error_class_is_health_neutral_for_test(
+        ErrorClass::DispatchPolicyRejected
+    ));
+    assert!(!error_class_is_backend_failure_for_test(
+        ErrorClass::DispatchPolicyRejected
+    ));
+    let retry = RetryConfig {
+        max_retries: 2,
+        retry_on_connect_failure: true,
+        retryable_status_codes: vec![502],
+        retryable_methods: vec!["GET".to_string(), "POST".to_string()],
+        ..RetryConfig::default()
+    };
+    assert!(!should_retry(&retry, "GET", &resp, 0));
+    assert!(!should_retry(&retry, "POST", &resp, 0));
+
+    let mut ctx = RequestContext::new(
+        "127.0.0.1".to_string(),
+        "GET".to_string(),
+        "/h3-egress".to_string(),
+    );
+    record_backend_dispatch_outcome_for_test(&mut ctx, resp.error_class, resp.request_on_wire);
+    assert_eq!(
+        response_policy_observability_for_test(&ctx, resp.status_code).1,
+        Some(OBS_CONNECTION_FAILURE)
+    );
+
+    assert_eq!(
+        h3_plain_attempt_failed_x_gateway_error_for_test(ErrorClass::DispatchPolicyRejected, 502),
+        Some(OBS_CONNECTION_FAILURE),
+        "PlainAttemptRecord::failed(DispatchPolicyRejected) must record PreWireFailure"
+    );
+    assert_eq!(
+        h3_plain_attempt_failed_x_gateway_error_for_test(ErrorClass::ConnectionReset, 502),
+        Some(OBS_BACKEND_ERROR),
+        "post-wire PlainAttemptRecord::failed(ConnectionReset) must remain backend_error"
+    );
+}
+
+#[test]
+fn h3_literal_ip_egress_policy_refusals_stamp_connection_failure_and_preserve_grpc() {
+    use ferrum_edge::_test_support::{
+        h3_egress_policy_refusal_headers_for_test, h3_plain_gateway_error_headers_for_test,
+    };
+    use ferrum_edge::retry::{OBS_BACKEND_TIMEOUT, OBS_CONNECTION_FAILURE};
+
+    // First-target literal-IP / dns_override egress refusal in H3 server:
+    // Plain and WebSocket flavors both carry X-Gateway-Error: connection_failure.
+    for websocket in [false, true] {
+        let headers = h3_egress_policy_refusal_headers_for_test(websocket);
+        assert_eq!(
+            headers.get("x-gateway-error").map(String::as_str),
+            Some(OBS_CONNECTION_FAILURE),
+            "H3 literal-IP egress refusal (websocket={websocket}) must set connection_failure"
+        );
+        assert_eq!(
+            headers.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+    }
+
+    // Native gRPC and gRPC-Web on the H3 literal-IP egress refusal site keep
+    // HTTP 200 + grpc-status: 14 via send_h3_error_flavor_aware_with_policy
+    // without a 5xx X-Gateway-Error header.
+    let h3_server = include_str!("../../../src/http3/server.rs");
+    let refusal_fn = h3_server
+        .split("async fn send_h3_egress_policy_refusal(")
+        .nth(1)
+        .expect("send_h3_egress_policy_refusal definition")
+        .split("async fn send_h3_error_flavor_aware_with_policy(")
+        .next()
+        .expect("bounded send_h3_egress_policy_refusal body");
+    assert!(
+        refusal_fn.contains(
+            "if grpc_web_response_content_type.is_some() || matches!(flavor, HttpFlavor::Grpc)"
+        ) && refusal_fn.contains("send_h3_error_flavor_aware_with_policy(")
+            && refusal_fn.contains("grpc_status::UNAVAILABLE"),
+        "H3 literal-IP egress refusal must preserve HTTP 200 + grpc-status UNAVAILABLE for gRPC"
+    );
+
+    // Rotated literal-IP egress refusal in H3 cross-protocol bridge:
+    // preserves gateway-error-reason and stamps X-Gateway-Error: connection_failure.
+    let rotated = h3_plain_gateway_error_headers_for_test(
+        true,
+        502,
+        Some(("gateway-error-reason", "backend-egress-policy-denied")),
+    );
+    assert_eq!(
+        rotated.get("x-gateway-error").map(String::as_str),
+        Some(OBS_CONNECTION_FAILURE)
+    );
+    assert_eq!(
+        rotated.get("gateway-error-reason").map(String::as_str),
+        Some("backend-egress-policy-denied")
+    );
+
+    // Explicit x-gateway-error (e.g. backend_timeout) and 4xx errors stay intact.
+    let explicit_timeout = h3_plain_gateway_error_headers_for_test(
+        false,
+        504,
+        Some(("x-gateway-error", "backend_timeout")),
+    );
+    assert_eq!(
+        explicit_timeout.get("x-gateway-error").map(String::as_str),
+        Some(OBS_BACKEND_TIMEOUT)
+    );
+    assert_eq!(
+        explicit_timeout
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("x-gateway-error"))
+            .count(),
+        1
+    );
+
+    let method_not_allowed =
+        h3_plain_gateway_error_headers_for_test(false, 405, Some(("allow", "GET")));
+    assert!(
+        !method_not_allowed
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("x-gateway-error"))
+    );
+}

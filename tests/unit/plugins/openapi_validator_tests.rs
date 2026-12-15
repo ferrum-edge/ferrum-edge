@@ -10588,3 +10588,114 @@ async fn bypass_consumers_match_mapped_consumers_only() {
         Some("bypass_consumer")
     );
 }
+
+/// Issue #7655: in `log_only` with `fail_on_unknown_operation`, a request that
+/// matches no operation is reported once, on the request side. The response
+/// hook records `no_match` instead of re-reporting it as a response mismatch.
+#[tokio::test]
+async fn log_only_unknown_operation_is_reported_once_on_the_request_side() {
+    let plugin = OpenapiValidator::new(&json!({
+        "enforcement_mode": "log_only",
+        "fail_on_unknown_operation": true,
+        "operations": [{
+            "method": "POST",
+            "path_template": "/ov/a",
+            "path_regex": "^/ov/a$",
+            "request_body": {"content": {"application/json": {"type": "object", "required": ["id"]}}},
+            "responses": {"200": {"application/json": {"type": "object"}}}
+        }]
+    }))
+    .unwrap();
+    let mut ctx = RequestContext::new("127.0.0.1".into(), "GET".into(), "/ov/zz".into());
+    let mut headers = HashMap::new();
+
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_continue(
+        plugin
+            .on_final_response_body(&mut ctx, 404, &json_headers(), br#"{"error":"missing"}"#)
+            .await,
+    );
+
+    let get = |key: &str| ctx.metadata.get(key).map(String::as_str);
+    assert_eq!(
+        get("openapi_validator.action"),
+        Some("logged_request_mismatch")
+    );
+    assert_eq!(
+        get("openapi_validator.request_error"),
+        Some("No OpenAPI operation matched this request")
+    );
+    assert_eq!(
+        get("openapi_validator.response_error"),
+        None,
+        "an unmatched request must not be reported as a response mismatch"
+    );
+    assert_eq!(get("openapi_validator.skip_reason"), Some("no_match"));
+}
+
+/// The response side still reports an unknown operation the request side did
+/// not report (here no request hook ran for this instance).
+#[tokio::test]
+async fn unknown_operation_not_reported_on_request_is_reported_on_response() {
+    let plugin = OpenapiValidator::new(&json!({
+        "enforcement_mode": "log_only",
+        "fail_on_unknown_operation": true,
+        "operations": [{
+            "method": "POST",
+            "path_template": "/ov/a",
+            "path_regex": "^/ov/a$",
+            "responses": {"200": {"application/json": {"type": "object"}}}
+        }]
+    }))
+    .unwrap();
+    let mut ctx = RequestContext::new("127.0.0.1".into(), "GET".into(), "/ov/zz".into());
+    assert_continue(
+        plugin
+            .on_final_response_body(&mut ctx, 200, &json_headers(), br#"{}"#)
+            .await,
+    );
+    assert_eq!(
+        ctx.metadata
+            .get("openapi_validator.action")
+            .map(String::as_str),
+        Some("logged_response_mismatch")
+    );
+}
+
+/// The request-side report is tracked per instance: a sibling `log_only`
+/// instance having reported the unknown operation must not let a `block`
+/// instance whose request side never ran (for example after a short-circuit)
+/// accept the response.
+#[tokio::test]
+async fn sibling_request_report_does_not_suppress_another_instances_response_decision() {
+    let config = |mode: &str| {
+        json!({
+            "enforcement_mode": mode,
+            "fail_on_unknown_operation": true,
+            "operations": [{
+                "method": "POST",
+                "path_template": "/ov/a",
+                "path_regex": "^/ov/a$",
+                "responses": {"200": {"application/json": {"type": "object"}}}
+            }]
+        })
+    };
+    let logger = OpenapiValidator::new(&config("log_only")).unwrap();
+    let blocker = OpenapiValidator::new(&config("block")).unwrap();
+    let mut ctx = RequestContext::new("127.0.0.1".into(), "GET".into(), "/ov/zz".into());
+    let mut headers = HashMap::new();
+
+    assert_continue(logger.before_proxy(&mut ctx, &mut headers).await);
+    assert_eq!(
+        ctx.metadata
+            .get("openapi_validator.request_error")
+            .map(String::as_str),
+        Some("No OpenAPI operation matched this request")
+    );
+    assert_reject(
+        blocker
+            .on_final_response_body(&mut ctx, 200, &json_headers(), br#"{}"#)
+            .await,
+        Some(502),
+    );
+}

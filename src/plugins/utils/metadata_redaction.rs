@@ -499,6 +499,12 @@ pub const BUILTIN_SAFE_METADATA_KEYS: &[&str] = &[
     "request_id",
     "request_path",
     "request_protocol",
+    // `request_size_limiting` refusal: fixed reason literal, the instance's
+    // plugin-config id, and byte counts.
+    "request_size_limiting.instance",
+    "request_size_limiting.limit_bytes",
+    "request_size_limiting.observed_bytes",
+    "request_size_limiting.reason",
     // Fixed, value-free reason literals (`template_unresolved`,
     // `non_json_content_type`, …); never request content.
     "request_transformer.body_skipped",
@@ -671,24 +677,44 @@ fn operator_safe_metadata_keys() -> &'static [String] {
                 "FERRUM_LOG_SAFE_METADATA_KEYS entry is credential-shaped and is ignored; its values stay redacted"
             );
         }
+        for payload in &parsed.payload {
+            tracing::warn!(
+                entry = %payload,
+                "FERRUM_LOG_SAFE_METADATA_KEYS entry names a payload field and is ignored; request and response bodies are never logged"
+            );
+        }
         parsed.accepted
     })
 }
 
+/// Parse the operator metadata allowlist and redaction extras now, so the
+/// warnings for ignored `FERRUM_LOG_SAFE_METADATA_KEYS` entries appear at
+/// startup (and in `validate`) instead of on the first request that logs a
+/// custom metadata key (issue #7693). Call once, after logging is initialized
+/// and the environment is final; later reads reuse the cached lists.
+pub fn init_operator_metadata_lists() {
+    let _ = operator_safe_metadata_keys();
+    let _ = extra_redacted_keys();
+}
+
 /// `FERRUM_LOG_SAFE_METADATA_KEYS` split into usable entries and entries the
-/// deny layer refuses (credential-shaped names cannot be allowlisted).
+/// deny layer refuses.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ParsedSafeMetadataKeys {
     /// Lowercased exact names, or prefixes ending in `*`.
     pub accepted: Vec<String>,
-    /// Entries ignored because the deny layer matches them.
+    /// Entries ignored because they are credential-shaped (the deny layer
+    /// matches them).
     pub rejected: Vec<String>,
+    /// Entries ignored because they name a payload field (`request_body`,
+    /// `response_body`), which is never emitted.
+    pub payload: Vec<String>,
 }
 
 /// Parse an already-resolved `FERRUM_LOG_SAFE_METADATA_KEYS` value
 /// (comma-separated). An entry ending in `*` allows that prefix; any other
-/// entry is an exact, case-insensitive name. Entries the deny layer matches
-/// are returned in `rejected`.
+/// entry is an exact, case-insensitive name. Credential-shaped entries the
+/// deny layer matches are returned in `rejected`, payload names in `payload`.
 pub fn parse_safe_metadata_keys(resolved: Option<String>) -> ParsedSafeMetadataKeys {
     let mut parsed = ParsedSafeMetadataKeys::default();
     let Some(raw) = resolved else {
@@ -700,7 +726,9 @@ pub fn parse_safe_metadata_keys(resolved: Option<String>) -> ParsedSafeMetadataK
         if name.is_empty() {
             continue;
         }
-        if is_sensitive_metadata_key(name) || is_payload_metadata_key(name) {
+        if is_payload_metadata_key(name) {
+            parsed.payload.push(entry);
+        } else if is_sensitive_metadata_key(name) {
             parsed.rejected.push(entry);
         } else {
             parsed.accepted.push(entry);
@@ -708,6 +736,20 @@ pub fn parse_safe_metadata_keys(resolved: Option<String>) -> ParsedSafeMetadataK
     }
     parsed
 }
+
+/// Value-free names `request_mirror` writes into its own shadow transaction
+/// summaries (`mirror: true`) after clearing the copies inherited from the
+/// primary request. They are reviewed for logging ONLY on mirror summaries:
+/// on any other record the same name can carry an operator-chosen value (for
+/// example a `workload_metrics` custom tag, which predates this review), so
+/// there it still needs `FERRUM_LOG_SAFE_METADATA_KEYS`, and
+/// [`is_gateway_published_metadata_name`] keeps accepting these names for
+/// operator config (issue #7654). Sorted for binary search.
+pub const MIRROR_SUMMARY_SAFE_METADATA_KEYS: &[&str] = &[
+    "mirror_plugin_id",
+    "mirror_response_advertised_size_bytes",
+    "response_size_bytes",
+];
 
 /// Whether `key` is a reviewed built-in metadata name: an exact built-in key
 /// or a member of a fixed-grammar per-instance family. Payload keys never are.
@@ -789,6 +831,39 @@ pub fn metadata_value_is_redacted(key: &str) -> bool {
         || is_sensitive_metadata_key(key)
         || !(is_builtin_safe_metadata_name(key)
             || matches_safe_metadata_entries(key, operator_safe_metadata_keys()))
+}
+
+/// [`metadata_value_is_redacted_with`] for a transaction summary: on a
+/// `request_mirror` shadow summary (`mirror_summary`) the
+/// [`MIRROR_SUMMARY_SAFE_METADATA_KEYS`] are reviewed built-in names too. The
+/// deny layer still applies.
+pub fn metadata_value_is_redacted_for_summary_with(
+    key: &str,
+    mirror_summary: bool,
+    safe_entries: &[String],
+    redact_extras: &[String],
+) -> bool {
+    if mirror_summary
+        && MIRROR_SUMMARY_SAFE_METADATA_KEYS
+            .binary_search(&key)
+            .is_ok()
+    {
+        return is_sensitive_metadata_key_with_extras(key, redact_extras);
+    }
+    metadata_value_is_redacted_with(key, safe_entries, redact_extras)
+}
+
+/// [`metadata_value_is_redacted`] for a transaction summary; see
+/// [`metadata_value_is_redacted_for_summary_with`].
+pub fn metadata_value_is_redacted_for_summary(key: &str, mirror_summary: bool) -> bool {
+    if mirror_summary
+        && MIRROR_SUMMARY_SAFE_METADATA_KEYS
+            .binary_search(&key)
+            .is_ok()
+    {
+        return is_sensitive_metadata_key(key);
+    }
+    metadata_value_is_redacted(key)
 }
 
 /// Operator-supplied extras parsed once from `FERRUM_LOG_REDACT_METADATA_KEYS`.
@@ -1785,7 +1860,28 @@ impl<MS: std::hash::BuildHasher> Serialize for RedactedMetadata<'_, MS> {
     where
         S: Serializer,
     {
-        let metadata = self.0;
+        RedactedSummaryMetadata {
+            metadata: self.0,
+            mirror: false,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// [`RedactedMetadata`] for a transaction summary's own metadata map, which on
+/// a `request_mirror` shadow summary (`mirror`) also admits the
+/// [`MIRROR_SUMMARY_SAFE_METADATA_KEYS`].
+pub struct RedactedSummaryMetadata<'a, MS = std::collections::hash_map::RandomState> {
+    pub metadata: &'a HashMap<String, String, MS>,
+    pub mirror: bool,
+}
+
+impl<MS: std::hash::BuildHasher> Serialize for RedactedSummaryMetadata<'_, MS> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let metadata = self.metadata;
         let emit_count = metadata
             .keys()
             .filter(|key| !is_internal_only_metadata_key(key))
@@ -1795,7 +1891,7 @@ impl<MS: std::hash::BuildHasher> Serialize for RedactedMetadata<'_, MS> {
             if is_internal_only_metadata_key(key) {
                 continue;
             }
-            if metadata_value_is_redacted(key) {
+            if metadata_value_is_redacted_for_summary(key, self.mirror) {
                 map.serialize_entry(key, REDACTED_PLACEHOLDER)?;
             } else {
                 map.serialize_entry(key, value)?;
@@ -2542,7 +2638,8 @@ mod tests {
         let parsed = parse_safe_metadata_keys(Some(
             "request_body, response_body, request*, response*, *".into(),
         ));
-        assert_eq!(parsed.rejected, vec!["request_body", "response_body"]);
+        assert_eq!(parsed.payload, vec!["request_body", "response_body"]);
+        assert!(parsed.rejected.is_empty());
         for key in ["request_body", "response_body", "REQUEST_BODY"] {
             assert!(
                 metadata_value_is_redacted_with(key, &parsed.accepted, &none),

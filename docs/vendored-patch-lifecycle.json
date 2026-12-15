@@ -627,6 +627,39 @@
       ]
     },
     {
+      "id": "tungstenite-006-client-subprotocol-verification",
+      "label": "tungstenite client subprotocol verification per RFC 6455",
+      "crate": "tungstenite",
+      "vendored_version": "0.29.0",
+      "vendor_path": "vendor/tungstenite-0.29.0-ferrum-patched",
+      "docs_path": "docs/upstream-tungstenite-patches/",
+      "owner": "@jeremyjpj0916",
+      "owner_github": "jeremyjpj0916",
+      "reason": "Upstream fails a 101 that selects none of the offered subprotocols and reads the offer from the first field line only, so a client-chosen Sec-WebSocket-Protocol turned a valid backend 101 into a gateway 502 charged to the circuit breaker.",
+      "upstream": {
+        "filing": "deliberate_fork_unfiled",
+        "github_repo": "snapview/tungstenite-rs",
+        "pr_number": null,
+        "issue_number": null,
+        "fork_ref": null
+      },
+      "reaffirmation": null,
+      "retirement": {
+        "trigger": "Upstream accepts a 101 without a selected subprotocol and reads the offer from every Sec-WebSocket-Protocol field line.",
+        "co_retirement_group": null,
+        "compatible_release_test": {
+          "status": "not_started",
+          "notes": null
+        }
+      },
+      "regression_tests": [
+        "vendor/tungstenite-0.29.0-ferrum-patched (subprotocol)",
+        "tests/unit/gateway_core/websocket_backend_tests.rs::connect_websocket_backend_accepts_offer_the_backend_does_not_select",
+        "tests/unit/gateway_core/websocket_backend_tests.rs::connect_websocket_backend_reads_the_offer_from_every_field_line",
+        "tests/functional/functional_websocket_test.rs::test_websocket_unselected_subprotocol_offer_is_not_a_backend_failure"
+      ]
+    },
+    {
       "id": "tokio-tungstenite-001-lossless-takeover",
       "label": "tokio-tungstenite lossless raw takeover",
       "crate": "tokio-tungstenite",
@@ -1086,6 +1119,48 @@
       },
       "regression_tests": [
         "vendor/hyper-1.10.0-ferrum-patched (proto::h2::server::ferrum_connect_content_length_tests)"
+      ]
+    },
+    {
+      "id": "hyper-011-h1-flush-buffered-write-before-yield",
+      "label": "hyper HTTP/1 dispatcher flushes bytes buffered by the write re-check before yielding",
+      "crate": "hyper",
+      "vendored_version": "1.10.0",
+      "vendor_path": "vendor/hyper-1.10.0-ferrum-patched",
+      "docs_path": "docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/",
+      "owner": "Ferrum Edge maintainers",
+      "owner_github": null,
+      "reason": "In hyper 1.10.0 proto::h1::dispatch::Dispatcher::poll_loop, the wants_write_again write re-check called poll_write a second time and returned Poll::Ready(Ok(())) without calling poll_flush whenever poll_write returned Poll::Pending. When a streaming body (such as Ferrum's UploadPumpSource backed by tokio::sync::mpsc::Receiver) delivered its final frame between the two poll_write calls, poll_write buffered the final bytes, dropped body_rx (clearing rx_waker via Receiver::drop before the producer executed rx_waker.wake()), and returned Poll::Pending, stranding the final bytes in write_buf until backend_read_timeout_ms returned 504 (#7614). Backports upstream hyperium/hyper#4143 (shipped in hyper 1.11.1).",
+      "upstream": {
+        "filing": "filed",
+        "github_repo": "hyperium/hyper",
+        "pr_number": 4143,
+        "issue_number": null,
+        "fork_ref": null
+      },
+      "reaffirmation": null,
+      "retirement": {
+        "trigger": "Retire when the vendored hyper 1.10.0 patch stack (patches 001-010) is rebased onto hyper >= 1.11.1 (which ships hyperium/hyper#4143), or when the vendored hyper crate is retired.",
+        "co_retirement_group": null,
+        "compatible_release_test": {
+          "status": "blocked",
+          "notes": "Reviewed 2026-12-13: upstream hyperium/hyper#4143 merged and shipped in hyper 1.11.1 (latest stable 1.13.1), but adopting hyper >= 1.11.1 requires rebasing the existing vendored hyper 1.10.0 patch stack (patches 001-010) and re-verifying the pinned crates.io archive manifest."
+        },
+        "merged_release_hold": {
+          "reviewed_on": "2026-12-13",
+          "expires_on": "2027-01-12",
+          "owner": "Ferrum Edge maintainers",
+          "latest_release": "1.13.1",
+          "merge_commit": "f660f5bf6eed3fe793f899507ff5bb9e266d4b0d",
+          "reason": "Upstream PR #4143 merged and shipped in hyper 1.11.1 (latest stable 1.13.1), but adopting hyper >= 1.11.1 requires rebasing the existing vendored hyper 1.10.0 patch stack (patches 001-010) and re-verifying the pinned crates.io archive manifest.",
+          "evidence": [
+            "https://github.com/hyperium/hyper/pull/4143",
+            "https://github.com/hyperium/hyper/releases/tag/v1.11.1"
+          ]
+        }
+      },
+      "regression_tests": [
+        "tests/unit/gateway_core/h1_write_recheck_flush_tests.rs"
       ]
     },
     {

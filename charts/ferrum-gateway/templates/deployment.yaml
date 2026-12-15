@@ -89,17 +89,20 @@ spec:
           securityContext:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- /* Declare only the ports a listener actually binds (issue #7787):
+               the same listener predicates gate the Services (widened only when
+               a ferrum.conf may supply TLS, see confFileConfigured). */}}
           ports:
-            {{- if and (hasKey $ports "proxyHttp") (ne ($ports.proxyHttp | toString) "0") }}
+            {{- if eq (include "ferrum-gateway.proxyHttpListenerActive" .) "true" }}
             - name: proxy-http
               containerPort: {{ $ports.proxyHttp }}
               protocol: TCP
             {{- end }}
-            {{- if and (hasKey $ports "proxyHttps") (ne ($ports.proxyHttps | toString) "0") }}
+            {{- if eq (include "ferrum-gateway.proxyHttpsContainerPort" .) "true" }}
             - name: proxy-https
               containerPort: {{ $ports.proxyHttps }}
               protocol: TCP
-            {{- if eq (include "ferrum-gateway.http3Enabled" .) "true" }}
+            {{- if eq (include "ferrum-gateway.proxyHttp3ContainerPort" .) "true" }}
             {{/* HTTP/3 (QUIC) listens on the same HTTPS port over UDP; declare the
                  UDP container port the proxy Service targets by name. */}}
             - name: proxy-h3-udp
@@ -112,7 +115,7 @@ spec:
               containerPort: {{ $ports.adminHttp }}
               protocol: TCP
             {{- end }}
-            {{- if and (hasKey $ports "adminHttps") (ne ($ports.adminHttps | toString) "0") }}
+            {{- if eq (include "ferrum-gateway.adminHttpsContainerPort" .) "true" }}
             - name: admin-https
               containerPort: {{ $ports.adminHttps }}
               protocol: TCP
@@ -122,14 +125,17 @@ spec:
               containerPort: {{ include "ferrum-gateway.cpGrpcPort" . }}
               protocol: TCP
             {{- end }}
+            {{- if ne .Values.mode "cp" }}
             {{- range .Values.streamPorts }}
             - name: {{ .name }}
               containerPort: {{ .containerPort }}
               protocol: {{ .protocol | default "TCP" }}
             {{- end }}
+            {{- end }}
           env:
             {{- include "ferrum-gateway.modeEnv" . | nindent 12 }}
             {{- include "ferrum-gateway.portEnv" . | nindent 12 }}
+            {{- include "ferrum-gateway.http3AdvertisedPortEnv" . | nindent 12 }}
             {{- include "ferrum-gateway.shutdownEnv" . | nindent 12 }}
             {{- include "ferrum-gateway.tlsEnv" . | nindent 12 }}
             {{- include "ferrum-gateway.metricsEnv" . | nindent 12 }}

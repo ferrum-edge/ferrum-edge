@@ -11,6 +11,9 @@ use ferrum_edge::util::unix_socket::{
     validate_unix_socket_path,
 };
 
+#[cfg(unix)]
+use super::unix_fixture::{fixture_dir, fixture_dir_all, fixture_socket, fixture_tempdir};
+
 #[test]
 fn admits_ordinary_absolute_socket_paths() {
     for path in [
@@ -273,10 +276,10 @@ fn containment_roots_are_normalized_conservatively() {
 #[cfg(unix)]
 #[test]
 fn a_root_that_resolves_through_a_symlink_fails_startup() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = fixture_tempdir();
     let base = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
     let real = base.join("real");
-    std::fs::create_dir(&real).expect("real root");
+    fixture_dir(&real).expect("real root");
     let link = base.join("link");
     std::os::unix::fs::symlink(&real, &link).expect("symlinked root");
     let real = real.to_str().expect("utf-8 path").to_string();
@@ -337,7 +340,10 @@ mod connect_time {
     }
 
     fn bind_socket(path: &std::path::Path) -> std::os::unix::net::UnixListener {
-        std::os::unix::net::UnixListener::bind(path).expect("bind unix socket")
+        fixture_socket(
+            path,
+            std::os::unix::net::UnixListener::bind(path).expect("bind unix socket"),
+        )
     }
 
     /// SAFETY: `geteuid` takes no arguments, reads process state, never fails.
@@ -352,7 +358,7 @@ mod connect_time {
     fn admission_returns_the_checked_identity_of_the_socket() {
         use std::os::unix::fs::MetadataExt;
 
-        let temp = tempfile::TempDir::new().expect("temp dir");
+        let temp = fixture_tempdir();
         let root = root_dir(&temp);
         let socket = root.join("app.sock");
         let _listener = bind_socket(&socket);
@@ -400,12 +406,12 @@ mod connect_time {
     /// `/allowed/app.sock -> /var/run/docker.sock` attack.
     #[test]
     fn refuses_a_symlink_that_escapes_the_allowed_root() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
+        let temp = fixture_tempdir();
         let base = root_dir(&temp);
         let allowed = base.join("allowed");
         let elsewhere = base.join("elsewhere");
-        std::fs::create_dir_all(&allowed).expect("create allowed dir");
-        std::fs::create_dir_all(&elsewhere).expect("create elsewhere dir");
+        fixture_dir_all(&allowed).expect("create allowed dir");
+        fixture_dir_all(&elsewhere).expect("create elsewhere dir");
         let privileged = elsewhere.join("privileged.sock");
         let _listener = bind_socket(&privileged);
         let planted = allowed.join("app.sock");
@@ -434,7 +440,7 @@ mod connect_time {
     /// symlink-phobia, is the rule.
     #[test]
     fn admits_a_symlink_that_stays_inside_the_allowed_root() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
+        let temp = fixture_tempdir();
         let root = root_dir(&temp);
         let real = root.join("real.sock");
         let _listener = bind_socket(&real);
@@ -455,7 +461,7 @@ mod connect_time {
 
     #[test]
     fn refuses_a_path_that_is_not_a_socket() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
+        let temp = fixture_tempdir();
         let root = root_dir(&temp);
         let regular = root.join("regular.sock");
         std::fs::write(&regular, b"not a socket").expect("write regular file");
@@ -469,7 +475,7 @@ mod connect_time {
         );
 
         let directory = root.join("dir.sock");
-        std::fs::create_dir(&directory).expect("create dir");
+        fixture_dir(&directory).expect("create dir");
         assert_eq!(
             admit_socket_for_connect(
                 directory.to_str().expect("utf-8"),
@@ -482,7 +488,7 @@ mod connect_time {
 
     #[test]
     fn refuses_a_socket_that_does_not_exist() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
+        let temp = fixture_tempdir();
         let root = root_dir(&temp);
         assert_eq!(
             admit_socket_for_connect(
@@ -500,7 +506,7 @@ mod connect_time {
     /// The test asserts it by allow-listing a uid the socket cannot have.
     #[test]
     fn refuses_a_socket_whose_owner_is_not_admitted() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
+        let temp = fixture_tempdir();
         let root = root_dir(&temp);
         let socket = root.join("app.sock");
         let _listener = bind_socket(&socket);
@@ -535,7 +541,7 @@ mod connect_time {
     /// directory write access, replace — the application endpoint.
     #[test]
     fn refuses_a_world_writable_socket() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
+        let temp = fixture_tempdir();
         let root = root_dir(&temp);
         let socket = root.join("app.sock");
         let _listener = bind_socket(&socket);
@@ -560,10 +566,10 @@ mod connect_time {
     /// [`sticky_never_rescues_an_untrusted_directory_owner_or_entry`].
     #[test]
     fn refuses_a_socket_in_a_world_writable_non_sticky_directory() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
+        let temp = fixture_tempdir();
         let base = root_dir(&temp);
         let dir = base.join("open");
-        std::fs::create_dir(&dir).expect("create dir");
+        fixture_dir(&dir).expect("create dir");
         let socket = dir.join("app.sock");
         let _listener = bind_socket(&socket);
         let allowed = roots(&[base.to_str().expect("utf-8")]);
@@ -588,10 +594,10 @@ mod connect_time {
     /// group member can rename the socket away and bind their own.
     #[test]
     fn refuses_a_socket_in_a_group_writable_non_sticky_directory() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
+        let temp = fixture_tempdir();
         let base = root_dir(&temp);
         let dir = base.join("shared");
-        std::fs::create_dir(&dir).expect("create dir");
+        fixture_dir(&dir).expect("create dir");
         let socket = dir.join("app.sock");
         let _listener = bind_socket(&socket);
         let allowed = roots(&[base.to_str().expect("utf-8")]);
@@ -613,7 +619,7 @@ mod connect_time {
     /// write the socket file can also connect to it as a peer.
     #[test]
     fn refuses_a_group_writable_socket() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
+        let temp = fixture_tempdir();
         let root = root_dir(&temp);
         let socket = root.join("app.sock");
         let _listener = bind_socket(&socket);
@@ -636,11 +642,11 @@ mod connect_time {
     /// Every directory up to the containment root must therefore be checked.
     #[test]
     fn refuses_a_writable_ancestor_above_a_pristine_parent() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
+        let temp = fixture_tempdir();
         let base = root_dir(&temp);
         let ancestor = base.join("ancestor");
         let parent = ancestor.join("parent");
-        std::fs::create_dir_all(&parent).expect("create chain");
+        fixture_dir_all(&parent).expect("create chain");
         let socket = parent.join("app.sock");
         let _listener = bind_socket(&socket);
         let allowed = roots(&[base.to_str().expect("utf-8")]);
@@ -667,7 +673,7 @@ mod connect_time {
     /// operator's declared trust boundary and must itself be non-writable.
     #[test]
     fn the_containment_root_itself_is_part_of_the_checked_chain() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
+        let temp = fixture_tempdir();
         let base = root_dir(&temp);
         let socket = base.join("app.sock");
         let _listener = bind_socket(&socket);
@@ -687,7 +693,7 @@ mod connect_time {
     /// default-off posture holds at the TOCTOU boundary too.
     #[test]
     fn the_connect_time_gate_still_refuses_an_unconfigured_allowlist() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
+        let temp = fixture_tempdir();
         let root = root_dir(&temp);
         let socket = root.join("app.sock");
         let _listener = bind_socket(&socket);

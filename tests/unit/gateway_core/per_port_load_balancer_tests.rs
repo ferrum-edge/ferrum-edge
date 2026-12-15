@@ -381,6 +381,7 @@ fn port_subset_fully_unhealthy_intersection_returns_none() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     let selection = LoadBalancerCache::select_target_for_port_subset_from(
@@ -572,6 +573,7 @@ fn port_retry_selection_does_not_escape_selected_port() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     let selection = LoadBalancerCache::select_next_target_for_port_from(
@@ -975,6 +977,7 @@ fn port_passive_ejection_cap_uses_only_targets_on_selected_port() {
             host: targets[0].host.clone(),
             port: targets[0].port,
             consecutive_generation: None,
+            consecutive_bucket: None,
         },
     );
     proxy_state.unhealthy.insert(
@@ -988,6 +991,7 @@ fn port_passive_ejection_cap_uses_only_targets_on_selected_port() {
             host: targets[1].host.clone(),
             port: targets[1].port,
             consecutive_generation: None,
+            consecutive_bucket: None,
         },
     );
 
@@ -996,6 +1000,7 @@ fn port_passive_ejection_cap_uses_only_targets_on_selected_port() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: Some(proxy_state),
         max_ejection_percent: Some(50),
+        min_health_percent: None,
     };
 
     let selection = LoadBalancerCache::select_target_for_port_from(
@@ -1079,6 +1084,7 @@ fn port_passive_ejection_cap_uses_only_targets_on_selected_port_vec_path() {
             host: targets[0].host.clone(),
             port: targets[0].port,
             consecutive_generation: None,
+            consecutive_bucket: None,
         },
     );
     proxy_state.unhealthy.insert(
@@ -1092,6 +1098,7 @@ fn port_passive_ejection_cap_uses_only_targets_on_selected_port_vec_path() {
             host: targets[1].host.clone(),
             port: targets[1].port,
             consecutive_generation: None,
+            consecutive_bucket: None,
         },
     );
 
@@ -1100,6 +1107,7 @@ fn port_passive_ejection_cap_uses_only_targets_on_selected_port_vec_path() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: Some(proxy_state),
         max_ejection_percent: Some(50),
+        min_health_percent: None,
     };
 
     let selection = LoadBalancerCache::select_target_for_port_from(
@@ -1450,6 +1458,7 @@ fn passive_ctx_ejecting<'a>(
                 host: t.host.clone(),
                 port: t.port,
                 consecutive_generation: None,
+                consecutive_bucket: None,
             },
         );
     }
@@ -1457,6 +1466,7 @@ fn passive_ctx_ejecting<'a>(
         active_unhealthy,
         proxy_passive: Some(proxy_state),
         max_ejection_percent: cap,
+        min_health_percent: None,
     }
 }
 
@@ -2086,6 +2096,7 @@ fn per_port_lane_filters_ejected_targets_when_health_context_provided() {
         active_unhealthy: &active_unhealthy,
         proxy_passive: None,
         max_ejection_percent: Some(50),
+        min_health_percent: None,
     };
 
     let dispatch_port =

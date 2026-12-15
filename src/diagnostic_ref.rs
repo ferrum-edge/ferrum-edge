@@ -215,6 +215,17 @@ pub const INVALID_BACKEND_PATH_PHASE: &str = "invalid_backend_path";
 /// carried no upgrade handle to complete (issue #7156).
 pub const WEBSOCKET_UPGRADE_UNAVAILABLE_PHASE: &str = "websocket_upgrade_unavailable";
 
+/// Rejection phase of a gateway-authored request-body refusal before any
+/// backend dispatch occurred (oversized declared `Content-Length`, pre-wire
+/// upload timeout, etc.).
+pub(crate) const REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE: &str =
+    "request_body_refused_before_dispatch";
+
+/// Rejection phase of a gateway-authored streaming upload refusal after a
+/// backend dispatch attempt had already begun (mid-body streaming overflow).
+pub(crate) const REQUEST_BODY_REFUSED_DURING_DISPATCH_PHASE: &str =
+    "request_body_refused_during_dispatch";
+
 /// Rejection phase of the native-H3 `502` for a backend target that requires
 /// mesh transport dispatch the native-H3 path cannot provide (issue #7157).
 pub const MESH_TRANSPORT_DISPATCH_REQUIRED_PHASE: &str = "mesh_transport_dispatch_required";
@@ -275,7 +286,8 @@ const GATEWAY_REJECTION_PHASES: &[&str] = &[
     "request_body_refused_before_authenticate",
     "request_body_refused_before_authorize",
     "request_body_refused_before_before_proxy",
-    "request_body_refused_before_dispatch",
+    REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE,
+    REQUEST_BODY_REFUSED_DURING_DISPATCH_PHASE,
     "client_disconnect_upload_before_authenticate",
     "client_disconnect_upload_before_authorize",
     "client_disconnect_upload_before_before_proxy",
@@ -1074,8 +1086,18 @@ pub(crate) fn record_request_detail(
     slot.record_detail(detail);
 }
 
-fn rfc3339_millis(at: UtcTimestamp) -> String {
-    at.to_rfc3339_opts(SecondsFormat::Millis, true)
+/// Serialize a record instant (`created_at` / `expires_at`) as RFC 3339 UTC
+/// without losing precision (issue #7619).
+///
+/// `AutoSi` writes 3, 6 or 9 fractional digits, whichever is exact, and none
+/// on a whole second. A consumer such as Alloy binds a record to a client's
+/// own microsecond capture window; truncating to milliseconds moved
+/// `created_at` up to 999 µs earlier than the real instant, before the client
+/// had even sent the request, and the record was rejected. The
+/// `ferrum.diagnostic_ref.v1` schema types both fields as `date-time`, so any
+/// RFC 3339 fraction is in contract.
+pub fn diagnostic_timestamp(at: UtcTimestamp) -> String {
+    at.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 
 fn push_hex(out: &mut String, bytes: &[u8]) {
@@ -1538,8 +1560,8 @@ impl DiagnosticRefStore {
             reference: reference.to_string(),
             replica_id: self.replica.map(DiagnosticReplicaId::to_hex),
             namespace: self.namespace.to_string(),
-            created_at: rfc3339_millis(entry.created_at),
-            expires_at: rfc3339_millis(entry.expires_at_wall),
+            created_at: diagnostic_timestamp(entry.created_at),
+            expires_at: diagnostic_timestamp(entry.expires_at_wall),
             protocol: entry.protocol,
             status: entry.status,
             gateway_error: entry.gateway_error,

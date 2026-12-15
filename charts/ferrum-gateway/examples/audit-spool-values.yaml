@@ -11,7 +11,13 @@ updateStrategy:
 env:
   FERRUM_ADMIN_AUDIT_ENABLED: "true"
   FERRUM_ADMIN_AUDIT_UNAVAILABLE_POLICY: fail_closed
-  FERRUM_ADMIN_AUDIT_SPOOL_DIR: /var/lib/ferrum/audit-spool
+  # A child of the mount, not the mount root: the gateway hardens its spool
+  # root to 0700, which only the directory owner may do. Many provisioners
+  # (kind/local-path, hostPath) leave the volume root owned by root even when
+  # UID/GID 65532 can write to it; the gateway creates and owns this child.
+  # Releases already spooling at the mount root: see the chart README before
+  # changing this path, or pending records are stranded.
+  FERRUM_ADMIN_AUDIT_SPOOL_DIR: /var/lib/ferrum/audit-spool/state
 extraVolumes:
   - name: admin-audit-spool
     persistentVolumeClaim:

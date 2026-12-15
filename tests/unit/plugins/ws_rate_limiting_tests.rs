@@ -1738,3 +1738,47 @@ async fn fail_closed_close_is_counted_as_enforcement_unavailable() {
         "each fail-closed close must count as enforcement unavailable"
     );
 }
+
+fn local_fallback_decisions_total() -> u64 {
+    ferrum_edge::plugins::prometheus_metrics::global_registry()
+        .render_uncached()
+        .lines()
+        .filter(|line| line.starts_with("ferrum_rate_limit_local_fallback_decisions_total"))
+        .filter_map(|line| line.rsplit_once(' ')?.1.parse::<u64>().ok())
+        .sum()
+}
+
+/// Issue #7663: frame decisions served on the per-process fallback budget are
+/// counted in `ferrum_rate_limit_local_fallback_decisions_total` on both the
+/// per-message and the batched fragment path. The counter is process-global
+/// and only increases, so concurrent tests can only add to the delta.
+#[tokio::test]
+async fn local_fallback_frame_decisions_are_counted() {
+    let plugin = WsRateLimiting::new(
+        &unavailable_redis_ws_config(json!({ "redis_failure_policy": "local_fallback" })),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    let msg = Message::Text("hello".into());
+    let direction = WebSocketFrameDirection::ClientToBackend;
+    let before = local_fallback_decisions_total();
+    for _ in 0..3 {
+        assert!(
+            plugin
+                .on_ws_frame("proxy", 1, direction, &msg)
+                .await
+                .is_none()
+        );
+    }
+    assert!(
+        plugin
+            .on_ws_reassembly_frames("proxy", 2, direction, 3)
+            .await
+            .is_none()
+    );
+    let after = local_fallback_decisions_total();
+    assert!(
+        after >= before + 4,
+        "four fallback frame decisions must be counted: before={before} after={after}"
+    );
+}

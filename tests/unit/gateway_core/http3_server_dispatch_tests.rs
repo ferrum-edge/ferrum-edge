@@ -304,8 +304,8 @@ fn h3_plain_mesh_upload_collection_releases_half_open_probe_before_terminal_writ
         .find("cb_probe.release_neutral()")
         .expect("TimedOut/Read must release HALF_OPEN probe");
     let timeout_write = timeout
-        .find("write_plain_gateway_error(")
-        .expect("TimedOut/Read must write plain gateway error");
+        .find("boxed_write_plain_gateway_error_terminal(")
+        .expect("TimedOut/Read must write plain gateway error terminal");
     assert!(
         timeout_release < timeout_write,
         "TimedOut/Read must release probe before terminal write"

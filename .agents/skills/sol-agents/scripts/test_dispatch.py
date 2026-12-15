@@ -14,7 +14,7 @@ LAUNCHERS = (
     (LAUNCHER, "gpt-6.2-sol", EFFORTS),
     (
         Path(__file__).parents[2] / "astra-agents" / "scripts" / "dispatch-agent.sh",
-        "gpt-6.2-astra",
+        "gpt-6.3-astra",
         EFFORTS,
     ),
 )

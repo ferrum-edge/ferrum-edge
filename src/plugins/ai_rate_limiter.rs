@@ -1231,16 +1231,23 @@ impl AiRateLimiter {
         } else {
             self.check_budget_op(limit)
         };
-        let Some(outcome) = self
+        let decision = self
             .limiter
-            .check_with_redis_key_and_local_capacity(
+            .check_with_redis_key_and_local_capacity_attributed(
                 key.clone(),
                 || key.clone(),
                 &op,
                 MAX_STATE_ENTRIES,
             )
-            .await
-        else {
+            .await;
+        // Count admission decisions served on the per-process fallback budget,
+        // as every rate-limit plugin does (issue #7663). Post-response usage
+        // adjustments are accounting, not admission, and are not counted.
+        if decision.served_on_local_fallback() {
+            super::prometheus_metrics::global_registry()
+                .record_rate_limit_local_fallback_decision();
+        }
+        let Some(outcome) = decision.outcome else {
             return Err(self.reject_capacity());
         };
 

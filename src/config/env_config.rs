@@ -1067,7 +1067,17 @@ impl OperatingMode {
     }
 
     fn resolve(conf: &ConfFile) -> Result<Self, String> {
-        let raw = resolve_var(conf, "FERRUM_MODE").unwrap_or_default();
+        // A blank value at either level configures nothing: `FERRUM_MODE=`
+        // must not hide the settings file's mode.
+        let env_value = env::var("FERRUM_MODE").ok();
+        let conf_value = conf.get("FERRUM_MODE");
+        let raw = super::conf_file::configured_mode_from(env_value.as_deref(), conf_value)
+            .unwrap_or_default();
+        if env_value.as_deref() == Some(raw.as_str())
+            && conf_value.is_some_and(|conf_val| !conf_val.trim().is_empty() && conf_val != raw)
+        {
+            tracing::info!("FERRUM_MODE: environment variable overrides ferrum.conf default");
+        }
         match raw.to_lowercase().as_str() {
             "database" => Ok(Self::Database),
             "file" => Ok(Self::File),
@@ -3531,6 +3541,15 @@ pub struct EnvConfig {
     // HTTP/3 / QUIC
     /// Enable HTTP/3 listener (default: false)
     pub enable_http3: bool,
+    /// Port advertised in the process-global `Alt-Svc: h3=":<port>"` header
+    /// (`FERRUM_HTTP3_ADVERTISED_PORT`). `0` (default) advertises
+    /// [`Self::proxy_https_port`], the QUIC bind port. Set it when clients
+    /// reach the UDP listener through a different public port (a Kubernetes
+    /// Service or load balancer mapping 443 to 8443), or HTTP/3 discovery
+    /// steers them to a port they cannot reach (issue #7611). It changes only
+    /// the advertisement: the listener still binds `proxy_https_port`, and
+    /// nothing is advertised until that listener has started.
+    pub http3_advertised_port: u16,
     /// HTTP/3 idle timeout in seconds (default: 30)
     pub http3_idle_timeout: u64,
     /// HTTP/3 max concurrent streams (default: 1000)
@@ -4157,8 +4176,11 @@ pub struct EnvConfig {
     /// Maximum number of tokio blocking threads. Default: 512 (tokio default).
     pub blocking_threads: Option<usize>,
     /// Maximum concurrent connections the proxy will accept.
-    /// Default: 100000. When the limit is reached, new connections queue
-    /// until a slot frees up. Set to 0 to disable the limit entirely.
+    /// Default: 100000. Not a queue: each HTTP/HTTPS (TCP) proxy listener
+    /// closes connections over this many immediately, and the overload
+    /// manager refuses new connections on every listener from
+    /// `overload_conn_critical_threshold` of it. Set to 0 to disable the
+    /// limit entirely.
     pub max_connections: usize,
     /// Maximum concurrent in-flight requests (global, all protocols).
     /// Tracks HTTP/1.1 requests, HTTP/2 streams, HTTP/3 streams, and gRPC
@@ -4727,6 +4749,7 @@ impl Default for EnvConfig {
             dtls_max_plaintext_bytes: 16_384,
             dtls_record_overhead_bytes: 64,
             enable_http3: false,
+            http3_advertised_port: 0,
             http3_idle_timeout: 30,
             http3_max_streams: 1000,
             http3_stream_receive_window: crate::http3::config::H3_FRONTEND_STREAM_RECEIVE_WINDOW,
@@ -5398,6 +5421,7 @@ impl EnvConfig {
             dtls_max_plaintext_bytes: usize = "FERRUM_DTLS_MAX_PLAINTEXT_BYTES" => 16_384usize;
             dtls_record_overhead_bytes: usize = "FERRUM_DTLS_RECORD_OVERHEAD_BYTES" => 64usize;
             enable_http3: bool = "FERRUM_ENABLE_HTTP3" => false;
+            http3_advertised_port: u16 = "FERRUM_HTTP3_ADVERTISED_PORT" => 0u16;
             http3_idle_timeout: u64 = "FERRUM_HTTP3_IDLE_TIMEOUT" => 30u64;
             http3_max_streams: u32 = "FERRUM_HTTP3_MAX_STREAMS" => 1000u32;
             http3_stream_receive_window: u64 = "FERRUM_HTTP3_STREAM_RECEIVE_WINDOW" => crate::http3::config::H3_FRONTEND_STREAM_RECEIVE_WINDOW;
@@ -6287,6 +6311,7 @@ impl EnvConfig {
             diagnostic_ref_replica_tag,
             admin_tls_no_verify,
             enable_http3,
+            http3_advertised_port,
             http3_idle_timeout,
             http3_max_streams,
             http3_stream_receive_window,
@@ -7881,7 +7906,7 @@ impl EnvConfig {
                     return Err(
                         "FERRUM_DP_CP_GRPC_TOKEN_FILE is not supported in dp mode: a DP \
                          sends a random per-process node_id and ConfigSync.Subscribe requires \
-                         the token's sub to equal it, so the CP would refuse the token. Use \
+                         the `sub` claim of the token to equal it, so the CP would refuse the token. Use \
                          FERRUM_CP_DP_GRPC_JWT_SECRET (plus FERRUM_CP_DP_GRPC_JWT_KEY_ID \
                          against a trust-bundle CP) instead"
                             .into(),
@@ -8905,6 +8930,9 @@ impl EnvConfig {
         // A TLS source must not select material of another kind (issue #5959).
         self.validate_tls_source_field_kinds()?;
 
+        // ACME auto-renewal on a build without the `acme` feature (#7705).
+        self.validate_acme_renewal_feature()?;
+
         // ACME auto-renewal in a mode that never runs the scheduler (#7251).
         self.validate_acme_renewal_mode()?;
 
@@ -8915,6 +8943,34 @@ impl EnvConfig {
         self.validate_acme_renewal_challenge_type()?;
 
         Ok(())
+    }
+
+    /// Refuse `FERRUM_ACME_AUTO_RENEW_ENABLED=true` on a binary built without
+    /// the `acme` Cargo feature (issue #7705).
+    ///
+    /// Such a binary has no renewal scheduler: it used to log one warning and
+    /// start healthy, so certificates expired while `ferrum-edge validate`
+    /// reported success. Like the mode and challenge-type checks, automation
+    /// that cannot renew must not start silently.
+    pub fn validate_acme_renewal_feature(&self) -> Result<(), String> {
+        Self::acme_renewal_feature_check(self.acme_auto_renew_enabled, cfg!(feature = "acme"))
+    }
+
+    /// Feature-independent core of [`Self::validate_acme_renewal_feature`], so
+    /// both outcomes are testable from either build.
+    pub fn acme_renewal_feature_check(
+        auto_renew_enabled: bool,
+        acme_feature_compiled: bool,
+    ) -> Result<(), String> {
+        if !auto_renew_enabled || acme_feature_compiled {
+            return Ok(());
+        }
+        Err(
+            "FERRUM_ACME_AUTO_RENEW_ENABLED=true requires a build with the `acme` Cargo feature; \
+             this binary was built without it, so it has no renewal scheduler and certificates \
+             would silently stop renewing"
+                .to_string(),
+        )
     }
 
     /// Refuse `FERRUM_ACME_AUTO_RENEW_ENABLED=true` in a mode that never runs

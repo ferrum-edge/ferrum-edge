@@ -260,6 +260,7 @@ fn health_check_prune_removes_only_matching_namespace() {
         max_ejection_percent: None,
         consecutive_error_mode: false,
         consecutive_5xx_ejection_disabled: false,
+        ..Default::default()
     };
 
     checker.report_response(

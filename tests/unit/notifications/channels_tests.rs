@@ -29,6 +29,7 @@ fn fixed_notification() -> Notification {
         source: Some("proxy_alerts:proxy_5xx".into()),
         subject_id: Some("api-gateway".into()),
         namespace: Some("ferrum".into()),
+        dedup_key: Some("pa1-fixed-test-incident".into()),
         fired_at: "2026-05-14T10:00:00Z".parse::<UtcTimestamp>().unwrap(),
         fields: vec![
             NotificationField::new("Rule", "proxy_5xx"),
@@ -1058,7 +1059,15 @@ fn startup_diagnostics_withhold_channel_keys_types_and_webhook_headers() {
         assert!(!rendered.contains("true"), "{rendered}");
     }
 
-    for kind in ["slack", "teams", "discord", "webhook", "email"] {
+    for kind in [
+        "slack",
+        "teams",
+        "discord",
+        "webhook",
+        "email",
+        "pagerduty",
+        "opsgenie",
+    ] {
         let config = json!({"CHANNEL_CANARY": {
             "type": kind, "typee": true, secret: "VALUE_CANARY"
         }});

@@ -404,10 +404,12 @@ The allowlist is:
   log their values.
 
 `request_body` and `response_body` carry payloads and are never emitted,
-whatever any allowlist says; an operator entry naming them is ignored.
+whatever any allowlist says; an operator entry naming them is ignored and
+logged as a startup warning that names it as a payload field.
 The deny rules always win. An allowlist entry they match (for example
 `session_id` or `key_private`) is ignored and logged as a startup warning, so a
-credential-shaped name cannot be allowlisted. Because unknown names are
+credential-shaped name cannot be allowlisted. Both warnings are emitted when
+the gateway starts and by `ferrum-edge validate`, before any traffic. Because unknown names are
 redacted by default, a credential spelling that the classifiers below do not
 recognize (`gpgpass_phrase`, `key_private`, `hsm_piné`) still never reaches a
 sink: the classifiers are now a second line of defense, not the primary gate.
@@ -671,9 +673,11 @@ Family-specific notes:
   `FINAL` reads behind the hourly/daily/monthly rollup views keep only one of
   them. Ferrum cannot inspect the remote table, so preserving the destination
   sort key is the operator's responsibility.
-  `received_at` stays an epoch-nanosecond integer: its representation is fixed
-  by the column it inserts into, so `timestamp_format` is rejected rather than
-  silently changing a column's type. The durable spool artifact is a copy of the delivery body and is replayed
+  `received_at` is always the decimal Unix seconds string
+  (`"1797217874.424645200"`, the version-neutral `DateTime64(9)` form; see the
+  [JSONEachRow wire contract](plugins/api_chargeback_sink.md#jsoneachrow-wire-contract)):
+  its representation is fixed by the column it inserts into, so
+  `timestamp_format` is rejected rather than silently changing a column's type. The durable spool artifact is a copy of the delivery body and is replayed
   verbatim, so a spool file written before a schema change replays under the
   schema in force when it was written. The retained-byte reservation for a
   batch adds a precomputed worst-case per-row surcharge for the projection, so
@@ -707,7 +711,7 @@ suggestion where applicable):
    `rename` and `static_fields` maps remain intentionally open.
 2. Unknown field names in `omit`, `rename`, and `order`.
 3. Renaming and omitting the same field.
-4. Duplicate output keys (e.g. renaming two fields onto the same target).
+4. Duplicate output keys (e.g. renaming two fields onto the same target). The error names both colliding entries, for example `duplicate output key "x" produced by native field "proxy_id" (renamed) and native field "proxy_name" (renamed)`; a `static_fields` or `derived_fields` entry is named by its key.
 5. `order` referencing unknown output keys.
 6. `order` without `"*"` missing some fields.
 7. `order` containing more than one `"*"`.
@@ -884,7 +888,13 @@ schema:
     response_status_code: code
 ```
 
-Output line: `ferrum.request.count:1|c|#verb:GET,code:200,status_class:2xx,route_id:things-api`.
+Output line: `ferrum.request.count:1|c|#verb:GET,code:200,status_class:2xx,route_id:things-api,body_outcome:none,body_error:none,namespace:ferrum`.
+The computed tags after the renamed ones (`body_outcome`, `body_error`, the
+authoritative `namespace`, plus `grpc_status` on gRPC transactions and any
+operator `global_tags`) are always appended and are not affected by the schema;
+see [statsd_logging schema support](#statsd_logging-schema-support). Their
+values vary per transaction: for example `body_outcome` is `complete` for a
+streamed response body that finished.
 
 Or drop the proxy tag entirely:
 
@@ -898,7 +908,7 @@ schema:
     - proxy_id
 ```
 
-Output line: `ferrum.request.count:1|c|#verb:GET,code:200,status_class:2xx`.
+Output line: `ferrum.request.count:1|c|#verb:GET,code:200,status_class:2xx,body_outcome:none,body_error:none,namespace:ferrum`.
 
 ## Extending in Custom Plugins
 

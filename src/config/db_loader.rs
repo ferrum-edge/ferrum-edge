@@ -916,6 +916,11 @@ pub struct DatabaseStore {
     /// When true, [`Self::latest_change_sequence`] fails closed so tests can
     /// prove `sequence_unavailable` after a durable commit (issue #3926).
     latest_change_sequence_test_fault: Arc<AtomicBool>,
+    /// When true, [`DatabaseBackend::ensure_atomic_batch_supported`] refuses
+    /// as standalone MongoDB does, so tests can drive the non-atomic restore
+    /// path on SQLite. Exists only in `test-support` builds.
+    #[cfg(feature = "test-support")]
+    atomic_batch_unsupported_test_fault: Arc<AtomicBool>,
     db_type: String,
     failover_urls: Vec<String>,
     pool_config: DbPoolConfig,
@@ -2065,6 +2070,8 @@ impl DatabaseStore {
             topology_epoch: Arc::new(AtomicU64::new(1)),
             reconnect_transition_test_hooks: Arc::new(std::sync::Mutex::new(None)),
             latest_change_sequence_test_fault: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "test-support")]
+            atomic_batch_unsupported_test_fault: Arc::new(AtomicBool::new(false)),
             db_type: db_type.to_string(),
             failover_urls: Vec::new(),
             pool_config,
@@ -2164,6 +2171,8 @@ impl DatabaseStore {
             topology_epoch: Arc::new(AtomicU64::new(1)),
             reconnect_transition_test_hooks: Arc::new(std::sync::Mutex::new(None)),
             latest_change_sequence_test_fault: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "test-support")]
+            atomic_batch_unsupported_test_fault: Arc::new(AtomicBool::new(false)),
             db_type: db_type.to_string(),
             failover_urls: failover_urls.to_vec(),
             pool_config,
@@ -9758,6 +9767,15 @@ impl DatabaseStore {
             .store(fail, Ordering::Release);
     }
 
+    /// Make [`DatabaseBackend::ensure_atomic_batch_supported`] refuse, as on
+    /// standalone MongoDB, so a test can exercise the non-atomic paths.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn set_atomic_batch_unsupported_for_test(&self, unsupported: bool) {
+        self.atomic_batch_unsupported_test_fault
+            .store(unsupported, Ordering::Release);
+    }
+
     /// Re-arm the offline-bootstrap deferred-migration flag so reconnect tests
     /// can drive a failback whose deferred migrations fail (issue #7033).
     pub(crate) fn set_migrations_pending_for_test(&self, pending: bool) {
@@ -13734,6 +13752,21 @@ impl NamespaceConfigAdmissionLeaseBackend for DatabaseStore {
 
 #[async_trait]
 impl DatabaseBackend for DatabaseStore {
+    fn ensure_atomic_batch_supported(
+        &self,
+    ) -> Result<(), crate::config::db_backend::AtomicBatchUnsupported> {
+        #[cfg(feature = "test-support")]
+        if self
+            .atomic_batch_unsupported_test_fault
+            .load(Ordering::Acquire)
+        {
+            return Err(crate::config::db_backend::AtomicBatchUnsupported::new(
+                "test fault: atomic batches disabled for this store",
+            ));
+        }
+        Ok(())
+    }
+
     async fn health_check(&self) -> Result<(), anyhow::Error> {
         sqlx::query("SELECT 1").fetch_one(&self.pool()).await?;
         Ok(())
@@ -15561,14 +15594,20 @@ fn strict_datetime_column(
     })
 }
 
-/// Decode stored timestamp text the way the chrono-based loader did (issue
-/// #7419): strict RFC 3339, else SQLite's `CURRENT_TIMESTAMP` default
-/// (`YYYY-MM-DD HH:MM:SS`, UTC). An instant outside `UtcTimestamp`'s year
-/// range is an error like any other undecodable value.
+/// Decode stored timestamp text: strict RFC 3339 (what Ferrum writes), else
+/// SQLite's and MySQL's `CURRENT_TIMESTAMP` default (`YYYY-MM-DD HH:MM:SS`,
+/// UTC), as the chrono-based loader did (issue #7419), else PostgreSQL's
+/// `CURRENT_TIMESTAMP` default cast to TEXT (`YYYY-MM-DD HH:MM:SS.ffffff+00`).
+/// Rows that keep the V001 schema's column defaults store the last form on
+/// PostgreSQL; before it was accepted they fell back to "now" on every load,
+/// so a rejected delta never repeated its fingerprint (issue #7686). An
+/// instant outside `UtcTimestamp`'s year range is an error like any other
+/// undecodable value.
 fn parse_stored_timestamp(raw: &str) -> Result<UtcTimestamp, crate::time_compat::TimestampError> {
     crate::time_compat::parse_rfc3339_chrono(raw)
         .or_else(|_| crate::time_compat::parse_naive_from_str_chrono(raw, "%Y-%m-%d %H:%M:%S"))
         .and_then(|parsed| parsed.to_utc_timestamp())
+        .or_else(|_| crate::time_compat::parse_postgres_datetime_text(raw))
 }
 
 fn row_to_gateway_trust_bundle_inner(

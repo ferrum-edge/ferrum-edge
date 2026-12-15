@@ -24,7 +24,10 @@ use ferrum_edge::_test_support::{
     mongo_store_set_reconnect_transition_hooks_for_test,
     mongo_store_try_publish_reconnected_bundle_for_test, mtls_dns_policy_requires_consumer_load,
 };
-use ferrum_edge::config::db_backend::{DatabaseBackend, MtlsDnsAdmissionUnavailable};
+use ferrum_edge::config::db_backend::{
+    DatabaseBackend, MtlsDnsAdmissionUnavailable, incremental_fallback_reason,
+    is_incremental_full_reload_required, is_standalone_mongo_incremental_refusal,
+};
 use ferrum_edge::config::types::{GatewayConfig, PluginConfig, PluginScope};
 use ferrum_edge::time_compat::UtcTimestamp;
 use mongodb::bson::{Bson, Document, doc};
@@ -862,6 +865,83 @@ fn mongodb_doc_pins_exactly_one_tls_source_contract() {
     assert!(
         MONGODB_DOC.contains("exactly one source"),
         "docs/mongodb.md must document the exactly-one-source TLS contract"
+    );
+}
+
+/// Issue #7687: a hand-written `config_changes` record must take its sequence
+/// from the same counter Ferrum allocates from. A hand-picked value
+/// (`max(sequence) + 1`) is handed out again by the next Admin API write, and
+/// pollers whose cursor already reached it never read that write. The doc's
+/// recipe stays pinned to the allocator it describes.
+#[test]
+fn hand_written_config_change_docs_reserve_the_sequence_from_the_counter() {
+    // Every allocator (standalone, batch reservation, and the in-transaction
+    // one replica-set writes use) hands out the post-increment counter value.
+    for marker in [
+        "        async fn next_config_change_sequence(&self)",
+        "        async fn reserve_config_change_sequences(",
+        "        async fn next_config_change_sequence_in_session(",
+    ] {
+        let allocator = mongo_fn_body(marker);
+        assert!(
+            allocator.contains(".config_change_counters()")
+                && allocator.contains(r#"doc! { "_id": "global" }"#)
+                && allocator.contains(r#""$inc""#)
+                && allocator.contains(".upsert(true)")
+                && allocator.contains(".return_document(ReturnDocument::After)"),
+            "{marker} moved away from config_change_counters {{_id: \"global\"}} $inc \
+             (upsert, post-increment); update the hand-written change-record recipe in \
+             docs/mongodb.md"
+        );
+    }
+    assert!(MONGO_STORE_SOURCE.contains(r#"self.collection("config_change_counters")"#));
+    assert!(
+        MONGODB_DOC.contains("Never choose `<n>` yourself"),
+        "docs/mongodb.md must forbid hand-picked config_changes sequences"
+    );
+    assert!(
+        MONGODB_DOC.contains("config_change_counters.findOneAndUpdate(")
+            && MONGODB_DOC.contains(r#"{ _id: "global" }"#)
+            && MONGODB_DOC.contains("$inc: { sequence: NumberLong(1) }")
+            && MONGODB_DOC.contains(r#"{ upsert: true, returnDocument: "after" }"#)
+            && MONGODB_DOC.contains("withTransaction"),
+        "docs/mongodb.md must show reserving the post-increment sequence from the counter \
+         in a transaction"
+    );
+    // Inside the one transaction example: the global counter is incremented
+    // and the change record takes exactly the value it returned.
+    let recipe_start = MONGODB_DOC
+        .find("session.withTransaction(")
+        .expect("transaction recipe");
+    let recipe = &MONGODB_DOC[recipe_start..];
+    let recipe = &recipe[..recipe.find("```").expect("recipe code block end")];
+    let counter = recipe
+        .find("const { sequence } = ferrum.config_change_counters.findOneAndUpdate(")
+        .expect("the transaction reserves the sequence from the counter");
+    let counter_call = &recipe[counter..];
+    let counter_call = &counter_call[..counter_call.find(");").expect("counter call end")];
+    assert!(
+        counter_call.contains(r#"{ _id: "global" }"#)
+            && counter_call.contains("$inc: { sequence: NumberLong(1) }")
+            && counter_call.contains(r#"returnDocument: "after""#),
+        "the transaction must increment the global counter and use the post-increment value"
+    );
+    let insert = recipe
+        .find("ferrum.config_changes.insertOne(")
+        .expect("the transaction inserts the change record");
+    assert!(insert > counter, "the record is inserted after reserving");
+    assert!(
+        recipe[insert..].contains("\n    sequence,"),
+        "the change record must carry the reserved sequence"
+    );
+    assert!(
+        !recipe.contains("NumberLong(<n>)") && !recipe.contains("$max"),
+        "the recipe must not insert a hand-picked sequence"
+    );
+    // Drift left by an earlier hand-picked record is repaired first.
+    assert!(
+        MONGODB_DOC.contains("$max: { sequence:"),
+        "docs/mongodb.md must say how to catch the counter up with existing records"
     );
 }
 
@@ -3103,4 +3183,81 @@ fn documented_kubernetes_deployment_has_selector_matching_pod_labels() {
             "selector label {key:?} must match the Pod template labels"
         );
     }
+}
+
+/// Issue #7682: the standalone-MongoDB incremental refusal is the designed
+/// full-reload path, so it must be classifiable apart from real poll failures
+/// (which the pollers log at WARN) and from the consumer-rehydration
+/// escalation. A lazy store has no replica set configured, so it takes the
+/// standalone branch without any I/O.
+#[tokio::test]
+async fn standalone_incremental_refusal_is_typed_not_a_poll_failure() {
+    let store = mongo_store_new_unconnected_for_test(vec![]).expect("lazy mongo store");
+    let error = match store.load_incremental_config("ferrum", 0).await {
+        Ok(_) => panic!("standalone MongoDB must refuse incremental polling"),
+        Err(error) => error,
+    };
+    assert!(
+        is_standalone_mongo_incremental_refusal(&error),
+        "standalone refusal must carry its marker type: {error}"
+    );
+    assert!(!is_incremental_full_reload_required(&error));
+    assert_eq!(
+        incremental_fallback_reason(&error),
+        "standalone MongoDB change log"
+    );
+
+    let real_failure = anyhow::anyhow!("connection reset by peer");
+    assert!(!is_standalone_mongo_incremental_refusal(&real_failure));
+}
+
+/// Both pollers route the standalone refusal away from the WARN branch.
+#[test]
+fn pollers_do_not_warn_on_the_standalone_full_reload_path() {
+    for (name, source) in [
+        ("database", include_str!("../../../src/modes/database.rs")),
+        (
+            "control_plane",
+            include_str!("../../../src/modes/control_plane.rs"),
+        ),
+    ] {
+        let branch = source
+            .split("is_standalone_mongo_incremental_refusal(&e)")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{name} poller must classify the standalone refusal"));
+        let branch = branch
+            .split("Authoritative primary incremental poll failed")
+            .next()
+            .expect("branch body");
+        let standalone_arm = branch
+            .split("} else {\n")
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("} else {\n");
+        assert!(
+            standalone_arm.contains("info!(")
+                && standalone_arm.contains("debug!(")
+                && !standalone_arm.contains("warn!("),
+            "{name} poller must announce the standalone path once at INFO and \
+             then log it at DEBUG, never WARN:\n{standalone_arm}"
+        );
+    }
+
+    // A multi-namespace CP must not log the designed refusal as a
+    // per-namespace load failure: it escalates to the full-reload path the
+    // way a consumer-change refusal does.
+    let control_plane = include_str!("../../../src/modes/control_plane.rs");
+    let multi_loader = control_plane
+        .split("CP incremental load failed for namespace")
+        .next()
+        .expect("multi-namespace loader");
+    let escalation = multi_loader
+        .rsplit("Err(error) => {")
+        .next()
+        .expect("multi-namespace error arm");
+    assert!(
+        escalation.contains("is_incremental_full_reload_required(&error)")
+            && escalation.contains("is_standalone_mongo_incremental_refusal(&error)"),
+        "the multi-namespace loader must escalate the standalone refusal:\n{escalation}"
+    );
 }

@@ -293,15 +293,18 @@ pub fn http_observability_error_class(connection_error: bool, status: u16) -> Op
 
 /// Coarse `X-Gateway-Error` token for a typical HTTP-family 5xx of this
 /// granular [`ErrorClass`]. Pre-wire classes collapse to
-/// `connection_failure`; `ReadWriteTimeout` is `backend_timeout`; every
-/// other class is `backend_error`.
+/// `connection_failure`, and so does `DispatchPolicyRejected`: its typical
+/// 5xx is a gateway refusal before any backend dial (egress policy, issue
+/// #7645), even though it is grouped with the post-wire classes for retry.
+/// `ReadWriteTimeout` is `backend_timeout`; every other class is
+/// `backend_error`.
 ///
 /// The dispatch paths derive the header from `BackendResponse` state rather
 /// than from a class, so this mapping exists for the external `tests/` crate
 /// to assert the granular-to-coarse relationship in one place.
 #[inline]
 pub fn x_gateway_error_token_for_class(class: ErrorClass) -> &'static str {
-    if !request_reached_wire(class) {
+    if !request_reached_wire(class) || matches!(class, ErrorClass::DispatchPolicyRejected) {
         OBS_CONNECTION_FAILURE
     } else if matches!(class, ErrorClass::ReadWriteTimeout) {
         OBS_BACKEND_TIMEOUT
@@ -447,6 +450,22 @@ pub fn request_reached_wire(error_class: ErrorClass) -> bool {
             | ErrorClass::BackendConnectionLimit
             | ErrorClass::TrustWithdrawn
     )
+}
+
+/// Whether a transport dispatch failure of this class put the request on the
+/// wire, for the dispatch-outcome record (`request_on_wire`).
+///
+/// [`request_reached_wire`] groups `DispatchPolicyRejected` with the post-wire
+/// classes so retry never bypasses `retry_on_methods` for it, and that stays
+/// the source of `connection_error`. As a transport failure, though, the class
+/// only ever comes from a gateway refusal before any dial (the backend egress
+/// policy denying the address a hostname resolved to while the connection was
+/// being set up), so the outcome record must say "not on the wire" or the
+/// request reads as an ambiguous backend failure (`X-Gateway-Error:
+/// backend_error`, issue #7645).
+#[inline]
+pub fn transport_failure_reached_wire(error_class: ErrorClass) -> bool {
+    request_reached_wire(error_class) && !matches!(error_class, ErrorClass::DispatchPolicyRejected)
 }
 
 /// Stable short label for an `ErrorClass`, used as the `error_kind` field on

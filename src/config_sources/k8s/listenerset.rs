@@ -77,7 +77,7 @@ pub(crate) fn collect_listenersets_from_snapshot(acc: &mut K8sAccumulator, objec
         }
         collect_one_listenerset(acc, object, &gateways);
     }
-    finalize_listenerset_conflicts(acc, objects);
+    finalize_listenerset_protocol_conflicts(acc, objects);
 }
 
 fn collect_one_listenerset(
@@ -237,7 +237,7 @@ fn collect_one_listenerset(
         if !listener_protocol_mode_is_supported(listener) {
             acc.warnings.push(format!(
                 "Gateway API ListenerSet {:?}/{:?} listener {:?} rejected: \
-                 spec.listeners[].tls.mode must be Passthrough for protocol TLS",
+                 spec.listeners[].tls.mode must be Terminate or Passthrough for protocol TLS",
                 object.metadata.namespace, object.metadata.name, listener_name
             ));
         }
@@ -318,11 +318,11 @@ fn collect_one_listenerset(
     );
 }
 
-/// Apply Gateway→ListenerSet precedence and mark conflicted listeners.
-pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: &[&K8sObject]) {
-    acc.gateway_api_listenerset_precedence = listenerset_precedence_index(objects);
+/// Collect per-Gateway conflict candidates from the current accumulator.
+fn collect_conflict_candidates_by_gateway(
+    acc: &K8sAccumulator,
+) -> HashMap<(String, String), Vec<ConflictCandidate>> {
     let mut by_gateway: HashMap<(String, String), Vec<ConflictCandidate>> = HashMap::new();
-
     for (key, policy) in &acc.gateway_api_listener_policies {
         let Some(port) = policy.port else {
             continue;
@@ -335,7 +335,7 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
                 None => continue,
             },
         };
-        let precedence = listener_claim_precedence(&*acc, key);
+        let precedence = listener_claim_precedence(acc, key);
         by_gateway
             .entry(gateway)
             .or_default()
@@ -344,10 +344,27 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
                 precedence,
                 port,
                 protocol: protocol.to_ascii_uppercase(),
+                requires_frontend_tls: policy.requires_frontend_tls,
                 hostname: policy.hostname.clone(),
                 eligible: policy.materializable && policy.conflict_reason.is_none(),
             });
     }
+    by_gateway
+}
+
+/// Apply process-wide Gateway→ListenerSet `ProtocolConflict` arbitration
+/// (HTTP-family vs stream and TLS Terminate vs TCP/TLS Passthrough).
+///
+/// Runs before `refuse_incompatible_same_port_listeners` so protocol-family
+/// losers do not participate in credential arbitration; `HostnameConflict` runs
+/// afterward via [`finalize_listenerset_hostname_conflicts`] so listeners
+/// refused for incompatible credentials cannot suppress compatible successors.
+pub(crate) fn finalize_listenerset_protocol_conflicts(
+    acc: &mut K8sAccumulator,
+    objects: &[&K8sObject],
+) {
+    acc.gateway_api_listenerset_precedence = listenerset_precedence_index(objects);
+    let by_gateway = collect_conflict_candidates_by_gateway(acc);
 
     let mut conflicted: HashMap<GatewayApiListenerKey, &'static str> = HashMap::new();
     // ProtocolConflict losers refused by precedence (an earlier claim of the
@@ -385,7 +402,9 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
             if !candidate.eligible {
                 continue;
             }
-            if listener_port_family(candidate.protocol.as_str()).is_some() {
+            if listener_port_family(candidate.protocol.as_str(), candidate.requires_frontend_tls)
+                .is_some()
+            {
                 candidates_by_port
                     .entry(candidate.port)
                     .or_default()
@@ -393,15 +412,18 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
             }
         }
     }
+    let mut protocol_conflict_is_stream_tls_mode: HashSet<GatewayApiListenerKey> = HashSet::new();
     for port_candidates in candidates_by_port.values() {
-        let has_family = |family: ListenerPortFamily| {
-            port_candidates
-                .iter()
-                .any(|candidate| listener_port_family(candidate.protocol.as_str()) == Some(family))
-        };
-        if !(has_family(ListenerPortFamily::Http) && has_family(ListenerPortFamily::TcpStream)) {
+        let all_families: HashSet<ListenerPortFamily> = port_candidates
+            .iter()
+            .filter_map(|candidate| {
+                listener_port_family(candidate.protocol.as_str(), candidate.requires_frontend_tls)
+            })
+            .collect();
+        if all_families.len() <= 1 {
             continue;
         }
+        let is_stream_tls_mode_only = !all_families.contains(&ListenerPortFamily::Http);
         let Some(first_tier) = port_candidates
             .iter()
             .map(|candidate| candidate.precedence)
@@ -412,35 +434,57 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
         let first_tier_families: HashSet<ListenerPortFamily> = port_candidates
             .iter()
             .filter(|candidate| candidate.precedence == first_tier)
-            .filter_map(|candidate| listener_port_family(candidate.protocol.as_str()))
+            .filter_map(|candidate| {
+                listener_port_family(candidate.protocol.as_str(), candidate.requires_frontend_tls)
+            })
             .collect();
         let winning_family = match first_tier_families.len() {
             1 => first_tier_families.into_iter().next(),
             _ => None,
         };
         for candidate in port_candidates {
-            let family = listener_port_family(candidate.protocol.as_str());
+            let family =
+                listener_port_family(candidate.protocol.as_str(), candidate.requires_frontend_tls);
             match winning_family {
                 Some(winner) if family == Some(winner) => {}
                 Some(_) => {
                     conflicted.insert(candidate.key.clone(), "ProtocolConflict");
                     protocol_precedence_losers.insert(candidate.key.clone());
+                    if is_stream_tls_mode_only {
+                        protocol_conflict_is_stream_tls_mode.insert(candidate.key.clone());
+                    }
                 }
                 None => {
                     conflicted.insert(candidate.key.clone(), "ProtocolConflict");
+                    if is_stream_tls_mode_only {
+                        protocol_conflict_is_stream_tls_mode.insert(candidate.key.clone());
+                    }
                 }
             }
         }
     }
 
+    apply_listenerset_conflicts(
+        acc,
+        &conflicted,
+        &protocol_precedence_losers,
+        &protocol_conflict_is_stream_tls_mode,
+    );
+}
+
+/// Apply per-Gateway `HostnameConflict` arbitration over listeners that
+/// survived both protocol-family arbitration and same-port physical/credential
+/// refusal (`refuse_incompatible_same_port_listeners`).
+pub(crate) fn finalize_listenerset_hostname_conflicts(acc: &mut K8sAccumulator) {
+    let mut by_gateway = collect_conflict_candidates_by_gateway(acc);
+    let mut conflicted: HashMap<GatewayApiListenerKey, &'static str> = HashMap::new();
+
     // HostnameConflict keeps Gateway→ListenerSet precedence (only the later
     // claim loses) among otherwise compatible same-protocol claims that
-    // survived family arbitration, scoped to the parent Gateway exactly as
-    // before. Equal values conflict at every trust level; a later ListenerSet
-    // also loses when its coverage overlaps a Gateway or different ListenerSet
-    // owner. Distinct values within one owner still coexist. Plaintext-vs-TLS
-    // HTTP-family refusal stays in `refuse_incompatible_same_port_listeners` so
-    // messages stay one decision per physical shape.
+    // survived family and credential arbitration, scoped to the parent Gateway.
+    // Equal values conflict at every trust level; a later ListenerSet also
+    // loses when its coverage overlaps a Gateway or different ListenerSet
+    // owner. Distinct values within one owner still coexist.
     for candidates in by_gateway.values_mut() {
         candidates.sort_by(|left, right| {
             (
@@ -462,13 +506,6 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
             if !candidate.eligible || conflicted.contains_key(&candidate.key) {
                 continue;
             }
-            // Exact-duplicate same-protocol claims lose here at every trust
-            // level. Cross-trust Gateway→ListenerSet overlap is stricter so a
-            // tenant cannot materialize inside another owner's coverage, while
-            // compatible siblings within one owner remain materializable.
-            // Process-wide HTTP-family vs raw TCP/TLS ProtocolConflict was
-            // already decided above; this walk applies only same-protocol
-            // HostnameConflict.
             if let Some(reason) = conflict_against_accepted(candidate, &accepted) {
                 conflicted.insert(candidate.key.clone(), reason);
                 continue;
@@ -477,7 +514,17 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
         }
     }
 
-    for (key, reason) in &conflicted {
+    let empty_set: HashSet<GatewayApiListenerKey> = HashSet::new();
+    apply_listenerset_conflicts(acc, &conflicted, &empty_set, &empty_set);
+}
+
+fn apply_listenerset_conflicts(
+    acc: &mut K8sAccumulator,
+    conflicted: &HashMap<GatewayApiListenerKey, &'static str>,
+    protocol_precedence_losers: &HashSet<GatewayApiListenerKey>,
+    protocol_conflict_is_stream_tls_mode: &HashSet<GatewayApiListenerKey>,
+) {
+    for (key, reason) in conflicted {
         {
             let Some(policy) = acc.gateway_api_listener_policies.get_mut(key) else {
                 continue;
@@ -505,7 +552,21 @@ pub(crate) fn finalize_listenerset_conflicts(acc: &mut K8sAccumulator, objects: 
                     .unwrap_or(0);
                 // Deterministic bounded wording: numeric port + families only.
                 // Never echo object/listener/hostname names (cross-tenant risk).
-                if protocol_precedence_losers.contains(key) {
+                if protocol_conflict_is_stream_tls_mode.contains(key) {
+                    if protocol_precedence_losers.contains(key) {
+                        format!(
+                            "Port \"{port}\" is already claimed by a higher-precedence stream \
+                             listener with an incompatible TLS termination mode (TLS Terminate vs \
+                             TCP/TLS Passthrough), so this claim is refused (Conflicted)."
+                        )
+                    } else {
+                        format!(
+                            "Port \"{port}\" mixes incompatible stream TLS termination modes (TLS \
+                             Terminate vs TCP/TLS Passthrough), so every conflicting claim on this \
+                             port is refused (Conflicted)."
+                        )
+                    }
+                } else if protocol_precedence_losers.contains(key) {
                     format!(
                         "Port \"{port}\" is already claimed by a higher-precedence listener of the \
                          other protocol family on the same TCP transport (HTTP-family vs raw \
@@ -779,13 +840,16 @@ fn conflict_against_accepted(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ListenerPortFamily {
     Http,
-    TcpStream,
+    TcpStreamTerminating,
+    TcpStreamPlainOrPassthrough,
 }
 
-fn listener_port_family(protocol: &str) -> Option<ListenerPortFamily> {
+fn listener_port_family(protocol: &str, requires_frontend_tls: bool) -> Option<ListenerPortFamily> {
     match protocol.to_ascii_uppercase().as_str() {
         "HTTP" | "GRPC" | "HTTPS" | "GRPCS" => Some(ListenerPortFamily::Http),
-        "TCP" | "TLS" => Some(ListenerPortFamily::TcpStream),
+        "TCP" => Some(ListenerPortFamily::TcpStreamPlainOrPassthrough),
+        "TLS" if requires_frontend_tls => Some(ListenerPortFamily::TcpStreamTerminating),
+        "TLS" => Some(ListenerPortFamily::TcpStreamPlainOrPassthrough),
         _ => None,
     }
 }
@@ -861,6 +925,7 @@ struct ConflictCandidate {
     precedence: u64,
     port: u64,
     protocol: String,
+    requires_frontend_tls: bool,
     hostname: Option<String>,
     eligible: bool,
 }

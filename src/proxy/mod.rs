@@ -7102,12 +7102,11 @@ pub(crate) fn apply_effective_backend_scheme_headers(
     let forwarded = add_forwarded_header
         .then(|| build_forwarded_value(client_ip, scheme, headers.get("host").map(String::as_str)));
     let peer_trusted = forwarding_peer_is_trusted(peer_ip, trusted_proxies);
+    // Same predicates as the canonical HTTP builders, so backend-equivalent
+    // `_` spellings of the regenerated family are removed here too.
     headers.retain(|name, _| {
-        !name.eq_ignore_ascii_case("x-forwarded-for")
-            && !name.eq_ignore_ascii_case("x-forwarded-proto")
-            && !name.eq_ignore_ascii_case("x-forwarded-host")
-            && (!add_forwarded_header || !name.eq_ignore_ascii_case("forwarded"))
-            && (peer_trusted || !name.eq_ignore_ascii_case("x-real-ip"))
+        !headers_mod::is_proxy_owned_forwarding_header(name, add_forwarded_header)
+            && !headers_mod::is_untrusted_real_ip_header(name, peer_trusted)
     });
     headers.insert("x-forwarded-for".to_string(), xff_val);
     headers.insert("x-forwarded-proto".to_string(), scheme.to_string());
@@ -7161,11 +7160,8 @@ impl SealedBackendForwardingHeaders {
 
     fn reapply(&self, headers: &mut HashMap<String, String>) {
         headers.retain(|name, _| {
-            !name.eq_ignore_ascii_case("x-forwarded-for")
-                && !name.eq_ignore_ascii_case("x-forwarded-proto")
-                && !name.eq_ignore_ascii_case("x-forwarded-host")
-                && (!self.add_forwarded_header || !name.eq_ignore_ascii_case("forwarded"))
-                && (self.peer_trusted || !name.eq_ignore_ascii_case("x-real-ip"))
+            !headers_mod::is_proxy_owned_forwarding_header(name, self.add_forwarded_header)
+                && !headers_mod::is_untrusted_real_ip_header(name, self.peer_trusted)
                 && self.rejected_real_ip.as_deref().is_none_or(|rejected| {
                     !headers_mod::field_names_equivalent_for_backends(name, rejected)
                 })
@@ -11306,10 +11302,14 @@ impl ProxyState {
         }
 
         let alt_svc_header: Option<Arc<str>> = if env_config.enable_http3 {
-            Some(Arc::from(format!(
-                "h3=\":{}\"; ma=86400",
-                env_config.proxy_https_port
-            )))
+            // Advertise the port clients reach the QUIC listener on, which a
+            // Service or load balancer may map away from the bind port
+            // (issue #7611); `0` keeps the bind port.
+            let advertised_port = match env_config.http3_advertised_port {
+                0 => env_config.proxy_https_port,
+                port => port,
+            };
+            Some(Arc::from(format!("h3=\":{advertised_port}\"; ma=86400")))
         } else {
             None
         };
@@ -14150,6 +14150,13 @@ impl ProxyState {
             return true;
         }
 
+        // Regex routes resolve first-match-wins in configuration order, so a
+        // pure permutation changes routing while every keyed proxy body below
+        // compares equal (issue #7606).
+        if Self::regex_route_order_changed(old_config, new_config) {
+            return true;
+        }
+
         // Keyed by `(namespace, id)`: a bare-id index would let one tenant's
         // same-id proxy stand in for another's, masking a real projected
         // route-content change (or inventing one that never happened).
@@ -14170,6 +14177,34 @@ impl ProxyState {
                     .is_some_and(|old_proxy| !Self::proxy_content_eq(old_proxy, new_proxy))
             })
             || Self::projected_mesh_stream_relay_dispatch_content_changed(old_config, new_config)
+    }
+
+    /// Whether the configuration order of route-indexed regex proxies changed.
+    ///
+    /// The route table keeps regex routes in configuration order and the first
+    /// matching pattern wins (`docs/routing.md`). A file reload that only
+    /// reorders proxies, with fixed `updated_at` values, yields an empty
+    /// `ConfigDelta` and identical per-`(namespace, id)` proxy content, so
+    /// without this check the stale table (and its cached regex matches) kept
+    /// routing by the old order while a restart on the same file routed by the
+    /// new one (issue #7606). Prefix routes are ordered by length and exact /
+    /// host-only routes are keyed, so permuting only those is not a routing
+    /// change and does not force a rebuild.
+    fn regex_route_order_changed(old_config: &GatewayConfig, new_config: &GatewayConfig) -> bool {
+        fn regex_route_keys(config: &GatewayConfig) -> impl Iterator<Item = (&str, &str)> {
+            config
+                .proxies
+                .iter()
+                .filter(|proxy| {
+                    !proxy.dispatch_kind.is_stream()
+                        && proxy
+                            .listen_path
+                            .as_deref()
+                            .is_some_and(|path| path.starts_with('~'))
+                })
+                .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
+        }
+        !regex_route_keys(old_config).eq(regex_route_keys(new_config))
     }
 
     /// Timestamp-neutral upstream content changes that require rebuilding
@@ -17904,30 +17939,25 @@ async fn handle_websocket_request_authenticated(
             resolve_backend_connection_proxy_for_target(&proxy, current_target.as_deref());
         let ws_dial_proxy: &Proxy = ws_connection_proxy.as_ref();
         // Sidecar-ingress Unix backend (issue #3732): a `mesh.unix_socket`
-        // target whose declared wire protocol is HTTP/1.1 rides an ordinary
-        // RFC 6455 upgrade over the ADMITTED `UnixStream`. Resolved per attempt
-        // because the retry loop may rotate `current_target`.
-        //
-        // Only the `http`-declared form is dialed here. An `http2`/`grpc`-
-        // declared socket carries `mesh.unix_socket_h2c` and would need RFC 8441
-        // Extended CONNECT over the h2c carrier, which this transport does not
-        // implement — that form stays refused below with its own reason rather
-        // than being silently downgraded to an H1 upgrade the app cannot answer.
-        let ws_unix_dispatch: Option<Result<&str, &'static str>> = current_target
+        // target rides either an RFC 6455 HTTP/1.1 upgrade (`mesh.unix_socket_h2c: "false"`)
+        // or an RFC 8441 Extended CONNECT (`:protocol=websocket`) over a dedicated
+        // 1:1 h2c carrier (`mesh.unix_socket_h2c: "true"`) on the ADMITTED
+        // `UnixStream`. Resolved per attempt because the retry loop may rotate
+        // `current_target`. Missing or malformed `mesh.unix_socket_h2c` tags are
+        // rejected inside `resolve_unix_socket_target` so a stripped carrier can
+        // never silently downgrade h2c to HTTP/1.1 or dial the loopback placeholder.
+        let ws_unix_dispatch: Option<Result<(&str, bool), &'static str>> = current_target
             .as_deref()
             .filter(|target| unix_backend::target_is_unix_backend(target))
             .map(|target| {
                 if !cfg!(unix) {
                     return Err(retry::WS_UNIX_SOCKET_INADMISSIBLE);
                 }
-                if unix_backend::target_unix_backend_is_h2c(target) {
-                    return Err(retry::WS_UNIX_H2C_EXTENDED_CONNECT_UNSUPPORTED);
-                }
                 match unix_backend::resolve_unix_socket_target(
                     target,
                     &state.env_config.mesh_unix_socket_allowed_roots,
                 ) {
-                    Some(Ok(path)) => Ok(path),
+                    Some(Ok(path)) => Ok((path, unix_backend::target_unix_backend_is_h2c(target))),
                     // Fail closed: never fall through to the placeholder host.
                     Some(Err(_)) | None => Err(retry::WS_UNIX_SOCKET_INADMISSIBLE),
                 }
@@ -17950,34 +17980,37 @@ async fn handle_websocket_request_authenticated(
         // request-target. A malformed, authority-less, or unsafe backend URL
         // fails closed here — before admission/dial — rather than substituting
         // a local virtual host.
-        let ws_unix_dial: Option<Result<(&str, String), &'static str>> = match ws_unix_dispatch {
-            #[cfg(unix)]
-            Some(Ok(socket_path)) => match unix_websocket_url_authority(&current_backend_url) {
-                None => {
+        let ws_unix_dial: Option<Result<(&str, bool, String), &'static str>> =
+            match ws_unix_dispatch {
+                #[cfg(unix)]
+                Some(Ok((socket_path, is_h2c))) => {
+                    match unix_websocket_url_authority(&current_backend_url) {
+                        None => {
+                            warn!(
+                                proxy_id = %proxy.id,
+                                "Refusing WebSocket upgrade over unix-socket backend: \
+                                 target-effective URL has no safe authority; failing closed \
+                                 rather than substituting a local virtual host"
+                            );
+                            Some(Err(retry::WS_UNIX_BACKEND_AUTHORITY_INVALID))
+                        }
+                        Some(url_authority) => Some(Ok((socket_path, is_h2c, url_authority))),
+                    }
+                }
+                // Non-Unix builds never produce `Ok` above.
+                #[cfg(not(unix))]
+                Some(Ok(_)) => Some(Err(retry::WS_UNIX_SOCKET_INADMISSIBLE)),
+                Some(Err(reason)) => {
                     warn!(
                         proxy_id = %proxy.id,
-                        "Refusing WebSocket upgrade over unix-socket backend: \
-                         target-effective URL has no safe authority; failing closed \
-                         rather than substituting a local virtual host"
+                        reason,
+                        "Refusing WebSocket upgrade over unix-socket backend; failing closed \
+                         rather than dialing the placeholder loopback address"
                     );
-                    Some(Err(retry::WS_UNIX_BACKEND_AUTHORITY_INVALID))
+                    Some(Err(reason))
                 }
-                Some(url_authority) => Some(Ok((socket_path, url_authority))),
-            },
-            // Non-Unix builds never produce `Ok` above.
-            #[cfg(not(unix))]
-            Some(Ok(_)) => Some(Err(retry::WS_UNIX_SOCKET_INADMISSIBLE)),
-            Some(Err(reason)) => {
-                warn!(
-                    proxy_id = %proxy.id,
-                    reason,
-                    "Refusing WebSocket upgrade over unix-socket backend; failing closed \
-                     rather than dialing the placeholder loopback address"
-                );
-                Some(Err(reason))
-            }
-            None => None,
-        };
+                None => None,
+            };
         // The direct dial's literal-IP egress denial and unsupported TLS SNI
         // override, screened as `connect_websocket_backend` screens them.
         let ws_dial_refusal: Option<Box<dyn std::error::Error + Send + Sync>> =
@@ -18014,28 +18047,46 @@ async fn handle_websocket_request_authenticated(
                     // `proxy_to_backend`: the generic future's size is a
                     // whole-gateway stack budget, not a WS-path cost.
                     #[cfg(unix)]
-                    Ok((socket_path, url_authority)) => {
+                    Ok((socket_path, is_h2c, url_authority)) => {
                         let host = unix_websocket_backend_host(
                             proxy.preserve_host_header,
                             ws_client_host.as_deref(),
                             &url_authority,
                         );
-                        Box::pin(connect_unix_websocket_backend(
-                            &state.unix_backend_pool,
-                            ws_dial_proxy,
-                            &env_config,
-                            socket_path,
-                            &url_authority,
-                            host.as_ref(),
-                            ws_path_and_query.as_ref(),
-                            ws_attempt_headers,
-                            ws_size_limits.max_frame_bytes,
-                            ws_size_limits.max_message_bytes,
-                            state.websocket_write_buffer_size,
-                            ws_idle_tracker.clone(),
-                        ))
-                        .await
-                        .map(|handshake| WsBackendHandshake::Unix(Box::new(handshake)))
+                        if is_h2c {
+                            Box::pin(connect_unix_h2c_websocket_backend(
+                                &state.unix_backend_pool,
+                                ws_dial_proxy,
+                                &env_config,
+                                socket_path,
+                                host.as_ref(),
+                                ws_path_and_query.as_ref(),
+                                ws_attempt_headers,
+                                ws_size_limits.max_frame_bytes,
+                                ws_size_limits.max_message_bytes,
+                                state.websocket_write_buffer_size,
+                                ws_idle_tracker.clone(),
+                            ))
+                            .await
+                            .map(|handshake| WsBackendHandshake::Unix(Box::new(handshake)))
+                        } else {
+                            Box::pin(connect_unix_websocket_backend(
+                                &state.unix_backend_pool,
+                                ws_dial_proxy,
+                                &env_config,
+                                socket_path,
+                                &url_authority,
+                                host.as_ref(),
+                                ws_path_and_query.as_ref(),
+                                ws_attempt_headers,
+                                ws_size_limits.max_frame_bytes,
+                                ws_size_limits.max_message_bytes,
+                                state.websocket_write_buffer_size,
+                                ws_idle_tracker.clone(),
+                            ))
+                            .await
+                            .map(|handshake| WsBackendHandshake::Unix(Box::new(handshake)))
+                        }
                     }
                     // Non-Unix builds never produce `Ok` above.
                     #[cfg(not(unix))]
@@ -18159,7 +18210,8 @@ async fn handle_websocket_request_authenticated(
                 if ws_attempt_dispatched {
                     ctx.record_backend_attempt(
                         ws_outcome_error_class,
-                        !ws_is_pre_wire,
+                        // An egress-policy refusal never dialed (issue #7645).
+                        retry::transport_failure_reached_wire(ws_error_class),
                         ws_backend_refusal
                             .as_ref()
                             .map(|refusal| refusal.status.as_u16()),
@@ -18208,7 +18260,7 @@ async fn handle_websocket_request_authenticated(
                             return Ok(build_websocket_backend_failure_response(
                                 ws_failure_status,
                                 ws_failure_body,
-                                ws_is_pre_wire && !ws_egress_denied,
+                                ws_is_pre_wire || ws_egress_denied,
                                 &initial_response_header_policy_plugins,
                             ));
                         }
@@ -18551,7 +18603,7 @@ async fn handle_websocket_request_authenticated(
                 return Ok(build_websocket_backend_failure_response(
                     ws_failure_status,
                     ws_failure_body,
-                    ws_is_pre_wire && !ws_egress_denied,
+                    ws_is_pre_wire || ws_egress_denied,
                     &initial_response_header_policy_plugins,
                 ));
             }
@@ -19170,37 +19222,80 @@ async fn handle_websocket_request_authenticated(
                     WsBackendHandshake::Unix(handshake) => {
                         let handshake = *handshake;
                         let client_io = TokioIo::new(upgraded);
-                        let relay_result = Box::pin(run_websocket_session(
-                            client_io,
-                            handshake.stream,
-                            &proxy_id,
-                            ws_conn_id,
-                            ws_framing_plugins,
-                            ws_frame_plugins,
-                            ws_disconnect_plugins,
-                            session_meta,
-                            ws_connection_permit,
-                            max_ws_frame,
-                            ws_write_buf,
-                            ws_tunnel,
-                            ws_tunnel_idle_disabled_safety_cap,
-                            ws_idle_tracker,
-                            ws_session_deadline,
-                            ws_shutdown_rx,
-                            Arc::clone(&state.overload),
-                            ws_fragment_policy,
-                            &adaptive_buf,
-                            ws_client_trust_session,
-                            ws_deflate_session,
-                            None,
-                        ))
-                        .await;
-                        // This is the Unix pool's per-target PHYSICAL
-                        // connection lease. Hold it until the relay has ended;
-                        // releasing it before the stream is consumed would let
-                        // a later WebSocket dial exceed the configured lane.
-                        drop(handshake.conn_lease);
-                        relay_result
+                        match handshake.transport {
+                            UnixBackendWsTransport::Http1 { stream, conn_lease } => {
+                                let relay_result = Box::pin(run_websocket_session(
+                                    client_io,
+                                    stream,
+                                    &proxy_id,
+                                    ws_conn_id,
+                                    ws_framing_plugins,
+                                    ws_frame_plugins,
+                                    ws_disconnect_plugins,
+                                    session_meta,
+                                    ws_connection_permit,
+                                    max_ws_frame,
+                                    ws_write_buf,
+                                    ws_tunnel,
+                                    ws_tunnel_idle_disabled_safety_cap,
+                                    ws_idle_tracker,
+                                    ws_session_deadline,
+                                    ws_shutdown_rx,
+                                    Arc::clone(&state.overload),
+                                    ws_fragment_policy,
+                                    &adaptive_buf,
+                                    ws_client_trust_session,
+                                    ws_deflate_session,
+                                    None,
+                                ))
+                                .await;
+                                // This is the Unix pool's per-target PHYSICAL
+                                // connection lease. Hold it until the relay has
+                                // ended; releasing it before the stream is
+                                // consumed would let a later WebSocket dial
+                                // exceed the configured lane.
+                                drop(conn_lease);
+                                relay_result
+                            }
+                            UnixBackendWsTransport::H2c {
+                                stream,
+                                driver_guard,
+                                ..
+                            } => {
+                                // Dedicated 1:1 h2c Extended CONNECT stream:
+                                // hold `driver_guard` until the relay ends so
+                                // dropping it triggers the driver's bounded
+                                // teardown window and releases the slot even if
+                                // the peer stopped reading.
+                                let relay_result = Box::pin(run_websocket_session(
+                                    client_io,
+                                    stream,
+                                    &proxy_id,
+                                    ws_conn_id,
+                                    ws_framing_plugins,
+                                    ws_frame_plugins,
+                                    ws_disconnect_plugins,
+                                    session_meta,
+                                    ws_connection_permit,
+                                    max_ws_frame,
+                                    ws_write_buf,
+                                    ws_tunnel,
+                                    ws_tunnel_idle_disabled_safety_cap,
+                                    ws_idle_tracker,
+                                    ws_session_deadline,
+                                    ws_shutdown_rx,
+                                    Arc::clone(&state.overload),
+                                    ws_fragment_policy,
+                                    &adaptive_buf,
+                                    ws_client_trust_session,
+                                    ws_deflate_session,
+                                    None,
+                                ))
+                                .await;
+                                drop(driver_guard);
+                                relay_result
+                            }
+                        }
                     }
                 };
                 if let Err(e) = relay_result {
@@ -20365,12 +20460,30 @@ pub(crate) struct MeshBackendWsHandshake {
 type UnixBackendWsStream = WebSocketStream<WsActivityIo<tokio::net::UnixStream>>;
 
 #[cfg(unix)]
+pub(crate) enum UnixBackendWsTransport {
+    /// RFC 6455 HTTP/1.1 upgrade over an admitted `UnixStream`.
+    Http1 {
+        stream: UnixBackendWsStream,
+        conn_lease: unix_backend_pool::UnixWebSocketConnLease,
+    },
+    /// RFC 8441 Extended CONNECT (`:protocol=websocket`) over a dedicated 1:1
+    /// h2c carrier on an admitted `UnixStream`. The `UnixBackendConnectionPool`
+    /// driver holds the target's physical-connection slot; dropping
+    /// `driver_guard` on session end or error bounds driver teardown even if
+    /// the peer stops reading.
+    H2c {
+        stream: MeshBackendWsStream,
+        driver_guard: unix_backend::UnixWebSocketH2cDriverGuard,
+        upgrade_status: u16,
+    },
+}
+
+#[cfg(unix)]
 pub(crate) struct UnixBackendWsHandshake {
-    pub stream: UnixBackendWsStream,
+    pub transport: UnixBackendWsTransport,
     pub negotiated_subprotocol: Option<hyper::header::HeaderValue>,
     pub backend_extensions: Option<hyper::header::HeaderValue>,
     pub backend_response_headers: HashMap<String, String>,
-    conn_lease: unix_backend_pool::UnixWebSocketConnLease,
 }
 
 /// Unified backend WebSocket handshake: a direct TCP/TLS upgrade (the pre-mesh /
@@ -20397,7 +20510,10 @@ impl WsBackendHandshake {
             Self::Direct(_) => Some(101),
             Self::Mesh(_) => None,
             #[cfg(unix)]
-            Self::Unix(_) => Some(101),
+            Self::Unix(handshake) => match &handshake.transport {
+                UnixBackendWsTransport::Http1 { .. } => Some(101),
+                UnixBackendWsTransport::H2c { upgrade_status, .. } => Some(*upgrade_status),
+            },
         }
     }
 
@@ -20893,11 +21009,95 @@ async fn connect_unix_websocket_backend(
     collect_hyper_response_headers(response.headers(), &mut backend_response_headers);
 
     Ok(UnixBackendWsHandshake {
-        stream,
+        transport: UnixBackendWsTransport::Http1 { stream, conn_lease },
         negotiated_subprotocol,
         backend_extensions,
         backend_response_headers,
-        conn_lease,
+    })
+}
+
+/// Open a dedicated RFC 8441 Extended CONNECT (`:protocol=websocket`,
+/// `:scheme=http`) WebSocket tunnel to an `http2`/`grpc`-declared Unix-domain
+/// socket backend.
+///
+/// Admission, connect, the peer's initial HTTP/2 `SETTINGS` preface,
+/// `SETTINGS_ENABLE_CONNECT_PROTOCOL` observation, and the Extended CONNECT
+/// response head all share ONE `backend_connect_timeout_ms` establishment
+/// budget. If the peer does not advertise `SETTINGS_ENABLE_CONNECT_PROTOCOL`,
+/// the handshake fails closed with `ExtendedConnectUnsupported` (`502`) rather
+/// than downgrading to HTTP/1.1 or dialing the placeholder loopback authority.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn connect_unix_h2c_websocket_backend(
+    unix_pool: &unix_backend_pool::UnixBackendConnectionPool,
+    proxy: &Proxy,
+    env_config: &crate::config::EnvConfig,
+    socket_path: &str,
+    host_header: &str,
+    path_and_query: &str,
+    client_headers: &[(String, String)],
+    max_websocket_frame_size_bytes: usize,
+    max_websocket_message_size_bytes: usize,
+    websocket_write_buffer_size: usize,
+    idle_tracker: Option<Arc<WsIdleTracker>>,
+) -> Result<UnixBackendWsHandshake, Box<dyn std::error::Error + Send + Sync>> {
+    let mut ws_config = WebSocketConfig::default();
+    ws_config.max_frame_size = Some(max_websocket_frame_size_bytes);
+    ws_config.max_message_size = Some(max_websocket_message_size_bytes);
+    ws_config.write_buffer_size = websocket_write_buffer_size;
+    // Transparent relay: forward Ping to the peer; do not auto-answer locally
+    // (issue #2963). Matches every other backend WebSocket transport.
+    ws_config.auto_pong = false;
+
+    let path = if path_and_query.starts_with('/') {
+        path_and_query
+    } else {
+        "/"
+    };
+
+    let unix_backend_pool::UnixWebSocketH2cDial {
+        admitted: _admitted,
+        sender,
+        deadline,
+        timeout_ms,
+        driver_guard,
+    } = unix_pool
+        .dial_websocket_h2c(
+            proxy,
+            socket_path,
+            proxy.backend_connect_timeout_ms,
+            &env_config.mesh_unix_socket_allowed_roots,
+            &env_config.mesh_unix_socket_allowed_uids,
+        )
+        .await
+        .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?;
+
+    let ws_tunnel = hbone_pool::open_unix_h2c_ws_connect_stream_within(
+        sender,
+        deadline,
+        timeout_ms,
+        host_header,
+        path,
+        client_headers,
+    )
+    .await?;
+
+    let stream = WebSocketStream::from_raw_socket(
+        WsActivityIo::new(ws_tunnel.tunnel, idle_tracker),
+        tokio_tungstenite::tungstenite::protocol::Role::Client,
+        Some(ws_config),
+    )
+    .await;
+
+    Ok(UnixBackendWsHandshake {
+        transport: UnixBackendWsTransport::H2c {
+            stream,
+            driver_guard,
+            upgrade_status: ws_tunnel.status_code,
+        },
+        negotiated_subprotocol: ws_tunnel.negotiated_subprotocol,
+        backend_extensions: ws_tunnel.backend_extensions,
+        backend_response_headers: ws_tunnel.backend_response_headers,
     })
 }
 
@@ -30956,6 +31156,15 @@ pub(crate) fn x_gateway_error_for_backend_failure(
 /// route-timeout phase is not `dispatch`) is `request_timeout`, never
 /// `backend_timeout`, so the token does not blame a backend that was never
 /// asked.
+///
+/// A gateway dispatch-policy refusal taken before any backend dial (the
+/// backend egress policy denying a resolved address, a DestinationRule
+/// `http1MaxPendingRequests` overflow, and the like) is `connection_failure`, never `backend_error`: no
+/// backend was reached (issue #7645). Its `connection_error` bit stays `false`
+/// on purpose, because that bit also drives `retry_on_connect_failure` and
+/// connect-class circuit-breaker accounting, neither of which may fire for a
+/// terminal, health-neutral gateway refusal; the token is therefore decided
+/// from the recorded dispatch outcome instead.
 pub(crate) fn x_gateway_error_for_response(
     ctx: &RequestContext,
     connection_error: bool,
@@ -30968,9 +31177,22 @@ pub(crate) fn x_gateway_error_for_response(
         && ctx.route_request_timeout_before_backend()
     {
         Some(X_GATEWAY_ERROR_REQUEST_TIMEOUT)
+    } else if !connection_error && status >= 500 && pre_dial_dispatch_policy_refusal(ctx) {
+        Some(crate::retry::OBS_CONNECTION_FAILURE)
     } else {
         x_gateway_error_for_backend_failure(connection_error, status)
     }
+}
+
+/// Whether this request's only backend dispatch outcome is a gateway
+/// dispatch-policy refusal that never reached a backend: the latest attempt is
+/// `DispatchPolicyRejected` and no attempt put the request on the wire or got
+/// a backend response.
+#[inline]
+fn pre_dial_dispatch_policy_refusal(ctx: &RequestContext) -> bool {
+    ctx.backend_dispatch_state() == crate::plugins::BackendDispatchState::PreWireFailure
+        && ctx.last_backend_dispatch_error_class()
+            == Some(crate::retry::ErrorClass::DispatchPolicyRejected)
 }
 
 /// Insert or replace the gateway-owned `X-Gateway-Error` value after generic
@@ -35909,6 +36131,32 @@ pub fn adapt_auth_reject_for_openai_envelope(
     (status_code, adapted_body, headers)
 }
 
+/// Name the authentication plugin behind a missing-credential `401` in the
+/// request's diagnostic reference, but only when exactly one authentication
+/// plugin applied: then that plugin is the one whose credential was missing.
+/// With several applicable mechanisms no single plugin refused the request,
+/// so `rejection.plugin` stays absent (issue #7690). Only the reference name
+/// is recorded: the `401` itself is gateway-authored, never an origin
+/// representation.
+fn note_sole_missing_credential_plugin(
+    auth_plugins: &[Arc<dyn Plugin>],
+    ctx: &RequestContext,
+    applicable_auth_plugin_count: usize,
+) {
+    if applicable_auth_plugin_count != 1 {
+        return;
+    }
+    let Some(slot) = ctx.diagnostic_slot() else {
+        return;
+    };
+    if let Some(plugin) = auth_plugins
+        .iter()
+        .find(|plugin| plugin.authentication_applies(ctx))
+    {
+        slot.note_rejecting_plugin(plugin.name());
+    }
+}
+
 fn missing_authentication_reject(
     auth_plugins: &[Arc<dyn Plugin>],
     ctx: &RequestContext,
@@ -37140,6 +37388,12 @@ pub async fn run_authentication_phase_with_envelope(
                     let used_missing_reject = server_reject.is_none() && last_reject.is_none();
                     if let Some(plugin) = server_reject_plugin.or(last_reject_plugin) {
                         crate::diagnostic_ref::note_rejecting_plugin(ctx, plugin.as_ref());
+                    } else if used_missing_reject {
+                        note_sole_missing_credential_plugin(
+                            auth_plugins,
+                            ctx,
+                            applicable_auth_plugin_count,
+                        );
                     }
                     let mut reject = server_reject
                         .or(last_reject)
@@ -37212,6 +37466,11 @@ pub async fn run_authentication_phase_with_envelope(
                 {
                     None
                 } else {
+                    note_sole_missing_credential_plugin(
+                        auth_plugins,
+                        ctx,
+                        applicable_auth_plugin_count,
+                    );
                     let reject = missing_authentication_reject(auth_plugins, ctx);
                     Some(adapt_auth_reject_for_openai_envelope(
                         uses_openai_auth_error_envelope,
@@ -43022,52 +43281,12 @@ async fn handle_proxy_request_inner(
     // Unix-socket backend (a Sidecar `ingress[]` `defaultEndpoint: unix://…`,
     // carried on the selected target's reserved `mesh.unix_socket` tag).
     //
-    // **`http`-declared Unix ingress now serves WebSockets** (issue #3732): the
-    // WS dial loop has a dedicated Unix branch that runs the full admission gate
-    // and then an ordinary RFC 6455 upgrade over the admitted `UnixStream`.
+    // Both `http` (HTTP/1.1 RFC 6455 upgrade) and `http2`/`grpc` (h2c RFC 8441
+    // Extended CONNECT) Unix ingress targets dispatch through the WebSocket
+    // handler's dedicated Unix branch below, where admission, protocol tagging,
+    // authority validation, and `SETTINGS_ENABLE_CONNECT_PROTOCOL` checks all
+    // fail closed without downgrading or dialing the loopback placeholder.
     //
-    // **The `http2`/`grpc`-declared form stays refused.** That socket speaks h2c
-    // prior-knowledge only, so the upgrade would have to be RFC 8441 Extended
-    // CONNECT over the h2c carrier — not implemented. It is refused HERE rather
-    // than downgraded to an H1 upgrade the app cannot answer: silently changing
-    // the wire protocol the listener declared is exactly the fail-open the Unix
-    // transport gate exists to prevent. The target's `host:port` is also a
-    // placeholder nothing listens on (on a sidecar it is the gateway's OWN
-    // inbound listener port), so a fallback dial would loop the proxy back into
-    // itself. Mirrors the `hbone_required` / `mesh_mtls_required` contract: a
-    // mesh-tagged target that cannot dispatch over its own transport is refused,
-    // never downgraded.
-    //
-    // gRPC is NOT gated here (issue #3261): an `http2`/`grpc`-declared listener
-    // dispatches natively over h2c through the generic path's Unix branch, and
-    // an `http`-declared (HTTP/1.1) one is refused with a clean gRPC
-    // UNAVAILABLE by the direct-dispatch mesh-transport screen further down
-    // (`GrpcMeshDispatch::RefuseUnixSocketHttp1`), which produces a
-    // protocol-correct trailers response instead of this 502.
-    if request_protocol == ProxyProtocol::WebSocket
-        && upstream_target.as_deref().is_some_and(|target| {
-            unix_backend::target_is_unix_backend(target)
-                && unix_backend::target_unix_backend_is_h2c(target)
-        })
-    {
-        warn!(
-            proxy_id = %proxy.id,
-            "h2c unix-socket backend target cannot serve a WebSocket upgrade (RFC 8441 \
-             Extended CONNECT over the unix h2c carrier is unimplemented); refusing rather \
-             than downgrading to HTTP/1.1 or dialing the placeholder loopback address"
-        );
-        // This refusal precedes any backend dispatch, so release a HALF_OPEN
-        // probe slot `check_circuit_breaker` may have claimed — otherwise
-        // repeated refusals leak `half_open_in_flight` slots and wedge the
-        // breaker (same reason the HBONE / mesh-mTLS refusals do it).
-        cb_probe.release_neutral();
-        ctx.terminal_record.mark_counted();
-        record_request(&state, 502);
-        return Ok(build_response(
-            StatusCode::BAD_GATEWAY,
-            r#"{"error":"Bad Gateway","message":"h2c unix-socket backend does not support WebSocket dispatch"}"#,
-        ));
-    }
     // Check if this is a WebSocket upgrade request. WebSocket is a runtime
     // flavor in the new scheme-decoupled model — any HTTP-family proxy
     // (plaintext `http` or TLS `https`) can serve WebSocket upgrades; the
@@ -54042,8 +54261,9 @@ fn buffered_backend_response_from_eager_collect(
 /// * Genuine connect-refused / DNS / TLS / pool / protocol failures stay 502
 ///   with the generic unavailable body.
 ///
-/// Path-specific overlays (DNS wording, H3 "request failed") may replace the
-/// 502 body; they must not override the 503/504 pairs.
+/// Path-specific overlays (H3 "request failed") may replace the 502 body;
+/// they must not override the 503/504 pairs. The backend DNS preflight uses
+/// the generic body (issue #7691).
 ///
 /// gRPC keeps its protocol-appropriate Trailers-Only / `DEADLINE_EXCEEDED`
 /// shape and does not use this mapper.
@@ -54108,7 +54328,7 @@ pub(crate) fn http_backend_dispatch_error_response(
         connection_error: !retry::request_reached_wire(error_class),
         backend_resolved_ip: resolved_ip,
         error_class: Some(error_class),
-        request_on_wire: retry::request_reached_wire(error_class),
+        request_on_wire: retry::transport_failure_reached_wire(error_class),
         buffered_trailers: None,
     }
 }
@@ -54361,7 +54581,10 @@ fn backend_dns_resolution_failed_response(
     );
     retry::BackendResponse {
         status_code: 502,
-        body: ResponseBody::buffered(br#"{"error":"Backend DNS resolution failed"}"#.to_vec()),
+        // The documented generic body for the refused/DNS/TLS/pool/protocol
+        // classes (docs/error_classification.md, issue #7691). The DNS class
+        // stays visible in logs, metrics and diagnostic references.
+        body: ResponseBody::buffered(br#"{"error":"Backend unavailable"}"#.to_vec()),
         headers: HashMap::new(),
         connection_error: !policy_rejected,
         backend_resolved_ip: None,
@@ -81240,6 +81463,8 @@ mod tests {
         let probe = BackendCapabilityProbeTarget::from_proxy(&proxy, Some(&target));
         let mut record = BackendCapabilityRecord::default();
         record.plain_http.h3 = ProtocolSupport::Supported;
+        // The downgrade needs a proven TCP fallback to land.
+        record.plain_http.h2_tls = ProtocolSupport::Supported;
         registry.upsert(probe.key.clone(), record);
 
         assert!(
@@ -82306,6 +82531,7 @@ mod tests {
             trust_bundles: None,
             mesh: None,
             http_tls_listen_ports: Default::default(),
+            stream_tls_alpn_disabled_ports: Default::default(),
             mesh_revision: None,
             node_waypoint_udp_steer_destinations: Vec::new(),
             node_waypoint_udp_destination_routes: Vec::new(),

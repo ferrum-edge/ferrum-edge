@@ -11,7 +11,7 @@ use ferrum_edge::plugins::utils::metadata_redaction::{
     INTERNAL_ONLY_METADATA_KEY_PREFIX, REDACTED_PLACEHOLDER, is_dedup_internal_metadata_key,
     is_internal_only_metadata_key, is_mesh_metrics_internal_metadata_key, is_sensitive_header_name,
     is_sensitive_metadata_key_with_extras, metadata_value_is_redacted, parse_extras_list,
-    strip_dedup_internal_metadata,
+    parse_safe_metadata_keys, strip_dedup_internal_metadata,
 };
 use ferrum_edge::plugins::{RequestContext, TransactionSummary};
 use serde_json::{Map, Value, json};
@@ -1006,4 +1006,165 @@ fn builtin_safe_metadata_keys_stay_sorted_unique_and_found() {
         assert!(is_gateway_published_metadata_name(key), "{key:?}");
     }
     assert!(!is_builtin_safe_metadata_name("a2a.unlisted_7150"));
+}
+
+/// Issue #7654: plugin-owned, value-free fields documented for transaction
+/// logs are reviewed built-in names, so log sinks emit their values instead of
+/// `[REDACTED]`. The request_size_limiting names come from the plugin's own
+/// constants so a renamed key cannot silently fall off the allowlist.
+#[test]
+fn documented_plugin_log_fields_are_reviewed_builtin_names() {
+    use ferrum_edge::plugins::request_size_limiting::{
+        REJECTION_INSTANCE_METADATA_KEY, REJECTION_LIMIT_METADATA_KEY,
+        REJECTION_OBSERVED_METADATA_KEY, REJECTION_REASON_METADATA_KEY,
+    };
+    use ferrum_edge::plugins::utils::metadata_redaction::metadata_value_is_redacted_with;
+
+    for key in [
+        REJECTION_REASON_METADATA_KEY,
+        REJECTION_INSTANCE_METADATA_KEY,
+        REJECTION_LIMIT_METADATA_KEY,
+        REJECTION_OBSERVED_METADATA_KEY,
+        "mirror_error",
+    ] {
+        assert!(
+            !metadata_value_is_redacted_with(key, &[], &[]),
+            "{key} must be emitted by default"
+        );
+        // The operator deny list still wins.
+        assert!(
+            metadata_value_is_redacted_with(key, &[], &[key.to_string()]),
+            "{key} must stay redactable by FERRUM_LOG_REDACT_METADATA_KEYS"
+        );
+    }
+
+    // The request_mirror summary names are reviewed only on the mirror's own
+    // summary, which request_mirror rebuilds from gateway-derived values. On
+    // any other record the same name may hold an operator-chosen value (a
+    // `workload_metrics` custom tag), which keeps needing the allowlist, and
+    // the name stays usable in operator config.
+    use ferrum_edge::plugins::utils::metadata_redaction::{
+        MIRROR_SUMMARY_SAFE_METADATA_KEYS, is_gateway_published_metadata_name,
+        metadata_value_is_redacted_for_summary_with,
+    };
+    for pair in MIRROR_SUMMARY_SAFE_METADATA_KEYS.windows(2) {
+        assert!(pair[0] < pair[1], "{pair:?} must be sorted and unique");
+    }
+    for key in MIRROR_SUMMARY_SAFE_METADATA_KEYS {
+        assert!(
+            !metadata_value_is_redacted_for_summary_with(key, true, &[], &[]),
+            "{key}"
+        );
+        assert!(
+            metadata_value_is_redacted_for_summary_with(key, true, &[], &[key.to_string()]),
+            "{key} must stay redactable on a mirror summary"
+        );
+        assert!(
+            metadata_value_is_redacted_for_summary_with(key, false, &[], &[]),
+            "{key}"
+        );
+        assert!(metadata_value_is_redacted_with(key, &[], &[]), "{key}");
+        assert!(
+            !metadata_value_is_redacted_for_summary_with(key, false, &[key.to_string()], &[]),
+            "{key} must be admitted on other records by an allowlist entry"
+        );
+        assert!(!is_gateway_published_metadata_name(key), "{key}");
+        assert!(
+            ferrum_edge::plugins::mesh::workload_metrics::WorkloadMetrics::new(
+                &serde_json::json!({ "custom_tags": { *key: "operator-value" } })
+            )
+            .is_ok(),
+            "a workload_metrics custom tag named {key} must stay valid"
+        );
+    }
+
+    // End to end through the native serializer and a flattening schema.
+    let metadata: HashMap<String, String> = MIRROR_SUMMARY_SAFE_METADATA_KEYS
+        .iter()
+        .map(|key| (key.to_string(), "operator-value-7654".to_string()))
+        .collect();
+    let primary = summary_with(metadata.clone());
+    let mut mirror = summary_with(metadata);
+    mirror.mirror = true;
+    let flatten = json!({
+        "summary_type": "http",
+        "metadata": { "mode": "flatten", "prefix": "meta_" }
+    });
+    for key in MIRROR_SUMMARY_SAFE_METADATA_KEYS {
+        assert_eq!(
+            serialize_native(&primary)["metadata"][key],
+            REDACTED_PLACEHOLDER,
+            "{key} on a primary summary"
+        );
+        assert_eq!(
+            serialize_native(&mirror)["metadata"][key],
+            "operator-value-7654",
+            "{key} on a mirror summary"
+        );
+        let flat_key = format!("meta_{key}");
+        assert_eq!(
+            serialize_schema(&primary, flatten.clone())[&flat_key],
+            REDACTED_PLACEHOLDER
+        );
+        assert_eq!(
+            serialize_schema(&mirror, flatten.clone())[&flat_key],
+            "operator-value-7654"
+        );
+    }
+
+    // ai_token_metrics keys under a non-default `metadata_prefix` are not
+    // built-in names; they need an operator allowlist entry, as documented.
+    for key in ["llm_model", "llm_total_tokens", "llm_provider"] {
+        assert!(metadata_value_is_redacted_with(key, &[], &[]), "{key}");
+        assert!(
+            !metadata_value_is_redacted_with(key, &["llm_*".to_string()], &[]),
+            "{key} must be admitted by a `llm_*` allowlist entry"
+        );
+    }
+}
+
+/// Issue #7693: payload names in `FERRUM_LOG_SAFE_METADATA_KEYS` are reported
+/// as payload fields, not as credential-shaped names.
+#[test]
+fn safe_metadata_allowlist_separates_payload_from_credential_shaped_entries() {
+    let parsed = parse_safe_metadata_keys(Some(
+        "session_id, request_body, Response_Body, tenantx_*, key_private".into(),
+    ));
+    assert_eq!(parsed.accepted, vec!["tenantx_*"]);
+    assert_eq!(parsed.rejected, vec!["session_id", "key_private"]);
+    assert_eq!(parsed.payload, vec!["request_body", "response_body"]);
+}
+
+/// Issue #7693: both `run` and `validate` parse the metadata allowlist right
+/// after logging is initialized, so its ignored-entry warnings are startup
+/// output rather than appearing with the first request that logs a custom
+/// metadata key. `gateway_entry.rs` is compiled into the binary only, so this
+/// pins the two call sites in its source.
+#[test]
+fn run_and_validate_parse_the_metadata_allowlist_at_startup() {
+    let source = include_str!("../../../src/gateway_entry.rs");
+    let validate = source
+        .split("if let Some(cli::Command::Validate(args)) = &cli.command {")
+        .nth(1)
+        .expect("validate branch");
+    let (validate_branch, run_path) = validate
+        .split_once("// Resolve secrets before initializing non-blocking logging")
+        .expect("run path after the validate branch");
+    for (name, body) in [("validate", validate_branch), ("run", run_path)] {
+        let init = body
+            .find("init_logging()")
+            .unwrap_or_else(|| panic!("{name}: logging init"));
+        let parse = body
+            .find("metadata_redaction::init_operator_metadata_lists()")
+            .unwrap_or_else(|| panic!("{name} must parse the metadata allowlist at startup"));
+        assert!(parse > init, "{name}: parse after logging is initialized");
+    }
+    let validate_call = validate_branch
+        .find("metadata_redaction::init_operator_metadata_lists()")
+        .unwrap();
+    let execute = validate_branch.find("cli::execute_validate(args)").unwrap();
+    assert!(
+        validate_call < execute,
+        "validate reports it before validating"
+    );
 }

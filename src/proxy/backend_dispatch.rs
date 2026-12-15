@@ -709,18 +709,20 @@ pub(crate) fn health_context_for_selection<'a>(
     port_scope: Option<u16>,
 ) -> HealthContext<'a> {
     let proxy_passive = health_checker.passive_state(&proxy.namespace, &proxy.id);
-    let max_ejection_percent = LoadBalancerCache::max_ejection_percent_resolved_from(
-        balancers,
-        &proxy.namespace,
-        upstream_id,
-        proxy,
-        port_scope,
-    );
+    let (max_ejection_percent, min_health_percent) =
+        LoadBalancerCache::passive_ejection_bounds_resolved_from(
+            balancers,
+            &proxy.namespace,
+            upstream_id,
+            proxy,
+            port_scope,
+        );
 
     HealthContext {
         active_unhealthy: &health_checker.active_unhealthy_targets,
         proxy_passive,
         max_ejection_percent,
+        min_health_percent,
     }
 }
 
@@ -1773,6 +1775,14 @@ fn select_next_retry_target_filtered(
         request.base_hash_key
     };
 
+    let (max_ejection_percent, min_health_percent) =
+        LoadBalancerCache::passive_ejection_bounds_resolved_from(
+            &epoch.load_balancer,
+            &proxy.namespace,
+            upstream_id,
+            proxy,
+            retry_override_port,
+        );
     let health_ctx = HealthContext {
         active_unhealthy: &state.health_checker.active_unhealthy_targets,
         proxy_passive: state
@@ -1781,13 +1791,8 @@ fn select_next_retry_target_filtered(
         // Same precedence as the steady-state path and `passive_health_for_target`
         // (per-port > per-subset > upstream). `retry_override_port` is already
         // `Some` only when a live per-port override covers the retried target.
-        max_ejection_percent: LoadBalancerCache::max_ejection_percent_resolved_from(
-            &epoch.load_balancer,
-            &proxy.namespace,
-            upstream_id,
-            proxy,
-            retry_override_port,
-        ),
+        max_ejection_percent,
+        min_health_percent,
     };
 
     let selected = if let Some(subset_name) = proxy.upstream_subset.as_deref() {

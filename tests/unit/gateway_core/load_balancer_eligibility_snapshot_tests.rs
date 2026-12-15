@@ -69,6 +69,7 @@ fn ejection(tick: u64, target: &UpstreamTarget) -> PassiveEjection {
         host: target.host.clone(),
         port: target.port,
         consecutive_generation: None,
+        consecutive_bucket: None,
     }
 }
 
@@ -104,6 +105,7 @@ fn active_ejection_and_recovery_invalidate_cached_snapshot() {
         active_unhealthy: &active,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     // Warm the snapshot with everything healthy.
@@ -167,6 +169,7 @@ fn unrelated_upstream_active_failure_does_not_touch_this_balancer() {
         active_unhealthy: &active,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
     assert_eq!(
         selected_hosts(&lb, Some(&ctx), 12),
@@ -206,11 +209,13 @@ fn active_snapshot_is_not_reused_across_different_active_maps() {
         active_unhealthy: &map_a,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
     let ctx_b = HealthContext {
         active_unhealthy: &map_b,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
     // Cache A's (all-healthy) projection, then swap maps with no mutation in
     // between: B's ejection must still be honored.
@@ -260,6 +265,7 @@ fn passive_ejection_and_recovery_invalidate_cached_projection() {
         active_unhealthy: &active,
         proxy_passive: Some(Arc::clone(&ps)),
         max_ejection_percent: None,
+        min_health_percent: None,
     };
     assert_eq!(
         selected_hosts(&lb, Some(&ctx), 16),
@@ -349,11 +355,13 @@ fn passive_projection_is_isolated_per_proxy_on_a_shared_balancer() {
         active_unhealthy: &active,
         proxy_passive: Some(Arc::clone(&ps_a)),
         max_ejection_percent: None,
+        min_health_percent: None,
     };
     let ctx_b = HealthContext {
         active_unhealthy: &active,
         proxy_passive: Some(Arc::clone(&ps_b)),
         max_ejection_percent: None,
+        min_health_percent: None,
     };
 
     // Proxy A ejects target 1; proxy B ejects target 2. Interleave selections
@@ -411,6 +419,7 @@ fn passive_projection_is_isolated_per_proxy_on_a_shared_balancer() {
         active_unhealthy: &active,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
     assert_eq!(
         selected_hosts(&lb, Some(&ctx_none), 12),
@@ -493,6 +502,7 @@ fn max_ejection_cap_readmits_earliest_then_lowest_index_from_cached_projection()
         active_unhealthy: &active,
         proxy_passive: Some(Arc::clone(&ps)),
         max_ejection_percent: Some(50),
+        min_health_percent: None,
     };
     assert_eq!(
         selected_hosts(&lb, Some(&ctx), 16),
@@ -505,6 +515,7 @@ fn max_ejection_cap_readmits_earliest_then_lowest_index_from_cached_projection()
         active_unhealthy: &active,
         proxy_passive: Some(Arc::clone(&ps)),
         max_ejection_percent: None,
+        min_health_percent: None,
     };
     let sel = lb
         .select("", Some(&ctx_no_cap))
@@ -560,6 +571,7 @@ fn duplicate_host_port_targets_are_both_ejected_by_one_passive_entry() {
         active_unhealthy: &active,
         proxy_passive: Some(Arc::clone(&ps)),
         max_ejection_percent: None,
+        min_health_percent: None,
     };
     for _ in 0..32 {
         let sel = lb.select("", Some(&ctx)).expect("selection");
@@ -601,6 +613,7 @@ fn vec_path_above_bitset_limit_honors_active_passive_and_cap() {
         active_unhealthy: &active,
         proxy_passive: Some(Arc::clone(&ps)),
         max_ejection_percent: None,
+        min_health_percent: None,
     };
     let all: BTreeSet<String> = targets.iter().map(|t| t.host.clone()).collect();
     assert_eq!(selected_hosts(&lb, Some(&ctx), 2_000), all);
@@ -640,6 +653,7 @@ fn vec_path_above_bitset_limit_honors_active_passive_and_cap() {
         active_unhealthy: &active,
         proxy_passive: Some(Arc::clone(&ps)),
         max_ejection_percent: Some(1),
+        min_health_percent: None,
     };
     assert_eq!(selected_hosts(&lb, Some(&ctx_cap1), 2_000).len(), 195);
 
@@ -650,6 +664,7 @@ fn vec_path_above_bitset_limit_honors_active_passive_and_cap() {
         active_unhealthy: &active,
         proxy_passive: Some(Arc::clone(&ps)),
         max_ejection_percent: Some(0),
+        min_health_percent: None,
     };
     let seen = selected_hosts(&lb, Some(&ctx_cap0), 2_000);
     assert_eq!(seen.len(), 197);
@@ -702,6 +717,7 @@ fn passive_projection_table_evicts_beyond_cap_without_losing_correctness() {
                 active_unhealthy: &active,
                 proxy_passive: Some(Arc::clone(ps)),
                 max_ejection_percent: None,
+                min_health_percent: None,
             };
             let expected: BTreeSet<String> = (0..4)
                 .filter(|&t| t != i % 4)
@@ -776,6 +792,7 @@ fn active_unhealthy_generation_is_isolated_per_map_instance() {
         active_unhealthy: &ours,
         proxy_passive: None,
         max_ejection_percent: None,
+        min_health_percent: None,
     };
     let g0 = ours.generation();
     assert_eq!(

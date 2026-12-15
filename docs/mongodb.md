@@ -716,7 +716,7 @@ spec:
           image: docker.io/ferrumedge/ferrum-edge:1.1.1
           ports:
             - containerPort: 8000  # Proxy
-            - containerPort: 9000  # Admin API
+            # No admin port: admin binds 127.0.0.1 inside the pod by default.
           env:
             - name: FERRUM_MODE
               value: database
@@ -739,6 +739,19 @@ spec:
             - name: FERRUM_LOG_LEVEL
               value: info
 ```
+
+The Admin API listens on loopback inside the pod by default, so the example
+declares no admin `containerPort` and a Service could not reach one. Use
+`kubectl port-forward deploy/ferrum-edge 9000:9000` (which connects to the
+pod's loopback) for operator access and an exec probe
+(`["/app/ferrum-edge","health","-p","9000","--host","127.0.0.1"]`) for health
+checks. To reach admin from other pods, set `FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0`
+together with one of the protections described in
+[Kubernetes Deployment: Port Layout](kubernetes_deployment.md#port-layout):
+admin TLS with plaintext disabled (`FERRUM_ADMIN_HTTP_PORT=0`),
+`FERRUM_ADMIN_ALLOWED_CIDRS`, or the NetworkPolicy-backed
+`FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true` opt-in. Without one of them the gateway
+refuses to start.
 
 For MongoDB itself, consider using the [MongoDB Community Kubernetes Operator](https://github.com/mongodb/mongodb-kubernetes-operator) to manage replica sets.
 
@@ -865,6 +878,70 @@ If you insert `config_changes` documents by hand, write
 (`db.config_changes.insertOne({ sequence: 5, ... })`) is a `double`; an integral
 double is accepted for compatibility with that shell default, but `NumberLong`
 is the type Ferrum stores and the one to use.
+
+Never choose `<n>` yourself — not `max(sequence) + 1`, not any other value.
+Ferrum allocates every sequence from one counter document,
+`config_change_counters` `{_id: "global"}`, with an atomic `$inc`, and never
+checks `config_changes` for a value that is already used (the `sequence`
+indexes are not unique). A hand-picked value that the counter has not handed
+out is handed out again by the next Admin API write. Both records then share
+one sequence, and every gateway whose cursor already reached it never reads the
+Admin API write: the write is acknowledged (`201` with an
+`x-ferrum-config-cursor` header) and stored, but not served until a restart or
+another full reload, and no poll-failure metric reports it.
+
+Reserve the sequence from the counter instead, in the same transaction as the
+resource write and the change record. The counter update then serializes with
+Ferrum's own writers, so records commit in sequence order, no poller moves its
+cursor past a sequence that has not committed yet, and a change record can
+never land after (and so override) a later Admin API write to the same
+resource:
+
+```javascript
+const session = db.getMongo().startSession();
+session.withTransaction(() => {
+  const ferrum = session.getDatabase("ferrum");
+  // Write the resource document here, inside this transaction.
+  const { sequence } = ferrum.config_change_counters.findOneAndUpdate(
+    { _id: "global" },
+    { $inc: { sequence: NumberLong(1) } },
+    { upsert: true, returnDocument: "after" },
+  );
+  ferrum.config_changes.insertOne({
+    sequence,                     // already a NumberLong
+    namespace: "ferrum",
+    resource_type: "proxy",       // proxy | consumer | plugin_config | upstream | ...
+    resource_id: "my-proxy",
+    operation: "upsert",          // upsert | delete
+    created_at: new Date().toISOString(),
+  });
+});
+session.endSession();
+```
+
+If you cannot do all three in one transaction, write resources through the Admin API, or restart the
+gateways (or otherwise force a full reload) after a direct write instead of
+hand-writing a change record.
+
+If change records were already written with hand-picked sequences, the counter
+may be behind them, and the recipe above (like the next Admin API write) would
+hand out one of those values again. Catch the counter up first, then restart
+the gateways (or force a full reload) so a change that already reused a
+sequence is served. Read from the primary, or a lagging secondary can miss the
+newest hand-written record:
+
+```javascript
+const [top] = db.getSiblingDB("ferrum").config_changes
+  .find({}, { sequence: 1 }).readPref("primary")
+  .sort({ sequence: -1 }).limit(1).toArray();
+if (top) {
+  db.getSiblingDB("ferrum").config_change_counters.updateOne(
+    { _id: "global" },
+    { $max: { sequence: NumberLong(top.sequence.toString()) } },
+    { upsert: true },
+  );
+}
+```
 
 A `sequence` value that no reader can decode does not wedge the gateway: the
 full-reload fallback logs a warning and continues with a `0` watermark rather

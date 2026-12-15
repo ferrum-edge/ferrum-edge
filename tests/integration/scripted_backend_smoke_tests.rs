@@ -605,6 +605,155 @@ async fn in_process_harness_rejects_invalid_backend_allow_ips_override() {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
+// Regression (issue #7645): a backend hostname that resolves into a range the
+// backend egress policy forbids is refused before any dial. That refusal must
+// carry the documented coarse `X-Gateway-Error: connection_failure`, never
+// `backend_error` (no backend was reached), for idempotent and non-idempotent
+// methods alike.
+// ────────────────────────────────────────────────────────────────────────────
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_egress_policy_refusal_reads_connection_failure() {
+    // A live listener on the backend port counts connections, so a refusal
+    // that only looks like one (an ordinary connect failure, or a bypassed
+    // policy) cannot pass: the policy must refuse before any dial.
+    let reservation = reserve_port().await.expect("port");
+    let backend_port = reservation.port;
+    let listener = reservation.into_listener();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept_counter = Arc::clone(&accepted);
+    let accept_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            accept_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let yaml = file_mode_yaml_for_backend_with(backend_port, json!({"backend_host": "localhost"}));
+    let harness = GatewayHarness::builder()
+        .mode_in_process()
+        .file_config(yaml)
+        .env("FERRUM_BACKEND_ALLOW_IPS", "public")
+        .spawn()
+        .await
+        .expect("spawn in-process gateway");
+    harness
+        .wait_healthy(Duration::from_secs(5))
+        .await
+        .expect("healthy");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("client");
+    let url = format!("{}/api/egress", harness.proxy_base_url());
+    for method in [reqwest::Method::GET, reqwest::Method::POST] {
+        let response = client
+            .request(method.clone(), &url)
+            .body("payload")
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_GATEWAY,
+            "{method}: egress-policy refusal status"
+        );
+        let tokens: Vec<_> = response
+            .headers()
+            .get_all("x-gateway-error")
+            .iter()
+            .map(|value| value.to_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(
+            tokens,
+            vec!["connection_failure".to_string()],
+            "{method}: an egress-policy refusal never reached a backend"
+        );
+    }
+    assert_eq!(
+        accepted.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the egress policy must refuse before dialing the backend"
+    );
+    accept_task.abort();
+}
+
+// Issue #7645, WebSocket: an upgrade whose backend hostname resolves into a
+// range the egress policy forbids is refused before the dial (a literal
+// private `backend_host` is already refused at config load under `public`).
+// Its `502` carries the same `connection_failure` token as the HTTP refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_websocket_egress_policy_refusal_reads_connection_failure() {
+    let reservation = reserve_port().await.expect("port");
+    let backend_port = reservation.port;
+    let listener = reservation.into_listener();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accept_counter = Arc::clone(&accepted);
+    let accept_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            accept_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let yaml = file_mode_yaml_for_backend_with(backend_port, json!({"backend_host": "localhost"}));
+    let harness = GatewayHarness::builder()
+        .mode_in_process()
+        .file_config(yaml)
+        .env("FERRUM_BACKEND_ALLOW_IPS", "public")
+        .spawn()
+        .await
+        .expect("spawn in-process gateway");
+    harness
+        .wait_healthy(Duration::from_secs(5))
+        .await
+        .expect("healthy");
+    let authority = harness
+        .proxy_base_url()
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let mut stream = TcpStream::connect(&authority).await.expect("connect");
+    let upgrade = format!(
+        "GET /api/ws HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    stream
+        .write_all(upgrade.as_bytes())
+        .await
+        .expect("send upgrade");
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf))
+            .await
+            .expect("response head before timeout")
+            .expect("read");
+        assert!(read > 0, "connection closed before a response head");
+        head.extend_from_slice(&buf[..read]);
+    }
+    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+    assert!(
+        head.starts_with("http/1.1 502"),
+        "egress-denied upgrade must be refused with 502: {head}"
+    );
+    let tokens: Vec<_> = head
+        .lines()
+        .filter_map(|line| line.strip_prefix("x-gateway-error:"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        tokens,
+        vec!["connection_failure"],
+        "an egress-denied upgrade never reached a backend: {head}"
+    );
+    assert_eq!(
+        accepted.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the egress policy must refuse before dialing the backend"
+    );
+    accept_task.abort();
+}
+
+// ────────────────────────────────────────────────────────────────────────────
 // Regression: `stop_and_collect_logs` on the in-process backend must signal
 // shutdown without aborting the inner join task — same no-abort contract as
 // `Drop`. Codex P2 #8 flagged that the prior implementation aborted, which

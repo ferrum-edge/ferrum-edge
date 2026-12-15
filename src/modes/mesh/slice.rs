@@ -2597,11 +2597,20 @@ impl MeshSlice {
         // which can resolve no egress scope and leave `applicable_sidecar` `None`,
         // yet its ingress listeners were still resolved and need a local-service
         // anchor). The closure borrows the workload sets immutably and is pure.
+        let labels_are_configured = !request.labels.is_empty();
         let resolve_local_inbound = |spiffe: &str| -> (Vec<Workload>, Vec<MeshService>) {
             let local_cluster = mesh
                 .multi_cluster
                 .as_ref()
                 .and_then(|mc| mc.local_cluster.as_deref());
+            if labels_are_configured {
+                warn_on_unmatched_local_workload_labels(
+                    &[&workloads],
+                    spiffe,
+                    &effective_labels,
+                    local_cluster,
+                );
+            }
             let local_workloads: Vec<Workload> =
                 resolve_local_workloads(&workloads, spiffe, &effective_labels, local_cluster)
                     .into_iter()
@@ -2757,10 +2766,15 @@ impl MeshSlice {
             .iter()
             .filter(|entry| service_entry_applies_to_workload(entry, effective_namespace))
             .flat_map(|entry| {
+                let mut resolved = entry.clone();
+                crate::modes::mesh::config::resolve_service_entry_workload_selector_from_workloads(
+                    &mut resolved,
+                    &mesh.workloads,
+                );
                 let Some(sidecar) = applicable_sidecar else {
-                    return vec![entry.clone()];
+                    return vec![resolved];
                 };
-                sidecar.narrow_service_entry(entry)
+                sidecar.narrow_service_entry(&resolved)
             })
             .collect();
         // A waypoint (NodeWaypoint or ServiceWaypoint) terminates requests for
@@ -2915,6 +2929,7 @@ impl MeshSlice {
                 service_entry_hosts: &service_entry_hosts,
                 sidecar_enforced,
                 dry_run: sidecar_dry_run,
+                identity_narrowing: request.enforce_sidecar_identity_narrowing,
             })
         });
 
@@ -4083,23 +4098,10 @@ fn narrow_workload_identities(
     admitted_services: &[MeshService],
     request: &MeshSliceRequest,
 ) -> Vec<Workload> {
-    let admitted_service_keys: HashSet<_> = admitted_services
+    let any_reachable = admitted_services
         .iter()
-        .map(|service| (service.namespace.as_str(), service.name.as_str()))
-        .collect();
-    let reachable_workloads: HashSet<(&str, &str, &SpiffeId)> = admitted_services
-        .iter()
-        .flat_map(|service| {
-            service.workloads.iter().map(move |workload| {
-                (
-                    service.namespace.as_str(),
-                    service.name.as_str(),
-                    &workload.spiffe_id,
-                )
-            })
-        })
-        .collect();
-    if !admitted_services.is_empty() && reachable_workloads.is_empty() {
+        .any(|service| !service.workloads.is_empty());
+    if !admitted_services.is_empty() && !any_reachable {
         warn!(
             node_id = %sanitize_startup_cause(
                 format!("{:?}", (request.node_id.as_str()).to_string()),
@@ -4127,6 +4129,34 @@ fn narrow_workload_identities(
             "Sidecar workload identity narrowing found no admitted services; slice workloads will be empty"
         );
     }
+    retain_admitted_service_workloads(workloads, admitted_services)
+}
+
+/// The workloads Sidecar identity narrowing keeps: those an admitted service
+/// lists in its `workloads[]`. Shared by the live slice
+/// ([`narrow_workload_identities`]) and the egress-scope diagnostics, so the
+/// two cannot disagree about which workload addresses are reachable
+/// (issue #7841).
+fn retain_admitted_service_workloads(
+    workloads: Vec<Workload>,
+    admitted_services: &[MeshService],
+) -> Vec<Workload> {
+    let admitted_service_keys: HashSet<_> = admitted_services
+        .iter()
+        .map(|service| (service.namespace.as_str(), service.name.as_str()))
+        .collect();
+    let reachable_workloads: HashSet<(&str, &str, &SpiffeId)> = admitted_services
+        .iter()
+        .flat_map(|service| {
+            service.workloads.iter().map(move |workload| {
+                (
+                    service.namespace.as_str(),
+                    service.name.as_str(),
+                    &workload.spiffe_id,
+                )
+            })
+        })
+        .collect();
     workloads
         .into_iter()
         .filter(|workload| {
@@ -4338,6 +4368,10 @@ struct EgressScopeBuildContext<'a> {
     service_entry_hosts: &'a BTreeMap<String, ServiceEntryHostOwner>,
     sidecar_enforced: bool,
     dry_run: bool,
+    /// Whether the slice narrows workload identities to the admitted
+    /// services (`FERRUM_MESH_SIDECAR_IDENTITY_NARROWING`). Under dry-run it
+    /// previews the narrowing enforcement would apply.
+    identity_narrowing: bool,
 }
 
 fn build_sidecar_egress_scope_snapshot(
@@ -4353,6 +4387,7 @@ fn build_sidecar_egress_scope_snapshot(
         service_entry_hosts,
         sidecar_enforced,
         dry_run,
+        identity_narrowing,
     } = ctx;
     let (scoped_services, scoped_service_entries, scoped_destination_rules) = match admitted {
         Some(admitted) => (
@@ -4370,7 +4405,14 @@ fn build_sidecar_egress_scope_snapshot(
                 .service_entries
                 .iter()
                 .filter(|entry| service_entry_applies_to_workload(entry, workload_namespace))
-                .flat_map(|entry| sidecar.narrow_service_entry(entry))
+                .flat_map(|entry| {
+                    let mut resolved = entry.clone();
+                    crate::modes::mesh::config::resolve_service_entry_workload_selector_from_workloads(
+                        &mut resolved,
+                        &mesh.workloads,
+                    );
+                    sidecar.narrow_service_entry(&resolved)
+                })
                 .collect();
             // The operator-facing egress-scope snapshot must report the SAME
             // admitted set the live slice serves, so it runs the one shared
@@ -4404,6 +4446,14 @@ fn build_sidecar_egress_scope_snapshot(
         .filter(|workload| workload.namespace == workload_namespace)
         .cloned()
         .collect();
+    // The live registry is built after identity narrowing removed the
+    // workloads of services the Sidecar does not admit; report the same
+    // reachable addresses (issue #7841).
+    let scoped_workloads = if identity_narrowing {
+        retain_admitted_service_workloads(scoped_workloads, &scoped_services)
+    } else {
+        scoped_workloads
+    };
 
     let baseline_local_services = mesh
         .services
@@ -8861,6 +8911,27 @@ pub(crate) fn workload_is_local(
     sidecar_labels: &BTreeMap<String, String>,
     local_cluster: Option<&str>,
 ) -> bool {
+    if !workload_has_local_identity(workload, local_spiffe, local_cluster) {
+        return false;
+    }
+    if sidecar_labels.is_empty() {
+        return true;
+    }
+    !workload.selector.labels.is_empty()
+        && workload
+            .selector
+            .labels
+            .iter()
+            .all(|(k, v)| sidecar_labels.get(k) == Some(v))
+}
+
+/// The identity half of [`workload_is_local`]: same SPIFFE id, same cluster,
+/// and not a remote-provenance record. Labels are checked separately.
+fn workload_has_local_identity(
+    workload: &Workload,
+    local_spiffe: &str,
+    local_cluster: Option<&str>,
+) -> bool {
     // Remote discovery stamps this non-serialized marker at ingestion. Check it
     // before the payload-controlled cluster name: a remote endpoint may claim
     // the local cluster name and must never become a loopback inbound route.
@@ -8875,15 +8946,78 @@ pub(crate) fn workload_is_local(
     {
         return false;
     }
+    true
+}
+
+/// Label keys that keep this sidecar's own-identity workloads from matching
+/// its configured labels (issue #7636).
+///
+/// [`workload_is_local`] requires every label the workload record carries — on
+/// Kubernetes, the Pod's complete label set — to be present with the same
+/// value in `FERRUM_MESH_WORKLOAD_LABELS`. A Deployment adds the
+/// controller-generated `pod-template-hash`, so a literal `app=…,version=…`
+/// value silently matches no workload and every inbound route for the local
+/// Service is skipped (HTTP 404). This returns the label keys a same-identity
+/// candidate carries that the configured labels omit entirely, so the miss can
+/// be reported. A key present with a different value is not reported: during
+/// a rollout the new Pod's sidecar legitimately names a `pod-template-hash`
+/// that discovery has not observed yet. Empty when labels are unset or nothing
+/// is same-identity. Only keys are returned, never values.
+pub(crate) fn local_workload_label_gaps<'a>(
+    workloads: impl IntoIterator<Item = &'a Workload>,
+    local_spiffe: &str,
+    sidecar_labels: &BTreeMap<String, String>,
+    local_cluster: Option<&str>,
+) -> BTreeSet<String> {
     if sidecar_labels.is_empty() {
-        return true;
+        return BTreeSet::new();
     }
-    !workload.selector.labels.is_empty()
-        && workload
-            .selector
-            .labels
-            .iter()
-            .all(|(k, v)| sidecar_labels.get(k) == Some(v))
+    workloads
+        .into_iter()
+        .filter(|w| workload_has_local_identity(w, local_spiffe, local_cluster))
+        .flat_map(|w| w.selector.labels.iter())
+        .map(|(key, _)| key)
+        .filter(|key| !sidecar_labels.contains_key(*key))
+        .cloned()
+        .collect()
+}
+
+/// Warn when operator-supplied workload labels match none of this sidecar's own
+/// workload records because they omit label keys those records carry (issue
+/// #7636). Call only with labels the operator configured
+/// (`FERRUM_MESH_WORKLOAD_LABELS`, echoed as explicit request labels), never
+/// with an inferred intersection: with the variable unset, the intersection of
+/// a rolling Deployment's old and new replicas legitimately lacks
+/// `pod-template-hash`, and that is the shared-SPIFFE ambiguity guard working,
+/// not a misconfiguration. `sources` may overlap; a record matched in any of
+/// them silences the warning. The event goes through `warn_sampled!`, which
+/// also emits it at DEBUG unsampled.
+pub(crate) fn warn_on_unmatched_local_workload_labels(
+    sources: &[&[Workload]],
+    local_spiffe: &str,
+    configured_labels: &BTreeMap<String, String>,
+    local_cluster: Option<&str>,
+) {
+    if configured_labels.is_empty() {
+        return;
+    }
+    let all = || sources.iter().flat_map(|source| source.iter());
+    if all().any(|w| workload_is_local(w, local_spiffe, configured_labels, local_cluster)) {
+        return;
+    }
+    let gaps = local_workload_label_gaps(all(), local_spiffe, configured_labels, local_cluster);
+    if gaps.is_empty() {
+        return;
+    }
+    crate::warn_sampled!(
+        local_spiffe = ?local_spiffe,
+        unmatched_label_keys = ?gaps,
+        "No local workload matches FERRUM_MESH_WORKLOAD_LABELS: workloads with this sidecar's \
+         identity carry label keys the configured set omits, so no inbound route is \
+         materialized for the local Service (requests return 404). FERRUM_MESH_WORKLOAD_LABELS \
+         must list the Pod's complete label set, including controller-generated labels such as \
+         pod-template-hash, or be left unset."
+    );
 }
 
 /// The local workload(s) backing this sidecar, identified precisely — or an
@@ -12575,6 +12709,8 @@ mod tests {
                     ports: HashMap::new(),
                     labels: HashMap::new(),
                     network: None,
+                    weight: None,
+                    locality: None,
                 }],
                 resolution: Resolution::Static,
                 location: ServiceEntryLocation::MeshExternal,

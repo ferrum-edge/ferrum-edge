@@ -134,7 +134,7 @@ Contributing to Ferrum Edge itself.
 | [udp_internal_profile.md](udp_internal_profile.md) | `bench-udp-profile` UDP internal profiling |
 | [h2_cpu_profile.md](h2_cpu_profile.md) | Manual H2 and gRPC CPU profile workflow |
 | [mesh_runtime_benchmark.md](mesh_runtime_benchmark.md) | Mesh data-plane head-to-head benchmark methodology |
-| [codeql-extraction-diagnostic.md](codeql-extraction-diagnostic.md) | Rust CodeQL extraction diagnostic |
+| [codeql-extraction-diagnostic.md](codeql-extraction-diagnostic.md) | Rust CodeQL extraction diagnostic (dated study; lane retired) |
 | [unit_compile_diagnostics.md](unit_compile_diagnostics.md) | Retained CI unit-test compilation diagnostics |
 | [native_cache_envelope.md](native_cache_envelope.md) | Native compiler-cache container-envelope proof (dated study; lane retired) |
 | [native_compiler_store_transfer.md](native_compiler_store_transfer.md) | Native compiler-store transfer proof (dated study; lane retired) |
@@ -242,6 +242,9 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
   ([patch](upstream-hyper-patches/009-h2-client-conn-task-box/hyper-h2-client-conn-task-box.patch))
 - 010 — [reset only the stream on HTTP/2 CONNECT with nonzero Content-Length](upstream-hyper-patches/010-h2-connect-content-length-stream-reset/README.md)
   ([patch](upstream-hyper-patches/010-h2-connect-content-length-stream-reset/hyper-h2-connect-content-length-stream-reset.patch))
+- 011 — [flush HTTP/1 bytes buffered by the write re-check before yielding](upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/README.md)
+  (upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143),
+  [patch](upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/hyper-h1-flush-buffered-write-before-yield.patch))
 
 ### h2
 

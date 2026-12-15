@@ -12236,9 +12236,9 @@ mod inner {
             after_sequence: u64,
         ) -> Result<IncrementalResult, anyhow::Error> {
             if !self.replica_set_configured() {
-                anyhow::bail!(
-                    "standalone MongoDB uses non-transactional config_changes writes; forcing full reload"
-                );
+                return Err(anyhow::Error::new(
+                    crate::config::db_backend::StandaloneMongoIncrementalUnsupported,
+                ));
             }
             let start = std::time::Instant::now();
             let poll_timestamp = crate::time_compat::UtcTimestamp::now();
@@ -16887,8 +16887,14 @@ mod inner {
                         let upstream_ids = self
                             .load_collection_ids_filtered("upstreams", ns_filter.clone())
                             .await?;
-                        self.plugin_configs().delete_many(ns_filter.clone()).await?;
+                        // Proxies go first: a reload that reads proxies after
+                        // their delete sees no route (404), whatever it reads
+                        // of plugin configs. Only a read that straddles both
+                        // deletes (proxies before, plugin configs after) can
+                        // still pair a route with missing plugins; only a
+                        // replica set closes that.
                         self.proxies().delete_many(ns_filter.clone()).await?;
+                        self.plugin_configs().delete_many(ns_filter.clone()).await?;
                         self.consumers().delete_many(ns_filter.clone()).await?;
                         // Namespace wipe releases every consumer identity reservation
                         // in the namespace.

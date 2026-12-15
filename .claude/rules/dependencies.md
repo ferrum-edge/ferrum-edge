@@ -26,7 +26,7 @@ Full policy: `docs/dependency-policy.md`. These are the load-bearing rules.
   `[patch.crates-io]` in `Cargo.toml`: `sqlx-core 0.9.1`, `reqwest 0.13.4`,
   `h3 0.0.8`, `h3-quinn 0.0.10`, `tungstenite 0.29.0`,
   `tokio-tungstenite 0.29.0`, `dimpl 0.6.1`, `hyper-util 0.1.21`
-  (patches 001–002), `hyper 1.10.0` (patches 001–010), and `h2 0.4.20` (coalescing,
+  (patches 001–002), `hyper 1.10.0` (patches 001–011), and `h2 0.4.20` (coalescing,
   assigned-send-capacity, and reset-origin patches).
 - Each patch has a retirement plan under `docs/upstream-*-patches/` and a row in
   the inventory table in `docs/dependency-policy.md` plus a matching entry in
@@ -250,6 +250,13 @@ sections:
 - Tungstenite `auto_pong` opt-out (issue #2963): vendored `--lib auto_pong`,
   `tests/unit/gateway_core/websocket_auto_pong_tests.rs`, and functional
   H1/H2/H3 Ping transparency tests in `functional_websocket_test.rs`.
+- Tungstenite client subprotocol verification (a `101` that selects no offered
+  subprotocol is valid; the offer spans every field line):
+  vendored `handshake::client::tests::subprotocol_*` (compiled by the Vendored
+  Patch Regressions job, whose filters do not select them yet: run with
+  `--lib subprotocol`), `tests/unit/gateway_core/websocket_backend_tests.rs`,
+  and `test_websocket_unselected_subprotocol_offer_is_not_a_backend_failure` in
+  `functional_websocket_test.rs`.
 - Tungstenite/tokio-tungstenite fragment accounting + incomplete-message bounds
   (GHSA-qq94-2gv2-phh6): `tests/unit/gateway_core/websocket_fragment_metering_tests.rs`
   (every vendored `--lib fragment` / `--lib incomplete_message` case through the

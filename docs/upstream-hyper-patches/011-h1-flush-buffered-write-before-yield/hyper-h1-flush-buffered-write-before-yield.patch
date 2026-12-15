@@ -1,0 +1,54 @@
+diff --git a/src/proto/h1/conn.rs b/src/proto/h1/conn.rs
+index 1b00b4dcf..bcb4e7d8a 100644
+--- a/src/proto/h1/conn.rs
++++ b/src/proto/h1/conn.rs
+@@ -592,6 +592,11 @@ where
+         self.io.can_buffer()
+     }
+ 
++    /// Whether bytes are sitting in the write buffer waiting to be flushed.
++    pub(crate) fn has_buffered_write(&self) -> bool {
++        self.io.has_buffered_write()
++    }
++
+     pub(crate) fn write_head(&mut self, head: MessageHead<T::Outgoing>, body: Option<BodyLength>) {
+         if let Some(encoder) = self.encode_head(head, body) {
+             self.state.writing = if !encoder.is_eof() {
+diff --git a/src/proto/h1/dispatch.rs b/src/proto/h1/dispatch.rs
+index 76ed43697..eab79cffb 100644
+--- a/src/proto/h1/dispatch.rs
++++ b/src/proto/h1/dispatch.rs
+@@ -206,8 +206,15 @@ where
+                 // we need to check it again. If we simply proceeded, the case of an unbuffered
+                 // writer where flush is always ready would cause us to hot loop.
+                 if self.poll_write(cx)?.is_pending() {
+-                    // write is pending, so it is safe to yield and rely on wake-up from connection
+-                    // futures.
++                    // That write can have buffered bytes before going pending: a body that
++                    // reached end-of-stream between the two write polls buffers the end of the
++                    // message here, and then the write goes pending on the *next* message.
++                    // Yielding without flushing would strand those bytes in the write buffer
++                    // until the peer gives up, since the wake-ups we then rely on are for
++                    // reads. Flush what was just buffered before yielding.
++                    if self.conn.has_buffered_write() {
++                        let _ = self.poll_flush(cx)?;
++                    }
+                     return Poll::Ready(Ok(()));
+                 }
+             }
+diff --git a/src/proto/h1/io.rs b/src/proto/h1/io.rs
+index 3abd99a5e..d83f72a79 100644
+--- a/src/proto/h1/io.rs
++++ b/src/proto/h1/io.rs
+@@ -158,6 +158,11 @@ where
+         self.write_buf.buffer(buf)
+     }
+ 
++    /// Whether there are bytes waiting in the write buffer to be flushed.
++    pub(crate) fn has_buffered_write(&self) -> bool {
++        self.write_buf.remaining() > 0
++    }
++
+     pub(crate) fn can_buffer(&self) -> bool {
+         self.flush_pipeline || self.write_buf.can_buffer()
+     }

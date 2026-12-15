@@ -562,6 +562,8 @@ diagnosable.
 
 In database **and control-plane** mode, if a **full** config load is rejected by the runtime-config validation contract (a reachable backend served a semantically-invalid snapshot — e.g. a partial/direct-DB write) **or by typed SQL row decoding** (a reachable backend served an undecodable row — e.g. malformed JSON in a column) the gateway keeps serving the last known-good config **and keeps the admin API writable**: `db_available` stays true because admin writes are the in-band repair path for the offending resource. Re-enabling writes is gated on any deferred schema migration applying first, so a reachable backend whose schema is still pending keeps writes blocked while `config_rejected` stays set. The rejection also skips failover (the same invalid snapshot lives on every replica). The authenticated `/health` detail then carries `config_rejected: true` and `status: "degraded"` (the boolean detail is authenticated-only; the coarse `degraded` status is also visible unauthenticated). The flag is sticky and clears only after an accepted authoritative **full** reload (an accepted incremental poll does not clear it). While the backend is later unreachable (`admin_writes_enabled` false) the `config_rejected` detail is suppressed so it never advertises the writable repair path during an outage, even though the underlying flag remains set. A genuine connectivity failure is unaffected and still flips `admin_writes_enabled` to false. Startup still fails loudly for undecodable rows (backup bootstrap is not eligible), matching the non-transient decode policy.
 
+While `admin_writes_enabled` is false because a database poll failed, every config-database mutation (CRUD, API specs, `POST /batch`, `POST /restore`) is refused before its handler runs with `503 {"error": "Database is currently unavailable — admin API is temporarily read-only", "failure_class": "connectivity"}`. Nothing was written; retry once a poll succeeds. `failure_class` is the same retryable class restore uses for its own connectivity aborts ([admin_backup_restore.md](admin_backup_restore.md)).
+
 In **database** mode a stored `plugin_configs` row that the shared plugin **construction** gate refuses (unknown key, bad regex, out-of-range value) is **quarantined** rather than fatal **only when the plugin's failure policy is `OptionalFailOpen`** (metrics, tracing, alerting and other instrumentation; log sinks are `KeepLastKnownGood` and are never quarantined): the serving-mode full load drops that row, logs one `error!` naming the plugin, its config id, and the constructor error, omits it from the plugin cache, and raises `config_rejected`. The process therefore reaches its admin listener with the offending row still visible through `GET /plugins/config/{id}` and deletable through `DELETE /plugins/config/{id}`, which is the in-band repair path. `config_rejected` is *not* cleared by a later accepted reload that still had to quarantine a row. A refused `FailClosed` or `KeepLastKnownGood` row, and any unknown or retired plugin name, is **never** quarantined: the serving-mode load rejects the whole snapshot and the process refuses to start, because silently omitting an authentication, authorization or traffic-policy plugin would serve requests without the control the operator configured. Repair those rows out of band (directly in the database) before restarting. Control-plane mode **rejects** every unconstructible snapshot outright, so such a row is never broadcast to the data-plane fleet.
 
 A malformed `FailClosed` / `KeepLastKnownGood` row therefore never yields a serving snapshot with that plugin omitted, on any path: a cold start without `FERRUM_DB_CONFIG_BACKUP_PATH` exits before any proxy or admin listener binds; a cold start with a usable backup serves the backup generation — security plugins included — with `config_rejected` raised and admin writes available for in-band repair; and a hot reload whose authoritative full load contains such a row never reaches `update_config`, so the complete previous runtime generation keeps serving. End-to-end coverage lives in `tests/functional/functional_plugin_quarantine_test.rs`.
@@ -685,6 +687,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 
 ## ACME-Issued Certificates
 
+> **Published artifacts do not include ACME issuance.** Release images and binaries (including the `-ebpf` and `-ebpf-tools` image variants) are built with `--features cloud-secrets` and without the optional `acme` Cargo feature. On them, ACME certificate import (`/admin/tls/acme/certificates`) and `acme://` TLS sources work, but `POST /admin/tls/acme/orders`, order finalization and `POST /admin/tls/acme/renew/{cert_id}` return `501`, and `FERRUM_ACME_AUTO_RENEW_ENABLED` renews nothing. To issue or renew through Ferrum, build with the feature: `docker build --build-arg FEATURES=acme,cloud-secrets .` or `cargo build --release --features acme,cloud-secrets` (to replace an `-ebpf` or `-ebpf-tools` image, build the matching Dockerfile target, `runtime-ebpf` or `runtime-ebpf-tools`, with `--build-arg FEATURES=acme,cloud-secrets,ebpf`).
+
 Ferrum persists issued ACME certificates in the same TLS store directory used by managed TLS records. Imported records can be referenced from any TLS source field:
 
 ```bash
@@ -736,7 +740,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   http://localhost:9000/admin/tls/acme/orders
 ```
 
-Creating orders requires the optional `acme` Cargo feature. Every ACME endpoint must be an absolute `https` URL without userinfo or a fragment. Hosts must use an ordinary DNS name or a canonical IP literal; percent-encoded hosts and ambiguous legacy numeric IPv4 spellings (including integer, abbreviated, mixed-radix, and overflow forms) are rejected before DNS or network activity. Ferrum deliberately applies a fail-closed same-origin transition policy: `newNonce`, `newAccount`, `newOrder`, account, order, authorization, challenge, finalize, certificate, and optional directory endpoints must use the configured directory's normalized host and effective port. Different paths and queries are allowed; a host or port transition is rejected. Persisted credentials must contain that exact normalized directory URL and a same-origin account URL. Legacy credentials containing an embedded `urls` endpoint set are rejected and must be recreated from the configured directory.
+Creating orders requires the optional `acme` Cargo feature, which published release artifacts do not include (see the note at the top of this section). Every ACME endpoint must be an absolute `https` URL without userinfo or a fragment. Hosts must use an ordinary DNS name or a canonical IP literal; percent-encoded hosts and ambiguous legacy numeric IPv4 spellings (including integer, abbreviated, mixed-radix, and overflow forms) are rejected before DNS or network activity. Ferrum deliberately applies a fail-closed same-origin transition policy: `newNonce`, `newAccount`, `newOrder`, account, order, authorization, challenge, finalize, certificate, and optional directory endpoints must use the configured directory's normalized host and effective port. Different paths and queries are allowed; a host or port transition is rejected. Persisted credentials must contain that exact normalized directory URL and a same-origin account URL. Legacy credentials containing an embedded `urls` endpoint set are rejected and must be recreated from the configured directory.
 
 Every new ACME connection bypasses the DNS cache and has one 30-second wall-clock budget covering the complete fresh A/AAAA lookup plus all concrete TCP attempts. Ferrum screens the entire answer for non-public addresses before applying an explicit 64-address cardinality limit; mixed or excessive answers are rejected whole and never truncated. Each approved candidate is checked again immediately before its concrete socket is opened, and each attempt receives only the shared deadline's remaining time. This covers stalled resolution, candidate-count amplification, DNS rebinding, and mixed public/private answers without first-answer pinning. The original hostname remains the rustls SNI and certificate-verification identity. Redirects are not followed and any redirect response is rejected.
 
@@ -763,6 +767,8 @@ Only an active order (`pending_challenges`, `ready`, or `processing`) can be fin
 
 Finalize is idempotent for an order that is already complete. When the stored order is `valid`, was finalized into the certificate this request resolves to, and the stored certificate carries the same `order_url` — so it is the certificate this CA order produced — the endpoint returns `200` with the same `{order, certificate}` body as a fresh finalization. A repeated finalize after one that already succeeded is answered before any directory request. When a renewal or a concurrent finalize completes the same CA order while this request is in its directory I/O, the request still performs that I/O, then finds the order and certificate already published and also returns `200` — with or without `allow_overwrite` (without it, the existing certificate record is left as it is instead of returning `409`). Every other terminal or changed order — `failed`, `cancelled`, a `valid` order whose certificate came from another order or is missing, a deleted or rewritten order — and an existing certificate record from another CA order still return `409`.
 
+An order that re-issues the certificate record it targets replaces that record without `allow_overwrite`: the order's own `certificate_id` names the existing record, the finalize request does not redirect it to another id, the order asks the same ACME directory for the same domain set, and the record has not been rewritten since the order was created (so a stale order never replaces a newer certificate; the write is also pinned to the record revision read before the directory requests). That is the order `POST /admin/tls/acme/renew/{cert_id}` creates, so a forced renewal is finalized like any other order. Any other existing certificate record under the target id needs `allow_overwrite: true`, and without it finalize returns `409` before any directory request, so the CA never issues a certificate that cannot be published.
+
 The order is persisted under the `certificate_id` the request names (else its own `certificate_id`, else the order id); finalizing returns `409` before any directory request when that certificate's latest order is another active order, because the finalized order would otherwise hide it from renewal.
 
 The private key and CSR are generated when the order is created and stored with the order, which is what makes finalization retryable after a crash. They are never returned by any endpoint and never appear in `GET /admin/tls/acme/orders` output. An order whose material is missing or unusable is rejected with `400` before any directory request using a fixed diagnostic that never describes the material.
@@ -776,7 +782,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   http://localhost:9000/admin/tls/acme/renew/edge-cert
 ```
 
-Ferrum resolves ACME account credentials in order: (1) `existing_account_credentials_json` supplied in the request, (2) persisted credentials from the latest order for that certificate, and (3) the shared `acme-accounts.json` account store when `certificate.account_id` is present, creating a new account only when none are available. The request accepts the same `challenge_type` values as order creation. The response is a new order whose selected challenges must become reachable before calling `/admin/tls/acme/orders/{id}/finalize`.
+Ferrum resolves ACME account credentials in order: (1) `existing_account_credentials_json` supplied in the request, (2) persisted credentials from the latest order for that certificate, and (3) the shared `acme-accounts.json` account store when `certificate.account_id` is present, creating a new account only when none are available. The request accepts the same `challenge_type` values as order creation. The response is a new order whose selected challenges must become reachable before calling `/admin/tls/acme/orders/{id}/finalize`. Finalizing it replaces the existing `edge-cert` record with the newly issued certificate; it needs no `allow_overwrite`.
 
 Automatic renewal can be enabled with `FERRUM_ACME_AUTO_RENEW_ENABLED=true`. The scheduler reuses persisted account credentials — the certificate's own account from the shared `acme-accounts.json` store, falling back to the latest order's credentials only when that store has none for the account — renews certificates inside `FERRUM_ACME_RENEW_WHEN_REMAINING_DAYS`, and finalizes HTTP-01/TLS-ALPN-01 renewals after Ferrum stores their challenge material. For DNS-01 renewals, set `FERRUM_ACME_DNS01_HOOK_COMMAND` to an executable that creates and cleans up provider TXT records; Ferrum passes the challenge through `FERRUM_ACME_DNS01_*` environment variables, waits `FERRUM_ACME_DNS01_PROPAGATION_SECONDS`, then finalizes the order.
 
@@ -1482,7 +1488,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 The Admin API validates `listen_port` at creation and update time:
 - **409 Conflict** if the port is already used by another stream proxy
 - **409 Conflict** if the port conflicts with a gateway reserved port (proxy HTTP/HTTPS, admin HTTP/HTTPS, or CP gRPC)
-- **409 Conflict** if the port is already bound by another process on the host (OS-level probe)
+- **409 Conflict** if the port is already bound by another process on the host (OS-level probe). The probe is skipped in CP mode and for a namespace this gateway does not serve (`x-ferrum-namespace-unserved`), whose listeners run on other hosts
 
 In **CP mode**, the gateway reserved port and OS-level checks are skipped since stream proxies run on remote Data Plane nodes.
 
@@ -2059,8 +2065,8 @@ Fields covered by the schema include:
 | `ai_transcript_audit` | `sink.endpoint_url` | structural URL |
 | `ai_transcript_audit` | `sink.custom_headers.*` | `[REDACTED]` |
 | `api_chargeback_sink` | `clickhouse.insert_query_params.*` | `[REDACTED]` (credential-*named* keys are already rejected at admission; the values stay arbitrary) |
-| `proxy_alerts` | `channels.*.url` | structural URL (`channels.*.webhook_url` is caught wholesale by the name heuristic and projects as `[REDACTED]`) |
-| `proxy_alerts` | `channels.*.headers.*`, `channels.*.body_template` | `[REDACTED]` |
+| `proxy_alerts` | `channels.*.url`, `channels.*.api_url` | structural URL (`channels.*.webhook_url` is caught wholesale by the name heuristic and projects as `[REDACTED]`) |
+| `proxy_alerts` | `channels.*.routing_key`, `channels.*.api_key`, `channels.*.headers.*`, `channels.*.body_template` | `[REDACTED]` |
 | `request_transformer` | `rules.*.value` | `[REDACTED]` (header, query and body values are written into the upstream request and may carry a backend credential; `operation`, `target` and `new_key` stay visible, while `key` is already masked by the name heuristic) |
 | `mesh_route_dispatch` | `rules.*.request_transform.*.value` | `[REDACTED]` (same reason as `request_transformer`) |
 | `mesh_route_dispatch` | `rules.*.match.headers.*`, `rules.*.match.without_headers.*`, `rules.*.match.query_params.*` | `[REDACTED]` for a bare-string operand; an `{exact\|prefix\|regex}` operand keeps its match kind and masks the value |
@@ -2317,11 +2323,11 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 The backup output can be passed unchanged to `POST /batch` (additive) or `POST /restore` (full replacement). Backup resources always include `id`s; restore requires them, while batch generates them if a caller strips them. [admin_backup_restore.md](admin_backup_restore.md) is the full reference; in summary:
 
 - **Backup is audited unconditionally**, independent of `FERRUM_ADMIN_AUDIT_ENABLED`; if no audit sink accepts the success record, the export returns `503` with no attachment. See [Audit Log](#audit-log).
-- **Strict `resources` filter.** Malformed, duplicate, or unknown filter tokens fail closed with `400`.
+- **Strict `resources` filter.** A malformed `resources` parameter (key-only, repeated, or not strictly percent-decodable) and unknown filter tokens fail closed with `400`. Inside the one `resources=` value, empty segments and a token listed twice are ignored, so `resources=proxies,proxies` and `resources=proxies,` select the same classes as `resources=proxies`; neither can widen the export.
 - **Closed restore envelope.** `POST /restore` rejects unknown top-level keys with `400` before anything is deleted.
 - **Validate, snapshot, then replace.** Restore validates the payload and snapshots the current namespace under a persistent namespace guard before the destructive clear; if the snapshot cannot be taken it aborts with `503` before deleting anything.
 
-Two destructive-restore exceptions to know: restoring a backup without an `api_specs` section into a namespace that still holds specs requires `?confirm_api_spec_deletion=true`, and an **absent** `gateway_trust_bundles` array leaves trust untouched while a **present** one (including an empty one, which revokes) is authoritative. A full export carries the namespace's registry row (`namespace_registry`), which restore writes back only into the namespace it came from ([details](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)); stored API-spec documents go through the same extension admission a spec submit runs; `ferrum-edge validate --backup <file>` runs the same payload admission offline ([details](admin_backup_restore.md#checking-a-backup-offline--ferrum-edge-validate---backup)); and [MongoDB restore refuses malformed split identities](admin_backup_restore.md#mongodb-restore-refuses-malformed-split-identities).
+Destructive-restore exceptions to know: restoring a backup without an `api_specs` section into a namespace that still holds specs requires `?confirm_api_spec_deletion=true`, an unconditional restore on MongoDB without `FERRUM_MONGO_REPLICA_SET` requires `?confirm_non_atomic=true` (it cannot be committed atomically, so routes may briefly be served without their plugins), and an **absent** `gateway_trust_bundles` array leaves trust untouched while a **present** one (including an empty one, which revokes) is authoritative. A full export carries the namespace's registry row (`namespace_registry`), which restore writes back only into the namespace it came from ([details](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)); stored API-spec documents go through the same extension admission a spec submit runs; `ferrum-edge validate --backup <file>` runs the same payload admission offline ([details](admin_backup_restore.md#checking-a-backup-offline--ferrum-edge-validate---backup)); and [MongoDB restore refuses malformed split identities](admin_backup_restore.md#mongodb-restore-refuses-malformed-split-identities).
 
 ### Read-only configuration export (`GET /config/export`)
 
@@ -2669,8 +2675,8 @@ curl -H "Authorization: Bearer $DIAGNOSTICS_TOKEN" \
   "schema_version": "ferrum.diagnostic_ref.v1",
   "ref": "fd1_3f9c2a7e5b1d4c8a9e0f6b2d7c4a1e5f",
   "namespace": "ferrum",
-  "created_at": "2026-09-27T10:15:02.114Z",
-  "expires_at": "2026-09-27T10:30:02.114Z",
+  "created_at": "2026-09-27T10:15:02.114273Z",
+  "expires_at": "2026-09-27T10:30:02.114273Z",
   "protocol": "http2",
   "status": 502,
   "gateway_error": "connection_failure",
@@ -2690,6 +2696,11 @@ curl -H "Authorization: Bearer $DIAGNOSTICS_TOKEN" \
   }
 }
 ```
+
+`created_at` and `expires_at` are RFC 3339 UTC instants at the precision the
+gateway recorded: 3, 6 or 9 fractional digits, whichever is exact, and none on
+a whole second. They are never rounded, so a client that bracketed its request
+with its own clock can bind the record to that window (#7619).
 
 `detail.attempts` lists every backend attempt in dispatch order (at most 8;
 `detail.attempts_omitted` counts the rest), each with its dispatch outcome, the
@@ -2746,8 +2757,11 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:9000/cluster
 
 Returns all currently connected Data Plane nodes and Mesh nodes. Each registry is independent: a node that subscribes to both `ConfigSync.Subscribe` (DP) and `MeshConfigSync.MeshSubscribe` (mesh) appears in both arrays with separate `connected_at` timestamps.
 
-Both subscription services require the request's trimmed `node_id` to equal the
-authenticated bearer JWT's `sub`. A mismatched identity is rejected before
+Both subscription services require the request's `node_id` to equal the
+authenticated bearer JWT's `sub` (surrounding whitespace is ignored in the
+comparison). The `node_id` must also be non-empty printable ASCII, so one with
+surrounding whitespace is still refused, with `INVALID_ARGUMENT` when it
+otherwise matches. A mismatched identity is rejected before
 registration and cannot replace another node's `GET /cluster` entry. Built-in
 DP token minting uses the node ID as `sub`; external issuers must do the same.
 

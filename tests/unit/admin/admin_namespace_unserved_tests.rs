@@ -560,3 +560,102 @@ async fn control_plane_status_reports_no_active_namespace() {
         "a CP must not claim that other namespaces are unrouted"
     );
 }
+
+fn tcp_proxy_payload(id: &str, listen_port: u16) -> Value {
+    json!({
+        "id": id,
+        "backend_scheme": "tcp",
+        "backend_host": "127.0.0.1",
+        "backend_port": 5432,
+        "listen_port": listen_port,
+    })
+}
+
+/// Issue #7716: the OS-level port probe asks whether *this host* can bind the
+/// port. A stream proxy in a namespace this gateway does not serve is bound by
+/// that namespace's own gateways on other hosts, so a port held on this host
+/// (here by a stand-in for the gateway's own listener) must not refuse it.
+/// The served namespace keeps the probe.
+#[tokio::test]
+#[serial_test::serial(admin_unserved_namespace_observability_lock)]
+async fn unserved_namespace_stream_proxy_skips_the_host_port_probe() {
+    ferrum_edge::admin::reset_unserved_namespace_observability_for_test();
+    let temp_dir = TempDir::new().unwrap();
+    let db = sqlite_store(&temp_dir, "unserved_port_probe.db").await;
+    let (base, _sd) = start_admin(database_state(db, "ferrum")).await;
+    let held = std::net::TcpListener::bind("0.0.0.0:0").expect("hold a host port");
+    let port = held.local_addr().unwrap().port();
+
+    let (status, _, body) = request(
+        reqwest::Method::POST,
+        &base,
+        "/proxies",
+        Some("ferrum"),
+        Some(&tcp_proxy_payload("served-tcp", port)),
+    )
+    .await;
+    assert_eq!(status, 409, "the served namespace keeps the probe: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("is not available on the host")),
+        "{body}"
+    );
+
+    let (status, unserved, body) = request(
+        reqwest::Method::POST,
+        &base,
+        "/proxies",
+        Some("other"),
+        Some(&tcp_proxy_payload("other-tcp", port)),
+    )
+    .await;
+    assert_eq!(status, 201, "an unserved namespace skips the probe: {body}");
+    assert_eq!(unserved.as_deref(), Some("true"));
+
+    let (status, unserved, body) = request(
+        reqwest::Method::POST,
+        &base,
+        "/batch",
+        Some("other2"),
+        Some(&json!({"proxies": [tcp_proxy_payload("batch-tcp", port)]})),
+    )
+    .await;
+    assert_eq!(status, 201, "batch into an unserved namespace: {body}");
+    assert_eq!(unserved.as_deref(), Some("true"));
+
+    // API specs manage stream proxies too and share the probe.
+    let spec = |proxy_id: &str| {
+        json!({
+            "openapi": "3.1.0",
+            "info": {"title": proxy_id, "version": "1.0.0"},
+            "x-ferrum-proxy": tcp_proxy_payload(proxy_id, port),
+        })
+    };
+    let (status, _, body) = request(
+        reqwest::Method::POST,
+        &base,
+        "/api-specs",
+        Some("ferrum"),
+        Some(&spec("served-spec-tcp")),
+    )
+    .await;
+    assert_eq!(
+        status, 422,
+        "a served-namespace spec keeps the probe: {body}"
+    );
+    assert!(
+        body.to_string().contains("is not available on the host"),
+        "{body}"
+    );
+    let (status, _, body) = request(
+        reqwest::Method::POST,
+        &base,
+        "/api-specs",
+        Some("other3"),
+        Some(&spec("spec-tcp")),
+    )
+    .await;
+    assert_eq!(status, 201, "a spec in an unserved namespace: {body}");
+    drop(held);
+}

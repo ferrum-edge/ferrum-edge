@@ -91,7 +91,7 @@ File mode is inferred as a smart default â€” the lowest-precedence mode source â
 2. Process environment `FERRUM_MODE` (including values materialized from `FERRUM_MODE_FILE` / `_VAULT` / `_AWS` / `_AZURE` / `_GCP`)
 3. `FERRUM_MODE` in the selected `ferrum.conf`
 
-So `ferrum-edge run --settings ferrum.conf --spec resources.yaml` with `FERRUM_MODE=database` (or `cp`, etc.) in that settings file stays in that mode: the spec path is installed at CLI precedence, but mode inference never promotes the smart default over the conf file. The same rule applies to `validate`. When no mode is configured anywhere, `ferrum-edge run --spec resources.yaml` still infers file mode so a zero-config file-mode start works.
+So `ferrum-edge run --settings ferrum.conf --spec resources.yaml` with `FERRUM_MODE=database` (or `cp`, etc.) in that settings file stays in that mode: the spec path is installed at CLI precedence, but mode inference never promotes the smart default over the conf file. The same rule applies to `validate`. When no mode is configured anywhere, `ferrum-edge run --spec resources.yaml` still infers file mode so a zero-config file-mode start works. An empty or whitespace-only `FERRUM_MODE`, exported or in `ferrum.conf`, configures no mode: an exported `FERRUM_MODE=` neither hides the settings file's mode nor blocks this inference. A blank `--mode` is refused when the arguments are parsed. A whitespace-only `FERRUM_MODE` next to a suffixed source such as `FERRUM_MODE_FILE` is still refused as two sources; an exported empty one is not.
 
 ## validate
 
@@ -171,7 +171,7 @@ Validation passed.
 
 Resource discovery runs after external secret resolution and settings loading. A `FERRUM_FILE_CONFIG_PATH` in the selected `ferrum.conf` suppresses resource discovery, and `--spec` overrides the environment and settings file. A bare `ferrum-edge` invocation prints usage and exits nonzero; use `run`.
 
-**Externally sourced values are never printed.** Failure diagnostics name the base variable, the provider, and the reason, but not the source reference, even when a provider SDK echoes it (a one- or two-byte reference that cannot be removed safely causes the provider detail to be replaced with a fixed key-level failure). After materialization, externally sourced values are withheld from later settings and spec diagnostics, from warnings emitted during parsing (matched verbatim, trimmed, per list entry, case-normalized, and JSON-escaped), and from `validate` report fields. For example, a malformed `FERRUM_PROXY_HTTP_PORT_FILE` reports `Invalid FERRUM_PROXY_HTTP_PORT value <redacted: value from external secret source>. Expected a valid u16 integer`, and `FERRUM_MODE_FILE` containing `database` prints `Mode: <redacted: value from external secret source>` (`run` withholds its `Operating mode:` log line the same way). The overall result, including `Validation passed.` and spec counts, is unaffected. Rejection and startup diagnostics also withhold directly supplied scalar values, keeping field names, failure reasons, allowed bounds, and recovery guidance.
+**Externally sourced values are never printed.** Failure diagnostics name the base variable, the provider, and the reason, but not the source reference, even when a provider SDK echoes it (a one- or two-byte reference that cannot be removed safely causes the provider detail to be replaced with a fixed key-level failure). After materialization, externally sourced values are withheld from later settings and spec diagnostics, from warnings emitted during parsing (matched verbatim, trimmed, per list entry, case-normalized, and JSON-escaped), and from `validate` report fields. For example, a malformed `FERRUM_PROXY_HTTP_PORT_FILE` reports `Invalid FERRUM_PROXY_HTTP_PORT value <redacted: value from external secret source>. Expected a valid u16 integer`, and `FERRUM_MODE_FILE` containing `database` prints `Mode: <redacted: value from external secret source>` (`run` withholds its `Operating mode:` log line the same way). The overall result, including `Validation passed.` and spec counts, is unaffected. A value that is one of the public words its setting admits is not secret material and is not matched in text: `FERRUM_LOG_LEVEL_FILE` holding `info` (or `trace`, `debug`, `warn`, `error`, `off`) keeps `"level":"INFO"` in every log record. Diagnostics that render that setting by name still withhold its value. Rejection and startup diagnostics also withhold directly supplied scalar values, keeping field names, failure reasons, allowed bounds, and recovery guidance.
 
 ### Backup export check
 
@@ -217,7 +217,9 @@ Behaviour:
   namespace already owning the process-global `prometheus_metrics` instance,
   the `confirm_api_spec_deletion` confirmation for a backup without an
   `api_specs` section when the target holds specs, a conditional
-  restore's `If-Match`, and on standalone MongoDB whether the
+  restore's `If-Match`, the `confirm_non_atomic` confirmation an
+  unconditional restore into standalone MongoDB needs (`409`), and on
+  standalone MongoDB whether the
   `namespace_registry` section would change the registry row (`501`). On a control plane whose cached configuration carries a
   mesh model, restore also checks mesh references against that model.
 

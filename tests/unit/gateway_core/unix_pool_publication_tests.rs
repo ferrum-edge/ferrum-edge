@@ -22,6 +22,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use super::unix_fixture::{fixture_socket, fixture_tempdir};
+
 use ferrum_edge::config::db_loader::{IncrementalResult, NamespacedResourceId};
 use ferrum_edge::config::types::*;
 use ferrum_edge::proxy::{ConfigApplyOutcome, ProxyState};
@@ -43,7 +45,10 @@ struct HoldingPeer {
 
 impl HoldingPeer {
     fn bind(path: &Path) -> Self {
-        let listener = tokio::net::UnixListener::bind(path).expect("bind unix socket");
+        let listener = fixture_socket(
+            path,
+            tokio::net::UnixListener::bind(path).expect("bind unix socket"),
+        );
         let task = tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((stream, _)) = listener.accept().await {
@@ -306,7 +311,7 @@ fn delta_repointing_the_socket(socket_path: &str, stamp: UtcTimestamp) -> Increm
 /// `update_config`, so an `update_config`-only reconciliation missed it.
 #[tokio::test]
 async fn an_incremental_withdrawal_retires_the_pooled_unix_carrier() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -341,7 +346,7 @@ async fn an_incremental_withdrawal_retires_the_pooled_unix_carrier() {
 /// incrementally, it must still retire the carrier admitted for the old path.
 #[tokio::test]
 async fn an_incremental_socket_path_change_retires_the_old_carrier() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let moved = root.join("app-v2.sock");
@@ -376,7 +381,7 @@ async fn an_incremental_socket_path_change_retires_the_old_carrier() {
 /// to happen before that return.
 #[tokio::test]
 async fn a_same_timestamp_protocol_flip_retires_the_carrier_before_the_no_delta_return() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -406,7 +411,7 @@ async fn a_same_timestamp_protocol_flip_retires_the_carrier_before_the_no_delta_
 /// even though its upstream (and socket file) are untouched.
 #[tokio::test]
 async fn a_full_snapshot_proxy_deletion_retires_the_pooled_carrier() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -437,7 +442,7 @@ async fn a_full_snapshot_proxy_deletion_retires_the_pooled_carrier() {
 /// generation and must not disturb pooled carriers.
 #[tokio::test]
 async fn a_rejected_candidate_neither_advances_the_generation_nor_retires() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -476,7 +481,7 @@ async fn a_rejected_candidate_neither_advances_the_generation_nor_retires() {
 /// in-flight lease in the fleet on every tick.
 #[tokio::test]
 async fn an_unchanged_candidate_does_not_advance_the_generation() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
@@ -597,7 +602,7 @@ fn collect_live_omits_h1_when_effective_keep_alive_is_false() {
 /// pooled H1 carrier through the production `ProxyState` swap path.
 #[tokio::test]
 async fn update_config_keep_alive_false_retires_pooled_h1_carriers() {
-    let temp = tempfile::TempDir::new().expect("temp dir");
+    let temp = fixture_tempdir();
     let root = root_dir(&temp);
     let socket = root.join("app.sock");
     let _peer = HoldingPeer::bind(&socket);
