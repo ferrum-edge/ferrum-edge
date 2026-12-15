@@ -574,8 +574,12 @@ fn decode_and_validate_document(
     }
 
     ValidationPipeline::new(&mut config)
+        // The route-uniqueness check reports three kinds of conflict (a
+        // duplicate listen_path, an overlapping host+listen_path, overlapping
+        // host-only proxies); each is logged above the summary, which must not
+        // name only one of them (#7737).
         .validate_unique_listen_paths(ValidationAction::FatalCount(
-            "Configuration validation failed: {} duplicate listen_path(s) found",
+            "Configuration validation failed: {} route conflict(s) found (duplicate listen_path, overlapping host+listen_path, or overlapping host-only proxies)",
         ))
         .validate_unique_consumer_identities(ValidationAction::FatalCount(
             "Configuration validation failed: {} duplicate consumer identity(ies) found. Each consumer must have a unique username and unique custom_id.",

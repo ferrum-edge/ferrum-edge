@@ -118,7 +118,8 @@
       "gridPos": {"h": 6, "w": 6, "x": 0, "y": 8},
       "targets": [
         {
-          "expr": "sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\", status_code=~\"5..\"}[5m])) / clamp_min(sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\"}[5m])), 1)",
+          "expr": "sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\", status_code=~\"5..\"}[5m])) / (sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\"}[5m])) > 0)",
+          "instant": true,
           "legendFormat": "5xx ratio",
           "refId": "A"
         }
@@ -155,7 +156,8 @@
       "gridPos": {"h": 6, "w": 6, "x": 6, "y": 8},
       "targets": [
         {
-          "expr": "sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\", status_code=~\"4..\"}[5m])) / clamp_min(sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\"}[5m])), 1)",
+          "expr": "sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\", status_code=~\"4..\"}[5m])) / (sum(rate(ferrum_requests_total{namespace=~\"$namespace\", proxy_id=~\"$proxy_id\"}[5m])) > 0)",
+          "instant": true,
           "legendFormat": "4xx ratio",
           "refId": "A"
         }

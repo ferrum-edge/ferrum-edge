@@ -237,3 +237,80 @@ fn h3_websocket_retry_maps_helper_none_to_current_target_fallthrough() {
         "h3_websocket: retry_path_mismatch must still gate sleep, CB admission, and continue"
     );
 }
+
+/// Issue #7823: both WebSocket handlers report every dispatched handshake
+/// attempt (failed, retried or final) and the successful handshake to passive
+/// health and least-latency, with the breaker skipped because each site
+/// settles it separately. The success is reported only after the backend's
+/// permessage-deflate answer is accepted. The H1/H2 path is also covered end to end by the
+/// functional test `test_websocket_upgrade_failures_reach_passive_health`.
+#[test]
+fn websocket_handshake_outcomes_reach_passive_health() {
+    fn compact(source: &str) -> String {
+        source.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+    let failure_args = "&epoch.load_balancer,upstream_balancer.as_ref(),current_target.as_deref(),current_cb_target_key.as_deref(),ws_failure_status.as_u16(),ws_is_pre_wire,ws_outcome_error_class,";
+    let success_args = "&epoch.load_balancer,upstream_balancer.as_ref(),current_target.as_deref(),current_cb_target_key.as_deref(),backend_handshake.backend_upgrade_status().unwrap_or(StatusCode::SWITCHING_PROTOCOLS.as_u16()),false,None,";
+    for (label, source) in [
+        ("H1/H2", compact(include_str!("../../../src/proxy/mod.rs"))),
+        (
+            "H3",
+            compact(include_str!("../../../src/http3/websocket.rs")),
+        ),
+    ] {
+        let failure = source
+            .find(&format!(
+                "ifws_attempt_dispatched&&!ws_egress_denied{{{}",
+                if label == "H3" {
+                    "crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(&state,&proxy,"
+                } else {
+                    "backend_dispatch::record_backend_outcome_no_conn_end(&state,&proxy,"
+                }
+            ))
+            .unwrap_or_else(|| panic!("{label}: failed handshakes are reported"));
+        assert_eq!(
+            source
+                .matches("ifws_attempt_dispatched&&!ws_egress_denied{")
+                .count(),
+            1,
+            "{label}: one failure report per handshake attempt"
+        );
+        // Reported before the retry decision, so the attempt a retry rotates
+        // away from is reported too, against the target it was dialed to.
+        let retry_decision = failure
+            + source[failure..]
+                .find(if label == "H3" {
+                    "letretry_delay=proxy.retry.as_ref()"
+                } else {
+                    "letshould_retry_ws=ifletSome(retry_config)=&proxy.retry{"
+                })
+                .unwrap_or_else(|| panic!("{label}: the retry decision follows the report"));
+        assert!(
+            source[failure..retry_decision].contains(failure_args),
+            "{label}: the failure report carries the attempt's own outcome"
+        );
+        assert!(
+            !source[failure..retry_decision].contains("current_target="),
+            "{label}: the report precedes any retry rotation"
+        );
+        let success = source
+            .find(success_args)
+            .unwrap_or_else(|| panic!("{label}: the successful handshake is reported"));
+        assert_eq!(
+            source.matches(success_args).count(),
+            1,
+            "{label}: one success report per handshake"
+        );
+        // Reported only once the backend's permessage-deflate answer has been
+        // accepted; an invalid answer is reported as a protocol failure.
+        let deflate = source[..success]
+            .rfind("letws_deflate_negotiation=matchws_deflate_termination{")
+            .unwrap_or_else(|| panic!("{label}: the success follows the deflate negotiation"));
+        assert!(
+            source[deflate..success].contains(
+                "current_cb_target_key.as_deref(),502,false,Some(retry::ErrorClass::ProtocolError),"
+            ),
+            "{label}: an invalid extension answer is reported as a failed handshake"
+        );
+    }
+}
