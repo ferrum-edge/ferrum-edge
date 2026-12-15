@@ -273,4 +273,7 @@ curl -s http://127.0.0.1:9000/metrics -o /dev/null -w '%{http_code}\n'   # expec
 ```
 
 `ferrum-edge validate` runs the same `EnvConfig` validation path as startup, so a
-setting refused at runtime is refused here too. See [cli.md](cli.md).
+setting refused at runtime is refused here too. See [cli.md](cli.md). Inside the
+published Docker images, add `--mode <mode>`: the images preset
+`FERRUM_MODE=database` in the environment, which outranks `FERRUM_MODE` in the
+settings file (see [docker.md](docker.md#variables-the-image-presets)).

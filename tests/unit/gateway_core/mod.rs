@@ -47,6 +47,7 @@ mod consumer_assertion_namespace_tests;
 mod consumer_index_tests;
 mod container_audit_spool_dir_tests;
 mod container_base_pinning_tests;
+mod container_image_env_tests;
 mod cp_listener_supervision_tests;
 mod cp_server_tests;
 mod data_path_metrics_tests;

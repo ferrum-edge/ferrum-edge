@@ -687,6 +687,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operators should know that a hostless default route and a hostname route on
   the same path and port are not both served.
 
+- **Container images no longer preset the listener port variables (#7676).**
+  The published images (`Dockerfile.release`, and the `-ebpf` / `-ebpf-tools`
+  images) set `FERRUM_PROXY_HTTP_PORT`, `FERRUM_PROXY_HTTPS_PORT`,
+  `FERRUM_ADMIN_HTTP_PORT` and `FERRUM_ADMIN_HTTPS_PORT` in their environment.
+  As process environment they outranked `ferrum.conf`, conflicted with a
+  `FERRUM_<PORT>_FILE` (or `_VAULT` / `_AWS` / `_AZURE` / `_GCP`) source, and
+  made the node-agent admin opt-in without TLS fail on the inherited
+  `FERRUM_ADMIN_HTTPS_PORT`. The presets are removed; the binary defaults are
+  the same ports (`8000`, `8443`, `9000`, `9443`), so a container that sets its
+  ports with `-e`, chart values or not at all listens exactly as before.
+  **Upgrade note:** a port key in a mounted settings file was ignored up to
+  1.1.1 and now takes effect, so published ports, Service `targetPort`s and
+  probes must match it. The built-in `HEALTHCHECK` does not see a file passed
+  to `run -s`; select the settings file with `FERRUM_CONF_PATH` so the probe
+  uses the gateway's admin port. See `docs/upgrade_guide.md`.
+
 - **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
   `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
   named in the process-global `Alt-Svc: h3=":<port>"` header, for deployments
