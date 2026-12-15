@@ -169,16 +169,113 @@ app.kubernetes.io/managed-by: {{ $ctx.Release.Service }}
 {{- if $enabled -}}true{{- end -}}
 {{- end -}}
 
-{{/* "true" when the proxy Service publishes the HTTPS port on UDP for QUIC.
-     Single source of truth for templates/service.yaml (the https-quic port) and
-     the Alt-Svc advertisement env (ferrum-gateway.http3AdvertisedPortEnv). */}}
-{{- define "ferrum-gateway.http3ServicePublished" -}}
+{{/* Listener predicates (issue #7787): "true" when the gateway process
+     actually binds that listener. The single source of truth for the
+     Deployment's container ports, the proxy and admin Services, and the
+     NetworkPolicy, so none of them declares a port nothing listens on.
+     - cp mode runs no proxy (src/modes/control_plane.rs), so no proxy listener.
+     - file/database start the HTTPS proxy listener only when frontend TLS
+       material is configured (src/modes/{file,database}.rs: "TLS not configured
+       - HTTPS listener disabled"). The pair may come from the first-class
+       mounted Secret or from supported FERRUM_FRONTEND_TLS_{CERT,KEY}_SOURCE
+       envs (including resolver-suffixed and valueFrom forms). A dp binds it
+       whenever the port is nonzero (empty dynamic slot hot-swapped with
+       CP-delivered Gateway TLS, src/modes/data_plane.rs).
+     - HTTP/3 (QUIC) rides UDP on the HTTPS port and starts only with the HTTPS
+       listener.
+     - Every mode starts the admin HTTPS listener only with admin TLS. */}}
+{{- define "ferrum-gateway.proxyHttpListenerActive" -}}
+{{- $ports := .Values.ports | default dict -}}
+{{- if and (ne .Values.mode "cp") (hasKey $ports "proxyHttp") (ne ($ports.proxyHttp | toString) "0") -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ferrum-gateway.proxyHttpsListenerActive" -}}
 {{- $ports := .Values.ports | default dict -}}
 {{- $frontendTls := (.Values.tls | default dict).frontend | default dict -}}
 {{- $frontendTlsSet := include "ferrum-gateway.serverTlsConfigured" (dict "root" . "surface" $frontendTls "certSource" "FERRUM_FRONTEND_TLS_CERT_SOURCE" "keySource" "FERRUM_FRONTEND_TLS_KEY_SOURCE") -}}
 {{- $httpsListenerActive := or $frontendTlsSet (eq .Values.mode "dp") -}}
-{{- $hasHttps := and (hasKey $ports "proxyHttps") (ne ($ports.proxyHttps | toString) "0") $httpsListenerActive -}}
-{{- if and .Values.service.enabled (ne .Values.mode "cp") $hasHttps (eq (include "ferrum-gateway.http3Enabled" .) "true") -}}true{{- end -}}
+{{- if and (ne .Values.mode "cp") (hasKey $ports "proxyHttps") (ne ($ports.proxyHttps | toString) "0") $httpsListenerActive -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ferrum-gateway.proxyHttp3ListenerActive" -}}
+{{- if and (eq (include "ferrum-gateway.proxyHttpsListenerActive" .) "true") (eq (include "ferrum-gateway.http3Enabled" .) "true") -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ferrum-gateway.adminHttpsListenerActive" -}}
+{{- $ports := .Values.ports | default dict -}}
+{{- $adminTls := (.Values.tls | default dict).admin | default dict -}}
+{{- $adminTlsSet := include "ferrum-gateway.serverTlsConfigured" (dict "root" . "surface" $adminTls "certSource" "FERRUM_ADMIN_TLS_CERT_SOURCE" "keySource" "FERRUM_ADMIN_TLS_KEY_SOURCE") -}}
+{{- if and (hasKey $ports "adminHttps") (ne ($ports.adminHttps | toString) "0") $adminTlsSet -}}true{{- end -}}
+{{- end -}}
+
+{{/* "true" when the pod may hand the binary a ferrum.conf. That file can set TLS
+     paths the chart cannot read, so the Deployment keeps declaring the HTTPS
+     container ports there as it did before issue #7787 (named probes or
+     Services may target them). It counts FERRUM_CONF_PATH in env or extraEnv,
+     its external-secret resolver suffixes (_VAULT/_AWS/_AZURE/_GCP/_FILE), a
+     secretFileMounts entry for it, and an extraVolumeMounts (or explicit
+     secretFileMounts mountPath) mount covering one of the paths the binary discovers on its own (src/cli.rs
+     resolve_settings_path: ./ferrum.conf, ./config/ferrum.conf under the image
+     WORKDIR /app, and /etc/ferrum/ferrum.conf). A ferrum.conf baked into a
+     custom image is invisible to Helm. The Services and Alt-Svc env keep
+     following the listener predicates. */}}
+{{- define "ferrum-gateway.confFileConfigured" -}}
+{{- $set := false -}}
+{{- $base := "FERRUM_CONF_PATH" -}}
+{{- $suffixed := list -}}
+{{- range $sfx := list "_VAULT" "_AWS" "_AZURE" "_GCP" "_FILE" -}}
+{{- $suffixed = append $suffixed (printf "%s%s" $base $sfx) -}}
+{{- end -}}
+{{- range $name, $value := .Values.env | default dict -}}
+{{- if has $name $suffixed -}}{{- $set = true -}}{{- end -}}
+{{- if and (eq $name $base) (trim (toString $value)) -}}{{- $set = true -}}{{- end -}}
+{{- end -}}
+{{- range $entry := .Values.extraEnv | default list -}}
+{{- $name := toString $entry.name -}}
+{{- if has $name $suffixed -}}{{- $set = true -}}{{- end -}}
+{{- if and (eq $name $base) (or $entry.valueFrom (trim (toString ($entry.value | default "")))) -}}{{- $set = true -}}{{- end -}}
+{{- end -}}
+{{- range $mount := .Values.secretFileMounts | default list -}}
+{{- if eq (toString $mount.name) $base -}}{{- $set = true -}}{{- end -}}
+{{- end -}}
+{{- $discovered := list "/app/ferrum.conf" "/app/config/ferrum.conf" "/etc/ferrum/ferrum.conf" -}}
+{{- $mounts := concat (.Values.extraVolumeMounts | default list) (.Values.secretFileMounts | default list) -}}
+{{- range $mount := $mounts -}}
+{{- $path := clean (toString ($mount.mountPath | default "")) -}}
+{{- if hasPrefix "/" $path -}}
+{{- range $candidate := $discovered -}}
+{{- if or (eq $path "/") (eq $candidate $path) (hasPrefix (printf "%s/" $path) $candidate) -}}{{- $set = true -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $set -}}true{{- end -}}
+{{- end -}}
+
+{{/* Container-port predicates: the listener predicates, widened to the port
+     value alone (minus cp's proxy ports) when a ferrum.conf may supply TLS. */}}
+{{- define "ferrum-gateway.proxyHttpsContainerPort" -}}
+{{- $ports := .Values.ports | default dict -}}
+{{- $confFile := eq (include "ferrum-gateway.confFileConfigured" .) "true" -}}
+{{- $portSet := and (ne .Values.mode "cp") (hasKey $ports "proxyHttps") (ne ($ports.proxyHttps | toString) "0") -}}
+{{- if or (eq (include "ferrum-gateway.proxyHttpsListenerActive" .) "true") (and $confFile $portSet) -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ferrum-gateway.proxyHttp3ContainerPort" -}}
+{{- if and (eq (include "ferrum-gateway.proxyHttpsContainerPort" .) "true") (eq (include "ferrum-gateway.http3Enabled" .) "true") -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ferrum-gateway.adminHttpsContainerPort" -}}
+{{- $ports := .Values.ports | default dict -}}
+{{- $confFile := eq (include "ferrum-gateway.confFileConfigured" .) "true" -}}
+{{- $portSet := and (hasKey $ports "adminHttps") (ne ($ports.adminHttps | toString) "0") -}}
+{{- if or (eq (include "ferrum-gateway.adminHttpsListenerActive" .) "true") (and $confFile $portSet) -}}true{{- end -}}
+{{- end -}}
+
+{{/* "true" when the proxy Service publishes the HTTPS port on UDP for QUIC.
+     Single source of truth for templates/service.yaml (the https-quic port) and
+     the Alt-Svc advertisement env (ferrum-gateway.http3AdvertisedPortEnv). */}}
+{{- define "ferrum-gateway.http3ServicePublished" -}}
+{{- if and .Values.service.enabled (eq (include "ferrum-gateway.proxyHttp3ListenerActive" .) "true") -}}true{{- end -}}
 {{- end -}}
 
 {{/* FERRUM_HTTP3_ADVERTISED_PORT (issue #7611). The proxy advertises HTTP/3 as
@@ -839,11 +936,13 @@ Validation: fail render on missing/unsafe configuration.
 {{- if or (eq $mode "database") (eq $mode "cp") -}}
 {{- include "ferrum-gateway.validateDatabase" . -}}
 {{- end -}}
-{{- if or (eq $mode "database") (eq $mode "cp") (eq $mode "dp") -}}
+{{- if or (eq $mode "database") (eq $mode "cp") -}}
 {{- include "ferrum-gateway.validateOneSource" (dict "label" "admin.jwtSecret" "source" (.Values.admin.jwtSecret | default dict) "minLength" 32 "root" . "envName" "FERRUM_ADMIN_JWT_SECRET") -}}
-{{- else if eq $mode "file" -}}
-{{/* file mode generates a random read-only admin JWT when none is supplied, so
-     the credential is optional — but if BOTH admin.jwtSecret.* and a
+{{- else if or (eq $mode "file") (eq $mode "dp") -}}
+{{/* file and dp modes generate a random read-only admin JWT when none is
+     supplied, so the credential is optional (a dp must never be handed the
+     control plane's admin secret, which mints fleet-global admin tokens the CP
+     accepts) — but if BOTH admin.jwtSecret.* and a
      secretFileMounts entry for FERRUM_ADMIN_JWT_SECRET are configured the chart
      would render both FERRUM_ADMIN_JWT_SECRET and _FILE, and startup rejects
      multiple sources for one base key. Enforce the same at-most-one conflict. */}}
@@ -1057,14 +1156,16 @@ Validation: fail render on missing/unsafe configuration.
 {{- fail (printf "admin.allowedCidrs must include %s (or bare %s) while the default exec probes are enabled; the computed exec probes dial admin host %s from source %s and the admin TCP allowlist otherwise drops the in-pod health checks. Add the exact probe source (or a covering CIDR) or override/disable every computed probe handler." $probeCidr $probeSource $probeHost $probeSource) -}}
 {{- end -}}
 {{- end -}}
-{{/* Graceful shutdown budget (database/cp proxy path, src/modes/database.rs):
+{{/* Graceful shutdown budget (proxy path in src/modes/database.rs; the other
+     modes run the same steps or a subset, and every mode has the audit step):
      FERRUM_SHUTDOWN_DRAIN_SECONDS wait (default 30; 0 skips the wait). The
        HTTP/3 listener drain/close and the global drain run one after the
        other but share the absolute deadline published by ShutdownSender with
        the shutdown broadcast, so the drain budget is counted once.
      + unix transport-pool tail (DRIVER_DRAIN 5s + REAP 1s in unix_backend_pool.rs)
      + background task join (5s)
-     + audit flush (clamp(drain, 5, 60)s; database/cp only)
+     + audit flush (clamp(drain, 5, 60)s; every mode: database/cp drain to the
+       database, file/dp deliver locally retained events)
      + observability delivery (FERRUM_LOG_SHUTDOWN_DRAIN_TIMEOUT_MS default 2s)
      + 5s slack for plugin finalizers (chargeback/kafka)
      Default total: 30+6+5+30+2+5 = 78s. Use presence (not truthiness) checks so
