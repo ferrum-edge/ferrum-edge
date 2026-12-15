@@ -49,11 +49,15 @@ fn create_test_jwt_manager(config: &TestConfig) -> JwtManager {
 }
 
 fn generate_test_token(config: &TestConfig) -> String {
+    generate_test_token_with_role(config, "admin")
+}
+
+fn generate_test_token_with_role(config: &TestConfig, role: &str) -> String {
     let now = UtcTimestamp::now();
     let claims = json!({
         "iss": config.jwt_issuer,
         "sub": "test-user",
-        "role": "admin",
+        "role": role,
         "iat": now.unix_timestamp(),
         "nbf": now.unix_timestamp(),
         "exp": (now.checked_add(::time::SignedDuration::seconds(config.max_ttl as i64)).unwrap()).unix_timestamp(),
@@ -266,6 +270,57 @@ async fn mesh_egress_scope_test_endpoint_admits_and_denies_candidates() {
         .unwrap();
     assert_eq!(denied["allowed"], false);
     assert_eq!(denied["decision"], "deny");
+}
+
+/// Issue #7773: the dry-run is documented (`docs/admin_api.md`, `docs/mesh.md`,
+/// `openapi.yaml`) as requiring an `operator` or `admin` JWT, while the scope
+/// read accepts any admin role. Pin both halves so the docs and the role
+/// table cannot drift apart again.
+#[tokio::test]
+async fn mesh_egress_scope_test_requires_operator_while_the_read_accepts_viewer() {
+    let tc = TestConfig::default();
+    let state = admin_state(create_test_jwt_manager(&tc));
+    let (base_url, _shutdown) = start_test_admin(state).await;
+    let client = reqwest::Client::new();
+    let candidate = json!({"host": "reviews.alpha.svc.cluster.local", "port": 8080});
+
+    let viewer = generate_test_token_with_role(&tc, "viewer");
+    let response = client
+        .get(format!("{base_url}/mesh/egress-scope"))
+        .header("authorization", format!("Bearer {viewer}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let response = client
+        .post(format!("{base_url}/mesh/egress-scope/test"))
+        .header("authorization", format!("Bearer {viewer}"))
+        .json(&candidate)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 403);
+    let body: Value = response.json().await.unwrap();
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("operator")),
+        "the refusal names the required role: {body}"
+    );
+
+    for role in ["operator", "admin"] {
+        let token = generate_test_token_with_role(&tc, role);
+        let response = client
+            .post(format!("{base_url}/mesh/egress-scope/test"))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&candidate)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200, "role {role}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["allowed"], true, "role {role}");
+    }
 }
 
 #[tokio::test]

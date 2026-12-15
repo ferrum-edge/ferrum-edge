@@ -42,6 +42,11 @@
 //! `client_disconnected`, with backend health neutral. A client that leaves
 //! after the response head keeps the committed status.
 //!
+//! The decorator tests (issues #7743, #7857) prove that the gateway's own
+//! dispatch-failure `502` / `504` on the plain bridge and on the native-HTTP/3
+//! backend path carry the reject-path `after_proxy` decorators (CORS,
+//! correlation ID, security headers), as on HTTP/1.1 and HTTP/2.
+//!
 //! Run with:
 //!
 //! ```bash
@@ -2095,4 +2100,266 @@ async fn h3_streaming_grpc_bridge_clean_fin_then_stop_sending_is_cancelled() {
     assert_eq!(entry["client_disconnected"], true, "{entry}");
     assert_eq!(entry["error_class"], "client_disconnect", "{entry}");
     assert_transaction_count(&harness, GRPC_PATH, 1).await;
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Gateway-generated dispatch failures carry the reject-path decorators
+// (issues #7743, #7857)
+// ────────────────────────────────────────────────────────────────────────────
+//
+// The gateway's own dispatch-failure responses to an HTTP/3 client run the
+// reject-path `after_proxy` decorators (`cors`, `correlation_id`,
+// `security_headers`), as HTTP/1.1 and HTTP/2 responses to the same failures
+// do: the plain bridge's classified `502` (backend refused), its
+// response-head `504` (`backend_read_timeout_ms`), and the native HTTP/3
+// backend path's dispatch failure on a route with no `retry` block. Each keeps
+// its status and its gateway-owned `X-Gateway-Error` token.
+
+const DECORATOR_ORIGIN: &str = "https://app.example.com";
+
+fn decorator_proxy(id: &str, scheme: &str, backend_port: u16) -> Value {
+    let mut proxy = json!({
+        "id": id,
+        "listen_path": format!("/{id}"),
+        "backend_scheme": scheme,
+        "backend_host": "127.0.0.1",
+        "backend_port": backend_port,
+        "strip_listen_path": true,
+        "backend_connect_timeout_ms": 2000,
+        "backend_read_timeout_ms": 1000,
+        "backend_write_timeout_ms": 5000,
+    });
+    if scheme == "https" {
+        proxy["backend_tls_verify_server_cert"] = json!(false);
+    }
+    proxy
+}
+
+fn decorator_gateway_yaml(proxies: Vec<Value>) -> String {
+    let config = json!({
+        "version": "1",
+        "proxies": proxies,
+        "consumers": [],
+        "upstreams": [],
+        "plugin_configs": [
+            {
+                "id": "decorators-cors",
+                "plugin_name": "cors",
+                "scope": "global",
+                "enabled": true,
+                "config": {"allowed_origins": [DECORATOR_ORIGIN]}
+            },
+            {
+                "id": "decorators-correlation-id",
+                "plugin_name": "correlation_id",
+                "scope": "global",
+                "enabled": true,
+                "config": {"echo_downstream": true}
+            },
+            {
+                "id": "decorators-security-headers",
+                "plugin_name": "security_headers",
+                "scope": "global",
+                "enabled": true,
+                "config": {"frame_options": "DENY"}
+            }
+        ],
+    });
+    serde_yaml::to_string(&config).expect("yaml serialize")
+}
+
+/// An HTTP/1.1 backend that reads requests and never answers.
+async fn spawn_silent_http1_backend() -> u16 {
+    let listener = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind silent backend");
+    let port = listener.local_addr().expect("backend addr").port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(read) = socket.read(&mut buf).await {
+                    if read == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+async fn decorator_h3_get(
+    https_port: u16,
+    path: &str,
+) -> crate::scaffolding::clients::Http3Response {
+    let client = Http3Client::insecure().expect("H3 client");
+    let url = format!("https://127.0.0.1:{https_port}{path}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let options =
+            crate::scaffolding::clients::GetOptions::default().header("origin", DECORATOR_ORIGIN);
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            client.get_with_options(&url, options),
+        )
+        .await
+        {
+            Ok(Ok(response)) => return response,
+            Ok(Err(error)) if Instant::now() < deadline => {
+                let _ = error;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Ok(Err(error)) => panic!("H3 request to {path} never completed: {error}"),
+            Err(_) => panic!("H3 request to {path} timed out"),
+        }
+    }
+}
+
+fn response_header<'a>(
+    response: &'a crate::scaffolding::clients::Http3Response,
+    name: &str,
+) -> Option<&'a str> {
+    response
+        .headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+}
+
+fn assert_decorated_gateway_error(
+    response: &crate::scaffolding::clients::Http3Response,
+    status: StatusCode,
+    token: &str,
+    case: &str,
+) {
+    assert_eq!(response.status, status, "{case}: status");
+    assert_eq!(
+        response_header(response, "x-gateway-error"),
+        Some(token),
+        "{case}: the gateway-owned token is kept"
+    );
+    assert_eq!(
+        response_header(response, "access-control-allow-origin"),
+        Some(DECORATOR_ORIGIN),
+        "{case}: cors decorates the gateway error on HTTP/3; headers: {:?}",
+        response.headers
+    );
+    assert_eq!(
+        response_header(response, "x-frame-options"),
+        Some("DENY"),
+        "{case}: security_headers decorates the gateway error on HTTP/3; headers: {:?}",
+        response.headers
+    );
+    assert!(
+        response_header(response, "x-request-id").is_some_and(|value| !value.is_empty()),
+        "{case}: correlation_id echoes its ID on the gateway error on HTTP/3; headers: {:?}",
+        response.headers
+    );
+}
+
+/// #7743: the plain bridge's classified `502` and its response-head `504`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_plain_bridge_gateway_errors_carry_reject_path_decorators() {
+    let refused =
+        crate::scaffolding::ports::reserve_refused_tcp_port().expect("reserve refused port");
+    let silent_port = spawn_silent_http1_backend().await;
+    let (harness, https_port) = spawn_h3_gateway(
+        decorator_gateway_yaml(vec![
+            decorator_proxy("refused", "http", refused.port),
+            decorator_proxy("silent", "http", silent_port),
+        ]),
+        &[],
+    )
+    .await;
+
+    let response = decorator_h3_get(https_port, "/refused/x").await;
+    assert_decorated_gateway_error(
+        &response,
+        StatusCode::BAD_GATEWAY,
+        "connection_failure",
+        "plain bridge 502, backend refused",
+    );
+
+    let response = decorator_h3_get(https_port, "/silent/x").await;
+    assert_decorated_gateway_error(
+        &response,
+        StatusCode::GATEWAY_TIMEOUT,
+        "backend_timeout",
+        "plain bridge 504, backend read timeout",
+    );
+    drop(harness);
+}
+
+/// #7857: the native HTTP/3 backend path's dispatch failure on a route with no
+/// `retry` block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn h3_native_backend_gateway_error_carries_reject_path_decorators() {
+    let (backend_port, _h3_backend) = spawn_native_h3_backend(
+        "h3-gateway-error-decorators-be",
+        vec![
+            // A bodyless GET: no DATA to read before the backend answers.
+            H3Step::AcceptStream,
+            H3Step::StallFor(Duration::from_secs(30)),
+        ],
+    )
+    .await;
+    let (harness, https_port) = spawn_h3_gateway(
+        decorator_gateway_yaml(vec![decorator_proxy("native", "https", backend_port)]),
+        &[],
+    )
+    .await;
+    wait_for_h3_supported(&harness).await;
+
+    let response = decorator_h3_get(https_port, "/native/x").await;
+    assert_decorated_gateway_error(
+        &response,
+        StatusCode::GATEWAY_TIMEOUT,
+        "backend_timeout",
+        "native H3 backend 504, backend read timeout",
+    );
+    drop(harness);
+}
+
+/// #7857: the native HTTP/3 backend path's `502` for a response whose declared
+/// `Content-Length` exceeds the response ceiling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn h3_native_backend_oversized_response_502_carries_reject_path_decorators() {
+    let (backend_port, _h3_backend) = spawn_native_h3_backend(
+        "h3-gateway-error-decorators-large-be",
+        vec![
+            // A bodyless GET: no DATA to read before the backend answers.
+            H3Step::AcceptStream,
+            H3Step::RespondHeaders(vec![
+                (":status", "200".to_string()),
+                ("content-length", "100000".to_string()),
+            ]),
+            H3Step::StallFor(Duration::from_secs(30)),
+        ],
+    )
+    .await;
+    let (harness, https_port) = spawn_h3_gateway(
+        decorator_gateway_yaml(vec![decorator_proxy("native", "https", backend_port)]),
+        &[("FERRUM_MAX_RESPONSE_BODY_SIZE_BYTES", "1024")],
+    )
+    .await;
+    wait_for_h3_supported(&harness).await;
+
+    let response = decorator_h3_get(https_port, "/native/x").await;
+    assert_decorated_gateway_error(
+        &response,
+        StatusCode::BAD_GATEWAY,
+        "backend_error",
+        "native H3 backend 502, declared response over the ceiling",
+    );
+    // The size refusal's own body: a backend that failed before its head
+    // would also be a decorated `502` / `backend_error`, with another body.
+    assert_eq!(
+        response.body_bytes.as_ref(),
+        br#"{"error":"Backend response body exceeds maximum size"}"#,
+        "native H3 backend 502 must be the response-size refusal"
+    );
+    drop(harness);
 }
