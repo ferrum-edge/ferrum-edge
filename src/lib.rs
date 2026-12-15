@@ -7030,6 +7030,43 @@ pub mod _test_support {
         Ok((handshake.stream, proto))
     }
 
+    /// Dial a direct WebSocket backend through the production
+    /// `connect_websocket_backend`, forwarding `client_headers` exactly as the
+    /// H1/H2/H3 bridges hand them over (one entry per client field line, so a
+    /// repeated `Sec-WebSocket-Protocol` stays repeated). Returns the backend's
+    /// negotiated subprotocol, or the dial error unchanged.
+    pub async fn connect_websocket_backend_with_client_headers_for_test(
+        backend_url: &str,
+        proxy: &crate::config::types::Proxy,
+        client_headers: &[(&str, &str)],
+    ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+        let env_config = crate::config::EnvConfig::default();
+        let tls_configs = websocket_backend_tls_configs_for_test(&env_config);
+        let client_headers: Vec<(String, String)> = client_headers
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect();
+        let handshake = crate::proxy::connect_websocket_backend(
+            backend_url,
+            proxy,
+            &env_config,
+            &client_headers,
+            &tls_configs,
+            65_536,
+            262_144,
+            4_096,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        Ok(handshake
+            .negotiated_subprotocol
+            .as_ref()
+            .and_then(|hv| hv.to_str().ok())
+            .map(|s| s.to_string()))
+    }
+
     /// Invoke the internal `bidirectional_splice` (Linux zero-copy relay) for
     /// unit tests. Only available on Linux — on other platforms there is no
     /// splice path to exercise.
