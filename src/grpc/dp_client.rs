@@ -2858,45 +2858,6 @@ fn frontend_tls_retry_due(frontend_tls_retry: &Option<FrontendTlsRetry>) -> Opti
     frontend_tls_retry.as_ref().and_then(FrontendTlsRetry::due)
 }
 
-/// Await `work` (a step of connecting to a control plane) while running the
-/// retries of withdrawn Gateway listeners that fall due meanwhile, so a slow
-/// or unanswered connection attempt does not hold them back (issue #8061).
-///
-/// `work` keeps being polled while a retry runs, and a retry that has started
-/// always finishes, even when `work` completes first: a retry cut short
-/// between swapping the resolver and recording what it serves would leave the
-/// two out of step.
-async fn await_while_retrying_frontend_tls<F: std::future::Future>(
-    work: F,
-    frontend_tls_retry: &mut Option<FrontendTlsRetry>,
-    targets: FrontendTlsRetryTargets<'_>,
-) -> F::Output {
-    tokio::pin!(work);
-    loop {
-        tokio::select! {
-            biased;
-            output = &mut work => return output,
-            _ = wait_for_frontend_tls_retry(frontend_tls_retry_due(frontend_tls_retry)) => {
-                let retry = targets.run(frontend_tls_retry);
-                tokio::pin!(retry);
-                let mut finished = None;
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = &mut retry => break,
-                        output = &mut work, if finished.is_none() => {
-                            finished = Some(output);
-                        }
-                    }
-                }
-                if let Some(output) = finished {
-                    return output;
-                }
-            }
-        }
-    }
-}
-
 /// How a pause between connection attempts ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReconnectPauseEnd {
@@ -3097,8 +3058,12 @@ async fn connect_and_subscribe_with_startup_ready_inner(
     // failed or skipped certificate read. Owned by the caller's reconnect
     // loop, so it outlives this stream and keeps running while the DP is
     // disconnected (issue #8061). Within this attempt it runs between stream
-    // messages (and while connecting), never overlapping a snapshot's
-    // staging; each accepted snapshot replaces it.
+    // messages, never overlapping a snapshot's staging; each accepted
+    // snapshot replaces it. It does not run while connecting or awaiting the
+    // Subscribe answer: a started retry always finishes, and holding a
+    // connection failure behind one would delay recording the loss of
+    // control-plane authority (and so the max-stale fence). Both waits are
+    // bounded, and the pause after a failed attempt runs any retry due.
     let retry_targets = FrontendTlsRetryTargets {
         proxy_state,
         frontend_tls_slot,
@@ -3114,9 +3079,7 @@ async fn connect_and_subscribe_with_startup_ready_inner(
         endpoint = endpoint.tls_config(configsync_client_tls_config(tls, cp_url))?;
     }
 
-    let channel =
-        await_while_retrying_frontend_tls(endpoint.connect(), frontend_tls_retry, retry_targets)
-            .await?;
+    let channel = endpoint.connect().await?;
 
     // Mint a fresh short-lived JWT for this connection attempt. The `iss`
     // claim is set from the operator-configured issuer carried alongside
@@ -3172,19 +3135,15 @@ async fn connect_and_subscribe_with_startup_ready_inner(
     // budget as the stream itself: a CP that accepts the connection but never
     // answers must end this attempt like a silent stream, not hold the DP in
     // `reconnecting` forever (issue #7829).
-    let mut stream = await_while_retrying_frontend_tls(
-        tokio::time::timeout(timings.max_silence, client.subscribe(request)),
-        frontend_tls_retry,
-        retry_targets,
-    )
-    .await
-    .map_err(|_elapsed| {
-        anyhow::anyhow!(
-            "ConfigSync Subscribe was not answered within {}s",
-            timings.max_silence.as_secs()
-        )
-    })??
-    .into_inner();
+    let mut stream = tokio::time::timeout(timings.max_silence, client.subscribe(request))
+        .await
+        .map_err(|_elapsed| {
+            anyhow::anyhow!(
+                "ConfigSync Subscribe was not answered within {}s",
+                timings.max_silence.as_secs()
+            )
+        })??
+        .into_inner();
     // Startup readiness is independent of subscription base gating: callers with
     // `startup_ready = None` may skip startup-only wait/capability work, but every
     // new subscription still requires an accepted FULL_SNAPSHOT before any DELTA.
@@ -5101,6 +5060,11 @@ mod tests {
             )
             .await;
             assert_eq!(*revision_rx.borrow(), 1);
+            assert_eq!(
+                accepted.load().withdrawn_listener_counts(),
+                (0, 1),
+                "the committed resolver withdraws the unreadable listener, for a retry"
+            );
             let retry = Some(FrontendTlsRetry::start(
                 frontend_tls_retry_config(&config),
                 withdrawn,
@@ -5145,6 +5109,15 @@ mod tests {
                 "the retry committed a resolver serving the listener"
             );
             assert!(self.listener_slot.load_full().as_ref().is_some());
+            // Not merely reclassified (a retry that finds the material
+            // invalid also stops retrying and commits): the committed
+            // resolver withdraws no listener at all, so `a.example.com`
+            // serves its own certificate again.
+            assert_eq!(
+                self.accepted.load().withdrawn_listener_counts(),
+                (0, 0),
+                "the committed resolver serves every listener"
+            );
         }
     }
 
@@ -5171,29 +5144,6 @@ mod tests {
 
         assert_eq!(end, ReconnectPauseEnd::Elapsed);
         assert!(Instant::now() >= due);
-        fixture.assert_restored(&retry);
-    }
-
-    /// Issue #8061: a retry that falls due while the data plane is still
-    /// connecting runs, and the connection attempt still completes with its
-    /// own result.
-    #[tokio::test]
-    async fn a_withdrawn_listener_is_retried_while_connecting() {
-        let mut fixture = WithdrawnListenerFixture::new().await;
-        fixture.make_readable();
-        let mut retry = fixture.retry.take();
-
-        let connected = await_while_retrying_frontend_tls(
-            async {
-                tokio::time::sleep(Duration::from_secs(4)).await;
-                "connected"
-            },
-            &mut retry,
-            fixture.targets(),
-        )
-        .await;
-
-        assert_eq!(connected, "connected");
         fixture.assert_restored(&retry);
     }
 

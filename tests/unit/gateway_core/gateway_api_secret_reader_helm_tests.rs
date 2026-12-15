@@ -112,16 +112,19 @@ fn template_grants_get_on_secrets_only_in_dp_mode() {
 }
 
 /// A Role can live in a shared namespace (a Secret a ReferenceGrant lends),
-/// where two releases of the same name from different namespaces would
-/// otherwise render the same object name and the second install would fail
-/// Helm's ownership check.
+/// where another release's objects would otherwise render the same name: a
+/// release of the same name from another namespace, or a long release name
+/// that the 63-character limit truncates to the same prefix. Helm's ownership
+/// check would then fail the second install. A digest of the release
+/// namespace and name is unique to the release across the cluster.
 #[test]
-fn object_names_carry_the_release_namespace() {
+fn object_names_carry_a_digest_unique_to_the_release() {
     let template = read("templates/gateway-api-secret-reader.yaml");
     assert!(
-        template.contains("{{- $releaseKey := .Release.Namespace | sha256sum | trunc 8 -}}")
-            && template.contains("(printf \"-secret-reader-%s-%d\" $releaseKey $index)"),
-        "Role and RoleBinding names must include a digest of the release namespace"
+        template.contains(
+            "{{- $releaseKey := printf \"%s/%s\" .Release.Namespace .Release.Name | sha256sum | trunc 8 -}}"
+        ) && template.contains("(printf \"-secret-reader-%s-%d\" $releaseKey $index)"),
+        "Role and RoleBinding names must include a digest of the release namespace and name"
     );
 }
 
