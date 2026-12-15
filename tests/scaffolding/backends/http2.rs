@@ -1180,7 +1180,7 @@ async fn run_script(
                         if *k == ":status" {
                             continue;
                         }
-                        resp = resp.header(*k, v);
+                        resp = resp.header(*k, v.as_bytes());
                     }
                     let response = resp
                         .body(())
@@ -1205,7 +1205,7 @@ async fn run_script(
                         if *k == ":status" {
                             continue;
                         }
-                        resp = resp.header(*k, v);
+                        resp = resp.header(*k, v.as_bytes());
                     }
                     let response = resp
                         .body(())
