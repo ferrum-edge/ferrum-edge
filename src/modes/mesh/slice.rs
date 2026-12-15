@@ -2929,6 +2929,7 @@ impl MeshSlice {
                 service_entry_hosts: &service_entry_hosts,
                 sidecar_enforced,
                 dry_run: sidecar_dry_run,
+                identity_narrowing: request.enforce_sidecar_identity_narrowing,
             })
         });
 
@@ -4097,23 +4098,10 @@ fn narrow_workload_identities(
     admitted_services: &[MeshService],
     request: &MeshSliceRequest,
 ) -> Vec<Workload> {
-    let admitted_service_keys: HashSet<_> = admitted_services
+    let any_reachable = admitted_services
         .iter()
-        .map(|service| (service.namespace.as_str(), service.name.as_str()))
-        .collect();
-    let reachable_workloads: HashSet<(&str, &str, &SpiffeId)> = admitted_services
-        .iter()
-        .flat_map(|service| {
-            service.workloads.iter().map(move |workload| {
-                (
-                    service.namespace.as_str(),
-                    service.name.as_str(),
-                    &workload.spiffe_id,
-                )
-            })
-        })
-        .collect();
-    if !admitted_services.is_empty() && reachable_workloads.is_empty() {
+        .any(|service| !service.workloads.is_empty());
+    if !admitted_services.is_empty() && !any_reachable {
         warn!(
             node_id = %sanitize_startup_cause(
                 format!("{:?}", (request.node_id.as_str()).to_string()),
@@ -4141,6 +4129,34 @@ fn narrow_workload_identities(
             "Sidecar workload identity narrowing found no admitted services; slice workloads will be empty"
         );
     }
+    retain_admitted_service_workloads(workloads, admitted_services)
+}
+
+/// The workloads Sidecar identity narrowing keeps: those an admitted service
+/// lists in its `workloads[]`. Shared by the live slice
+/// ([`narrow_workload_identities`]) and the egress-scope diagnostics, so the
+/// two cannot disagree about which workload addresses are reachable
+/// (issue #7841).
+fn retain_admitted_service_workloads(
+    workloads: Vec<Workload>,
+    admitted_services: &[MeshService],
+) -> Vec<Workload> {
+    let admitted_service_keys: HashSet<_> = admitted_services
+        .iter()
+        .map(|service| (service.namespace.as_str(), service.name.as_str()))
+        .collect();
+    let reachable_workloads: HashSet<(&str, &str, &SpiffeId)> = admitted_services
+        .iter()
+        .flat_map(|service| {
+            service.workloads.iter().map(move |workload| {
+                (
+                    service.namespace.as_str(),
+                    service.name.as_str(),
+                    &workload.spiffe_id,
+                )
+            })
+        })
+        .collect();
     workloads
         .into_iter()
         .filter(|workload| {
@@ -4352,6 +4368,10 @@ struct EgressScopeBuildContext<'a> {
     service_entry_hosts: &'a BTreeMap<String, ServiceEntryHostOwner>,
     sidecar_enforced: bool,
     dry_run: bool,
+    /// Whether the slice narrows workload identities to the admitted
+    /// services (`FERRUM_MESH_SIDECAR_IDENTITY_NARROWING`). Under dry-run it
+    /// previews the narrowing enforcement would apply.
+    identity_narrowing: bool,
 }
 
 fn build_sidecar_egress_scope_snapshot(
@@ -4367,6 +4387,7 @@ fn build_sidecar_egress_scope_snapshot(
         service_entry_hosts,
         sidecar_enforced,
         dry_run,
+        identity_narrowing,
     } = ctx;
     let (scoped_services, scoped_service_entries, scoped_destination_rules) = match admitted {
         Some(admitted) => (
@@ -4425,6 +4446,14 @@ fn build_sidecar_egress_scope_snapshot(
         .filter(|workload| workload.namespace == workload_namespace)
         .cloned()
         .collect();
+    // The live registry is built after identity narrowing removed the
+    // workloads of services the Sidecar does not admit; report the same
+    // reachable addresses (issue #7841).
+    let scoped_workloads = if identity_narrowing {
+        retain_admitted_service_workloads(scoped_workloads, &scoped_services)
+    } else {
+        scoped_workloads
+    };
 
     let baseline_local_services = mesh
         .services

@@ -100,7 +100,14 @@ the Ferrum image and would otherwise strand `helm uninstall` in
 `ImagePullBackOff`. The default is `[]`, which renders no `imagePullSecrets`
 key at all.
 
-Per-mode quickstarts:
+Per-mode quickstarts. The three blocks are alternatives: pick the one for your
+mode. Each creates the `ferrum` namespace if it does not exist. The file and
+database blocks both install release `ferrum` in namespace `ferrum`, so to try
+a second mode afterwards run `helm uninstall ferrum -n ferrum` first or pick
+another release name. The database and CP + DP blocks also need a PostgreSQL
+the pods can reach: replace `postgres.ferrum.svc:5432` and the placeholder
+credentials in the URL with your own (percent-encode special characters in the
+password), or the gateway or CP fails at startup.
 
 ```bash
 # File mode (inline config, no Secrets needed)
@@ -108,6 +115,7 @@ helm install ferrum ./charts/ferrum-gateway -n ferrum --create-namespace \
   -f charts/ferrum-gateway/examples/file-values.yaml
 
 # Database mode (PostgreSQL via existing Secrets)
+kubectl create namespace ferrum --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n ferrum create secret generic ferrum-gateway-db \
   --from-literal=url='postgres://ferrum:<percent-encoded-pw>@postgres.ferrum.svc:5432/ferrum'
 kubectl -n ferrum create secret generic ferrum-gateway-credentials \
@@ -116,6 +124,7 @@ helm install ferrum ./charts/ferrum-gateway -n ferrum \
   -f charts/ferrum-gateway/examples/database-values.yaml
 
 # Control plane + data plane pair (shared gRPC JWT Secret)
+kubectl create namespace ferrum --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n ferrum create secret generic ferrum-cp-db \
   --from-literal=url='postgres://ferrum:<pw>@postgres.ferrum.svc:5432/ferrum'
 kubectl -n ferrum create secret generic ferrum-grpc-credentials \
@@ -126,6 +135,20 @@ helm install ferrum-cp ./charts/ferrum-gateway -n ferrum \
 helm install ferrum-dp ./charts/ferrum-gateway -n ferrum \
   -f charts/ferrum-gateway/examples/dp-values.yaml
 ```
+
+The DP example's `dp.cpGrpcUrls` names the CP's gRPC Service for release
+`ferrum-cp` in namespace `ferrum`
+(`http://ferrum-cp-ferrum-gateway-grpc.ferrum.svc:50051`); if you install the
+CP under another release name or namespace, set `dp.cpGrpcUrls` to match (see
+[Control plane + data plane pair](../charts/ferrum-gateway/README.md#control-plane--data-plane-pair)
+in the chart README).
+
+The DP's proxy Service also publishes HTTPS (443), because a DP binds its HTTPS
+port whenever it is nonzero. It completes TLS handshakes only once it has a
+certificate, and a database-backed CP delivers none (CP-delivered frontend TLS
+comes from Kubernetes Gateway listeners). Until you configure `tls.frontend` on
+the DP release, HTTPS handshakes fail; add `--set ports.proxyHttps=0` to the DP
+install to serve plain HTTP only.
 
 The paired example explicitly opts into plaintext CP/DP gRPC on its ClusterIP
 for development. Remove that opt-in and configure `tls.cpGrpc`/`tls.dpGrpc` for
@@ -182,8 +205,16 @@ Grafana sidecar (`kiwigrid/k8s-sidecar`) and the Grafana Operator. Override the
 label with `metrics.dashboards.sidecarLabel` /
 `metrics.dashboards.sidecarLabelValue`.
 
-`/metrics` also requires a globally scoped `prometheus_metrics` plugin in the
-gateway configuration; without it the endpoint returns an empty exposition:
+Per-request metrics need a globally scoped `prometheus_metrics` plugin in the
+gateway configuration. Without it `/metrics` still serves the always-on core
+families (process, connection pool, TLS, overload, config source and others),
+but the families the plugin records, such as `ferrum_requests_total`,
+`ferrum_request_duration_ms` and `ferrum_backend_duration_ms`, are declared
+with no samples, so request dashboards and alerts stay empty. The
+[family inventory](prometheus_metrics.md#complete-family-inventory) lists every
+family; its `subsystem` column names the owning emitter, not whether a family
+needs the plugin (`ferrum_unmatched_requests_total`, for example, is recorded
+on every route miss with or without it). Enable the plugin with:
 
 ```yaml
 plugin_configs:
@@ -338,7 +369,21 @@ does not infer controller ownership from the class name spelling; disable
 independent `ferrum-mesh` release in the same cluster must set a unique
 `gatewayClass.name`; Helm ownership of the cluster-scoped object is
 intentional, and a later release must not force-import or skip-create to share
-another release's class.
+another release's class. A unique class name only avoids that Helm ownership
+conflict; it does not isolate the releases. Every Ferrum control plane accepts
+every `GatewayClass` whose `controllerName` is `ferrum.io/gateway-controller`,
+whatever its name, and programs the Gateways of any such class in the
+namespaces it watches. Separate releases by giving their control planes
+non-overlapping control-plane namespace scopes that cover their own Gateways:
+`FERRUM_NAMESPACE` (which defaults to `ferrum` in every release, not the
+release namespace) or `FERRUM_CP_NAMESPACES`. That scope is what a control
+plane serves its data planes; a data plane subscribing to a namespace outside it
+is refused. Leave `FERRUM_K8S_WATCH_NAMESPACES` unset so the controller watches
+exactly that scope. Setting it only changes which namespaces the controller
+watches, not which namespaces the control plane serves, so it cannot separate
+releases on its own. Running two Gateway API control planes over the same
+namespace is unsupported, because both would program and status-write the same
+Gateways and routes.
 
 The control plane is held to the CP gRPC transport check at render time: a
 non-loopback, non-zero `FERRUM_CP_GRPC_LISTEN_ADDR` (default
@@ -825,7 +870,7 @@ readinessProbe:
   periodSeconds: 10
 ```
 
-> **Auto-detection**: When `FERRUM_ADMIN_HTTP_PORT=0` is set in the container environment, `ferrum-edge health` automatically uses TLS + port 9443 without needing the `--tls` flag.
+> **Auto-detection**: When `FERRUM_ADMIN_HTTP_PORT=0` is set in the container environment, `ferrum-edge health` automatically uses TLS + port 9443 without needing the `--tls` flag. Certificate verification still applies: with a private or self-signed admin certificate, keep `--tls-no-verify` as in the example above, or the probe always fails with a certificate-trust error. Auto-detection applies only when `-p` is omitted: with an explicit port (for example `-p 9443`), pass `--tls` as well, or the check speaks plaintext to the HTTPS listener.
 
 ## Appendix: Raw Manifests
 
@@ -894,15 +939,21 @@ spec:
                   key: admin-jwt-secret
             - name: FERRUM_LOG_LEVEL
               value: info
+          # Only the plaintext listeners run here: the HTTPS proxy listener
+          # (8443) starts only with frontend TLS (FERRUM_FRONTEND_TLS_CERT_PATH /
+          # FERRUM_FRONTEND_TLS_KEY_PATH, or the _SOURCE pair) and admin HTTPS
+          # (9443) only with admin TLS. When you configure them, add these
+          # entries here and the matching Service ports below, as the chart
+          # does:
+          #   - name: proxy-https
+          #     containerPort: 8443
+          #   - name: admin-https
+          #     containerPort: 9443
           ports:
             - name: proxy-http
               containerPort: 8000
-            - name: proxy-https
-              containerPort: 8443
             - name: admin-http
               containerPort: 9000
-            - name: admin-https
-              containerPort: 9443
           # Admin binds to loopback by default, so probes use the in-pod exec
           # health check (the kubelet's httpGet would target the pod IP and miss
           # a loopback listener). See "Admin bind address" above before switching
@@ -960,9 +1011,10 @@ spec:
     - name: http
       port: 80
       targetPort: proxy-http
-    - name: https
-      port: 443
-      targetPort: proxy-https
+    # With frontend TLS configured (see the Deployment comment), also publish:
+    # - name: https
+    #   port: 443
+    #   targetPort: proxy-https
 ---
 # Optional cluster-internal admin Service. This only works if the gateway binds
 # admin to the pod IP — the Deployment above uses the safe loopback default, so
@@ -985,9 +1037,10 @@ spec:
     - name: http
       port: 9000
       targetPort: admin-http
-    - name: https
-      port: 9443
-      targetPort: admin-https
+    # With admin TLS configured, also publish:
+    # - name: https
+    #   port: 9443
+    #   targetPort: admin-https
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -1009,7 +1062,7 @@ spec:
                   name: http
 ```
 
-If your cluster publishes services directly instead of using ingress, change `ferrum-edge-proxy` to `type: LoadBalancer`.
+If your cluster publishes services directly instead of using ingress, change `ferrum-edge-proxy` to `type: LoadBalancer`. Publish port 443 there only after configuring frontend TLS; without it nothing listens on 8443 and the port refuses connections.
 
 ### MongoDB Variant
 
@@ -1206,8 +1259,10 @@ behaviour is:
   That is never auto-adopted inside one authority (it is indistinguishable from a
   rollback attack). Set `FERRUM_MESH_CONFIG_K8S_AUTHORITY_ID` to a new value and
   roll the control plane: data planes see a new ordering domain and adopt it
-  after `FERRUM_MESH_CONFIG_REVISION_ADOPT_SECS`. `POST /mesh/config-revision/reset`
-  on each data plane is the per-DP alternative.
+  after `FERRUM_MESH_CONFIG_REVISION_ADOPT_SECS`.
+  `POST /mesh/config-revision/reset?confirm=true` on each data plane is the
+  per-DP alternative (without `?confirm=true` it is refused `400`; see
+  [admin_api.md](admin_api.md#mesh-config-revision-reset-mesh-mode)).
 - **`FERRUM_MESH_CONFIG_AUTHORITY_ID=`** (empty) disables revision publication
   entirely, on either shape. Data planes then apply no cross-CP ordering — only
   do this deliberately.
@@ -1221,7 +1276,9 @@ for the full contract.
 
 ### Control Plane
 
-- Container ports: `9000`, `9443`, `50051`
+- Container ports: `9000` and `50051`, plus `9443` only with admin TLS
+  (`FERRUM_ADMIN_TLS_CERT_PATH`/`FERRUM_ADMIN_TLS_KEY_PATH`); a CP runs no proxy
+  listeners
 - Service type: `ClusterIP`
 - Key env vars:
 
@@ -1229,6 +1286,14 @@ for the full contract.
 env:
   - name: FERRUM_MODE
     value: cp
+  # Inside a pod the binary defaults both of these to true. This CP is a
+  # database-backed config distributor with no Kubernetes RBAC, so its
+  # Gateway API / Istio / core watches would 403-retry for the life of the
+  # process. The chart sets both to false for mode=cp; do the same here.
+  - name: FERRUM_K8S_CONTROLLER_ENABLED
+    value: "false"
+  - name: FERRUM_K8S_POD_DISCOVERY_ENABLED
+    value: "false"
   - name: FERRUM_DB_TYPE
     value: postgres
   - name: FERRUM_DB_URL
@@ -1288,7 +1353,13 @@ spec:
 
 ### Data Plane
 
-- Container ports: `8000`, `8443`, `9000`, `9443`
+- Container ports: `8000`, `8443`, `9000`, plus `9443` only with admin TLS.
+  A DP binds 8443 whenever the port is nonzero but refuses TLS handshakes
+  until it has a certificate: either its own frontend TLS
+  (`FERRUM_FRONTEND_TLS_CERT_PATH`/`FERRUM_FRONTEND_TLS_KEY_PATH`) or Gateway
+  TLS delivered by a Kubernetes-controller CP. The database-backed CP above
+  delivers no Gateway TLS, so configure frontend TLS on the DP before
+  publishing 443, or set `FERRUM_PROXY_HTTPS_PORT=0`
 - Public service: proxy ports only
 - Private service: admin ports only
 - Key env vars:
@@ -1351,9 +1422,11 @@ spec:
     - name: http
       port: 80
       targetPort: 8000
-    - name: https
-      port: 443
-      targetPort: 8443
+    # Publish HTTPS only once the DP has a certificate (see "Container ports"
+    # above); without one, 8443 accepts TCP but refuses every TLS handshake.
+    # - name: https
+    #   port: 443
+    #   targetPort: 8443
 ```
 
 Data Plane admin service example:
@@ -1408,8 +1481,19 @@ File mode works well with a `ConfigMap`, but Kubernetes does not send `SIGHUP` a
 
 Recommended options:
 
-- Roll the `Deployment` after updating the `ConfigMap`.
-- Use a sidecar or reloader controller that updates the config and sends `SIGHUP`.
+- Roll the `Deployment` after updating the `ConfigMap`. The
+  `charts/ferrum-gateway` chart does this for you when the config comes from
+  `file.inlineConfig`: the pod template carries a `checksum/config` annotation,
+  so `helm upgrade` with changed inline config rolls the pods. With
+  `file.existingConfigMap` the chart cannot see the content; roll the
+  Deployment yourself (`kubectl rollout restart`) or use a reloader controller.
+- Use a reloader controller that rolls the pods when the `ConfigMap` changes,
+  or, with raw manifests, a sidecar that sends `SIGHUP`. A sidecar can only
+  signal the gateway when the pod shares a process namespace
+  (`shareProcessNamespace: true`); without it the gateway PID is not visible
+  to the sidecar and the signal never arrives. The `ferrum-gateway` chart does
+  not render sidecar containers or `shareProcessNamespace`, so this option
+  needs raw manifests.
 - Keep readiness on `/health` so pods stay in rotation during a clean rolling restart.
 
 ## TLS Certificate Rotation on Kubernetes
@@ -1477,6 +1561,14 @@ ignored; gateway-to-mesh identity remains refused until an authoritative databas
 Ferrum Edge can discover upstream targets directly from Kubernetes `EndpointSlice` objects. When you use that feature, the service account needs permission to list EndpointSlices in the target namespace.
 
 The gateway calls the in-cluster API server (`KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT`, else `https://kubernetes.default.svc`) with the pod's projected service-account token and verifies the API server certificate against the mounted service-account CA, `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`, as Kubernetes client libraries do in-cluster (plus `FERRUM_TLS_CA_BUNDLE_PATH` when that is configured, so an API endpoint it already verified keeps working). All Kubernetes upstreams share one such client and connection pool. No extra TLS configuration is needed, and you should not point `FERRUM_TLS_CA_BUNDLE_PATH` at the cluster CA for discovery: that setting replaces the trust roots of every outbound plugin and backend TLS call. The CA file is re-read on each poll, so a cluster CA rotation is picked up without a restart. If the file is absent (service-account automount disabled), discovery falls back to the gateway's shared outbound trust store; an unreadable or invalid file fails the poll and keeps the last-known targets. `FERRUM_TLS_NO_VERIFY=true` still disables verification gateway-wide. A failed poll logs the transport cause (for example the certificate verification error) without the request URL.
+
+Discovery does not read a kubeconfig: `KUBECONFIG`, `~/.kube/config` and `FERRUM_K8S_KUBECONFIG_PATH` (which configures only the Gateway API / Istio CRD controller) are ignored. To run a gateway outside the cluster against a cluster whose pod IPs it can route to, set:
+
+- `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT` to the API server's address. Without both, discovery dials `https://kubernetes.default.svc`.
+- `KUBE_TOKEN` to a bearer token allowed to list EndpointSlices, for example from `kubectl create token <serviceaccount>`. It is read from the process environment, not from `ferrum.conf`, and only when the service-account token file (`/var/run/secrets/kubernetes.io/serviceaccount/token`) does not exist. A token file that exists but cannot be read fails the poll instead. The environment cannot change after the gateway starts, so the token must stay valid for the life of the process: `kubectl create token` issues a one-hour token by default, after which every poll fails with `401` and the upstream keeps its last-known targets until a restart. Ask for a longer `--duration` (the API server may cap it), or use the token file below. The external-secret suffixes (`_FILE`, `_VAULT`, `_AWS`, `_AZURE`, `_GCP`) do not apply, because only `FERRUM_*` variables are resolved; treat the process environment as holding a credential.
+- `FERRUM_TLS_CA_BUNDLE_PATH` to a bundle containing the API server's CA, since there is no mounted `ca.crt` outside a pod. That bundle replaces the trust roots of every outbound plugin and backend TLS call, so include any public roots those calls need.
+
+Where you can write to that path (for example a container run outside the cluster), prefer placing a `token` and `ca.crt` at `/var/run/secrets/kubernetes.io/serviceaccount/` instead of `KUBE_TOKEN` and `FERRUM_TLS_CA_BUNDLE_PATH`. Both files are re-read on every poll, so a token you rotate there is picked up without a restart, and the `ca.crt` is trusted for discovery only, leaving every other outbound call's trust roots unchanged.
 
 Eligibility matches the Kubernetes controller path: endpoints with `conditions.terminating=true` are never routable (including `publishNotReadyAddresses`-style `ready=true` while terminating), explicitly non-serving endpoints are skipped, and omitted `ready`/`serving` fields follow Kubernetes tri-state defaults (missing `conditions` is eligible). Snapshot ingestion recomputes the published load-balancer target set, so an endpoint that transitions to terminating or non-serving is removed atomically on the next successful poll without affecting healthy peers.
 

@@ -1008,6 +1008,121 @@ fn builtin_safe_metadata_keys_stay_sorted_unique_and_found() {
     assert!(!is_builtin_safe_metadata_name("a2a.unlisted_7150"));
 }
 
+/// Issue #7654: plugin-owned, value-free fields documented for transaction
+/// logs are reviewed built-in names, so log sinks emit their values instead of
+/// `[REDACTED]`. The request_size_limiting names come from the plugin's own
+/// constants so a renamed key cannot silently fall off the allowlist.
+#[test]
+fn documented_plugin_log_fields_are_reviewed_builtin_names() {
+    use ferrum_edge::plugins::request_size_limiting::{
+        REJECTION_INSTANCE_METADATA_KEY, REJECTION_LIMIT_METADATA_KEY,
+        REJECTION_OBSERVED_METADATA_KEY, REJECTION_REASON_METADATA_KEY,
+    };
+    use ferrum_edge::plugins::utils::metadata_redaction::metadata_value_is_redacted_with;
+
+    for key in [
+        REJECTION_REASON_METADATA_KEY,
+        REJECTION_INSTANCE_METADATA_KEY,
+        REJECTION_LIMIT_METADATA_KEY,
+        REJECTION_OBSERVED_METADATA_KEY,
+        "mirror_error",
+    ] {
+        assert!(
+            !metadata_value_is_redacted_with(key, &[], &[]),
+            "{key} must be emitted by default"
+        );
+        // The operator deny list still wins.
+        assert!(
+            metadata_value_is_redacted_with(key, &[], &[key.to_string()]),
+            "{key} must stay redactable by FERRUM_LOG_REDACT_METADATA_KEYS"
+        );
+    }
+
+    // The request_mirror summary names are reviewed only on the mirror's own
+    // summary, which request_mirror rebuilds from gateway-derived values. On
+    // any other record the same name may hold an operator-chosen value (a
+    // `workload_metrics` custom tag), which keeps needing the allowlist, and
+    // the name stays usable in operator config.
+    use ferrum_edge::plugins::utils::metadata_redaction::{
+        MIRROR_SUMMARY_SAFE_METADATA_KEYS, is_gateway_published_metadata_name,
+        metadata_value_is_redacted_for_summary_with,
+    };
+    for pair in MIRROR_SUMMARY_SAFE_METADATA_KEYS.windows(2) {
+        assert!(pair[0] < pair[1], "{pair:?} must be sorted and unique");
+    }
+    for key in MIRROR_SUMMARY_SAFE_METADATA_KEYS {
+        assert!(
+            !metadata_value_is_redacted_for_summary_with(key, true, &[], &[]),
+            "{key}"
+        );
+        assert!(
+            metadata_value_is_redacted_for_summary_with(key, true, &[], &[key.to_string()]),
+            "{key} must stay redactable on a mirror summary"
+        );
+        assert!(
+            metadata_value_is_redacted_for_summary_with(key, false, &[], &[]),
+            "{key}"
+        );
+        assert!(metadata_value_is_redacted_with(key, &[], &[]), "{key}");
+        assert!(
+            !metadata_value_is_redacted_for_summary_with(key, false, &[key.to_string()], &[]),
+            "{key} must be admitted on other records by an allowlist entry"
+        );
+        assert!(!is_gateway_published_metadata_name(key), "{key}");
+        assert!(
+            ferrum_edge::plugins::mesh::workload_metrics::WorkloadMetrics::new(
+                &serde_json::json!({ "custom_tags": { *key: "operator-value" } })
+            )
+            .is_ok(),
+            "a workload_metrics custom tag named {key} must stay valid"
+        );
+    }
+
+    // End to end through the native serializer and a flattening schema.
+    let metadata: HashMap<String, String> = MIRROR_SUMMARY_SAFE_METADATA_KEYS
+        .iter()
+        .map(|key| (key.to_string(), "operator-value-7654".to_string()))
+        .collect();
+    let primary = summary_with(metadata.clone());
+    let mut mirror = summary_with(metadata);
+    mirror.mirror = true;
+    let flatten = json!({
+        "summary_type": "http",
+        "metadata": { "mode": "flatten", "prefix": "meta_" }
+    });
+    for key in MIRROR_SUMMARY_SAFE_METADATA_KEYS {
+        assert_eq!(
+            serialize_native(&primary)["metadata"][key],
+            REDACTED_PLACEHOLDER,
+            "{key} on a primary summary"
+        );
+        assert_eq!(
+            serialize_native(&mirror)["metadata"][key],
+            "operator-value-7654",
+            "{key} on a mirror summary"
+        );
+        let flat_key = format!("meta_{key}");
+        assert_eq!(
+            serialize_schema(&primary, flatten.clone())[&flat_key],
+            REDACTED_PLACEHOLDER
+        );
+        assert_eq!(
+            serialize_schema(&mirror, flatten.clone())[&flat_key],
+            "operator-value-7654"
+        );
+    }
+
+    // ai_token_metrics keys under a non-default `metadata_prefix` are not
+    // built-in names; they need an operator allowlist entry, as documented.
+    for key in ["llm_model", "llm_total_tokens", "llm_provider"] {
+        assert!(metadata_value_is_redacted_with(key, &[], &[]), "{key}");
+        assert!(
+            !metadata_value_is_redacted_with(key, &["llm_*".to_string()], &[]),
+            "{key} must be admitted by a `llm_*` allowlist entry"
+        );
+    }
+}
+
 /// Issue #7693: payload names in `FERRUM_LOG_SAFE_METADATA_KEYS` are reported
 /// as payload fields, not as credential-shaped names.
 #[test]
