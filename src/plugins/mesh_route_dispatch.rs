@@ -520,16 +520,19 @@ fn validate_fault_percentage(
             "`mesh_route_dispatch.rules[{rule_idx}].{field_name}` must be a finite number"
         ));
     }
-    if !(0.0..=100.0).contains(&percentage) {
-        return Err(format!(
-            "`mesh_route_dispatch.rules[{rule_idx}].{field_name}` must be in [0.0, 100.0], \
-             got \"{percentage}\""
-        ));
-    }
+    // Zero is checked first so the out-of-range message below can state the
+    // exact documented half-open range `(0.0, 100.0]`: a 0% fault is a no-op,
+    // and advertising `[0.0, 100.0]` sent operators straight into this error.
     if percentage == 0.0 {
         return Err(format!(
             "`mesh_route_dispatch.rules[{rule_idx}].{field_name}` must be > 0.0 (a 0% \
              fault would be a no-op; omit the action to disable it instead)"
+        ));
+    }
+    if !(0.0..=100.0).contains(&percentage) {
+        return Err(format!(
+            "`mesh_route_dispatch.rules[{rule_idx}].{field_name}` must be in (0.0, 100.0], \
+             got \"{percentage}\""
         ));
     }
     Ok(())

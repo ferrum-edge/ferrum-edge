@@ -629,6 +629,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   force reconnects, and a `close_notify` behind application data does), and
   reconnects when the peer has closed it.
 
+- **`mesh_route_dispatch` fault percentage errors state the documented
+  range (#7789).** An out-of-range `delay.percentage` / `abort.percentage`
+  was refused with "must be in [0.0, 100.0]", although `0.0` is refused too.
+  The message now reads `(0.0, 100.0]`, matching
+  `docs/plugins/mesh_route_dispatch.md`. The rejected value stays withheld in
+  rendered diagnostics, as for every other document value.
+
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
   The HTTP/3 cross-protocol plain bridge's three remaining direct request-side
   error terminals — `413` for an oversized declared `Content-Length` on a
