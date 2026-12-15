@@ -1542,28 +1542,14 @@ impl MeshRuntimeConfig {
         // emits NO listener here (a second, inert host-netns listener on the same
         // port would be misleading and receive no pod traffic).
         //
-        // Any OTHER topology has no UDP relay at all: warn ONCE and capture
-        // nothing — UDP passes through un-captured rather than being black-holed.
-        // `listener_plan()` is called many times (serving, predicates, tests), so
-        // the warn is gated behind a `Once` to avoid log spam.
+        // Any OTHER topology has no UDP relay at all and captures nothing — UDP
+        // passes through un-captured rather than being black-holed. Its one-time
+        // warning is logged at mesh startup
+        // ([`warn_if_udp_capture_has_no_relay`], issue #7786): `listener_plan()`
+        // only reaches this helper from the Sidecar and Ambient arms.
         match self.topology {
             MeshTopology::Sidecar => {}
-            MeshTopology::Ambient => return None,
-            _ => {
-                static UDP_RELAY_UNSUPPORTED_WARN: std::sync::Once = std::sync::Once::new();
-                UDP_RELAY_UNSUPPORTED_WARN.call_once(|| {
-                    warn!(
-                        topology = %sanitize_startup_scalar(format!("{:?}", self.topology)),
-                        "FERRUM_MESH_CAPTURE_UDP_ENABLED is set but UDP egress is only supported on \
-                         the Ambient (per-pod-netns producer, datagram-over-HBONE over :15008) and \
-                         Sidecar (current-netns listener, datagram-over-mesh-mTLS over :15006) \
-                         topologies. This topology has no UDP relay, so no UDP capture is emitted — \
-                         UDP egress passes through un-captured rather than being captured and \
-                         dropped. Disable the flag to silence this warning."
-                    );
-                });
-                return None;
-            }
+            _ => return None,
         }
         // Bind the capture port on the DUAL-STACK IPv6 WILDCARD (`[::]`), not the
         // configured outbound IP (codex r1 P2) and not a family-following v4/v6
@@ -22464,6 +22450,31 @@ type PreparedMeshRuntimeBeforeOwner = (
 /// Ambient is the only topology whose proxy runs OUTSIDE the workload pod netns,
 /// which is the entire premise of the placement; every other topology either
 /// captures UDP from inside the pod netns (Sidecar) or has no UDP relay at all.
+/// Log the one-time startup warning for `FERRUM_MESH_CAPTURE_UDP_ENABLED=true`
+/// on a topology with no UDP relay (issue #7786). Returns whether it warned.
+///
+/// Only Sidecar (current-netns listener) and Ambient (per-pod-netns or host
+/// producer) relay captured UDP. Every other topology emits no capture
+/// listener, so UDP passes through un-captured. The warning used to live in
+/// `udp_capture_listener()`, which `listener_plan()` reaches only from the
+/// Sidecar and Ambient arms, so it was never logged. Called once from
+/// `prepare_mesh_runtime_before_owner`.
+fn warn_if_udp_capture_has_no_relay(topology: MeshTopology, udp_capture_enabled: bool) -> bool {
+    if !udp_capture_enabled || matches!(topology, MeshTopology::Sidecar | MeshTopology::Ambient) {
+        return false;
+    }
+    warn!(
+        topology = topology.as_str(),
+        "FERRUM_MESH_CAPTURE_UDP_ENABLED is set but UDP egress is only supported on \
+         the Ambient (per-pod-netns producer, datagram-over-HBONE over :15008) and \
+         Sidecar (current-netns listener, datagram-over-mesh-mTLS over :15006) \
+         topologies. This topology has no UDP relay, so no UDP capture is emitted — \
+         UDP egress passes through un-captured rather than being captured and \
+         dropped. Disable the flag to silence this warning."
+    );
+    true
+}
+
 pub fn validate_udp_host_netns_placement(
     topology: MeshTopology,
     settings: &crate::capture::UdpCaptureSettings,
@@ -22501,6 +22512,7 @@ fn prepare_mesh_runtime_before_owner(
     // a non-Helm deployment.
     validate_udp_host_netns_placement(runtime.topology, &udp_capture_settings)
         .map_err(|e| anyhow::anyhow!("Invalid mesh UDP capture settings: {e}"))?;
+    warn_if_udp_capture_has_no_relay(runtime.topology, udp_capture_settings.udp_capture_enabled);
 
     // Same contract for the NodeWaypoint transparent inbound capture listener
     // (issue #3287). `transparent_inbound_capture_listener()` feeding
@@ -29798,6 +29810,10 @@ fn spawn_orig_dst_bridge_task(
 #[cfg(test)]
 #[path = "../../../tests/support/mesh_diagnostic_capture.rs"]
 mod diagnostic_capture;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/gateway_core/mesh_udp_capture_no_relay_tests.rs"]
+mod udp_capture_no_relay_tests;
 
 #[cfg(test)]
 mod tests {

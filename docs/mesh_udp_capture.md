@@ -166,7 +166,9 @@ per-datagram recoverable original address, and there is no UDP equivalent of
   with no UDP relay (EastWestGateway / EgressGateway / waypoints) would divert the
   pod's UDP into a listener with no relay and **black-hole every captured
   datagram**; instead, such a topology with the flag set logs a **one-time
-  warning** and emits **no** capture listener, leaving UDP **un-captured** (it
+  warning** at mesh startup (`FERRUM_MESH_CAPTURE_UDP_ENABLED is set but UDP
+  egress is only supported on the Ambient ... and Sidecar ... topologies`, with a
+  `topology` field) and emits **no** capture listener, leaving UDP **un-captured** (it
   passes through) rather than captured-then-dropped. (The injector/init
   TPROXY-rule emission for a Sidecar pod is gated to MATCH this — see "Default
   OFF" above: the injector installs the UDP rules and sets the UDP-enable env

@@ -1178,6 +1178,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operators should know that a hostless default route and a hostname route on
   the same path and port are not both served.
 
+- **Mesh: `FERRUM_MESH_CAPTURE_UDP_ENABLED=true` on a topology with no UDP relay logs its warning.** EgressGateway, EastWestGateway, ServiceWaypoint and NodeWaypoint correctly emitted no UDP capture listener, but the documented one-time warning was never logged, because it sat in a helper only the Sidecar and Ambient arms call. It is now logged once at mesh startup. (#7786)
+
 - **Container images no longer preset the listener port variables (#7676).**
   The published images (`Dockerfile.release`, and the `-ebpf` / `-ebpf-tools`
   images) set `FERRUM_PROXY_HTTP_PORT`, `FERRUM_PROXY_HTTPS_PORT`,
