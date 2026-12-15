@@ -160,7 +160,10 @@ pub struct AyaEbpfBackend {
     /// so they are released only once this generation has re-enrolled the pod
     /// with its own links, or the pod is proven removed. Only the pin paths are
     /// tracked: the pin itself holds the kernel link, and removing it is the
-    /// release. Never cleared by `cleanup_all`, which must leave them attached.
+    /// release. `cleanup_all` forgets them but leaves the pins, so they stay
+    /// attached. An EMPTY list means the load-time scan could not read that
+    /// pod's directory; the release then lists it again (see
+    /// `release_adopted_pod_links`).
     adopted_pod_links: HashMap<String, Vec<PathBuf>>,
 }
 
@@ -674,9 +677,40 @@ impl EbpfBackend for AyaEbpfBackend {
     }
 
     fn release_adopted_pod_links(&mut self, pod_uid: &str) -> Result<(), String> {
-        let Some(pins) = self.adopted_pod_links.remove(pod_uid) else {
+        let Some(mut pins) = self.adopted_pod_links.remove(pod_uid) else {
             return Ok(());
         };
+        if pins.is_empty() {
+            // The load-time scan could not read this pod's pin directory. List
+            // it now; by this point it may also hold this generation's own
+            // pins for the pod, which must stay.
+            let own: Vec<PathBuf> = self
+                .pod_links
+                .get(pod_uid)
+                .map(|links| {
+                    links
+                        .cgroup_links
+                        .iter()
+                        .filter_map(|link| link.pin.clone())
+                        .chain(links.tc_links.iter().filter_map(|link| link.pin.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let Some(dir) = pod_link_pin_dir(pod_uid) else {
+                return Ok(());
+            };
+            match list_pod_link_pins(&dir) {
+                Ok(found) => pins = found.into_iter().filter(|pin| !own.contains(pin)).collect(),
+                Err(e) => {
+                    self.adopted_pod_links
+                        .insert(pod_uid.to_string(), Vec::new());
+                    return Err(format!(
+                        "Failed to list the previous generation's pinned links for pod in {}: {e}",
+                        dir.display()
+                    ));
+                }
+            }
+        }
         let mut errors = Vec::new();
         let mut kept = Vec::new();
         for pin in pins {
@@ -1436,22 +1470,47 @@ fn scan_pinned_pod_links(root: &Path) -> HashMap<String, Vec<PathBuf>> {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let Ok(pins) = fs::read_dir(&dir) else {
-            continue;
+        let pins = match list_pod_link_pins(&dir) {
+            Ok(pins) => pins,
+            Err(e) => {
+                // Still adopt the pod, with its pins unknown: skipping it would
+                // let this generation stack its own links on the earlier ones
+                // with nothing left to release them. The release lists the
+                // directory again.
+                warn!(
+                    pin_dir = %dir.display(),
+                    error = %e,
+                    "Cannot list a pod's link pins from a previous node-agent generation; \
+                     retrying when the pod's links are released"
+                );
+                adopted.insert(pod_uid, Vec::new());
+                continue;
+            }
         };
-        let mut pins: Vec<PathBuf> = pins
-            .flatten()
-            .filter(|pin| pin.file_type().is_ok_and(|kind| kind.is_file()))
-            .map(|pin| pin.path())
-            .collect();
         if pins.is_empty() {
             let _ = fs::remove_dir(&dir);
             continue;
         }
-        pins.sort();
         adopted.insert(pod_uid, pins);
     }
     adopted
+}
+
+/// The link pins in one pod's pin directory, sorted. A missing directory has
+/// none.
+fn list_pod_link_pins(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut pins: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|pin| pin.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|pin| pin.path())
+        .collect();
+    pins.sort();
+    Ok(pins)
 }
 
 /// aya identifies interfaces by C string; reject names with an interior NUL.
@@ -1634,6 +1693,20 @@ mod live_kernel_tests {
             .id()
     }
 
+    /// Poll `done` for up to five seconds. Unpinning a link puts the last
+    /// reference from the bpffs inode's RCU-deferred free, and the link itself
+    /// may be torn down from a workqueue, so "gone" is not synchronous with
+    /// the `unlink`/`close` that caused it.
+    fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..100 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("timed out waiting until {what}");
+    }
+
     /// Number of programs attached to `iface`'s TCX egress hook.
     fn tcx_egress_program_count(iface: &str) -> usize {
         let name = std::ffi::CString::new(iface).expect("interface name");
@@ -1657,7 +1730,10 @@ mod live_kernel_tests {
     ///    interface: the pod stays captured and guarded with no node-agent.
     /// 3. Generation 2 adopts the pins at load, attaches its own links next to
     ///    them, then releases the adopted ones — the guard is never absent.
-    /// 4. A removal (`detach_pod`) really detaches the pinned links.
+    /// 4. Generation 3 repeats the handover with the pod's adopted pins
+    ///    unknown (the load-time scan could not read its directory): the
+    ///    release lists the directory itself and spares its own pins.
+    /// 5. A removal (`detach_pod`) really detaches the pinned links.
     fn run_pod_links_survive_restart_phase() {
         use crate::ebpf::{BPF_POD_LINK_PIN_DIR, BPF_PROGRAM_TC_INBOUND, TcAttachDirection};
 
@@ -1758,13 +1834,10 @@ mod live_kernel_tests {
             .release_adopted_pod_links(&pod_uid)
             .expect("release the adopted links");
         assert!(!second.adopted_pod_uids().contains(&pod_uid));
-        let live = loaded_link_ids();
-        for id in &first_ids {
-            assert!(
-                !live.contains(id),
-                "released link {id} must be gone, live={live:?}"
-            );
-        }
+        eventually("the released links are gone", || {
+            let live = loaded_link_ids();
+            first_ids.iter().all(|id| !live.contains(id))
+        });
         let second_pins = pins(&pod_dir);
         assert_eq!(
             second_pins.len(),
@@ -1772,20 +1845,53 @@ mod live_kernel_tests {
             "the new generation's links are pinned"
         );
         assert!(second_pins.iter().all(|pin| !first_pins.contains(pin)));
-        assert_eq!(tcx_egress_program_count(&veth.name), 1);
+        eventually("one guard is left on the veth", || {
+            tcx_egress_program_count(&veth.name) == 1
+        });
 
-        // A removal unpins and detaches for real.
+        // Generation 3, with the pod's adopted pins unknown.
         let second_ids: Vec<u32> = second_pins.iter().map(|pin| pinned_link_id(pin)).collect();
         second
+            .retain_pod_for_restart(&pod_uid)
+            .expect("hand the pod over to the next generation");
+        second.cleanup_all().expect("cleanup BPF state");
+        drop(second);
+        let mut third = AyaEbpfBackend::new();
+        third
+            .load_programs()
+            .expect("load the third generation's BPF programs");
+        third.adopted_pod_links.insert(pod_uid.clone(), Vec::new());
+        enroll(&mut third);
+        assert_eq!(pins(&pod_dir).len(), 6);
+        third
+            .release_adopted_pod_links(&pod_uid)
+            .expect("release the adopted links found by listing the directory");
+        assert!(!third.adopted_pod_uids().contains(&pod_uid));
+        eventually("the unscanned adopted links are gone", || {
+            let live = loaded_link_ids();
+            second_ids.iter().all(|id| !live.contains(id))
+        });
+        let third_pins = pins(&pod_dir);
+        assert_eq!(third_pins.len(), 3, "this generation's own pins must stay");
+        assert!(third_pins.iter().all(|pin| !second_pins.contains(pin)));
+        eventually("one guard is left on the veth", || {
+            tcx_egress_program_count(&veth.name) == 1
+        });
+
+        // A removal unpins and detaches for real.
+        let third_ids: Vec<u32> = third_pins.iter().map(|pin| pinned_link_id(pin)).collect();
+        third
             .detach_pod(&pod_uid)
             .expect("detach the pod on removal");
         assert!(!pod_dir.exists(), "a removed pod leaves no pin directory");
-        let live = loaded_link_ids();
-        for id in &second_ids {
-            assert!(!live.contains(id), "detached link {id} must be gone");
-        }
-        assert_eq!(tcx_egress_program_count(&veth.name), 0);
-        second.cleanup_all().expect("cleanup BPF state");
+        eventually("the detached links are gone", || {
+            let live = loaded_link_ids();
+            third_ids.iter().all(|id| !live.contains(id))
+        });
+        eventually("no guard is left on the veth", || {
+            tcx_egress_program_count(&veth.name) == 0
+        });
+        third.cleanup_all().expect("cleanup BPF state");
     }
 
     /// A scratch veth pair, removed on drop. The tc ingress redirect attaches

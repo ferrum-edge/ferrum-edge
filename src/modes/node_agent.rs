@@ -3037,6 +3037,11 @@ where
                         resolve_this_node_uid(&client, &node_name).await
                     }));
                 }
+                // Independent of the UDP registry proof, so it runs before the
+                // deferrals below: a pod already re-enrolled by this generation
+                // must not keep a failed-to-release earlier generation's hooks
+                // stacked on its own (GHSA-7q68-vc4h-r27x).
+                retry_adopted_pod_link_releases(owner.backend_mut(), &pod_states, metrics.as_ref());
                 if node_identity_fenced && readiness.udp_proof.retraction_pending() {
                     warn!(
                         "Deferring capture retry tick until node identity and Ambient UDP registry proof retraction recover"
@@ -9637,6 +9642,25 @@ fn release_adopted_pod_links_absent_from_relist(
     }
 }
 
+/// Retry releasing the earlier generation's pinned links of every pod this
+/// generation has already re-enrolled (its own guard is attached). Without
+/// this, a release that failed once after re-enrollment would never be
+/// retried for a running pod: later updates of an unchanged pod are no-ops and
+/// the relist sweep only releases pods that are gone, so both generations'
+/// capture hooks would stay stacked and break the pod's outbound connects.
+/// Pods not (yet) re-enrolled keep their adopted enforcement.
+fn retry_adopted_pod_link_releases(
+    backend: &mut dyn EbpfBackend,
+    pod_states: &DashMap<String, PodAttachmentState>,
+    metrics: &NodeAgentMetrics,
+) {
+    for pod_uid in backend.adopted_pod_uids() {
+        if pod_states.get(&pod_uid).is_some_and(|state| state.attached) {
+            release_adopted_pod_links(backend, metrics, &pod_uid, "retry after failed release");
+        }
+    }
+}
+
 pub fn handle_pod_removed(
     backend: &mut dyn EbpfBackend,
     pod_states: &DashMap<String, PodAttachmentState>,
@@ -12992,6 +13016,61 @@ mod tests {
 
         assert!(backend.adopted_pods.contains("pod-stuck"));
         assert_eq!(metrics.attach_errors.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn retry_tick_releases_adopted_links_only_for_re_enrolled_pods() {
+        fn state(pod_uid: &str, attached: bool) -> PodAttachmentState {
+            PodAttachmentState {
+                pod_uid: pod_uid.to_string(),
+                pod_name: "test-pod".to_string(),
+                namespace: "default".to_string(),
+                pod_ip: None,
+                pod_ip6: None,
+                cgroup_path: None,
+                veth_iface: Some("veth-mock".to_string()),
+                attached,
+                include_ports_cgroup_ids: Vec::new(),
+                include_ports_policy: None,
+                workload_identity_cgroup_ids: Vec::new(),
+                node_probe_ports: Vec::new(),
+                inbound_redirect_ports: Vec::new(),
+            }
+        }
+        // The release after re-enrollment failed once: the pod is attached by
+        // this generation but still has the earlier generation's links.
+        let mut backend = MockEbpfBackend {
+            fail_release_adopted_pod_links: true,
+            ..MockEbpfBackend::default()
+        };
+        for uid in ["pod-re-enrolled", "pod-not-yet-enrolled", "pod-unknown"] {
+            backend.adopted_pods.insert(uid.to_string());
+        }
+        let pod_states: DashMap<String, PodAttachmentState> = DashMap::new();
+        pod_states.insert(
+            "pod-re-enrolled".to_string(),
+            state("pod-re-enrolled", true),
+        );
+        pod_states.insert(
+            "pod-not-yet-enrolled".to_string(),
+            state("pod-not-yet-enrolled", false),
+        );
+        let metrics = NodeAgentMetrics::default();
+
+        retry_adopted_pod_link_releases(&mut backend, &pod_states, &metrics);
+        assert!(backend.adopted_pods.contains("pod-re-enrolled"));
+        assert_eq!(metrics.attach_errors.load(Ordering::Relaxed), 1);
+
+        backend.fail_release_adopted_pod_links = false;
+        retry_adopted_pod_link_releases(&mut backend, &pod_states, &metrics);
+
+        assert_eq!(
+            backend.released_adopted_pods,
+            vec!["pod-re-enrolled".to_string()]
+        );
+        // Without this generation's own guard attached, the adopted links stay.
+        assert!(backend.adopted_pods.contains("pod-not-yet-enrolled"));
+        assert!(backend.adopted_pods.contains("pod-unknown"));
     }
 
     #[test]

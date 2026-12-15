@@ -378,8 +378,10 @@ graceful restart still removes the guard, as before.
 **Action.** The upgrade itself needs none: the first restart onto this release
 still detaches (the old binary does), and from then on restarts hand over.
 Before removing Ferrum from a node (`helm uninstall`, `nodeAgent.enabled=false`,
-or leaving eBPF capture), remove the mesh label from the workloads while the
-node-agent still runs, or restart those workloads afterwards: a stopped agent
+or leaving eBPF capture), un-mesh the pods while the node-agent still runs
+(drop the pod-level `ferrum.io/mesh` label and `ferrum.io/inject` annotation
+from the pod template or the running pods; a namespace label does not
+un-enroll running pods), or restart those workloads afterwards: a stopped agent
 no longer releases them, so they would keep refusing outbound connects and
 dropping direct inbound ones. Deleting `/sys/fs/bpf/ferrum/pods` on the node
 also releases them. Alert on node-agent readiness: while it is not ready, new
