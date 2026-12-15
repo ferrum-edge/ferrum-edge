@@ -835,6 +835,33 @@ async fn http3_bridge_attempts_record_the_class_their_terminal_reports() {
     );
 }
 
+/// A response-header bound that fired while the client had not finished its
+/// own streamed upload is answered with the health-neutral `408`, so the
+/// attempt is the client's, as proxy core records it; the same bound with the
+/// backend holding the upload stays the backend's timeout.
+#[tokio::test]
+async fn an_http3_bridge_client_upload_stall_is_recorded_as_the_clients() {
+    let server = collector().await;
+    let plugin = otel(Some(&endpoint(&server)), json!({}));
+    let (mut ctx, headers) = traced_request(&plugin).await;
+    for end in [
+        PlainBridgeAttemptEndForTest::ClientUploadStall,
+        PlainBridgeAttemptEndForTest::HeaderTimeout,
+    ] {
+        record_bridge_attempt(&mut ctx, &headers, end).await;
+    }
+
+    let clients = client_spans(&exported_spans(&server, 2).await);
+    let outcomes: Vec<(Option<i64>, Option<&str>)> = clients.iter().map(attempt_outcome).collect();
+    assert_eq!(
+        outcomes,
+        [
+            (None, Some("client_disconnect")),
+            (None, Some("read_write_timeout")),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn an_http3_bridge_attempt_budget_expiry_is_the_backends_only_after_handoff() {
     let server = collector().await;
