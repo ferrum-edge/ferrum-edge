@@ -22,7 +22,8 @@ use crate::config_sources::k8s::{
     UNSUPPORTED_SHAPE_MARKER, backend_lb_policy_conflict_losers, backend_lb_policy_status,
     gamma_parent_ref_key, gateway_api_route_conflict_keys_with_acc,
     gateway_api_section_name_is_valid, gateway_api_status_conflict_context,
-    merge_backend_lb_policy_status, namespace_selector_matches, parent_ref_is_service,
+    gateway_frontend_client_validation_error, merge_backend_lb_policy_status,
+    namespace_selector_matches, parent_ref_is_service,
     parse_gateway_listener_allowed_route_namespaces, parse_reference_grant_permissions,
     route_has_service_parent_ref, secret_object_is_valid_tls_certificate,
     translate_k8s_objects_collecting_skips, validate_gateway_listener_allowed_routes,
@@ -1864,7 +1865,22 @@ fn listenerset_listener_statuses(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let route_kinds = listener_route_kind_status(protocol, listener);
-            let listener_validation_error = validate_listenerset_listener_entry(listener).err();
+            // The parent Gateway's unsupported `spec.tls.frontend` client
+            // validation refuses this listener in translation; report it the
+            // same way here. The parent is the one translation attached.
+            let listener_validation_error =
+                validate_listenerset_listener_entry(listener).err().or_else(|| {
+                    let (parent_namespace, parent_name) = translation?
+                        .listenerset_statuses
+                        .iter()
+                        .find(|status| status.resource.matches_object(listenerset))?
+                        .parent_gateway
+                        .as_ref()?;
+                    let parent = indexes
+                        .gateways_by_ns_name
+                        .get(&(parent_namespace.as_str(), parent_name.as_str()))?;
+                    gateway_frontend_client_validation_error(parent, listener)
+                });
             let conflict_reason = translation.and_then(|translation| {
                 translation
                     .listenerset_statuses
@@ -2066,6 +2082,10 @@ fn listenerset_validation_status_message(
         "spec.listeners[].tls" | "spec.listeners[].tls.mode" => {
             "ListenerSet listener TLS configuration is invalid"
         }
+        "spec.tls.frontend" => {
+            "Parent Gateway spec.tls.frontend client certificate validation is not supported by \
+             Ferrum; this TLS listener is not served"
+        }
         _ => "ListenerSet listener configuration is invalid",
     }
 }
@@ -2160,8 +2180,11 @@ fn gateway_listener_statuses(
                 .and_then(Value::as_str)
                 .unwrap_or("HTTP");
             let route_kinds = listener_route_kind_status(protocol, listener);
-            let listener_validation_error =
-                validate_gateway_listener_allowed_routes(listener).err();
+            // Same order as translation: allowedRoutes first, then the
+            // Gateway's unsupported `spec.tls.frontend` client validation.
+            let listener_validation_error = validate_gateway_listener_allowed_routes(listener)
+                .err()
+                .or_else(|| gateway_frontend_client_validation_error(gateway, listener));
             // A listener that lost a Gateway TLS SNI hostname collision keeps
             // its Accepted/ResolvedRefs status — its own references are valid —
             // but serves no route traffic, exactly as the translator withdrew
@@ -2528,6 +2551,13 @@ fn route_allowed_by_listener(
     let Ok(namespaces) = parse_gateway_listener_allowed_route_namespaces(listener) else {
         return false;
     };
+    // A Gateway listener refused for unsupported `spec.tls.frontend` client
+    // validation admits no route, exactly as translation refuses it.
+    if gateway.kind == "Gateway"
+        && gateway_frontend_client_validation_error(gateway, listener).is_some()
+    {
+        return false;
+    }
     match namespaces {
         GatewayApiAllowedRoutesNamespaces::Same => {
             route.metadata.namespace == gateway.metadata.namespace

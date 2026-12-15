@@ -2171,6 +2171,7 @@ fn grpc_channel_body(max_bytes: usize) -> GrpcChannelBodyFixture {
         upload_observer: None,
         grpc_messages: None,
         grpc_scanner: None,
+        client_wait: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     (tx, body, exceeded, cancelled, forwarded)
 }
