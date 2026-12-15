@@ -2730,10 +2730,10 @@ fn refused_translation(update: &IstioStatusUpdate) -> (&Value, &str) {
 }
 
 /// Issue #7863: a refused `targetRefs` AuthorizationPolicy whose only target
-/// is missing applies to nothing (no marker), and its status says so instead
-/// of claiming a deny-all over the namespace.
+/// is missing keeps a waypoint-only marker, and its status says a missing
+/// target matches nothing instead of claiming a deny-all over the namespace.
 #[test]
-fn refused_target_refs_authorization_policy_with_no_target_applies_to_nothing() {
+fn refused_target_refs_authorization_policy_with_no_target_stays_waypoint_only() {
     let policy = object(
         "security.istio.io/v1",
         "AuthorizationPolicy",
@@ -2750,13 +2750,15 @@ fn refused_target_refs_authorization_policy_with_no_target_applies_to_nothing() 
         "AuthorizationPolicy",
         "deny-legacy-admin",
     ));
-    assert_eq!(translation["enforcement"].as_str(), Some("none"));
-    assert!(
-        translation.get("enforcement_scope").is_none(),
-        "{translation}"
+    assert_eq!(translation["enforcement"].as_str(), Some("deny_all"));
+    assert_eq!(
+        translation["enforcement_scope"].as_str(),
+        Some("target_refs")
     );
     assert!(
-        message.contains("applies to nothing") && !message.contains("is denied"),
+        message.contains("a target that does not exist matches nothing")
+            && message.contains("sidecars are not affected")
+            && !message.contains("every workload in namespace"),
         "{message}"
     );
 }
@@ -2790,7 +2792,7 @@ fn refused_target_refs_authorization_policy_names_its_waypoint_reach() {
         Some("target_refs")
     );
     assert!(
-        message.contains("1 targetRefs attachment(s) at their waypoints")
+        message.contains("1 targetRefs attachment(s) at the waypoints of the targets that exist")
             && message.contains("sidecars are not affected"),
         "{message}"
     );

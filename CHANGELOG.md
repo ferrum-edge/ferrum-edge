@@ -31,10 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   used to cover the policy's whole namespace (the whole mesh from the Istio
   root namespace), sidecars included, so deleting a Service an old waypoint
   policy still named, or mistyping a root-namespace `GatewayClass`, denied
-  all mesh traffic there. The marker now carries the same targets the valid
-  policy would, so it applies at their waypoints only. A policy
-  none of whose targets exists (or whose class no Ferrum waypoint carries)
-  applies to nothing, as in Istio, and publishes no marker. A targetRefs list
+  all mesh traffic there. The marker now carries the policy's own targets,
+  so it applies at their waypoints only; a target that does not exist
+  matches nothing, as in Istio. A policy whose every target names a waypoint
+  class no Ferrum waypoint carries publishes no marker. A targetRefs list
   that mixes a missing Service or Gateway with a valid target stays accepted,
   as native and file validation already allowed; the missing arm matches
   nothing. Policies whose targets Ferrum cannot place (`ServiceEntry`,

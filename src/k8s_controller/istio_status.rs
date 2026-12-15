@@ -874,7 +874,8 @@ fn refused_marker_reach(
 
 /// The reach of a refused `targetRefs` AuthorizationPolicy's marker once the
 /// translator placed its targets (issue #7863): `(enforcement_scope, reach)`,
-/// or `None` when no target exists and no marker is published.
+/// or `None` when every arm names a class no Ferrum waypoint carries and no
+/// marker is published.
 fn refused_target_refs_marker_reach(
     target_reach: &RefusedTargetRefsReach,
 ) -> Option<(&'static str, String)> {
@@ -882,8 +883,9 @@ fn refused_target_refs_marker_reach(
         RefusedTargetRefsReach::Attachments(attachments) => Some((
             "target_refs",
             format!(
-                "its {} targetRefs attachment(s) at their waypoints (sidecars are not \
-                 affected, as for a valid targetRefs policy)",
+                "its {} targetRefs attachment(s) at the waypoints of the targets that exist \
+                 (a target that does not exist matches nothing, and sidecars are not affected, \
+                 as for a valid targetRefs policy)",
                 attachments.len()
             ),
         )),
@@ -1023,8 +1025,9 @@ fn authorization_policy_status(
             // effect on the workloads it selects.
             //
             // Issue #7863: the marker's reach is stated from the scope the
-            // translator gives it: the resolvable targets of a `targetRefs`
-            // policy at their waypoints, nothing when no target exists, or
+            // translator gives it: the targets of a `targetRefs` policy at
+            // their waypoints, nothing when every arm names a class no Ferrum
+            // waypoint carries, or
             // the whole namespace (or mesh) when its targets cannot be placed.
             let action_value = object.spec.get("action");
             let (enforcement_scope, reach, note) = match target_reach {
@@ -1039,9 +1042,8 @@ fn authorization_policy_status(
                 Some(Some("AUDIT")) => ("none", String::new()),
                 _ if applies_to_nothing => (
                     "none",
-                    "; none of its targetRefs names a target that exists (or a waypoint class \
-                     Ferrum serves), so like Istio it applies to nothing and no fail-closed \
-                     marker is published. It is applied once one of its targets exists."
+                    "; none of its targetRefs names a waypoint class Ferrum serves, so like \
+                     Istio it applies to nothing and no fail-closed marker is published."
                         .to_string(),
                 ),
                 None | Some(Some("ALLOW")) => (

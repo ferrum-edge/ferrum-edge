@@ -618,20 +618,24 @@ enum TargetRefResolution {
 /// applies (issue #7863).
 ///
 /// A valid `targetRefs` policy applies at the waypoints of its targets only,
-/// never on a sidecar. Its marker keeps that reach: it is scoped to the same
-/// arms a valid policy would carry (missing arms retained beside a resolved
-/// one), so a refused DENY keeps denying
-/// (and a refused ALLOW keeps its allow-nothing floor) wherever the policy
-/// would have applied, and nowhere else.
+/// never on a sidecar. Its marker keeps that reach: it carries every arm Ferrum
+/// can represent, so a refused DENY keeps denying (and a refused ALLOW keeps
+/// its allow-nothing floor) wherever the policy would have applied, and
+/// nowhere else. Slices retain a `TargetRefs` policy only at a waypoint where
+/// an arm matches exactly, so an arm whose target is absent from the
+/// Kubernetes snapshot applies to nothing there (Istio's semantics) but still
+/// covers a target the merged native/file mesh layer supplies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefusedTargetRefsReach {
     /// The marker is published with `PolicyScope::TargetRefs` over these
-    /// attachments: every arm that resolves, plus the missing arms a valid
-    /// policy would retain beside them.
+    /// attachments: every arm that resolves or names a missing Service or
+    /// Gateway, plus a supported `GatewayClass` whose object is absent.
     Attachments(Vec<PolicyTargetAttachment>),
-    /// No arm can apply anywhere (every target is missing, or names a waypoint
-    /// class no Ferrum waypoint carries): the policy applies to nothing, as in
-    /// Istio, so no marker is published.
+    /// Every arm names a waypoint class no Ferrum waypoint carries: the policy
+    /// applies to nothing, as in Istio, so no marker is published. (An
+    /// unsupported class arm cannot be published: a class-less waypoint
+    /// binding keeps every enforcing `GatewayClass` policy and refuses its
+    /// configuration, so a typo would take waypoints down.)
     Nothing,
 }
 
@@ -653,30 +657,27 @@ pub(crate) fn refused_target_refs_reach(
     let kind = "AuthorizationPolicy";
     let entries = authorization_policy_target_ref_entries(object, kind).ok()?;
     let mut attachments = Vec::with_capacity(entries.len());
-    let mut placed = 0usize;
     for (path, entry) in entries {
         match resolve_one_authorization_policy_target_ref(acc, object, kind, &path, entry).ok()? {
+            // A missing Service or Gateway arm is kept even with no resolved
+            // sibling: it matches nothing in this snapshot, so no slice
+            // retains the marker for it, but a target the merged native/file
+            // mesh layer supplies keeps the restriction the policy declared.
+            // The marker therefore need not pass whole-snapshot admission
+            // (`validate_mesh_policy_target_refs_scope` refuses a list with no
+            // resolved arm); a slice carries it only beside its target.
             TargetRefResolution::Resolved(attachment)
+            | TargetRefResolution::Missing { attachment, .. }
             | TargetRefResolution::Refused {
                 attachment: Some(attachment),
                 ..
-            } => {
-                placed += 1;
-                attachments.push(attachment);
-            }
-            // Retained beside a placed arm, exactly as the valid policy keeps
-            // it: it matches nothing in this snapshot, but a target the
-            // merged native/file mesh layer supplies still gets the marker.
-            TargetRefResolution::Missing { attachment, .. } => attachments.push(attachment),
+            } => attachments.push(attachment),
             TargetRefResolution::Refused {
                 attachment: None, ..
             } => {}
         }
     }
-    // With no placed arm the attachment list could not pass mesh admission
-    // (`validate_mesh_policy_target_refs_scope` refuses a list with no
-    // resolved arm), and nothing in this snapshot can match it.
-    Some(if placed == 0 {
+    Some(if attachments.is_empty() {
         RefusedTargetRefsReach::Nothing
     } else {
         RefusedTargetRefsReach::Attachments(attachments)
@@ -1774,9 +1775,10 @@ pub(crate) fn refused_policy_scope(
 /// floor, so every caller is allowed. Ferrum cannot enforce the resource
 /// faithfully, so it is published under its own name with one rule that never
 /// grants more than the resource did. Its scope is `reach` when the translator
-/// could place a `targetRefs` policy's targets (issue #7863): the resolvable
+/// could place a `targetRefs` policy's targets (issue #7863): its own
 /// attachments, so the marker applies at their waypoints only, or no marker at
-/// all when no target exists. Otherwise it is [`refused_policy_scope`].
+/// all when every arm names a class no Ferrum waypoint carries
+/// ([`RefusedTargetRefsReach`]). Otherwise it is [`refused_policy_scope`].
 ///
 /// The rule:
 ///

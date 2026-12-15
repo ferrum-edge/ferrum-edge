@@ -791,11 +791,12 @@ fn service_attachment(name: &str) -> PolicyTargetAttachment {
     }
 }
 
-/// The issue's first case: the only targeted Service is deleted. The policy
-/// can no longer apply anywhere, so (like Istio) it applies to nothing: no
-/// marker, and sidecars in the namespace keep serving.
+/// The issue's first case: the only targeted Service is deleted. The marker
+/// keeps the policy's own attachment, which matches nothing in this snapshot
+/// (like Istio) but still covers a Service the native/file mesh layer may
+/// supply; sidecars in the namespace keep serving.
 #[test]
-fn refused_target_refs_policy_whose_target_is_gone_applies_to_nothing() {
+fn refused_target_refs_policy_whose_target_is_gone_reaches_no_sidecar() {
     let policy = authorization_policy(
         "deny-legacy-admin",
         json!({
@@ -806,9 +807,13 @@ fn refused_target_refs_policy_whose_target_is_gone_applies_to_nothing() {
     );
     let (translation, refused_names) = translate(&[service("srva"), policy]);
     assert_eq!(refused_names, vec!["deny-legacy-admin".to_string()]);
-    assert!(
-        published_policy(&translation, "deny-legacy-admin").is_none(),
-        "a policy with no existing target publishes no marker"
+    let marker = published_policy(&translation, "deny-legacy-admin").expect("marker published");
+    assert_eq!(
+        marker.scope,
+        PolicyScope::TargetRefs {
+            attachments: vec![service_attachment("legacy")]
+        },
+        "the marker keeps the policy's waypoint-only attachment"
     );
     for app in ["srva", "client"] {
         assert_eq!(
@@ -994,4 +999,96 @@ fn refused_root_gateway_class_policy_marker_stays_on_waypoints() {
             "no refused class policy reaches the {namespace} sidecars"
         );
     }
+}
+
+/// Review follow-up: the marker of a policy whose only target is missing from
+/// the Kubernetes snapshot still covers that target when the native/file mesh
+/// layer supplies it (the overlay is composed after translation), and a slice
+/// carries it only at the waypoint bound to that target. The waypoint accepts
+/// the slice.
+#[test]
+fn missing_target_marker_follows_a_target_the_native_layer_supplies() {
+    use ferrum_edge::modes::mesh::config::{
+        MeshService, MeshWaypointBinding, MeshWaypointServiceRef,
+    };
+
+    let policy = authorization_policy(
+        "deny-payments",
+        json!({
+            "action": "DENY",
+            "targetRefs": [{"kind": "Service", "group": "", "name": "payments"}],
+            "rules": [{"to": [{"operation": {"ports": ["not-a-port"]}}]}]
+        }),
+    );
+    let (translation, refused_names) = translate(&[policy]);
+    assert_eq!(refused_names, vec!["deny-payments".to_string()]);
+
+    // Compose a native layer holding Service `payments` behind `waypoint-a`
+    // and Service `orders` behind `waypoint-b`.
+    let mut mesh = translation.config.mesh.clone().expect("marker published");
+    let service = |name: &str| MeshService {
+        name: name.to_string(),
+        namespace: "default".to_string(),
+        ports: Vec::new(),
+        workloads: Vec::new(),
+        protocol_overrides: HashMap::new(),
+        cluster_ips: Vec::new(),
+        uid: None,
+        allow_path_parameters: false,
+    };
+    let binding = |waypoint: &str, bound: &str| MeshWaypointBinding {
+        name: waypoint.to_string(),
+        namespace: "default".to_string(),
+        waypoint_for: "service".to_string(),
+        gateway_class_name: Some("istio-waypoint".to_string()),
+        services: vec![MeshWaypointServiceRef {
+            namespace: "default".to_string(),
+            name: bound.to_string(),
+        }],
+    };
+    mesh.services
+        .extend([service("payments"), service("orders")]);
+    mesh.waypoint_bindings.extend([
+        binding("waypoint-a", "payments"),
+        binding("waypoint-b", "orders"),
+    ]);
+    let config = GatewayConfig {
+        mesh: Some(mesh),
+        ..GatewayConfig::default()
+    };
+    let waypoint_slice = |waypoint: &str| {
+        MeshSlice::from_gateway_config(
+            &config,
+            MeshSliceRequest {
+                node_id: format!("{waypoint}-node"),
+                namespace: "default".to_string(),
+                waypoint_name: Some(waypoint.to_string()),
+                ..MeshSliceRequest::default()
+            },
+        )
+    };
+
+    let payments_waypoint = waypoint_slice("waypoint-a");
+    assert!(
+        payments_waypoint
+            .mesh_policies
+            .iter()
+            .any(|policy| policy.name == "deny-payments"),
+        "the waypoint bound to the target keeps the marker"
+    );
+    let accepted = ferrum_edge::plugins::mesh::authz::MeshAuthz::new(&serde_json::json!({
+        "mesh_slice": &payments_waypoint,
+    }));
+    assert!(
+        accepted.is_ok(),
+        "the waypoint accepts the slice: {:?}",
+        accepted.err()
+    );
+    assert!(
+        waypoint_slice("waypoint-b")
+            .mesh_policies
+            .iter()
+            .all(|policy| policy.name != "deny-payments"),
+        "a waypoint not bound to the target does not carry the marker"
+    );
 }
