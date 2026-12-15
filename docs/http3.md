@@ -475,8 +475,9 @@ drops the connection from the pool only when the failure is connection-level:
   transport or HTTP/3 connection error, an idle timeout, or a local close);
 - the backend closed it gracefully (`GOAWAY` / `H3_NO_ERROR`), so it takes no
   new streams;
-- a new request stream could not be opened on it, for a reason the connection
-  caused.
+- a new request stream could not be opened on it because the connection failed
+  the open (a connection error, a `GOAWAY`, or a QUIC failure of the open).
+  Eviction needs this positive evidence: no other pre-wire failure evicts.
 
 A failure scoped to one request leaves the connection pooled, and the pool
 does not reopen that request on another connection itself (the gateway's retry
@@ -492,6 +493,8 @@ policy decides whether it is retried):
   `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), which the client refuses
   before sending, or a backend that stops or resets the new request stream
   (for example with `H3_REQUEST_REJECTED`) while its HEADERS are written;
+- a request the gateway could not build for the backend (for example a URI
+  that does not parse);
 - a stream error after the request reached the backend (the backend reset that
   one stream, or a read or write timeout) while the connection itself stays
   open.
@@ -506,7 +509,9 @@ while the old one kept serving its other streams (and, under a DestinationRule
 `connectionPool.tcp.maxConnections` cap, kept its slot). A connection that
 later dies is still evicted by the next request that finds it closed. An
 eviction removes only the connection the request failed on: if another request
-has already replaced it under the same pool key, the replacement stays.
+has already replaced it under the same pool key, the replacement stays. A pool
+lookup that finds a connection closed rechecks the entry before removing it for
+the same reason.
 
 ## Cross-protocol bridge
 

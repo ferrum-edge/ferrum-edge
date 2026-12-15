@@ -241,3 +241,43 @@ async fn identity_checked_invalidate_removes_only_the_matching_connection() {
         "an absent key evicts nothing"
     );
 }
+
+/// A lookup that finds the published connection unhealthy removes it only if
+/// it is still unhealthy at removal time: another request may have replaced
+/// it with a healthy connection in between, and that one stays.
+#[tokio::test]
+async fn unhealthy_lookup_keeps_an_entry_healthy_again_at_removal() {
+    let manager = Arc::new(CleanupRecheckManager {
+        healthy: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let pool = GenericPool::new(
+        manager.clone(),
+        PoolConfig::default(),
+        Duration::from_secs(3600),
+        64,
+    );
+    let proxy = test_proxy();
+    pool.get(&proxy, "backend.example.com", 443, 0)
+        .await
+        .expect("initial create succeeds");
+    let key = "backend.example.com|443|0";
+
+    // The lookup sees the entry unhealthy; by removal it reads healthy again.
+    manager
+        .fail_next_health_check
+        .store(true, Ordering::Relaxed);
+    assert!(pool.cached(key).is_none());
+    assert_eq!(
+        pool.pool_size(),
+        1,
+        "an entry healthy again at removal time must survive the lookup's eviction"
+    );
+    assert_eq!(manager.destroys.load(Ordering::Relaxed), 0);
+
+    // Unhealthy at lookup and at removal: evicted.
+    manager.healthy.store(false, Ordering::Relaxed);
+    assert!(pool.cached(key).is_none());
+    assert_eq!(pool.pool_size(), 0);
+    assert_eq!(manager.destroys.load(Ordering::Relaxed), 1);
+}

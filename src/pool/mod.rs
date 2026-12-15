@@ -1054,6 +1054,14 @@ impl<M: PoolManager> GenericPool<M> {
         }
     }
 
+    /// Remove the connection at `key` after a lookup found it unhealthy, only
+    /// while the connection published there is still unhealthy. Between the
+    /// lookup and this removal another request can replace it with a healthy
+    /// connection, which must stay (the cleanup sweep rechecks the same way).
+    fn invalidate_unhealthy(&self, key: &str) {
+        self.invalidate_if(key, |conn| !self.manager.is_healthy(conn));
+    }
+
     /// Drain every published connection, and stop every cold acquisition
     /// already under way from publishing the connection it creates.
     ///
@@ -1096,7 +1104,7 @@ impl<M: PoolManager> GenericPool<M> {
             LookupOutcome::Hit(conn) => Some(conn),
             LookupOutcome::Miss(_) => None,
             LookupOutcome::Unhealthy(key) => {
-                self.invalidate(&key);
+                self.invalidate_unhealthy(&key);
                 None
             }
         }
@@ -1114,7 +1122,7 @@ impl<M: PoolManager> GenericPool<M> {
             } else {
                 crate::profile_pool_event!(Unhealthy);
                 drop(entry);
-                self.invalidate(key);
+                self.invalidate_unhealthy(key);
                 None
             }
         } else {
@@ -1160,7 +1168,7 @@ impl<M: PoolManager> GenericPool<M> {
                 .await
             }
             LookupOutcome::Unhealthy(key) => {
-                self.invalidate(&key);
+                self.invalidate_unhealthy(&key);
                 self.create_or_get_existing_owned_sampled_as(
                     key,
                     drain_epoch,

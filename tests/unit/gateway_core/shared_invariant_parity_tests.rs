@@ -2484,13 +2484,23 @@ fn every_http3_cached_failure_evicts_only_through_the_connection_level_predicate
         evict.contains(".invalidate_if(key,|pooled|pooled.connection.stable_id()==failed)"),
         "an eviction must remove only the connection that failed, never its replacement"
     );
+    let evicts = without_whitespace(item_body(
+        &client,
+        "fn cached_h3_failure_evicts_connection(",
+        "\n}\n",
+    ));
+    assert!(
+        evicts.contains("error.is_graceful_close()||error.is_connection_level_open_failure()"),
+        "a pre-wire failure evicts only on positive evidence that the connection failed the open"
+    );
     let predicate = item_body(&client, "fn cached_h3_failure_is_request_scoped(", "\n}\n");
     for request_scoped in [
         "error.client_request_fault().is_some()",
         "error.lifetime_expired()",
         "error.is_stream_credit_timeout()",
         "error.route_deadline_expiry().is_some()",
-        "error.request_stream_open_refusal().is_some()",
+        "H3RequestStreamOpenFailure::HeaderSectionTooLarge",
+        "H3RequestStreamOpenFailure::StreamTerminatedByBackend",
     ] {
         assert!(
             predicate.contains(request_scoped),
