@@ -577,6 +577,18 @@ enum BudgetTarget<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct BudgetRef<'a>(BudgetTarget<'a>);
 
+impl std::fmt::Debug for BudgetRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let target = match self.0 {
+            BudgetTarget::RetainedResponse => "retained_response",
+            BudgetTarget::RequestDecode => "request_decode",
+            BudgetTarget::RequestBuffer => "request_buffer",
+            BudgetTarget::Bound(_) => "bound",
+        };
+        f.debug_tuple("BudgetRef").field(&target).finish()
+    }
+}
+
 impl<'a> BudgetRef<'a> {
     /// The process-global retained-response budget.
     pub(crate) const fn global() -> Self {
