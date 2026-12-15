@@ -4085,6 +4085,17 @@ Labels include:
 | `response_flags` | Error flags |
 | `connection_security_policy` | `mutual_tls` or `none` |
 
+A workload resolves its own `workload` label from its pod labels
+(`service.istio.io/canonical-name`, `app.kubernetes.io/name`, `app`,
+`k8s-app`, `workload`, then its SPIFFE service account) and its `app` label
+from `app.kubernetes.io/name`, `app`, `k8s-app`, then the workload label. A
+client that dispatched to a mesh peer resolves `destination_workload` and
+`destination_app` the same way from the selected peer workload's labels and
+pinned SPIFFE ID, so the client-reported and destination-reported series for
+one edge carry the same values. A target relayed through the EgressGateway
+(source-side external UDP egress) pins the gateway, not the destination, so it
+keeps the route-derived labels.
+
 TCP families (`ferrum_mesh_tcp_*`) never carry `response_code` or
 `grpc_response_status`, including under an `ALL_METRICS` tag override. A
 `response_code` tag override whose value is the canonical decimal spelling of
