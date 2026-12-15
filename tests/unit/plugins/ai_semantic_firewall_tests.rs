@@ -11045,6 +11045,98 @@ async fn mislabeled_json_request_bodies_are_buffered_and_inspected() {
     );
 }
 
+/// Without a `grpc_web` translation, a gRPC-Web-labelled body is buffered and
+/// judged by its bytes on both hooks like any other non-JSON label: a bare
+/// JSON prompt is inspected, while genuine frames (binary, or base64 in text
+/// mode) pass. A native gRPC label (what a `grpc_web` translation stamps)
+/// stays out of scope.
+#[tokio::test]
+async fn untranslated_grpc_web_label_request_bodies_are_judged_by_their_bytes() {
+    let firewall = plugin(&request_shape_config());
+    let injection = json!({"messages": [{"role": "user", "content": PROVIDER_SHAPE_INJECTION}]});
+    let injection_bytes = serde_json::to_vec(&injection).unwrap();
+
+    for content_type in [
+        "application/grpc-web",
+        "application/grpc-web+json",
+        "application/grpc-web+proto",
+        "application/grpc-web-text",
+        "application/grpc-web-text+json; charset=utf-8",
+    ] {
+        let labelled = || HashMap::from([("content-type".to_string(), content_type.to_string())]);
+
+        let mut ctx = make_post_ctx(&injection);
+        ctx.headers
+            .insert("content-type".to_string(), content_type.to_string());
+        assert!(firewall.should_buffer_request_body(&ctx), "{content_type}");
+        assert_reject(
+            firewall.before_proxy(&mut ctx, &mut labelled()).await,
+            Some(403),
+        );
+
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        assert_reject(
+            firewall
+                .on_final_request_body_with_context(&mut ctx, &labelled(), &injection_bytes)
+                .await,
+            Some(403),
+        );
+
+        // Genuine framing: a binary frame and its base64 text-mode form.
+        for framed in ["\u{0}\u{0}\u{0}\u{0}\u{5}hello", "AAAAAAVoZWxsbw=="] {
+            let mut ctx = make_post_ctx(&injection);
+            ctx.metadata
+                .insert("request_body".to_string(), framed.to_string());
+            assert_continue(firewall.before_proxy(&mut ctx, &mut labelled()).await);
+            let mut final_ctx = create_test_context();
+            final_ctx.method = "POST".to_string();
+            assert_continue(
+                firewall
+                    .on_final_request_body_with_context(
+                        &mut final_ctx,
+                        &labelled(),
+                        framed.as_bytes(),
+                    )
+                    .await,
+            );
+            for ctx in [&ctx, &final_ctx] {
+                assert!(
+                    !ctx.metadata
+                        .contains_key("ai_semantic_firewall.uninspectable_body"),
+                    "{content_type}: genuine gRPC-Web framing must not be uninspectable"
+                );
+            }
+        }
+
+        // A non-UTF-8 framed body publishes no text view: it passes too.
+        let mut binary_ctx = make_post_ctx(&injection);
+        binary_ctx.metadata.remove("request_body");
+        binary_ctx
+            .metadata
+            .insert("request_body_size_bytes".to_string(), "9".to_string());
+        assert_continue(
+            firewall
+                .before_proxy(&mut binary_ctx, &mut labelled())
+                .await,
+        );
+    }
+
+    let native = || {
+        HashMap::from([(
+            "content-type".to_string(),
+            "application/grpc+json".to_string(),
+        )])
+    };
+    let mut ctx = make_post_ctx(&injection);
+    ctx.headers.insert(
+        "content-type".to_string(),
+        "application/grpc+json".to_string(),
+    );
+    assert!(!firewall.should_buffer_request_body(&ctx));
+    assert_continue(firewall.before_proxy(&mut ctx, &mut native()).await);
+}
+
 fn undeclared_stream_config() -> Value {
     // Enforce mode with response rules: `streaming_response` defaults to reject.
     json!({

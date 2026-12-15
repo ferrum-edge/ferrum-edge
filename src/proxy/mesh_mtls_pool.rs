@@ -243,6 +243,14 @@ pub struct MeshMtlsSender {
     /// is always ready while the connection is open, so it carries no load
     /// information at all.
     pending: Arc<AtomicUsize>,
+    /// Wall-clock Unix second after which this connection's TLS credentials
+    /// no longer hold: the earliest of the peer leaf's `notAfter`, this
+    /// gateway's own leaf `notAfter` and the enforced CRL set's `nextUpdate`,
+    /// as observed at the handshake. The pool never hands the connection to a
+    /// new request past it, matching the HBONE pool and the raw-TCP tunnel
+    /// lane (issue #7537). `0` (an unreadable leaf) is never poolable;
+    /// `u64::MAX` means unbounded.
+    credential_not_after: u64,
 }
 
 pin_project_lite::pin_project! {
@@ -307,18 +315,29 @@ impl MeshMtlsSender {
             inner,
             gate: MeshTransportGate::new(),
             pending: Arc::new(AtomicUsize::new(0)),
+            credential_not_after: u64::MAX,
         }
     }
 
     pub(crate) fn governed(
         inner: http2::SendRequest<MeshMtlsRequestBody>,
         gate: MeshTransportGate,
+        credential_not_after: u64,
     ) -> Self {
         Self {
             inner,
             gate,
             pending: Arc::new(AtomicUsize::new(0)),
+            credential_not_after,
         }
+    }
+
+    /// True once the wall clock is past the connection's credential deadline
+    /// (see `credential_not_after`). One integer compare against the
+    /// `unix_secs()` the checkout scan already read.
+    #[inline]
+    pub(crate) fn credential_expired(&self, now_unix_secs: u64) -> bool {
+        now_unix_secs > self.credential_not_after
     }
 
     #[inline]
@@ -1249,6 +1268,7 @@ impl MeshMtlsConnectionPool {
                     &pool_config,
                     |key| key.to_string(),
                 );
+                let growth_started = Instant::now();
                 if let Some(grown) = self
                     .try_grow_sender(
                         proxy,
@@ -1265,6 +1285,45 @@ impl MeshMtlsConnectionPool {
                     .await
                 {
                     return Ok(grown);
+                }
+                // The growth attempt awaited a dial, so the sender selected
+                // before it may have reached its credential deadline in the
+                // meantime. Re-check it; an expired one takes the normal
+                // checkout, which prunes it and redials. That checkout gets
+                // only what is left of this request's connect budget, so a
+                // stalled growth dial cannot double the wait. The timeout
+                // polls the checkout first, so a valid cached sender is still
+                // returned when no budget is left.
+                if transport.credential_expired(unix_secs()) {
+                    let connect_timeout_ms =
+                        self.effective_connect_timeout_ms(proxy, app_policy_port);
+                    let remaining = Duration::from_millis(connect_timeout_ms)
+                        .saturating_sub(growth_started.elapsed());
+                    // Boxed: a cold path that would otherwise add a second
+                    // checkout future to every `get_sender` frame.
+                    return match tokio::time::timeout(
+                        remaining,
+                        Box::pin(self.get_or_create_sender(
+                            proxy,
+                            target_host,
+                            app_port,
+                            app_policy_port,
+                            mtls_port,
+                            expected_peer,
+                            expected_trust_domain,
+                            sni_override,
+                            &key,
+                            &pool_config,
+                        )),
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err(HbonePoolError::ConnectTimeout {
+                            addr: format!("{target_host}:{mtls_port}"),
+                            timeout_ms: connect_timeout_ms,
+                        }),
+                    };
                 }
             }
             return Ok(transport);
@@ -2198,6 +2257,10 @@ impl MeshMtlsConnectionPool {
         //   bundle — a federated cert from a DIFFERENT trust domain is rejected.
         //   No pod identity is pinned (the gateway LB-picks the workload). NOT
         //   unverified, and NOT any-federated.
+        // The verifier refuses a chain once an enforced CRL passes its
+        // `nextUpdate`, so the CRL set's earliest expiry bounds the pooled
+        // session as much as either leaf does.
+        let crl_not_after = crate::proxy::hbone_pool::crl_list_not_after(&crls);
         let tls_config = build_spiffe_outbound_config(
             self.gateway_svid.clone(),
             expected_peer.cloned(),
@@ -2206,6 +2269,17 @@ impl MeshMtlsConnectionPool {
             crls,
         )?;
         let connector = TlsConnector::from(tls_config);
+        // The gateway leaf this handshake presents bounds the session's
+        // credential lifetime too. Cold path: one DER parse per dial.
+        let gateway_not_after = {
+            let snapshot = self.gateway_svid.load_full();
+            snapshot
+                .as_ref()
+                .as_ref()
+                .and_then(|bundle| bundle.cert_chain_der.first())
+                .map(|leaf| crate::proxy::hbone_pool::leaf_not_after_unix_secs(leaf.as_slice()))
+                .unwrap_or(0)
+        };
         // SNI: the destination service port's alias for a cross-cluster dial
         // (so the remote gateway's SNI passthrough routes the opaque TLS to the
         // destination workload), else the dial host (the normal in-cluster
@@ -2260,6 +2334,18 @@ impl MeshMtlsConnectionPool {
                         ),
                     });
                 }
+                // The verified peer leaf's `notAfter`, folded with the
+                // gateway's own and the CRL bound: past it the pool never
+                // hands this connection to a new request.
+                let peer_not_after = tls_stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|chain| chain.first())
+                    .map(|leaf| crate::proxy::hbone_pool::leaf_not_after_unix_secs(leaf.as_ref()))
+                    .unwrap_or(0);
+                let credential_not_after =
+                    peer_not_after.min(gateway_not_after).min(crl_not_after);
 
                 // The shared builder every H2 pool family uses: the DR stream
                 // cap this pool keys on bounds outbound streams from the first
@@ -2322,7 +2408,7 @@ impl MeshMtlsConnectionPool {
                         }
                     }
                 });
-                Ok(MeshMtlsSender::governed(sender, gate))
+                Ok(MeshMtlsSender::governed(sender, gate, credential_not_after))
             }
         })
         .await
@@ -2801,8 +2887,11 @@ fn select_least_pending(entries: &[MeshMtlsPoolEntry], now: u64) -> LeastPending
     let mut stale = false;
     for (index, entry) in entries.iter().enumerate() {
         // A retired transport is never handed out again, even before its
-        // socket has finished closing (issue #3859). One relaxed load.
+        // socket has finished closing (issue #3859). One relaxed load. Nor is
+        // one past its credential deadline: the peer or gateway leaf, or the
+        // CRL it was verified under, has expired since the handshake.
         if entry.transport.is_closed()
+            || entry.transport.credential_expired(now)
             || entry_idle_expired(
                 entry.last_used_at.load(Ordering::Relaxed),
                 entry.idle_timeout_seconds,
@@ -2828,8 +2917,10 @@ fn prune_pool_entries(entries: &mut Vec<MeshMtlsPoolEntry>) -> usize {
     let now = unix_secs();
     entries.retain(|entry| {
         // Retired by a gateway trust withdrawal: evict without consulting the
-        // socket at all (issue #3859).
+        // socket at all (issue #3859). A connection past its credential
+        // deadline is evicted the same way.
         !entry.transport.is_closed()
+            && !entry.transport.credential_expired(now)
             && !entry_idle_expired(
                 entry.last_used_at.load(Ordering::Relaxed),
                 entry.idle_timeout_seconds,

@@ -7938,13 +7938,20 @@ fn workload_ports(object: &K8sObject) -> Result<Vec<WorkloadPort>, K8sTranslateE
 /// takes the datagram lanes (in-mesh UDP capture/egress and the external-UDP
 /// egress allowlist, issue #3263). Unrecognized tokens (e.g. `sctp`) stay
 /// `Unknown`.
+///
+/// `https` maps to `Tls`, as the Kubernetes Service `appProtocol` hint
+/// (`core::app_protocol_from_hint`) and the Gateway API listener classifier
+/// already do, and as Istio treats `HTTPS` like `TLS` on a sidecar. Leaving it
+/// in the `Unknown` catch-all made the EgressGateway dial a port declared
+/// `HTTPS` in plaintext unless a DestinationRule originated TLS; as `Tls` the
+/// gateway always re-originates verified TLS to it.
 fn app_protocol(value: Option<&str>) -> AppProtocol {
     match value.unwrap_or_default().to_ascii_lowercase().as_str() {
         "http" => AppProtocol::Http,
         "http2" => AppProtocol::Http2,
         "grpc" => AppProtocol::Grpc,
         "tcp" => AppProtocol::Tcp,
-        "tls" => AppProtocol::Tls,
+        "tls" | "https" => AppProtocol::Tls,
         "udp" => AppProtocol::Udp,
         // Same L4 transport as `udp`; selects frontend DTLS termination on a
         // NodeWaypoint UDP listener (issue #3286). Every UDP-family predicate
@@ -8009,7 +8016,8 @@ pub(crate) fn service_entry_endpoint_is_network_gateway_only(endpoint: &Value) -
 /// translator uses and mirrors the EgressGateway materializer's stream/HTTP
 /// split (`egress_is_stream_protocol` in `src/modes/mesh/mod.rs`) minus the
 /// UDP lane, which [`service_entry_port_protocol_is_udp`] reports separately.
-/// `tls` is HTTP-family there, so it is HTTP-family here.
+/// `tls` (and `https`, which classifies as `Tls`) is HTTP-family there, so it
+/// is HTTP-family here.
 pub(crate) fn service_entry_port_protocol_is_stream_family(protocol: Option<&str>) -> bool {
     matches!(
         app_protocol(protocol),
@@ -8068,9 +8076,10 @@ pub(crate) fn service_entry_spec_has_unresolvable_stream_wildcard_host_with_endp
 /// [`MeshSidecarIngress`], distinguishing a recognized protocol from an
 /// unrecognized one.
 ///
-/// Unlike the generic [`app_protocol`] (which collapses BOTH `https` and a typo
-/// like `HTPS` — and a missing value — to `AppProtocol::Unknown`, the HTTP-family
-/// catch-all), this classifier is fail-closed for a custom inbound listener:
+/// Unlike the generic [`app_protocol`] (which collapses a typo like `HTPS` —
+/// and a missing value — to `AppProtocol::Unknown`, the HTTP-family catch-all,
+/// and maps `https` to the egress `Tls` class), this classifier is fail-closed
+/// for a custom inbound listener:
 ///
 /// - Recognized HTTP-family tokens → HTTP/Http2/Grpc (HTTP inbound routes).
 /// - Recognized stream-family tokens (`tcp`/`tls`/db) → their `AppProtocol`
@@ -9955,6 +9964,21 @@ mod tests {
         assert_eq!(app_protocol(Some("tcp")), AppProtocol::Tcp);
         assert_eq!(app_protocol(Some("sctp")), AppProtocol::Unknown);
         assert_eq!(app_protocol(None), AppProtocol::Unknown);
+    }
+
+    #[test]
+    fn app_protocol_classifies_https_as_tls() {
+        // `HTTPS` is a recognized Istio port protocol, not the `Unknown`
+        // catch-all: it classifies as `Tls` like the Kubernetes Service and
+        // Gateway API classifiers, so the EgressGateway re-originates TLS to
+        // it. A misspelling still stays `Unknown`.
+        assert_eq!(app_protocol(Some("HTTPS")), AppProtocol::Tls);
+        assert_eq!(app_protocol(Some("https")), AppProtocol::Tls);
+        assert_eq!(app_protocol(Some("TLS")), AppProtocol::Tls);
+        assert_eq!(app_protocol(Some("HTPS")), AppProtocol::Unknown);
+        // Still HTTP-family for the status writer's stream/wildcard checks.
+        assert!(!service_entry_port_protocol_is_stream_family(Some("HTTPS")));
+        assert!(!service_entry_port_protocol_is_udp(Some("HTTPS")));
     }
 
     #[test]
