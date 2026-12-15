@@ -76,6 +76,7 @@ mod unit {
         mod ip_restriction_tests;
         mod jwks_auth_algorithm_tests;
         mod jwks_auth_custom_token_location_tests;
+        mod jwks_auth_id_token_tests;
         mod jwks_auth_inline_keys_tests;
         mod jwks_auth_managed_source_tests;
         mod jwks_auth_multi_audience_tests;

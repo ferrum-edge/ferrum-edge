@@ -357,9 +357,15 @@ define_header_name_set! {
 /// hostile `Forwarded` / `X-Forwarded-For` / `FORWARDED` key cannot bypass the
 /// strip and precede the gateway-owned element on append/`Vec`-push transports.
 ///
-/// Hot path: lowercase names hit the exact `matches!` inventory (or the
-/// lowercase `forwarded` compare) with no scan. The case-insensitive XFF sweep
-/// runs only when the name carries an uppercase ASCII byte.
+/// The `X-Forwarded-*` family is matched under the backend folding
+/// ([`field_names_equivalent_for_backends`]): a client `X_Forwarded_For` is
+/// the same `HTTP_X_FORWARDED_FOR` variable to a CGI-style backend, so it
+/// would otherwise arrive beside the gateway's regenerated value and let the
+/// client choose which one the backend reads.
+///
+/// Hot path: lowercase hyphenated names hit the exact `matches!` inventory (or
+/// the lowercase `forwarded` compare) with no scan. The folded XFF sweep runs
+/// only when the name carries an uppercase ASCII byte or an underscore.
 #[inline]
 pub fn is_proxy_owned_forwarding_header(name: &str, add_forwarded_header: bool) -> bool {
     if is_proxy_generated_forwarding_header(name) {
@@ -368,24 +374,30 @@ pub fn is_proxy_owned_forwarding_header(name: &str, add_forwarded_header: bool) 
     if add_forwarded_header && name.eq_ignore_ascii_case("forwarded") {
         return true;
     }
-    // Mixed-case plugin keys bypass the lowercase-only XFF inventory above.
-    // Mirror the cross-protocol skip hot-path shape: uppercase gate first.
-    name.bytes().any(|b| b.is_ascii_uppercase())
-        && (name.eq_ignore_ascii_case("x-forwarded-for")
-            || name.eq_ignore_ascii_case("x-forwarded-proto")
-            || name.eq_ignore_ascii_case("x-forwarded-host"))
+    // Mixed-case plugin keys and underscore spellings bypass the
+    // lowercase-only XFF inventory above. Gate on those bytes first.
+    name.bytes().any(|b| b.is_ascii_uppercase() || b == b'_')
+        && (field_names_equivalent_for_backends(name, "x-forwarded-for")
+            || field_names_equivalent_for_backends(name, "x-forwarded-proto")
+            || field_names_equivalent_for_backends(name, "x-forwarded-host"))
 }
 
-/// True when an untrusted peer's `X-Real-IP` must not reach a backend.
+/// True when an inbound `X-Real-IP` field must not reach a backend.
 ///
 /// Ferrum never regenerates `X-Real-IP`; it only consumes a configured
 /// real-IP header for inbound identity when the peer is trusted. Copying the
 /// inbound value from an untrusted socket would let a client assert an
 /// arbitrary address to any backend that treats `X-Real-IP` as authoritative.
-/// Trusted peers keep the header so an overwrite-only proxy assertion still
-/// reaches the origin, except when the header was rejected as the configured
-/// `FERRUM_REAL_IP_HEADER` or carried a non-UTF-8 field line (see
-/// [`is_non_utf8_fail_closed_forwarding_header`]).
+/// Trusted peers keep the exact `X-Real-IP` name so an overwrite-only proxy
+/// assertion still reaches the origin, except when the header was rejected as
+/// the configured `FERRUM_REAL_IP_HEADER` or carried a non-UTF-8 field line
+/// (see [`is_non_utf8_fail_closed_forwarding_header`]).
+///
+/// Matching uses the backend folding ([`field_names_equivalent_for_backends`]):
+/// every non-exact spelling a CGI-style backend reads as the same variable
+/// (`X_Real_IP`, `x-real_ip`) is stripped from every peer, trusted or not,
+/// because an overwrite-only proxy asserts only the exact name and an alias
+/// beside it is a client value the backend could read instead.
 ///
 /// # Forwarded-client consistency contract (issue #7547)
 ///
@@ -429,6 +441,11 @@ pub fn is_proxy_owned_forwarding_header(name: &str, add_forwarded_header: bool) 
 ///   trailer blocks, otherwise permitted configured names are stripped while
 ///   `X-Real-IP` is rejected during trailer-frame parsing
 ///   (`ERR_TRAILER_NAME_FORBIDDEN`).
+/// - **Backend-equivalent spellings:** the regenerated `X-Forwarded-For` /
+///   `-Proto` / `-Host` family is stripped in every spelling a CGI-style
+///   backend folds onto the same variable (`X_Forwarded_For`), and every
+///   non-exact `X-Real-IP` spelling (`X_Real_IP`) is stripped from every peer,
+///   trusted or not, on primary and secondary requests and in request trailers.
 /// - **`X-Real-IP` and `Forwarded`:** `X-Real-IP` is stripped from untrusted
 ///   peers on primary and secondary requests, stripped from native request
 ///   trailers, and rejected (`ERR_TRAILER_NAME_FORBIDDEN`, matching
@@ -445,7 +462,8 @@ pub fn is_proxy_owned_forwarding_header(name: &str, add_forwarded_header: bool) 
 ///   and forwarding surviving UTF-8 siblings.
 #[inline]
 pub fn is_untrusted_real_ip_header(name: &str, peer_trusted: bool) -> bool {
-    !peer_trusted && name.eq_ignore_ascii_case("x-real-ip")
+    field_names_equivalent_for_backends(name, "x-real-ip")
+        && (!peer_trusted || !name.eq_ignore_ascii_case("x-real-ip"))
 }
 
 /// True for forwarded-client headers whose entire field set must be omitted
@@ -525,8 +543,7 @@ pub fn is_secondary_request_strip_header(
         return true;
     }
     is_backend_request_strip_header(&name_lower)
-        || is_proxy_generated_forwarding_header(&name_lower)
-        || name_lower == "forwarded"
+        || is_proxy_owned_forwarding_header(&name_lower, true)
         || is_untrusted_real_ip_header(&name_lower, peer_trusted)
 }
 
@@ -950,6 +967,9 @@ pub fn strip_backend_request_headers_for_grpc(headers: &mut http::HeaderMap) {
 pub(crate) fn is_forbidden_backend_request_trailer_name(name: &str) -> bool {
     is_backend_request_strip_header(name)
         || is_proxy_owned_forwarding_header(name, true)
+        // Folded like the forwarding family above, so `x_real_ip` cannot ride
+        // a trailer block either.
+        || field_names_equivalent_for_backends(name, "x-real-ip")
         || name.starts_with("grpc-")
         || is_gateway_assertion_header(name)
         // Folded like the other gateway-owned prefixes: a CGI-style backend
@@ -984,7 +1004,6 @@ pub(crate) fn is_forbidden_backend_request_trailer_name(name: &str) -> bool {
                 | "host"
                 | "user-agent"
                 | "x-grpc-web"
-                | "x-real-ip"
                 | "authorization"
                 | "cookie"
                 | "x-api-key"
