@@ -251,6 +251,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ports stay declared as before, since that file can supply TLS the chart
   cannot read.
 
+- **A native mesh data plane reports a control-plane credential refusal as
+  `auth_rejected`, not `transport_failure` (#7760).** When the control plane
+  answered `MeshSubscribe` with `UNAUTHENTICATED` or `PERMISSION_DENIED` (for
+  example a CP/DP JWT signed with the wrong `FERRUM_CP_DP_GRPC_JWT_SECRET`), the
+  data plane logged `Native MeshSubscribe connection failed` with
+  `outcome: transport_failure`, so a credential problem looked like a network
+  outage. It now logs the gRPC code with the credential settings to check and
+  records the closed-set outcome `auth_rejected` on
+  `ferrum_mesh_config_stream_attempts_total` and the `/health` mesh detail.
+  Rotation and backoff are unchanged.
+
 - **Gateway API session persistence pins a Pod behind an ordinary ClusterIP
   Service (#7835, #7846).** A selector-backed ClusterIP Service was always
   dialed through its Service DNS name, so a sticky cookie bound the Service VIP
