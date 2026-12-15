@@ -31,13 +31,13 @@ use crate::admin::jwt_auth::create_jwt_manager_from_env;
 use crate::admin::{self, AdminState};
 use crate::capture::{
     CaptureConfig, CaptureMode, FERRUM_INCLUDE_OUTBOUND_PORTS_ANNOTATION,
-    ISTIO_INCLUDE_OUTBOUND_PORTS_ANNOTATION, IncludeOutboundPorts, Ip6TablesMode, IptablesPlan,
-    XTABLES_LOCK_WAIT_SECONDS, include_outbound_ports_from_annotations,
+    ISTIO_INCLUDE_OUTBOUND_PORTS_ANNOTATION, IncludeOutboundPorts, IptablesPlan,
+    include_outbound_ports_from_annotations,
 };
 use crate::cni::ownership::{
     DurableCniCleanupSnapshot, DurableCniOwnershipRecord, cni_ownership_store_state,
     configure_cni_ownership_store, is_safe_cni_pod_uid, load_configured_cni_ownership,
-    load_durable_cni_ownership, ownership_store_path_for_socket, persist_configured_cni_ownership,
+    ownership_store_path_for_socket, persist_configured_cni_ownership,
 };
 use crate::cni::rpc::{CniRpcRequest, CniRpcResponse, RpcVerb};
 use crate::cni::spec::{
@@ -59,10 +59,10 @@ use crate::ebpf::{
     CaptureContract, DEFAULT_NODE_AGENT_SOCKET_PATH, EbpfBackend, FallbackMode, INCLUDE_PORTS_MAX,
     IncludePortsPolicy, NODE_AGENT_CAPTURE_STATE_IDENTITY_BRIDGE_UNAVAILABLE,
     NODE_AGENT_CAPTURE_STATE_INTERFACE_TOPOLOGY_UNAVAILABLE,
-    NODE_AGENT_CAPTURE_STATE_NODE_GLOBAL_FALLBACK, NODE_AGENT_CAPTURE_STATE_PARTIALLY_ATTACHED,
-    NODE_AGENT_CAPTURE_STATE_READY, NODE_AGENT_CAPTURE_STATE_UNAVAILABLE,
-    NODE_WAYPOINT_INGRESS_REDIRECT_MARK, NODE_WAYPOINT_INGRESS_REDIRECT_TABLE, NodeAgentMetrics,
-    NodeAgentProxyMode, PodAttachmentState, PodInfo, TcAttachDirection,
+    NODE_AGENT_CAPTURE_STATE_PARTIALLY_ATTACHED, NODE_AGENT_CAPTURE_STATE_READY,
+    NODE_AGENT_CAPTURE_STATE_UNAVAILABLE, NODE_WAYPOINT_INGRESS_REDIRECT_MARK,
+    NODE_WAYPOINT_INGRESS_REDIRECT_TABLE, NodeAgentMetrics, NodeAgentProxyMode, PodAttachmentState,
+    PodInfo, TcAttachDirection,
 };
 use crate::modes::node_agent_cni_server::{
     self, CniListenerExit, CniWorkItem, CniWorkReceiver, cni_work_channel, spawn_cni_listener,
@@ -117,6 +117,15 @@ const VERIFIED_UDP_HANDSHAKE_RETENTION_MULTIPLIER: u32 = 20;
 
 static FAILED_POD_ENROLLMENT_ATTEMPTS: LazyLock<DashMap<String, FailedPodEnrollmentAttempt>> =
     LazyLock::new(DashMap::new);
+/// Pods (keyed by `pod_state_key`) whose hostNetwork enrollment skip was
+/// already logged at `WARN` (issue #7818). Every watcher `Apply` event and
+/// every relist re-evaluates enrollment, so without this the WARN repeated for
+/// the pod's whole life. Cleared when the pod is deleted.
+static HOST_NETWORK_SKIP_WARNED: LazyLock<DashMap<String, ()>> = LazyLock::new(DashMap::new);
+/// Upper bound on [`HOST_NETWORK_SKIP_WARNED`]. A node runs far fewer pods;
+/// past the bound a skip is still logged, only at `debug!`, so a watch gap that
+/// misses Deletes can never grow the set without limit.
+const HOST_NETWORK_SKIP_WARNED_MAX: usize = 4096;
 /// Pending per-pod capture failures, keyed by `pod_state_key` (owning
 /// `pod_states` instance + pod UID). An entry is present only while its set is
 /// non-empty; it is mutated only through the remember/forget API below.
@@ -1250,6 +1259,22 @@ pub async fn run(
     shutdown_tx: crate::overload::ShutdownSender,
 ) -> Result<(), anyhow::Error> {
     let config = NodeAgentConfig::from_env_config(&env_config).map_err(anyhow::Error::msg)?;
+    log_node_agent_startup(&config);
+    if matches!(config.fallback_mode, FallbackMode::Iptables) {
+        // Accepted for compatibility, but no longer a way to keep a degraded
+        // node serving (issue #7851): see `handle_fallback`.
+        warn!(
+            "FERRUM_NODE_AGENT_FALLBACK_MODE=iptables is deprecated: a node that fails the eBPF \
+             kernel probe now refuses startup exactly like fallback_mode=fail (after removing any \
+             Ferrum host iptables capture rules an earlier release left behind). Set \
+             FERRUM_NODE_AGENT_FALLBACK_MODE=fail"
+        );
+        // First, before anything below can fail: stale host jumps cut the
+        // node off whatever happens next (topology read error, admin bind
+        // error, failed probe, Ambient refusal, healthy eBPF start).
+        remove_stale_fallback_host_rules(&mut execute_owned_iptables_commands).await;
+    }
+
     // Read before any listener starts, so the `?` needs no cleanup.
     // `from_env_config` already refused an unparseable value.
     let ambient_topology = node_agent_mesh_topology().map_err(anyhow::Error::msg)?
@@ -1259,8 +1284,6 @@ pub async fn run(
     let startup_ready = Arc::new(AtomicBool::new(false));
     let admin_handles =
         start_node_agent_admin_listeners(&env_config, &shutdown_tx, startup_ready.clone()).await?;
-
-    log_node_agent_startup(&config);
 
     let probe = kernel_probe::probe_kernel(&config.cgroup_root, &config.bpf_fs_path);
     info!(
@@ -1285,7 +1308,7 @@ pub async fn run(
     // directory while enabled capture bypasses authz or disabled cleanup strands
     // stale fail-closed guards. Host-netns iptables also cannot install pod-netns UDP TPROXY
     // rules at all (the `addrtype --dst-type LOCAL` direction split is
-    // pod-netns-only; see `handle_fallback_with`). Refuse startup with an
+    // pod-netns-only; see `handle_fallback`). Refuse startup with an
     // actionable error rather than silently break either lifecycle phase,
     // mirroring `create_backend`'s refusal to no-op when eBPF is unavailable.
     if ambient_udp_registry_requires_ebpf(
@@ -1319,15 +1342,7 @@ pub async fn run(
     }
 
     let result = if !probe.supports_ebpf() {
-        handle_fallback(
-            &config,
-            &probe,
-            metrics.clone(),
-            &shutdown_tx,
-            startup_ready,
-            cni_config,
-        )
-        .await
+        handle_fallback(&config, &probe, metrics.as_ref()).await
     } else {
         // A backend failure takes the common tail below like every other exit,
         // so the admin listeners are shut down and joined (#2372, #3704).
@@ -2652,6 +2667,7 @@ where
                             }
                         };
                         if let Some(uid) = pod_uid(&pod) {
+                            forget_host_network_enrollment_skip(&pod_state_key(&pod_states, &uid));
                             handle_pod_removed(owner.backend_mut(), &pod_states, config, metrics.as_ref(), &uid);
                         }
                         if refresh_udp_registry_sync {
@@ -4294,18 +4310,6 @@ pub fn apply_cni_request(
     }
 }
 
-async fn wait_for_shutdown(shutdown_tx: &crate::overload::ShutdownSender) {
-    let mut shutdown_rx = shutdown_tx.subscribe();
-    if *shutdown_rx.borrow() {
-        return;
-    }
-    while shutdown_rx.changed().await.is_ok() {
-        if *shutdown_rx.borrow() {
-            return;
-        }
-    }
-}
-
 async fn build_node_agent_kube_client() -> Result<kube::Client, anyhow::Error> {
     let config = match kube::Config::incluster() {
         Ok(config) => config,
@@ -5088,6 +5092,49 @@ fn pod_state_key_prefix(pod_states: &DashMap<String, PodAttachmentState>) -> Str
 
 fn pod_state_key(pod_states: &DashMap<String, PodAttachmentState>, pod_uid: &str) -> String {
     format!("{}{pod_uid}", pod_state_key_prefix(pod_states))
+}
+
+/// Log a hostNetwork enrollment skip (issue #7818): one `WARN` per pod that
+/// asked to be meshed (`ferrum.io/mesh` / `ferrum.io/inject` opt-in), for as
+/// long as the pod exists; every repeat, and every hostNetwork pod that never
+/// opted in (kube-proxy, CNI daemons, ...), at `debug!`.
+fn log_host_network_enrollment_skip(
+    state_key: &str,
+    requested_enrollment: bool,
+    pod_uid: &str,
+    pod_name: &str,
+    namespace: &str,
+) {
+    let first_for_pod = requested_enrollment
+        && !HOST_NETWORK_SKIP_WARNED.contains_key(state_key)
+        && HOST_NETWORK_SKIP_WARNED.len() < HOST_NETWORK_SKIP_WARNED_MAX
+        && HOST_NETWORK_SKIP_WARNED
+            .insert(state_key.to_string(), ())
+            .is_none();
+    if first_for_pod {
+        warn!(
+            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_name = %crate::startup::sanitize_startup_scalar(pod_name),
+            namespace = %crate::startup::sanitize_startup_scalar(namespace),
+            "Node-agent skipping enrollment for pod with spec.hostNetwork=true: \
+             the pod shares the node's network namespace, so cgroup-keyed capture \
+             and per-pod veth tc attachment cannot be scoped safely; leaving the \
+             pod uncaptured"
+        );
+    } else {
+        debug!(
+            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_name = %crate::startup::sanitize_startup_scalar(pod_name),
+            namespace = %crate::startup::sanitize_startup_scalar(namespace),
+            requested_enrollment,
+            "Node-agent skipping enrollment for pod with spec.hostNetwork=true"
+        );
+    }
+}
+
+/// Forget a deleted pod's hostNetwork skip `WARN` (issue #7818).
+fn forget_host_network_enrollment_skip(state_key: &str) {
+    HOST_NETWORK_SKIP_WARNED.remove(state_key);
 }
 
 fn durable_cleanup_snapshot_from_state(state: &PodAttachmentState) -> DurableCniCleanupSnapshot {
@@ -7592,14 +7639,12 @@ fn handle_pod_added_inner(
         handle_pod_removed(backend, pod_states, config, metrics, pod_uid);
         match decision {
             EnrollmentDecision::SkipHostNetwork => {
-                warn!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-                    pod_name = %crate::startup::sanitize_startup_scalar(pod_name),
-                    namespace = %crate::startup::sanitize_startup_scalar(namespace),
-                    "Node-agent skipping enrollment for pod with spec.hostNetwork=true: \
-                     the pod shares the node's network namespace, so cgroup-keyed capture \
-                     and per-pod veth tc attachment cannot be scoped safely; leaving the \
-                     pod uncaptured"
+                log_host_network_enrollment_skip(
+                    &state_key,
+                    pod_watcher::requests_enrollment(event.labels, event.annotations),
+                    pod_uid,
+                    pod_name,
+                    namespace,
                 );
             }
             _ => {
@@ -9723,192 +9768,136 @@ fn unenroll_pod_attachment_state(
     }
 }
 
-async fn handle_fallback(
-    config: &NodeAgentConfig,
-    probe: &KernelProbeResult,
-    metrics: Arc<NodeAgentMetrics>,
-    shutdown_tx: &crate::overload::ShutdownSender,
-    startup_ready: Arc<AtomicBool>,
-    cni_config: CniListenerConfig,
+async fn execute_owned_iptables_commands(
+    commands: Vec<String>,
+    phase: &'static str,
 ) -> Result<(), anyhow::Error> {
-    let cni_handles = if cni_config.enabled
-        && matches!(config.fallback_mode, FallbackMode::Iptables)
-    {
-        let ownership_store_path = ownership_store_path_for_socket(&cni_config.socket_path);
-        if ownership_store_path.is_none() {
-            warn!(
-                "Node-agent iptables fallback cannot derive the durable CNI ownership path; GC will fail closed"
-            );
-        }
-        Some(spawn_cni_passthrough_listener(
-            cni_config.socket_path.clone(),
-            metrics.clone(),
-            shutdown_tx.subscribe(),
-            startup_ready.clone(),
-            ownership_store_path,
-        ))
-    } else {
-        None
-    };
-
-    let fallback = handle_fallback_with(
-        config,
-        probe,
-        metrics.as_ref(),
-        shutdown_tx,
-        |cmds, phase| async move { execute_iptables_commands(&cmds, phase).await },
-        startup_ready,
-    );
-
-    let Some((mut listener, worker)) = cni_handles else {
-        return fallback.await;
-    };
-    // A passthrough listener that stops serving outside shutdown is the same
-    // node-wide pod-creation outage as on the eBPF path (#7253): shut the
-    // fallback down through its normal cleanup and exit nonzero.
-    tokio::pin!(fallback);
-    let mut listener_failure = None;
-    let mut listener_joined = false;
-    let result = tokio::select! {
-        result = &mut fallback => result,
-        exit = &mut listener => {
-            listener_joined = true;
-            let exit = exit.unwrap_or(CniListenerExit::Failed);
-            if matches!(
-                exit,
-                CniListenerExit::Failed | CniListenerExit::ReplacedByAnotherOwner
-            ) && !*shutdown_tx.borrow()
-            {
-                error!(
-                    listener_exit = ?exit,
-                    "Node-agent CNI passthrough listener stopped serving; exiting so a restart restores CNI ADD on this node"
-                );
-                listener_failure = Some(exit);
-                shutdown_tx.shutdown();
-            }
-            fallback.await
-        }
-    };
-
-    shutdown_tx.shutdown();
-    if !listener_joined && let Err(err) = listener.await {
-        warn!(error = %crate::startup::sanitize_startup_scalar(&err), "Node agent CNI passthrough listener task panicked");
-    }
-    if let Err(err) = worker.await {
-        warn!(error = %crate::startup::sanitize_startup_scalar(&err), "Node agent CNI passthrough worker task panicked");
-    }
-
-    match (result, listener_failure) {
-        (Ok(()), Some(_)) => Err(anyhow::anyhow!(
-            "Node-agent CNI passthrough listener stopped serving the CNI socket"
-        )),
-        (result, _) => result,
-    }
+    execute_iptables_commands(&commands, phase).await
 }
 
-fn spawn_cni_passthrough_listener(
-    socket_path: String,
-    metrics: Arc<NodeAgentMetrics>,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-    startup_ready: Arc<AtomicBool>,
-    ownership_store_path: Option<std::path::PathBuf>,
-) -> (
-    tokio::task::JoinHandle<CniListenerExit>,
-    tokio::task::JoinHandle<()>,
-) {
-    let (cni_work_tx, mut cni_work_rx) = cni_work_channel();
-    let listener = spawn_cni_listener(socket_path, cni_work_tx.clone(), metrics, shutdown);
-    drop(cni_work_tx);
-    let worker = tokio::spawn(async move {
-        while let Some(work) = cni_work_rx.recv().await {
-            let response = fallback_cni_response(
-                &work.request,
-                startup_ready.load(Ordering::Acquire),
-                ownership_store_path.as_deref(),
-            );
-            let _ = work.respond.send(response);
-        }
-    });
-    (listener, worker)
-}
-
-/// CNI behavior for the explicit node-global iptables fallback.
+/// Exact, best-effort removal of the Ferrum host capture rules that the
+/// iptables fallback of releases before issue #7851 installed. The shutdown
+/// cleanup of those releases removed them, so only an agent that crashed while
+/// in the fallback leaves them behind. `run` calls this FIRST on every start
+/// with `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`, before the admin listeners
+/// and the kernel probe, so neither a startup error nor a recovered probe can
+/// skip it.
 ///
-/// That mode has no per-pod eBPF backend or pod watcher. ADD/CHECK/STATUS may
-/// therefore succeed only after the fallback rules are fully installed, while
-/// DEL remains an idempotent no-op during startup. GC may acknowledge only when
-/// the requested network has no stale claim in the socket-bound durable store;
-/// a stale eBPF claim needs an eBPF-capable generation to perform its exact
-/// teardown and must never be discarded or reported reconciled here.
-fn fallback_cni_response(
-    request: &CniRpcRequest,
-    startup_ready: bool,
-    ownership_store_path: Option<&std::path::Path>,
-) -> CniRpcResponse {
-    if request.verb == RpcVerb::Del {
-        return CniRpcResponse::Ok;
-    }
-    if !startup_ready {
-        return CniRpcResponse::Error {
-            reason: "node-agent iptables fallback capture is not ready".to_string(),
-        };
-    }
-    if request.verb != RpcVerb::Gc {
-        return CniRpcResponse::Ok;
-    }
-
-    let Some(path) = ownership_store_path else {
-        return CniRpcResponse::Error {
-            reason: "gc refused because durable Ferrum CNI ownership is unavailable".to_string(),
-        };
-    };
-    let records = match load_durable_cni_ownership(path) {
-        Ok(records) => records,
-        Err(_) => {
-            return CniRpcResponse::Error {
-                reason: "gc refused because durable Ferrum CNI ownership state is rejected"
-                    .to_string(),
-            };
-        }
-    };
-    let valid = request
-        .valid_attachments
-        .iter()
-        .map(|attachment| (attachment.container_id.as_str(), attachment.ifname.as_str()))
-        .collect::<HashSet<_>>();
-    if records.iter().any(|record| {
-        record.network_name == request.network_name
-            && !valid.contains(&(record.container_id.as_str(), record.ifname.as_str()))
-    }) {
-        return CniRpcResponse::Error {
-            reason: "gc cannot clean stale eBPF ownership in iptables fallback mode".to_string(),
-        };
-    }
-    CniRpcResponse::Ok
-}
-
-/// Test seam for [`handle_fallback`]. The production path passes
-/// `execute_iptables_commands` (real `sh -c`); the unit test passes a no-op
-/// closure so it can assert the control flow (setup → wait → cleanup) without
-/// spawning ~11 subprocesses, which (a) is wall-clock expensive on a loaded
-/// CI box and (b) drags real-time scheduling into a test that should be
-/// purely deterministic.
-async fn handle_fallback_with<F, Fut>(
-    config: &NodeAgentConfig,
-    probe: &KernelProbeResult,
-    metrics: &NodeAgentMetrics,
-    shutdown_tx: &crate::overload::ShutdownSender,
-    mut execute: F,
-    startup_ready: Arc<AtomicBool>,
-) -> Result<(), anyhow::Error>
+/// Always includes IPv6: an earlier process/config may have created ip6tables
+/// chains even when the current config has none. Every command deletes exact
+/// Ferrum-owned state; nothing is installed. The TCP nat jumps are what cut a
+/// node off, so the TCP batch (a batch stops at its first failure) opens with
+/// [`stale_fallback_jumps_removal_script`], which removes and verifies them
+/// under every iptables backend the image ships; the `|| true` chain deletions
+/// of the selected backend follow.
+async fn remove_stale_fallback_host_rules<F, Fut>(execute: &mut F)
 where
     F: FnMut(Vec<String>, &'static str) -> Fut,
     Fut: std::future::Future<Output = Result<(), anyhow::Error>>,
 {
+    let include_v6_cleanup = true;
+    let mut tcp_cleanup = vec![stale_fallback_jumps_removal_script().to_string()];
+    tcp_cleanup.extend(cleanup_commands_for_plan(include_v6_cleanup));
+    for (commands, phase) in [
+        (tcp_cleanup, "stale TCP rule cleanup"),
+        (
+            udp_pre_setup_teardown_commands(include_v6_cleanup),
+            "stale UDP rule cleanup",
+        ),
+    ] {
+        if let Err(cleanup_err) = execute(commands, phase).await {
+            warn!(
+                error = %crate::startup::sanitize_startup_scalar(&cleanup_err),
+                phase,
+                "Failed to remove stale Ferrum host iptables capture rules; remove them \
+                 by hand if an earlier node-agent release ran the iptables fallback on \
+                 this node"
+            );
+        }
+    }
+}
+
+/// Removes the two host TCP jumps the old fallback installed
+/// (`nat OUTPUT -p tcp -j FERRUM_MESH_OUTBOUND` and
+/// `nat PREROUTING -p tcp -j FERRUM_MESH_INBOUND`) under EVERY iptables
+/// backend present: `iptables`/`ip6tables` and their `-legacy`/`-nft`
+/// variants. A release that ran the fallback from another image may have
+/// installed them under a backend other than the one the current image
+/// selects, and those rules stay live in the kernel.
+///
+/// Each jump is deleted while `-C` finds it, and absence is accepted only
+/// from an unambiguous `-C` answer: exit 1 (no such rule), exit 2 naming
+/// the Ferrum chain (the jump target does not exist, so no jump can), or
+/// exit 3 saying the table does not exist (a backend whose kernel side is
+/// absent). Anything else, such as exit 4 for a held xtables lock or a
+/// permission error, fails the script, as do a failed delete, a jump that
+/// survives 16 deletions, and a family (`iptables` or `ip6tables`) with no
+/// tool at all, since its rules then cannot be checked.
+fn stale_fallback_jumps_removal_script() -> &'static str {
+    r#"remove_jump() {
+  n=0
+  while :; do
+    out=$("$1" -t nat -w 5 -C "$2" -p tcp -j "$3" 2>&1)
+    rc=$?
+    absent=0
+    case "$rc" in
+      1) absent=1 ;;
+      2) case "$out" in *"$3"*) absent=1 ;; esac ;;
+      3) case "$out" in *"does not exist"*) absent=1 ;; esac ;;
+    esac
+    [ "$absent" = 1 ] && return 0
+    if [ "$rc" != 0 ]; then
+      echo "$1: cannot verify the Ferrum host capture jump in nat $2 (exit $rc)" >&2
+      return 1
+    fi
+    n=$((n + 1))
+    if [ "$n" -gt 16 ]; then
+      echo "$1: a Ferrum host capture jump is still installed in nat $2" >&2
+      return 1
+    fi
+    "$1" -t nat -w 5 -D "$2" -p tcp -j "$3" >/dev/null 2>&1 || {
+      echo "$1: failed to delete the Ferrum host capture jump in nat $2" >&2
+      return 1
+    }
+  done
+}
+status=0
+for family in iptables ip6tables; do
+  found=0
+  for tool in "$family" "$family-legacy" "$family-nft"; do
+    command -v "$tool" >/dev/null 2>&1 || continue
+    found=1
+    remove_jump "$tool" OUTPUT FERRUM_MESH_OUTBOUND || status=1
+    remove_jump "$tool" PREROUTING FERRUM_MESH_INBOUND || status=1
+  done
+  if [ "$found" != 1 ]; then
+    echo "$family not found; cannot check for stale Ferrum host capture rules" >&2
+    status=1
+  fi
+done
+exit "$status""#
+}
+
+/// Both fallback modes refuse startup on a node that failed the kernel probe
+/// (issue #7851). `iptables` used to install the injector's pod-netns TCP
+/// capture chains in the node-agent's HOST network namespace (the DaemonSet runs
+/// `hostNetwork: true`): `nat OUTPUT` sent every host-originated connection
+/// (kubelet, container runtime, loopback, the agent's own probes) to `:15001`
+/// and `nat PREROUTING` sent every inbound connection to `:15006`. No
+/// host-netns listener serves either port in any topology, and pod traffic
+/// never traverses the host `OUTPUT` chain, so those rules captured nothing the
+/// mesh could serve and cut the node off. `iptables` now refuses like `fail`;
+/// `run` has already removed the exact Ferrum-owned host chains an earlier
+/// release's fallback may have left behind (a crash skips the shutdown
+/// cleanup), see [`remove_stale_fallback_host_rules`].
+async fn handle_fallback(
+    config: &NodeAgentConfig,
+    probe: &KernelProbeResult,
+    metrics: &NodeAgentMetrics,
+) -> Result<(), anyhow::Error> {
     // Stamp the degradation reason on the shared metrics handle BEFORE the
-    // warn/fallback decision so /metrics consistently reports `1` for the
-    // exact reason that drove the fallback, even if iptables setup later
-    // fails. `degradation_reason()` is `None` only when supports_ebpf() is
+    // refusal so /metrics reports `1` for the exact reason while the process
+    // is exiting. `degradation_reason()` is `None` only when supports_ebpf() is
     // true — but we only reach this function when supports_ebpf() is false,
     // so the unwrap-or-fallback branch is purely defensive (e.g., a future
     // caller that probes more capability bits than the helper checks).
@@ -9918,81 +9907,34 @@ where
 
     match config.fallback_mode {
         FallbackMode::Iptables => {
-            warn!(
+            error!(
                 kernel_release = %crate::startup::sanitize_startup_scalar(&probe.kernel_release),
                 meets_version = probe.meets_version_requirement,
                 cgroup_v2 = probe.cgroup_v2_available,
                 bpf_fs = probe.bpf_fs_available,
                 degradation_reason = reason,
-                "Kernel does not support eBPF capture, falling back to iptables mode. \
-                 Remediation: upgrade kernel to >= 5.7 with cgroup v2 + bpffs mounted, \
-                 FERRUM_NODE_AGENT_FALLBACK_MODE=iptables is explicit opt-in and requires a runtime image \
-                 with /bin/sh plus iptables/ip6tables. Per-pod ambient capture remains available via iptables \
-                 injection — configure the injector NodeSelector so pods on this node receive an iptables init container."
+                "Kernel does not support eBPF capture; FERRUM_NODE_AGENT_FALLBACK_MODE=iptables \
+                 no longer installs node-global host iptables capture (it redirected every host \
+                 TCP connection to ports no host-netns listener serves) and now refuses startup \
+                 like fallback_mode=fail. Startup already tried to remove any Ferrum host \
+                 capture rules an earlier release left behind (a failure is logged as a \
+                 warning). Remediation: upgrade the node to kernel >= 5.7 with \
+                 cgroup v2 + bpffs mounted. The injector applies one cluster-wide capture mode, \
+                 so keep workloads that require capture off this node (for example with node \
+                 affinity) until it is upgraded."
             );
 
-            let plan =
-                IptablesPlan::for_config(&config.capture_config).map_err(anyhow::Error::msg)?;
-            // Always try IPv6 cleanup: an earlier process/config may have
-            // created ip6tables chains even when the current plan has none.
-            let include_v6_cleanup = true;
-
-            // The fallback never captures UDP: only the Ambient topology enables
-            // it, and `run` refuses this fallback for Ambient (#7254). Host-netns
-            // UDP TPROXY is unsupported anyway (pod IPs are FORWARDED, not LOCAL).
-
-            // UNCONDITIONAL pre-setup teardown of the EXACT Ferrum-owned UDP TPROXY
-            // state, regardless of the CURRENT `udp_capture_enabled` flag (codex
-            // r4). A prior UDP-enabled run that crashed before its shutdown cleanup
-            // leaves the UDP mangle chains/jumps + the fwmark `ip rule` + the local
-            // route installed; restarting with `FERRUM_MESH_CAPTURE_UDP_ENABLED=false`
-            // would otherwise NEVER remove them (both the shutdown cleanup and the
-            // setup-failure cleanup gate the UDP teardown on the now-false flag, and
-            // disabled setup emits no UDP rules to overwrite them), so captured UDP
-            // stays diverted into table 33133 while disabled — and with no Stage 3
-            // listener that is a black-hole. This teardown touches ONLY exact
-            // Ferrum-owned UDP state (mangle chains by name + fwmark rule by stable
-            // priority + route by exact table spec) — never the TCP nat chains,
-            // which setup is about to rebuild — and every command is
-            // idempotent/best-effort (`|| true`), so it is harmless when no stale
-            // UDP state exists. Setup then (re)installs the UDP rules only when the
-            // current flag is enabled. Failures only warn — a stale-state cleanup
-            // must never block bringing the current capture posture up.
-            let pre_setup_udp_teardown = udp_pre_setup_teardown_commands(include_v6_cleanup);
-            if let Err(teardown_err) =
-                execute(pre_setup_udp_teardown, "pre-setup UDP teardown").await
-            {
-                warn!(
-                    error = %crate::startup::sanitize_startup_scalar(&teardown_err),
-                    "Failed to tear down stale Ferrum UDP capture state before setup; continuing"
-                );
-            }
-
-            let setup = setup_commands_for_plan(&plan);
-            if let Err(setup_err) = execute(setup, "setup").await {
-                let cleanup = cleanup_commands_for_plan(include_v6_cleanup);
-                if let Err(cleanup_err) = execute(cleanup, "cleanup").await {
-                    warn!(
-                        error = %crate::startup::sanitize_startup_scalar(&cleanup_err),
-                        "Failed to clean up iptables fallback rules after setup failure"
-                    );
-                }
-                return Err(setup_err);
-            }
-            metrics.set_capture_state(NODE_AGENT_CAPTURE_STATE_NODE_GLOBAL_FALLBACK);
-            startup_ready.store(true, Ordering::Release);
-
-            info!("Iptables fallback rules applied, awaiting shutdown signal");
-
-            wait_for_shutdown(shutdown_tx).await;
-
-            info!("Shutdown signal received, cleaning up iptables rules");
-            let cleanup = cleanup_commands_for_plan(include_v6_cleanup);
-            if let Err(e) = execute(cleanup, "cleanup").await {
-                warn!(error = %crate::startup::sanitize_startup_scalar(&e), "Failed to clean up iptables fallback rules");
-            }
-
-            Ok(())
+            anyhow::bail!(
+                "eBPF capture requires kernel >= 5.7 with cgroup v2 and bpffs. \
+                 Detected: kernel={}, cgroup_v2={}, bpf_fs={}, reason={}. \
+                 FERRUM_NODE_AGENT_FALLBACK_MODE=iptables no longer installs node-global host \
+                 iptables capture and refuses startup like fallback_mode=fail; upgrade the node \
+                 and keep workloads that require capture off it until then.",
+                probe.kernel_release,
+                probe.cgroup_v2_available,
+                probe.bpf_fs_available,
+                reason,
+            );
         }
         FallbackMode::Fail => {
             error!(
@@ -10006,8 +9948,7 @@ where
             anyhow::bail!(
                 "eBPF capture requires kernel >= 5.7 with cgroup v2 and bpffs. \
                  Detected: kernel={}, cgroup_v2={}, bpf_fs={}, reason={}. \
-                 Set FERRUM_NODE_AGENT_FALLBACK_MODE=iptables to use iptables instead \
-                 when the runtime image includes /bin/sh plus iptables/ip6tables.",
+                 Upgrade the node, and keep workloads that require capture off it until then.",
                 probe.kernel_release,
                 probe.cgroup_v2_available,
                 probe.bpf_fs_available,
@@ -10017,38 +9958,9 @@ where
     }
 }
 
-fn setup_commands_for_plan(plan: &IptablesPlan) -> Vec<String> {
-    let ip6tables_mode = plan.ip6tables_mode;
-    let mut commands = Vec::with_capacity(
-        plan.v4_commands.len() + plan.v6_commands.len() + usize::from(!plan.v6_commands.is_empty()),
-    );
-
-    if !plan.v6_commands.is_empty() && ip6tables_mode == Ip6TablesMode::Required {
-        commands.push(format!(
-            "command -v ip6tables >/dev/null 2>&1 || {{ echo \"ip6tables is required for IPv6 mesh capture\" >&2; exit 1; }}\n\
-             ip6tables -t nat -w {XTABLES_LOCK_WAIT_SECONDS} -L >/dev/null 2>&1 || {{ echo \"ip6tables nat table is required for IPv6 mesh capture\" >&2; exit 1; }}"
-        ));
-    }
-
-    commands.extend(plan.v4_commands.iter().cloned());
-    match ip6tables_mode {
-        // The node agent runs commands one-by-one for clearer fallback errors, so
-        // auto-mode probes are wrapped per command instead of batched like the init script.
-        Ip6TablesMode::Auto => commands.extend(
-            plan.v6_commands
-                .iter()
-                .map(|cmd| ip6tables_best_effort_wrapped_command(cmd)),
-        ),
-        Ip6TablesMode::Required => commands.extend(plan.v6_commands.iter().cloned()),
-        Ip6TablesMode::Disabled => {}
-    }
-    commands
-}
-
-/// TCP-capture teardown for the iptables fallback. The fallback never installs
-/// UDP capture: `NodeAgentConfig::from_env_config` enables it only for the
-/// Ambient topology, and `run` refuses the fallback for Ambient (#7254). Stale
-/// UDP state from an earlier run is reaped by [`udp_pre_setup_teardown_commands`].
+/// Exact removal of the host TCP nat chains and jumps that the iptables
+/// fallback of releases before issue #7851 installed. Stale UDP state is reaped
+/// by [`udp_pre_setup_teardown_commands`].
 fn cleanup_commands_for_plan(include_v6: bool) -> Vec<String> {
     let v4 = IptablesPlan::cleanup_split();
     let mut commands = v4.iptables;
@@ -10128,10 +10040,9 @@ fn ip6tables_best_effort_wrapped_command_for_table(cmd: &str, table: &str) -> St
 /// after an absent chain is safe.
 ///
 /// Only invoked from `handle_fallback`, which is reached only on `node_agent`
-/// mode after kernel-probe failure. The commands are formed from
-/// `IptablesPlan::for_config` / `cleanup_commands`, both of which use
-/// hardcoded chain names and operator inputs validated upstream
-/// (`validate_cidr_list`, `parse_port_list`, `parse_proxy_uid`).
+/// mode after kernel-probe failure with `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`.
+/// The commands are the fixed, exact deletions from [`cleanup_commands_for_plan`]
+/// and [`udp_pre_setup_teardown_commands`]; no operator input reaches them.
 async fn execute_iptables_commands(
     commands: &[String],
     phase: &'static str,
@@ -10218,8 +10129,7 @@ fn initialize_backend(
         metrics.set_capture_state(NODE_AGENT_CAPTURE_STATE_UNAVAILABLE);
         anyhow::bail!(
             "node_agent mode requires FERRUM_MESH_CAPTURE_MODE=ebpf for the managed capture backend; \
-             got {:?}. Use the explicit injector path or set FERRUM_NODE_AGENT_FALLBACK_MODE=iptables \
-             only for explicit node-global fallback on unsupported kernels.",
+             got {:?}. Use the explicit injector path for iptables capture.",
             config.capture_config.mode
         );
     }
@@ -11087,6 +10997,10 @@ mod capture_boundary_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/gateway_core/node_agent_node_identity_scope_tests.rs"]
 mod node_identity_scope_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/gateway_core/node_agent_host_network_skip_tests.rs"]
+mod host_network_skip_tests;
 
 #[cfg(test)]
 mod tests {
@@ -14246,23 +14160,8 @@ mod tests {
         );
     }
 
-    // Verifies handle_fallback's control flow (setup → wait → cleanup → Ok)
-    // without spawning real subprocesses. The earlier shape — invoking
-    // `handle_fallback` directly on non-Linux so each `sh -c iptables …`
-    // would fail fast — coupled a real-time sleep+signal race to ~11
-    // fork/exec calls. Under CI contention either the subprocess storm or
-    // the wall-clock race could push the test past its outer timeout.
-    //
-    // This version uses `handle_fallback_with` to inject a no-op runner and
-    // pre-signals shutdown so `wait_for_shutdown`'s `borrow()` returns
-    // immediately. End-to-end: no I/O, no real-time dependency, no flake.
-    // The standalone `wait_for_shutdown_blocks_until_signal` test still
-    // exercises the blocking path, and `IptablesPlan` has its own coverage
-    // for command generation, so nothing of value is lost by mocking the
-    // executor here.
-    #[tokio::test]
-    async fn handle_fallback_iptables_succeeds() {
-        let config = NodeAgentConfig {
+    fn iptables_fallback_test_config() -> NodeAgentConfig {
+        NodeAgentConfig {
             node_name: "test-node".to_string(),
             capture_config: CaptureConfig::explicit(15006, 15001),
             cgroup_root: "/sys/fs/cgroup".to_string(),
@@ -14272,61 +14171,37 @@ mod tests {
             capture_contract: CaptureContract::local_pod_defaults(),
             trust_domain: "cluster.local".to_string(),
             node_waypoint_pod_registry_dir: None,
-        };
+        }
+    }
+
+    /// Issue #7851: the node-agent runs `hostNetwork: true`, so the old
+    /// iptables fallback put the pod-netns TCP capture chains in the HOST
+    /// netns and redirected every host connection to ports nothing there
+    /// serves. The deprecated mode must now refuse startup like `fail`.
+    #[tokio::test]
+    async fn handle_fallback_iptables_refuses_like_fail() {
+        let config = iptables_fallback_test_config();
         let probe = kernel_probe::KernelProbeResult {
             kernel_release: "4.19.0".to_string(),
             meets_version_requirement: false,
             cgroup_v2_available: false,
             bpf_fs_available: false,
         };
-        let (shutdown_tx, _shutdown_rx) =
-            crate::overload::ShutdownSender::channel(std::time::Duration::from_secs(30));
-        shutdown_tx.shutdown();
-        let startup_ready = Arc::new(AtomicBool::new(false));
         let metrics = NodeAgentMetrics::default();
 
-        let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
-        let phases_for_runner = std::sync::Arc::clone(&phases);
-        let command_counts =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(&'static str, usize)>::new()));
-        let command_counts_for_runner = std::sync::Arc::clone(&command_counts);
-
-        let result = tokio::time::timeout(
+        let error = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            handle_fallback_with(
-                &config,
-                &probe,
-                &metrics,
-                &shutdown_tx,
-                move |commands, phase| {
-                    let phases = std::sync::Arc::clone(&phases_for_runner);
-                    let command_counts = std::sync::Arc::clone(&command_counts_for_runner);
-                    async move {
-                        phases.lock().expect("phases mutex").push(phase);
-                        command_counts
-                            .lock()
-                            .expect("command counts mutex")
-                            .push((phase, commands.len()));
-                        Ok(())
-                    }
-                },
-                startup_ready.clone(),
-            ),
+            handle_fallback(&config, &probe, &metrics),
         )
         .await
-        .expect("handle_fallback should complete within timeout");
-        assert!(result.is_ok());
-        assert!(startup_ready.load(Ordering::Acquire));
-        assert_eq!(
-            *phases.lock().expect("phases mutex"),
-            // The unconditional pre-setup UDP teardown (codex r4) always runs
-            // first to reap stale UDP state from a prior UDP-enabled run, before
-            // the current capture posture is (re)installed.
-            vec!["pre-setup UDP teardown", "setup", "cleanup"]
+        .expect("handle_fallback should complete within timeout")
+        .expect_err("iptables fallback must refuse startup");
+        assert!(
+            error
+                .to_string()
+                .contains("FERRUM_NODE_AGENT_FALLBACK_MODE=iptables no longer installs"),
+            "{error}"
         );
-        // The degraded gauge must reflect the first-failing kernel
-        // prerequisite even when iptables setup succeeded — operators rely
-        // on it to filter dashboards by remediation type.
         assert_eq!(
             metrics.snapshot().topology_degraded_reason,
             Some("kernel_too_old"),
@@ -14334,198 +14209,95 @@ mod tests {
         );
         assert_eq!(
             metrics.snapshot().capture_state,
-            NODE_AGENT_CAPTURE_STATE_NODE_GLOBAL_FALLBACK,
-            "explicit iptables fallback should be observable as node-global fallback"
+            NODE_AGENT_CAPTURE_STATE_UNAVAILABLE,
+            "a refused fallback is unavailable, never node-global fallback"
         );
+    }
+
+    /// The stale-rule removal installs nothing, removes the TCP nat jumps
+    /// first under every iptables backend, and only then the chains.
+    #[tokio::test]
+    async fn stale_fallback_host_rule_removal_only_deletes() {
+        let mut executed = Vec::<(&'static str, Vec<String>)>::new();
+        remove_stale_fallback_host_rules(&mut |commands: Vec<String>, phase: &'static str| {
+            executed.push((phase, commands));
+            std::future::ready(Ok::<(), anyhow::Error>(()))
+        })
+        .await;
+
+        let phases: Vec<&str> = executed.iter().map(|(phase, _)| *phase).collect();
+        assert_eq!(
+            phases,
+            vec!["stale TCP rule cleanup", "stale UDP rule cleanup"],
+            "the TCP nat jumps that cut a node off are removed first, in their own batch"
+        );
+        for (_, commands) in executed.iter() {
+            for command in commands {
+                for installing in [" -A ", " -I ", " -N ", "REDIRECT", "TPROXY", "ip rule add"] {
+                    assert!(
+                        !command.contains(installing),
+                        "the removal must never install host capture state, got {command}"
+                    );
+                }
+            }
+        }
+        let tcp_cleanup = &executed[0].1;
+        assert_eq!(
+            tcp_cleanup.first().map(String::as_str),
+            Some(stale_fallback_jumps_removal_script()),
+            "the TCP batch opens with the all-backend jump removal and verification: \
+             {tcp_cleanup:?}"
+        );
+        // Every backend of both address families: the script walks each
+        // family's default tool and its `-legacy` / `-nft` variants.
+        let script = stale_fallback_jumps_removal_script();
+        for needle in [
+            "for family in iptables ip6tables",
+            r#"for tool in "$family" "$family-legacy" "$family-nft""#,
+        ] {
+            assert!(
+                script.contains(needle),
+                "jumps installed under every iptables backend must be removed too: {needle}"
+            );
+        }
+        for stale_jump in [
+            "-D OUTPUT -p tcp -j FERRUM_MESH_OUTBOUND",
+            "-D PREROUTING -p tcp -j FERRUM_MESH_INBOUND",
+        ] {
+            assert!(
+                tcp_cleanup.iter().any(|cmd| cmd.contains(stale_jump)),
+                "stale host jump {stale_jump} must be removed: {tcp_cleanup:?}"
+            );
+        }
     }
 
     #[test]
-    fn cni_iptables_fallback_gates_readiness_and_durable_gc() {
-        use crate::cni::ownership::{
-            DurableCniOwnershipRecord, ownership_store_path_for_socket, store_durable_cni_ownership,
-        };
-        use crate::cni::spec::CniValidAttachment;
+    fn stale_fallback_host_rule_removal_failures_only_warn() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut phases = Vec::<&'static str>::new();
 
-        let request = |verb, network_name: &str, valid_attachments| CniRpcRequest {
-            verb,
-            network_name: network_name.to_string(),
-            pod_namespace: String::new(),
-            pod_name: String::new(),
-            pod_uid: None,
-            container_id: String::new(),
-            ifname: None,
-            netns_path: None,
-            valid_attachments,
-            pod_ips: Vec::new(),
-        };
-        let dir = tempfile::tempdir().expect("tempdir");
-        let socket_path = dir.path().join("node-agent-cni.sock");
-        let store_path = ownership_store_path_for_socket(&socket_path.to_string_lossy())
-            .expect("ownership path");
-
-        assert!(matches!(
-            fallback_cni_response(
-                &request(RpcVerb::Add, "network-a", Vec::new()),
-                false,
-                Some(&store_path),
-            ),
-            CniRpcResponse::Error { .. }
-        ));
-        assert_eq!(
-            fallback_cni_response(
-                &request(RpcVerb::Del, "network-a", Vec::new()),
-                false,
-                Some(&store_path),
-            ),
-            CniRpcResponse::Ok,
-            "DEL remains an idempotent no-op while fallback setup is incomplete"
-        );
-        assert_eq!(
-            fallback_cni_response(
-                &request(RpcVerb::Status, "network-a", Vec::new()),
-                true,
-                Some(&store_path),
-            ),
-            CniRpcResponse::Ok
-        );
-        assert_eq!(
-            fallback_cni_response(
-                &request(RpcVerb::Gc, "network-a", Vec::new()),
-                true,
-                Some(&store_path),
-            ),
-            CniRpcResponse::Ok,
-            "a missing durable store proves fallback has no attachment state to reconcile"
-        );
-
-        store_durable_cni_ownership(
-            &store_path,
-            &[DurableCniOwnershipRecord {
-                network_name: "network-a".to_string(),
-                container_id: "ctr-stale".to_string(),
-                ifname: "eth0".to_string(),
-                pod_uid: "pod-uid-stale".to_string(),
-                cleanup: durable_cleanup_snapshot_from_state(&enrolled_pod_state("pod-uid-stale")),
-            }],
-        )
-        .expect("seed durable ownership");
+        let ((), logs) = crate::modes::tests::capture_logs(|| {
+            runtime.block_on(remove_stale_fallback_host_rules(
+                &mut |_commands: Vec<String>, phase: &'static str| {
+                    phases.push(phase);
+                    std::future::ready(Err(anyhow::anyhow!("cleanup failed")))
+                },
+            ))
+        });
 
         assert_eq!(
-            fallback_cni_response(
-                &request(
-                    RpcVerb::Gc,
-                    "network-a",
-                    vec![CniValidAttachment {
-                        container_id: "ctr-stale".to_string(),
-                        ifname: "eth0".to_string(),
-                    }],
-                ),
-                true,
-                Some(&store_path),
-            ),
-            CniRpcResponse::Ok,
-            "a still-valid durable attachment requires no fallback cleanup"
+            phases,
+            // A failed TCP batch must not skip the UDP batch, or vice versa.
+            vec!["stale TCP rule cleanup", "stale UDP rule cleanup"]
         );
-        assert!(matches!(
-            fallback_cni_response(
-                &request(RpcVerb::Gc, "network-a", Vec::new()),
-                true,
-                Some(&store_path),
-            ),
-            CniRpcResponse::Error { .. }
-        ));
-        assert_eq!(
-            fallback_cni_response(
-                &request(RpcVerb::Gc, "network-b", Vec::new()),
-                true,
-                Some(&store_path),
-            ),
-            CniRpcResponse::Ok,
-            "fallback GC remains network-scoped"
-        );
-    }
-
-    #[tokio::test]
-    async fn handle_fallback_iptables_setup_failure_is_not_ready() {
-        let config = NodeAgentConfig {
-            node_name: "test-node".to_string(),
-            capture_config: CaptureConfig::explicit(15006, 15001),
-            cgroup_root: "/sys/fs/cgroup".to_string(),
-            bpf_fs_path: "/sys/fs/bpf".to_string(),
-            fallback_mode: FallbackMode::Iptables,
-            excluded_namespaces: HashSet::new(),
-            capture_contract: CaptureContract::local_pod_defaults(),
-            trust_domain: "cluster.local".to_string(),
-            node_waypoint_pod_registry_dir: None,
-        };
-        let probe = kernel_probe::KernelProbeResult {
-            kernel_release: "4.19.0".to_string(),
-            meets_version_requirement: false,
-            cgroup_v2_available: false,
-            bpf_fs_available: false,
-        };
-        let (shutdown_tx, _shutdown_rx) =
-            crate::overload::ShutdownSender::channel(std::time::Duration::from_secs(30));
-        let startup_ready = Arc::new(AtomicBool::new(false));
-        let metrics = NodeAgentMetrics::default();
-        let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
-        let phases_for_runner = std::sync::Arc::clone(&phases);
-        let command_counts =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(&'static str, usize)>::new()));
-        let command_counts_for_runner = std::sync::Arc::clone(&command_counts);
-
-        let result = handle_fallback_with(
-            &config,
-            &probe,
-            &metrics,
-            &shutdown_tx,
-            move |commands, phase| {
-                let phases = std::sync::Arc::clone(&phases_for_runner);
-                let command_counts = std::sync::Arc::clone(&command_counts_for_runner);
-                async move {
-                    phases.lock().expect("phases mutex").push(phase);
-                    command_counts
-                        .lock()
-                        .expect("command counts mutex")
-                        .push((phase, commands.len()));
-                    anyhow::bail!("setup failed")
-                }
-            },
-            startup_ready.clone(),
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert!(!startup_ready.load(Ordering::Acquire));
-        assert_eq!(
-            metrics.snapshot().capture_state,
-            NODE_AGENT_CAPTURE_STATE_UNAVAILABLE
-        );
-        assert_eq!(
-            *phases.lock().expect("phases mutex"),
-            // The unconditional pre-setup UDP teardown (codex r4) always runs
-            // first to reap stale UDP state from a prior UDP-enabled run, before
-            // the current capture posture is (re)installed.
-            vec!["pre-setup UDP teardown", "setup", "cleanup"]
-        );
-        let command_counts = command_counts.lock().expect("command counts mutex");
         assert!(
-            command_counts
-                .iter()
-                .any(|(phase, count)| *phase == "setup" && *count > 1),
-            "fallback setup should execute individual plan commands, got {command_counts:?}"
+            logs.contains("Failed to remove stale Ferrum host iptables capture rules"),
+            "{logs}"
         );
-        // Iptables setup failure does not erase the degraded gauge — the
-        // node is still degraded, just also failed. Operators can read
-        // both signals together: gauge=1 + missing pod-enrollment counts.
-        assert_eq!(
-            metrics.snapshot().topology_degraded_reason,
-            Some("kernel_too_old"),
-        );
-        assert_eq!(
-            metrics.snapshot().capture_state,
-            NODE_AGENT_CAPTURE_STATE_UNAVAILABLE,
-        );
+        assert!(!logs.contains("injector NodeSelector"), "{logs}");
     }
 
     #[test]
@@ -14652,80 +14424,6 @@ mod tests {
                 && c.contains("FERRUM_MESH_UDP")
                 && c.contains("command -v ip6tables")),
             "v6 mangle-chain teardown must stay ip6tables-guarded: {commands:?}"
-        );
-    }
-
-    #[test]
-    fn setup_commands_wait_for_xtables_lock() {
-        let plan = IptablesPlan::for_config(&CaptureConfig::explicit(15006, 15001)).unwrap();
-        let commands = setup_commands_for_plan(&plan);
-
-        assert!(
-            commands.iter().all(|cmd| cmd.contains(" -w 5 ")),
-            "setup commands should wait briefly for xtables lock: {commands:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn handle_fallback_iptables_setup_failure_is_fatal() {
-        let config = NodeAgentConfig {
-            node_name: "test-node".to_string(),
-            capture_config: CaptureConfig::explicit(15006, 15001),
-            cgroup_root: "/sys/fs/cgroup".to_string(),
-            bpf_fs_path: "/sys/fs/bpf".to_string(),
-            fallback_mode: FallbackMode::Iptables,
-            excluded_namespaces: HashSet::new(),
-            capture_contract: CaptureContract::local_pod_defaults(),
-            trust_domain: "cluster.local".to_string(),
-            node_waypoint_pod_registry_dir: None,
-        };
-        let probe = kernel_probe::KernelProbeResult {
-            kernel_release: "4.19.0".to_string(),
-            meets_version_requirement: false,
-            cgroup_v2_available: false,
-            bpf_fs_available: false,
-        };
-        let (shutdown_tx, _shutdown_rx) =
-            crate::overload::ShutdownSender::channel(std::time::Duration::from_secs(30));
-        let startup_ready = Arc::new(AtomicBool::new(false));
-        let metrics = NodeAgentMetrics::default();
-        let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
-        let phases_for_runner = std::sync::Arc::clone(&phases);
-
-        let result = handle_fallback_with(
-            &config,
-            &probe,
-            &metrics,
-            &shutdown_tx,
-            move |commands, phase| {
-                let phases = std::sync::Arc::clone(&phases_for_runner);
-                async move {
-                    if phase == "setup" {
-                        assert!(
-                            commands.len() > 1,
-                            "setup should pass individual commands, got {commands:?}"
-                        );
-                        assert!(
-                            commands.iter().all(|cmd| !cmd.contains('\n')),
-                            "v4-only setup should not be collapsed into a shell script: {commands:?}"
-                        );
-                    }
-                    phases.lock().expect("phases mutex").push(phase);
-                    anyhow::bail!("setup failed")
-                }
-            },
-            startup_ready.clone(),
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert!(!startup_ready.load(Ordering::Acquire));
-        assert_eq!(
-            *phases.lock().expect("phases mutex"),
-            // The unconditional pre-setup UDP teardown (codex r4) always runs
-            // first to reap stale UDP state from a prior UDP-enabled run, before
-            // the current capture posture is (re)installed.
-            vec!["pre-setup UDP teardown", "setup", "cleanup"]
         );
     }
 
@@ -20400,27 +20098,15 @@ mod tests {
             cgroup_v2_available: false,
             bpf_fs_available: false,
         };
-        let (shutdown_tx, _) =
-            crate::overload::ShutdownSender::channel(std::time::Duration::from_secs(30));
-        let startup_ready = Arc::new(AtomicBool::new(false));
-        let metrics = Arc::new(NodeAgentMetrics::default());
+        let metrics = NodeAgentMetrics::default();
 
-        assert!(
-            handle_fallback(
-                &config,
-                &probe,
-                metrics.clone(),
-                &shutdown_tx,
-                startup_ready.clone(),
-                CniListenerConfig {
-                    enabled: false,
-                    socket_path: "/tmp/ferrum-test.sock".to_string(),
-                }
-            )
+        let error = handle_fallback(&config, &probe, &metrics)
             .await
-            .is_err()
+            .expect_err("fail mode refuses startup");
+        assert!(
+            !error.to_string().contains("FALLBACK_MODE=iptables"),
+            "fail mode must not steer operators to the withdrawn iptables fallback: {error}"
         );
-        assert!(!startup_ready.load(Ordering::Acquire));
         // Even in fail mode the gauge briefly records the reason before
         // the process exits — operators scraping during the failure window
         // (or in tests like this) get a structured diagnostic.
@@ -20452,53 +20138,24 @@ mod tests {
             cgroup_v2_available: false,
             bpf_fs_available: true,
         };
-        let (shutdown_tx, _shutdown_rx) =
-            crate::overload::ShutdownSender::channel(std::time::Duration::from_secs(30));
-        shutdown_tx.shutdown();
-        let startup_ready = Arc::new(AtomicBool::new(false));
         let metrics = NodeAgentMetrics::default();
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            handle_fallback_with(
-                &config,
-                &probe,
-                &metrics,
-                &shutdown_tx,
-                |_cmds, _phase| async { Ok(()) },
-                startup_ready.clone(),
-            ),
+            handle_fallback(&config, &probe, &metrics),
         )
         .await
         .expect("handle_fallback should complete within timeout");
 
-        assert!(result.is_ok());
+        assert!(result.is_err(), "the iptables fallback refuses startup");
         assert_eq!(
             metrics.snapshot().topology_degraded_reason,
             Some("cgroup_v1"),
         );
         assert_eq!(
             metrics.snapshot().capture_state,
-            NODE_AGENT_CAPTURE_STATE_NODE_GLOBAL_FALLBACK,
+            NODE_AGENT_CAPTURE_STATE_UNAVAILABLE,
         );
-    }
-
-    #[tokio::test]
-    async fn wait_for_shutdown_blocks_until_signal() {
-        let (shutdown_tx, _) =
-            crate::overload::ShutdownSender::channel(std::time::Duration::from_secs(30));
-        let wait = wait_for_shutdown(&shutdown_tx);
-        tokio::pin!(wait);
-
-        tokio::select! {
-            _ = &mut wait => panic!("wait_for_shutdown returned before shutdown was signalled"),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
-        }
-
-        shutdown_tx.shutdown();
-        tokio::time::timeout(std::time::Duration::from_secs(1), wait)
-            .await
-            .expect("shutdown wait should resolve after signal");
     }
 
     #[tokio::test]

@@ -161,6 +161,70 @@ pub(super) fn unauthenticated_peer_connect_terminal(
     }
 }
 
+/// Answer a peerless HBONE CONNECT (no verified SPIFFE identity) with the
+/// unauthenticated-peer terminal, logged to `plugins` (issues #4150, #7756).
+///
+/// The dispatcher calls this BEFORE the plugin chain, so an authorization
+/// policy that would deny the CONNECT (`mesh_authz` implicit deny) never
+/// answers first: a peerless peer always gets the same `403`, whatever policy
+/// the destination carries, and learns nothing about it. Both HBONE handlers
+/// keep their own `peer_spiffe_id` gate as defence in depth and answer through
+/// this function too.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn reject_unauthenticated_peer_connect(
+    state: &ProxyState,
+    proxy_id: &str,
+    ctx: &mut RequestContext,
+    plugins: &[Arc<dyn Plugin>],
+    is_udp_connect: bool,
+    start_time: Instant,
+    plugin_execution_ns: u64,
+) -> Response<ProxyBody> {
+    if is_udp_connect {
+        warn!(
+            proxy_id = %proxy_id,
+            "Rejected datagram-over-HBONE CONNECT with no authenticated peer identity"
+        );
+    } else {
+        warn!(
+            proxy_id = %proxy_id,
+            "Rejected HBONE CONNECT with no authenticated peer identity"
+        );
+    }
+    let terminal = unauthenticated_peer_connect_terminal(is_udp_connect);
+    ctx.metadata.insert(
+        "mesh_authz.deny_policy".to_string(),
+        terminal.deny_policy.to_string(),
+    );
+    if !is_udp_connect {
+        crate::modes::mesh::node_waypoint_observability::record_hbone_handshake(
+            crate::modes::mesh::node_waypoint_observability::NodeWaypointHboneHandshakePhase::InboundConnect,
+            false,
+        );
+    }
+    let reject = finalize_reject_response_with_after_proxy_hooks(
+        plugins,
+        ctx,
+        terminal.status,
+        Bytes::from_static(terminal.body),
+        HashMap::new(),
+        false,
+    )
+    .await;
+    log_rejected_request(
+        plugins,
+        ctx,
+        reject.http_status.as_u16(),
+        start_time,
+        terminal.deny_policy,
+        plugin_execution_ns,
+    )
+    .await;
+    ctx.terminal_record.mark_counted();
+    record_request(state, reject.http_status.as_u16());
+    build_response_from_normalized_reject(reject)
+}
+
 /// The terminal for a refused inbound relay destination, from its
 /// `mesh.relay.denial_reason` label.
 ///
@@ -1064,39 +1128,16 @@ pub(super) async fn handle_hbone_request(
     // peer's trust domain at TLS time; this gate ensures the relay never opens
     // a tunnel for an unauthenticated peer.
     if ctx.peer_spiffe_id.is_none() {
-        warn!(
-            proxy_id = %proxy.id,
-            "Rejected HBONE CONNECT with no authenticated peer identity"
-        );
-        let terminal = unauthenticated_peer_connect_terminal(false);
-        ctx.metadata.insert(
-            "mesh_authz.deny_policy".to_string(),
-            terminal.deny_policy.to_string(),
-        );
-        crate::modes::mesh::node_waypoint_observability::record_hbone_handshake(
-            crate::modes::mesh::node_waypoint_observability::NodeWaypointHboneHandshakePhase::InboundConnect,
-            false,
-        );
-        let reject = finalize_reject_response_with_after_proxy_hooks(
-            plugins,
+        return reject_unauthenticated_peer_connect(
+            state,
+            &proxy.id,
             ctx,
-            terminal.status,
-            Bytes::from_static(terminal.body),
-            HashMap::new(),
-            false,
-        )
-        .await;
-        log_rejected_request(
             plugins,
-            ctx,
-            reject.http_status.as_u16(),
+            false,
             start_time,
-            terminal.deny_policy,
             plugin_execution_ns,
         )
         .await;
-        record_request(state, reject.http_status.as_u16());
-        return build_response_from_normalized_reject(reject);
     }
 
     // Credential admission (issues #5568 and #5574). The peer's retained chain
@@ -1843,35 +1884,16 @@ pub(super) async fn handle_hbone_udp_request(
     // socket. A bare/`udp`-marked CONNECT from an unauthenticated peer is
     // rejected before any socket is opened.
     if ctx.peer_spiffe_id.is_none() {
-        warn!(
-            proxy_id = %proxy.id,
-            "Rejected datagram-over-HBONE CONNECT with no authenticated peer identity"
-        );
-        let terminal = unauthenticated_peer_connect_terminal(true);
-        ctx.metadata.insert(
-            "mesh_authz.deny_policy".to_string(),
-            terminal.deny_policy.to_string(),
-        );
-        let reject = finalize_reject_response_with_after_proxy_hooks(
-            plugins,
+        return reject_unauthenticated_peer_connect(
+            state,
+            &proxy.id,
             ctx,
-            terminal.status,
-            Bytes::from_static(terminal.body),
-            HashMap::new(),
-            false,
-        )
-        .await;
-        log_rejected_request(
             plugins,
-            ctx,
-            reject.http_status.as_u16(),
+            true,
             start_time,
-            terminal.deny_policy,
             plugin_execution_ns,
         )
         .await;
-        record_request(state, reject.http_status.as_u16());
-        return build_response_from_normalized_reject(reject);
     }
 
     // Same credential admission as the byte-stream relay (issues #5568 and

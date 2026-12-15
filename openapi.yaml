@@ -3932,7 +3932,8 @@ paths:
       description: |
         Tests whether a candidate destination is admitted by the current
         resolved Sidecar egress scope. Never mutates slice state and remains
-        available in read-only mesh and DP modes with standard JWT authentication.
+        available in read-only mesh and DP modes. Requires an `operator` or
+        `admin` JWT; a `viewer` token is refused with `403`.
 
         Useful to validate critical destinations before flipping
         `FERRUM_MESH_SIDECAR_ENFORCED=true` on the control plane.
@@ -8389,7 +8390,9 @@ paths:
         derived from resource tables (proxies, consumers, plugin configs,
         upstreams, gateway trust bundles). Empty registry tenants appear even
         when they have zero resources. In file mode, returns the namespaces
-        captured at file load time (before namespace filtering).
+        captured at file load time (before namespace filtering). A DP returns
+        the namespace its control plane serves it, and a mesh data plane the
+        namespace of its mesh slice.
 
         The envelope carries name strings only, so it exposes no timestamps.
         Detail records for derived-only names are synthesized — see
@@ -14234,7 +14237,10 @@ components:
             restricted.
             May be JSON `null` when the
             selected plugin's schema permits it (for example `stdout_logging`);
-            object-only plugins still reject null while enabled. Resource-level
+            object-only plugins still reject null while enabled. An omitted
+            `config` is the empty object `{}` (the default above), except for
+            plugins whose branch below requires `config` while enabled: for
+            them an omission is refused, never defaulted. Resource-level
             size and depth constraints are always validated. Plugin-specific
             construction schemas in this document apply only when `enabled` is
             true or omitted (`POST` defaults `enabled` to true), matching admin
@@ -14529,6 +14535,7 @@ components:
                     plugin_name:
                       const: mesh_outbound_registry
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/MeshOutboundRegistryConfig"
@@ -14547,6 +14554,7 @@ components:
                     plugin_name:
                       const: cors
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/CorsConfig"
@@ -14625,6 +14633,7 @@ components:
                     plugin_name:
                       const: request_transformer
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/RequestTransformerConfig"
@@ -14634,6 +14643,7 @@ components:
                     plugin_name:
                       const: response_transformer
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/ResponseTransformerConfig"
@@ -14653,6 +14663,7 @@ components:
                     plugin_name:
                       const: graphql
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/GraphqlConfig"
@@ -14662,6 +14673,7 @@ components:
                     plugin_name:
                       const: grpc_method_router
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/GrpcMethodRouterConfig"
@@ -14671,6 +14683,7 @@ components:
                     plugin_name:
                       const: grpc_deadline
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/GrpcDeadlineConfig"
@@ -14728,6 +14741,7 @@ components:
                     plugin_name:
                       const: body_validator
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/BodyValidatorConfig"
@@ -14943,6 +14957,7 @@ components:
                     plugin_name:
                       const: a2a_gateway
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/A2aGatewayConfig"
@@ -15087,6 +15102,7 @@ components:
                     plugin_name:
                       const: api_chargeback
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/ApiChargebackConfig"
@@ -17802,6 +17818,8 @@ components:
             - first_slice_timeout
             - heartbeat_silence_timeout
             - policy_rejected
+            - admission_refused
+            - auth_rejected
           description: |
             How the last completed attempt ended. The first six are intentional
             LOCAL retirements and never rotate the endpoint or grow backoff; the
@@ -17819,7 +17837,11 @@ components:
             dark, which is what an HTTP/2 PING-ack failure against a blackholed
             transport produces. `heartbeat_silence_timeout` is the native
             `MeshSubscribe` APPLICATION-silence bound and is deliberately NOT
-            labelled as an HTTP/2 keepalive timeout.
+            labelled as an HTTP/2 keepalive timeout. `admission_refused`
+            (`RESOURCE_EXHAUSTED`) and `auth_rejected` (`UNAUTHENTICATED` or
+            `PERMISSION_DENIED`, a refused data-plane credential) are native
+            `MeshSubscribe` refusals the control plane answered, so they are not
+            transport failures.
         fallback_active:
           type: boolean
           description: |
@@ -33376,8 +33398,10 @@ components:
         A dot-notation body path usable as a `rename` source or destination.
         Array indices are rejected at plugin load time: rename over an array is
         ambiguous (move? swap? overwrite?) and `Vec::remove`'s leftward shift
-        would silently drop a trailing element. Use `remove` + `add` to relocate
-        an array element. An ESCAPED numeric segment (`counts\.0` — a literal
+        would silently drop a trailing element. Body rules cannot reorder an
+        array: `add` never inserts into an array (it skips an occupied index and
+        cannot append), so `remove` + `add` drops the removed element. Replace a
+        known array whole with `update` instead. An ESCAPED numeric segment (`counts\.0` — a literal
         key named `counts.0`) remains valid, so the exclusion applies only to an
         unescaped path whose dot-delimited segments contain a plain integer.
       anyOf:
