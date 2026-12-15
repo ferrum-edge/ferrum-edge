@@ -19,6 +19,7 @@ pub mod cp_server;
 pub mod cp_trust;
 pub mod cp_trust_health;
 pub mod dp_client;
+pub mod frontend_tls_retry;
 pub mod mesh_registry;
 pub mod mesh_server;
 pub mod mesh_slice_drift;

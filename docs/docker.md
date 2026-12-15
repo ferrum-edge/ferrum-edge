@@ -280,8 +280,10 @@ HEALTHCHECK CMD ["/app/ferrum-edge", "health", "--tls", "--tls-no-verify"]
 Ferrum Edge includes a comprehensive `docker-compose.yml` with multiple deployment configurations.
 Each configuration is a Compose profile (`sqlite`, `postgres`, `mongodb`, `cp-dp`), so a
 command starts only the services it names and needs only the variables its section exports.
-Every gateway service requires `FERRUM_ADMIN_JWT_SECRET` (at least 32 characters); Compose
-refuses to render the file without it. Profile-specific secrets (`POSTGRES_PASSWORD`,
+Every database-mode and control-plane service requires `FERRUM_ADMIN_JWT_SECRET` (at least
+32 characters); Compose refuses to render the file without it. The data-plane services
+deliberately do not receive it: a DP must never hold the CP's admin signing secret, and its
+read-only admin API generates a random key instead. Profile-specific secrets (`POSTGRES_PASSWORD`,
 `MONGO_PASSWORD`, `FERRUM_CP_DP_GRPC_JWT_SECRET`) are checked at startup by the service that
 uses them.
 
