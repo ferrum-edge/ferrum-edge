@@ -121,6 +121,7 @@ fn caps(
             h1: UNKNOWN,
             h2_tls,
             h3,
+            tcp_verdict_unconfirmed: false,
         },
         grpc_transport: GrpcTransportCapabilities {
             h2_tls,
@@ -955,4 +956,72 @@ fn plain_http_tcp_fallback_is_proven_only_by_a_supported_tcp_protocol() {
     plain.h1 = UNKNOWN;
     plain.h2_tls = SUPPORTED;
     assert!(plain.has_proven_tcp_fallback());
+}
+
+/// A TCP verdict carried forward over an HTTP/2 probe that got no answer from
+/// the target does not prove a TCP fallback: the TCP side may have stopped
+/// serving since it was last seen working.
+#[test]
+fn carried_forward_tcp_verdict_is_not_a_proven_tcp_fallback() {
+    let mut plain = PlainHttpCapabilities {
+        h2_tls: SUPPORTED,
+        h3: SUPPORTED,
+        ..PlainHttpCapabilities::default()
+    };
+    assert!(plain.has_proven_tcp_fallback());
+    plain.tcp_verdict_unconfirmed = true;
+    assert!(!plain.has_proven_tcp_fallback());
+    plain.h2_tls = UNSUPPORTED;
+    plain.h1 = SUPPORTED;
+    assert!(!plain.has_proven_tcp_fallback());
+    plain.tcp_verdict_unconfirmed = false;
+    assert!(plain.has_proven_tcp_fallback());
+}
+
+/// A target that served HTTP/2 once and whose latest HTTP/2 probe got no
+/// answer keeps native HTTP/3 after a request-path HTTP/3 failure: moving it
+/// to the TCP bridge would send every request to a TCP side that may no longer
+/// serve. The refused downgrade does not republish the record.
+#[test]
+fn request_path_h3_failure_keeps_a_target_with_an_unconfirmed_tcp_verdict_on_h3() {
+    let proxy = minimal_proxy();
+    let key = capability_key(&proxy);
+    let mut seed = caps(SUPPORTED, SUPPORTED, UNKNOWN);
+    seed.plain_http.tcp_verdict_unconfirmed = true;
+    let registry = registry_with(&key, seed);
+    let before = registry.get(&proxy, None).expect("seeded entry");
+
+    registry.mark_h3_unsupported(&proxy, None);
+
+    let after = registry.get(&proxy, None).expect("entry must exist");
+    assert_eq!(after.plain_http.h3, SUPPORTED);
+    assert_eq!(
+        after.plain_http.h2_tls, SUPPORTED,
+        "the carried verdict still steers dispatch; only the downgrade is refused"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(&before, &after),
+        "a refused downgrade must not republish the record"
+    );
+}
+
+/// Request-path ALPN evidence (a TLS handshake over TCP that selected
+/// HTTP/1.1) is current proof of the TCP side, so a later HTTP/3 failure
+/// downgrades again.
+#[test]
+fn request_path_alpn_evidence_confirms_the_tcp_verdict_again() {
+    let proxy = minimal_proxy();
+    let key = capability_key(&proxy);
+    let mut seed = caps(SUPPORTED, SUPPORTED, UNKNOWN);
+    seed.plain_http.tcp_verdict_unconfirmed = true;
+    let registry = registry_with(&key, seed);
+
+    assert!(registry.mark_h2_tls_unsupported(&proxy, None));
+    let confirmed = registry.get(&proxy, None).expect("entry must exist");
+    assert_eq!(confirmed.plain_http.h1, SUPPORTED);
+    assert!(!confirmed.plain_http.tcp_verdict_unconfirmed);
+
+    registry.mark_h3_unsupported(&proxy, None);
+    let after = registry.get(&proxy, None).expect("entry must exist");
+    assert_eq!(after.plain_http.h3, UNSUPPORTED);
 }
