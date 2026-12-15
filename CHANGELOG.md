@@ -26,6 +26,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gRPC-Web text decodes are charged to the gateway's memory budgets
+  (#7811).** The text-mode representation check that response body rules run
+  decoded the whole base64 body into a new buffer to answer yes or no; it now
+  decodes and parses the frames in fixed-size chunks with no body-sized
+  allocation. The request translation and the WAF's message inspection now
+  charge the decoded size to the request-decode budget (the WAF's response
+  inspection to the retained-response budget) before they allocate it. The
+  request translation no longer copies the decoded frames a second time when
+  it strips a trailer frame. When the budget cannot admit a decode, the
+  request translation, and the WAF under an enforcing body policy, answer
+  with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
+  a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode
