@@ -123,7 +123,7 @@ Each target represents a single backend server within an upstream.
 
 ### Weight
 
-The `weight` field controls how much traffic a target receives relative to others in weighted algorithms. In the example below, where the two targets are the whole eligible set on a stable `weighted_round_robin` schedule, the `weight: 5` target receives five of every six picks over the long run; short runs vary (see [Weighted Round Robin](#weighted-round-robin)). Ratios are not guaranteed in every mix: when the schedule's period would exceed 8192 entries it is apportioned, so very small weights beside very large ones can round to the same share. Among endpoint algorithms only `weighted_round_robin` uses weights. Locality distribution reads weights too, before the endpoint algorithm runs, and can leave out a target whose apportioned share rounds to zero, even with `round_robin`.
+The `weight` field controls how much traffic a target receives relative to others in weighted algorithms. In the example below, where the two targets are the whole eligible set on a stable `weighted_round_robin` schedule, the `weight: 5` target receives five of every six picks over the long run; short runs vary (see [Weighted Round Robin](#weighted-round-robin)). Ratios are not guaranteed in every mix: when the schedule's period would exceed 8192 entries it is apportioned, so very small weights beside very large ones can round to the same share. Among endpoint algorithms `weighted_round_robin` and `consistent_hashing` use weights (see [Consistent Hashing](#consistent-hashing) for how weights size the hash ring). Locality distribution reads weights too, before the endpoint algorithm runs, and can leave out a target whose apportioned share rounds to zero, even with `round_robin`.
 
 ```yaml
 targets:
@@ -364,7 +364,14 @@ In this setup, a gateway deployed in `us-east` will naturally route most traffic
 
 Routes requests to a target determined by a hash of a configurable key. The same key always maps to the same target, providing session affinity without server-side session state.
 
-Uses 150 virtual nodes per target on a hash ring for uniform distribution.
+Places weighted virtual nodes on a hash ring, so new keys are spread across targets in proportion to `weight`:
+
+- The lowest positive weight on the ring gets 150 virtual nodes, and every other target gets `round(150 × weight / lowest_weight)`. With weights 9 and 1 (or 90 and 10) the ring holds 1350 and 150 points, and about 90% / 10% of keys land on each. When every target has the same weight, each target gets 150 points, the same ring as earlier releases.
+- A target with `weight: 0` gets no ring points and receives no new keys while any positive-weight candidate for the pick is eligible. If every positive-weight candidate is unhealthy or excluded, keys spread over the remaining weight-0 candidates by the same hash. If every target on the ring has weight 0, all targets get equal shares, as with weighted round robin.
+- A ring is capped at 16,384 points, or 150 points per positive-weight target if that is larger. When the proportional size would exceed the cap (extreme ratios such as 65535:1), points are apportioned to the cap and every positive-weight target keeps at least one point, so such ratios are approximate.
+- Each target's points are fixed positions, so a weight change only adds or removes that target's own extra points: keys whose point survives keep their target. Changing the lowest weight rescales every other target's point count, which can move more keys than the change in shares alone.
+
+Subset rings and per-port rings are weighted over their own targets. A key's share is a statistical property of many keys: a small number of distinct clients (for example, a few client IPs with `hash_on: ip`) can land far from the configured ratio. Weight only steers keys that are not already pinned: a `cookie:<name>` session whose cookie names a target stays on it after that target's weight changes, including to `0` (see [Cookie-based (sticky sessions)](#cookie-based-sticky-sessions)).
 
 #### Hash Key Sources
 

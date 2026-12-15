@@ -4281,3 +4281,252 @@ fn min_health_percent_respects_healthy_locality_failover_priority_bitset_and_vec
         "passthrough lookup must refuse ejected primary on Vec path when port-only failoverPriority secondary is healthy"
     );
 }
+
+// ─── Weighted consistent hashing (issue #8058) ─────────────────────────────
+
+fn ch_target(host: &str, weight: u32) -> UpstreamTarget {
+    UpstreamTarget {
+        host: host.into(),
+        port: 8080,
+        service_port_policy_key: None,
+        weight,
+        tags: HashMap::new(),
+        locality: None,
+        path: None,
+    }
+}
+
+/// Distinct client-IP-shaped keys, like the `hash_on: ip` fallback a
+/// session-persistence route uses for a request without its cookie.
+fn ch_client_key(n: u32) -> String {
+    format!("10.{}.{}.{}", (n >> 16) & 255, (n >> 8) & 255, n & 255)
+}
+
+fn ch_counts(
+    lb: &LoadBalancer,
+    keys: u32,
+    health: Option<&HealthContext<'_>>,
+) -> HashMap<String, u32> {
+    let mut counts = HashMap::new();
+    for n in 0..keys {
+        let sel = lb
+            .select(&ch_client_key(n), health)
+            .expect("consistent hashing must select a target");
+        *counts.entry(sel.target.host.clone()).or_insert(0) += 1;
+    }
+    counts
+}
+
+fn ch_lb(targets: &[UpstreamTarget]) -> LoadBalancer {
+    LoadBalancer::new(
+        TEST_UPSTREAM,
+        LoadBalancerAlgorithm::ConsistentHashing,
+        targets,
+        None,
+    )
+}
+
+#[test]
+fn test_consistent_hash_splits_new_keys_by_weight_90_10() {
+    // A weighted Gateway API split with session persistence becomes a
+    // consistent-hash upstream. Before #8058 the ring ignored weights and a
+    // 90/10 split served about 50/50.
+    let lb = ch_lb(&[ch_target("stable", 90), ch_target("canary", 10)]);
+    let counts = ch_counts(&lb, 20_000, None);
+    let canary = f64::from(counts.get("canary").copied().unwrap_or(0)) / 20_000.0;
+    assert!(
+        (0.07..=0.13).contains(&canary),
+        "canary (weight 10 of 100) must receive about 10% of new keys, got {canary:.4} ({counts:?})"
+    );
+}
+
+#[test]
+fn test_consistent_hash_weights_need_not_divide_evenly() {
+    // Gateway API translation rescales backendRef weights to
+    // `weight * 65535 / max_weight`, so 90/10 arrives as 65535/7281. The ring
+    // anchors on the smallest weight, so this is the same 1350/150 ring.
+    let rescaled = ch_lb(&[ch_target("stable", 65_535), ch_target("canary", 7_281)]);
+    let reduced = ch_lb(&[ch_target("stable", 9), ch_target("canary", 1)]);
+    assert_eq!(rescaled.consistent_hash_ring_len(), 1_500);
+    assert_eq!(reduced.consistent_hash_ring_len(), 1_500);
+    for n in 0..5_000 {
+        let key = ch_client_key(n);
+        assert_eq!(
+            rescaled.select(&key, None).unwrap().target.host,
+            reduced.select(&key, None).unwrap().target.host,
+            "proportional weights must build the same ring"
+        );
+    }
+}
+
+#[test]
+fn test_consistent_hash_equal_weights_keep_150_points_per_target() {
+    // Equal weights of any value keep the historical 150-per-target ring, so
+    // upgrading does not remap keys on equal-weight upstreams.
+    let ones = ch_lb(&[ch_target("a", 1), ch_target("b", 1), ch_target("c", 1)]);
+    let sevens = ch_lb(&[ch_target("a", 7), ch_target("b", 7), ch_target("c", 7)]);
+    assert_eq!(ones.consistent_hash_ring_len(), 450);
+    assert_eq!(sevens.consistent_hash_ring_len(), 450);
+    for n in 0..5_000 {
+        let key = ch_client_key(n);
+        assert_eq!(
+            ones.select(&key, None).unwrap().target.host,
+            sevens.select(&key, None).unwrap().target.host
+        );
+    }
+}
+
+#[test]
+fn test_consistent_hash_zero_weight_gets_no_new_keys_while_positive_eligible() {
+    let targets = [ch_target("a", 1), ch_target("b", 1), ch_target("drain", 0)];
+    let lb = ch_lb(&targets);
+    assert_eq!(lb.consistent_hash_ring_len(), 300);
+    let counts = ch_counts(&lb, 5_000, None);
+    assert_eq!(
+        counts.get("drain").copied().unwrap_or(0),
+        0,
+        "a weight-0 target must not receive new keys: {counts:?}"
+    );
+
+    // When every positive-weight target is unhealthy, the weight-0 targets
+    // still serve, spread by the key's hash rather than all on one target.
+    let targets = [
+        ch_target("a", 1),
+        ch_target("b", 1),
+        ch_target("drain1", 0),
+        ch_target("drain2", 0),
+    ];
+    let lb = ch_lb(&targets);
+    let unhealthy = ActiveUnhealthyTargets::new();
+    unhealthy.insert(format!("{TEST_UPSTREAM}::a:8080"), 0);
+    unhealthy.insert(format!("{TEST_UPSTREAM}::b:8080"), 0);
+    let health = active_health_ctx(&unhealthy);
+    let counts = ch_counts(&lb, 2_000, Some(&health));
+    assert_eq!(counts.get("a"), None, "{counts:?}");
+    assert_eq!(counts.get("b"), None, "{counts:?}");
+    assert!(
+        counts.get("drain1").copied().unwrap_or(0) > 0
+            && counts.get("drain2").copied().unwrap_or(0) > 0,
+        "keys must spread over the remaining weight-0 targets: {counts:?}"
+    );
+    let key = ch_client_key(42);
+    assert_eq!(
+        lb.select(&key, Some(&health)).unwrap().target.host,
+        lb.select(&key, Some(&health)).unwrap().target.host,
+        "the weight-0 fallback stays sticky per key"
+    );
+}
+
+#[test]
+fn test_consistent_hash_all_zero_weights_use_equal_shares() {
+    let lb = ch_lb(&[ch_target("a", 0), ch_target("b", 0)]);
+    assert_eq!(lb.consistent_hash_ring_len(), 300);
+    let counts = ch_counts(&lb, 2_000, None);
+    assert!(
+        counts.get("a").copied().unwrap_or(0) > 0 && counts.get("b").copied().unwrap_or(0) > 0,
+        "an all-zero ring must still serve every target: {counts:?}"
+    );
+}
+
+#[test]
+fn test_consistent_hash_weight_shift_keeps_light_target_keys() {
+    // Shifting 90/10 to 80/20 only removes heavy-target ring points (the
+    // light target stays the 150-point anchor), so no key on the light
+    // target moves and only the share difference moves the other way.
+    let before = ch_lb(&[ch_target("stable", 90), ch_target("canary", 10)]);
+    let after = ch_lb(&[ch_target("stable", 80), ch_target("canary", 20)]);
+    let mut moved = 0u32;
+    for n in 0..20_000 {
+        let key = ch_client_key(n);
+        let old = before.select(&key, None).unwrap().target.host.clone();
+        let new = after.select(&key, None).unwrap().target.host.clone();
+        if old == "canary" {
+            assert_eq!(
+                new, "canary",
+                "a canary key must not move when its weight grows"
+            );
+        }
+        if old != new {
+            moved += 1;
+        }
+    }
+    let moved = f64::from(moved) / 20_000.0;
+    assert!(
+        moved < 0.2,
+        "a 10-point share shift must move roughly 10% of keys, got {moved:.4}"
+    );
+}
+
+#[test]
+fn test_consistent_hash_ring_size_is_capped_for_extreme_weights() {
+    // 65535:1 would be ~9.8M proportional points; the ring is capped at
+    // 16,384 (+ one floor point per positive target) and the light target
+    // keeps a point so it stays reachable.
+    let lb = ch_lb(&[ch_target("heavy", 65_535), ch_target("light", 1)]);
+    let len = lb.consistent_hash_ring_len();
+    assert!(
+        (16_000..=16_386).contains(&len),
+        "extreme weights must be apportioned to the ring cap, got {len}"
+    );
+    let unhealthy = ActiveUnhealthyTargets::new();
+    unhealthy.insert(format!("{TEST_UPSTREAM}::heavy:8080"), 0);
+    let health = active_health_ctx(&unhealthy);
+    assert_eq!(
+        lb.select("any-key", Some(&health)).unwrap().target.host,
+        "light"
+    );
+
+    // Many equal-weight targets are never shrunk below 150 points each.
+    let many: Vec<UpstreamTarget> = (0..200).map(|i| ch_target(&format!("h{i}"), 1)).collect();
+    assert_eq!(ch_lb(&many).consistent_hash_ring_len(), 30_000);
+}
+
+#[test]
+fn test_consistent_hash_subset_ring_is_weighted_within_subset() {
+    use ferrum_edge::config::types::{SubsetDefinition, SubsetTrafficPolicy};
+    let mut stable = ch_target("stable", 90);
+    stable.tags.insert("pool".into(), "web".into());
+    let mut canary = ch_target("canary", 10);
+    canary.tags.insert("pool".into(), "web".into());
+    let other = ch_target("other", 1);
+    let targets = [stable, canary, other];
+    let subsets = [SubsetDefinition {
+        name: "web".into(),
+        labels: HashMap::from([("pool".to_string(), "web".to_string())]),
+        traffic_policy: Some(SubsetTrafficPolicy {
+            load_balancer_algorithm: Some(LoadBalancerAlgorithm::ConsistentHashing),
+            hash_on: None,
+            tls: None,
+            connect_timeout_ms: None,
+            h2_upgrade_policy: None,
+            max_retries: None,
+            http1_max_pending_requests: None,
+            http_idle_timeout_ms: None,
+            http2_max_requests: None,
+            h2_max_concurrent_streams: None,
+            passive_health_check: None,
+        }),
+    }];
+    let lb = LoadBalancer::with_subsets(
+        TEST_UPSTREAM,
+        LoadBalancerAlgorithm::RoundRobin,
+        &targets,
+        None,
+        Some(&subsets),
+    );
+    let mut canary_hits = 0u32;
+    for n in 0..20_000 {
+        let sel = lb
+            .select_from_subset(&ch_client_key(n), "web", None)
+            .expect("subset selection");
+        assert_ne!(sel.target.host, "other");
+        if sel.target.host == "canary" {
+            canary_hits += 1;
+        }
+    }
+    let share = f64::from(canary_hits) / 20_000.0;
+    assert!(
+        (0.07..=0.13).contains(&share),
+        "subset ring must weight its own members, canary share {share:.4}"
+    );
+}

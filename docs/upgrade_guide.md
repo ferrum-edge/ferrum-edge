@@ -359,6 +359,40 @@ instance there), or move the download paths to a proxy that does not carry the b
 rules. Header-only
 `response_transformer` instances are not affected.
 
+### Consistent hashing honours target weights (#8058)
+
+**Behaviour change.** `consistent_hashing` now sizes each target's share of
+the hash ring by its `weight` (see
+[Consistent Hashing](load_balancing.md#consistent-hashing)). On 1.1.1 every
+target got 150 ring points whatever its weight, so new keys were spread about
+evenly.
+
+**Who is affected.** Upstreams (or subsets / port overrides) whose effective
+algorithm is `consistent_hashing` and whose targets do not all have the same
+weight. That includes Gateway API routes with `sessionPersistence` and a
+weighted `backendRefs` split, mesh upstreams with endpoint weights, and any
+target with `weight: 0`. Upstreams whose targets all share one weight build
+the same ring as 1.1.1 and see no change.
+
+**What changes on upgrade.**
+
+- New keys follow the configured weights: a 90/10 split now sends about 90% /
+  10% of new keys instead of about 50% / 50%.
+- Because the ring changes, some keys that hash (`hash_on: ip`,
+  `header:<name>`, or a `cookie:<name>` request without a valid session
+  token) map to a different target once, at the upgrade. Clients with a valid
+  sticky `cookie:<name>` session token stay on their bound target.
+- A `weight: 0` target receives no new keys while any positive-weight
+  candidate is eligible. It keeps existing cookie sessions, and it still
+  serves keys when every positive-weight candidate is unhealthy.
+- Very uneven weights (beyond about 100:1) are approximated because each ring
+  is capped at 16,384 points (or 150 per positive-weight target, if larger).
+
+**How to prepare.** If an application depends on IP- or header-hashed
+affinity for unequal-weight upstreams, expect one remap at the upgrade, or
+set equal weights before upgrading and shift them afterwards. To keep a
+target in rotation for new keys, give it a positive weight instead of `0`.
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database

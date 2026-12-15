@@ -33,6 +33,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **`consistent_hashing` now splits new keys by target weight (#8058).**
+  The hash ring gave every target 150 virtual nodes and never read `weight`,
+  so a weighted `consistent_hashing` upstream, including a weighted Gateway
+  API `backendRefs` split with `sessionPersistence`, spread new sessions
+  about evenly (a 90/10 canary split served about 50/50). The lowest
+  positive weight on a ring now gets 150 virtual nodes and every other target
+  `round(150 × weight / lowest_weight)`; a `weight: 0` target gets none and
+  receives no new keys while a positive-weight candidate is eligible; an
+  all-zero ring keeps equal shares. Rings are capped at 16,384 points (or 150
+  per positive-weight target, if larger), so extreme ratios are approximate.
+  Equal-weight rings are unchanged. Existing cookie sessions stay on their
+  bound target. See the upgrade guide: keys on unequal-weight upstreams remap
+  once on upgrade.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**

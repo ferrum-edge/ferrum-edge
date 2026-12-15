@@ -46,18 +46,136 @@ fn fx_hash_str(s: &str) -> u64 {
     hash
 }
 
-fn build_hash_ring_for_indices<I>(host_port_keys: &[String], indices: I) -> Vec<(u64, usize)>
+/// Virtual nodes the lowest positive-weight target on a consistent-hash ring
+/// receives (and every target receives when all weights on the ring are
+/// equal, which keeps equal-weight rings identical to the historical
+/// fixed-150 ring).
+const CONSISTENT_HASH_BASE_VNODES: u64 = 150;
+
+/// Ring-size budget for weighted consistent-hash rings, in virtual nodes
+/// (each entry is a 16-byte `(u64, usize)` pair, so 16,384 entries is 256 KiB).
+///
+/// The effective budget for one ring is
+/// `max(CONSISTENT_HASH_MAX_RING_VNODES, CONSISTENT_HASH_BASE_VNODES * positive_targets)`,
+/// so an equal-weight ring is never shrunk below the historical
+/// 150-per-target size. Only rings whose proportional size would exceed the
+/// budget (extreme weight ratios such as 65535:1) are scaled down.
+const CONSISTENT_HASH_MAX_RING_VNODES: u64 = 16_384;
+
+/// Number of virtual nodes each `(target_index, weight)` entry gets on a
+/// consistent-hash ring (issue #8058).
+///
+/// - Positive weights are proportional: the lowest positive weight `w_min`
+///   anchors [`CONSISTENT_HASH_BASE_VNODES`] and a target of weight `w` gets
+///   `round(150 * w / w_min)`. Equal weights therefore produce exactly 150
+///   each. Anchoring on the smallest weight (rather than the gcd) keeps a
+///   non-divisible split such as Gateway API's rescaled `65535:7281` at
+///   `1350:150` instead of exploding the ring.
+/// - Weight `0` gets no virtual nodes: the target receives no new keys while
+///   any positive-weight candidate is eligible. Cookie bindings that already
+///   name the target are resolved by the sticky binding index, not the ring.
+/// - All-zero weights (no positive entry) fall back to equal shares, the same
+///   way weighted round-robin treats an all-zero set, so the ring is never
+///   empty for a non-empty target set.
+/// - When the proportional total would exceed the ring budget, counts are
+///   apportioned as `max(1, w * budget / total_weight)`: every positive-weight
+///   target keeps at least one virtual node and extreme ratios are
+///   approximated rather than exact.
+///
+/// Virtual node `k` of a target is always the same ring point, so a change in
+/// a target's count only adds or removes its tail points; keys owned by points
+/// that survive do not move.
+fn consistent_hash_vnode_counts(weights: &[(usize, u32)]) -> Vec<(usize, u64)> {
+    let positive_count = weights.iter().filter(|(_, weight)| *weight > 0).count() as u64;
+    let Some(min_weight) = weights
+        .iter()
+        .filter(|(_, weight)| *weight > 0)
+        .map(|(_, weight)| u128::from(*weight))
+        .min()
+    else {
+        return weights
+            .iter()
+            .map(|&(idx, _)| (idx, CONSISTENT_HASH_BASE_VNODES))
+            .collect();
+    };
+    let base = u128::from(CONSISTENT_HASH_BASE_VNODES);
+    // round(base * w / min) without floating point; w <= u32::MAX so u128
+    // cannot overflow.
+    let proportional = |weight: u32| -> u128 {
+        let numerator = base * u128::from(weight) * 2 + min_weight;
+        numerator / (min_weight * 2)
+    };
+    let desired_total: u128 = weights
+        .iter()
+        .filter(|(_, weight)| *weight > 0)
+        .map(|&(_, weight)| proportional(weight))
+        .sum();
+    let budget = u128::from(
+        CONSISTENT_HASH_MAX_RING_VNODES
+            .max(CONSISTENT_HASH_BASE_VNODES.saturating_mul(positive_count)),
+    );
+    if desired_total <= budget {
+        return weights
+            .iter()
+            .map(|&(idx, weight)| {
+                let count = if weight == 0 {
+                    0
+                } else {
+                    proportional(weight) as u64
+                };
+                (idx, count)
+            })
+            .collect();
+    }
+    let total_weight: u128 = weights.iter().map(|&(_, weight)| u128::from(weight)).sum();
+    weights
+        .iter()
+        .map(|&(idx, weight)| {
+            let count = if weight == 0 {
+                0
+            } else {
+                // total_weight >= weight > 0, so the quotient is <= budget.
+                ((u128::from(weight) * budget) / total_weight).max(1) as u64
+            };
+            (idx, count)
+        })
+        .collect()
+}
+
+/// Build a weighted consistent-hash ring over `indices` (sorted ring point ->
+/// target index). Virtual node counts come from
+/// [`consistent_hash_vnode_counts`] over the weights of exactly these
+/// indices, so subset and per-port rings are weighted within their own
+/// target set. Built at config reload / balancer construction, never per
+/// request.
+fn build_hash_ring_for_indices<I>(
+    host_port_keys: &[String],
+    targets: &[UpstreamTarget],
+    indices: I,
+) -> Vec<(u64, usize)>
 where
     I: IntoIterator<Item = usize>,
 {
-    let mut hash_ring = Vec::new();
-    for idx in indices {
+    use std::fmt::Write as _;
+
+    let weighted: Vec<(usize, u32)> = indices
+        .into_iter()
+        .filter(|&idx| idx < host_port_keys.len())
+        .filter_map(|idx| targets.get(idx).map(|target| (idx, target.weight)))
+        .collect();
+    let counts = consistent_hash_vnode_counts(&weighted);
+    let total: u64 = counts.iter().map(|(_, count)| *count).sum();
+    let mut hash_ring = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
+    let mut vnode_key = String::new();
+    for (idx, count) in counts {
         let Some(key) = host_port_keys.get(idx) else {
             continue;
         };
-        // 150 virtual nodes per target for better distribution
-        for vnode in 0..150 {
-            let vnode_key = format!("{}:{}", key, vnode);
+        for vnode in 0..count {
+            // Same `"{host:port}:{vnode}"` point keys as the historical ring,
+            // so equal-weight rings keep their exact placement.
+            vnode_key.clear();
+            let _ = write!(vnode_key, "{key}:{vnode}");
             hash_ring.push((fx_hash_str(&vnode_key), idx));
         }
     }
@@ -3426,7 +3544,8 @@ pub struct LoadBalancer {
     /// Weighted round-robin lane state (smooth weighted round-robin).
     /// See [`WrrLaneState`] for the wait-free hot path and rebuild tradeoff.
     wrr_state: WrrLaneState,
-    /// Consistent hash ring (sorted hash values -> target index).
+    /// Consistent hash ring (sorted hash values -> target index). Virtual
+    /// nodes are weighted per [`consistent_hash_vnode_counts`].
     hash_ring: Vec<(u64, usize)>,
     /// Pre-parsed hash-on strategy for consistent hashing key resolution.
     pub hash_on_strategy: HashOnStrategy,
@@ -3686,7 +3805,7 @@ impl LoadBalancer {
         let hash_ring = if algorithm == LoadBalancerAlgorithm::ConsistentHashing
             || subset_uses_consistent_hashing
         {
-            build_hash_ring_for_indices(&host_port_keys, 0..targets.len())
+            build_hash_ring_for_indices(&host_port_keys, targets, 0..targets.len())
         } else {
             Vec::new()
         };
@@ -3793,7 +3912,7 @@ impl LoadBalancer {
             {
                 subset_hash_rings.insert(
                     subset_name.clone(),
-                    build_hash_ring_for_indices(&host_port_keys, indices.iter().copied()),
+                    build_hash_ring_for_indices(&host_port_keys, targets, indices.iter().copied()),
                 );
             }
         }
@@ -3819,7 +3938,11 @@ impl LoadBalancer {
                         None
                     };
                 let hash_ring = if effective_algorithm == LoadBalancerAlgorithm::ConsistentHashing {
-                    build_hash_ring_for_indices(&host_port_keys, target_indices.iter().copied())
+                    build_hash_ring_for_indices(
+                        &host_port_keys,
+                        targets,
+                        target_indices.iter().copied(),
+                    )
                 } else {
                     Vec::new()
                 };
@@ -3993,6 +4116,14 @@ impl LoadBalancer {
 
     /// The runtime-state slot this balancer holds for the `host:port` `key`,
     /// shared with a replacement balancer built over this one.
+    /// Number of points on the upstream-level consistent-hash ring (`0` when
+    /// the upstream does not use consistent hashing). Introspection for
+    /// tests and sizing checks; never called on the request path.
+    #[doc(hidden)]
+    pub fn consistent_hash_ring_len(&self) -> usize {
+        self.hash_ring.len()
+    }
+
     fn runtime_state_slot(&self, key: &str) -> Option<TargetStateSlot> {
         let &idx = self.target_index.get(key)?;
         Some(Arc::clone(&self.target_state[idx]))
@@ -8498,8 +8629,12 @@ impl LoadBalancer {
             }
         }
 
-        // Fallback: first healthy target
-        let target_idx = healthy.nth_set_bit(0);
+        // No eligible candidate owns a ring point. Weight-0 targets have no
+        // points (issue #8058), so this is reached when every positive-weight
+        // candidate is ineligible and only weight-0 ones remain: spread keys
+        // over them by the same hash (matching weighted round-robin's
+        // all-zero fallback) instead of sending every key to one target.
+        let target_idx = healthy.nth_set_bit(hash as usize);
         Some(Arc::clone(&self.targets[target_idx]))
     }
 
@@ -8670,7 +8805,10 @@ impl LoadBalancer {
             }
         }
 
-        Some(Arc::clone(candidates[0].1))
+        // Only weight-0 candidates (no ring points) remain; see the bitset
+        // variant above.
+        let slot = (hash % candidates.len() as u64) as usize;
+        Some(Arc::clone(candidates[slot].1))
     }
 }
 

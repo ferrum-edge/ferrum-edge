@@ -886,9 +886,10 @@ fn parse_gateway_api_duration_secs(
 /// binds a Pod rather than the Service VIP.
 ///
 /// A traffic split (several non-zero-weight backendRefs) is left as it is: the
-/// consistent-hash ring places a fixed number of virtual nodes per target and
-/// does not weight them, so expanding Services with different Pod counts would
-/// skew the split by Pod count. Zero-weight backendRefs never take part.
+/// consistent-hash ring weights each target (issue #8058), but expanding
+/// Services with different Pod counts would also need each backendRef's weight
+/// divided across its Pods, which translation does not do, so the split would
+/// skew by Pod count. Zero-weight backendRefs never take part.
 fn rule_requests_session_persistence(
     object: &K8sObject,
     rule: &Value,

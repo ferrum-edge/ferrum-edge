@@ -192,16 +192,18 @@ The load balancer maintains per-upstream state that varies by algorithm. This is
 | Round-robin | ~64 bytes | Single atomic counter |
 | Weighted round-robin | ~64 bytes per target | Atomic weight counters per target |
 | Least-connections / least-latency | ~56 bytes per target | One shared runtime-state slot per distinct `host:port`: active-connection count, latency EWMA, sample count (a 48-byte allocation plus an 8-byte pointer). Every algorithm keeps this slot, so it applies to all upstreams |
-| Consistent hashing | ~3.6 KB per target | 150 virtual nodes per target in the hash ring |
+| Consistent hashing | ~2.4 KB per target at equal weights; at most 256 KB per ring (or 2.4 KB per target if larger) | 150 virtual nodes for the lowest-weight target, proportionally more for heavier targets, capped at 16,384 per ring (16 bytes each) |
 | Random | ~0 bytes | Stateless |
 
 **Memory estimate for consistent hashing:**
 
 ```
-hash_ring_memory ≈ num_upstreams × targets_per_upstream × 150 × 24 bytes
+hash_ring_memory ≈ num_rings × ring_points × 16 bytes
+ring_points       = sum over targets of round(150 × weight / lowest_weight),
+                    capped at max(16384, 150 × positive_weight_targets)
 ```
 
-For 50 upstreams with 10 targets each using consistent hashing: ~1.8 MB. Negligible for most deployments.
+A ring is built for each consistent-hashing upstream, subset, and port override. For 50 upstreams with 10 equal-weight targets each: ~1.2 MB. Unequal weights raise the per-ring size up to the 256 KB cap (for example, a 99:1 split uses 15,000 points, ~240 KB), so 50 such upstreams use at most ~12.8 MB.
 
 All load balancer state is pre-computed at config load time — no per-request allocation. See [Load Balancing](load_balancing.md) for algorithm details.
 
