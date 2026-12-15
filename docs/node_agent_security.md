@@ -514,14 +514,14 @@ Notes:
   The chart provisions this automatically when `nodeAgent.security.readOnlyRootFilesystem`
   is true.
 - `allowPrivilegeEscalation: false` is safe because the agent never
-  exec's a setuid binary. When operators explicitly enable
-  `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` with an image that includes
-  `/bin/sh` and iptables tools (the published `:<tag>-ebpf-tools` variant, or
-  an equivalent), that fallback inherits the same uid/caps and does not need
-  to escalate. The Ambient topology has no iptables fallback at all: with the
-  per-pod registry configured, the node agent refuses to start on a node
-  without eBPF support even under `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`
-  (see [node_agent.md → Ambient UDP upgrade notes](node_agent.md#ambient-udp-upgrade-notes)).
+  exec's a setuid binary. The stale-rule removal of the deprecated
+  `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` (on an image that includes
+  `/bin/sh` and iptables tools: the published `:<tag>-ebpf-tools` variant, or
+  an equivalent) inherits the same uid/caps and does not need to escalate. No
+  topology has an iptables fallback: on a node without eBPF support the node
+  agent refuses to start even under `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`
+  (for the Ambient topology with the per-pod registry configured, see also
+  [node_agent.md → Ambient UDP upgrade notes](node_agent.md#ambient-udp-upgrade-notes)).
 - The AppArmor annotation
   (`container.apparmor.security.beta.kubernetes.io/<container>`) shown
   above is the **deprecated** form (deprecated since Kubernetes 1.30).
@@ -848,8 +848,8 @@ The node agent emits structured `tracing` events at `info!` / `warn!` /
 | `"Pod unenrolled from eBPF capture"` | Cleanup completed; counterpart to enrolled. |
 | `"Failed to attach cgroup program"` | BPF attach failure; `pod_uid`, `program`, `error`. |
 | `"SOCK_OPS program attached and event ringbuf pinned"` | Global SOCK_OPS attach completed at startup. |
-| `"Kernel does not support eBPF capture, falling back to iptables mode"` | Kernel probe failed (< 5.7 or missing cgroup v2 / bpffs); fallback ruleset will apply. |
-| `"iptables ... command failed"` / `"iptables command succeeded"` | Every iptables/ip6tables command run on the fallback path (debug level for success, error for failure). |
+| `"Kernel does not support eBPF capture and fallback_mode=fail"` / `"Kernel does not support eBPF capture; FERRUM_NODE_AGENT_FALLBACK_MODE=iptables no longer installs ..."` | Kernel probe failed (< 5.7 or missing cgroup v2 / bpffs); the agent refuses startup. With the deprecated `iptables` value it first removes stale Ferrum host capture rules (issue #7851). |
+| `"iptables ... command failed"` / `"iptables command succeeded"` | Every stale-rule removal command the deprecated `iptables` fallback runs (debug level for success, error for failure). |
 
 The `ferrum_node_agent_attach_errors_total` Prometheus counter exposes
 attach failures for alerting. Alert on a non-zero rate per node.
@@ -892,7 +892,7 @@ under the `system:serviceaccount:<ns>:ferrum-node-agent` identity.
 | ServiceAccount token theft | Use projected tokens with short `expirationSeconds`; rotate via kubelet | Operator |
 | Excessive RBAC | Chart's ClusterRole is `pods get/list/watch`; it adds read-only `nodes get/list/watch` only when `nodeAgent.ingressRedirectIfaces` enables the bounded topology cache, or `nodes get` alone for the Ambient UDP lifecycle without an explicit `FERRUM_K8S_NODE_UID` — verify on fork | Operator + Gateway |
 | Audit blind spots | `auditd` rules above; agent emits structured tracing events for every attach | Operator |
-| Iptables fallback running on a bad kernel | Default `FERRUM_NODE_AGENT_FALLBACK_MODE=fail`; set `iptables` only on an image that carries the fallback tools (the published `:<tag>-ebpf-tools` variant via `nodeAgent.image.tag`, or an equivalent). The chart's default node-agent image is the distroless `-ebpf` variant, which does not. Not available for the Ambient topology, where the node agent refuses fallback | Operator |
+| Iptables fallback running on a bad kernel | Both fallback values refuse startup in every topology, Ambient included; the deprecated `iptables` value only removes stale Ferrum host capture rules first (issue #7851), which needs an image that carries the iptables tools (the published `:<tag>-ebpf-tools` variant via `nodeAgent.image.tag`, or an equivalent). The chart's default node-agent image is the distroless `-ebpf` variant, which does not | Gateway |
 | AppArmor / SELinux misconfigured | Profile in this doc allows only the documented mounts and syscalls; load before enabling | Operator |
 | PSS misconfigured (restricted / baseline) | This doc explicitly states `privileged` is required; do not apply restricted/baseline to the namespace | Operator |
 | Pinned BPF maps left behind after crash | Cleanup path unpins on SIGTERM; stale pins are removed by `pin_map_at` on next start | Gateway |
