@@ -583,6 +583,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Releases already spooling at the mount root should keep that path or migrate
   while stopped, as documented in the chart README.
 
+- **Mesh: `meshConfig.outboundTrafficPolicy` in the root-namespace `istio`
+  ConfigMap is now enforced (#7808).** The ConfigMap parser read only
+  `extensionProviders` and `defaultProviders`, so a mesh-wide
+  `outboundTrafficPolicy: {mode: REGISTRY_ONLY}` was silently ignored and
+  captured egress to unregistered destinations was still forwarded. The mode
+  is now translated onto the mesh-wide policy and carried through the CP's
+  Kubernetes overlay merge; an unrepresentable block fails closed to
+  `REGISTRY_ONLY` with a warning. **Upgrade note:** while the `istio`
+  ConfigMap declares a mode, it overrides the control plane's native/file
+  mesh value and the data plane's `FERRUM_MESH_OUTBOUND_TRAFFIC_POLICY` (a
+  Sidecar's own `outboundTrafficPolicy` still wins). This works both ways:
+  clusters whose ConfigMap sets `REGISTRY_ONLY` start enforcing it, and a
+  ConfigMap that explicitly says `ALLOW_ANY` now lifts a stricter
+  `registry_only` set on the data plane or control plane, so captured egress
+  to unregistered destinations is forwarded again. A ConfigMap block Ferrum
+  cannot represent (for example one with an `egressProxy`, or an unknown key)
+  fails closed to `REGISTRY_ONLY`, which can start refusing egress after
+  upgrade; a warning is logged when that happens.
+
 - **`api_chargeback_sink` refuses an unusable `spool.dir` at admission
   (#7660).** A `spool.dir` that starts with a `.` component or contains any
   `..` component passed `validate` and the Admin API, then always aborted

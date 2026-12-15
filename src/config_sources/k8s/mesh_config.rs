@@ -6,9 +6,10 @@ use crate::config::yaml_alias_budget::admit_yaml_alias_expansion;
 use crate::modes::mesh::config::{
     MAX_MESH_EXT_AUTHZ_PROVIDERS, MESH_EXT_AUTHZ_DEFAULT_TIMEOUT_MS,
     MESH_EXT_AUTHZ_MAX_REQUEST_BODY_BYTES, MESH_EXT_AUTHZ_MAX_TIMEOUT_MS, MeshExtAuthzBodyCheck,
-    MeshExtAuthzHeader, MeshExtAuthzProvider, TracingProvider, sanitize_mesh_ext_authz_diagnostic,
-    validate_mesh_ext_authz_downstream_allow_header, validate_mesh_ext_authz_forwarded_header,
-    validate_mesh_ext_authz_mutable_header, validate_mesh_ext_authz_upstream_allow_header,
+    MeshExtAuthzHeader, MeshExtAuthzProvider, OutboundTrafficPolicy, TracingProvider,
+    sanitize_mesh_ext_authz_diagnostic, validate_mesh_ext_authz_downstream_allow_header,
+    validate_mesh_ext_authz_forwarded_header, validate_mesh_ext_authz_mutable_header,
+    validate_mesh_ext_authz_upstream_allow_header,
 };
 
 use super::{
@@ -98,6 +99,10 @@ impl MeshConfigProviderRegistry {
 #[derive(Debug, Clone, Default)]
 struct ParsedMeshConfig {
     registry: MeshConfigProviderRegistry,
+    /// `outboundTrafficPolicy.mode` (issue #7808). `None` when the ConfigMap
+    /// does not declare a mode, so another source's mesh-wide value (or the
+    /// data plane's `FERRUM_MESH_OUTBOUND_TRAFFIC_POLICY`) still applies.
+    outbound_traffic_policy: Option<OutboundTrafficPolicy>,
     warnings: Vec<String>,
 }
 
@@ -129,13 +134,20 @@ pub(crate) fn collect(
     if raw_mesh_config.trim().is_empty() {
         return Ok(());
     }
-    let parsed =
-        parse_mesh_config(raw_mesh_config).map_err(|message| invalid_resource(object, message))?;
+    let parsed = parse_mesh_config_with(
+        raw_mesh_config,
+        acc.options.mesh_config_outbound_policy_enabled,
+    )
+    .map_err(|message| invalid_resource(object, message))?;
     // Only the root-namespace `istio` ConfigMap reaches here and Kubernetes
     // names are unique, so this is the whole registry: take it as parsed
     // (bounds such as `MAX_MESH_EXT_AUTHZ_PROVIDERS` were enforced by the
     // parser) rather than merging into an always-empty default.
     acc.mesh_config_registry = parsed.registry;
+    // The mesh-wide outbound traffic policy is a mesh-global block: it lands
+    // on the translated `MeshConfig`, and the CP overlay merge lets it
+    // override the base layer's value while the ConfigMap declares it.
+    acc.mesh.outbound_traffic_policy = parsed.outbound_traffic_policy;
     acc.warnings.extend(parsed.warnings);
     Ok(())
 }
@@ -148,7 +160,19 @@ fn mesh_config_yaml(object: &K8sObject) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+#[cfg(test)]
 fn parse_mesh_config(raw: &str) -> Result<ParsedMeshConfig, String> {
+    parse_mesh_config_with(raw, true)
+}
+
+/// Parse `data.mesh`. `read_outbound_policy` is
+/// [`K8sTranslationOptions::mesh_config_outbound_policy_enabled`]: when the
+/// controller does not consume meshConfig, `outboundTrafficPolicy` is neither
+/// translated nor warned about (issue #7808).
+fn parse_mesh_config_with(
+    raw: &str,
+    read_outbound_policy: bool,
+) -> Result<ParsedMeshConfig, String> {
     // Bound alias expansion before serde_yaml materializes ConfigMap data.mesh.
     // A small Kubernetes API object can otherwise induce unbounded expansion.
     admit_yaml_alias_expansion(raw).map_err(|error| error.to_string())?;
@@ -157,7 +181,128 @@ fn parse_mesh_config(raw: &str) -> Result<ParsedMeshConfig, String> {
     let mut parsed = ParsedMeshConfig::default();
     collect_extension_providers(&value, &mut parsed)?;
     collect_default_providers(&value, &mut parsed)?;
+    if read_outbound_policy {
+        collect_outbound_traffic_policy(&value, &mut parsed);
+    }
     Ok(parsed)
+}
+
+/// The mesh-wide outbound traffic policy of a root `istio` ConfigMap whose
+/// translation was refused (issue #7808), so dropping the ConfigMap for an
+/// unrelated error cannot relax egress enforcement.
+///
+/// When `data.mesh` still decodes, the policy is read by the same rules as an
+/// accepted ConfigMap. When it does not decode but mentions
+/// `outboundTrafficPolicy`, the declared mode cannot be known, so the result
+/// fails closed to `REGISTRY_ONLY`. Otherwise there is no policy to keep.
+pub(crate) fn refused_outbound_traffic_policy(
+    object: &K8sObject,
+) -> (Option<OutboundTrafficPolicy>, Vec<String>) {
+    let Some(raw) = mesh_config_yaml(object) else {
+        return (None, Vec::new());
+    };
+    let decoded = admit_yaml_alias_expansion(raw)
+        .ok()
+        .and_then(|()| crate::util::deserialization::from_yaml_str::<Value>(raw).ok());
+    match decoded {
+        Some(value) => {
+            let mut parsed = ParsedMeshConfig::default();
+            collect_outbound_traffic_policy(&value, &mut parsed);
+            (parsed.outbound_traffic_policy, parsed.warnings)
+        }
+        None if raw.contains("outboundTrafficPolicy") => (
+            Some(OutboundTrafficPolicy::RegistryOnly),
+            vec![
+                "meshConfig.outboundTrafficPolicy could not be read from a ConfigMap that does \
+                 not decode; enforcing REGISTRY_ONLY (fail closed)"
+                    .to_string(),
+            ],
+        ),
+        None => (None, Vec::new()),
+    }
+}
+
+/// A top-level meshConfig field, following YAML merge keys (`<<`).
+///
+/// The YAML decoder keeps `<<` as a literal key instead of applying the
+/// merge, so a field supplied only through a merged mapping would otherwise
+/// be invisible (issue #7808). An explicit key wins over a merged one; within
+/// a merge sequence the first mapping that has the key wins, as YAML defines.
+/// Merge chains are followed to a small fixed depth.
+fn top_level_field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    fn lookup<'a>(value: &'a Value, key: &str, depth: usize) -> Option<&'a Value> {
+        if let Some(found) = value.get(key) {
+            return Some(found);
+        }
+        if depth == 0 {
+            return None;
+        }
+        match value.get("<<")? {
+            merged @ Value::Object(_) => lookup(merged, key, depth - 1),
+            Value::Array(items) => items.iter().find_map(|item| lookup(item, key, depth - 1)),
+            _ => None,
+        }
+    }
+    lookup(value, key, 4)
+}
+
+/// Read `meshConfig.outboundTrafficPolicy.mode` (issue #7808).
+///
+/// `ALLOW_ANY` and `REGISTRY_ONLY` translate exactly. An omitted block, or a
+/// present object whose `mode` is omitted or null, declares no mode and leaves
+/// the mesh-wide tier to other sources. Every other present shape fails closed
+/// to `REGISTRY_ONLY` with a warning, matching the Sidecar-scoped field: an
+/// unrecognized or non-string `mode`, a block that is not an object, a key
+/// other than `mode` / `egressProxy` (including a literal YAML merge key), and
+/// a non-null `egressProxy` (Ferrum cannot route unmatched egress through a
+/// named destination, so the registry gate stays on). The raw value is never
+/// echoed into the warning.
+fn collect_outbound_traffic_policy(value: &Value, parsed: &mut ParsedMeshConfig) {
+    let Some(raw) = top_level_field(value, "outboundTrafficPolicy") else {
+        return;
+    };
+    if raw.is_null() {
+        return;
+    }
+    let outcome: Result<Option<OutboundTrafficPolicy>, &'static str> = match raw.as_object() {
+        None => Err("is not an object"),
+        // Istio's OutboundTrafficPolicy has only `mode` and `egressProxy`. Any
+        // other key (a typo, or a YAML merge key `<<` that the decoder keeps
+        // as a literal key) could hide the intended mode.
+        Some(block)
+            if block
+                .keys()
+                .any(|key| key != "mode" && key != "egressProxy") =>
+        {
+            Err("has an unrecognized key")
+        }
+        Some(block)
+            if block
+                .get("egressProxy")
+                .is_some_and(|proxy| !proxy.is_null()) =>
+        {
+            Err("egressProxy is not supported")
+        }
+        Some(block) => match block.get("mode") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(mode)) if mode == "ALLOW_ANY" => {
+                Ok(Some(OutboundTrafficPolicy::AllowAny))
+            }
+            Some(Value::String(mode)) if mode == "REGISTRY_ONLY" => {
+                Ok(Some(OutboundTrafficPolicy::RegistryOnly))
+            }
+            Some(_) => Err("mode is not ALLOW_ANY or REGISTRY_ONLY"),
+        },
+    };
+    match outcome {
+        Ok(policy) => parsed.outbound_traffic_policy = policy,
+        Err(reason) => {
+            parsed.warnings.push(format!(
+                "meshConfig.outboundTrafficPolicy {reason}; enforcing REGISTRY_ONLY (fail closed)"
+            ));
+            parsed.outbound_traffic_policy = Some(OutboundTrafficPolicy::RegistryOnly);
+        }
+    }
 }
 
 fn collect_extension_providers(value: &Value, parsed: &mut ParsedMeshConfig) -> Result<(), String> {
