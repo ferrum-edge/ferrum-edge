@@ -1136,6 +1136,19 @@ impl GrpcWebPlugin {
 
         let is_text = is_grpc_web_text(ct);
 
+        // A trailer frame the backend wrote into its native message stream
+        // would be read by the client as the call's trailers, ahead of the
+        // governed frame appended below. Refuse the body; the owner treats
+        // this as a fail-closed construction failure.
+        if backend_body_carries_trailer_frame(body) {
+            crate::warn_sampled!(
+                plugin = "grpc_web",
+                instance = %self.instance_id_str,
+                "Refusing gRPC-Web translation: backend body carries a trailer frame"
+            );
+            return BoundedResponseBodyConstruction::Unchanged;
+        }
+
         // Build the gRPC-Web response:
         // 1. Keep existing data frames from the body
         // 2. Append a trailer frame with gRPC status metadata
@@ -2685,6 +2698,86 @@ pub(crate) fn encode_streaming_data(data: Bytes, text_mode: bool) -> Bytes {
     } else {
         data
     }
+}
+
+/// `grpc-message` of the terminal that replaces a translated response whose
+/// backend wrote a trailer frame into its message stream.
+pub(crate) const BACKEND_TRAILER_FRAME_REJECTED_MESSAGE: &str =
+    "backend response carried a trailer frame in the message stream";
+
+/// Follows gRPC length-prefixed frame boundaries across the native backend
+/// body of a TRANSLATED gRPC-Web response, the way a gRPC-Web client will parse
+/// the relayed bytes.
+///
+/// A gRPC-Web client stops at the first frame whose flag byte has the trailer
+/// bit (`0x80`) set and reads that frame as the call's trailers. Native gRPC
+/// never puts such a frame in the body (terminal metadata rides in HTTP
+/// trailers), so one found there was authored by the backend and would reach
+/// the client ahead of the gateway's own trailer frame — the frame
+/// `response_transformer`, WAF trailer rules, the forbidden-name filter and the
+/// trailer governor actually produced. The translators refuse it instead of
+/// relaying it.
+///
+/// Only the trailer bit is judged. Any other flag byte, a frame cut short by a
+/// chunk boundary, and a body that ends inside a frame keep their pre-existing
+/// handling: a client never reads those bytes as trailers.
+///
+/// Allocation-free and `Copy`; the payload of each frame is skipped in bulk.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct BackendFrameBoundaryTracker {
+    /// Header bytes of the current frame consumed so far; `0` means the next
+    /// byte starts a frame.
+    header_filled: u8,
+    /// Big-endian length assembled from header bytes 1..=4.
+    pending_len: u32,
+    /// Payload bytes the current frame still owes.
+    payload_remaining: u64,
+}
+
+impl BackendFrameBoundaryTracker {
+    /// Advance over `data`, the next contiguous bytes of the backend body.
+    ///
+    /// Returns the offset in `data` of the first byte of a frame whose flag
+    /// has the trailer bit set. Every byte before that offset belongs to frames
+    /// the client reads as messages. After a `Some`, the tracker is left at
+    /// that frame and the caller must stop relaying.
+    pub(crate) fn find_trailer_frame(&mut self, data: &[u8]) -> Option<usize> {
+        let mut index = 0;
+        while index < data.len() {
+            if self.payload_remaining > 0 {
+                let available = data.len() - index;
+                // `skip <= available`, so the narrowing cast is lossless.
+                let skip = self.payload_remaining.min(available as u64);
+                self.payload_remaining -= skip;
+                index += skip as usize;
+                continue;
+            }
+            let byte = data[index];
+            if self.header_filled == 0 {
+                if byte & GRPC_FRAME_TRAILER != 0 {
+                    return Some(index);
+                }
+                self.pending_len = 0;
+            } else {
+                self.pending_len = (self.pending_len << 8) | u32::from(byte);
+            }
+            self.header_filled += 1;
+            index += 1;
+            if usize::from(self.header_filled) == GRPC_FRAME_HEADER_BYTES {
+                self.payload_remaining = u64::from(self.pending_len);
+                self.header_filled = 0;
+            }
+        }
+        None
+    }
+}
+
+/// Whether a complete buffered native backend body contains a frame a gRPC-Web
+/// client would read as trailers. See [`BackendFrameBoundaryTracker`].
+pub(crate) fn backend_body_carries_trailer_frame(body: &[u8]) -> bool {
+    BackendFrameBoundaryTracker::default()
+        .find_trailer_frame(body)
+        .is_some()
 }
 
 /// Separate initial terminal metadata from the client-visible header map.
