@@ -505,14 +505,26 @@ pub fn load_admin_https_tls_fail_closed(
         env_config.admin_tls_key_path.as_ref(),
     ) {
         (None, None) => {
-            if env_config.admin_https_explicitly_requested() {
+            if !env_config.admin_https_explicitly_requested() {
+                return Ok(None);
+            }
+            if env_config.admin_https_port_configured {
                 return Err(anyhow::anyhow!(
                     "{error_label}: FERRUM_ADMIN_HTTPS_PORT is explicitly configured but \
                      FERRUM_ADMIN_TLS_CERT_PATH and FERRUM_ADMIN_TLS_KEY_PATH are missing — \
                      set both TLS paths or set FERRUM_ADMIN_HTTPS_PORT=0"
                 ));
             }
-            Ok(None)
+            // The port was inherited; another admin TLS setting requested
+            // HTTPS. Name that setting (never its value) rather than blaming a
+            // port the operator never set (#7784).
+            let signals = env_config.admin_https_request_signals().join(", ");
+            Err(anyhow::anyhow!(
+                "{error_label}: {signals} requests admin HTTPS (FERRUM_ADMIN_HTTPS_PORT is not \
+                 set, so its default applies) but FERRUM_ADMIN_TLS_CERT_PATH and \
+                 FERRUM_ADMIN_TLS_KEY_PATH are missing — set both TLS paths, remove {signals} if \
+                 admin HTTPS is not wanted, or set FERRUM_ADMIN_HTTPS_PORT=0"
+            ))
         }
         (Some(_), None) => Err(anyhow::anyhow!(
             "{error_label}: FERRUM_ADMIN_TLS_CERT_PATH is set but FERRUM_ADMIN_TLS_KEY_PATH is \

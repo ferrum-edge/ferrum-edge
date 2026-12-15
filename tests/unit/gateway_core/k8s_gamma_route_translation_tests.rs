@@ -668,6 +668,15 @@ fn producer_route_backend_in_another_namespace_needs_a_reference_grant() {
         "False",
         "RefNotPermitted",
     );
+    // The message names the backendRef and the missing grant (issue #7806).
+    let message = condition(mesh_parent(&parents), "ResolvedRefs")["message"]
+        .as_str()
+        .expect("ResolvedRefs message")
+        .to_string();
+    assert!(
+        message.contains("\"clients\"/\"proxy\"") && message.contains("no ReferenceGrant"),
+        "{message}"
+    );
 
     objects.push(object(
         "ReferenceGrant",
@@ -1866,4 +1875,42 @@ fn deleting_the_route_withdraws_the_mesh_route() {
             .all(|upstream| !upstream.id.starts_with("istio-vs-upstream-gamma_"))
     );
     assert!(withdrawn.gamma_route_parents.is_empty());
+}
+
+/// A consumer route refused for an unsupported filter still judges its
+/// backendRefs under the consumer grant policy: a cross-namespace backendRef
+/// needs no ReferenceGrant, so it is not reported as `RefNotPermitted`
+/// (issue #7806).
+#[test]
+fn refused_consumer_route_judges_backend_refs_without_a_grant() {
+    let route = http_route(
+        "clients",
+        "reviews-consumer-mirrored",
+        json!({
+            "parentRefs": [{"group": "", "kind": "Service", "name": "reviews", "namespace": "default"}],
+            "rules": [{
+                "filters": [{
+                    "type": "RequestMirror",
+                    "requestMirror": {"backendRef": {"name": "ratings", "namespace": "default", "port": 8080}}
+                }],
+                "backendRefs": [{"name": "reviews", "namespace": "default", "port": 8080}]
+            }]
+        }),
+    );
+    let mut objects = base_services();
+    objects.push(route);
+    let parents = route_parents_status(&objects, "HTTPRoute", "reviews-consumer-mirrored");
+    let parent = mesh_parent(&parents);
+    assert_eq!(condition(parent, "Accepted")["status"], json!("False"));
+    assert_condition(parent, "ResolvedRefs", "True", "ResolvedRefs");
+    assert_condition(parent, "Programmed", "False", "TranslationFailed");
+    for condition_type in ["Accepted", "ResolvedRefs", "Programmed"] {
+        let message = condition(parent, condition_type)["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            !message.contains("ReferenceGrant"),
+            "{condition_type}: a consumer route needs no grant: {message}"
+        );
+    }
 }
