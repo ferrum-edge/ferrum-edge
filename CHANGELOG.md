@@ -26,6 +26,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gRPC-Web text decodes are charged to the gateway's memory budgets
+  (#7811).** The text-mode representation check that response body rules run
+  decoded the whole base64 body into a new buffer to answer yes or no; it now
+  decodes and parses the frames in fixed-size chunks with no body-sized
+  allocation. The request translation and the WAF's message inspection now
+  charge the decoded size to the request-decode budget (the WAF's response
+  inspection to the retained-response budget) before they allocate it. The
+  request translation no longer copies the decoded frames a second time when
+  it strips a trailer frame. When the budget cannot admit a decode, the
+  request translation, and the WAF under an enforcing body policy, answer
+  with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
+  a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode
@@ -45,6 +57,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The comments and docs now describe how hostnames are screened: federation
   polls apply the backend egress policy to resolved addresses; the
   remote-discovery dial does not.
+- **A request-path HTTP/3 failure no longer moves a target onto a TCP path
+  that has stopped answering.** The capability refresh carries a target's
+  HTTP/2-over-TLS verdict forward when the HTTP/2 probe gets no answer, and
+  that carried verdict used to count as a proven TCP fallback. A target that
+  had served HTTP/2 earlier and later served only HTTP/3 could then be moved
+  onto the TCP bridge by one HTTP/3 stream or protocol error, and every
+  request to it failed until the next refresh. A carried verdict is now
+  marked `tcp_verdict_unconfirmed` and no longer authorizes that downgrade;
+  an HTTP/2 probe that gets an answer, or request-path ALPN evidence, clears
+  the mark. Dual-stack targets whose TCP side answers still move to TCP as
+  before.
+- **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
+
 - **The AI body policies share one check for JSON sent without a JSON
   `Content-Type`.** `ai_prompt_shield`, `ai_request_guard`,
   `ai_semantic_firewall` and the MCP `tools/call` recognizer used by
@@ -63,7 +88,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`compressed_grpc_message` otherwise) and evaluates each message like a JSON
   request, and genuine protobuf frames under `application/grpc` /
   `application/grpc+proto` pass untouched. See the upgrade guide.
-- **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**
   `docs/mesh.md` described a pre-first-slice admin surface (`/mesh/config-drift`
