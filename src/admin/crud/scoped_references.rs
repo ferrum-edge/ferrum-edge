@@ -8,6 +8,11 @@
 //!   inline PEM, `system://`, or a `k8s://` Secret in the addressed namespace.
 //! - A field registered as [`ScopedReferenceClass::GatewayOnly`] admits no
 //!   newly introduced value at all.
+//! - A field registered as [`ScopedReferenceClass::NamespacedKeyPrefix`] (a
+//!   key prefix in a store shared across namespaces, such as Redis) admits
+//!   only the addressed namespace or a value that starts with
+//!   `<addressed namespace>:`, the shape of the
+//!   namespace-isolated default prefix.
 //! - A key of a registered open map (a config object forwarded verbatim to a
 //!   native library) is admitted only when it is on that map's reviewed
 //!   tenant-safe list.
@@ -37,6 +42,16 @@ pub(crate) enum ScopedReferenceClass {
     /// A gateway filesystem path (read or written), or a native library
     /// setting. Never introduced by a namespace-bounded operator.
     GatewayOnly,
+    /// A key prefix in a store the gateway shares across namespaces (a
+    /// `redis_key_prefix`). Every built-in default is
+    /// `<namespace>:<plugin>...`, which keeps tenants on one shared Redis
+    /// apart; an explicit prefix replaces it verbatim. A namespace-bounded
+    /// operator may only introduce the namespace itself or one that starts with
+    /// `<addressed namespace>:`, so it can share a key space among its own
+    /// policies but never reach another namespace's counters, caches or
+    /// replay records. Namespace names cannot contain `:`, so the delimiter
+    /// keeps `tenant:` from matching `tenant-b:`.
+    NamespacedKeyPrefix,
 }
 
 /// One registered field. `path` is dot-separated config keys; `name[]` walks
@@ -77,6 +92,37 @@ const fn gateway_only(path: &'static str) -> ScopedField {
         path,
         class: ScopedReferenceClass::GatewayOnly,
     }
+}
+
+const fn namespaced_key_prefix(path: &'static str) -> ScopedField {
+    ScopedField {
+        path,
+        class: ScopedReferenceClass::NamespacedKeyPrefix,
+    }
+}
+
+/// The shared-Redis key prefix field of a plugin whose only registered field
+/// it is.
+const REDIS_KEY_PREFIX_FIELDS: &[ScopedField] = &[namespaced_key_prefix("redis_key_prefix")];
+
+/// Registry entry for a plugin whose only registered field is its
+/// `redis_key_prefix`.
+const fn redis_key_prefix_only(plugin: &'static str) -> PluginScopedFields {
+    PluginScopedFields {
+        plugin,
+        fields: REDIS_KEY_PREFIX_FIELDS,
+        open_maps: &[],
+    }
+}
+
+/// Whether `value` stays inside `namespace`'s share of a cross-namespace key
+/// space: it is the namespace itself or starts with `<namespace>:`, like every
+/// default prefix. Namespace names cannot contain `:`, so no other namespace's
+/// prefix can match.
+pub(crate) fn key_prefix_is_namespaced(value: &str, namespace: &str) -> bool {
+    value
+        .strip_prefix(namespace)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
 }
 
 /// librdkafka producer properties reviewed as tuning-only.
@@ -177,7 +223,10 @@ pub(crate) const PLUGIN_SCOPED_FIELDS: &[PluginScopedFields] = &[
     // which a namespace-bounded operator may not reach (issue #7277).
     PluginScopedFields {
         plugin: "jwks_auth",
-        fields: &[tls("providers[].jwks_source", MaterialKind::Jwks)],
+        fields: &[
+            tls("providers[].jwks_source", MaterialKind::Jwks),
+            namespaced_key_prefix("redis_key_prefix"),
+        ],
         open_maps: &[],
     },
     PluginScopedFields {
@@ -199,6 +248,7 @@ pub(crate) const PLUGIN_SCOPED_FIELDS: &[PluginScopedFields] = &[
         fields: &[
             tls("x509_signature.trusted_certs[]", MaterialKind::Cert),
             tls("saml.trusted_signing_certs[]", MaterialKind::Cert),
+            namespaced_key_prefix("redis_key_prefix"),
         ],
         open_maps: &[],
     },
@@ -246,6 +296,17 @@ pub(crate) const PLUGIN_SCOPED_FIELDS: &[PluginScopedFields] = &[
         fields: &[gateway_only("db_path")],
         open_maps: &[],
     },
+    // Redis-backed limiters, caches, dedup and replay stores: the explicit
+    // prefix replaces the namespace-isolated default verbatim.
+    redis_key_prefix_only("ai_rate_limiter"),
+    redis_key_prefix_only("ai_semantic_cache"),
+    redis_key_prefix_only("graphql"),
+    redis_key_prefix_only("grpc_method_router"),
+    redis_key_prefix_only("hmac_auth"),
+    redis_key_prefix_only("rate_limiting"),
+    redis_key_prefix_only("request_deduplication"),
+    redis_key_prefix_only("udp_rate_limiting"),
+    redis_key_prefix_only("ws_rate_limiting"),
 ];
 
 /// Built-in plugin fields whose names look path-, key- or provider-shaped but
@@ -263,12 +324,10 @@ pub(crate) const REVIEWED_NON_MATERIAL_FIELDS: &[(&str, &str)] = &[
     ("ai_federation", "providers[].aws_secret_access_key"),
     ("ai_federation", "fail_on_no_matching_provider"),
     ("ai_rate_limiter", "provider"),
-    ("ai_rate_limiter", "redis_key_prefix"),
     ("ai_semantic_cache", "include_model_in_key"),
     ("ai_semantic_cache", "include_params_in_key"),
     ("ai_semantic_cache", "semantic_embedding_provider"),
     ("ai_semantic_cache", "semantic_embedding_api_key"),
-    ("ai_semantic_cache", "redis_key_prefix"),
     ("ai_semantic_cache", "redis_integrity_key"),
     ("ai_semantic_firewall", "provider"),
     // Environment references are limited to `FERRUM_PLUGIN_SECRET_*`.
@@ -282,11 +341,7 @@ pub(crate) const REVIEWED_NON_MATERIAL_FIELDS: &[(&str, &str)] = &[
     ("ai_token_metrics", "provider"),
     ("ai_transcript_audit", "capture.mcp_endpoint_path"),
     ("ai_transcript_audit", "privacy.path_mode"),
-    ("graphql", "redis_key_prefix"),
-    ("grpc_method_router", "redis_key_prefix"),
-    ("hmac_auth", "redis_key_prefix"),
     ("jwks_auth", "providers"),
-    ("jwks_auth", "redis_key_prefix"),
     ("kafka_logging", "key_field"),
     ("key_auth", "key_location"),
     ("load_testing", "key"),
@@ -355,8 +410,6 @@ pub(crate) const REVIEWED_NON_MATERIAL_FIELDS: &[(&str, &str)] = &[
     // Environment references are limited to `FERRUM_PLUGIN_SECRET_*`.
     ("proxy_alerts", "channels.*.routing_key_env"),
     ("rate_limiting", "mcp_tool_calls.endpoint_path"),
-    ("rate_limiting", "redis_key_prefix"),
-    ("request_deduplication", "redis_key_prefix"),
     ("request_mirror", "mirror_path"),
     ("request_termination", "trigger.path_prefix"),
     ("request_transformer", "rules[].key"),
@@ -368,16 +421,13 @@ pub(crate) const REVIEWED_NON_MATERIAL_FIELDS: &[(&str, &str)] = &[
     ("serverless_function", "aws_access_key_id"),
     ("serverless_function", "aws_secret_access_key"),
     ("serverless_function", "azure_function_key"),
-    ("soap_ws_security", "redis_key_prefix"),
     ("tcp_connection_throttle", "max_connections_per_key"),
-    ("udp_rate_limiting", "redis_key_prefix"),
     ("waf", "rule_overrides.*.conditions.paths"),
     ("waf", "custom_rules[].target.path"),
     ("waf", "custom_rules[].conditions.paths"),
     ("waf", "global_exemptions.paths"),
     ("workload_metrics", "tracing_providers"),
     ("workload_metrics", "tracing_provider"),
-    ("ws_rate_limiting", "redis_key_prefix"),
 ];
 
 /// The registry entry for `plugin`, when it has registered fields.
