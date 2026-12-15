@@ -464,6 +464,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [ServiceWaypoint bindings without a class](docs/upgrade_guide.md#servicewaypoint-bindings-without-a-class-refuse-enforcing-gatewayclass-policies)
   for how to find and fix affected waypoints before upgrading.
 
+- **Mesh: a Sidecar `ingress[]` listener now accepts mesh callers that name
+  the Service port (#7813).** `ingress[].port.number` is the workload
+  (container) port, as in Istio, and a plaintext caller reaching the pod
+  through the Service arrives with that port as its original destination. A
+  peer sidecar dials the pod directly and names the Service port in `Host`, so
+  with Service `80 -> 8080` and `port.number: 8080` every mesh caller sending
+  `Host: svc:80` got a 502. The listener now also accepts, as its authority
+  port, a local Service port whose `targetPort` resolves to it.
+
 - **`openapi_validator` reports an unmatched request once (#7655).** In
   `log_only` with `fail_on_unknown_operation`, a request matching no operation
   was logged on the request side and then again on the response side, which
