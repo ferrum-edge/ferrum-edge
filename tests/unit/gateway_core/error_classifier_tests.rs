@@ -599,6 +599,7 @@ fn test_boxed_hbone_dns_lookup_is_pre_wire_dns_error() {
     let err: Box<dyn std::error::Error + Send + Sync> = Box::new(HbonePoolError::DnsLookup {
         host: "svc-b.ferrum.svc.cluster.local".to_string(),
         message: "no addresses".to_string(),
+        egress_policy_denied: false,
     });
     let class = classify_boxed_setup_error(err.as_ref());
     assert_eq!(class, ErrorClass::DnsLookupError);

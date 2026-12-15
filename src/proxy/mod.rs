@@ -20851,10 +20851,9 @@ pub(crate) fn websocket_backend_dial_refusal(
         if let Some(ip) = literal_ip
             && let Some(reason) = env_config.backend_allow_ips.deny_reason(&ip)
         {
-            return Some(
-                format!("backend egress policy denied literal-IP WebSocket backend {ip}: {reason}")
-                    .into(),
-            );
+            return Some(Box::new(crate::dns::EgressPolicyDenied::new(format!(
+                "backend egress policy denied literal-IP WebSocket backend {ip}: {reason}"
+            ))));
         }
     }
 
@@ -20990,7 +20989,14 @@ pub(crate) async fn connect_websocket_backend(
             )
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                format!("WebSocket backend resolution failed for {dial_host}: {e}").into()
+                let message = format!("WebSocket backend resolution failed for {dial_host}: {e}");
+                // An egress-policy denial stays typed so it classifies as
+                // `DispatchPolicyRejected` (issue #7811).
+                if crate::dns::is_egress_policy_denial(&e) {
+                    Box::new(crate::dns::EgressPolicyDenied::new(message))
+                } else {
+                    message.into()
+                }
             })?;
         crate::dns::connect_candidates(&candidates, dial_port, connect_timeout, |addr| {
             let request = ws_request.clone();
@@ -45272,10 +45278,10 @@ async fn handle_proxy_request_inner(
                 // previously here let post-wire errors bypass
                 // `retry_on_methods`.
                 let is_connection_error = match &grpc_result {
-                    // A gateway-side egress denial (DnsResolution kind whose message
-                    // carries "egress policy") dialed no backend → not connect-class.
-                    Err(GrpcProxyError::BackendUnavailable { kind, message, .. }) => {
-                        kind.is_connect_class() && !message.contains("egress policy")
+                    // A gateway-side egress denial (DnsResolution kind with the typed
+                    // egress marker) dialed no backend → not connect-class.
+                    Err(e @ GrpcProxyError::BackendUnavailable { kind, .. }) => {
+                        kind.is_connect_class() && !retry::grpc_error_is_egress_policy_denial(e)
                     }
                     Err(GrpcProxyError::BackendTimeout {
                         kind: grpc_proxy::GrpcTimeoutKind::Connect,
@@ -45888,11 +45894,11 @@ async fn handle_proxy_request_inner(
                     let grpc_final_probe_slot = cb_probe.take_slot();
                     let connection_error = matches!(
                         e,
-                        GrpcProxyError::BackendUnavailable { kind, message, .. }
-                        // A gateway-side egress denial (DnsResolution kind whose
-                        // message carries "egress policy") dialed no backend, so it
-                        // is NOT a connect-class failure even though the kind is.
-                        if kind.is_connect_class() && !message.contains("egress policy")
+                        GrpcProxyError::BackendUnavailable { kind, .. }
+                        // A gateway-side egress denial (DnsResolution kind with the
+                        // typed egress marker) dialed no backend, so it is NOT a
+                        // connect-class failure even though the kind is.
+                        if kind.is_connect_class() && !retry::grpc_error_is_egress_policy_denial(e)
                     ) || matches!(
                         e,
                         GrpcProxyError::BackendTimeout {
@@ -47836,11 +47842,11 @@ async fn handle_proxy_request_inner(
                 );
                 let grpc_backend_connection_error = matches!(
                     &e,
-                    GrpcProxyError::BackendUnavailable { kind, message, .. }
-                        // A gateway-side egress denial (DnsResolution kind whose
-                        // message carries "egress policy") dialed no backend, so it
-                        // is NOT a connect-class failure even though the kind is.
-                        if kind.is_connect_class() && !message.contains("egress policy")
+                    GrpcProxyError::BackendUnavailable { kind, .. }
+                        // A gateway-side egress denial (DnsResolution kind with the
+                        // typed egress marker) dialed no backend, so it is NOT a
+                        // connect-class failure even though the kind is.
+                        if kind.is_connect_class() && !retry::grpc_error_is_egress_policy_denial(&e)
                 ) || matches!(
                     &e,
                     GrpcProxyError::BackendTimeout {
@@ -72246,12 +72252,14 @@ fn classify_h3_pool_error(
     e: &crate::http3::client::H3PoolError,
 ) -> (&'static str, retry::ErrorClass) {
     // A DnsCacheResolver egress-policy denial (hostname resolving/rebinding to a
-    // blocked IP) surfaces in the pool error message as "...denied by backend
-    // egress policy...". Classify it as the non-retryable, health-neutral
+    // blocked IP) carries the typed `dns::EgressPolicyDenied` marker in the pool
+    // error's chain. Classify it as the non-retryable, health-neutral
     // DispatchPolicyRejected — the dispatch sites pair this with a
     // `request_on_wire`-based `is_conn_error` override so it is neither retried
-    // nor charged to backend health (no backend was dialed).
-    if format!("{e:?}").contains("egress policy") {
+    // nor charged to backend health (no backend was dialed). The marker is a
+    // type: the error's text can carry a backend's QUIC CONNECTION_CLOSE reason
+    // and must not be able to claim this class (issue #7811).
+    if crate::dns::error_chain_is_egress_policy_denial(e.as_ref()) {
         let class = retry::ErrorClass::DispatchPolicyRejected;
         return (retry::error_class_log_kind(class), class);
     }

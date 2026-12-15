@@ -477,7 +477,16 @@ pub enum HbonePoolError {
     #[error("gateway SVID bundle has no leaf certificate")]
     NoLeafCert,
     #[error("DNS resolution failed for {host}: {message}")]
-    DnsLookup { host: String, message: String },
+    DnsLookup {
+        host: String,
+        message: String,
+        /// The shared DNS cache refused the address under the backend egress
+        /// policy (`dns::EgressPolicyDenied`). Carried as a flag rather than a
+        /// `source` so this error's own `error_class()` stays `DnsLookupError`;
+        /// the native-gRPC mesh mapping reads it to keep that path's
+        /// `DispatchPolicyRejected` class without matching `message` (#7811).
+        egress_policy_denied: bool,
+    },
     #[error("connect timeout after {timeout_ms}ms to {addr}")]
     ConnectTimeout { addr: String, timeout_ms: u64 },
     #[error("TCP connect failed to {addr}: {source}")]
@@ -751,9 +760,14 @@ impl HbonePoolError {
         match self {
             Self::NoSvid => Self::NoSvid,
             Self::NoLeafCert => Self::NoLeafCert,
-            Self::DnsLookup { host, message } => Self::DnsLookup {
+            Self::DnsLookup {
+                host,
+                message,
+                egress_policy_denied,
+            } => Self::DnsLookup {
                 host: host.clone(),
                 message: message.clone(),
+                egress_policy_denied: *egress_policy_denied,
             },
             Self::ConnectTimeout { addr, timeout_ms } => Self::ConnectTimeout {
                 addr: addr.clone(),
@@ -3068,6 +3082,7 @@ pub(crate) async fn dial_h2_connect_sender(
         .map_err(|e| HbonePoolError::DnsLookup {
             host: target_host.to_string(),
             message: e.to_string(),
+            egress_policy_denied: crate::dns::is_egress_policy_denial(&e),
         })?;
     let effective_connect_timeout_ms = connect_timeout_override
         .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
@@ -6194,6 +6209,7 @@ mod tests {
         let dns_failure = HbonePoolError::DnsLookup {
             host: "orders.default.svc.cluster.local".to_string(),
             message: "temporary resolver failure".to_string(),
+            egress_policy_denied: false,
         };
         assert!(
             !dns_failure.is_capability_failure(),

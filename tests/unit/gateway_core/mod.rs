@@ -71,6 +71,7 @@ mod early_route_upload_tests;
 mod early_upload_deadline_tests;
 mod ebpf_kernel_probe_bpffs_tests;
 mod ebpf_sock_ops_srtt_source_tests;
+mod egress_denial_classification_tests;
 mod error_classifier_tests;
 mod error_response_headers_tests;
 mod exclusive_proxy_bind_tests;

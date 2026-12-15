@@ -105,12 +105,14 @@ pub fn classify_http3_error(err: &(dyn std::error::Error + 'static)) -> crate::r
     }
 
     // A DnsCacheResolver egress-policy denial (a hostname that resolves — or
-    // rebinds — to a blocked IP) surfaces here as a resolve error carrying
-    // "...denied by backend egress policy...". Classify it as the non-retryable,
+    // rebinds — to a blocked IP) surfaces here as a resolve error carrying the
+    // typed `dns::EgressPolicyDenied` marker. Classify it as the non-retryable,
     // backend-health-neutral DispatchPolicyRejected before the typed/DNS walk
     // below maps it to DnsLookupError (which would be retried and charged to
-    // backend health even though no backend was dialed).
-    if format!("{err:?}").contains("egress policy") {
+    // backend health even though no backend was dialed). Never read from text:
+    // a backend's QUIC CONNECTION_CLOSE reason or GOAWAY debug data is part of
+    // the formatted chain (issue #7811).
+    if crate::dns::error_chain_is_egress_policy_denial(err) {
         return ErrorClass::DispatchPolicyRejected;
     }
 
@@ -6102,7 +6104,15 @@ async fn resolve_backend_addrs_cached(
     dns_cache
         .resolve_candidates(host, dns_override, dns_cache_ttl_seconds)
         .await
-        .map_err(|e| anyhow::anyhow!("DNS resolution failed for {}: {}", host, e))
+        .map_err(|e| {
+            let message = format!("DNS resolution failed for {}: {}", host, e);
+            // Keep an egress-policy denial typed so it classifies (#7811).
+            if crate::dns::is_egress_policy_denial(&e) {
+                anyhow::Error::new(crate::dns::EgressPolicyDenied::new(message))
+            } else {
+                anyhow::anyhow!(message)
+            }
+        })
 }
 
 /// Resolve a hostname:port to a SocketAddr (system DNS, no cache).

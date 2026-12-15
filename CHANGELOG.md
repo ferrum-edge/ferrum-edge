@@ -26,6 +26,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A backend can no longer make its own failures look like an egress-policy
+  denial (#7811).** The HTTP/1.1 (reqwest), direct HTTP/2, HTTP/3, gRPC and
+  WebSocket error classifiers chose `dispatch_policy_rejected` (not retried,
+  not charged to the circuit breaker or passive health) whenever the formatted
+  error contained "egress policy". That text includes the backend's HTTP/2
+  GOAWAY debug data, so a backend, or an on-path peer on h2c, could close with
+  that phrase and keep its failures out of retries and health accounting. The
+  DNS cache now returns a typed `EgressPolicyDenied` error, every wrapper keeps
+  it, and the classifiers and the gRPC retry and circuit-breaker guards read
+  only that type. The HTTP/3-to-gRPC bridge no longer retries an egress denial
+  under `retry_on_connect_failure`, matching the HTTP/1.1 and HTTP/2 gRPC paths.
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode
