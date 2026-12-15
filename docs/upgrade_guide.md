@@ -370,8 +370,18 @@ protocol path, the request-trailer boundary and `request_mirror` /
 `load_testing` secondaries. On HTTP/3 every client `Early-Data` spelling
 (`early_data`, any case) is removed at ingress, and a 0-RTT request now carries
 `Early-Data: 1` on mesh dispatch, rotated retries and mirrors as well as the
-native and bridge paths. A backend WebSocket handshake drops
-`Sec_WebSocket_Key`-style spellings of the handshake fields.
+native and bridge paths. On every protocol, a plugin can no longer remove or
+contradict the `Early-Data: 1` marker of a request classified as early data. A
+backend WebSocket handshake drops `Sec_WebSocket_Key`-style spellings of the
+handshake fields.
+
+**Configuration that is now refused.** `mcp_gateway` `servers.*.headers`
+refuses these spellings as it already refused the hyphenated names, so a
+configuration with, for example, a `proxy_authorization` or `TE` upstream
+header now fails plugin construction (the OpenAPI bridge already refused them).
+Headers that a `serverless_function` `pre_proxy` response asks to add to the
+backend request are dropped under such names, as the hyphenated names already
+were.
 
 **Who is affected.** Only a client or plugin that relied on sending such a
 field to the backend. CGI-style backends (Rack, WSGI, PHP-FPM) read these
@@ -379,8 +389,10 @@ spellings as the same variable as the hyphenated field, so before this change
 a client could put a value next to, or in place of, the one the gateway sent
 or removed. Ordinary underscore fields (`X_Request_Id`) are unaffected.
 
-**How to fix:** nothing to configure. If an application genuinely needs one of
-these values, send it under an application-specific name.
+**How to fix:** for traffic, nothing to configure. Rename an `mcp_gateway`
+upstream header that uses one of these names to an application-specific name.
+If an application genuinely needs one of these values, send it under an
+application-specific name.
 
 ## Upgrading to 1.1.1
 

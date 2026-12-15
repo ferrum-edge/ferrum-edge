@@ -7890,6 +7890,9 @@ pub(crate) fn run_final_backend_header_policy_hooks(
             hop_limit::effective_outbound_proxy_hops(ctx),
             headers,
         );
+        // The final header policy cannot drop an early-data request's RFC 8470
+        // marker either (issue #8053).
+        headers_mod::reassert_early_data_request_header_in_map(ctx.is_early_data, headers);
     }
 }
 
@@ -20133,6 +20136,14 @@ pub(crate) fn refresh_initial_backend_gateway_assertion_headers(
     // Even an anonymous request with no gateway assertions needs the same
     // duplicate-field reading authorization used before any builder sees it.
     headers_mod::canonicalize_request_header_map(
+        owned_proxy_headers.as_mut().unwrap_or(&mut ctx.headers),
+    );
+    // An early-data request keeps exactly one RFC 8470 marker after the
+    // request-phase plugins whether or not it carries a principal, so the
+    // fast return below cannot skip it (issue #8053).
+    let is_early_data = ctx.is_early_data;
+    headers_mod::reassert_early_data_request_header_in_map(
+        is_early_data,
         owned_proxy_headers.as_mut().unwrap_or(&mut ctx.headers),
     );
     let has_principal =

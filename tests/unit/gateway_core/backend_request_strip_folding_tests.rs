@@ -536,3 +536,60 @@ fn h3_ladder_reasserts_the_early_data_marker_after_request_plugins() {
         "the H3 ladder must re-assert Early-Data after the request-phase plugins"
     );
 }
+
+/// Every post-plugin boundary that can hand a 0-RTT request's headers to a
+/// backend re-asserts the RFC 8470 marker: the initial gateway-assertion
+/// refresh (before its anonymous fast return), the final backend header
+/// policy, and the mirror after its value-based credential filter.
+#[test]
+fn early_data_marker_survives_every_post_plugin_boundary() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let proxy = std::fs::read_to_string(root.join("src/proxy/mod.rs")).expect("read proxy");
+    let body_of = |source: &str, signature: &str| -> String {
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature}"));
+        let end = source[start..]
+            .find("\n}\n")
+            .map(|offset| start + offset)
+            .expect("function end");
+        source[start..end].to_string()
+    };
+
+    let initial = body_of(
+        &proxy,
+        "pub(crate) fn refresh_initial_backend_gateway_assertion_headers(",
+    );
+    let reassert = initial
+        .find("reassert_early_data_request_header_in_map(")
+        .expect("initial refresh re-asserts Early-Data");
+    let fast_return = initial.find("return;").expect("anonymous fast return");
+    assert!(
+        reassert < fast_return,
+        "the marker must be re-asserted before the anonymous fast return"
+    );
+
+    let final_policy = body_of(
+        &proxy,
+        "pub(crate) fn run_final_backend_header_policy_hooks(",
+    );
+    assert!(final_policy.contains("reassert_early_data_request_header_in_map(ctx.is_early_data"));
+
+    let shared = body_of(&proxy, "pub fn refresh_backend_gateway_assertion_headers(");
+    assert!(shared.contains("reassert_early_data_request_header_in_map(ctx.is_early_data"));
+
+    let mirror = std::fs::read_to_string(root.join("src/plugins/request_mirror.rs"))
+        .expect("read request_mirror");
+    let policy = mirror
+        .find("apply_mirror_credential_policy(\n            &mut mirror_headers,")
+        .expect("mirror credential policy call");
+    let guard = mirror[policy..]
+        .find("if ctx.is_early_data")
+        .expect("mirror re-asserts Early-Data after the credential policy");
+    assert!(
+        mirror[policy..policy + guard]
+            .matches("mirror_headers.push(")
+            .count()
+            == 0
+    );
+}
