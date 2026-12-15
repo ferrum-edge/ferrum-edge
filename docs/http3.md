@@ -440,6 +440,32 @@ The two H3 streaming forwarders in `http3/server.rs` (`handle_h3_request`, `prox
 
 Tests: `h3_buffered_response_survives_graceful_close_race`, `h3_goaway_after_complete_body_is_treated_as_graceful`, `h3_stream_reset_after_partial_body_is_not_treated_as_graceful` (`tests/integration/http3_integration_tests.rs`). The scripted backend skips `stream.finish()` and emits `CloseConnectionWithCode(0x100)` / `SendGoaway(0)` / `SendStreamReset(0x100)` directly so the recovery path is deterministic on every platform — no FIN/close race to win.
 
+### Backend QUIC keep-alive (issue #7856)
+
+QUIC's idle timer runs on packets, not on open streams (RFC 9000 §10.1). A
+backend connection whose only stream is waiting for a slow response head, or for
+the next event of a quiet streamed body such as SSE, sends nothing; without
+keep-alive both ends would close it as idle after the smaller of the two
+endpoints' idle timeouts (30 s by default), and the request would fail as a 504
+whatever `backend_read_timeout_ms` allowed. Backend connections therefore send a
+QUIC PING every `min(FERRUM_HTTP3_IDLE_TIMEOUT / 3, 5 s)`. The 5 s cap keeps a
+connection alive when the backend negotiates a shorter idle timeout than the
+gateway; when `FERRUM_HTTP3_IDLE_TIMEOUT=0` the interval is 5 s, since the
+backend may still run its own timer. The response-head and body waits stay
+bounded by `backend_read_timeout_ms`. The interval is fixed when the
+connection is built (quinn does not expose the negotiated idle timeout), so a
+backend that advertises an idle timeout of 5 s or less can still close a
+silent connection between PINGs; raise that backend's idle timeout.
+The standalone `Http3Client` (a test and diagnostic client with no read
+deadline) does not send keep-alives, so the QUIC idle timer still ends its
+waits.
+
+Keep-alive also holds unused pooled connections open, so they are no longer
+closed by the QUIC idle timer after 30 s. They are retired by the pool's idle
+eviction (`FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS`, default 120 s), and a
+backend that drops a connection is still detected and the connection replaced.
+The frontend listener is unchanged.
+
 ## Cross-protocol bridge
 
 Module: [src/http3/cross_protocol.rs](../src/http3/cross_protocol.rs).
@@ -1934,7 +1960,7 @@ The frontend HTTP/2 listener applies the same conservative-by-default philosophy
 | Variable | Default | Purpose |
 |---|---|---|
 | `FERRUM_ENABLE_HTTP3` | `false` | Enable the QUIC listener |
-| `FERRUM_HTTP3_IDLE_TIMEOUT` | `30` | QUIC idle timeout (seconds). `0` disables the idle timer (RFC 9000 §10.1). When `FERRUM_HTTP3_CONNECT_UDP_ENABLED=true` the **frontend** listener raises this to at least `FERRUM_HTTP3_CONNECT_UDP_IDLE_TIMEOUT_SECONDS` (never lowers it, and never raises `0`); the raise is logged. H3 backend pools install this configured value on their own QUIC transport, and `0` leaves their idle timer disabled too. See [the tunnel/connection idle note](#the-tunnel-idle-timeout-and-the-quic-connection-idle-timeout). |
+| `FERRUM_HTTP3_IDLE_TIMEOUT` | `30` | QUIC idle timeout (seconds). `0` disables the idle timer (RFC 9000 §10.1). When `FERRUM_HTTP3_CONNECT_UDP_ENABLED=true` the **frontend** listener raises this to at least `FERRUM_HTTP3_CONNECT_UDP_IDLE_TIMEOUT_SECONDS` (never lowers it, and never raises `0`); the raise is logged. H3 backend pools install this configured value on their own QUIC transport, and `0` leaves their idle timer disabled too. Backend connections also send QUIC keep-alive PINGs every `min(idle timeout / 3, 5 s)` (5 s when the timer is disabled), so a request that waits on a slow response head or a quiet streamed body is bounded by `backend_read_timeout_ms`, not by the QUIC idle timer ([details](#backend-quic-keep-alive-issue-7856)). See [the tunnel/connection idle note](#the-tunnel-idle-timeout-and-the-quic-connection-idle-timeout). |
 | `FERRUM_HTTP3_MAX_STREAMS` | `1000` | Max concurrent streams per QUIC connection |
 | `FERRUM_HTTP3_MAX_UNVALIDATED_HANDSHAKES` | `1024` | In-flight QUIC handshakes per listener for clients whose source address is not yet validated; these are charged to the shared connection budget only once they complete. Further unvalidated Initials receive a stateless Retry; `0` retries every unvalidated client. See [QUIC address validation](#quic-address-validation-and-handshake-admission). |
 | `FERRUM_HTTP3_STREAM_RECEIVE_WINDOW` | `262,144` | **Frontend** per-stream QUIC flow-control window (256 KiB; raise for high-throughput workloads). Must be in `[1, 2^62-1]`. |
@@ -1944,7 +1970,7 @@ The frontend HTTP/2 listener applies the same conservative-by-default philosophy
 | `FERRUM_HTTP3_BACKEND_RECEIVE_WINDOW` | `33,554,432` | **Backend** pool connection-level QUIC flow-control window (32 MiB), the aggregate governor for every multiplexed stream on one backend connection. Must be in `[1, 2^62-1]`. |
 | `FERRUM_HTTP3_BACKEND_SEND_WINDOW` | `8,388,608` | **Backend** pool connection-level send window (8 MiB). Must be greater than 0. |
 | `FERRUM_HTTP3_CONNECTIONS_PER_BACKEND` | `4` | H3 backend pool connections per target. A request waiting for stream credit on a connection at the backend's concurrent-stream limit fails at `backend_read_timeout_ms` ([details](#backend-stream-credit-wait-issue-7866)) |
-| `FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS` | `120` | H3 backend connection idle eviction |
+| `FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS` | `120` | H3 backend connection idle eviction. Backend QUIC keep-alive keeps unused pooled connections open, so this is what retires them |
 | `FERRUM_HTTP3_COALESCE_MIN_BYTES` | `32,768` | Response coalesce flush target. Clamped to `[H3_COALESCE_MIN_FLOOR=1 KiB, H3_COALESCE_MAX_CAP=1 MiB]`. |
 | `FERRUM_HTTP3_COALESCE_MAX_BYTES` | `32,768` | Response coalesce buffer capacity. Same H3-specific bounds — see [docs/response_body_streaming.md](response_body_streaming.md#response-body-coalescing) for the cross-protocol coalescing architecture. |
 | `FERRUM_HTTP3_FLUSH_INTERVAL_MICROS` | `200` | Response coalesce time-based flush interval. H3-specific (the reqwest path flushes on `Pending` by default; its optional hold window is `FERRUM_RESPONSE_COALESCE_FLUSH_MS`). |

@@ -295,3 +295,7 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
   ([issue](upstream-dimpl-patches/001-certificate-chain-and-key-zeroization/issue.md),
   [PR text](upstream-dimpl-patches/001-certificate-chain-and-key-zeroization/pr-description.md),
   [patch](upstream-dimpl-patches/001-certificate-chain-and-key-zeroization/dimpl-0.6.1-ferrum.patch))
+- 002 — [optional client `use_srtp` offer](upstream-dimpl-patches/002-optional-use-srtp-offer/README.md)
+  ([issue](upstream-dimpl-patches/002-optional-use-srtp-offer/issue.md),
+  [PR text](upstream-dimpl-patches/002-optional-use-srtp-offer/pr-description.md),
+  [patch](upstream-dimpl-patches/002-optional-use-srtp-offer/dimpl-0.6.1-offer-srtp.patch))

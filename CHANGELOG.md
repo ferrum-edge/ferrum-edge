@@ -26,17 +26,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A backend can no longer make its own failures look like an egress-policy
-  denial (#7811).** The HTTP/1.1 (reqwest), direct HTTP/2, HTTP/3, gRPC and
-  WebSocket error classifiers chose `dispatch_policy_rejected` (not retried,
-  not charged to the circuit breaker or passive health) whenever the formatted
-  error contained "egress policy". That text includes the backend's HTTP/2
-  GOAWAY debug data, so a backend, or an on-path peer on h2c, could close with
-  that phrase and keep its failures out of retries and health accounting. The
-  DNS cache now returns a typed `EgressPolicyDenied` error, every wrapper keeps
-  it, and the classifiers and the gRPC retry and circuit-breaker guards read
-  only that type. The HTTP/3-to-gRPC bridge no longer retries an egress denial
-  under `retry_on_connect_failure`, matching the HTTP/1.1 and HTTP/2 gRPC paths.
+- **gRPC-Web text decodes are charged to the gateway's memory budgets
+  (#7811).** The text-mode representation check that response body rules run
+  decoded the whole base64 body into a new buffer to answer yes or no; it now
+  decodes and parses the frames in fixed-size chunks with no body-sized
+  allocation. The request translation and the WAF's message inspection now
+  charge the decoded size to the request-decode budget (the WAF's response
+  inspection to the retained-response budget) before they allocate it. The
+  request translation no longer copies the decoded frames a second time when
+  it strips a trailer frame. When the budget cannot admit a decode, the
+  request translation, and the WAF under an enforcing body policy, answer
+  with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
+  a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode
@@ -44,6 +45,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Mesh `federation_endpoint` and `control_plane_url` screens now refuse
+  the whole dangerous-range baseline (#8055).** The slice-apply SSRF screen
+  for `multi_cluster.remote_clusters[].federation_endpoint` and
+  `control_plane_url` kept its own address list, which missed the AWS IPv6
+  metadata host `fd00:ec2::254`, the Alibaba Cloud metadata host
+  `100.100.100.200`, `0.0.0.0/8` and the IPv4-compatible / NAT64 encodings of
+  blocked addresses. Both screens now use the backend egress baseline
+  (`is_always_blocked_range`), so such an endpoint is dropped with the
+  existing warning instead of starting a poller. Loopback stays accepted.
+  The comments and docs now describe how hostnames are screened: federation
+  polls apply the backend egress policy to resolved addresses; the
+  remote-discovery dial does not.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**
@@ -272,6 +285,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose `{}` is not a valid config, and of `mesh_outbound_registry`, whose
   `{}` admits no egress destination, now declare `config` required, so the
   document refuses the omission the gateway refuses.
+
+- **Node-agent logs name the pod and node again.** Pod UIDs, names, namespaces and IPs, the node name, and the NodeWaypoint ingress-redirect interface were all logged as `<redacted scalar>`, so audit events such as "Pod enrolled for eBPF capture" identified nothing. They are now logged as is when they have Kubernetes identifier shape (DNS-1123 subdomain, IP address, or a Linux interface name). Any other value, and every configuration value, path, port and provider error, stays withheld. (#7819)
 
 - **Breaking: Gateway API HTTPS listeners under `spec.tls.frontend` client certificate
   validation are refused instead of served without it.** Ferrum does not
@@ -653,6 +668,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   egress screen and gateway CRLs; the shared outbound client is unchanged. When the file is
   absent the previous trust store is used. Poll failures now log the transport
   cause chain without the request URL.
+- **A backend can no longer make its own failures look like an egress-policy
+  denial (#7811).** The HTTP/1.1 (reqwest), direct HTTP/2, HTTP/3, gRPC and
+  WebSocket error classifiers chose `dispatch_policy_rejected` (not retried,
+  not charged to the circuit breaker or passive health) whenever the formatted
+  error contained "egress policy". That text includes the backend's HTTP/2
+  GOAWAY debug data, so a backend, or an on-path peer on h2c, could close with
+  that phrase and keep its failures out of retries and health accounting. The
+  DNS cache now returns a typed `EgressPolicyDenied` error, every wrapper keeps
+  it, and the classifiers and the gRPC retry and circuit-breaker guards read
+  only that type. The HTTP/3-to-gRPC bridge no longer retries an egress denial
+  under `retry_on_connect_failure`, matching the HTTP/1.1 and HTTP/2 gRPC paths.
+
 - **Native HTTP/3 backend requests carry `:authority` (#7827).** Requests
   the gateway sends to an HTTP/3 backend had `host` and no `:authority`
   pseudo-header, which Envoy and aioquic / hypercorn origins reject: every
@@ -1121,6 +1148,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still skipped, and a host or port left with no usable
   endpoint is now skipped with a WARN naming the ServiceEntry.
 
+- **Keep HTTP/3 backend connections alive while a request waits** (#7856). Backend QUIC connections now send keep-alive PINGs every `min(FERRUM_HTTP3_IDLE_TIMEOUT / 3, 5 s)`, so a backend that takes longer than the QUIC idle timeout to send its response head, or a streamed body (SSE) that goes quiet that long, is bounded by `backend_read_timeout_ms` instead of failing with a 504 after 30 s. Unused pooled backend connections are now retired by `FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS` rather than the QUIC idle timer.
+
 - **DestinationRule `h2UpgradePolicy: DO_NOT_UPGRADE` now applies when the same
   rule sets `tls.sni` (#7762).** The dispatch fork let a backend TLS SNI
   override win over `DO_NOT_UPGRADE`, a leftover from before the reqwest/HTTP/1.1
@@ -1504,6 +1533,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CP's value from every DP **and rotate `FERRUM_ADMIN_JWT_SECRET` on every
   CP replica**, reissuing legitimate admin tokens: copies already handed to DPs
   stay valid signing keys until the CP secret changes.
+
+- **Backend DTLS (`backend_scheme: dtls`) and the `udp_logging` DTLS sink now
+  reach pion/dtls and wolfSSL servers (#7646).** The vendored `dimpl` client
+  offered DTLS-SRTP (`use_srtp`) in every ClientHello, which pion/dtls servers
+  without SRTP profiles reject (`insufficient_security`) and wolfSSL 5.7.2 with
+  library defaults does not complete (the gateway timed out). After a
+  HelloVerifyRequest or HelloRetryRequest its auto-sense client also re-sent a
+  different ClientHello (a narrower cipher-suite list), which pion/dtls v3.1.16
+  and v4 reject with `illegal_parameter` even when SRTP is configured. New vendored dimpl patch
+  002 adds `ConfigBuilder::offer_srtp`, which Ferrum's DTLS clients turn off, and
+  patch 001 now backports upstream
+  [algesten/dimpl#184](https://github.com/algesten/dimpl/pull/184) and
+  [#163](https://github.com/algesten/dimpl/pull/163) so a cookie retry re-sends
+  the original offer. Frontend DTLS listeners are unchanged.
 
 ## [1.1.1] - 2026-12-12
 
