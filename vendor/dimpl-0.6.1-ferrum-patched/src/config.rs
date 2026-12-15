@@ -66,6 +66,7 @@ pub struct Config {
     max_queue_tx: usize,
     require_client_certificate: bool,
     use_server_cookie: bool,
+    offer_srtp: bool,
     flight_start_rto: Duration,
     flight_retries: usize,
     handshake_timeout: Duration,
@@ -87,6 +88,7 @@ impl Config {
             max_queue_tx: 10,
             require_client_certificate: true,
             use_server_cookie: true,
+            offer_srtp: true,
             flight_start_rto: Duration::from_secs(1),
             flight_retries: 4,
             handshake_timeout: Duration::from_secs(40),
@@ -144,6 +146,16 @@ impl Config {
     #[inline(always)]
     pub fn use_server_cookie(&self) -> bool {
         self.use_server_cookie
+    }
+
+    /// Whether a client offers DTLS-SRTP (`use_srtp`, RFC 5764) in its ClientHello.
+    ///
+    /// When false, the client omits the extension and rejects a server reply
+    /// that selects an SRTP profile anyway. Servers are unaffected: they only
+    /// answer `use_srtp` when a client offers it.
+    #[inline(always)]
+    pub fn offer_srtp(&self) -> bool {
+        self.offer_srtp
     }
 
     /// Time of first retry.
@@ -294,6 +306,7 @@ pub struct ConfigBuilder {
     max_queue_tx: usize,
     require_client_certificate: bool,
     use_server_cookie: bool,
+    offer_srtp: bool,
     flight_start_rto: Duration,
     flight_retries: usize,
     handshake_timeout: Duration,
@@ -357,6 +370,18 @@ impl ConfigBuilder {
     /// a cookie exchange.
     pub fn use_server_cookie(mut self, use_cookie: bool) -> Self {
         self.use_server_cookie = use_cookie;
+        self
+    }
+
+    /// Set whether a client offers DTLS-SRTP (`use_srtp`, RFC 5764).
+    ///
+    /// Endpoints that never use SRTP keying material should disable this:
+    /// a server without SRTP profiles may reject or ignore a ClientHello
+    /// that offers it. When false, a server reply that selects an SRTP
+    /// profile fails the handshake. Servers are unaffected.
+    /// Defaults to true.
+    pub fn offer_srtp(mut self, offer: bool) -> Self {
+        self.offer_srtp = offer;
         self
     }
 
@@ -611,6 +636,7 @@ impl ConfigBuilder {
             max_queue_tx: self.max_queue_tx,
             require_client_certificate: self.require_client_certificate,
             use_server_cookie: self.use_server_cookie,
+            offer_srtp: self.offer_srtp,
             flight_start_rto: self.flight_start_rto,
             flight_retries: self.flight_retries,
             handshake_timeout: self.handshake_timeout,
@@ -661,6 +687,7 @@ impl fmt::Debug for Config {
                 &self.require_client_certificate,
             )
             .field("use_server_cookie", &self.use_server_cookie)
+            .field("offer_srtp", &self.offer_srtp)
             .field("flight_start_rto", &self.flight_start_rto)
             .field("flight_retries", &self.flight_retries)
             .field("handshake_timeout", &self.handshake_timeout)
@@ -686,6 +713,7 @@ impl fmt::Debug for ConfigBuilder {
                 &self.require_client_certificate,
             )
             .field("use_server_cookie", &self.use_server_cookie)
+            .field("offer_srtp", &self.offer_srtp)
             .field("flight_start_rto", &self.flight_start_rto)
             .field("flight_retries", &self.flight_retries)
             .field("handshake_timeout", &self.handshake_timeout)

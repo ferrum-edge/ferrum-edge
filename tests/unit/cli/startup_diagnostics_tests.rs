@@ -228,6 +228,87 @@ fn early_scalar_helpers_withhold_unregistered_values_and_preserve_secret_placeho
     );
 }
 
+/// Issue #7819: Kubernetes identifiers and interface names are logged as is;
+/// anything off-grammar is withheld exactly like `sanitize_startup_scalar`.
+#[test]
+fn identifier_helpers_show_only_grammar_valid_identifiers() {
+    use ferrum_edge::startup::{
+        sanitize_interface_name, sanitize_k8s_identifier, sanitize_startup_scalar,
+    };
+
+    for shown in [
+        "worker-1",
+        "kube-proxy-abcde",
+        "kube-system",
+        "e028cba5-1f0c-4a5e-9d0e-2b6f1c3d4e5f",
+        "ip-10-0-1-23.ec2.internal",
+        "10.244.1.7",
+        "2001:db8::7",
+        "none",
+    ] {
+        assert_eq!(sanitize_k8s_identifier(shown), shown);
+    }
+    let too_long = "a".repeat(254);
+    for withheld in [
+        "",
+        "Worker-1",
+        "-leading",
+        "trailing-",
+        "a b",
+        "a/b",
+        "'UNREGISTERED_ENV5591",
+        "a\"UNREGISTERED",
+        "ns\nforged=1",
+        "node..internal",
+        "node.-internal",
+        "node-.internal",
+        ".leading-dot",
+        "trailing-dot.",
+        "/sys/fs/bpf",
+        too_long.as_str(),
+    ] {
+        assert_eq!(
+            sanitize_k8s_identifier(withheld),
+            sanitize_startup_scalar(withheld),
+            "{withheld:?}"
+        );
+        assert_eq!(sanitize_k8s_identifier(withheld), "<redacted scalar>");
+    }
+    assert_eq!(
+        sanitize_k8s_identifier(ferrum_edge::secrets::EXTERNAL_SECRET_PLACEHOLDER),
+        ferrum_edge::secrets::EXTERNAL_SECRET_PLACEHOLDER
+    );
+
+    for shown in ["eth0", "veth1a2b3c4d", "cni0", "br-int.100", "ens5_f0"] {
+        assert_eq!(sanitize_interface_name(shown), shown);
+    }
+    for withheld in ["", ".", "..", "a234567890123456", "eth0 ", "eth/0", "'eth0"] {
+        assert_eq!(
+            sanitize_interface_name(withheld),
+            "<redacted scalar>",
+            "{withheld:?}"
+        );
+    }
+    // A 64-byte label is over the per-label limit even inside a short name.
+    let long_label = format!("{}.example", "a".repeat(64));
+    assert_eq!(sanitize_k8s_identifier(&long_label), "<redacted scalar>");
+    let max_label = format!("{}.example", "a".repeat(63));
+    assert_eq!(sanitize_k8s_identifier(&max_label), max_label);
+
+    // Config-sourced variants match the plain helpers for a variable that was
+    // not externally resolved. The secret-sourced case is in
+    // `secrets::redaction_tests`, which owns this binary's one registration.
+    use ferrum_edge::startup::{sanitize_config_interface_name, sanitize_config_k8s_identifier};
+    assert_eq!(
+        sanitize_config_k8s_identifier("FERRUM_NODE_AGENT_NODE_NAME", "worker-1"),
+        "worker-1"
+    );
+    assert_eq!(
+        sanitize_config_interface_name("FERRUM_NODE_AGENT_INGRESS_REDIRECT_IFACES", "eth0"),
+        "eth0"
+    );
+}
+
 #[test]
 fn istio_semantic_diagnostics_withhold_apostrophe_leading_values() {
     use ferrum_edge::config_sources::k8s::{
