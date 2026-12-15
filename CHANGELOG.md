@@ -33,6 +33,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Mesh `federation_endpoint` and `control_plane_url` screens now refuse
+  the whole dangerous-range baseline (#8055).** The slice-apply SSRF screen
+  for `multi_cluster.remote_clusters[].federation_endpoint` and
+  `control_plane_url` kept its own address list, which missed the AWS IPv6
+  metadata host `fd00:ec2::254`, the Alibaba Cloud metadata host
+  `100.100.100.200`, `0.0.0.0/8` and the IPv4-compatible / NAT64 encodings of
+  blocked addresses. Both screens now use the backend egress baseline
+  (`is_always_blocked_range`), so such an endpoint is dropped with the
+  existing warning instead of starting a poller. Loopback stays accepted.
+  The comments and docs now describe how hostnames are screened: federation
+  polls apply the backend egress policy to resolved addresses; the
+  remote-discovery dial does not.
 
 - **One expired CRL for an unrelated CA no longer stops mesh connection
   reuse (#8054).** The Sidecar mesh-mTLS and HBONE pools bounded every pooled
@@ -43,7 +55,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CRLs whose issuer is the issuer of a certificate the peer presented and that
   were current when the dial began, and log a sampled warning when a fresh
   connection is already past its deadline.
-
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**
