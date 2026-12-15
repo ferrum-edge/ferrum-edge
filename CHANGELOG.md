@@ -161,6 +161,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per-conflict lines logged before it are unchanged, and the exit status stays
   nonzero.
 
+- Kubernetes mesh: the status of a refused AuthorizationPolicy or
+  RequestAuthentication now names who its fail-closed marker applies to, and
+  `status.ferrum.translation.enforcement_scope` reports it. A refused
+  `targetRefs` policy (for example one whose target Service was deleted) is
+  enforced across its whole namespace, or the whole mesh from the Istio root
+  namespace, on sidecars too; the message previously said only "the workloads
+  it selects" (#7863). Enforcement is unchanged.
+
 - **Security: `ai_request_guard`, `ai_prompt_shield` and `ai_semantic_firewall` judge
   an untranslated gRPC-Web request body by its bytes.** On a route without the
   `grpc_web` plugin, a request labelled `application/grpc-web`,

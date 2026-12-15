@@ -1597,7 +1597,14 @@ pub(crate) fn refused_request_authentication(
 /// or the mesh in the Istio root namespace: the narrowest scope that still
 /// contains every target it could name. A selector that does not parse also
 /// falls back to that scope.
-fn refused_policy_scope(options: &K8sTranslationOptions, object: &K8sObject) -> PolicyScope {
+///
+/// The status writer reports this scope from the same function (issue
+/// #7863), so the `FerrumAccepted=False` message names who the marker really
+/// applies to, sidecars included.
+pub(crate) fn refused_policy_scope(
+    options: &K8sTranslationOptions,
+    object: &K8sObject,
+) -> PolicyScope {
     let selector = if has_istio_target_refs(&object.spec) {
         None
     } else {
