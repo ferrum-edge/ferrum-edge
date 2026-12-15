@@ -36,7 +36,10 @@ const INVALID_PHASE: &str = hop_limit::PROXY_HOPS_INVALID_REJECTION_PHASE;
 fn headers_with(values: &[&str]) -> http::HeaderMap {
     let mut headers = http::HeaderMap::new();
     for value in values {
-        headers.append(HOPS, http::HeaderValue::from_str(value).unwrap());
+        headers.append(
+            HOPS,
+            http::HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+        );
     }
     headers
 }

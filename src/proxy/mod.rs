@@ -70978,7 +70978,7 @@ fn build_http3_backend_headers(
         ctx.xff_append_ip,
         &state.trusted_proxies,
     );
-    if let Ok(v) = xff.parse() {
+    if let Ok(v) = crate::util::http_headers::header_value_from_text(&xff) {
         http3_headers.push((hyper::header::HeaderName::from_static("x-forwarded-for"), v));
     }
     let proto = if ctx.request_is_secure {
@@ -70993,7 +70993,7 @@ fn build_http3_backend_headers(
         ));
     }
     if let Some(host) = original_host_header
-        && let Ok(v) = host.parse()
+        && let Ok(v) = crate::util::http_headers::header_value_from_text(host)
     {
         http3_headers.push((
             hyper::header::HeaderName::from_static("x-forwarded-host"),
@@ -71001,13 +71001,13 @@ fn build_http3_backend_headers(
         ));
     }
     if let Some(via) = via_header_for_inbound_version(state, ctx.inbound_version)
-        && let Ok(v) = via.parse()
+        && let Ok(v) = crate::util::http_headers::header_value_from_text(via)
     {
         http3_headers.push((hyper::header::HeaderName::from_static("via"), v));
     }
     if state.add_forwarded_header {
         let fwd = build_forwarded_value(ctx.client_ip, proto, original_host_header);
-        if let Ok(v) = fwd.parse() {
+        if let Ok(v) = crate::util::http_headers::header_value_from_text(&fwd) {
             http3_headers.push((hyper::header::HeaderName::from_static("forwarded"), v));
         }
     }

@@ -6568,7 +6568,9 @@ async fn grpc_affinity_with_queued_final_data(mode: QueuedGrpcUpload) {
                 connection_ids.next().is_none(),
                 "exactly one terminal connection ID"
             );
-            backend_ids.push(http::HeaderValue::from_str(connection_id).expect("connection ID"));
+            backend_ids.push(
+                http::HeaderValue::from_bytes(connection_id.as_bytes()).expect("connection ID"),
+            );
         } else {
             assert!(response_bytes.is_empty());
         }

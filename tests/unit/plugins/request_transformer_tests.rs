@@ -1869,15 +1869,15 @@ async fn test_request_transformer_accepted_values_pass_backend_adapter_gates() {
         .unwrap_or_else(|e| panic!("construction rejected {value:?}: {e}"));
 
         assert!(
-            http::HeaderValue::from_str(value).is_ok(),
+            ferrum_edge::util::http_headers::header_value_from_text(value).is_ok(),
+            "the runtime header-value builder rejected admitted value {value:?}"
+        );
+        assert!(
+            http::HeaderValue::from_bytes(value.as_bytes()).is_ok(),
             "http HeaderValue rejected admitted value {value:?}"
         );
         assert!(
-            hyper::header::HeaderValue::from_str(value).is_ok(),
-            "hyper HeaderValue rejected admitted value {value:?}"
-        );
-        assert!(
-            reqwest::header::HeaderValue::from_str(value).is_ok(),
+            reqwest::header::HeaderValue::from_bytes(value.as_bytes()).is_ok(),
             "reqwest HeaderValue rejected admitted value {value:?}"
         );
     }
@@ -2755,7 +2755,7 @@ fn retain_client_wire_headers(ctx: &mut RequestContext, headers: &HashMap<String
     for (name, value) in headers {
         wire.insert(
             http::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
-            value.parse::<http::HeaderValue>().unwrap(),
+            http::HeaderValue::from_bytes(value.as_bytes()).unwrap(),
         );
     }
     ctx.set_raw_headers(wire);

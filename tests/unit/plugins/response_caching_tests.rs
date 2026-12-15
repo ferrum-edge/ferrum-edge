@@ -6688,7 +6688,7 @@ fn ctx_with_rewritten_credential(
     let mut raw = http::HeaderMap::new();
     raw.insert(
         http::header::AUTHORIZATION,
-        http::HeaderValue::from_str(client_token).expect("client token"),
+        http::HeaderValue::from_bytes(client_token.as_bytes()).expect("client token"),
     );
     ctx.set_raw_headers(raw);
 
@@ -6752,7 +6752,7 @@ fn ctx_with_stripped_custom_credential(token: &str) -> RequestContext {
     let mut raw = http::HeaderMap::new();
     raw.insert(
         "x-tenant-jwt",
-        http::HeaderValue::from_str(token).expect("custom credential"),
+        http::HeaderValue::from_bytes(token.as_bytes()).expect("custom credential"),
     );
     ctx.set_raw_headers(raw);
     ctx

@@ -660,7 +660,7 @@ async fn run_h3_script(
                     }
                     let hn = HeaderName::from_bytes(name.as_bytes())
                         .map_err(|e| format!("bad header name {name}: {e}"))?;
-                    let hv = HeaderValue::from_str(&value)
+                    let hv = HeaderValue::from_bytes(value.as_bytes())
                         .map_err(|e| format!("bad header value {value}: {e}"))?;
                     regular_headers.push((hn, hv));
                 }
@@ -789,7 +789,7 @@ async fn run_h3_script(
                     }
                     let hn = HeaderName::from_bytes(name.as_bytes())
                         .map_err(|e| format!("bad trailer name {name}: {e}"))?;
-                    let hv = HeaderValue::from_str(&value)
+                    let hv = HeaderValue::from_bytes(value.as_bytes())
                         .map_err(|e| format!("bad trailer value {value}: {e}"))?;
                     trailers.append(hn, hv);
                 }
@@ -809,7 +809,7 @@ async fn run_h3_script(
                     }
                     let hn = HeaderName::from_bytes(name.as_bytes())
                         .map_err(|e| format!("bad trailer name {name}: {e}"))?;
-                    let hv = HeaderValue::from_str(&value)
+                    let hv = HeaderValue::from_bytes(value.as_bytes())
                         .map_err(|e| format!("bad trailer value {value}: {e}"))?;
                     trailers.append(hn, hv);
                 }

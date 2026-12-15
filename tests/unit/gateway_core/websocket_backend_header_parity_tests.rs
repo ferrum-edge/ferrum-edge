@@ -65,7 +65,7 @@ fn h1_h2(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
     for (name, value) in pairs {
         raw.append(
             HeaderName::from_bytes(name.as_bytes()).expect("valid header name"),
-            HeaderValue::from_str(value).expect("valid header value"),
+            HeaderValue::from_bytes(value.as_bytes()).expect("valid header value"),
         );
         proxy.insert((*name).to_string(), (*value).to_string());
     }
