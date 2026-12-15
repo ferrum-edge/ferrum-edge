@@ -1088,3 +1088,261 @@ async fn metrics_only_instance_leaves_b3_headers_alone() {
     assert_eq!(b3_headers(&headers), b3_headers(&original));
     assert!(!headers.contains_key("traceparent"));
 }
+
+/// Issue #7779: a fresh root this hop decided not to sample still forwards
+/// its decision (`traceparent ...-00`, plus the B3 deny decision
+/// `x-b3-sampled: 0` for a Zipkin provider), so the next hop inherits it
+/// instead of sampling again and exporting an orphan SERVER span.
+#[tokio::test]
+async fn an_unsampled_root_forwards_its_decision_to_the_next_hop() {
+    let client_hop = WorkloadMetrics::new(&json!({
+        "sampling_percentage": 0.0,
+        "tracing_providers": [{
+            "kind": "zipkin",
+            "config": {"url": "http://127.0.0.1:9411/api/v2/spans"}
+        }]
+    }))
+    .expect("client hop workload metrics");
+    let mut ctx = RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+    let mut forwarded = HashMap::new();
+    client_hop.before_proxy(&mut ctx, &mut forwarded).await;
+
+    assert_eq!(
+        ctx.metadata.get("trace_sampled").map(String::as_str),
+        Some("false")
+    );
+    let traceparent = forwarded
+        .get("traceparent")
+        .expect("an unsampled root still forwards W3C context")
+        .clone();
+    let (trace_id, span_id, flags) = traceparent_parts(&traceparent);
+    assert_eq!(flags, "00");
+    // B3 carries only the deny decision: the root's ids are fresh per request
+    // and would make identical requests unreplayable for caches.
+    assert_eq!(
+        b3_headers(&forwarded),
+        vec![("x-b3-sampled".to_string(), "0".to_string())]
+    );
+
+    // The destination hop would sample every root of its own; it inherits
+    // "not sampled" and continues the same trace instead.
+    let server_hop = WorkloadMetrics::new(&json!({"sampling_percentage": 100.0}))
+        .expect("server hop workload metrics");
+    let mut server_ctx =
+        RequestContext::new("10.0.0.3".to_string(), "GET".to_string(), "/".to_string());
+    server_ctx.headers = forwarded.clone();
+    let mut backend = forwarded.clone();
+    server_hop.before_proxy(&mut server_ctx, &mut backend).await;
+
+    assert_eq!(
+        server_ctx.metadata.get("trace_sampled").map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        server_ctx.metadata.get("trace_id").map(String::as_str),
+        Some(trace_id.as_str())
+    );
+    assert_eq!(
+        server_ctx
+            .metadata
+            .get("parent_span_id")
+            .map(String::as_str),
+        Some(span_id.as_str())
+    );
+    let (backend_trace_id, _, backend_flags) =
+        traceparent_parts(backend.get("traceparent").expect("context forwarded on"));
+    assert_eq!(backend_trace_id, trace_id);
+    assert_eq!(backend_flags, "00");
+    // The inherited trace id differs per request; the next hop still forwards
+    // only the B3 deny decision, so its backend request stays replayable.
+    assert_eq!(
+        b3_headers(&backend),
+        vec![("x-b3-sampled".to_string(), "0".to_string())]
+    );
+}
+
+/// An unsampled request that arrived with its own B3 identifiers keeps them:
+/// the gateway continues the caller's trace as before and only withholds ids
+/// it would otherwise introduce itself (issue #7779).
+#[tokio::test]
+async fn an_unsampled_request_with_b3_ids_keeps_them() {
+    let plugin = WorkloadMetrics::new(&json!({"sampling_percentage": 100.0}))
+        .expect("sampling workload metrics");
+    let trace_id = "abcdef1234567890abcdef1234567890";
+    let caller_span = "1234567890abcdef";
+    let mut ctx = RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+    let mut headers = HashMap::from([
+        ("x-b3-traceid".to_string(), trace_id.to_string()),
+        ("x-b3-spanid".to_string(), caller_span.to_string()),
+        ("x-b3-sampled".to_string(), "0".to_string()),
+    ]);
+    ctx.headers = headers.clone();
+    plugin.before_proxy(&mut ctx, &mut headers).await;
+
+    let (w3c_trace, gateway_span, flags) =
+        traceparent_parts(headers.get("traceparent").expect("W3C context"));
+    assert_eq!(w3c_trace, trace_id);
+    assert_eq!(flags, "00");
+    assert_eq!(
+        b3_headers(&headers),
+        vec![
+            ("x-b3-parentspanid".to_string(), caller_span.to_string()),
+            ("x-b3-sampled".to_string(), "0".to_string()),
+            ("x-b3-spanid".to_string(), gateway_span),
+            ("x-b3-traceid".to_string(), trace_id.to_string()),
+        ]
+    );
+}
+
+/// Issue #7779: the early stamp (`on_request_received`) and the backend stamp
+/// (`before_proxy`) share one unsampled root; the second stamp neither draws
+/// again nor mints a second trace.
+#[tokio::test]
+async fn an_unsampled_root_is_drawn_once_per_request() {
+    let plugin = WorkloadMetrics::new(&json!({"sampling_percentage": 0.0}))
+        .expect("unsampled workload metrics");
+    let mut ctx = RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+    plugin.on_request_received(&mut ctx).await;
+    let early = ctx
+        .metadata
+        .get("traceparent")
+        .cloned()
+        .expect("the early stamp records the unsampled root");
+    assert!(early.ends_with("-00"));
+
+    let mut headers = HashMap::new();
+    plugin.before_proxy(&mut ctx, &mut headers).await;
+    assert_eq!(headers.get("traceparent"), Some(&early));
+    assert_eq!(
+        ctx.metadata.get("trace_sampled").map(String::as_str),
+        Some("false")
+    );
+}
+
+/// Without a sampling decision or tracing provider the instance owns no trace
+/// context, and an unsampled request forwards nothing (control for #7779).
+#[tokio::test]
+async fn a_metrics_only_instance_forwards_no_trace_context() {
+    let plugin = WorkloadMetrics::new(&json!({})).expect("metrics-only workload metrics");
+    let mut ctx = RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+    let mut headers = HashMap::new();
+    plugin.before_proxy(&mut ctx, &mut headers).await;
+    assert!(!headers.contains_key("traceparent"));
+    assert!(!ctx.metadata.contains_key("trace_sampled"));
+}
+
+/// Issue #7779: an unsampled root's forwarded headers are identical across
+/// identical requests apart from the gateway-minted `traceparent`, which
+/// response caches already exempt, and a single-header `b3` request gets the
+/// single-header deny form.
+#[tokio::test]
+async fn an_unsampled_root_forwards_a_constant_b3_deny_decision() {
+    let plugin = WorkloadMetrics::new(&json!({
+        "sampling_percentage": 0.0,
+        "tracing_providers": [{
+            "kind": "zipkin",
+            "config": {"url": "http://127.0.0.1:9411/api/v2/spans"}
+        }]
+    }))
+    .expect("zipkin workload metrics");
+    let mut first = HashMap::new();
+    let mut second = HashMap::new();
+    for headers in [&mut first, &mut second] {
+        let mut ctx =
+            RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+        plugin.before_proxy(&mut ctx, headers).await;
+    }
+    assert_eq!(b3_headers(&first), b3_headers(&second));
+
+    let mut ctx = RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+    let mut single = HashMap::from([("b3".to_string(), "0".to_string())]);
+    plugin.before_proxy(&mut ctx, &mut single).await;
+    assert_eq!(
+        b3_headers(&single),
+        vec![
+            ("b3".to_string(), "0".to_string()),
+            ("x-b3-sampled".to_string(), "0".to_string()),
+        ]
+    );
+    assert!(
+        single
+            .get("traceparent")
+            .is_some_and(|value| value.ends_with("-00"))
+    );
+}
+
+/// A `tracestate` beside an unparseable `traceparent` has no parent to belong
+/// to: the fresh root this hop mints neither adopts it as its own state (W3C
+/// Trace Context) nor forwards it beside the new `traceparent`.
+#[tokio::test]
+async fn a_fresh_root_never_inherits_an_orphan_tracestate() {
+    for sampling in [0.0, 100.0] {
+        let plugin = WorkloadMetrics::new(&json!({"sampling_percentage": sampling}))
+            .expect("tracing workload metrics");
+        let mut ctx =
+            RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+        let mut headers = HashMap::from([
+            ("traceparent".to_string(), "malformed".to_string()),
+            ("tracestate".to_string(), "vendor=value".to_string()),
+        ]);
+        ctx.headers = headers.clone();
+        plugin.before_proxy(&mut ctx, &mut headers).await;
+        assert!(
+            !ctx.metadata.contains_key("tracestate"),
+            "{sampling}: orphan tracestate attached to the fresh root"
+        );
+        let traceparent = headers.get("traceparent").expect("fresh root forwarded");
+        assert_ne!(traceparent, "malformed");
+        assert!(
+            headers
+                .keys()
+                .all(|name| !name.eq_ignore_ascii_case("tracestate")),
+            "{sampling}: orphan tracestate forwarded beside the fresh root"
+        );
+    }
+}
+
+/// A malformed single-header `b3` carries no trace identifiers: an unsampled
+/// request forwards only the deny decision, so identical requests keep
+/// identical backend-visible B3 headers (issue #7779).
+#[tokio::test]
+async fn a_malformed_b3_header_is_not_treated_as_trace_ids() {
+    let plugin = WorkloadMetrics::new(&json!({"sampling_percentage": 0.0}))
+        .expect("unsampled workload metrics");
+    let mut forwarded = Vec::new();
+    for _ in 0..2 {
+        let mut ctx =
+            RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+        let mut headers = HashMap::from([("b3".to_string(), "not-set".to_string())]);
+        ctx.headers = headers.clone();
+        plugin.before_proxy(&mut ctx, &mut headers).await;
+        forwarded.push(b3_headers(&headers));
+    }
+    assert_eq!(forwarded[0], forwarded[1]);
+    assert_eq!(
+        forwarded[0],
+        vec![
+            ("b3".to_string(), "0".to_string()),
+            ("x-b3-sampled".to_string(), "0".to_string()),
+        ]
+    );
+}
+
+/// A metrics-only instance owns no trace context: it never writes the W3C
+/// headers, even when another instance left a parent in metadata, so it
+/// cannot replace a later transform's sampling decision with that parent.
+#[tokio::test]
+async fn a_metrics_only_instance_never_writes_w3c_headers() {
+    let plugin = WorkloadMetrics::new(&json!({})).expect("metrics-only workload metrics");
+    let mut ctx = RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+    ctx.metadata.insert(
+        "traceparent".to_string(),
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00".to_string(),
+    );
+    ctx.metadata
+        .insert("tracestate".to_string(), "vendor=value".to_string());
+    let original = HashMap::from([("x-b3-sampled".to_string(), "1".to_string())]);
+    let mut headers = original.clone();
+    plugin.before_proxy(&mut ctx, &mut headers).await;
+    assert_eq!(headers, original);
+}
