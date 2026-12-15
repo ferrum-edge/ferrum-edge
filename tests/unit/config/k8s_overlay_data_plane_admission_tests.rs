@@ -16,11 +16,15 @@ use ferrum_edge::_test_support::{
     CpPublicationGate, K8sOverlaySlot, empty_k8s_overlay_slot, publish_k8s_reconcile,
     store_accepted_k8s_overlay,
 };
-use ferrum_edge::config::types::{GatewayConfig, K8sMeshOverlay, Proxy};
+use ferrum_edge::config::types::{
+    FrontendTlsCertificateSource, GatewayConfig, K8sMeshOverlay, Proxy,
+};
 use ferrum_edge::grpc::cp_server::{CpScope, DpNodeRegistry, NamespaceBroadcasts};
 use ferrum_edge::grpc::mesh_registry::MeshNodeRegistry;
 use ferrum_edge::grpc::mesh_server::MeshConfigBroadcast;
-use ferrum_edge::modes::mesh::config::{MeshConfig, MeshVirtualServiceHttpRoutes};
+use ferrum_edge::modes::mesh::config::{
+    MeshConfig, MeshVirtualServiceHttpRoutes, MeshWaypointServiceRef,
+};
 use serde_json::json;
 use tokio::sync::broadcast;
 
@@ -298,4 +302,120 @@ fn a_contained_namespace_keeps_the_mesh_binding_of_its_restored_route() {
         live_binding_namespaces(&harness),
         vec!["ferrum".to_string()]
     );
+}
+
+fn ferrum_route_binding_with_targets(targets: &[(&str, &str)]) -> MeshVirtualServiceHttpRoutes {
+    let targets: Vec<_> = targets
+        .iter()
+        .map(|(namespace, name)| json!({ "namespace": namespace, "name": name }))
+        .collect();
+    serde_json::from_value(json!({
+        "name": "api",
+        "namespace": "ferrum",
+        "export_to": ["*"],
+        "proxy_ids": [FERRUM_ROUTE],
+        "authorized_cross_namespace_targets": targets,
+    }))
+    .expect("binding fixture")
+}
+
+#[test]
+fn a_contained_namespace_narrows_restored_binding_targets_to_current_authorization() {
+    let harness = Harness::new(active_with_db_proxy());
+    let mut first = translation("/other", "/b1");
+    first.k8s_mesh_overlay = K8sMeshOverlay::authoritative_translation();
+    first.mesh = Some(Box::new(MeshConfig {
+        virtual_service_http_routes: vec![ferrum_route_binding_with_targets(&[
+            ("team-b", "svc-keep"),
+            ("team-b", "svc-revoked"),
+        ])],
+        ..MeshConfig::default()
+    }));
+    assert!(harness.publish(&first).is_some());
+
+    // `ferrum` collides with the database proxy while `svc-revoked`'s
+    // cross-namespace authorization is withdrawn. Containment restores the
+    // previous route and binding, but narrows its cross-namespace targets to
+    // what the current translation still authorizes.
+    let mut second = translation("/api", "/b2");
+    second.k8s_mesh_overlay = K8sMeshOverlay::authoritative_translation();
+    second.mesh = Some(Box::new(MeshConfig {
+        virtual_service_http_routes: vec![ferrum_route_binding_with_targets(&[(
+            "team-b", "svc-keep",
+        )])],
+        ..MeshConfig::default()
+    }));
+    assert!(harness.publish(&second).is_some());
+    assert_eq!(harness.live_path(FERRUM_ROUTE).as_deref(), Some("/other"));
+    assert_eq!(harness.live_path(TEAM_B_ROUTE).as_deref(), Some("/b2"));
+    let live = harness.config_arc.load_full();
+    let binding = live
+        .mesh
+        .as_ref()
+        .and_then(|mesh| {
+            mesh.virtual_service_http_routes
+                .iter()
+                .find(|binding| binding.namespace == "ferrum" && binding.name == "api")
+        })
+        .expect("restored ferrum binding");
+    assert_eq!(
+        binding.authorized_cross_namespace_targets,
+        vec![MeshWaypointServiceRef {
+            namespace: "team-b".to_string(),
+            name: "svc-keep".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn containment_does_not_resurrect_a_single_frontend_certificate_another_namespace_withdrew() {
+    let harness = Harness::new(active_with_db_proxy());
+    let mut first = translation("/other", "/b1");
+    first.frontend_tls_cert_path = Some("k8s://team-b/edge#tls.crt".to_string());
+    first.frontend_tls_key_path = Some("k8s://team-b/edge#tls.key".to_string());
+    first.frontend_tls_source_namespace = Some("team-b".to_string());
+    first.frontend_tls_certificate_sources = vec![FrontendTlsCertificateSource {
+        namespace: "team-b".to_string(),
+        gateway: "edge".to_string(),
+        listener: "https".to_string(),
+        cert_path: "k8s://team-b/edge#tls.crt".to_string(),
+        key_path: "k8s://team-b/edge#tls.key".to_string(),
+        default_certificate: true,
+        ..Default::default()
+    }];
+    assert!(harness.publish(&first).is_some());
+    assert_eq!(
+        harness
+            .config_arc
+            .load()
+            .frontend_tls_source_namespace
+            .as_deref(),
+        Some("team-b")
+    );
+
+    // `team-b` withdraws its Gateway certificate while `ferrum` introduces an
+    // HTTPS certificate and collides with the database proxy. Containing
+    // `ferrum` strips `ferrum`'s certificate without bringing back `team-b`'s
+    // withdrawn single-certificate block.
+    let mut second = translation("/api", "/b2");
+    second.frontend_tls_cert_path = Some("k8s://ferrum/edge#tls.crt".to_string());
+    second.frontend_tls_key_path = Some("k8s://ferrum/edge#tls.key".to_string());
+    second.frontend_tls_source_namespace = Some("ferrum".to_string());
+    second.frontend_tls_certificate_sources = vec![FrontendTlsCertificateSource {
+        namespace: "ferrum".to_string(),
+        gateway: "edge".to_string(),
+        listener: "https".to_string(),
+        cert_path: "k8s://ferrum/edge#tls.crt".to_string(),
+        key_path: "k8s://ferrum/edge#tls.key".to_string(),
+        default_certificate: true,
+        ..Default::default()
+    }];
+    assert!(harness.publish(&second).is_some());
+    assert_eq!(harness.live_path(FERRUM_ROUTE).as_deref(), Some("/other"));
+    assert_eq!(harness.live_path(TEAM_B_ROUTE).as_deref(), Some("/b2"));
+    let live = harness.config_arc.load_full();
+    assert!(live.frontend_tls_certificate_sources.is_empty());
+    assert_eq!(live.frontend_tls_cert_path, None);
+    assert_eq!(live.frontend_tls_key_path, None);
+    assert_eq!(live.frontend_tls_source_namespace, None);
 }
