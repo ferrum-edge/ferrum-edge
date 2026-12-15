@@ -3549,8 +3549,9 @@ fn node_waypoint_udp_listener_proxy(
         listen_port: Some(listen_port),
         // Frontend DTLS termination is the ONLY difference between the two
         // flavors; `passthrough` stays false so the listener runs the ordinary
-        // `on_stream_connect` chain (that is where `mesh_authz` evaluates the
-        // attributed source pod's scoped policies).
+        // `on_stream_connect` chain (that is where `mesh_authz` authorizes the
+        // session: the attributed source pod supplies the principal, and the
+        // scoped policies are the destination workloads').
         frontend_tls: terminates_dtls,
         passthrough: false,
         udp_idle_timeout_seconds: 60,
@@ -3627,10 +3628,11 @@ fn node_waypoint_udp_listener_upstream(
 /// Issue #3286 supplies that identity: the datapath attributes each datagram to
 /// exactly one enrolled pod from the kernel-reported ingress interface plus the
 /// node-agent-published source address, and stamps that pod's
-/// `PolicyScopeCache` before `mesh_authz` evaluates
+/// `PolicyScopeCache` and principal before `mesh_authz` evaluates
 /// ([`crate::proxy::node_waypoint_udp_identity`]). Where that channel is
-/// available the ports stay UP and scoped policy is ENFORCED per source
-/// workload — an unattributable session is denied individually instead of the
+/// available the ports stay UP: each session is attributed to its source pod
+/// and authorized against the scoped policy of the destination workloads it
+/// relays to — an unattributable session is denied individually instead of the
 /// whole surface being removed.
 ///
 /// The suppression remains, unchanged, wherever the channel cannot exist (a
@@ -21617,9 +21619,17 @@ fn proxy_id_trigger_leaves(ids: &[&str]) -> Vec<serde_json::Value> {
 
 /// Build a single `jwks_auth` provider configuration from a [`MeshJwtRule`].
 fn build_jwks_provider_config(rule: &MeshJwtRule) -> Option<serde_json::Value> {
+    // `allow_id_tokens: true` keeps Istio's RequestAuthentication semantics:
+    // a JWT is valid when its issuer, audience and signing key match,
+    // whatever its token type, so a gateway that forwards an OpenID Connect
+    // ID token as the bearer keeps working. A directly configured `jwks_auth`
+    // refuses ID tokens by default and offers `required_token_types` /
+    // `required_claims`; `MeshJwtRule` is a CP/DP wire shape and carries no
+    // token-type policy.
     let mut provider = serde_json::json!({
         "issuer": rule.issuer,
         "forward_original_token": rule.forward_original_token,
+        "allow_id_tokens": true,
     });
 
     if let Some(uri) = &rule.jwks_uri {
@@ -22659,9 +22669,10 @@ async fn arm_mesh_runtime_startup(
                 registry_dir = %sanitize_startup_scalar(
                     env_config.mesh_node_waypoint_pod_registry_dir.as_str()
                 ),
-                "Node-waypoint UDP/DTLS source-identity attribution enabled; \
-                 namespace/selector-scoped AuthorizationPolicy is enforced per source pod \
-                 instead of disabling UDP/DTLS service ports"
+                "Node-waypoint UDP/DTLS source-identity attribution enabled; sessions are \
+                 attributed per source pod and authorized against the destination workloads' \
+                 namespace/selector-scoped AuthorizationPolicy instead of disabling UDP/DTLS \
+                 service ports"
             );
             owner.push_mesh_background(tokio::spawn(async move {
                 manager.run(manager_shutdown).await;
@@ -23382,10 +23393,15 @@ async fn arm_mesh_runtime_startup(
 
     // By default inbound mTLS remains a startup-only decision (`inbound_mtls_mode`
     // and `validate_egress_gateway_mtls_config` resolved earlier, before the
-    // CA-backend SVID source started). When the opt-in live reload flag is
-    // enabled, the mesh accept loops read the authoritative
-    // `proxy_state.mesh_inbound_tls_policy` on every accept and slice apply may
-    // atomically swap the inbound fallback + per-port ServerConfigs/modes.
+    // CA-backend SVID source started), with one exception: a Sidecar whose
+    // startup slice did not resolve its own workload adopts, ONCE, the posture
+    // the first slice that does resolve it selects, and only when that posture
+    // is no weaker on any port than the startup one (tighten-only; see
+    // `start_mesh_slice_apply_task`). Until then it serves the posture resolved
+    // here. When the opt-in live reload flag is enabled, slice apply may
+    // atomically swap the inbound fallback + per-port ServerConfigs/modes on
+    // every slice. Either way the mesh accept loops read the authoritative
+    // `proxy_state.mesh_inbound_tls_policy` on every accept.
     //
     // The inbound server identity resolves from `proxy_state.gateway_svid_bundle`:
     // the CA-backend SVID source (started above) installs its issued SVID there,
@@ -24361,6 +24377,228 @@ fn resolve_inbound_mtls_modes_by_port(
         .filter(|port| local_ports.contains(port))
         .map(|port| (port, slice.resolve_inbound_mtls_mode_fail_closed(port)))
         .collect()
+}
+
+/// Whether `slice` resolves this sidecar's own workload: the workload the
+/// PeerAuthentication selector policies and the per-port overrides are judged
+/// against. Uses the same local-workload resolution as
+/// [`selectable_inbound_peer_auth_ports`].
+fn slice_resolves_local_workload(slice: &MeshSlice, runtime: &MeshRuntimeConfig) -> bool {
+    let Some(local_spiffe) = runtime.workload_spiffe_id.as_deref() else {
+        return false;
+    };
+    let local_workload_src = slice
+        .local_inbound_workloads
+        .as_deref()
+        .unwrap_or(slice.workloads.as_slice());
+    let local_cluster = slice
+        .multi_cluster
+        .as_ref()
+        .and_then(|multi_cluster| multi_cluster.local_cluster.as_deref());
+    !crate::modes::mesh::slice::resolve_local_workloads(
+        local_workload_src,
+        local_spiffe,
+        &slice.labels,
+        local_cluster,
+    )
+    .is_empty()
+}
+
+/// Whether a Sidecar whose PeerAuthentication TLS reload is disabled still
+/// owes its inbound posture to its own workload. An injected pod is published
+/// only once Ready, and its sidecar must start first, so the startup slice
+/// usually lacks the pod: its selector PeerAuthentications and app ports are
+/// missing and the startup posture is not the one its policies resolve to.
+fn awaits_local_workload_inbound_posture(
+    startup_slice: Option<&MeshSlice>,
+    runtime: &MeshRuntimeConfig,
+    live_reload_enabled: bool,
+) -> bool {
+    runtime.topology == MeshTopology::Sidecar
+        && runtime.has_inbound_tls_termination_listener()
+        && !live_reload_enabled
+        && runtime.workload_spiffe_id.is_some()
+        && !startup_slice.is_some_and(|slice| slice_resolves_local_workload(slice, runtime))
+}
+
+/// Test seam: whether a Sidecar that started from `startup_slice` adopts its
+/// inbound PeerAuthentication posture once from `next_slice`.
+#[doc(hidden)]
+pub fn adopts_local_workload_inbound_posture_for_test(
+    startup_slice: Option<&MeshSlice>,
+    next_slice: &MeshSlice,
+    runtime: &MeshRuntimeConfig,
+    live_reload_enabled: bool,
+) -> bool {
+    awaits_local_workload_inbound_posture(startup_slice, runtime, live_reload_enabled)
+        && slice_resolves_local_workload(next_slice, runtime)
+}
+
+/// Whether `candidate` is LESS restrictive than `in_force`, in the
+/// PeerAuthentication order `Disable` < `Permissive` < `Strict`. This is the
+/// same ranking the fail-secure same-tier tie-break uses
+/// (`slice::peer_auth_mtls_restrictiveness`); a stray
+/// `Unset` ranks as `Strict`, so it can only make a comparison stricter.
+fn inbound_mtls_mode_is_weaker(candidate: config::MtlsMode, in_force: config::MtlsMode) -> bool {
+    crate::modes::mesh::slice::peer_auth_mtls_restrictiveness(candidate)
+        > crate::modes::mesh::slice::peer_auth_mtls_restrictiveness(in_force)
+}
+
+/// The mode an inbound posture applies to `app_port`: its port-level entry,
+/// else the listener fallback. Mirrors the accept loop's and the post-route
+/// gate's lookup in `crate::proxy`.
+fn inbound_mtls_mode_for_app_port(
+    default_mode: config::MtlsMode,
+    modes_by_port: &std::collections::BTreeMap<u16, config::MtlsMode>,
+    app_port: u16,
+) -> config::MtlsMode {
+    modes_by_port
+        .get(&app_port)
+        .copied()
+        .unwrap_or(default_mode)
+}
+
+/// Whether adopting the inbound posture `slice` resolves would make NOTHING
+/// less restrictive than the posture `in_force` (tighten-only adoption).
+///
+/// The candidate is exactly what the reload path would publish: the listener
+/// fallback and the per-app-port table, with the topology's effective-mode
+/// escalation applied. It is compared, in the order `Disable` < `Permissive`
+/// < `Strict`, at:
+///
+/// - the listener fallback itself (every port neither table names);
+/// - every app port either table names, each side falling back to its OWN
+///   listener default when it has no entry for that port, so a port that
+///   would newly be served under a weaker mode than the listener default now
+///   in force counts as weaker.
+///
+/// The captured-listener-port alias table is not compared: every accepted
+/// slice publishes the slice's own alias table whether or not it adopts
+/// (`publish_mesh_inbound_app_port_aliases`), so both outcomes translate a
+/// captured port to the same app port, and the app-port comparison above
+/// already covers that lookup. Any port where the candidate would be weaker
+/// refuses the adoption; an equal posture counts as no weaker.
+fn local_workload_inbound_posture_tightens(
+    in_force: &crate::proxy::MeshInboundTlsPolicy,
+    slice: &MeshSlice,
+    runtime: &MeshRuntimeConfig,
+) -> bool {
+    let candidate_default = effective_inbound_mtls_mode_for_topology(
+        resolve_inbound_mtls_mode(Some(slice)),
+        runtime.topology,
+    );
+    let candidate_modes = effective_inbound_mtls_modes_for_topology(
+        &resolve_inbound_mtls_modes_by_port(Some(slice), runtime),
+        runtime.topology,
+    );
+    if inbound_mtls_mode_is_weaker(candidate_default, in_force.default_mode) {
+        return false;
+    }
+    !in_force
+        .modes_by_port
+        .keys()
+        .chain(candidate_modes.keys())
+        .any(|app_port| {
+            inbound_mtls_mode_is_weaker(
+                inbound_mtls_mode_for_app_port(candidate_default, &candidate_modes, *app_port),
+                inbound_mtls_mode_for_app_port(
+                    in_force.default_mode,
+                    &in_force.modes_by_port,
+                    *app_port,
+                ),
+            )
+        })
+}
+
+/// Test seam for `local_workload_inbound_posture_tightens`.
+#[doc(hidden)]
+pub fn local_workload_inbound_posture_tightens_for_test(
+    in_force: &crate::proxy::MeshInboundTlsPolicy,
+    slice: &MeshSlice,
+    runtime: &MeshRuntimeConfig,
+) -> bool {
+    local_workload_inbound_posture_tightens(in_force, slice, runtime)
+}
+
+/// How an applied slice treats the inbound PeerAuthentication TLS posture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeshInboundTlsRebuild {
+    /// PeerAuthentication TLS live reload is disabled: the posture stays as
+    /// resolved at startup (or as last adopted).
+    Fixed,
+    /// `FERRUM_MESH_PEER_AUTH_LIVE_RELOAD_ENABLED`: every slice rebuilds it.
+    LiveReload,
+    /// The one-time, tighten-only adoption of the posture this sidecar's own
+    /// workload selects, on the first slice that publishes that workload.
+    LocalWorkloadAdoption,
+}
+
+impl MeshInboundTlsRebuild {
+    fn from_live_reload(live_reload_enabled: bool) -> Self {
+        if live_reload_enabled {
+            Self::LiveReload
+        } else {
+            Self::Fixed
+        }
+    }
+
+    fn rebuilds_posture(self) -> bool {
+        !matches!(self, Self::Fixed)
+    }
+}
+
+/// Window for the two one-time-adoption notices below. A sidecar stays
+/// pending for as long as its own workload's posture would relax the one in
+/// force (or its adoption keeps being refused), and every slice the control
+/// plane pushes in that state re-evaluates it, so repeat each notice at most
+/// once a minute.
+const LOCAL_WORKLOAD_POSTURE_NOTICE_WINDOW_MS: u64 = 60_000;
+
+static LOCAL_WORKLOAD_POSTURE_KEPT_NOTICE: AtomicLogRateLimiter =
+    AtomicLogRateLimiter::with_window_ms(LOCAL_WORKLOAD_POSTURE_NOTICE_WINDOW_MS);
+
+static LOCAL_WORKLOAD_POSTURE_REFUSED_NOTICE: AtomicLogRateLimiter =
+    AtomicLogRateLimiter::with_window_ms(LOCAL_WORKLOAD_POSTURE_NOTICE_WINDOW_MS);
+
+/// Rate-limited notice that a slice resolving this sidecar's own workload was
+/// applied WITHOUT adopting its inbound posture, because that posture would
+/// relax the one in force. The slice takes the ordinary fixed-posture path.
+fn note_local_workload_posture_kept(slice: &MeshSlice) {
+    let now_ms = crate::socket_opts::monotonic_now_ms();
+    let Some(suppressed) = LOCAL_WORKLOAD_POSTURE_KEPT_NOTICE.on_event(now_ms) else {
+        return;
+    };
+    info!(
+        mesh_slice_version = %sanitize_startup_scalar(slice.version.to_string()),
+        suppressed,
+        "Keeping the startup inbound PeerAuthentication posture: the posture this sidecar's \
+         own workload selects would be less restrictive on at least one port, and the \
+         one-time adoption only tightens. A relaxing policy takes effect after a restart or \
+         with FERRUM_MESH_PEER_AUTH_LIVE_RELOAD_ENABLED"
+    );
+}
+
+/// Rate-limited warning that the one-time adoption was refused and its slice
+/// with it. The adoption stays pending, so the next slice tries again.
+fn warn_local_workload_posture_adoption_refused(
+    slice: &MeshSlice,
+    outcome: MeshSliceRuntimeOutcome,
+) {
+    let now_ms = crate::socket_opts::monotonic_now_ms();
+    let Some(suppressed) = LOCAL_WORKLOAD_POSTURE_REFUSED_NOTICE.on_event(now_ms) else {
+        return;
+    };
+    warn!(
+        mesh_slice_version = %sanitize_startup_scalar(slice.version.to_string()),
+        reason = outcome
+            .reject_reason()
+            .map_or("none", MeshSliceRuntimeRejectReason::as_metric_label),
+        suppressed,
+        "Refused the mesh slice that publishes this sidecar's own workload: the one-time \
+         adoption of the stricter inbound PeerAuthentication posture it selects could not be \
+         applied. The last accepted configuration and inbound posture stay in force; the \
+         next slice retries the adoption"
+    );
 }
 
 /// When PeerAuthentication TLS reload is disabled, the startup table is fixed.
@@ -25956,8 +26194,16 @@ fn load_mesh_frontend_tls(
     // gateway CRLs are threaded in so inbound mesh peers get the same
     // end-entity revocation enforcement the operator-CA path already applies
     // (empty CRLs => no revocation checking, unchanged behavior).
+    //
+    // The verifier is built from the topology-EFFECTIVE mode: EgressGateway
+    // escalates PERMISSIVE to a required client certificate (see
+    // `resolve_mesh_inbound_client_auth`), and the installed verifier is what
+    // rustls enforces. Building it from the raw PERMISSIVE mode made it
+    // optional, so a cert-less client completed the egress handshake while the
+    // resolver reported `Required`.
     let admission = Arc::clone(mesh_inbound_admission);
-    let spiffe_verifier = mesh_inbound_spiffe_verifier(spiffe_bundle_slot, mtls_mode, admission);
+    let peer_mode = effective_inbound_mtls_mode_for_topology(mtls_mode, topology);
+    let spiffe_verifier = mesh_inbound_spiffe_verifier(spiffe_bundle_slot, peer_mode, admission);
 
     let client_ca_bundle_path = client_ca_bundle
         .map(|bundle| bundle.path.as_str())
@@ -26416,6 +26662,7 @@ fn plan_mesh_inbound_tls_reload(
         runtime_trust_overlay_slot,
         production,
         has_termination_listener,
+        false,
     )
 }
 
@@ -26435,14 +26682,41 @@ fn plan_mesh_inbound_tls_reload_with_federation(
     // Precomputed once by the apply task (topology is process-fixed) so the reload
     // path does not re-derive `runtime.listener_plan()` on every slice apply.
     has_termination_listener: bool,
+    // The one-time Sidecar adoption changes the resolved modes only. Without
+    // live reload the client CA bundle stays a restart-required input, so the
+    // bundle in force is kept rather than re-read from its path.
+    keep_client_ca_in_force: bool,
 ) -> Option<MeshInboundTlsReloadPlan> {
     let port_modes = resolve_inbound_mtls_modes_by_port(Some(slice), runtime);
-    let mut next_snapshot = match mesh_inbound_tls_reload_snapshot_for_listener(
-        &proxy_state.env_config,
-        mtls_mode,
-        port_modes,
-        has_termination_listener,
-    ) {
+    let next_modes_need_client_ca = startup_security::mesh_inbound_modes_need_client_ca(
+        mtls_mode != config::MtlsMode::Disable,
+        port_modes
+            .values()
+            .any(|mode| *mode != config::MtlsMode::Disable),
+    );
+    // Read the bundle only when none is in force (for example the startup
+    // posture was DISABLE and needed none).
+    let client_ca_in_force =
+        if keep_client_ca_in_force && has_termination_listener && next_modes_need_client_ca {
+            last_snapshot.and_then(|snapshot| snapshot.client_ca_bundle.clone())
+        } else {
+            None
+        };
+    let next_snapshot_result = match client_ca_in_force {
+        Some(client_ca_bundle) => Ok(MeshInboundTlsReloadSnapshot {
+            mtls_mode,
+            port_modes,
+            app_port_by_orig_dst_port: std::collections::BTreeMap::new(),
+            client_ca_bundle: Some(client_ca_bundle),
+        }),
+        None => mesh_inbound_tls_reload_snapshot_for_listener(
+            &proxy_state.env_config,
+            mtls_mode,
+            port_modes,
+            has_termination_listener,
+        ),
+    };
+    let mut next_snapshot = match next_snapshot_result {
         Ok(snapshot) => snapshot,
         Err(error) => {
             warn!(
@@ -27275,7 +27549,7 @@ async fn apply_mesh_slice_generation(
     revision_apply_token: Option<revision::MeshRevisionApplyToken>,
     federation_snapshot: &federation::FederationSnapshot,
     remote_snapshot: &multicluster::RemoteEndpointSnapshot,
-    live_reload_enabled: bool,
+    inbound_tls_rebuild: MeshInboundTlsRebuild,
     inbound_tls_reload: &mut MeshInboundTlsReloadState,
     has_termination_listener: bool,
     last_applied_slice: &mut Option<Arc<MeshSlice>>,
@@ -27288,6 +27562,9 @@ async fn apply_mesh_slice_generation(
         warn!("Mesh slice lost revision apply permission before proxy preparation");
         return MeshSliceRuntimeOutcome::Rejected(MeshSliceRuntimeRejectReason::ConfigBuild);
     };
+    // Live reload and the one-time local-workload adoption both rebuild the
+    // inbound posture through the same plan; only the fixed path skips it.
+    let live_reload_enabled = inbound_tls_rebuild.rebuilds_posture();
     if has_termination_listener && !live_reload_enabled {
         let fixed_policy = proxy_state.mesh_inbound_tls_policy.load();
         if let Some((port, mode)) = newly_selectable_inbound_peer_auth_port_requires_reload(
@@ -27339,6 +27616,7 @@ async fn apply_mesh_slice_generation(
                 inbound_tls_reload.runtime_trust_overlay_slot.as_ref(),
                 inbound_tls_reload.production,
                 has_termination_listener,
+                inbound_tls_rebuild == MeshInboundTlsRebuild::LocalWorkloadAdoption,
             )
             .map(|plan| (mtls_mode, plan))
         })
@@ -27346,10 +27624,21 @@ async fn apply_mesh_slice_generation(
         None
     };
     if live_reload_enabled && live_reload.is_none() {
-        warn!(
-            mesh_slice_version = %sanitize_startup_scalar(base_slice.version.to_string()),
-            "Rejected mesh slice before proxy config apply because inbound mTLS live reload preparation failed"
-        );
+        if inbound_tls_rebuild == MeshInboundTlsRebuild::LocalWorkloadAdoption {
+            // The apply task reports a refused one-time adoption itself,
+            // rate-limited (`warn_local_workload_posture_adoption_refused`).
+            debug!(
+                mesh_slice_version = %sanitize_startup_scalar(base_slice.version.to_string()),
+                "Rejected mesh slice before proxy config apply because the one-time adoption of \
+                 this sidecar's own workload inbound posture could not rebuild the inbound TLS \
+                 listener"
+            );
+        } else {
+            warn!(
+                mesh_slice_version = %sanitize_startup_scalar(base_slice.version.to_string()),
+                "Rejected mesh slice before proxy config apply because inbound mTLS live reload preparation failed"
+            );
+        }
         return MeshSliceRuntimeOutcome::Rejected(MeshSliceRuntimeRejectReason::TlsReload);
     }
     let staged_inbound_spiffe = if live_reload_enabled {
@@ -27634,6 +27923,20 @@ fn start_mesh_slice_apply_task(
         let mut federation_updates = mesh_state.federation_store().subscribe();
         let mut remote_endpoint_updates = mesh_state.remote_endpoint_store().subscribe();
         let mut last_applied_slice = initial_applied_mesh_slice;
+        // Without PeerAuthentication TLS reload the inbound posture is fixed at
+        // startup. When the startup slice lacked this sidecar's own workload,
+        // the first slice that resolves it AND whose posture is no weaker on
+        // any port than the one in force is applied once through the reload
+        // path (tighten-only adoption). A slice whose posture would relax it
+        // takes the ordinary fixed path and leaves the adoption pending, so a
+        // later tightening slice is still adopted; nothing re-drives the loop
+        // but a new slice or overlay change, so pending costs one comparison
+        // per such update and its notice is rate-limited.
+        let mut local_workload_posture_pending = awaits_local_workload_inbound_posture(
+            last_applied_slice.as_deref(),
+            &runtime,
+            proxy_state.env_config.mesh_peer_auth_live_reload_enabled,
+        );
         let mut last_applied_federation_revision = *federation_updates.borrow();
         let mut last_applied_remote_revision = *remote_endpoint_updates.borrow();
         loop {
@@ -27705,6 +28008,24 @@ fn start_mesh_slice_apply_task(
                     // can fall back to re-applying the overlay against the slice
                     // the proxy is actually serving (codex F7.2 round-4).
                     let last_accepted_base = last_applied_slice.clone();
+                    let adopt_local_workload_posture = local_workload_posture_pending
+                        && slice_resolves_local_workload(slice, &runtime)
+                        && {
+                            let tightens = local_workload_inbound_posture_tightens(
+                                &proxy_state.mesh_inbound_tls_policy.load(),
+                                slice,
+                                &runtime,
+                            );
+                            if !tightens {
+                                note_local_workload_posture_kept(slice);
+                            }
+                            tightens
+                        };
+                    let inbound_tls_rebuild = if adopt_local_workload_posture {
+                        MeshInboundTlsRebuild::LocalWorkloadAdoption
+                    } else {
+                        MeshInboundTlsRebuild::from_live_reload(live_reload_enabled)
+                    };
                     let received_outcome = apply_mesh_slice_generation(
                         &mesh_state,
                         &proxy_state,
@@ -27713,13 +28034,33 @@ fn start_mesh_slice_apply_task(
                         revision_apply_token,
                         &federation_snapshot,
                         &remote_snapshot,
-                        live_reload_enabled,
+                        inbound_tls_rebuild,
                         &mut inbound_tls_reload,
                         has_termination_listener,
                         &mut last_applied_slice,
                         &dns_proxy,
                     )
                     .await;
+                    // A refused adoption refuses the slice exactly as live
+                    // reload does: the last accepted generation stays in force
+                    // and the next slice adopts again. Applying the slice with
+                    // the startup posture instead would serve the workload
+                    // under a posture its policies do not select.
+                    if adopt_local_workload_posture {
+                        if received_outcome.accepted() {
+                            local_workload_posture_pending = false;
+                            info!(
+                                mesh_slice_version = %sanitize_startup_scalar(
+                                    slice.version.to_string()
+                                ),
+                                "Resolved the inbound PeerAuthentication posture from a published \
+                                 workload matching this sidecar's identity; no port is less \
+                                 restrictive than before"
+                            );
+                        } else {
+                            warn_local_workload_posture_adoption_refused(slice, received_outcome);
+                        }
+                    }
                     let received_accepted = received_outcome.accepted();
                     // Issue #4812: publish the REFUSAL so the configuration
                     // consumer can report it to the control plane. Acceptance
@@ -27797,7 +28138,7 @@ fn start_mesh_slice_apply_task(
                             mesh_state.begin_revision_apply(base.as_ref()),
                             &federation_snapshot,
                             &remote_snapshot,
-                            live_reload_enabled,
+                            MeshInboundTlsRebuild::from_live_reload(live_reload_enabled),
                             &mut inbound_tls_reload,
                             has_termination_listener,
                             &mut last_applied_slice,
@@ -32353,7 +32694,7 @@ mod tests {
                 service_udp_stream_ports(dns).len(),
                 1,
                 "with per-datagram source attribution the UDP service port must stay routable; \
-                 scoped policy is enforced per source pod at the session boundary instead"
+                 sessions are attributed per source pod and authorized at the session boundary"
             );
         } else {
             assert!(
@@ -32935,7 +33276,7 @@ mod tests {
                 service_udp_stream_ports(dns).len(),
                 1,
                 "an operator authz override does not change the attribution channel: the UDP \
-                 service path stays routable and is enforced per source pod"
+                 service path stays routable and is authorized per session"
             );
         } else {
             assert!(
@@ -43316,6 +43657,533 @@ mod tests {
             .expect("apply task should join");
     }
 
+    // ── One-time, tighten-only adoption of a Sidecar's own workload posture ──
+    //
+    // These drive the real apply loop (`start_mesh_slice_apply_task`) with
+    // PeerAuthentication TLS live reload off and a startup slice that lacks the
+    // sidecar's own workload, the shape an injected pod starts with.
+
+    fn local_workload_adoption_runtime() -> MeshRuntimeConfig {
+        let mut runtime = test_mesh_runtime_config();
+        runtime.inbound_listen_addr = "127.0.0.1:15006".parse().unwrap();
+        runtime.workload_spiffe_id = Some(workload("reviews", "reviews").spiffe_id.to_string());
+        runtime
+    }
+
+    fn local_workload_adoption_env(
+        live_reload_enabled: bool,
+        client_ca_bundle_path: &str,
+    ) -> EnvConfig {
+        EnvConfig {
+            mesh_peer_auth_live_reload_enabled: live_reload_enabled,
+            frontend_tls_cert_path: Some("tests/certs/server.crt".to_string()),
+            frontend_tls_key_path: Some("tests/certs/server.key".to_string()),
+            frontend_tls_client_ca_bundle_path: Some(client_ca_bundle_path.to_string()),
+            pool_warmup_enabled: false,
+            shutdown_drain_seconds: 0,
+            ..EnvConfig::default()
+        }
+    }
+
+    /// The startup slice an injected sidecar usually gets: its own workload is
+    /// not published yet, so only the namespace policy reaches it.
+    fn startup_slice_without_local_workload(namespace_mode: config::MtlsMode) -> MeshSlice {
+        MeshSlice {
+            version: "startup-without-own-workload".to_string(),
+            labels: BTreeMap::new(),
+            workloads: Vec::new(),
+            ..slice_with_peer_auths(vec![peer_auth_with_workload_mode(namespace_mode)])
+        }
+    }
+
+    fn reviews_selector_peer_auth(
+        name: &str,
+        mode: config::MtlsMode,
+    ) -> config::PeerAuthentication {
+        config::PeerAuthentication {
+            name: name.to_string(),
+            namespace: "default".to_string(),
+            scope: reviews_peer_auth_scope(),
+            mtls_mode: mode,
+            port_overrides: HashMap::new(),
+        }
+    }
+
+    /// A slice that publishes the sidecar's own workload with the namespace
+    /// policy plus `selector` (policies selecting that workload).
+    fn slice_with_local_workload(
+        version: &str,
+        namespace_mode: config::MtlsMode,
+        selector: Vec<config::PeerAuthentication>,
+    ) -> MeshSlice {
+        let mut peer_auths = vec![peer_auth_with_workload_mode(namespace_mode)];
+        peer_auths.extend(selector);
+        MeshSlice {
+            version: version.to_string(),
+            ..slice_with_peer_auths(peer_auths)
+        }
+    }
+
+    struct LocalWorkloadAdoptionHarness {
+        proxy_state: ProxyState,
+        mesh_state: MeshRuntimeState,
+        shutdown_tx: crate::overload::ShutdownSender,
+        apply_task: JoinHandle<()>,
+    }
+
+    impl LocalWorkloadAdoptionHarness {
+        /// Start the apply loop as mesh startup would: the posture resolved from
+        /// `startup_slice` is published as the one in force, and the startup TLS
+        /// snapshot carries the same mode.
+        fn start(env: EnvConfig, startup_mode: config::MtlsMode, startup_slice: MeshSlice) -> Self {
+            let proxy_state = make_test_proxy_state_with_env(GatewayConfig::default(), env.clone());
+            proxy_state.publish_mesh_inbound_tls_policy(crate::proxy::MeshInboundTlsPolicy {
+                default_mode: startup_mode,
+                ..crate::proxy::MeshInboundTlsPolicy::default()
+            });
+            let mesh_frontend_identity =
+                load_mesh_frontend_server_identity(&env, &test_svid_slot_from_env(&env))
+                    .expect("mesh frontend identity");
+            let initial_snapshot = mesh_inbound_tls_reload_snapshot(
+                &env,
+                startup_mode,
+                std::collections::BTreeMap::new(),
+            )
+            .expect("initial snapshot");
+            let mesh_state = MeshRuntimeState::new();
+            let (shutdown_tx, shutdown_rx) =
+                crate::overload::ShutdownSender::channel(std::time::Duration::from_secs(30));
+            let apply_task = start_mesh_slice_apply_task(
+                mesh_state.clone(),
+                proxy_state.clone(),
+                local_workload_adoption_runtime(),
+                Some(Arc::new(startup_slice)),
+                MeshInboundTlsReloadState {
+                    server_identity: mesh_frontend_identity,
+                    last_snapshot: Some(initial_snapshot),
+                    spiffe_bundle_slot: None,
+                    runtime_trust_overlay_slot: None,
+                    production: false,
+                },
+                shutdown_rx,
+                None,
+                None,
+            );
+            Self {
+                proxy_state,
+                mesh_state,
+                shutdown_tx,
+                apply_task,
+            }
+        }
+
+        /// Install `slice` and return the apply loop's verdict on it.
+        async fn apply(&self, slice: MeshSlice) -> MeshSliceRuntimeOutcome {
+            let version = slice.version.clone();
+            let mut verdicts = self.mesh_state.subscribe_runtime_verdict();
+            self.mesh_state.install_slice(slice);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    verdicts
+                        .changed()
+                        .await
+                        .expect("runtime verdict publisher is alive");
+                    let latest = verdicts.borrow_and_update().clone();
+                    if let Some(verdict) = latest.filter(|verdict| verdict.version == version) {
+                        break verdict.outcome;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the apply task must judge slice {version}"))
+        }
+
+        fn default_mode(&self) -> config::MtlsMode {
+            self.proxy_state.mesh_inbound_tls_policy.load().default_mode
+        }
+
+        fn modes_by_port(&self) -> std::collections::BTreeMap<u16, config::MtlsMode> {
+            self.proxy_state
+                .mesh_inbound_tls_policy
+                .load()
+                .modes_by_port
+                .clone()
+        }
+
+        /// The TLS swap of an accepted rebuild lands just after the verdict,
+        /// so poll for it.
+        async fn wait_for_posture(
+            &self,
+            default_mode: config::MtlsMode,
+            modes_by_port: std::collections::BTreeMap<u16, config::MtlsMode>,
+        ) {
+            let reached = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if self.default_mode() == default_mode && self.modes_by_port() == modes_by_port
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(
+                reached.is_ok(),
+                "inbound posture should become {default_mode:?} {modes_by_port:?}, is {:?} {:?}",
+                self.default_mode(),
+                self.modes_by_port()
+            );
+        }
+
+        async fn stop(self) {
+            self.shutdown_tx.shutdown();
+            tokio::time::timeout(Duration::from_secs(2), self.apply_task)
+                .await
+                .expect("apply task should stop")
+                .expect("apply task should join");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sidecar_adopts_a_stricter_selector_posture_once_its_workload_is_published() {
+        let harness = LocalWorkloadAdoptionHarness::start(
+            local_workload_adoption_env(false, "tests/certs/server.crt"),
+            config::MtlsMode::Permissive,
+            startup_slice_without_local_workload(config::MtlsMode::Permissive),
+        );
+        assert_eq!(harness.default_mode(), config::MtlsMode::Permissive);
+
+        let outcome = harness
+            .apply(slice_with_local_workload(
+                "own-workload-strict",
+                config::MtlsMode::Permissive,
+                vec![reviews_selector_peer_auth(
+                    "reviews-strict",
+                    config::MtlsMode::Strict,
+                )],
+            ))
+            .await;
+        assert_eq!(outcome, MeshSliceRuntimeOutcome::Applied);
+        harness
+            .wait_for_posture(config::MtlsMode::Strict, std::collections::BTreeMap::new())
+            .await;
+        assert!(
+            harness.proxy_state.mesh_inbound_tls.load_full().is_some(),
+            "the adopted STRICT posture must be served with a TLS listener config"
+        );
+
+        // Adoption is one-time: with live reload off, a later relaxing policy
+        // is not picked up without a restart or live reload.
+        let outcome = harness
+            .apply(slice_with_local_workload(
+                "own-workload-relaxed-later",
+                config::MtlsMode::Permissive,
+                Vec::new(),
+            ))
+            .await;
+        assert_eq!(outcome, MeshSliceRuntimeOutcome::Applied);
+        assert_eq!(
+            harness.default_mode(),
+            config::MtlsMode::Strict,
+            "after the one adoption the posture is fixed again"
+        );
+
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sidecar_adopts_a_stricter_port_level_override_for_a_newly_published_app_port() {
+        let harness = LocalWorkloadAdoptionHarness::start(
+            local_workload_adoption_env(false, "tests/certs/server.crt"),
+            config::MtlsMode::Permissive,
+            startup_slice_without_local_workload(config::MtlsMode::Permissive),
+        );
+
+        // Without the adoption this slice is the one the fixed path refuses:
+        // it makes the overridden app port 8080 newly selectable.
+        let outcome = harness
+            .apply(slice_with_local_workload(
+                "own-workload-port-strict",
+                config::MtlsMode::Permissive,
+                vec![peer_auth_with_port_override(8080, config::MtlsMode::Strict)],
+            ))
+            .await;
+        assert_eq!(
+            outcome,
+            MeshSliceRuntimeOutcome::Applied,
+            "the adopting slice must not be refused as making port 8080 newly selectable"
+        );
+        harness
+            .wait_for_posture(
+                config::MtlsMode::Permissive,
+                std::collections::BTreeMap::from([(8080, config::MtlsMode::Strict)]),
+            )
+            .await;
+
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sidecar_keeps_its_startup_posture_when_its_workload_policy_is_weaker() {
+        let harness = LocalWorkloadAdoptionHarness::start(
+            local_workload_adoption_env(false, "tests/certs/server.crt"),
+            config::MtlsMode::Strict,
+            startup_slice_without_local_workload(config::MtlsMode::Strict),
+        );
+
+        // A relaxing slice takes the unchanged fixed path, including its
+        // refusal of a newly selectable overridden app port.
+        let mut relaxing_port_override =
+            peer_auth_with_port_override(8080, config::MtlsMode::Permissive);
+        relaxing_port_override.name = "reviews-port-permissive".to_string();
+        let outcome = harness
+            .apply(slice_with_local_workload(
+                "own-workload-port-permissive",
+                config::MtlsMode::Strict,
+                vec![relaxing_port_override],
+            ))
+            .await;
+        assert_eq!(
+            outcome,
+            MeshSliceRuntimeOutcome::Rejected(MeshSliceRuntimeRejectReason::TlsReload),
+            "a relaxing slice is judged exactly as before: the newly selectable port refuses it"
+        );
+        assert_eq!(harness.default_mode(), config::MtlsMode::Strict);
+        assert!(harness.modes_by_port().is_empty());
+
+        // A relaxing slice the fixed path accepts is applied, posture unchanged.
+        let outcome = harness
+            .apply(slice_with_local_workload(
+                "own-workload-permissive",
+                config::MtlsMode::Strict,
+                vec![reviews_selector_peer_auth(
+                    "reviews-permissive",
+                    config::MtlsMode::Permissive,
+                )],
+            ))
+            .await;
+        assert_eq!(outcome, MeshSliceRuntimeOutcome::Applied);
+        assert_eq!(
+            harness.default_mode(),
+            config::MtlsMode::Strict,
+            "adoption must never relax the posture in force"
+        );
+        assert!(harness.modes_by_port().is_empty());
+
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sidecar_adoption_stays_pending_after_a_relaxing_slice() {
+        let harness = LocalWorkloadAdoptionHarness::start(
+            local_workload_adoption_env(false, "tests/certs/server.crt"),
+            config::MtlsMode::Permissive,
+            startup_slice_without_local_workload(config::MtlsMode::Permissive),
+        );
+
+        let outcome = harness
+            .apply(slice_with_local_workload(
+                "own-workload-disable",
+                config::MtlsMode::Permissive,
+                vec![reviews_selector_peer_auth(
+                    "reviews-disable",
+                    config::MtlsMode::Disable,
+                )],
+            ))
+            .await;
+        assert_eq!(outcome, MeshSliceRuntimeOutcome::Applied);
+        assert_eq!(
+            harness.default_mode(),
+            config::MtlsMode::Permissive,
+            "a DISABLE selector policy must not be adopted over PERMISSIVE"
+        );
+
+        let outcome = harness
+            .apply(slice_with_local_workload(
+                "own-workload-strict-later",
+                config::MtlsMode::Permissive,
+                vec![reviews_selector_peer_auth(
+                    "reviews-strict",
+                    config::MtlsMode::Strict,
+                )],
+            ))
+            .await;
+        assert_eq!(outcome, MeshSliceRuntimeOutcome::Applied);
+        harness
+            .wait_for_posture(config::MtlsMode::Strict, std::collections::BTreeMap::new())
+            .await;
+
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sidecar_refused_adoption_refuses_the_slice_and_retries_on_the_next() {
+        ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca_path = dir.path().join("client-ca.pem");
+        std::fs::copy("tests/certs/server.crt", &ca_path).expect("copy CA");
+        // A DISABLE startup posture needs no client CA, so the adoption is the
+        // first read of the bundle; make that read fail.
+        let harness = LocalWorkloadAdoptionHarness::start(
+            local_workload_adoption_env(false, &ca_path.to_string_lossy()),
+            config::MtlsMode::Disable,
+            startup_slice_without_local_workload(config::MtlsMode::Disable),
+        );
+        std::fs::remove_file(&ca_path).expect("remove CA");
+
+        let outcome = harness
+            .apply(slice_with_local_workload(
+                "own-workload-strict-refused",
+                config::MtlsMode::Disable,
+                vec![reviews_selector_peer_auth(
+                    "reviews-strict",
+                    config::MtlsMode::Strict,
+                )],
+            ))
+            .await;
+        assert_eq!(
+            outcome,
+            MeshSliceRuntimeOutcome::Rejected(MeshSliceRuntimeRejectReason::TlsReload),
+            "a refused adoption refuses its slice"
+        );
+        assert_eq!(
+            harness.default_mode(),
+            config::MtlsMode::Disable,
+            "a refused adoption keeps the posture in force"
+        );
+
+        std::fs::copy("tests/certs/server.crt", &ca_path).expect("restore CA");
+        let outcome = harness
+            .apply(slice_with_local_workload(
+                "own-workload-strict-retried",
+                config::MtlsMode::Disable,
+                vec![reviews_selector_peer_auth(
+                    "reviews-strict-retried",
+                    config::MtlsMode::Strict,
+                )],
+            ))
+            .await;
+        assert_eq!(
+            outcome,
+            MeshSliceRuntimeOutcome::Applied,
+            "the adoption stays pending after a refusal and the next slice adopts"
+        );
+        harness
+            .wait_for_posture(config::MtlsMode::Strict, std::collections::BTreeMap::new())
+            .await;
+
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sidecar_adoption_keeps_the_client_ca_bundle_in_force() {
+        ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca_path = dir.path().join("client-ca.pem");
+        std::fs::copy("tests/certs/server.crt", &ca_path).expect("copy CA");
+        let harness = LocalWorkloadAdoptionHarness::start(
+            local_workload_adoption_env(false, &ca_path.to_string_lossy()),
+            config::MtlsMode::Permissive,
+            startup_slice_without_local_workload(config::MtlsMode::Permissive),
+        );
+        // Without live reload the client CA is a restart-required input: the
+        // adoption must build from the bundle loaded at startup, not from
+        // whatever the path holds now (this would not build).
+        std::fs::write(&ca_path, b"not a ca").expect("replace CA");
+
+        let outcome = harness
+            .apply(slice_with_local_workload(
+                "own-workload-strict-startup-ca",
+                config::MtlsMode::Permissive,
+                vec![reviews_selector_peer_auth(
+                    "reviews-strict",
+                    config::MtlsMode::Strict,
+                )],
+            ))
+            .await;
+        assert_eq!(outcome, MeshSliceRuntimeOutcome::Applied);
+        harness
+            .wait_for_posture(config::MtlsMode::Strict, std::collections::BTreeMap::new())
+            .await;
+
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sidecar_adopts_only_once_even_when_a_later_slice_is_stricter() {
+        let harness = LocalWorkloadAdoptionHarness::start(
+            local_workload_adoption_env(false, "tests/certs/server.crt"),
+            config::MtlsMode::Disable,
+            startup_slice_without_local_workload(config::MtlsMode::Disable),
+        );
+
+        let outcome = harness
+            .apply(slice_with_local_workload(
+                "own-workload-permissive-first",
+                config::MtlsMode::Disable,
+                vec![reviews_selector_peer_auth(
+                    "reviews-permissive",
+                    config::MtlsMode::Permissive,
+                )],
+            ))
+            .await;
+        assert_eq!(outcome, MeshSliceRuntimeOutcome::Applied);
+        harness
+            .wait_for_posture(
+                config::MtlsMode::Permissive,
+                std::collections::BTreeMap::new(),
+            )
+            .await;
+
+        let outcome = harness
+            .apply(slice_with_local_workload(
+                "own-workload-strict-second",
+                config::MtlsMode::Disable,
+                vec![reviews_selector_peer_auth(
+                    "reviews-strict",
+                    config::MtlsMode::Strict,
+                )],
+            ))
+            .await;
+        assert_eq!(outcome, MeshSliceRuntimeOutcome::Applied);
+        assert_eq!(
+            harness.default_mode(),
+            config::MtlsMode::Permissive,
+            "a second, stricter slice is not adopted: the adoption is one-time"
+        );
+
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sidecar_with_live_reload_takes_every_posture_including_a_relaxing_one() {
+        let harness = LocalWorkloadAdoptionHarness::start(
+            local_workload_adoption_env(true, "tests/certs/server.crt"),
+            config::MtlsMode::Strict,
+            startup_slice_without_local_workload(config::MtlsMode::Strict),
+        );
+
+        let outcome = harness
+            .apply(slice_with_local_workload(
+                "own-workload-permissive-live",
+                config::MtlsMode::Strict,
+                vec![reviews_selector_peer_auth(
+                    "reviews-permissive",
+                    config::MtlsMode::Permissive,
+                )],
+            ))
+            .await;
+        assert_eq!(outcome, MeshSliceRuntimeOutcome::Applied);
+        harness
+            .wait_for_posture(
+                config::MtlsMode::Permissive,
+                std::collections::BTreeMap::new(),
+            )
+            .await;
+
+        harness.stop().await;
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn plan_mesh_inbound_tls_reload_fails_closed_on_plaintext_downgrade() {
         // Issue #1523 live-reload complement: a PeerAuthentication update that
@@ -46330,6 +47198,89 @@ mod tests {
         assert!(
             tls_config.alpn_protocols.contains(&b"h2".to_vec()),
             "mesh frontend TLS must advertise h2"
+        );
+    }
+
+    #[test]
+    fn egress_gateway_permissive_with_spiffe_slot_installs_a_mandatory_client_verifier() {
+        // EgressGateway escalates PERMISSIVE to a required client certificate.
+        // The SPIFFE verifier rustls enforces must carry that escalation: one
+        // built from the raw PERMISSIVE mode admits cert-less clients while the
+        // resolver reports `Required`. `load_mesh_tls_config_*` refuses that
+        // mismatch, so a successful build here proves the verifier is mandatory.
+        ensure_crypto_provider();
+        let env = EnvConfig {
+            frontend_tls_cert_path: Some("tests/certs/server.crt".to_string()),
+            frontend_tls_key_path: Some("tests/certs/server.key".to_string()),
+            frontend_tls_client_ca_bundle_path: None,
+            ..EnvConfig::default()
+        };
+        let tls_policy = TlsPolicy::from_env_config(&env).expect("tls policy");
+        let mesh_frontend_identity =
+            load_mesh_frontend_server_identity(&env, &test_svid_slot_from_env(&env))
+                .expect("mesh frontend identity");
+        let slot = populated_spiffe_slot();
+
+        assert_eq!(
+            resolve_mesh_inbound_client_auth(
+                config::MtlsMode::Permissive,
+                false,
+                true,
+                MeshTopology::EgressGateway
+            ),
+            MeshClientAuthDecision::Resolved(tls::MeshClientAuth::Required),
+            "EgressGateway PERMISSIVE with a SPIFFE trust anchor must require a client cert"
+        );
+
+        let verifier = mesh_inbound_spiffe_verifier(
+            Some(&slot),
+            effective_inbound_mtls_mode_for_topology(
+                config::MtlsMode::Permissive,
+                MeshTopology::EgressGateway,
+            ),
+            no_enforced_crls(),
+        )
+        .expect("EgressGateway PERMISSIVE with an SVID slot must yield a verifier");
+        assert!(
+            rustls::server::danger::ClientCertVerifier::client_auth_mandatory(verifier.as_ref()),
+            "the EgressGateway verifier must reject clients that present no certificate"
+        );
+
+        let tls_config = load_mesh_frontend_tls(
+            &env,
+            &tls_policy,
+            &[],
+            &no_enforced_crls(),
+            config::MtlsMode::Permissive,
+            MeshTopology::EgressGateway,
+            mesh_frontend_identity.as_deref(),
+            None,
+            Some(&slot),
+        )
+        .expect("EgressGateway PERMISSIVE with an SVID slot must build a required-mTLS config")
+        .expect("TLS config present (server TLS + required SPIFFE client auth)");
+        assert!(
+            tls_config.alpn_protocols.contains(&b"h2".to_vec()),
+            "mesh frontend TLS must advertise h2"
+        );
+
+        // The per-port builder (stream egress listeners, live reload) goes
+        // through the same path.
+        let by_port = load_mesh_frontend_tls_by_port(
+            &env,
+            &tls_policy,
+            &[],
+            &no_enforced_crls(),
+            &std::collections::BTreeMap::from([(19000u16, config::MtlsMode::Permissive)]),
+            MeshTopology::EgressGateway,
+            mesh_frontend_identity.as_deref(),
+            None,
+            Some(&slot),
+        )
+        .expect("per-port EgressGateway PERMISSIVE must build a required-mTLS config");
+        assert!(
+            matches!(by_port.get(&19000), Some(Some(_))),
+            "the egress app port must get a TLS config"
         );
     }
 
