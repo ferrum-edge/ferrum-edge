@@ -26,6 +26,7 @@ correct close reason when frame and reassembled-message ceilings are equal.
 | `tungstenite` optional auto-pong | **Deliberate fork — not yet filed upstream** ([003](003-optional-auto-pong/)) | Ferrum local | 0.29.0 |
 | `tungstenite` / `tokio-tungstenite` fragment accounting | **Deliberate fork — not yet filed upstream** ([004](004-fragment-accounting/)) | Ferrum local | 0.29.0 |
 | `tungstenite` stray-continuation ordering | **Deliberate fork — not yet filed upstream** | Ferrum local | 0.29.0 |
+| `tungstenite` client subprotocol verification | **Deliberate fork — not yet filed upstream** | Ferrum local | 0.29.0 |
 | `tokio-tungstenite` | <https://github.com/snapview/tokio-tungstenite/pull/380> | `ba1d8f8897a09e4cdf1088456667e8c24ee15832` | 0.29.0 |
 
 Both PRs were open when vendored. The local API names and return types match the
@@ -79,6 +80,19 @@ upstream proposals:
   per-message admission policy and unbounded in count and duration. Documented
   under [004-fragment-accounting](004-fragment-accounting/). This is a
   deliberate Ferrum extension owned by `@jeremyjpj0916` under the same SLA.
+- Relaxed the client handshake's subprotocol verification to RFC 6455
+  section 4.1 (`src/handshake/client.rs`). Upstream failed a `101` that
+  selects none of the offered subprotocols (`SubProtocolError::NoSubProtocol`)
+  and read the offer from the first `Sec-WebSocket-Protocol` field line only,
+  so a token offered on a second line (section 11.3.4) was "invalid". The
+  offer is client-chosen and the gateway forwards it verbatim, so either case
+  turned a client header into a failed backend dial: a `502` charged to the
+  route's circuit breaker and passive health although the backend answered a
+  valid `101`. The offer is now the union of every field line (a non-ASCII
+  value is read lossily rather than failing the handshake), and an answer
+  without a subprotocol is accepted. A selection the client did not offer, or
+  any selection when nothing was offered, still fails. This is a deliberate
+  Ferrum extension owned by `@jeremyjpj0916` under the dependency-policy SLA.
 - Wired both crates through root `[patch.crates-io]`.
 
 ## Direct vendor-test commands
@@ -89,6 +103,7 @@ cargo test --manifest-path vendor/tungstenite-0.29.0-ferrum-patched/Cargo.toml -
 cargo test --manifest-path vendor/tungstenite-0.29.0-ferrum-patched/Cargo.toml --lib auto_pong
 cargo test --manifest-path vendor/tungstenite-0.29.0-ferrum-patched/Cargo.toml --lib fragment
 cargo test --manifest-path vendor/tungstenite-0.29.0-ferrum-patched/Cargo.toml --lib incomplete_message
+cargo test --manifest-path vendor/tungstenite-0.29.0-ferrum-patched/Cargo.toml --lib subprotocol
 cargo test --manifest-path vendor/tokio-tungstenite-0.29.0-ferrum-patched/Cargo.toml --config 'patch.crates-io.tungstenite.path="vendor/tungstenite-0.29.0-ferrum-patched"' --test into_inner_with_read_buffer
 ```
 
@@ -128,7 +143,9 @@ equivalent opt-out for automatic Ping replies (`auto_pong` or successor),
 incomplete-message count/duration bounds. The stray-continuation extension may
 retire only when the consumed parser rejects invalid continuation state before
 applying caller frame-size policy, or when Ferrum no longer needs distinct
-protocol-vs-capacity attribution. If an extension has not shipped upstream, carry forward only that documented
+protocol-vs-capacity attribution. The client subprotocol-verification
+extension may retire only when the consumed client accepts a `101` that
+selects no offered subprotocol and reads the offer from every field line. If an extension has not shipped upstream, carry forward only that documented
 minimal extension until its own retirement condition is met.
 
 At retirement:
