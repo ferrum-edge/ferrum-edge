@@ -82,6 +82,7 @@ mod gateway_backend_lb_policy_tests;
 mod gateway_backend_ref_kinds_tests;
 mod gateway_container_ports_helm_tests;
 mod gateway_diagnostic_header_integrity_tests;
+mod gateway_dp_example_cp_url_helm_tests;
 mod gateway_k8s_controller_helm_tests;
 mod gateway_listener_plan_tests;
 mod gateway_listener_status_tests;
@@ -139,6 +140,7 @@ mod k8s_udp_amplification_policy_tests;
 mod k8s_udproute_translation_tests;
 mod k8s_watch_failure_policy_tests;
 mod ktls_handoff_tests;
+mod kubernetes_deployment_docs_tests;
 mod lazy_timeout_tests;
 #[cfg(unix)]
 mod live_fixture_shell_tests;
