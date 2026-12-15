@@ -10684,6 +10684,23 @@ pub(crate) fn is_http_family_mesh_protocol(protocol: AppProtocol) -> bool {
     )
 }
 
+/// The hosts an outbound route to `service` claims on a slice of
+/// `slice_namespace`. The bare short name resolves to the client's own
+/// namespace (Kubernetes DNS search order), so a Service of another namespace
+/// (one a Sidecar egress import admits, issue #7859) claims only its
+/// namespace-qualified names and never captures a same-named local Service.
+fn mesh_outbound_service_hosts(
+    service: &crate::modes::mesh::config::MeshService,
+    slice_namespace: &str,
+    cluster_domain: &str,
+) -> Vec<String> {
+    let mut hosts = mesh_service_host_variants(&service.name, &service.namespace, cluster_domain);
+    if service.namespace != slice_namespace {
+        hosts.retain(|host| host != &service.name);
+    }
+    hosts
+}
+
 /// Host header variants a peer may use to reach a mesh service, in the form the
 /// router matches (the listener strips the port before routing): the bare
 /// service name (local-namespace short form) plus the `.ns`, `.ns.svc`, and
@@ -13270,9 +13287,9 @@ fn materialize_mesh_outbound_proxies(
                 mesh_outbound_upstream_id(&service.namespace, &service.name, service_port.port);
             let mut proxy = mesh_outbound_route_proxy(
                 &mesh_outbound_proxy_id(&service.namespace, &service.name, service_port.port),
-                mesh_service_host_variants(
-                    &service.name,
-                    &service.namespace,
+                mesh_outbound_service_hosts(
+                    service,
+                    &mesh_slice.namespace,
                     &runtime.cluster_domain,
                 ),
                 &service.namespace,

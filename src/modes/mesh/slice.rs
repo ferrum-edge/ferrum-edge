@@ -3002,6 +3002,30 @@ impl MeshSlice {
             } else {
                 workloads
             };
+        // Issue #7859: a Service the Sidecar egress admits from another
+        // namespace is dialed through its own workloads, which the
+        // namespace-local view above never holds. Only for a subscriber that
+        // does not judge the destination's policy itself: a NodeWaypoint or a
+        // ServiceWaypoint enforces the destination namespace's
+        // AuthorizationPolicy and RequestAuthentication, which this slice
+        // carries only for the #7499 grant path, so routing to an imported
+        // workload there would skip that policy. The import does not depend on
+        // any VirtualService grant: a Service an authorized route also names is
+        // imported exactly as without the grant, so its records are ordinary
+        // and #7499 adds no grant-only record for them.
+        let imports_egress_admitted_workloads = request.waypoint_name.is_none()
+            && !request.node_waypoint_capture_scoping
+            && !request.service_waypoint_l7_termination;
+        let workloads = if imports_egress_admitted_workloads && applicable_sidecar.is_some() {
+            with_egress_admitted_foreign_workloads(
+                workloads,
+                &mesh.workloads,
+                &services,
+                |workload| workload.namespace == namespace,
+            )
+        } else {
+            workloads
+        };
 
         let sidecar_egress_scope = resolved_sidecar.as_ref().map(|sidecar| {
             build_sidecar_egress_scope_snapshot(EgressScopeBuildContext {
@@ -3022,6 +3046,7 @@ impl MeshSlice {
                 sidecar_enforced,
                 dry_run: sidecar_dry_run,
                 identity_narrowing: request.enforce_sidecar_identity_narrowing,
+                import_egress_admitted_workloads: imports_egress_admitted_workloads,
             })
         });
 
@@ -4269,12 +4294,20 @@ fn retain_admitted_service_workloads(
     workloads: Vec<Workload>,
     admitted_services: &[MeshService],
 ) -> Vec<Workload> {
-    let admitted_service_keys: HashSet<_> = admitted_services
-        .iter()
-        .map(|service| (service.namespace.as_str(), service.name.as_str()))
-        .collect();
+    let backs_admitted_service = admitted_service_workload_filter(admitted_services);
+    workloads
+        .into_iter()
+        .filter(|workload| backs_admitted_service(workload))
+        .collect()
+}
+
+/// Whether a workload is one an admitted service lists in its `workloads[]`
+/// and is attached to (by attached Service namespace and name).
+fn admitted_service_workload_filter<'a>(
+    admitted_services: impl IntoIterator<Item = &'a MeshService>,
+) -> impl Fn(&Workload) -> bool + 'a {
     let reachable_workloads: HashSet<(&str, &str, &SpiffeId)> = admitted_services
-        .iter()
+        .into_iter()
         .flat_map(|service| {
             service.workloads.iter().map(move |workload| {
                 (
@@ -4285,18 +4318,51 @@ fn retain_admitted_service_workloads(
             })
         })
         .collect();
+    move |workload: &Workload| {
+        reachable_workloads.contains(&(
+            workload.attached_service_namespace(),
+            workload.service_name.as_str(),
+            &workload.spiffe_id,
+        ))
+    }
+}
+
+/// Add the workloads backing each Sidecar-egress-admitted Service of another
+/// namespace (issue #7859).
+///
+/// The ordinary workload view is the subscription namespace's own, but Sidecar
+/// egress admits Services in other namespaces (`*/*`, `ns/*`, `ns/host`), and
+/// the data plane builds an outbound route for a Service port only from
+/// `MeshSlice.workloads`. Without the admitted Service's workloads every
+/// request to it was answered 404 by the capture listener. Added are exactly
+/// the inventory workloads an admitted Service lists in its `workloads[]` and
+/// that are attached to it, and only those living in that Service's own
+/// namespace: a `WorkloadEntry` attached from a third namespace is not
+/// imported. The inventory is the control plane's already narrowed view
+/// (`filter_mesh_config_to_request` keeps only the namespaces the Sidecar
+/// egress names, within the CP scope), and the admitted Services already carry
+/// these workloads' identities, so nothing the Sidecar does not admit becomes
+/// visible. Workloads `in_view` already holds are never duplicated. They are
+/// ordinary routing records, unlike the grant-only records #7499 adds for
+/// authorized cross-namespace VirtualService destinations.
+fn with_egress_admitted_foreign_workloads<'a>(
+    mut workloads: Vec<Workload>,
+    inventory: &[Workload],
+    admitted_services: impl IntoIterator<Item = &'a MeshService>,
+    in_view: impl Fn(&Workload) -> bool,
+) -> Vec<Workload> {
+    let backs_admitted_service = admitted_service_workload_filter(admitted_services);
+    workloads.extend(
+        inventory
+            .iter()
+            .filter(|workload| {
+                !in_view(workload)
+                    && workload.namespace == workload.attached_service_namespace()
+                    && backs_admitted_service(workload)
+            })
+            .cloned(),
+    );
     workloads
-        .into_iter()
-        .filter(|workload| {
-            let service_ns = workload.attached_service_namespace();
-            admitted_service_keys.contains(&(service_ns, workload.service_name.as_str()))
-                && reachable_workloads.contains(&(
-                    service_ns,
-                    workload.service_name.as_str(),
-                    &workload.spiffe_id,
-                ))
-        })
-        .collect()
 }
 
 fn inferred_workload_label_sets_for_request(
@@ -4500,6 +4566,9 @@ struct EgressScopeBuildContext<'a> {
     /// services (`FERRUM_MESH_SIDECAR_IDENTITY_NARROWING`). Under dry-run it
     /// previews the narrowing enforcement would apply.
     identity_narrowing: bool,
+    /// Whether the slice carries the workloads of admitted Services in other
+    /// namespaces (issue #7859). Under dry-run it previews that import.
+    import_egress_admitted_workloads: bool,
 }
 
 fn build_sidecar_egress_scope_snapshot(
@@ -4516,6 +4585,7 @@ fn build_sidecar_egress_scope_snapshot(
         sidecar_enforced,
         dry_run,
         identity_narrowing,
+        import_egress_admitted_workloads,
     } = ctx;
     let (scoped_services, scoped_service_entries, scoped_destination_rules) = match admitted {
         Some(admitted) => (
@@ -4579,6 +4649,18 @@ fn build_sidecar_egress_scope_snapshot(
     // reachable addresses (issue #7841).
     let scoped_workloads = if identity_narrowing {
         retain_admitted_service_workloads(scoped_workloads, &scoped_services)
+    } else {
+        scoped_workloads
+    };
+    // The live slice also carries the workloads of admitted Services in other
+    // namespaces (issue #7859); report their addresses too.
+    let scoped_workloads = if import_egress_admitted_workloads {
+        with_egress_admitted_foreign_workloads(
+            scoped_workloads,
+            &mesh.workloads,
+            &scoped_services,
+            |workload| workload.namespace == workload_namespace,
+        )
     } else {
         scoped_workloads
     };
