@@ -2450,6 +2450,73 @@ async fn test_dp_rejects_snapshot_with_invalid_proxy_hosts() {
     client_handle.abort();
 }
 
+/// Issue #7858: a proxy whose per-proxy backend TLS file is missing on this DP
+/// (or whose certificate expired after the CP admitted it) is a node-local
+/// problem. The DELTA path only warns about it, so a FULL_SNAPSHOT that carries
+/// the same proxy must apply too: refusing it froze the DP after the next stream
+/// rotation and kept a new DP from ever becoming ready.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dp_applies_snapshot_with_unreadable_per_proxy_backend_tls_file() {
+    fn bad_tls_proxy() -> Proxy {
+        let mut proxy = create_test_proxy("bad-tls", "/bad-tls");
+        proxy.backend_scheme = Some(BackendScheme::Https);
+        proxy.dispatch_kind = DispatchKind::from(BackendScheme::Https);
+        proxy.backend_tls_server_ca_cert_path =
+            Some("/nonexistent/ferrum-issue-7858/backend-ca.pem".to_string());
+        proxy
+    }
+
+    let mut cp_config = create_test_config(1);
+    cp_config.proxies.push(bad_tls_proxy());
+    let (addr, update_tx, _config_arc, _server_handle) =
+        start_test_cp_server_with_capacity(cp_config, 16).await;
+
+    let proxy_state = create_test_proxy_state();
+    let cp_url = format!("http://127.0.0.1:{}", addr.port());
+    let ps = proxy_state.clone();
+    let client_handle = tokio::spawn(async move {
+        dp_client::start_dp_client_with_shutdown_and_startup_ready(
+            vec![cp_url],
+            test_secret(),
+            ps,
+            None,
+            None,
+            None,
+            None,
+            "ferrum".to_string(),
+            0,
+            None,
+            None,
+        )
+        .await;
+    });
+
+    // The first snapshot is the subscription base: refusing it would leave
+    // the DP with no config at all.
+    assert!(
+        wait_for_proxy_count(&proxy_state, 2, Duration::from_secs(5)).await,
+        "DP must apply a first FULL_SNAPSHOT whose only problem is a backend TLS \
+         file missing on this node"
+    );
+    assert!(wait_for_proxy_id(&proxy_state, "bad-tls", Duration::from_secs(1)).await);
+
+    // A later snapshot that still carries the proxy (what the DP receives after
+    // every stream rotation or CP failover) must keep applying, so new config
+    // keeps reaching the DP.
+    let mut next = create_test_config(3);
+    next.proxies.push(bad_tls_proxy());
+    assert!(
+        CpGrpcServer::broadcast_update(&update_tx, &next),
+        "the follow-up snapshot must reach the DP"
+    );
+    assert!(
+        wait_for_proxy_count(&proxy_state, 4, Duration::from_secs(5)).await,
+        "DP must keep applying FULL_SNAPSHOTs that carry the proxy with the bad TLS file"
+    );
+
+    client_handle.abort();
+}
+
 /// A CP snapshot carrying a keyauth key below the 16-character floor (a key
 /// stored before the floor existed) is refused by the DP, which keeps its last
 /// valid config (issue #6577). The upgrade guide therefore requires rotating

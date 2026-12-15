@@ -637,8 +637,11 @@ start_ferrum() {
         done
     fi
     if [ -n "$H1_PROFILE" ]; then
+        # The image no longer presets the admin HTTPS port (#7676); the H1
+        # profile's environment contract still pins it.
         extra_env+=(-e FERRUM_ADMIN_BIND_ADDRESS=127.0.0.1
                     -e FERRUM_ADMIN_HTTP_PORT=9000
+                    -e FERRUM_ADMIN_HTTPS_PORT=9443
                     -e FERRUM_METRICS_ALLOWED_CIDRS=127.0.0.1/32)
         if [ "$gw" = ferrum-exp-cutoff-one ]; then
             response_cutoff=1

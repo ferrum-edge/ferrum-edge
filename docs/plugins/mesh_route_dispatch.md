@@ -115,7 +115,7 @@ Every split id and leg must name an upstream in the plugin's namespace (every na
 | `scheme` | String \| null | omitted | `http` or `https`, ASCII-lowercased before validation (so `HTTPS` is accepted). The request's frontend scheme is preserved when unset |
 | `redirect_code` | u16 | `301` | `300`–`399` |
 
-Scheme-default ports are omitted from the rendered authority, and the original query string is preserved unless the redirect `uri` supplies its own.
+Scheme-default ports are omitted from the rendered authority whether they come from `port`, `derive_port`, a port written into `authority` (`authority: host:443` renders like `authority: host` + `port: 443`), or the inherited request authority. The original query string is preserved unless the redirect `uri` supplies its own.
 
 **`rules[].retry`** — a strict route-local wire shape that converts to the gateway `RetryConfig`.
 
