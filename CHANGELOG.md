@@ -26,6 +26,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Gateway API: a ListenerSet in another namespace now serves its routes on
+  the parent Gateway (#7847).** Routes attached through a ListenerSet listener
+  were materialized in the ListenerSet's namespace, which the Gateway's data
+  plane (scoped to the Gateway namespace) never loads, so a cross-namespace
+  ListenerSet's HTTP, TCP, UDP and TLS Passthrough listeners served nothing
+  while the ListenerSet, its listeners and the routes all reported
+  `Programmed=True`. Only terminating TLSRoutes were aligned. Every route kind
+  now materializes in the parent Gateway's namespace, while the ListenerSet and
+  route namespaces still govern attachment, Secret / ReferenceGrant resolution
+  and status. Host-overlap arbitration now compares such a route against the
+  Gateway namespace's route table, as it already did for a same-namespace
+  ListenerSet.
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode

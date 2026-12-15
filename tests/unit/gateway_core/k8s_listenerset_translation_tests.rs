@@ -3941,3 +3941,400 @@ fn listenerset_adversarial_hyphen_pairs_remain_distinct_after_service_keying() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Cross-namespace ListenerSet serving namespace (#7847)
+//
+// A Ferrum data plane loads exactly one namespace (the Gateway's). A route
+// attached through a ListenerSet in another namespace must materialize in the
+// parent Gateway's namespace, or no data plane serves it while every status
+// reports Programmed.
+// ---------------------------------------------------------------------------
+
+fn in_namespace(mut object: K8sObject, namespace: &str) -> K8sObject {
+    object.metadata.namespace = namespace.to_string();
+    object
+}
+
+fn cross_ns_gateway() -> K8sObject {
+    in_namespace(
+        object(
+            "Gateway",
+            "gw-ls",
+            json!({
+                "gatewayClassName": "ferrum",
+                "allowedListeners": { "namespaces": { "from": "All" } },
+                "listeners": [{
+                    "name": "base",
+                    "port": 8089,
+                    "protocol": "HTTP",
+                    "hostname": "base.example.test",
+                    "allowedRoutes": { "namespaces": { "from": "All" } }
+                }]
+            }),
+        ),
+        "infra",
+    )
+}
+
+fn cross_ns_listenerset(name: &str, namespace: &str, listeners: Value) -> K8sObject {
+    in_namespace(
+        object(
+            "ListenerSet",
+            name,
+            json!({
+                "parentRef": {
+                    "group": "gateway.networking.k8s.io",
+                    "kind": "Gateway",
+                    "name": "gw-ls",
+                    "namespace": "infra"
+                },
+                "listeners": listeners
+            }),
+        ),
+        namespace,
+    )
+}
+
+fn listenerset_parent_ref(name: &str, section: &str) -> Value {
+    json!([{
+        "group": "gateway.networking.k8s.io",
+        "kind": "ListenerSet",
+        "name": name,
+        "sectionName": section
+    }])
+}
+
+fn team_service() -> K8sObject {
+    in_namespace(service("backend"), "team")
+}
+
+fn cross_ns_options() -> K8sTranslationOptions {
+    options().with_source_namespaces(vec!["infra".to_string(), "team".to_string()])
+}
+
+/// Proxies a data plane scoped to `namespace` (`FERRUM_NAMESPACE`) receives.
+fn dp_proxies<'a>(
+    translation: &'a ferrum_edge::config_sources::k8s::K8sTranslation,
+    namespace: &str,
+) -> Vec<&'a ferrum_edge::config::types::Proxy> {
+    translation
+        .config
+        .proxies
+        .iter()
+        .filter(|proxy| proxy.namespace == namespace)
+        .collect()
+}
+
+fn route_kind_parent_condition<'a>(
+    updates: &'a [ferrum_edge::k8s_controller::status::GatewayApiStatusUpdate],
+    kind: &str,
+    route: &str,
+    condition_type: &str,
+) -> &'a Value {
+    let update = updates
+        .iter()
+        .find(|update| update.kind == kind && update.name == route)
+        .unwrap_or_else(|| panic!("{kind} {route} status update"));
+    update.status["parents"][0]["conditions"]
+        .as_array()
+        .expect("conditions")
+        .iter()
+        .find(|condition| condition["type"] == condition_type)
+        .unwrap_or_else(|| panic!("{kind} {route} {condition_type} condition"))
+}
+
+#[test]
+fn cross_namespace_listenerset_http_route_is_served_by_the_gateway_namespace() {
+    let listenerset = cross_ns_listenerset(
+        "ls-team",
+        "team",
+        json!([{
+            "name": "team",
+            "port": 8090,
+            "protocol": "HTTP",
+            "hostname": "team.example.test",
+            "allowedRoutes": { "namespaces": { "from": "Same" } }
+        }]),
+    );
+    let route = in_namespace(
+        http_route(
+            "r-ls",
+            listenerset_parent_ref("ls-team", "team"),
+            "team.example.test",
+            "/ls",
+        ),
+        "team",
+    );
+    let objects = vec![
+        gateway_class(),
+        cross_ns_gateway(),
+        listenerset,
+        team_service(),
+        route,
+    ];
+    let translation = translate_k8s_objects(&objects, cross_ns_options()).expect("translate");
+
+    let infra = dp_proxies(&translation, "infra");
+    assert!(
+        infra.iter().any(|proxy| {
+            proxy.listen_port == Some(8090)
+                && proxy.hosts == vec!["team.example.test".to_string()]
+                && proxy
+                    .listen_path
+                    .as_deref()
+                    .is_some_and(|path| path.contains("/ls"))
+        }),
+        "the Gateway namespace's data plane must receive the ListenerSet route: {:?}",
+        translation.config.proxies
+    );
+    assert!(
+        dp_proxies(&translation, "team").is_empty(),
+        "no route proxy may be stranded in the ListenerSet namespace: {:?}",
+        translation.config.proxies
+    );
+    translation
+        .config
+        .validate_unique_listen_paths()
+        .expect("the materialized route table must validate");
+
+    let updates =
+        plan_gateway_api_status_updates(&objects, cross_ns_options(), &translation.route_conflicts);
+    for condition_type in ["Accepted", "Programmed"] {
+        assert_eq!(
+            route_parent_condition(&updates, "r-ls", condition_type)["status"],
+            "True",
+            "r-ls {condition_type}"
+        );
+    }
+    assert_eq!(
+        listenerset_listener_condition(&updates, "ls-team", "team", "Programmed")["status"],
+        "True"
+    );
+}
+
+#[test]
+fn cross_namespace_listenerset_tcp_route_is_served_by_the_gateway_namespace() {
+    let listenerset = cross_ns_listenerset(
+        "ls-tcp",
+        "team",
+        json!([{
+            "name": "tcp",
+            "port": 9002,
+            "protocol": "TCP",
+            "allowedRoutes": { "namespaces": { "from": "Same" } }
+        }]),
+    );
+    let mut route = in_namespace(
+        object(
+            "TCPRoute",
+            "t-ls",
+            json!({
+                "parentRefs": listenerset_parent_ref("ls-tcp", "tcp"),
+                "rules": [{ "backendRefs": [{ "name": "backend", "port": 8080 }] }]
+            }),
+        ),
+        "team",
+    );
+    route.api_version = "gateway.networking.k8s.io/v1alpha2".to_string();
+    let objects = vec![
+        gateway_class(),
+        cross_ns_gateway(),
+        listenerset,
+        team_service(),
+        route,
+    ];
+    let translation = translate_k8s_objects(&objects, cross_ns_options()).expect("translate");
+
+    assert!(
+        dp_proxies(&translation, "infra")
+            .iter()
+            .any(|proxy| proxy.listen_port == Some(9002)),
+        "the Gateway namespace's data plane must receive the ListenerSet TCPRoute: {:?}",
+        translation.config.proxies
+    );
+    assert!(
+        dp_proxies(&translation, "team").is_empty(),
+        "no stream proxy may be stranded in the ListenerSet namespace: {:?}",
+        translation.config.proxies
+    );
+
+    let updates =
+        plan_gateway_api_status_updates(&objects, cross_ns_options(), &translation.route_conflicts);
+    assert_eq!(
+        route_kind_parent_condition(&updates, "TCPRoute", "t-ls", "Programmed")["status"],
+        "True"
+    );
+}
+
+#[test]
+fn cross_namespace_listenerset_udp_and_tls_passthrough_routes_are_served_by_the_gateway_namespace()
+{
+    let listenerset = cross_ns_listenerset(
+        "ls-stream",
+        "team",
+        json!([
+            {
+                "name": "udp",
+                "port": 9003,
+                "protocol": "UDP",
+                "allowedRoutes": { "namespaces": { "from": "Same" } }
+            },
+            {
+                "name": "tls",
+                "port": 9004,
+                "protocol": "TLS",
+                "hostname": "tls.example.test",
+                "tls": { "mode": "Passthrough" },
+                "allowedRoutes": { "namespaces": { "from": "Same" } }
+            }
+        ]),
+    );
+    let mut udp_route = in_namespace(
+        object(
+            "UDPRoute",
+            "u-ls",
+            json!({
+                "parentRefs": listenerset_parent_ref("ls-stream", "udp"),
+                "rules": [{ "backendRefs": [{ "name": "backend-udp", "port": 8080 }] }]
+            }),
+        ),
+        "team",
+    );
+    udp_route.api_version = "gateway.networking.k8s.io/v1alpha2".to_string();
+    let mut tls_route = in_namespace(
+        object(
+            "TLSRoute",
+            "tls-ls",
+            json!({
+                "parentRefs": listenerset_parent_ref("ls-stream", "tls"),
+                "hostnames": ["tls.example.test"],
+                "rules": [{ "backendRefs": [{ "name": "backend", "port": 8080 }] }]
+            }),
+        ),
+        "team",
+    );
+    tls_route.api_version = "gateway.networking.k8s.io/v1alpha2".to_string();
+    let mut udp_service = object(
+        "Service",
+        "backend-udp",
+        json!({
+            "selector": { "app": "backend-udp" },
+            "ports": [{ "port": 8080, "protocol": "UDP" }]
+        }),
+    );
+    udp_service.api_version = "v1".to_string();
+    let objects = vec![
+        gateway_class(),
+        cross_ns_gateway(),
+        listenerset,
+        team_service(),
+        in_namespace(udp_service, "team"),
+        udp_route,
+        tls_route,
+    ];
+    let translation = translate_k8s_objects(&objects, cross_ns_options()).expect("translate");
+
+    let infra = dp_proxies(&translation, "infra");
+    for port in [9003, 9004] {
+        assert!(
+            infra.iter().any(|proxy| proxy.listen_port == Some(port)),
+            "the Gateway namespace's data plane must receive the ListenerSet route on {port}: {:?}",
+            translation.config.proxies
+        );
+    }
+    assert!(
+        dp_proxies(&translation, "team").is_empty(),
+        "no stream proxy may be stranded in the ListenerSet namespace: {:?}",
+        translation.config.proxies
+    );
+}
+
+/// Once a cross-namespace ListenerSet route shares the Gateway namespace's
+/// route table, it can overlap a route of another Gateway in that namespace:
+/// a catch-all route on a hostname-less listener of a sibling Gateway and a
+/// hostname route on a ListenerSet listener of the same port and path are
+/// refused together by the data plane's validator. Listener arbitration is per
+/// parent Gateway, so translation must arbitrate that route-table slot (one
+/// route Conflicted) rather than publish a snapshot every data plane of the
+/// namespace refuses.
+#[test]
+fn cross_namespace_listenerset_route_is_arbitrated_in_the_gateway_route_table() {
+    let sibling = in_namespace(
+        object(
+            "Gateway",
+            "gw-sibling",
+            json!({
+                "gatewayClassName": "ferrum",
+                "listeners": [{
+                    "name": "fallback",
+                    "port": 8095,
+                    "protocol": "HTTP",
+                    "allowedRoutes": { "namespaces": { "from": "Same" } }
+                }]
+            }),
+        ),
+        "infra",
+    );
+    let listenerset = cross_ns_listenerset(
+        "ls-team",
+        "team",
+        json!([{
+            "name": "team",
+            "port": 8095,
+            "protocol": "HTTP",
+            "hostname": "team.example.test",
+            "allowedRoutes": { "namespaces": { "from": "Same" } }
+        }]),
+    );
+    let mut catch_all = in_namespace(
+        http_route(
+            "catch-all",
+            json!([{ "name": "gw-sibling", "sectionName": "fallback" }]),
+            "unused.example.test",
+            "/shared",
+        ),
+        "infra",
+    );
+    catch_all.spec["hostnames"] = json!([]);
+    catch_all.metadata.creation_timestamp = Some("2023-01-01T00:00:00Z".to_string());
+    let team_route = in_namespace(
+        http_route(
+            "team-route",
+            listenerset_parent_ref("ls-team", "team"),
+            "team.example.test",
+            "/shared",
+        ),
+        "team",
+    );
+    let objects = vec![
+        gateway_class(),
+        cross_ns_gateway(),
+        sibling,
+        listenerset,
+        in_namespace(service("backend"), "infra"),
+        team_service(),
+        catch_all,
+        team_route,
+    ];
+    let translation = translate_k8s_objects(&objects, cross_ns_options()).expect("translate");
+
+    assert!(
+        translation.config.proxies.iter().any(|proxy| {
+            proxy.namespace == "infra" && proxy.listen_port == Some(8095) && proxy.hosts.is_empty()
+        }),
+        "the older catch-all route keeps the slot: {:?}",
+        translation.config.proxies
+    );
+    translation
+        .config
+        .validate_unique_listen_paths()
+        .expect("the Gateway namespace's route table must stay valid");
+    assert!(
+        translation.route_conflicts.iter().any(|conflict| {
+            conflict.loser.name == "team-route" && conflict.winner.name == "catch-all"
+        }),
+        "the newer ListenerSet route must lose the overlapping slot: {:?}",
+        translation.route_conflicts
+    );
+}
