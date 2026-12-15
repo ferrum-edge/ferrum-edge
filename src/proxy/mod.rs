@@ -14078,9 +14078,17 @@ impl ProxyState {
         trusted_mesh_ids: Option<&TrustedMeshGeneratedResourceIds>,
     ) -> Result<(), Vec<String>> {
         // Warn-only — TLS field validation (cert paths, expiry, IP policy).
-        if let Err(errors) = config.validate_all_fields_with_ip_policy(
+        // Trusted mesh-generated plaintext proxies keep
+        // `backend_tls_verify_server_cert: false` on purpose, so that finding
+        // is not reported for them on every re-apply (issue #7770).
+        let generated = |proxy: &Proxy| {
+            trusted_mesh_ids
+                .is_some_and(|trusted| trusted.allows_proxy(&proxy.namespace, &proxy.id))
+        };
+        if let Err(errors) = config.validate_all_fields_with_ip_policy_for_generated(
             self.env_config.tls_cert_expiry_warning_days,
             &self.env_config.backend_allow_ips,
+            &generated,
         ) {
             for msg in &errors {
                 warn!("Config field validation: {}", msg);
@@ -30717,11 +30725,14 @@ pub(crate) async fn apply_reject_after_proxy_and_synthetic_body_hooks(
     // metadata (Content-Length) but omits content bytes; 204/205/304 omit both
     // content and Content-Length. Applied here so H1/H2 finalize and every H3
     // path that runs this shared hook cannot diverge.
-    if crate::plugins::utils::synthetic_response::prepare_synthetic_response_wire(
+    // A cached `HEAD` stored without `Content-Length` has no known
+    // representation length; its empty replay body must not become `0`.
+    let representation_len = (!ctx.head_replay_length_unknown).then_some(body.len());
+    if crate::plugins::utils::synthetic_response::prepare_synthetic_response_wire_with_representation_len(
         &ctx.method,
         *status,
         headers,
-        body.len(),
+        representation_len,
     ) {
         // Drop the shared reference (and any uniquely owned allocation) rather
         // than clearing in place and retaining capacity.
@@ -47068,6 +47079,9 @@ async fn handle_proxy_request_inner(
                 // step below can distinguish a hook-contributed value from the
                 // backend's untouched trailer.
                 let original_trailer_set_cookie = response_trailers.get("set-cookie").cloned();
+                // Status of the reframed translated gRPC-Web trailer frame,
+                // recorded over the map-based refresh below (#7811).
+                let mut translated_frame_grpc_status: Option<u32> = None;
                 if !after_proxy_rejected {
                     // Reconcile hook mutations from the merged view back into
                     // the wire trailers: a trailer-originated key now absent
@@ -47128,6 +47142,16 @@ async fn handle_proxy_request_inner(
                             initial_response_header_policy_plugins,
                         );
                         if let Some((synced_len, true)) = stored {
+                            // The body's trailer frame now is exactly the one
+                            // built from these trailers: record its status, not
+                            // the looser map parse, so the log matches the
+                            // client (#7811).
+                            translated_frame_grpc_status = Some(
+                                crate::plugins::grpc_web::translated_trailer_frame_grpc_status(
+                                    &response_trailers,
+                                    http_status,
+                                ),
+                            );
                             plugin_response_headers
                                 .insert("content-length".to_string(), synced_len.to_string());
                         } else if stored.is_none() {
@@ -47185,6 +47209,10 @@ async fn handle_proxy_request_inner(
                     &response_headers,
                     terminal_metadata_is_body_framed,
                 );
+                if let Some(status) = translated_frame_grpc_status {
+                    ctx.metadata
+                        .insert("grpc_status".to_string(), status.to_string());
+                }
                 if response_body.is_empty() {
                     // True Trailers-Only encoding: no DATA frame, grpc-status
                     // and friends ride in the initial HEADERS with END_STREAM.

@@ -965,6 +965,16 @@ pub fn is_proc_scan_deadline(error: &std::io::Error) -> bool {
 /// `/podA.slice`. Candidates are tried longest-first and the single-component
 /// root (`/`) is never a candidate, so a task in an unrelated sibling slice has
 /// no matching prefix at all.
+///
+/// A reader in a private cgroup namespace (the unprivileged Ambient UDP node
+/// preflight, issue #7854) sees every task outside its own cgroup relative to
+/// it: `0::/../../../kubepods-besteffort.slice/…podX.slice/…scope`. The
+/// leading `..` components only climb toward the real root, so they are
+/// dropped and the rest is matched exactly like a root-relative path: it is
+/// still a component-aligned path that ends at the task's own cgroup. A path
+/// that is nothing but `..` (an ancestor of the reader) has no candidate. A
+/// `..` anywhere after the first ordinary component is not something procfs
+/// writes, so such a line is refused rather than normalized.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn proc_cgroup_is_in_subtree(proc_cgroup_contents: &str, cgroup_path: &str) -> bool {
     let target = cgroup_path.trim_end_matches('/');
@@ -981,6 +991,17 @@ pub fn proc_cgroup_is_in_subtree(proc_cgroup_contents: &str, cgroup_path: &str) 
         };
         let path = path.trim_end_matches('/');
         if !path.starts_with('/') || path.len() < 2 {
+            continue;
+        }
+        let mut path = path;
+        while let Some(rest) = path.strip_prefix("/..") {
+            if rest.is_empty() || rest.starts_with('/') {
+                path = rest;
+            } else {
+                break;
+            }
+        }
+        if path.len() < 2 || path.split('/').any(|component| component == "..") {
             continue;
         }
         let mut candidate = path;

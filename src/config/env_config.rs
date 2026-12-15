@@ -2874,6 +2874,14 @@ pub struct EnvConfig {
     /// when `FERRUM_MESH_OUTBOUND_TRAFFIC_POLICY=registry_only` rejects an
     /// unknown destination. Must be 4xx/5xx. Default: 502.
     pub mesh_outbound_registry_reject_status: u16,
+    /// Opt-in (issue #7635): when `true`, mesh preparation installs one
+    /// process-global `prometheus_metrics` exporter (reserved id
+    /// `__mesh_prometheus_metrics`) so the mesh RED/lifecycle families behind
+    /// the bundled dashboards and alerts are recorded (an enabled
+    /// operator-managed exporter keeps precedence). Default `false`: mesh
+    /// mode does not inject the exporter. Sourced from
+    /// `FERRUM_MESH_PROMETHEUS_METRICS_ENABLED`.
+    pub mesh_prometheus_metrics_enabled: bool,
     /// When `true`, the slice builder applies Istio `Sidecar` egress scope
     /// narrowing: services / service-entries / destination-rules outside the
     /// applicable Sidecar's egress scope are filtered out before being sent
@@ -4626,6 +4634,7 @@ impl Default for EnvConfig {
             mesh_egress_strip_baggage_keys: Vec::new(),
             mesh_outbound_traffic_policy: "allow_any".to_string(),
             mesh_outbound_registry_reject_status: 502,
+            mesh_prometheus_metrics_enabled: false,
             mesh_sidecar_enforced: false,
             mesh_sidecar_enforced_dry_run: false,
             mesh_sidecar_identity_narrowing: true,
@@ -5295,6 +5304,7 @@ impl EnvConfig {
             mesh_egress_strip_baggage_keys: Vec<String> = "FERRUM_MESH_EGRESS_STRIP_BAGGAGE_KEYS" => Vec::new();
             mesh_outbound_traffic_policy: String = "FERRUM_MESH_OUTBOUND_TRAFFIC_POLICY" => "allow_any".to_string();
             mesh_outbound_registry_reject_status: u16 = "FERRUM_MESH_OUTBOUND_REGISTRY_REJECT_STATUS" => 502u16;
+            mesh_prometheus_metrics_enabled: bool = "FERRUM_MESH_PROMETHEUS_METRICS_ENABLED" => false;
             mesh_sidecar_enforced: bool = "FERRUM_MESH_SIDECAR_ENFORCED" => false;
             mesh_sidecar_enforced_dry_run: bool = "FERRUM_MESH_SIDECAR_ENFORCED_DRY_RUN" => false;
             mesh_sidecar_identity_narrowing: bool = "FERRUM_MESH_SIDECAR_IDENTITY_NARROWING" => true;
@@ -6208,6 +6218,7 @@ impl EnvConfig {
             mesh_egress_strip_baggage_keys,
             mesh_outbound_traffic_policy,
             mesh_outbound_registry_reject_status,
+            mesh_prometheus_metrics_enabled,
             mesh_sidecar_enforced,
             mesh_sidecar_enforced_dry_run,
             mesh_sidecar_identity_narrowing,

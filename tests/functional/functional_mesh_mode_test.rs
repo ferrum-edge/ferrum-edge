@@ -1047,7 +1047,7 @@ const MESH_MODE_TEST_SOURCE: &str = include_str!(concat!(
 /// Every one of them must gate readiness on the SPAWNED CHILD.
 const CHILD_BOUND_READINESS_FIXTURES: &[&str] = &[
     "drive_dr_live_visibility",
-    "drive_egress_a_to_b",
+    "drive_egress_a_to_b_observed",
     "drive_grpc_egress_a_to_b_at_path",
     "drive_websocket_egress_a_to_b",
     "drive_cross_cluster_egress",
@@ -1064,7 +1064,7 @@ const CHILD_BOUND_READINESS_FIXTURES: &[&str] = &[
 /// Drivers that must void an attempt whose gateway died mid-run.
 const DEAD_GATEWAY_VOIDING_DRIVERS: &[&str] = &[
     "drive_dr_live_visibility",
-    "drive_egress_a_to_b",
+    "drive_egress_a_to_b_observed",
     "drive_grpc_egress_a_to_b_at_path",
     "drive_websocket_egress_a_to_b",
     "drive_cross_cluster_egress",
@@ -4754,6 +4754,78 @@ async fn drive_egress_a_to_b(
     topology: &str,
     client_trusted: bool,
 ) -> Result<(u16, String, String), String> {
+    drive_egress_a_to_b_observed(topology, client_trusted, None)
+        .await
+        .map(|(status, body, logs, _)| (status, body, logs))
+}
+
+/// Mesh RED samples one gateway's `/metrics` reported (issue #7635).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct MeshRedSample {
+    requests: f64,
+    duration_observations: f64,
+}
+
+/// Sum every `ferrum_mesh_requests_total` and
+/// `ferrum_mesh_request_duration_ms_count` sample in a Prometheus exposition.
+fn mesh_red_sample(exposition: &str) -> MeshRedSample {
+    let mut sample = MeshRedSample::default();
+    for line in exposition.lines() {
+        let slot = if line.starts_with("ferrum_mesh_requests_total{") {
+            &mut sample.requests
+        } else if line.starts_with("ferrum_mesh_request_duration_ms_count{") {
+            &mut sample.duration_observations
+        } else {
+            continue;
+        };
+        if let Some(value) = line
+            .rsplit(' ')
+            .next()
+            .and_then(|value| value.parse::<f64>().ok())
+        {
+            *slot += value;
+        }
+    }
+    sample
+}
+
+/// What the opt-in mesh exporter recorded on the destination gateway around
+/// a fixed number of completed calls (issue #7635).
+#[derive(Debug)]
+struct MeshExporterObservation {
+    before: MeshRedSample,
+    after: MeshRedSample,
+    calls: u32,
+    exposition: String,
+}
+
+const MESH_EXPORTER_OBSERVED_CALLS: u32 = 3;
+
+/// Longer than the exporter's default render cache (5 s TTL, no invalidation
+/// in the first 500 ms), so two scrapes this far apart are both fresh renders.
+const MESH_EXPORTER_FRESH_RENDER_INTERVAL: Duration = Duration::from_secs(6);
+
+/// Scrape a gateway's admin `/metrics` over loopback.
+async fn scrape_mesh_admin_metrics(admin_port: u16) -> Result<String, String> {
+    let (status, text) = plaintext_http_get(admin_port, "127.0.0.1", "/metrics")
+        .await
+        .map_err(|e| format!("metrics scrape failed: {e}"))?;
+    if status != 200 {
+        return Err(format!("metrics scrape returned {status}: {text}"));
+    }
+    Ok(text)
+}
+
+/// [`drive_egress_a_to_b`] that, when `exporter` is `Some(enabled)`, runs
+/// both gateways with `FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=enabled` and a
+/// loopback-scrapable admin listener on the destination, then measures the
+/// destination's mesh RED families across exactly
+/// [`MESH_EXPORTER_OBSERVED_CALLS`] completed calls.
+async fn drive_egress_a_to_b_observed(
+    topology: &str,
+    client_trusted: bool,
+    exporter: Option<bool>,
+) -> Result<(u16, String, String, Option<MeshExporterObservation>), String> {
     ensure_gateway_built().map_err(|e| format!("gateway build: {e}"))?;
     let a_spiffe = "spiffe://cluster.local/ns/ferrum/sa/client-app";
     let b_spiffe = "spiffe://cluster.local/ns/ferrum/sa/svc-b";
@@ -4823,6 +4895,19 @@ async fn drive_egress_a_to_b(
         if topology != "sidecar" {
             b_env.push(ambient_dest_hbone_listen_override(ports_b.hbone));
         }
+        let b_admin_port = match exporter {
+            Some(enabled) => {
+                let port = reserve_unique_mesh_port().await;
+                b_env.push(("FERRUM_ADMIN_HTTP_PORT", port.to_string()));
+                b_env.push(("FERRUM_METRICS_ALLOWED_CIDRS", "127.0.0.1/32".to_string()));
+                b_env.push((
+                    "FERRUM_MESH_PROMETHEUS_METRICS_ENABLED",
+                    enabled.to_string(),
+                ));
+                Some(port)
+            }
+            None => None,
+        };
         let mut child_b = spawn_mesh_gateway(
             &temp_b,
             MeshGatewaySpawnOptions {
@@ -4868,6 +4953,12 @@ async fn drive_egress_a_to_b(
                 a_svid.trust_bundle_path.clone(),
             ),
         ];
+        if let Some(enabled) = exporter {
+            a_env.push((
+                "FERRUM_MESH_PROMETHEUS_METRICS_ENABLED",
+                enabled.to_string(),
+            ));
+        }
         match topology {
             "sidecar" => {
                 a_env.push(("FERRUM_POOL_WARMUP_ENABLED", "false".to_string()));
@@ -4960,6 +5051,15 @@ async fn drive_egress_a_to_b(
             continue;
         }
 
+        // Issue #7635: measure the destination's mesh RED families across a
+        // fixed number of completed calls, once the datapath has converged.
+        let observation = match (b_admin_port, &last) {
+            (Some(admin_port), Ok((200, _))) => {
+                Some(observe_mesh_exporter(admin_port, a_outbound_port).await)
+            }
+            _ => None,
+        };
+
         let output_a = captured_output(&temp_a);
         let output_b = captured_output(&temp_b);
         kill_child(&mut child_a);
@@ -4970,8 +5070,13 @@ async fn drive_egress_a_to_b(
         // Carry both gateways' captured logs so a failed assertion (locally or
         // in CI) shows WHY the datapath did not converge.
         let logs = format!("--- gateway A ---\n{output_a}\n--- gateway B ---\n{output_b}");
+        let observation = match observation {
+            Some(Ok(observation)) => Some(observation),
+            Some(Err(e)) => return Err(format!("{e}\n{logs}")),
+            None => None,
+        };
         return match last {
-            Ok((status, body)) => Ok((status, body, logs)),
+            Ok((status, body)) => Ok((status, body, logs, observation)),
             Err(e) => Err(format!("{e}\n{logs}")),
         };
     }
@@ -4979,6 +5084,73 @@ async fn drive_egress_a_to_b(
     Err(format!(
         "egress gateways never bound their listeners after {RETRY_ATTEMPTS} attempts\n{last_failure}"
     ))
+}
+
+/// Scrape the destination, drive exactly [`MESH_EXPORTER_OBSERVED_CALLS`]
+/// completed calls through the source, and scrape again (issue #7635).
+async fn observe_mesh_exporter(
+    admin_port: u16,
+    source_outbound_port: u16,
+) -> Result<MeshExporterObservation, String> {
+    // The convergence calls before this point record asynchronously: take the
+    // baseline only once two fresh renders agree, so a late convergence sample
+    // is never counted as an observed call.
+    let settle_deadline = Instant::now() + Duration::from_secs(30);
+    let mut before = mesh_red_sample(&scrape_mesh_admin_metrics(admin_port).await?);
+    loop {
+        tokio::time::sleep(MESH_EXPORTER_FRESH_RENDER_INTERVAL).await;
+        let next = mesh_red_sample(&scrape_mesh_admin_metrics(admin_port).await?);
+        if next == before {
+            break;
+        }
+        if Instant::now() >= settle_deadline {
+            return Err(format!(
+                "mesh RED baseline never settled: {before:?} then {next:?}"
+            ));
+        }
+        before = next;
+    }
+    for call in 0..MESH_EXPORTER_OBSERVED_CALLS {
+        let (status, body) =
+            plaintext_http_get(source_outbound_port, "svc-b.ferrum.svc.cluster.local", "/")
+                .await
+                .map_err(|e| format!("observed call {call} failed: {e}"))?;
+        if status != 200 {
+            return Err(format!("observed call {call} returned {status}: {body}"));
+        }
+    }
+    // Logging-phase recording is asynchronous and the render may be cached:
+    // poll until both families reach the expected delta (or the deadline
+    // passes) and report the last scrape, so an over-count still fails.
+    let calls = f64::from(MESH_EXPORTER_OBSERVED_CALLS);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let exposition = scrape_mesh_admin_metrics(admin_port).await?;
+        let after = mesh_red_sample(&exposition);
+        let settled = after.requests >= before.requests + calls
+            && after.duration_observations >= before.duration_observations + calls;
+        if settled {
+            // One more fresh render, so a late duplicate still shows up.
+            tokio::time::sleep(MESH_EXPORTER_FRESH_RENDER_INTERVAL).await;
+            let exposition = scrape_mesh_admin_metrics(admin_port).await?;
+            let after = mesh_red_sample(&exposition);
+            return Ok(MeshExporterObservation {
+                before,
+                after,
+                calls: MESH_EXPORTER_OBSERVED_CALLS,
+                exposition,
+            });
+        }
+        if Instant::now() >= deadline {
+            return Ok(MeshExporterObservation {
+                before,
+                after,
+                calls: MESH_EXPORTER_OBSERVED_CALLS,
+                exposition,
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 /// Egress keystone (Ambient): a captured plaintext request at gateway A reaches
@@ -5028,6 +5200,64 @@ async fn functional_mesh_sidecar_egress_routes_a_to_b_over_mtls() {
     assert!(
         body.contains("backend-ok"),
         "the response must carry point B's backend body: {body:?}\n{logs}"
+    );
+}
+
+/// Issue #7635: with `FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=true` a running
+/// Sidecar destination records exactly one `ferrum_mesh_requests_total` sample
+/// and one `ferrum_mesh_request_duration_ms` observation per completed mTLS
+/// call: the families the bundled `ferrum-mesh` dashboards query.
+#[ignore]
+#[tokio::test]
+async fn functional_mesh_prometheus_exporter_records_one_red_sample_per_call() {
+    let (status, body, logs, observation) =
+        drive_egress_a_to_b_observed("sidecar", true, Some(true))
+            .await
+            .expect("sidecar egress drive with the mesh exporter");
+    assert_eq!(status, 200, "egress must converge; body: {body:?}\n{logs}");
+    let observation = observation.expect("an enabled exporter run is observed");
+    let calls = f64::from(observation.calls);
+    assert_eq!(
+        observation.after.requests - observation.before.requests,
+        calls,
+        "one ferrum_mesh_requests_total sample per completed call: {observation:?}\n{logs}"
+    );
+    assert_eq!(
+        observation.after.duration_observations - observation.before.duration_observations,
+        calls,
+        "one ferrum_mesh_request_duration_ms observation per completed call: {observation:?}\n{logs}"
+    );
+    assert!(
+        observation
+            .exposition
+            .contains("ferrum_mesh_request_duration_ms_bucket{"),
+        "the latency panels read the histogram buckets: {}",
+        observation.exposition
+    );
+}
+
+/// Issue #7635: the setting is opt-in. Without it a running mesh data plane
+/// still injects no exporter, so the mesh RED families stay unrecorded.
+#[ignore]
+#[tokio::test]
+async fn functional_mesh_prometheus_exporter_disabled_records_no_red_samples() {
+    let (status, body, logs, observation) =
+        drive_egress_a_to_b_observed("sidecar", true, Some(false))
+            .await
+            .expect("sidecar egress drive without the mesh exporter");
+    assert_eq!(status, 200, "egress must converge; body: {body:?}\n{logs}");
+    let observation = observation.expect("a disabled exporter run is still observed");
+    assert_eq!(
+        observation.after,
+        MeshRedSample::default(),
+        "no mesh RED samples without the opt-in: {observation:?}"
+    );
+    assert!(
+        !observation
+            .exposition
+            .contains("ferrum_mesh_requests_total{"),
+        "mesh mode must not inject the exporter by default: {}",
+        observation.exposition
     );
 }
 
