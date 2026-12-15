@@ -388,9 +388,13 @@ TLS listeners from a Kubernetes-controller control plane:
   withdrawn over a failed read used to stop when the data plane lost its
   control plane and resume only with the next snapshot after it reconnected.
   They now keep their schedule (about 2 seconds, backing off to once a minute)
-  while the data plane is disconnected, backing off or reconnecting, so a
-  listener whose Secret becomes readable again recovers during a control-plane
-  outage.
+  while the data plane is disconnected, in the pause between connection
+  attempts, so a listener whose Secret becomes readable again recovers during
+  a control-plane outage.
+- **ConfigSync connection setup is bounded.** Establishing a connection to a
+  control plane (TCP, TLS and HTTP/2 handshakes) now fails after 20 seconds,
+  so a control plane that stalls a handshake makes the data plane fail over
+  instead of waiting forever. No configuration change is needed.
 
 ## Upgrading to 1.1.1
 
