@@ -382,16 +382,22 @@ the same ring as 1.1.1 and see no change.
   `header:<name>`, or a `cookie:<name>` request without a valid session
   token) map to a different target once, at the upgrade. Clients with a valid
   sticky `cookie:<name>` session token stay on their bound target.
-- A `weight: 0` target receives no new keys while any positive-weight
-  candidate is eligible. It keeps existing cookie sessions, and it still
-  serves keys when every positive-weight candidate is unhealthy.
+- A weight-0 target (only discovery sources such as Istio `ServiceEntry` /
+  `WorkloadEntry` endpoints publish one; configured targets need 1 to 65535)
+  receives no new keys while any positive-weight candidate is eligible. It
+  keeps existing cookie sessions, and it still serves keys when every
+  positive-weight candidate is unhealthy.
+- Targets that share one `host:port` in the same upstream (for example two
+  `backendRefs` that resolve to one endpoint through different Services) now
+  each receive their share; on 1.1.1 the first such entry received every key.
 - Very uneven weights (beyond about 100:1) are approximated because each ring
   is capped at 16,384 points (or 150 per positive-weight target, if larger).
 
 **How to prepare.** If an application depends on IP- or header-hashed
 affinity for unequal-weight upstreams, expect one remap at the upgrade, or
 set equal weights before upgrading and shift them afterwards. To keep a
-target in rotation for new keys, give it a positive weight instead of `0`.
+discovered endpoint in rotation for new keys, publish a positive weight for it
+instead of `0`.
 
 ## Upgrading to 1.1.1
 

@@ -77,10 +77,14 @@ const CONSISTENT_HASH_MAX_RING_VNODES: u64 = 16_384;
 /// - All-zero weights (no positive entry) fall back to equal shares, the same
 ///   way weighted round-robin treats an all-zero set, so the ring is never
 ///   empty for a non-empty target set.
-/// - When the proportional total would exceed the ring budget, counts are
-///   apportioned as `max(1, w * budget / total_weight)`: every positive-weight
-///   target keeps at least one virtual node and extreme ratios are
-///   approximated rather than exact.
+/// - When the proportional total would exceed the ring budget, every
+///   positive-weight target gets one virtual node and the rest of the budget
+///   is apportioned as `w * (budget - positive_targets) / total_weight`, so
+///   the ring never exceeds the budget, every positive-weight target stays
+///   reachable, and extreme ratios are approximated rather than exact. The
+///   lightest targets then hold few points, so the split *among them* (for
+///   example while the heavy target is unhealthy, or within a lower SRV
+///   priority tier) is coarse.
 ///
 /// Virtual node `k` of a target is always the same ring point, so a change in
 /// a target's count only adds or removes its tail points; keys owned by points
@@ -128,14 +132,18 @@ fn consistent_hash_vnode_counts(weights: &[(usize, u32)]) -> Vec<(usize, u64)> {
             .collect();
     }
     let total_weight: u128 = weights.iter().map(|&(_, weight)| u128::from(weight)).sum();
+    // budget >= 150 * positive_count, so reserving one point per positive
+    // target leaves a non-negative remainder; the floored shares of that
+    // remainder sum to at most the remainder, keeping the total <= budget.
+    let remainder = budget - u128::from(positive_count);
     weights
         .iter()
         .map(|&(idx, weight)| {
             let count = if weight == 0 {
                 0
             } else {
-                // total_weight >= weight > 0, so the quotient is <= budget.
-                ((u128::from(weight) * budget) / total_weight).max(1) as u64
+                // total_weight >= weight > 0, so the quotient is <= remainder.
+                (1 + (u128::from(weight) * remainder) / total_weight) as u64
             };
             (idx, count)
         })
@@ -167,15 +175,29 @@ where
     let total: u64 = counts.iter().map(|(_, count)| *count).sum();
     let mut hash_ring = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
     let mut vnode_key = String::new();
+    // One ring can hold several targets with the same `host:port` (Gateway
+    // API backendRefs that resolve to one endpoint through different Services
+    // or Service ports). Identical point keys would give them identical
+    // points, and the lower index would win every tie, so the later entry
+    // would never receive a key. The first occurrence keeps the historical
+    // key; each later one is disambiguated by its occurrence number.
+    let mut occurrences: HashMap<&str, u32> = HashMap::new();
     for (idx, count) in counts {
         let Some(key) = host_port_keys.get(idx) else {
             continue;
         };
+        let occurrence = occurrences.entry(key.as_str()).or_insert(0);
+        let duplicate = *occurrence;
+        *occurrence = occurrence.saturating_add(1);
         for vnode in 0..count {
             // Same `"{host:port}:{vnode}"` point keys as the historical ring,
             // so equal-weight rings keep their exact placement.
             vnode_key.clear();
-            let _ = write!(vnode_key, "{key}:{vnode}");
+            let _ = if duplicate == 0 {
+                write!(vnode_key, "{key}:{vnode}")
+            } else {
+                write!(vnode_key, "{key}#{duplicate}:{vnode}")
+            };
             hash_ring.push((fx_hash_str(&vnode_key), idx));
         }
     }

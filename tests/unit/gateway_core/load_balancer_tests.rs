@@ -4459,14 +4459,24 @@ fn test_consistent_hash_weight_shift_keeps_light_target_keys() {
 
 #[test]
 fn test_consistent_hash_ring_size_is_capped_for_extreme_weights() {
-    // 65535:1 would be ~9.8M proportional points; the ring is capped at
-    // 16,384 (+ one floor point per positive target) and the light target
-    // keeps a point so it stays reachable.
+    // 65535:1 would be ~9.8M proportional points; the ring is apportioned
+    // to the 16,384-point cap (one reserved point per positive target, so the
+    // floors never push it past the cap) and the light target stays reachable.
     let lb = ch_lb(&[ch_target("heavy", 65_535), ch_target("light", 1)]);
     let len = lb.consistent_hash_ring_len();
     assert!(
-        (16_000..=16_386).contains(&len),
-        "extreme weights must be apportioned to the ring cap, got {len}"
+        (16_000..=16_384).contains(&len),
+        "extreme weights must be apportioned within the ring cap, got {len}"
+    );
+    let three = ch_lb(&[
+        ch_target("heavy", 65_535),
+        ch_target("light1", 1),
+        ch_target("light2", 1),
+    ]);
+    assert!(
+        three.consistent_hash_ring_len() <= 16_384,
+        "per-target floors must not exceed the cap, got {}",
+        three.consistent_hash_ring_len()
     );
     let unhealthy = ActiveUnhealthyTargets::new();
     unhealthy.insert(format!("{TEST_UPSTREAM}::heavy:8080"), 0);
@@ -4528,5 +4538,30 @@ fn test_consistent_hash_subset_ring_is_weighted_within_subset() {
     assert!(
         (0.07..=0.13).contains(&share),
         "subset ring must weight its own members, canary share {share:.4}"
+    );
+}
+
+#[test]
+fn test_consistent_hash_duplicate_endpoints_get_distinct_ring_points() {
+    // Two backendRefs can resolve to the same `host:port` through different
+    // Services (distinct policy lanes). Each entry must own its own weighted
+    // points; identical point keys would hand every key to the first entry.
+    let mut first = ch_target("10.1.0.10", 90);
+    first.service_port_policy_key = Some(80);
+    let mut second = ch_target("10.1.0.10", 10);
+    second.service_port_policy_key = Some(81);
+    let lb = ch_lb(&[first, second]);
+    assert_eq!(lb.consistent_hash_ring_len(), 1_500);
+    let mut second_hits = 0u32;
+    for n in 0..20_000 {
+        let sel = lb.select(&ch_client_key(n), None).unwrap();
+        if sel.target.service_port_policy_key == Some(81) {
+            second_hits += 1;
+        }
+    }
+    let share = f64::from(second_hits) / 20_000.0;
+    assert!(
+        (0.07..=0.13).contains(&share),
+        "the second entry for a shared endpoint must get its weighted share, got {share:.4}"
     );
 }
