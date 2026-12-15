@@ -208,8 +208,31 @@ fn secret_fetch_timeout_contract_error() -> String {
 /// renewal claim. A setting that is simply absent yields `None`, which selects
 /// the always-distinct generated identity.
 pub fn tls_store_instance_id_from_env() -> Option<String> {
-    let key = "FERRUM_TLS_STORE_INSTANCE_ID";
-    crate::config::conf_file::resolve_ferrum_var(key)
+    crate::config::conf_file::resolve_ferrum_var(TLS_STORE_INSTANCE_ID_KEY)
+}
+
+/// Settings key for the operator-pinned TLS store lease identity.
+pub const TLS_STORE_INSTANCE_ID_KEY: &str = "FERRUM_TLS_STORE_INSTANCE_ID";
+
+/// Refuse, at settings time, the lazily read TLS store settings that the
+/// stores would otherwise reject only at first use (issue #7710).
+///
+/// The store limits and the lease identity are read again where they are
+/// used; those checks stay as a backstop. Parsing them once here, with the
+/// same parsers, makes `ferrum-edge validate` and startup fail with the same
+/// messages instead of passing and then failing every ACME read or renewal
+/// scan. `resolve` returns the configured value of a key (`None` = unset).
+pub fn validate_tls_store_settings(resolve: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    parse_tls_store_max_document_bytes(resolve(TLS_STORE_MAX_DOCUMENT_BYTES_KEY).as_deref())?;
+    parse_tls_managed_max_records(resolve(TLS_MANAGED_MAX_RECORDS_KEY).as_deref())?;
+    parse_tls_acme_max_certificates(resolve(TLS_ACME_MAX_CERTIFICATES_KEY).as_deref())?;
+    parse_tls_acme_max_accounts(resolve(TLS_ACME_MAX_ACCOUNTS_KEY).as_deref())?;
+    parse_tls_acme_terminal_order_history(resolve(TLS_ACME_TERMINAL_ORDER_HISTORY_KEY).as_deref())?;
+    if let Some(instance_id) = resolve(TLS_STORE_INSTANCE_ID_KEY) {
+        crate::tls::lease::validate_instance_id(&instance_id)
+            .map_err(|reason| format!("{TLS_STORE_INSTANCE_ID_KEY} is invalid: {reason}"))?;
+    }
+    Ok(())
 }
 
 /// Settings key for the TLS material source byte ceiling.
@@ -2851,6 +2874,14 @@ pub struct EnvConfig {
     /// when `FERRUM_MESH_OUTBOUND_TRAFFIC_POLICY=registry_only` rejects an
     /// unknown destination. Must be 4xx/5xx. Default: 502.
     pub mesh_outbound_registry_reject_status: u16,
+    /// Opt-in (issue #7635): when `true`, mesh preparation installs one
+    /// process-global `prometheus_metrics` exporter (reserved id
+    /// `__mesh_prometheus_metrics`) so the mesh RED/lifecycle families behind
+    /// the bundled dashboards and alerts are recorded (an enabled
+    /// operator-managed exporter keeps precedence). Default `false`: mesh
+    /// mode does not inject the exporter. Sourced from
+    /// `FERRUM_MESH_PROMETHEUS_METRICS_ENABLED`.
+    pub mesh_prometheus_metrics_enabled: bool,
     /// When `true`, the slice builder applies Istio `Sidecar` egress scope
     /// narrowing: services / service-entries / destination-rules outside the
     /// applicable Sidecar's egress scope are filtered out before being sent
@@ -4603,6 +4634,7 @@ impl Default for EnvConfig {
             mesh_egress_strip_baggage_keys: Vec::new(),
             mesh_outbound_traffic_policy: "allow_any".to_string(),
             mesh_outbound_registry_reject_status: 502,
+            mesh_prometheus_metrics_enabled: false,
             mesh_sidecar_enforced: false,
             mesh_sidecar_enforced_dry_run: false,
             mesh_sidecar_identity_narrowing: true,
@@ -5272,6 +5304,7 @@ impl EnvConfig {
             mesh_egress_strip_baggage_keys: Vec<String> = "FERRUM_MESH_EGRESS_STRIP_BAGGAGE_KEYS" => Vec::new();
             mesh_outbound_traffic_policy: String = "FERRUM_MESH_OUTBOUND_TRAFFIC_POLICY" => "allow_any".to_string();
             mesh_outbound_registry_reject_status: u16 = "FERRUM_MESH_OUTBOUND_REGISTRY_REJECT_STATUS" => 502u16;
+            mesh_prometheus_metrics_enabled: bool = "FERRUM_MESH_PROMETHEUS_METRICS_ENABLED" => false;
             mesh_sidecar_enforced: bool = "FERRUM_MESH_SIDECAR_ENFORCED" => false;
             mesh_sidecar_enforced_dry_run: bool = "FERRUM_MESH_SIDECAR_ENFORCED_DRY_RUN" => false;
             mesh_sidecar_identity_narrowing: bool = "FERRUM_MESH_SIDECAR_IDENTITY_NARROWING" => true;
@@ -5500,6 +5533,9 @@ impl EnvConfig {
                 crate::tls::source::MaterialError::InvalidSource { details, .. } => details,
                 other => other.to_string(),
             })?;
+
+        // Lazily read TLS store limits and lease identity (issue #7710).
+        validate_tls_store_settings(|key| resolve_var(conf, key))?;
 
         // Shared by the Kubernetes translator, mesh slice validation, and
         // DestinationRule application, so install one process snapshot.
@@ -6182,6 +6218,7 @@ impl EnvConfig {
             mesh_egress_strip_baggage_keys,
             mesh_outbound_traffic_policy,
             mesh_outbound_registry_reject_status,
+            mesh_prometheus_metrics_enabled,
             mesh_sidecar_enforced,
             mesh_sidecar_enforced_dry_run,
             mesh_sidecar_identity_narrowing,

@@ -4249,9 +4249,12 @@ async fn workload_metrics_on_stream_connect_adds_source_identity_metadata() {
             .map(String::as_str),
         Some("client")
     );
+    // The authenticated peer, not this sidecar's own workload, is the source
+    // of an undirected stream (issue #7830): its workload labels come from the
+    // peer identity, never from the local `client-svc` canonical name.
     assert_eq!(
         metadata.get("mesh.source.workload").map(String::as_str),
-        Some("client-svc")
+        Some("client")
     );
     assert_eq!(
         metadata
@@ -8887,6 +8890,22 @@ fn inbound_trace_headers() -> HashMap<String, String> {
     ])
 }
 
+/// A not-sampled decision still carries a context toward the backend: a
+/// `traceparent` with flags `00` naming the request's trace, and the matching
+/// `x-b3-sampled: 0` when the backend request carries B3 (issue #7779).
+fn assert_forwards_not_sampled_decision(ctx: &RequestContext, headers: &HashMap<String, String>) {
+    let trace_id = ctx
+        .metadata
+        .get("trace_id")
+        .expect("a not-sampled decision keeps a trace context");
+    let traceparent = headers
+        .get("traceparent")
+        .expect("the not-sampled decision is forwarded");
+    assert!(traceparent.starts_with(&format!("00-{trace_id}-")));
+    assert!(traceparent.ends_with("-00"));
+    assert_eq!(headers.get("x-b3-sampled").map(String::as_str), Some("0"));
+}
+
 fn assert_no_http_trace_metadata(ctx: &RequestContext) {
     for key in [
         "trace_id",
@@ -9199,8 +9218,8 @@ async fn workload_metrics_sampling_only_b3_uses_final_transformed_headers() {
             .map(String::as_str),
         Some("false")
     );
-    assert!(!flipped_ctx.metadata.contains_key("trace_id"));
-    assert!(!flipped_headers.contains_key("traceparent"));
+    // The final not-sampled decision is forwarded, not dropped (issue #7779).
+    assert_forwards_not_sampled_decision(&flipped_ctx, &flipped_headers);
 
     let mut added_ctx = request_context(None);
     let result = metrics.on_request_received(&mut added_ctx).await;
@@ -9221,8 +9240,7 @@ async fn workload_metrics_sampling_only_b3_uses_final_transformed_headers() {
         added_ctx.metadata.get("trace_sampled").map(String::as_str),
         Some("false")
     );
-    assert!(!added_ctx.metadata.contains_key("trace_id"));
-    assert!(!added_headers.contains_key("traceparent"));
+    assert_forwards_not_sampled_decision(&added_ctx, &added_headers);
 }
 
 #[tokio::test]

@@ -396,6 +396,35 @@ For faster recovery than "one failed attempt to detect H3 broke", the right tool
 
 Pool-key identity must stay aligned with the capability registry for this to work correctly. Capability keys and direct backend pool keys both carry host, port, `dns_override`, and the effective backend TLS identity (CA, client cert/key, SNI, SAN digest, verify flag, the `svidg=` segment, and optional `tlsrefused`/`noglobalid` markers), so two proxies with different resolver pinning or TLS material never share a classified / pooled QUIC connection; the exact layout is internal and may change. HBONE-capable targets add the HBONE port, dial host, and peer SPIFFE identity to the capability key so tunnel probes and downgrades do not bleed across targets that share the same application host/port. `Http3ConnectionPool::pool_key_for_target` takes `&Proxy` (not just host/port) for the same reason, and `create_connection_to_target` honors `proxy.dns_override` / `dns_cache_ttl_seconds`.
 
+### Backend stream-credit wait (issue #7866)
+
+The pool keeps `FERRUM_HTTP3_CONNECTIONS_PER_BACKEND` QUIC connections per
+backend (or the proxy's `pool_http3_connections_per_backend`) and picks one
+round-robin. Opening a request stream on a connection waits until the
+backend's `MAX_STREAMS` credit allows a new one, so when the picked connection
+is at the backend's concurrent-stream limit (for example, long-lived SSE or
+long-poll responses hold every stream) the request waits for one of them to
+end. That wait is bounded by the route's `backend_read_timeout_ms`, the same
+bound that applies to a pooled HTTP/1.1 checkout and to an HTTP/2 stream
+parked at the peer's limit, and by the request's authorization lifetime and
+client deadline. On expiry the request fails with the typed read timeout
+(`504`, `ReadWriteTimeout`). It is counted as on the wire, so it is never
+replayed on another connection, and it does not downgrade the target's HTTP/3
+capability. The connection stays pooled: it is healthy, only busy.
+`backend_read_timeout_ms: 0` leaves the wait unbounded.
+
+The bound covers only the wait for credit. Once QUIC grants the stream, the
+request's HEADERS frame is being written, and cancelling then would end the
+stream after a truncated frame, which the backend treats as a connection
+error for every request on it. So the write is allowed to finish. The
+response-head wait then starts its own `backend_read_timeout_ms` bound, so a
+request can wait up to twice the read timeout in total.
+
+The pool does not yet steer requests away from a connection that is out of
+stream credit. Size the per-backend connection count against the backend's
+`MAX_STREAMS` and the number of long-lived streams it serves. The full-duplex
+gRPC opener is bounded by its own dispatch deadline.
+
 ### Graceful close handling (`H3_NO_ERROR` / GOAWAY after the response)
 
 Two spec-legal signals can land on the response read path **after** the body is complete and look indistinguishable from an error to a naive consumer:
@@ -512,6 +541,51 @@ structurally impossible there; if one appears the bridge fails closed with a
 `502` instead of publishing an uninspected or fabricated body under the
 backend's status.
 
+## Malformed requests (RFC 9114 §4.1.2)
+
+An intermediary must not forward a malformed request (RFC 9114 §4.1.2), and the
+HTTP/2 frontend already refuses the equivalent cases. The HTTP/3 frontend
+refuses them too (issue #7679):
+
+- **Malformed header section** (RFC 9114 §4.3): a pseudo-header that appears
+  twice, a pseudo-header after a regular field, or more than one `host` field.
+  The vendored h3 crate refuses the request with a stream error
+  `H3_MESSAGE_ERROR` before Ferrum sees it (h3 patch
+  [006](upstream-h3-patches/006-reject-malformed-pseudo-header-sections/README.md),
+  a backport of upstream h3 0.0.9). Nothing reaches routing, plugins, the
+  transaction log, or a backend. A request trailer section gets the pseudo-header
+  checks too (a repeated pseudo-header, or one after a regular field, is
+  refused as a malformed upload, below, and the upload never completes at the
+  backend); the single-`host` check applies to the request header section
+  only. The other header-section checks (an unknown
+  pseudo-header, an `:authority` that disagrees with `host`, a missing
+  `:authority` and `host`, invalid field names or values) were already in
+  place.
+- **`content-length` that DATA does not match**: a request whose DATA frames
+  add up to more or less than its declared `content-length`. Every request-body
+  reader checks it: the buffered drains (the three early collectors, the
+  terminal, cross-protocol, and native buffered dispatch drains, and both
+  cross-protocol bridge drains), the streamed H3-to-HTTP bridge, the
+  native-H3 streaming upload, the native-H3 gRPC upload pump, and the
+  H3-to-gRPC bridge pump. An overrun is refused on the DATA frame that crosses
+  the declared length, before any of its bytes are forwarded; a short body is
+  refused at the end of DATA, before the backend request is finished. The
+  reader stops the client's request direction with
+  `STOP_SENDING(H3_MESSAGE_ERROR)`, and the request takes the malformed-input
+  terminal of the path: a `400` (gRPC `INVALID_ARGUMENT`) response on the
+  cross-protocol drains and the gRPC paths, and a reset of the response stream
+  with `H3_MESSAGE_ERROR` where the path writes no response head (the native
+  buffered drains and the streamed H3-to-HTTP bridge). The transaction log
+  records `400` either way. A buffered request never reaches the backend; a streamed one
+  has its backend request aborted (HTTP/1.1: a closed connection before the
+  terminal chunk; HTTP/2 and HTTP/3: a stream reset), never completed. An
+  invalid or conflicting `content-length` value was already refused with `400`
+  before any body read. The declared length is the one the client sent on the
+  wire, captured before any plugin can rewrite request headers.
+
+A WebSocket Extended CONNECT or CONNECT-UDP request carries no request body,
+so neither is covered by the length check.
+
 ## Buffering policy
 
 Mirrors the H1/H2 proxy path's plugin-driven decision (see `ClientRequestBody::{Streaming, Buffered}` in `src/proxy/mod.rs`): stream the request body by default, buffer only when a plugin explicitly demands the body pre-`before_proxy` or when the caller pre-buffered it upstream.
@@ -520,12 +594,12 @@ Every buffered upload drain — including bodies required before `authenticate`,
 
 The three early collectors also honour a matched route rule's total deadline before `before_proxy` arms it (issue #6008): the rule is previewed from the request's pinned plugin-cache generation, a plain request's drain is bounded by the receipt-anchored total and answers the `before_dispatch` route-timeout `504` when that owner fires first, and a gRPC request folds it into its RPC deadline. The preview, tie rules, and the candidate-max policy for rules that cannot be decided before authentication are described in [plugins/mesh_route_dispatch.md → Route request deadline](plugins/mesh_route_dispatch.md#route-request-deadline).
 
-Every native-H3 buffered upload drain — the three early collectors (before `authenticate`, `authorize`, and `before_proxy`), the terminal final-body, cross-protocol, and native buffered dispatch drains, and both cross-protocol bridge drains — takes the same retained-request admission as H1/H2 (issue #6009). The drain's ceiling is the effective request-body limit, or `FERRUM_REQUEST_BUFFER_FALLBACK_MAX_BYTES` when that limit is `0`. The retained buffer is charged against the shared `FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES` budget as it grows, each growth before it is allocated, so a drain whose client has sent no DATA holds none of the budget. A body that request decompression or a request-body plugin replaces with a larger one is charged for the larger body before it is installed and before the next normalizer, transform or hook awaits; when the budget cannot cover it, the body and its charge are released before the refusal is written and the request gets the capacity `503`. Buffer growth is capped at the ceiling. A request whose buffer growth the budget cannot cover is refused with `503` and `{"error":"Request buffering capacity exceeded"}` (gRPC / gRPC-Web: `RESOURCE_EXHAUSTED`), health-neutral and never retried. The partial buffer and its charge live inside the drain future, so `413`, disconnect, timeout, deadline, and task cancellation release both exactly once, before any rejection hook runs. A completed body is published for dispatch with its charge narrowed to its resident allocation (`publish_h3_retained_body`, the counterpart of the H1/H2 charged-`Bytes` publication), so every attempt and retry replay shares one allocation and the charge is released when the last copy drops: once dispatch and every retry are done, before the response body is relayed. A long streamed response therefore holds no request-buffer charge. A refusal at a dispatch-stage drain (after `before_proxy`) runs the rejection hooks and the transaction log like the other terminal request-body rejections. That covers both the capacity `503` and the oversize `413` (gRPC / gRPC-Web: `RESOURCE_EXHAUSTED`), at the native drains and at both bridge drains (#6022). The early collectors before `before_proxy` still answer both without the rejection hooks. Streaming H3 uploads take no charge and keep `0 = unlimited`.
+Every native-H3 buffered upload drain — the three early collectors (before `authenticate`, `authorize`, and `before_proxy`), the terminal final-body, cross-protocol, and native buffered dispatch drains, and both cross-protocol bridge drains — takes the same retained-request admission as H1/H2 (issue #6009). The drain's ceiling is the effective request-body limit, or `FERRUM_REQUEST_BUFFER_FALLBACK_MAX_BYTES` when that limit is `0`. The retained buffer is charged against the shared `FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES` budget as it grows, each growth before it is allocated, so a drain whose client has sent no DATA holds none of the budget. A body that request decompression or a request-body plugin replaces with a larger one is charged for the larger body before it is installed and before the next normalizer, transform or hook awaits; when the budget cannot cover it, the body and its charge are released before the refusal is written and the request gets the capacity `503`. Buffer growth is capped at the ceiling. A request whose buffer growth the budget cannot cover is refused with `503` and `{"error":"Request buffering capacity exceeded"}` (gRPC / gRPC-Web: `RESOURCE_EXHAUSTED`), health-neutral and never retried. The partial buffer and its charge live inside the drain future, so `413`, disconnect, timeout, deadline, and task cancellation release both exactly once, before any rejection hook runs. A completed body is published for dispatch with its charge narrowed to its resident allocation (`publish_h3_retained_body`, the counterpart of the H1/H2 charged-`Bytes` publication), so every attempt and retry replay shares one allocation and the charge is released when the last copy drops: once dispatch and every retry are done, before the response body is relayed. A long streamed response therefore holds no request-buffer charge. A refusal at a dispatch-stage drain (after `before_proxy`) runs the rejection hooks and the transaction log like the other terminal request-body rejections. That covers both the capacity `503` and the oversize `413` (gRPC / gRPC-Web: `RESOURCE_EXHAUSTED`), at the native drains and at both bridge drains (#6022). The early collectors before `before_proxy` commit their oversize `413` the same way, under the `request_body_refused_before_authenticate` / `_before_authorize` / `_before_before_proxy` phases HTTP/1.1 and HTTP/2 use, and so does the frontend's declared-`Content-Length` fast path (`request_body_refused_before_dispatch`) (#7744); their capacity `503` is still answered without the rejection hooks. Streaming H3 uploads take no charge and keep `0 = unlimited`.
 
 Every one of these drains also reads to the end of the request stream before it accepts the body (issue #6022). A trailer section ends the body but not the stream, so after the trailers the drain waits for the client's FIN. A client that resets the stream, or closes or loses the connection, after sending its trailers has cancelled the request: the upload is never dispatched as a complete body. The read failure is classified positively by one shared classifier (issue #6772), and the three outcomes stay distinct on every drain:
 
 - **Client cancellation** (a peer reset with any code, or a connection the client closed): the shared client-abort terminal. It is logged and counted as `499` / `client_disconnect` (gRPC: `CANCELLED`). Nothing is written to a plain-HTTP client: a native drain ends the request with a stream error, and the plain and mesh bridges reset the response with `H3_REQUEST_CANCELLED`. The gRPC bridge sends best-effort `CANCELLED` trailers.
-- **Malformed framing** (an undecodable or oversized trailer section, a known frame after it, or another frame error h3 closes with a protocol error code): `400` / `INVALID_ARGUMENT`.
+- **Malformed framing** (an undecodable or oversized trailer section, a known frame after it, another frame error h3 closes with a protocol error code, or DATA that does not add up to the declared `content-length`; see [Malformed requests](#malformed-requests-rfc-9114-412)): `400` / `INVALID_ARGUMENT`.
 - **The gateway's own close** (its graceful or error close, a local QUIC failure, a stream it already stopped): the gateway-closed `503` / `UNAVAILABLE`, never a client cancellation.
 
 An operator body-read timeout stays a timeout: `408`, or gRPC `DEADLINE_EXCEEDED`. The read uses `recv_trailers`, which waits for the FIN and refuses any known frame after the trailer section (RFC 9114 §4.1), an empty DATA frame or a second HEADERS frame included; those are malformed framing. It also decodes the trailer section, so an undecodable one refuses the buffered upload too. No buffered path forwards request trailers. A body without trailers already ends at the FIN, so the extra read returns at once.
@@ -543,7 +617,7 @@ Before #6772 the native backend answered these resets with a gateway `502`, the 
 
 On the plain bridge the gateway, not only the reader, decides that the backend body must not end cleanly. When the dispatch loop gives up on the request before a backend response (the client's STOP_SENDING on the response, a lost connection, the closed-connection signal, the response-header wait or route deadline answering `504`, or the upload deadline), it publishes the abort before it halts the reader, so the halted reader's finish cannot end the body cleanly. A backend that is still receiving the upload when the gateway answers `504` therefore sees it aborted, never a truncated body accepted as complete. One halt still ends the body cleanly: when the backend returns a response head (any status) before the upload finished, the reader is given `FERRUM_H3_REQUEST_BODY_DRAIN_MS` and then halted, and the body ends cleanly. The backend has already committed its response, and an erroring HTTP/1.1 request body would make hyper fail the connection and cut that response. A client reset seen during that drain still aborts the body, and the request ends as a client disconnect. At `debug` for `ferrum_edge::http3::cross_protocol`, the bridge logs each upload it aborts before a backend response, with `transport_consuming` saying whether the backend transport had already begun that request (written its head and started polling the body), and logs again when the transport takes the abort from the body.
 
-A client `Content-Length` does not change this. The streamed plain bridge never forwards the client's `Content-Length` (it is on the backend request strip list), so an HTTP/1.1 backend always receives the upload chunked and only the terminal chunk completes it, and an HTTP/2 backend's stream ends only with END_STREAM. A reset after the last DATA byte, with or without trailers, therefore still aborts the backend upload.
+A client `Content-Length` does not change this, apart from the length check in [Malformed requests](#malformed-requests-rfc-9114-412). The streamed plain bridge never forwards the client's `Content-Length` (it is on the backend request strip list), so an HTTP/1.1 backend always receives the upload chunked and only the terminal chunk completes it, and an HTTP/2 backend's stream ends only with END_STREAM. A reset after the last DATA byte, with or without trailers, therefore still aborts the backend upload.
 
 A client that sends its trailers but delays its FIN (RFC 9114 §4.1 requires the client to close the stream after the request) now holds the plain bridge's backend body open until the FIN. A backend that waits for the whole body is then answered `504` when the response-header wait or the route deadline ends, as on the native paths and the buffered drains.
 
@@ -1869,7 +1943,7 @@ The frontend HTTP/2 listener applies the same conservative-by-default philosophy
 | `FERRUM_HTTP3_BACKEND_STREAM_RECEIVE_WINDOW` | `8,388,608` | **Backend** pool per-stream QUIC flow-control window (8 MiB). Independent of the frontend knob — see [Flow-control window tuning](#flow-control-window-tuning). Must be in `[1, 2^62-1]`. |
 | `FERRUM_HTTP3_BACKEND_RECEIVE_WINDOW` | `33,554,432` | **Backend** pool connection-level QUIC flow-control window (32 MiB), the aggregate governor for every multiplexed stream on one backend connection. Must be in `[1, 2^62-1]`. |
 | `FERRUM_HTTP3_BACKEND_SEND_WINDOW` | `8,388,608` | **Backend** pool connection-level send window (8 MiB). Must be greater than 0. |
-| `FERRUM_HTTP3_CONNECTIONS_PER_BACKEND` | `4` | H3 backend pool connections per target |
+| `FERRUM_HTTP3_CONNECTIONS_PER_BACKEND` | `4` | H3 backend pool connections per target. A request waiting for stream credit on a connection at the backend's concurrent-stream limit fails at `backend_read_timeout_ms` ([details](#backend-stream-credit-wait-issue-7866)) |
 | `FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS` | `120` | H3 backend connection idle eviction |
 | `FERRUM_HTTP3_COALESCE_MIN_BYTES` | `32,768` | Response coalesce flush target. Clamped to `[H3_COALESCE_MIN_FLOOR=1 KiB, H3_COALESCE_MAX_CAP=1 MiB]`. |
 | `FERRUM_HTTP3_COALESCE_MAX_BYTES` | `32,768` | Response coalesce buffer capacity. Same H3-specific bounds — see [docs/response_body_streaming.md](response_body_streaming.md#response-body-coalescing) for the cross-protocol coalescing architecture. |

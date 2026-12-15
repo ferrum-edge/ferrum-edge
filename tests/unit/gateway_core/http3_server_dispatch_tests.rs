@@ -535,8 +535,10 @@ fn h3_terminal_body_read_failures_commit_dedup_cleanup_once() {
         .split("H3RequestBodyReadError::TimedOut")
         .next()
         .expect("bounded terminal upload branch");
+    // `halt_failed_h3_upload` is `halt_cancelled_h3_upload` plus the
+    // `H3_MESSAGE_ERROR` response reset of a content-length mismatch (#7679).
     let disconnected_halt = disconnected
-        .find("halt_cancelled_h3_upload(")
+        .find("halt_failed_h3_upload(")
         .expect("disconnected terminal upload must STOP_SENDING");
     let disconnected_finalize = disconnected
         .find("boxed_finalize_h3_upload_read_failure(")
@@ -3721,8 +3723,10 @@ fn h3_cross_protocol_grpc_upload_pump_halts_the_frontend_receive_half_gracefully
 
     // Cancellation itself is untouched: every await still races the shutdown
     // signal, and a cancelled upload still RSTs the backend request direction.
+    // Six forwarding awaits plus the two content-length refusals (issue #7679),
+    // which hand the malformed-body failure to the channel body.
     let cancellable = pump.matches("pump_shutdown_signal.notified()").count();
-    assert_eq!(cancellable, 6, "every pump await must remain cancellable");
+    assert_eq!(cancellable, 8, "every pump await must remain cancellable");
     for cancellable_await in ["recv_half.recv_data()", "recv_half.recv_trailers()"] {
         let Some(at) = pump.find(cancellable_await) else {
             panic!("cross-protocol pump must forward {cancellable_await}");
@@ -6405,6 +6409,187 @@ fn h3_post_rewrite_rejections_log_the_original_request_path() {
                 && !body.contains("log_rejected_request("),
             "{helper} must log the caller's original path"
         );
+    }
+}
+
+/// Issue #7866: the stream-credit bound covers only the wait for QUIC to
+/// grant a request stream. Once h3 holds the stream it is writing HEADERS,
+/// and dropping it then would finish the stream after a truncated frame (a
+/// connection error for every request on it), so the open runs to completion.
+#[test]
+fn h3_stream_credit_bound_never_cancels_an_opened_request_stream() {
+    let client = include_str!("../../../src/http3/client.rs");
+    let opener = compact_code(source_region(
+        client,
+        "async fn open_h3_backend_request_stream(",
+        "\n}\n",
+    ));
+    let first = opener.find("ifcredit_first{").expect("credit-first branch");
+    let first_wait = opener[first..]
+        .find("await_h3_stream_credit(open.as_mut(),credit_deadline,stream_open_timeout_ms).await")
+        .expect("the credit-first branch waits under the credit bound");
+    let first_finish = opener[first..]
+        .find("returnawait_h3_dispatch(auth,false,None,open).await;")
+        .expect("an opened stream finishes under the lifetime bound");
+    assert!(first_wait < first_finish);
+    let lifetime = opener
+        .find("await_h3_dispatch(auth,false,None,async{matchawait_h3_stream_credit(open.as_mut(),credit_deadline,stream_open_timeout_ms).await{Some(settled)=>settled,None=>open.await,}")
+        .expect("the lifetime-first branch waits under both bounds and finishes an opened stream");
+    assert!(first < lifetime);
+
+    let credit = compact_code(source_region(
+        client,
+        "async fn await_h3_stream_credit<F>(",
+        "\n}\n",
+    ));
+    let checked = credit
+        .find("iftokio::time::Instant::now()>=deadline{returnstd::task::Poll::Ready(None);}")
+        .expect("the deadline is checked before every poll");
+    let polled = credit
+        .find("std::future::Future::poll(open.as_mut(),cx)")
+        .expect("the open is polled");
+    assert!(
+        checked < polled,
+        "a late wake must not open a stream past the bound"
+    );
+    for settle in [
+        "Some(Err(error))if!late=>Some(Err(error)),",
+        "Some(Err(error))=>Some(ifh3_request_stream_opened(open.as_mut()){Err(error)}else{timed_out()}),",
+        "Noneifh3_request_stream_opened(open.as_mut())=>None,",
+        "None=>Some(timed_out()),",
+    ] {
+        assert!(credit.contains(settle), "missing settlement arm {settle}");
+    }
+    assert!(credit.contains("H3PoolError::read_timeout(H3StreamCreditTimeout{timeout_ms"));
+    assert!(opener.contains("H3_REQUEST_STREAM_OPENED.scope(AtomicBool::new(false),"));
+
+    let poll_open = compact_code(source_region(
+        client,
+        "impl h3::quic::OpenStreams<bytes::Bytes> for H3BackendOpenStreams {",
+        "\n}\n",
+    ));
+    assert!(
+        poll_open.contains("ifopened.is_ok(){")
+            && poll_open.contains(
+                "H3_REQUEST_STREAM_OPENED.try_with(|flag|flag.store(true,Ordering::Relaxed));"
+            ),
+        "the pooled opener must report each granted request stream"
+    );
+    assert_eq!(
+        client
+            .matches("builder.build(H3BackendQuicConnection::new(connection))")
+            .count(),
+        2,
+        "both pooled constructors build sessions on the reporting connection"
+    );
+}
+
+/// Issue #7866: a stream-credit timeout means the cached connection is healthy
+/// and only at the backend's concurrent-stream limit. The streaming-body entry
+/// points evict a cached connection on other failures; they must keep this
+/// one, or a `maxConnections`-capped destination loses its only shard while
+/// the streams holding it stay open.
+#[test]
+fn h3_streaming_body_entry_points_keep_a_connection_after_a_credit_timeout() {
+    let client = include_str!("../../../src/http3/client.rs");
+    for entry in [
+        "pub(crate) async fn request_streaming_body_under_authorization<TlsFut>(",
+        "pub(crate) async fn request_streaming_incoming_body_under_authorization<TlsFut>(",
+        "pub(crate) async fn request_with_target_streaming_body_under_authorization<TlsFut>(",
+        "pub(crate) async fn request_with_target_streaming_incoming_body_under_authorization<TlsFut>(",
+    ] {
+        let body = compact_code(source_region(client, entry, "\n    }\n"));
+        let kept = body
+            .find("e.lifetime_expired()||e.is_stream_credit_timeout()")
+            .unwrap_or_else(|| panic!("{entry} must return a credit timeout unevicted"));
+        let evicted = body
+            .find("self.pool.invalidate(&key);")
+            .unwrap_or_else(|| panic!("{entry} evicts other cached failures"));
+        assert!(
+            kept < evicted,
+            "{entry}: the credit-timeout return must precede the eviction"
+        );
+    }
+}
+
+/// Issue #7744: every H3 request-body `413` refused before dispatch (the
+/// declared `Content-Length` fast path and the uploads buffered for
+/// `authenticate`, `authorize` and `before_proxy`) commits through the shared
+/// finalizer, which runs the reject-path decorators and the committed-response
+/// hooks and writes the transaction log, under the phase HTTP/1.1 and HTTP/2
+/// use. None writes an unlogged, undecorated `413`.
+#[test]
+fn h3_pre_dispatch_request_body_413s_are_logged_and_decorated() {
+    let server = include_str!("../../../src/http3/server.rs");
+    assert!(
+        !server.contains("record_h3_flavor_aware_reject(&state, http_flavor, 413);"),
+        "a pre-dispatch 413 must not bypass the transaction log"
+    );
+    let helper = server
+        .split("fn boxed_finalize_h3_request_body_too_large_before_dispatch<'a>(")
+        .nth(1)
+        .expect("pre-dispatch 413 finalizer")
+        .split("\n}\n")
+        .next()
+        .expect("bounded pre-dispatch 413 finalizer");
+    assert!(helper.contains("&H3_REQUEST_BODY_TOO_LARGE_REFUSAL,"));
+    assert!(helper.contains("phase,"));
+    let refusal = server
+        .split("fn boxed_finalize_h3_dispatch_body_refusal<'a>(")
+        .nth(1)
+        .expect("shared dispatch-body refusal")
+        .split("\n}\n")
+        .next()
+        .expect("bounded shared dispatch-body refusal");
+    assert!(refusal.contains("finalize_h3_terminal_body_rejection_with_headers("));
+    assert!(refusal.contains("phase,"));
+
+    let fast_path = server
+        .split("// Enforce request body size limit via Content-Length fast path.")
+        .nth(1)
+        .expect("H3 Content-Length fast path")
+        .split("// Finalize a body that can affect response streaming")
+        .next()
+        .expect("bounded H3 Content-Length fast path");
+    assert!(fast_path.contains("boxed_finalize_h3_request_body_too_large_before_dispatch("));
+    assert!(
+        fast_path.contains("crate::diagnostic_ref::REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE")
+    );
+    assert!(!fast_path.contains("send_h3_error_flavor_aware_with_policy("));
+
+    for (phase, expected) in [
+        ("\"request_body_refused_before_authenticate\"", 1),
+        ("\"request_body_refused_before_authorize\"", 2),
+        ("\"request_body_refused_before_before_proxy\"", 2),
+    ] {
+        assert_eq!(
+            server.matches(phase).count(),
+            expected,
+            "the buffered pre-plugin 413s log under {phase}"
+        );
+    }
+
+    // A reused early body over a later phase's smaller limit releases the
+    // body and its request-buffer charge before the awaited rejection hooks.
+    for limit in [
+        "ifbody_limit>0&&body_data.len()>body_limit{",
+        "ifbefore_proxy_body_limit>0&&body_data.len()>before_proxy_body_limit{",
+    ] {
+        let compact: String = server.chars().filter(|c| !c.is_whitespace()).collect();
+        let branch = compact
+            .split(limit)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing reused-body limit {limit}"))
+            .split("returnOk(());")
+            .next()
+            .expect("bounded reused-body refusal");
+        let released = branch
+            .find("drop(prebuffered_body_data.take());drop(retained_request_charge.take());")
+            .expect("the reused body and its charge are released");
+        let finalized = branch
+            .find("boxed_finalize_h3_request_body_too_large_before_dispatch(")
+            .expect("the reused-body refusal is committed");
+        assert!(released < finalized, "{limit}");
     }
 }
 

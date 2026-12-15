@@ -78,6 +78,7 @@ spec:
             {{- include "ferrum-mesh.adminEnv" (dict "env" $ewEnv "resolved" $admin) | nindent 12 }}
             {{- include "ferrum-mesh.shutdownEnv" .Values.eastWest | nindent 12 }}
             {{- include "ferrum-mesh.metricsEnv" . | nindent 12 }}
+            {{- include "ferrum-mesh.meshExporterEnv" . | nindent 12 }}
             {{- range $name, $value := .Values.eastWest.env }}
             {{- if not (has $name (list "FERRUM_MESH_EAST_WEST_LISTEN_PORT" "FERRUM_ADMIN_HTTP_PORT" "FERRUM_ADMIN_HTTPS_PORT" "FERRUM_ADMIN_BIND_ADDRESS" "FERRUM_ALLOW_INSECURE_ADMIN_HTTP" "FERRUM_ADMIN_ALLOWED_CIDRS")) }}
             - name: {{ $name }}

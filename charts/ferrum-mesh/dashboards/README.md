@@ -28,6 +28,21 @@ templated against the live metrics.
 | egress-scope | `ferrum_mesh_outbound_registry_decisions_total{decision="admit"\|"deny"}` |
 | policy-deny | `ferrum_mesh_requests_total{response_code="403"}`, `ferrum_mesh_outbound_registry_decisions_total{decision="deny"}` |
 
+The `ferrum_mesh_requests_total` and `ferrum_mesh_request_duration_ms_bucket`
+panels (mesh-overview, policy-deny) are recorded only when a mesh data plane
+runs the process-global `prometheus_metrics` exporter. Mesh mode does not
+inject it by default: set `observability.metrics.meshExporter.enabled=true`
+(`FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=true`), or those panels stay empty.
+
+In Ambient the destination data plane also records one sample per inbound
+HBONE CONNECT tunnel (`request_protocol="hbone"`, status `200` for an accepted
+tunnel, duration = tunnel lifetime). The mesh-overview request-rate,
+error-ratio, latency and mTLS-coverage queries exclude those tunnel samples
+with `request_protocol!="hbone"`. The policy-deny `response_code="403"`
+panels keep them, because an Ambient denial is recorded on the destination's
+CONNECT, and the policy-deny ratio denominator drops only accepted tunnels
+(status `200`), so refused tunnel attempts stay in it.
+
 Names are emitted in `src/plugins/prometheus_metrics.rs`,
 `src/plugins/mesh/prometheus_helpers.rs`, and
 `src/modes/mesh/node_waypoint_observability.rs`; alert rules built on the
@@ -49,7 +64,8 @@ so render fails without one:
 ```bash
 helm install ferrum-mesh ./charts/ferrum-mesh \
   --set observability.enabled=true \
-  --set observability.metrics.allowedCidrs=<prometheus-pod-cidr>
+  --set observability.metrics.allowedCidrs=<prometheus-pod-cidr> \
+  --set observability.metrics.meshExporter.enabled=true
 ```
 
 If Grafana looks for a non-default label, override it with

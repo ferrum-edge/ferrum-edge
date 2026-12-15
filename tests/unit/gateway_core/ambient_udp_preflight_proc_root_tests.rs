@@ -100,6 +100,74 @@ fn a_degenerate_published_cgroup_path_matches_nothing() {
     }
 }
 
+/// The pod cgroup the systemd-driver kubelet in issue #7854 publishes.
+const SYSTEMD_POD: &str = "/sys/fs/cgroup/kubelet.slice/kubelet-kubepods.slice/\
+kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort-podabc.slice";
+
+/// Issue #7854: the unprivileged preflight runs in a private cgroup namespace,
+/// so procfs reports every other task's cgroup relative to the preflight's
+/// own, climbing out with leading `..` components. Those must still match.
+#[test]
+fn a_cgroup_namespace_relative_task_path_still_matches_its_pod() {
+    let inside = [
+        // The exact line from the issue, under the systemd kubelet layout.
+        "0::/../../../kubelet-kubepods-besteffort.slice/\
+         kubelet-kubepods-besteffort-podabc.slice/cri-containerd-0123.scope",
+        // The pod slice itself, and a deeper climb.
+        "0::/../kubelet-kubepods-besteffort-podabc.slice",
+        "0::/../../../../../kubelet.slice/kubelet-kubepods.slice/\
+         kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort-podabc.slice/c.scope",
+        // A trailing slash after the climb.
+        "0::/../kubelet-kubepods-besteffort-podabc.slice/c.scope/",
+    ];
+    for case in inside {
+        assert!(
+            proc_cgroup_is_in_subtree(case, SYSTEMD_POD),
+            "inside: {case:?}"
+        );
+    }
+    assert!(proc_cgroup_is_in_subtree(
+        "0::/../../kubepods.slice/kubepods-podabc.slice/cri-a.scope",
+        POD
+    ));
+}
+
+/// Dropping the climb must not widen the match: near-misses stay refused, a
+/// path that is only `..` (an ancestor of the reader) names no pod, and a `..`
+/// after an ordinary component (never written by procfs) is refused rather
+/// than normalized.
+#[test]
+fn a_cgroup_namespace_relative_path_outside_the_pod_never_matches() {
+    let outside = [
+        // A sibling pod.
+        "0::/../../../kubelet-kubepods-besteffort.slice/\
+         kubelet-kubepods-besteffort-poddef.slice/cri-containerd-0123.scope",
+        // An ancestor of the pod.
+        "0::/../../../kubelet-kubepods-besteffort.slice",
+        // Nothing but climbing.
+        "0::/..",
+        "0::/../..",
+        "0::/../../",
+        // Component-misaligned after the climb.
+        "0::/../xkubelet-kubepods-besteffort-podabc.slice",
+        // A `..` after an ordinary component.
+        "0::/kubelet-kubepods-besteffort-podabc.slice/../c.scope",
+        "0::/../kubelet-kubepods-besteffort-podabc.slice/../c.scope",
+        "0::/../kubelet-kubepods-besteffort-podabc.slice/..",
+    ];
+    for case in outside {
+        assert!(
+            !proc_cgroup_is_in_subtree(case, SYSTEMD_POD),
+            "outside: {case:?}"
+        );
+    }
+    // `..foo` is an ordinary component name, not a climb.
+    assert!(!proc_cgroup_is_in_subtree(
+        "0::/..kubelet-kubepods-besteffort-podabc.slice",
+        SYSTEMD_POD
+    ));
+}
+
 // ── Resolution through an explicit procfs root ──────────────────────────────
 
 #[test]
@@ -114,6 +182,30 @@ fn an_explicit_proc_root_resolves_a_task_in_the_pod_cgroup() {
 
     let pid = first_pid_in_cgroup_via_proc_root_until(root.path(), POD, None);
     assert_eq!(pid.expect("the enrolled pod's pid must resolve"), 4242);
+}
+
+/// Issue #7854: the scan resolves a pod whose tasks the preflight's cgroup
+/// namespace reports relative to its own cgroup.
+#[test]
+fn an_explicit_proc_root_resolves_a_cgroup_namespace_relative_task() {
+    let root = tempfile::tempdir().expect("temp proc root");
+    let entries = [
+        (1u32, "0::/../../../../init.scope"),
+        (
+            31,
+            "0::/../../../kubelet-kubepods-besteffort.slice/\
+             kubelet-kubepods-besteffort-poddef.slice/cri-containerd-1.scope",
+        ),
+        (
+            88746,
+            "0::/../../../kubelet-kubepods-besteffort.slice/\
+             kubelet-kubepods-besteffort-podabc.slice/cri-containerd-2.scope",
+        ),
+    ];
+    fake_proc_root(root.path(), &entries);
+
+    let pid = first_pid_in_cgroup_via_proc_root_until(root.path(), SYSTEMD_POD, None);
+    assert_eq!(pid.expect("the enrolled pod's pid must resolve"), 88746);
 }
 
 /// Fail closed. A pod with no live task must be an error the caller reports,

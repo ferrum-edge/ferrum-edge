@@ -531,6 +531,124 @@ where
     stream.stop_sending(Code::H3_NO_ERROR);
 }
 
+/// Content-Length accounting for one HTTP/3 request body (RFC 9114 §4.1.2,
+/// issue #7679).
+///
+/// A request whose `content-length` does not equal the sum of its DATA frame
+/// payload lengths is malformed, and an intermediary must not forward it. h2
+/// enforces this for the HTTP/2 frontend (a mismatch resets the stream with
+/// `PROTOCOL_ERROR`); h3 does not, so every native-H3 request-body reader runs
+/// its DATA through this tracker. `declared` is the client's own declaration,
+/// captured at admission before any plugin can rewrite request headers
+/// (`RequestContext::h3_wire_request_content_length`); `None`
+/// (no `content-length`) checks nothing.
+///
+/// Call [`Self::on_data`] before a chunk is forwarded or retained, so an
+/// overrun is refused before its excess reaches the backend, and
+/// [`Self::on_end`] when the DATA frames end (a trailer section or the FIN),
+/// before the backend upload may end cleanly. A violation is malformed input:
+/// the reader stops the request with `STOP_SENDING(H3_MESSAGE_ERROR)`
+/// ([`refuse_malformed_request_body`]) and takes the path's existing
+/// malformed-body terminal (`400` / gRPC `INVALID_ARGUMENT`, or an aborted
+/// backend upload once the response has started).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct H3RequestBodyLength {
+    declared: Option<u64>,
+    received: u64,
+}
+
+/// A request body whose DATA did not match its declared `content-length`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct H3ContentLengthMismatch {
+    /// The `content-length` the client declared.
+    pub declared: u64,
+    /// DATA payload bytes received when the mismatch was detected: more than
+    /// `declared` for an overrun, the final total for a short body.
+    pub received: u64,
+}
+
+impl std::fmt::Display for H3ContentLengthMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.received > self.declared {
+            write!(
+                f,
+                "request DATA exceeds the declared content-length {} (received at least {})",
+                self.declared, self.received
+            )
+        } else {
+            write!(
+                f,
+                "request DATA ended at {} bytes, short of the declared content-length {}",
+                self.received, self.declared
+            )
+        }
+    }
+}
+
+impl std::error::Error for H3ContentLengthMismatch {}
+
+impl H3RequestBodyLength {
+    /// Track a body against the client's declared length (`None`: none
+    /// declared, nothing to check).
+    pub fn new(declared: Option<u64>) -> Self {
+        Self {
+            declared,
+            received: 0,
+        }
+    }
+
+    /// Account one DATA payload. Refuses as soon as the running total passes
+    /// the declared length.
+    pub fn on_data(&mut self, len: usize) -> Result<(), H3ContentLengthMismatch> {
+        self.received = self.received.saturating_add(len as u64);
+        match self.declared {
+            Some(declared) if self.received > declared => Err(H3ContentLengthMismatch {
+                declared,
+                received: self.received,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// The DATA frames have ended: the total must equal the declared length.
+    pub fn on_end(&self) -> Result<(), H3ContentLengthMismatch> {
+        match self.declared {
+            Some(declared) if self.received != declared => Err(H3ContentLengthMismatch {
+                declared,
+                received: self.received,
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Answer a request body that violated its declared `content-length` as the
+/// stream error RFC 9114 §4.1.2 requires for a malformed message:
+/// `STOP_SENDING(H3_MESSAGE_ERROR)` on the request direction, as h3 does for a
+/// malformed trailer section. The response direction stays open for the
+/// path's own `400`, or for [`reset_malformed_request_stream`] where the path
+/// writes no head. A later `halt_request_body` is a no-op: Quinn
+/// keeps the first `STOP_SENDING` code.
+pub(crate) fn refuse_malformed_request_body<S>(stream: &mut RequestStream<S, Bytes>)
+where
+    S: RecvStream,
+{
+    stream.stop_sending(Code::H3_MESSAGE_ERROR);
+}
+
+/// Reset the response direction of a malformed request (RFC 9114 §4.1.2: a
+/// stream error of type `H3_MESSAGE_ERROR`) when the path writes no response
+/// head of its own. Dropping the stream instead would FIN the response with no
+/// HEADERS, which a client must treat as a CONNECTION error
+/// (`H3_FRAME_UNEXPECTED`) that takes its other requests down too.
+#[inline]
+pub(crate) fn reset_malformed_request_stream<S>(stream: &mut RequestStream<S, Bytes>)
+where
+    S: SendStream<Bytes>,
+{
+    stream.stop_stream(Code::H3_MESSAGE_ERROR);
+}
+
 /// Why a read of the client's HTTP/3 request stream failed (issue #6772).
 ///
 /// After a trailer section the request-upload paths read on to the stream's own

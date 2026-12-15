@@ -102,7 +102,9 @@ use tracing::warn;
 use crate::config_sources::k8s::{
     K8sObject, K8sTranslateError, K8sTranslation, K8sTranslationOptions, SidecarOutboundPolicy,
     classify_sidecar_outbound_traffic_policy, refused_sidecar, route_local_fault_delay_for_rule,
-    service_entry_endpoint_is_network_gateway_only, service_entry_port_protocol_is_udp,
+    service_entry_endpoint_is_network_gateway_only, service_entry_spec_has_udp_exact_host,
+    service_entry_spec_has_udp_wildcard_host,
+    service_entry_spec_has_unresolvable_static_http_wildcard_host,
     service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count,
     sidecar_selector_from_istio, translate_k8s_objects_collecting_skips,
     workload_entry_service_key_from_host, workload_selector_from_istio,
@@ -600,16 +602,14 @@ pub fn plan_istio_status_updates_budgeted(
     for (_, object) in fair_work_window_iter(&eligible, window) {
         let result = reuse.result_for(object);
         let (status, ferrum_detail) = match object.kind.as_str() {
-            "AuthorizationPolicy" => authorization_policy_status(object, result),
+            "AuthorizationPolicy" => authorization_policy_status(object, result, &options),
             "PeerAuthentication" => {
                 peer_authentication_status(object, result, &options.istio_root_namespace)
             }
             "DestinationRule" => destination_rule_status(object, result),
             "VirtualService" => virtual_service_status(object, result, &options.cluster_domain),
             "ServiceEntry" => service_entry_status(object, result),
-            "RequestAuthentication" => {
-                request_authentication_status(object, result, &options.istio_root_namespace)
-            }
+            "RequestAuthentication" => request_authentication_status(object, result, &options),
             "WorkloadEntry" => workload_entry_status(object, result, &options.cluster_domain),
             "Sidecar" => sidecar_status(
                 object,
@@ -830,9 +830,44 @@ fn merge_owned_conditions(
 
 const FERRUM_CONDITION_PREFIX: &str = "Ferrum";
 
+/// Who a refused AuthorizationPolicy's or RequestAuthentication's fail-closed
+/// marker applies to, read from the translator's own
+/// [`refused_policy_scope`](crate::config_sources::k8s::refused_policy_scope)
+/// (issue #7863): `(enforcement_scope, reach, note)`.
+///
+/// A refused `targetRef(s)` resource cannot be narrowed to its targets (the
+/// attachment may be why it was refused), so its marker covers the whole
+/// namespace, or the whole mesh in the Istio root namespace: every sidecar and
+/// waypoint there, not only the targets a valid policy would reach. The
+/// message says so instead of "the workloads it selects".
+fn refused_marker_reach(
+    options: &K8sTranslationOptions,
+    object: &K8sObject,
+) -> (&'static str, String, &'static str) {
+    let targeted = declared_target_ref_count(&object.spec) > 0;
+    let note = if targeted {
+        " A refused targetRefs resource cannot be limited to its targets, so the fail-closed \
+         marker covers every sidecar and waypoint in that scope, not only the targets."
+    } else {
+        ""
+    };
+    match crate::config_sources::k8s::refused_policy_scope(options, object) {
+        crate::modes::mesh::config::PolicyScope::Namespace { namespace } => (
+            "namespace",
+            format!("every workload in namespace {namespace:?}"),
+            note,
+        ),
+        crate::modes::mesh::config::PolicyScope::MeshWide => {
+            ("mesh", "every workload in the mesh".to_string(), note)
+        }
+        _ => ("selector", "the workloads it selects".to_string(), note),
+    }
+}
+
 fn authorization_policy_status(
     object: &K8sObject,
     result: Result<&K8sTranslation, &K8sTranslateError>,
+    options: &K8sTranslationOptions,
 ) -> (Value, Option<Value>) {
     let action = object
         .spec
@@ -958,28 +993,40 @@ fn authorization_policy_status(
             // GHSA-2r85-85hh-23mw: the rejected policy is published as a
             // fail-closed marker (`refused_authorization_policy`), so state its
             // effect on the workloads it selects.
+            //
+            // Issue #7863: the marker's reach is stated from the scope the
+            // translator gives it, which for a `targetRefs` policy is the
+            // whole namespace (or mesh), not the targets.
             let action_value = object.spec.get("action");
+            let (enforcement_scope, reach, note) = refused_marker_reach(options, object);
             let (enforcement, consequence) = match action_value.map(Value::as_str) {
                 None | Some(Some("ALLOW")) => (
                     "allow_nothing",
-                    "; it is enforced as allow-nothing until it is fixed (fail closed): the \
-                     workloads it selects accept only what their other ALLOW policies grant",
+                    format!(
+                        "; it is enforced as allow-nothing for {reach} until it is fixed (fail \
+                         closed): those workloads accept only what their other ALLOW policies \
+                         grant.{note}"
+                    ),
                 ),
-                Some(Some("AUDIT")) => ("none", ""),
+                Some(Some("AUDIT")) => ("none", String::new()),
                 Some(_) => (
                     "deny_all",
-                    "; every request and connection to the workloads it selects is denied \
-                     until it is fixed (fail closed)",
+                    format!(
+                        "; every request and connection to {reach} is denied until it is fixed \
+                         (fail closed).{note}"
+                    ),
                 ),
             };
             let message = format!("Ferrum rejected this AuthorizationPolicy: {error}{consequence}");
-            let detail = json!({
-                "translation": {
-                    "action": action,
-                    "enforcement": enforcement,
-                    "error": format!("{error}"),
-                }
+            let mut translation = json!({
+                "action": action,
+                "enforcement": enforcement,
+                "error": format!("{error}"),
             });
+            if enforcement != "none" {
+                translation["enforcement_scope"] = Value::from(enforcement_scope);
+            }
+            let detail = json!({ "translation": translation });
             (false, "Invalid", message, Some(detail))
         }
     };
@@ -1684,6 +1731,20 @@ fn virtual_service_deferred_fields(spec: &Value) -> Vec<&'static str> {
              is translated)",
         );
     }
+    // `http[].route[].destination.subset` is parsed but no HTTP route selects
+    // a subset: the destination is the whole Service (issue #7862). The
+    // translator warns from the same predicate.
+    if http_routes.is_some_and(|routes| {
+        routes
+            .iter()
+            .any(crate::config_sources::k8s::virtual_service_route_subset_is_deferred)
+    }) {
+        deferred.push(
+            "http[].route[].destination.subset (not projected; Ferrum does not select \
+             DestinationRule subsets from an HTTP route, so the route is served by every \
+             endpoint of the destination Service — use one Service per version)",
+        );
+    }
     // `http[].headers.{request,response}.{set,add,remove}` IS translated onto
     // the emitted `mesh_route_dispatch` rules and consumed by the auto-attached
     // request/response transformer instances (issue #4304), so it is not
@@ -1767,11 +1828,17 @@ fn virtual_service_clamped_fields(spec: &Value) -> Vec<&'static str> {
 /// same way (issue #4535): the stream materialization branch refuses a wildcard
 /// host unless the entry declares `resolution: STATIC` with a non-empty
 /// `endpoints[]`, because a raw stream has no request authority from which to
-/// concretize the dial target. HTTP-family ports are exempt — dispatch replaces
-/// the wildcard target with the matching request authority. That detection
+/// concretize the dial target. HTTP-family `DNS`/`NONE` ports are exempt —
+/// dispatch replaces the wildcard target with the matching request authority. That detection
 /// routes through the SHARED `service_entry_spec_has_unresolvable_stream_wildcard_host`
 /// wrapper over the materializer's own predicate, so the report and the skip
 /// stay in lock-step.
+///
+/// Two more wildcard refusals are reported the same way (issue #7805): any
+/// wildcard host on a UDP/DTLS port (the datagram materializer refuses every
+/// wildcard, so the "conditional" UDP note is kept only for exact hosts), and
+/// an HTTP-family wildcard host under `resolution: STATIC` with no usable
+/// endpoint.
 fn service_entry_status(
     object: &K8sObject,
     result: Result<&K8sTranslation, &K8sTranslateError>,
@@ -1845,18 +1912,11 @@ fn service_entry_status(
     // `AppProtocol::Udp`), but external UDP egress needs conditions the
     // resource alone does not establish (see the doc comment above). Detect UDP
     // ports on the raw spec via the SHARED predicate the translator's
-    // classifier feeds, so this report stays in lock-step with it.
-    let has_udp_port = object
-        .spec
-        .get("ports")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .any(|port| {
-            service_entry_port_protocol_is_udp(port.get("protocol").and_then(Value::as_str))
-        });
+    // classifier feeds, so this report stays in lock-step with it. The
+    // "conditional" note applies only to exact hosts: a wildcard host is never
+    // served on a UDP port and is reported below instead (issue #7805).
     let mut deferred: Vec<&'static str> = Vec::new();
-    if has_udp_port {
+    if service_entry_spec_has_udp_exact_host(&object.spec) {
         deferred.push(
             "spec.ports[].protocol: UDP — external UDP egress is conditional (the \
              EgressGateway admits it only with FERRUM_MESH_EGRESS_STREAM_ENABLED; \
@@ -1884,6 +1944,37 @@ fn service_entry_status(
              deferred (a stream-family wildcard host is only materializable with \
              resolution: STATIC and a non-empty endpoints[]; a raw stream has no request \
              authority from which to concretize the dial target)",
+        );
+    }
+
+    // The datagram egress materializer refuses every wildcard host on a
+    // UDP/DTLS port, under any resolution (issue #7805).
+    if service_entry_spec_has_udp_wildcard_host(&object.spec) {
+        deferred.push(
+            "spec.hosts[]: wildcard host on a UDP/DTLS port — never materialized \
+             (datagram egress matches the CONNECT authority exactly, so a wildcard \
+             authority can never be named by a client)",
+        );
+    }
+
+    // An HTTP-family wildcard host under `resolution: STATIC` dials only the
+    // declared endpoints; when a port resolves no dial target (no active
+    // endpoint, or no endpoint whose `ports` map resolves it) the materializer
+    // refuses it (issue #7805). Ask the materializer's own target resolution
+    // on the translated entry; fall back to the raw-spec endpoint count when
+    // the entry did not translate.
+    let static_http_wildcard_refused = match translated_entry {
+        Some(entry) => crate::modes::mesh::egress_static_http_wildcard_host_is_refused(entry),
+        None => service_entry_spec_has_unresolvable_static_http_wildcard_host(
+            &object.spec,
+            active_endpoint_count,
+        ),
+    };
+    if static_http_wildcard_refused {
+        deferred.push(
+            "spec.hosts[]: wildcard host on an HTTP-family port with resolution: STATIC \
+             and no usable endpoint — not materialized (STATIC never falls back to the \
+             route host or request authority)",
         );
     }
 
@@ -1987,9 +2078,9 @@ fn service_entry_status(
 fn request_authentication_status(
     object: &K8sObject,
     result: Result<&K8sTranslation, &K8sTranslateError>,
-    istio_root_namespace: &str,
+    options: &K8sTranslationOptions,
 ) -> (Value, Option<Value>) {
-    let scope = istio_policy_scope_label(object, istio_root_namespace);
+    let scope = istio_policy_scope_label(object, &options.istio_root_namespace);
     let jwt_rule_count = object
         .spec
         .get("jwtRules")
@@ -2033,9 +2124,12 @@ fn request_authentication_status(
             // Issue #6656: the rejected resource is published as a fail-closed
             // marker, so the workloads it selects refuse every HTTP request
             // rather than running without JWT validation.
+            // Issue #7863: name the marker's real reach (a refused
+            // `targetRef(s)` resource covers its namespace or the mesh).
+            let (enforcement_scope, reach, note) = refused_marker_reach(options, object);
             let message = format!(
-                "Ferrum rejected this RequestAuthentication: {error}; HTTP requests to the \
-                 workloads it selects are refused until it is fixed (fail closed)"
+                "Ferrum rejected this RequestAuthentication: {error}; HTTP requests to {reach} \
+                 are refused until it is fixed (fail closed).{note}"
             );
             let detail = json!({
                 "translation": {
@@ -2043,6 +2137,7 @@ fn request_authentication_status(
                     "jwt_rules": jwt_rule_count,
                     "target_refs_declared": declared_target_refs,
                     "enforcement": "refuse_all",
+                    "enforcement_scope": enforcement_scope,
                     "error": format!("{error}"),
                 }
             });
@@ -2615,8 +2710,25 @@ fn telemetry_status(
     }
 
     match result {
-        Ok(_translation) => {
-            let deferred = crate::config_sources::k8s::telemetry_deferred_fields(&object.spec);
+        Ok(translation) => {
+            let mut deferred: Vec<String> =
+                crate::config_sources::k8s::telemetry_deferred_fields(&object.spec)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+            // Tracing providers the translator skipped (issue #7814).
+            if let Some(skipped) = translation.telemetry_skipped_tracing_providers.get(&(
+                object.metadata.namespace.clone(),
+                object.metadata.name.clone(),
+            )) {
+                deferred.extend(skipped.entries.iter().cloned());
+                if skipped.omitted > 0 {
+                    deferred.push(format!(
+                        "{} more skipped tracing provider reference(s) not listed",
+                        skipped.omitted
+                    ));
+                }
+            }
             let mut message = if sections.is_empty() {
                 "Ferrum accepted this Telemetry (no tracing/metrics/accessLogging sections)"
                     .to_string()

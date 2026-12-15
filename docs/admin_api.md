@@ -544,7 +544,9 @@ localized `file` mesh source, which consumes no stream, and before the active
 consumer's first publication. Fields are `protocol` (`native`/`xds`/
 `stock_xds`), `state` (`connected`, `never_received_slice`,
 `stream_liveness_failed`, `serving_last_good` — a liveness failure is sticky
-and outranks the other three until a stream installs usable configuration),
+and outranks the other three until a stream installs usable configuration; the
+admin listener binds only after the first slice, so `never_received_slice` is
+not observable over HTTP),
 `last_attempt_outcome` (a closed-set label matching
 `ferrum_mesh_config_stream_attempts_total{outcome}`), `fallback_active` (true
 only while a stream is actually established on a non-primary endpoint),
@@ -744,7 +746,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 
 Creating orders requires the optional `acme` Cargo feature, which published release artifacts do not include (see the note at the top of this section). Every ACME endpoint must be an absolute `https` URL without userinfo or a fragment. Hosts must use an ordinary DNS name or a canonical IP literal; percent-encoded hosts and ambiguous legacy numeric IPv4 spellings (including integer, abbreviated, mixed-radix, and overflow forms) are rejected before DNS or network activity. Ferrum deliberately applies a fail-closed same-origin transition policy: `newNonce`, `newAccount`, `newOrder`, account, order, authorization, challenge, finalize, certificate, and optional directory endpoints must use the configured directory's normalized host and effective port. Different paths and queries are allowed; a host or port transition is rejected. Persisted credentials must contain that exact normalized directory URL and a same-origin account URL. Legacy credentials containing an embedded `urls` endpoint set are rejected and must be recreated from the configured directory.
 
-Every new ACME connection bypasses the DNS cache and has one 30-second wall-clock budget covering the complete fresh A/AAAA lookup plus all concrete TCP attempts. Ferrum screens the entire answer for non-public addresses before applying an explicit 64-address cardinality limit; mixed or excessive answers are rejected whole and never truncated. Each approved candidate is checked again immediately before its concrete socket is opened, and each attempt receives only the shared deadline's remaining time. This covers stalled resolution, candidate-count amplification, DNS rebinding, and mixed public/private answers without first-answer pinning. The original hostname remains the rustls SNI and certificate-verification identity. Redirects are not followed and any redirect response is rejected.
+Every new ACME connection bypasses the DNS cache and has one 30-second wall-clock budget covering the complete fresh A/AAAA lookup plus all concrete TCP attempts. Ferrum screens the entire answer for non-public addresses before applying an explicit 64-address cardinality limit; mixed or excessive answers are rejected whole and never truncated. Each approved candidate is checked again immediately before its concrete socket is opened, and each attempt receives only the shared deadline's remaining time. This covers stalled resolution, candidate-count amplification, DNS rebinding, and mixed public/private answers without first-answer pinning. The original hostname remains the rustls SNI and certificate-verification identity. Redirects are not followed and any redirect response is rejected. ACME endpoints must resolve to public addresses whatever `FERRUM_BACKEND_ALLOW_IPS` says; ACME CAs on private or reserved addresses (an internal step-ca, Pebble, or a Kubernetes Service) are not supported. A directory host that is such an IP literal, or a name that resolves to one, fails order creation with `400` and the egress-policy reason, never the generic `502` client error. Finalization keeps its `502` for every CA-side failure, but a host that resolves to such an address there also reports the egress-policy reason rather than `client error (Connect)`.
 
 Every ACME response body, including an issued certificate chain, is limited to 1 MiB while Hyper streams it. An oversized declared `Content-Length` is rejected before collection, and streamed/chunked responses fail as soon as they cross the cap. The identical connection, response, and endpoint boundary applies to manual order creation/finalization, persisted `order_url` values, forced renewal, and automatic renewal. A rejected operator URL returns `400 Bad Request`; a hostile endpoint discovered while processing an ACME response fails the operation without contacting that destination.
 
@@ -3590,7 +3592,7 @@ The endpoint is cold-path: it iterates the unified cookie-record map and identit
 
 The service-waypoint topology accepts HBONE traffic for services bound to one GAMMA waypoint. `GET /service-waypoint/services` exposes the currently installed slice projection so operators can answer "which services is this waypoint actually serving?" without inspecting raw Gateway API resources.
 
-The endpoint returns `404 Not Found` when service-waypoint topology is not active, when no mesh slice has been installed yet, or when the installed slice has no `waypoint_name`. This avoids surfacing an empty stub list on unrelated sidecar/ambient/node-waypoint/east-west/egress DPs.
+The endpoint returns `404 Not Found` when service-waypoint topology is not active, when no mesh slice has been installed yet, or when the installed slice has no `waypoint_name`. This avoids surfacing an empty stub list on unrelated sidecar/ambient/node-waypoint/east-west/egress DPs. (A mesh DP binds its admin listener only after its first slice, so the "no slice yet" case is not observable over HTTP.)
 
 ### `GET /service-waypoint/services`
 
@@ -3646,7 +3648,7 @@ Field semantics:
 curl -H "Authorization: Bearer $TOKEN" http://localhost:9000/mesh/config-drift
 ```
 
-Returns `404 Not Found` outside mesh mode (no `mesh_runtime_state`). Returns `200 OK` with zeroed `resources` and omitted `last_received_at` when mesh runtime is wired but no slice has been accepted yet — operators rely on the difference between **`404` = wrong mode** and **`200` + absent `last_received_at` = mesh mode, not converged yet**. See [docs/mesh.md](mesh.md#authoritative-config-revisions-and-stale-fallback-rejection) for revision semantics and [openapi.yaml](../openapi.yaml) for the full response schema.
+Returns `404 Not Found` outside mesh mode (no `mesh_runtime_state`). A mesh DP binds its admin listeners only after it accepts its first slice, for every `FERRUM_MESH_CONFIG_PROTOCOL`, so this endpoint is not reachable before then: the admin port refuses connections. Diagnose a DP that has not converged from its logs (see [docs/mesh.md](mesh.md#config-drift-introspection)). See [docs/mesh.md](mesh.md#authoritative-config-revisions-and-stale-fallback-rejection) for revision semantics and [openapi.yaml](../openapi.yaml) for the full response schema.
 
 ## Mesh Config Revision Reset (mesh mode)
 
@@ -3876,7 +3878,7 @@ Response:
 
 **Disclosure surface**: the payload reveals the cross-cluster topology shape the DP participates in — remote cluster names, trust domains, networks, and per-cluster endpoint counts. It deliberately omits raw workload addresses, SPIFFE IDs, and the control-plane / federation URLs themselves (those are reported only as booleans), keeping the same sensitive detail that `/mesh/config-drift` keeps off `/metrics` behind the JWT.
 
-Returns `404 Not Found` outside mesh mode (when the mesh runtime state is not wired into the admin API). In mesh mode with nothing configured or discovered yet, both lists are empty (a `200`, not a `404`) so dashboards can poll continuously across boot.
+Returns `404 Not Found` outside mesh mode (when the mesh runtime state is not wired into the admin API). In mesh mode with nothing configured or discovered yet, both lists are empty (a `200`, not a `404`). A mesh DP binds its admin listener only after its first slice, so this endpoint is unreachable before then.
 
 ### Related environment variables
 
@@ -3889,7 +3891,7 @@ Returns `404 Not Found` outside mesh mode (when the mesh runtime state is not wi
 
 ## Mesh Runtime Overlay (mesh mode)
 
-`GET /mesh/runtime-overlay` is JWT-authenticated and mesh-only. It returns the merged xDS RTDS runtime overlay built from every `envoy.service.runtime.v3.Runtime` layer the mesh xDS client has received: each layer's top-level fields are flattened into a single keyed map, with later layers overriding earlier ones on key conflicts. Values are typed (`number` → `f64`, `string` → UTF-8 string, etc.). Returns `404` only outside mesh mode or before the first proxy-accepted slice; an active mesh that has received no RTDS layers returns `200` with an empty overlay (matching `/mesh/egress-scope`), so dashboards/health checks can poll continuously.
+`GET /mesh/runtime-overlay` is JWT-authenticated and mesh-only. It returns the merged xDS RTDS runtime overlay built from every `envoy.service.runtime.v3.Runtime` layer the mesh xDS client has received: each layer's top-level fields are flattened into a single keyed map, with later layers overriding earlier ones on key conflicts. Values are typed (`number` → `f64`, `string` → UTF-8 string, etc.). Returns `404` outside mesh mode (a mesh DP's admin listener binds only after its first slice, so no pre-slice response is observable); an active mesh that has received no RTDS layers returns `200` with an empty overlay (matching `/mesh/egress-scope`), so dashboards/health checks can poll continuously.
 
 ## Mesh Policy Denies (mesh mode)
 
