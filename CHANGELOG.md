@@ -241,6 +241,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   create/update with a message that names the problem; absolute paths and
   plain relative paths such as `spool` are unchanged.
 
+- **`openapi_validator` reports an unmatched request once (#7655).** In
+  `log_only` with `fail_on_unknown_operation`, a request matching no operation
+  was logged on the request side and then again on the response side, which
+  overwrote `openapi_validator.action` with `logged_response_mismatch` and added
+  a duplicate `response_error`. The response side now records
+  `skip_reason=no_match` when the request side already reported it.
+
 - **Rebuild the route table when a reload only reorders regex routes.**
   Regex listen paths match first-wins in configuration order, but a file-mode
   reload that only permuted proxies with fixed `updated_at` values produced an
