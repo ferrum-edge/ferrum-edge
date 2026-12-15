@@ -72,7 +72,7 @@ pub struct RunArgs {
     pub spec: Option<PathBuf>,
 
     /// Operating mode (database, file, cp, dp, mesh, injector, node_agent, migrate).
-    #[arg(short = 'm', long = "mode")]
+    #[arg(short = 'm', long = "mode", value_parser = parse_mode_flag)]
     pub mode: Option<String>,
 
     /// FIPS deployment mode: `off` (default) or `enforce`.
@@ -101,7 +101,7 @@ pub struct ValidateArgs {
     pub spec: Option<PathBuf>,
 
     /// Operating mode (database, file, cp, dp, mesh, injector, node_agent, migrate).
-    #[arg(short = 'm', long = "mode")]
+    #[arg(short = 'm', long = "mode", value_parser = parse_mode_flag)]
     pub mode: Option<String>,
 
     /// FIPS deployment mode: `off` (default) or `enforce`.
@@ -295,6 +295,16 @@ fn externally_sourced(base_key: &str) -> bool {
 /// operator set this variable", and every judgment about the *value* stays with
 /// the resolver, which is the one place that can report it safely (the bytes
 /// are never echoed — the name is reduced to an ASCII skeleton).
+/// `--mode` must name a mode. A blank `FERRUM_MODE` reads as unset (issue
+/// #7914), so a blank flag would otherwise silently replace an exported mode
+/// with "none" and let the smart default pick file mode.
+fn parse_mode_flag(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        return Err("must not be empty".to_string());
+    }
+    Ok(value.to_string())
+}
+
 fn direct_env_var_is_set(key: &str) -> bool {
     std::env::var_os(key).is_some()
 }
@@ -466,7 +476,13 @@ pub fn infer_file_mode_from_conf(conf_mode: Option<&str>, conf_spec_path: Option
         // SAFETY: startup only, before logging workers or the serving runtime.
         unsafe { std::env::set_var("FERRUM_FILE_CONFIG_PATH", path) };
     }
-    if direct_env_var_is_set("FERRUM_MODE") || conf_mode.is_some_and(|mode| !mode.trim().is_empty())
+    // A blank `FERRUM_MODE`, exported or in the settings file, configures no
+    // mode, so the smart default still applies.
+    if crate::config::conf_file::configured_mode_from(
+        std::env::var("FERRUM_MODE").ok().as_deref(),
+        conf_mode,
+    )
+    .is_some()
     {
         return;
     }
@@ -993,7 +1009,8 @@ fn validate_backup_export(
     println!(
         "  Not checked offline (they depend on the target database): another namespace \
          owning prometheus_metrics, the confirm_api_spec_deletion confirmation a backup \
-         without api_specs needs, and a conditional restore's If-Match."
+         without api_specs needs, the confirm_non_atomic confirmation an unconditional \
+         restore into standalone MongoDB needs, and a conditional restore's If-Match."
     );
     println!("\nValidation passed.");
     Ok(())
@@ -1147,6 +1164,31 @@ pub fn execute_validate(args: &ValidateArgs) -> Result<(), String> {
         println!("Startup security (env TLS/CIDRs/metrics): OK");
     }
 
+    // The gateway SVID file bundle every proxy-serving mode loads, and refuses
+    // to start on, while building `ProxyState` (issue #7766).
+    if matches!(
+        env_config.mode,
+        OperatingMode::File
+            | OperatingMode::Database
+            | OperatingMode::DataPlane
+            | OperatingMode::Mesh
+    ) {
+        use crate::proxy::GatewaySvidValidation;
+        match crate::proxy::validate_gateway_svid_bundle(&env_config).map_err(|e| {
+            format!(
+                "Gateway SVID validation failed: {}",
+                render_startup_error(e, &[])
+            )
+        })? {
+            GatewaySvidValidation::Loaded => println!("Gateway SVID bundle: OK"),
+            GatewaySvidValidation::SkippedUriSource => println!(
+                "Gateway SVID bundle: not loaded (a source is a store or remote URI; \
+                 `run` loads it at startup)"
+            ),
+            GatewaySvidValidation::NotConfigured => {}
+        }
+    }
+
     // Mesh runtime admission (stock xDS transport posture, protocol/CP
     // requirements) lives in `MeshRuntimeConfig::from_env_config` and is what
     // `run` fail-closes on before dialing. Validate must exercise the same
@@ -1157,6 +1199,21 @@ pub fn execute_validate(args: &ValidateArgs) -> Result<(), String> {
                 format!(
                     "Mesh runtime validation failed: {}",
                     render_startup_error(anyhow::anyhow!(e), &[])
+                )
+            })?;
+        // The UDP capture settings `run` parses, and refuses to start on,
+        // before binding anything (issue #7766).
+        crate::capture::udp_capture_settings_from_env()
+            .and_then(|settings| {
+                crate::modes::mesh::validate_udp_host_netns_placement(runtime.topology, &settings)
+            })
+            .map_err(|e| {
+                format!(
+                    "Mesh runtime validation failed: {}",
+                    render_startup_error(
+                        anyhow::anyhow!("Invalid mesh UDP capture settings: {e}"),
+                        &[]
+                    )
                 )
             })?;
         if runtime.config_protocol.requires_local_policy_document() {
@@ -1180,6 +1237,17 @@ pub fn execute_validate(args: &ValidateArgs) -> Result<(), String> {
                                 render_startup_error(e, &[])
                             )
                         })?;
+                    // The runtime preparation `run` applies to the initial
+                    // file slice before installing it (issue #7766).
+                    crate::modes::mesh::validate::prepare_localized_slice_for_validate(
+                        &slice, &runtime,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "Mesh spec validation failed: runtime preparation: {}",
+                            render_startup_error(e, &[])
+                        )
+                    })?;
                     let surviving =
                         crate::modes::mesh::validate::MeshValidateInventory::from_slice(&slice);
                     let had_namespaced = document.document_resource_count > 0;

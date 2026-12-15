@@ -3677,7 +3677,9 @@ paths:
 
         Returns `404 Not Found` when service-waypoint topology is not
         active, when no mesh slice has been installed yet, or when the
-        installed slice has no `waypoint_name`. The payload exposes service
+        installed slice has no `waypoint_name` (a mesh DP binds its admin
+        listener only after its first slice, so the "no slice yet" case is
+        not observable over HTTP). The payload exposes service
         names, namespaces, ports, workload counts, the bound-Service L7 HTTP
         ports and the number of VirtualService routes attached to each
         Service, but no route rules, request bodies, credentials, or backend
@@ -3716,7 +3718,7 @@ paths:
         "403":
           $ref: "#/components/responses/NamespaceBoundedGlobalRoute"
         "404":
-          description: Service-waypoint topology not enabled or no mesh slice installed
+          description: Service-waypoint topology not enabled
           content:
             application/json:
               schema:
@@ -3728,9 +3730,6 @@ paths:
                 topology_not_enabled:
                   value:
                     error: "service-waypoint topology not enabled"
-                no_slice:
-                  value:
-                    error: "no mesh slice available yet"
 
   # ── Mesh service graph (mesh mode) ───────────────────────────────────
   /mesh/service-graph:
@@ -3890,6 +3889,8 @@ paths:
         Returns `404 Not Found` when no mesh slice has been installed yet
         instead of fabricating counts from raw config; this is intentional so
         operators can distinguish pre-slice startup state from real scope.
+        A mesh DP binds its admin listener only after its first slice, so
+        over HTTP that pre-slice 404 is not observable today.
       tags: [Mesh Egress Scope]
       security:
         - bearerAuth: []
@@ -3932,7 +3933,8 @@ paths:
       description: |
         Tests whether a candidate destination is admitted by the current
         resolved Sidecar egress scope. Never mutates slice state and remains
-        available in read-only mesh and DP modes with standard JWT authentication.
+        available in read-only mesh and DP modes. Requires an `operator` or
+        `admin` JWT; a `viewer` token is refused with `403`.
 
         Useful to validate critical destinations before flipping
         `FERRUM_MESH_SIDECAR_ENFORCED=true` on the control plane.
@@ -4160,8 +4162,9 @@ paths:
 
         Returns `404 Not Found` outside mesh mode (when the mesh runtime
         state is not wired into the admin API). Both lists are empty (not
-        `404`) when in mesh mode with nothing configured or discovered yet,
-        so dashboards can poll continuously across boot.
+        `404`) when in mesh mode with nothing configured or discovered yet.
+        A mesh DP binds its admin listener only after its first slice, so
+        this endpoint is unreachable before then.
       tags: [Mesh Remote Clusters]
       security:
         - bearerAuth: []
@@ -4386,7 +4389,9 @@ paths:
           `EnvFilter` (any `RUST_LOG`-style directive).
 
         Returns `404 Not Found` outside mesh mode or before the first
-        proxy-accepted slice. Received-but-rejected slices do not update
+        proxy-accepted slice (a mesh DP binds its admin listener only after
+        its first slice, so the pre-slice 404 is not observable over HTTP).
+        Received-but-rejected slices do not update
         this endpoint. An accepted slice with no RTDS layers returns `200`
         with an empty `runtime_overlay` so operators can distinguish "not
         converged yet" from "slice has no RTDS layers".
@@ -4516,11 +4521,10 @@ paths:
         order), then hash the resulting bytes and prefix with `sha256-`.
 
         Returns 404 outside mesh mode (`mesh_runtime_state` not wired).
-        Returns 200 with `slice.last_received_at` elided and zeroed
-        resource counts when mesh mode is active but no slice has been
-        accepted yet — operators rely on the difference between "404
-        (wrong mode)" and "200 with no `last_received_at`" (mesh mode, not
-        converged yet).
+        A mesh DP binds its admin listeners only after it accepts its
+        first slice, for every `FERRUM_MESH_CONFIG_PROTOCOL`, so this
+        endpoint is not reachable before then: the admin port refuses
+        connections.
 
         For the CP-side per-DP view see `GET /mesh/slice-drift`.
       tags: [Mesh Config Drift]
@@ -4582,8 +4586,7 @@ paths:
                         description: |
                           Per-resource-kind counts so operators can spot
                           which kind drifted (e.g. "all DestinationRules
-                          gone"). Always present, defaults to all zeros
-                          before the first slice.
+                          gone"). Always present.
                         required:
                           - workloads
                           - services
@@ -4634,9 +4637,10 @@ paths:
                         type: string
                         description: |
                           Configured mesh source protocol from
-                          `FERRUM_MESH_CONFIG_PROTOCOL` (`native` or
-                          `xds`). Surfaced even before the first slice so
-                          dashboards can label DPs by source.
+                          `FERRUM_MESH_CONFIG_PROTOCOL` (for example
+                          `native`, `xds`, `stock_xds` or `file`), taken
+                          from configuration so dashboards can label DPs
+                          by source.
                       source_cp_url:
                         type: string
                         description: |
@@ -4925,30 +4929,6 @@ paths:
                       adopted_total: 0
                       foreign_authority_adopt_secs: 300
                       quarantine_active: true
-                config-drift-pre-convergence:
-                  summary: Mesh mode active but no slice accepted yet
-                  value:
-                    slice:
-                      resources:
-                        workloads: 0
-                        services: 0
-                        mesh_policies: 0
-                        peer_authentications: 0
-                        service_entries: 0
-                        request_authentications: 0
-                        destination_rules: 0
-                        virtual_service_cors_policies: 0
-                        mesh_telemetry: 0
-                        mesh_proxy_configs: 0
-                        extension_configs: 0
-                        ext_authz_providers: 0
-                      source_protocol: native
-                      source_cp_url: "grpcs://cp-primary.mesh.svc.cluster.local:50051"
-                    revision:
-                      rejected_total: 0
-                      adopted_total: 0
-                      foreign_authority_adopt_secs: 300
-                      quarantine_active: false
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -5957,9 +5937,21 @@ paths:
         namespace holds specs require `?confirm_api_spec_deletion=true` in
         addition to `?confirm=true`.
 
+        An unconditional restore (no `If-Match`) on a store that cannot commit
+        it atomically (standalone MongoDB: neither `FERRUM_MONGO_REPLICA_SET`
+        nor a `?replicaSet=` URL option) is refused with `409` before anything
+        is deleted unless the request also carries `?confirm_non_atomic=true`.
+        Without multi-document transactions the proxies, plugin configs and
+        their associations are written in separate steps, so a gateway or data
+        plane that reloads during the restore may briefly serve routes without
+        their plugins. The clear deletes proxies before plugin configs and the
+        import writes global and proxy-group plugin configs (except
+        named-schema participants) before proxies; this narrows the window but
+        does not close it, and a route's proxy-scoped plugins still follow it.
+
         Accepts the same JSON format produced by `GET /backup`. Resources are
-        imported in dependency order (consumers & upstreams first, then proxies,
-        then plugin configs, then API specs). Every restored proxy, consumer,
+        imported in dependency order (consumers & upstreams first, then proxies
+        with their plugin configs and associations, then API specs). Every restored proxy, consumer,
         plugin config, and upstream must carry a non-empty `id` — the ids
         `GET /backup` always emits. `POST /batch` auto-generates omitted ids;
         restore does not, because repeating the same body would otherwise
@@ -6079,6 +6071,23 @@ paths:
             versioned `api_specs` section while the target namespace currently
             holds API specs. Without it, restore returns `409 Conflict` and
             deletes nothing.
+          schema:
+            type: boolean
+            enum: [true]
+        - name: confirm_non_atomic
+          in: query
+          required: false
+          description: |
+            Required (as `true`) for an unconditional restore (no `If-Match`)
+            on a store that cannot commit it atomically: standalone MongoDB
+            (neither `FERRUM_MONGO_REPLICA_SET` nor a `?replicaSet=` URL
+            option). Without it, restore returns `409 Conflict` and deletes
+            nothing, because a gateway or data plane that reloads during the
+            per-family writes may briefly serve routes without their plugins,
+            including authentication and access control. Ignored on stores
+            that commit atomically. A conditional restore (`If-Match`) on
+            standalone MongoDB is refused with `501` whether or not this
+            parameter is present.
           schema:
             type: boolean
             enum: [true]
@@ -6212,22 +6221,30 @@ paths:
           $ref: "#/components/responses/RequestTimeout"
         "409":
           description: >-
-            Restore refused because the backup omits the versioned `api_specs`
-            section while the target namespace currently holds API specs.
-            Nothing was deleted. Retry with `confirm_api_spec_deletion=true` or
-            restore from a backup that includes `api_specs`.
+            Restore refused before anything was deleted. Either the backup
+            omits the versioned `api_specs` section while the target namespace
+            currently holds API specs (retry with
+            `confirm_api_spec_deletion=true` or restore from a backup that
+            includes `api_specs`; the body carries `api_specs_at_risk`), or the
+            store cannot commit an unconditional restore atomically
+            (standalone MongoDB; retry with
+            `confirm_non_atomic=true` while no live gateway polls the database,
+            or configure a replica set). `confirmation_required` names the
+            query parameter that admits the restore.
           content:
             application/json:
               schema:
                 type: object
-                required: [error, api_specs_at_risk, confirmation_required]
+                required: [error, confirmation_required]
                 properties:
                   error:
                     type: string
                   api_specs_at_risk:
                     type: integer
+                    description: Present only on the `api_specs` refusal.
                   confirmation_required:
                     type: string
+                    enum: [confirm_api_spec_deletion=true, confirm_non_atomic=true]
                     example: confirm_api_spec_deletion=true
         "413":
           description: Request body too large (default max 100 MiB, configurable via FERRUM_ADMIN_RESTORE_MAX_BODY_SIZE_MIB), or on MongoDB backends a serialized `api_specs` document in a conditional restore exceeds the ~15 MiB BSON preflight limit
@@ -6246,7 +6263,11 @@ paths:
             admission guard is available. Guard contention or an intentionally
             retained uncertain operation instead returns the stable retryable
             namespace-admission error. Database mode with
-            `FERRUM_ADMIN_READ_ONLY=true` still returns `403`.
+            `FERRUM_ADMIN_READ_ONLY=true` still returns `403`. Once a database
+            poll has failed, the admin write gate refuses the restore before it
+            starts with `{"error": "Database is currently unavailable — admin
+            API is temporarily read-only", "failure_class": "connectivity"}`
+            until a poll succeeds; existing config was NOT deleted.
 
             When admission is lost after the clear committed (before import
             starts, during import rollback reacquisition, or after an
@@ -8348,7 +8369,9 @@ paths:
         derived from resource tables (proxies, consumers, plugin configs,
         upstreams, gateway trust bundles). Empty registry tenants appear even
         when they have zero resources. In file mode, returns the namespaces
-        captured at file load time (before namespace filtering).
+        captured at file load time (before namespace filtering). A DP returns
+        the namespace its control plane serves it, and a mesh data plane the
+        namespace of its mesh slice.
 
         The envelope carries name strings only, so it exposes no timestamps.
         Detail records for derived-only names are synthesized — see
@@ -10778,6 +10801,16 @@ components:
             - no_durable_spool
             - destination_mismatch
             - prepare_failed
+        failure_class:
+          type: string
+          enum: [connectivity, data_integrity]
+          description: |
+            Retryability class. `connectivity` is present on the `503` the
+            admin write gate returns for every config-database mutation
+            (CRUD, specs, batch, restore) while the database is marked
+            unavailable after a failed poll, before the handler runs (issue
+            #7719), and on restore aborts caused by an unreachable database.
+            `data_integrity` marks stored data that could not be decoded.
         applied:
           type: boolean
           description: |
@@ -12130,7 +12163,7 @@ components:
         backend_path:
           type: [string, "null"]
 
-          description: Optional path prefix prepended to forwarded requests. It is joined to the forwarded path with exactly one slash, so a trailing slash here and the forwarded path's leading slash collapse to one (/base/ + /x forwards /base/x); a fully stripped request forwards the prefix with its configured trailing slash kept (and a leading slash added if missing, so base/ forwards /base/).
+          description: Optional path prefix prepended to forwarded requests. It is joined to the forwarded path with exactly one slash, so a trailing slash here and the forwarded path's leading slash collapse to one (/base/ + /x forwards /base/x); a fully stripped request forwards the prefix with its configured trailing slash kept (and a leading slash added if missing, so base/ forwards /base/). It is a path only, so a value containing a query (?), fragment (#) or whitespace character is refused on write (percent-encode them inside a segment). A row already stored in a database or received from a CP still loads, with a load-time warning naming the proxy.
         strip_listen_path:
           type: boolean
           default: true
@@ -14183,7 +14216,10 @@ components:
             restricted.
             May be JSON `null` when the
             selected plugin's schema permits it (for example `stdout_logging`);
-            object-only plugins still reject null while enabled. Resource-level
+            object-only plugins still reject null while enabled. An omitted
+            `config` is the empty object `{}` (the default above), except for
+            plugins whose branch below requires `config` while enabled: for
+            them an omission is refused, never defaulted. Resource-level
             size and depth constraints are always validated. Plugin-specific
             construction schemas in this document apply only when `enabled` is
             true or omitted (`POST` defaults `enabled` to true), matching admin
@@ -14478,6 +14514,7 @@ components:
                     plugin_name:
                       const: mesh_outbound_registry
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/MeshOutboundRegistryConfig"
@@ -14496,6 +14533,7 @@ components:
                     plugin_name:
                       const: cors
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/CorsConfig"
@@ -14574,6 +14612,7 @@ components:
                     plugin_name:
                       const: request_transformer
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/RequestTransformerConfig"
@@ -14583,6 +14622,7 @@ components:
                     plugin_name:
                       const: response_transformer
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/ResponseTransformerConfig"
@@ -14602,6 +14642,7 @@ components:
                     plugin_name:
                       const: graphql
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/GraphqlConfig"
@@ -14611,6 +14652,7 @@ components:
                     plugin_name:
                       const: grpc_method_router
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/GrpcMethodRouterConfig"
@@ -14620,6 +14662,7 @@ components:
                     plugin_name:
                       const: grpc_deadline
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/GrpcDeadlineConfig"
@@ -14677,6 +14720,7 @@ components:
                     plugin_name:
                       const: body_validator
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/BodyValidatorConfig"
@@ -14892,6 +14936,7 @@ components:
                     plugin_name:
                       const: a2a_gateway
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/A2aGatewayConfig"
@@ -15036,6 +15081,7 @@ components:
                     plugin_name:
                       const: api_chargeback
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/ApiChargebackConfig"
@@ -16543,7 +16589,10 @@ components:
           description: >-
             Optional path prefix that overrides the proxy's backend_path when
             this target is selected by the load balancer. If omitted or null,
-            the proxy's backend_path is used.
+            the proxy's backend_path is used. Like backend_path it is a path
+            only: a value containing ?, # or whitespace is refused on write. A
+            row already stored in a database or received from a CP still
+            loads, with a load-time warning naming the upstream.
 
     SubsetDefinition:
       type: object
@@ -17733,7 +17782,11 @@ components:
             stream installs usable state; merely attaching a new RPC does not
             report `connected`. `serving_last_good` means a previously
             installed slice keeps serving while the stream is down or
-            reconnecting for an ordinary, non-liveness reason.
+            reconnecting for an ordinary, non-liveness reason. A mesh DP binds
+            its admin listener (and so `/health`) only after its first slice,
+            so `never_received_slice` and a liveness failure before the first
+            slice are tracked internally but are not observable over HTTP;
+            use the DP's startup logs for that window.
         last_attempt_outcome:
           type: string
           enum:
@@ -17751,6 +17804,8 @@ components:
             - first_slice_timeout
             - heartbeat_silence_timeout
             - policy_rejected
+            - admission_refused
+            - auth_rejected
           description: |
             How the last completed attempt ended. The first six are intentional
             LOCAL retirements and never rotate the endpoint or grow backoff; the
@@ -17768,7 +17823,11 @@ components:
             dark, which is what an HTTP/2 PING-ack failure against a blackholed
             transport produces. `heartbeat_silence_timeout` is the native
             `MeshSubscribe` APPLICATION-silence bound and is deliberately NOT
-            labelled as an HTTP/2 keepalive timeout.
+            labelled as an HTTP/2 keepalive timeout. `admission_refused`
+            (`RESOURCE_EXHAUSTED`) and `auth_rejected` (`UNAUTHENTICATED` or
+            `PERMISSION_DENIED`, a refused data-plane credential) are native
+            `MeshSubscribe` refusals the control plane answered, so they are not
+            transport failures.
         fallback_active:
           type: boolean
           description: |
@@ -18857,7 +18916,10 @@ components:
         CP transport success, fenced/rejected snapshots, rejected deltas, and
         failed applies do not reset it; only an applied snapshot does. Once the
         age reaches `max_stale_seconds` while no control plane is authoritative
-        (`cp_authority: lost`), `stale` latches, `/health` reports
+        (`cp_authority: lost`), or once a connected CP has reported its own
+        configuration source unavailable for `max_stale_seconds` since its
+        last successful sync (`cp_source_stale_seconds`), `stale` latches,
+        `/health` reports
         `ready: false` with `status: "unavailable"`, and — under
         `stale_action: fail_closed` — new HTTP/1.1, HTTP/2, HTTP/3, TCP,
         UDP-session, and DTLS-session admissions are refused while
@@ -18881,6 +18943,7 @@ components:
           apply_failed_total,
           stale_transitions_total,
           cp_admission_refused_total,
+          cp_source_stale_seconds,
         ]
       properties:
         stale:
@@ -18896,6 +18959,7 @@ components:
               ok,
               awaiting_first_snapshot,
               cp_disconnected,
+              cp_source_unavailable,
               snapshot_stale,
               snapshot_rejected,
               snapshot_apply_failed,
@@ -18906,6 +18970,10 @@ components:
             trust side channel, or TLS staging); `snapshot_apply_failed` is one
             that was admitted and then failed to apply. `cp_disconnected` means
             no CP stream while the snapshot is still inside its bound.
+            `cp_source_unavailable` means a CP is connected but reports that
+            its own configuration source (database) is unavailable and it is
+            serving cached configuration, still inside the bound measured
+            from its last successful source sync.
         stale_action:
           type: string
           enum: [fail_closed, readiness_only]
@@ -18981,6 +19049,16 @@ components:
             `RESOURCE_EXHAUSTED` because a CP gRPC stream admission budget is
             saturated, since process start. Recorded as a reconnect, never as
             authority loss, so it never latches the bound.
+        cp_source_stale_seconds:
+          type: integer
+          format: uint64
+          description: >
+            While the attached CP reports its configuration source (database)
+            unavailable, how long ago that CP last loaded from it successfully;
+            `0` while the CP's source is reachable. The bound is measured from
+            that sync while a CP is connected or the DP is failing over, so a
+            CP serving cached configuration cannot keep the DP fresh
+            indefinitely (issue #7639).
 
     JwksTrustHealthSnapshot:
       type: object
@@ -20961,8 +21039,11 @@ components:
           items:
             $ref: "#/components/schemas/AdminMetricsCircuitBreaker"
           description: |
-            Circuit breaker states for direct-backend proxies (no `target`) and
-            per-upstream-target breakers (`target` = `host:port`). Only proxies
+            Circuit breaker states. Upstream-backed proxies and direct-backend
+            HTTP-family proxies report one breaker per `host:port` `target`.
+            A per-proxy breaker without `target` comes from a direct-backend
+            stream proxy (`tcp`, `tcps`, `udp`, `dtls`), or from an
+            upstream-backed proxy when no upstream target was selected. Only proxies
             with circuit breaker config that have been accessed appear here.
         health_check:
           $ref: "#/components/schemas/AdminMetricsHealthCheck"
@@ -21141,9 +21222,15 @@ components:
         - **open**: Failures exceeded threshold, requests rejected with 503
         - **half_open**: Timeout elapsed, limited probe requests allowed to test recovery
 
-        Direct-backend proxies (no upstream) emit one per-proxy entry without
-        `target`. Proxies with upstream targets emit one independent breaker per
-        target and include `target` as `host:port`.
+        Proxies with upstream targets emit one independent breaker per target
+        and include `target` as `host:port`. Direct-backend HTTP-family proxies
+        (`backend_scheme` `http`/`https`, including gRPC and WebSocket traffic)
+        are keyed by the dispatched backend `host:port` (normally
+        `backend_host:backend_port`) and report it as `target` too. A
+        per-proxy entry without `target` comes from a direct-backend stream
+        proxy (`tcp`, `tcps`, `udp`, `dtls`), or from an upstream-backed proxy
+        when no upstream target was selected (for example a service-discovered
+        upstream with no endpoints).
 
         Runtime cache keys are namespace-qualified; authenticated admin output
         keeps the original resource id in `proxy_id` and exposes `namespace`
@@ -21160,9 +21247,12 @@ components:
         target:
           type: string
           description: |
-            Upstream target `host:port` this breaker is scoped to. Present for
-            per-target (upstream) breakers; omitted for direct-backend
-            (per-proxy) breakers.
+            Target `host:port` this breaker is scoped to: the upstream target,
+            or the dispatched backend (normally `backend_host:backend_port`) for
+            a direct-backend HTTP-family proxy. Omitted for a per-proxy
+            breaker: a direct-backend stream proxy (`tcp`, `tcps`, `udp`,
+            `dtls`), or an upstream-backed proxy when no upstream target was
+            selected.
           example: "10.0.2.1:8080"
         state:
           type: string
@@ -26244,6 +26334,74 @@ components:
                 type: boolean
                 default: true
                 description: Whether to forward the token-bearing header or query parameter upstream
+              allow_id_tokens:
+                type: boolean
+                default: false
+                description: >-
+                  Admit tokens that identify themselves as OpenID Connect ID
+                  tokens. By default this provider refuses a verified token
+                  that carries an ID-token marker: a payload typ claim of ID
+                  (any case), a token_use claim of id (any case), an at_hash
+                  or c_hash claim, or a JOSE header typ of id_token+jwt (any
+                  case, optional application/ prefix). An ID token is
+                  addressed to the client that requested it, not to an API.
+                  The request gets the generic 401 unless another provider
+                  accepts the token, and the provider logs one warning the
+                  first time it refuses one. For an IdP whose ID tokens carry
+                  none of these markers, use required_token_types or
+                  required_claims to require the IdP's access-token shape. Set
+                  true only to keep admitting ID tokens as API credentials.
+                  Providers that share one exact issuer must agree on this
+                  value.
+              required_token_types:
+                type: array
+                minItems: 1
+                maxItems: 16
+                items:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                description: >-
+                  Accepted JOSE header typ values, for example ["at+jwt"]
+                  (RFC 9068 access tokens). Compared case-insensitively, with
+                  the optional application/ prefix ignored (RFC 7515 section
+                  4.1.9). A verified token whose header typ is absent or not
+                  listed is refused with the generic 401. Applies after
+                  signature, issuer, audience and expiry checks, and in
+                  addition to the allow_id_tokens refusal. Omit it to accept
+                  any header typ. Providers that share one exact issuer must
+                  declare the same set.
+              required_claims:
+                type: object
+                minProperties: 1
+                maxProperties: 16
+                propertyNames:
+                  minLength: 1
+                  maxLength: 256
+                additionalProperties:
+                  oneOf:
+                    - type: string
+                      minLength: 1
+                      maxLength: 256
+                    - type: array
+                      minItems: 1
+                      maxItems: 16
+                      items:
+                        type: string
+                        minLength: 1
+                        maxLength: 256
+                description: >-
+                  Top-level claims a verified token must carry, each mapped to
+                  one accepted string value or a list of accepted string
+                  values, for example {"token_use": "access"}. A string claim
+                  must equal an accepted value; an array claim must contain
+                  one. Comparison is exact. A claim name is a literal
+                  top-level key (a dot is part of the name). A token missing
+                  any named claim, or carrying it in another shape, is refused
+                  with the generic 401. Applies after signature, issuer,
+                  audience and expiry checks. Omit it to require no claim.
+                  Providers that share one exact issuer must declare the same
+                  map.
               require_exp:
                 type: boolean
                 description: >-
@@ -33226,8 +33384,10 @@ components:
         A dot-notation body path usable as a `rename` source or destination.
         Array indices are rejected at plugin load time: rename over an array is
         ambiguous (move? swap? overwrite?) and `Vec::remove`'s leftward shift
-        would silently drop a trailing element. Use `remove` + `add` to relocate
-        an array element. An ESCAPED numeric segment (`counts\.0` — a literal
+        would silently drop a trailing element. Body rules cannot reorder an
+        array: `add` never inserts into an array (it skips an occupied index and
+        cannot append), so `remove` + `add` drops the removed element. Replace a
+        known array whole with `update` instead. An ESCAPED numeric segment (`counts\.0` — a literal
         key named `counts.0`) remains valid, so the exclusion applies only to an
         unescaped path whose dot-delimited segments contain a plain integer.
       anyOf:
@@ -40913,7 +41073,7 @@ components:
     AiPromptShieldConfig:
       type: object
       additionalProperties: false
-      description: "Plugin: ai_prompt_shield — HTTP-only PII detection and redaction in bare JSON AI prompts. Native gRPC is unsupported (not registered for the Grpc protocol view). Framed gRPC-Web bodies (recognized by the proxy's delimiter-aware gRPC-Web classifier, so application/grpc-webhook+json is ordinary JSON) remain outside the JSON inspection scope and are skipped without decoding. In content/all mode every other POST, PUT, and PATCH is in scope whatever its Content-Type: a JSON media type is declared JSON, and a non-UTF-8 body, a body the strict JSON parser refuses, an oversized body, or a non-UTF-8 charset declaration is refused by reject/redact (400 ai_shield_rejected=non_utf8_body / malformed_json / unsupported_charset, 413 above max_scan_bytes) and recorded by warn; any other or missing Content-Type is sniffed and held to the same rules whenever the body may be a JSON document (strict JSON, a BOM, UTF-16/UTF-32, a leading comment, or a JSON root scalar), while text and binary uploads are left alone. Enforcing actions claim encoded sniffed bodies so the representation gate decodes them first. Inspection is scoped to POST/PUT/PATCH (mcp_arguments: POST) on every hook, including the request-body transform, so a co-located body plugin that forces buffering cannot extend redaction to another method. Every in-scope request — scope decided again from the final headers, so a header rewrite cannot carry a request past it — is re-decided in on_final_request_body over the exact backend-visible body after all request-body transforms; reject and warn re-decide there and redact fails closed, because that hook cannot rewrite wire bytes."
+      description: "Plugin: ai_prompt_shield — HTTP-only PII detection and redaction in bare JSON AI prompts. Native gRPC is unsupported (not registered for the Grpc protocol view). A native gRPC label (which a grpc_web translation stamps) is outside the inspection scope. Without a grpc_web translation, a body under a gRPC-Web label (recognized by the proxy's delimiter-aware gRPC-Web classifier, so application/grpc-webhook+json is ordinary JSON) is buffered and sniffed like any other non-JSON label: complete gRPC-Web frames are left alone, while a body under the label that can be read as a JSON document, or any body under a label that declares a non-UTF-8 charset, is judged like any JSON body, exactly as under text/plain. In content/all mode every other POST, PUT, and PATCH is in scope whatever its Content-Type: a JSON media type is declared JSON, and a non-UTF-8 body, a body the strict JSON parser refuses, an oversized body, or a non-UTF-8 charset declaration is refused by reject/redact (400 ai_shield_rejected=non_utf8_body / malformed_json / unsupported_charset, 413 above max_scan_bytes) and recorded by warn; any other or missing Content-Type is sniffed and held to the same rules whenever the body may be a JSON document (strict JSON, a BOM, UTF-16/UTF-32, a leading comment, or a JSON root scalar), while text and binary uploads are left alone. Enforcing actions claim encoded sniffed bodies so the representation gate decodes them first. Inspection is scoped to POST/PUT/PATCH (mcp_arguments: POST) on every hook, including the request-body transform, so a co-located body plugin that forces buffering cannot extend redaction to another method. Every in-scope request — scope decided again from the final headers, so a header rewrite cannot carry a request past it — is re-decided in on_final_request_body over the exact backend-visible body after all request-body transforms; reject and warn re-decide there and redact fails closed, because that hook cannot rewrite wire bytes."
       anyOf:
         - not:
             required: [patterns]
@@ -44105,7 +44265,15 @@ components:
               format: uri
               minLength: 1
               pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\s]+\]|[^/?#:\s]+)(?::[0-9]+)?(?:[/?#]\S*)?$'
-              description: ClickHouse HTTP endpoint. Must use http:// or https://, include a host, and must not contain user-info (use username/password_ref instead).
+              description: >-
+                ClickHouse HTTP endpoint. Must use http:// or https://, include
+                a host, and must not contain user-info (use
+                username/password_ref instead). A query string or fragment is
+                deprecated: the sink replaces the URL query with its own INSERT
+                parameters, so neither reaches ClickHouse. Such a URL is still
+                accepted with a configuration-load warning, and a future
+                release will refuse it; put ClickHouse settings in
+                `insert_query_params`.
             database:
               type: string
               minLength: 1
@@ -44346,8 +44514,11 @@ components:
               default: /var/lib/ferrum/chargeback-spool
               description: >-
                 Spool root. Constrained only while spooling is enabled (the
-                default): the constructor requires a nonempty, NUL-free path,
-                and ignores `dir`, `max_bytes`, `replay_interval_secs`, and
+                default): the constructor requires a nonempty, NUL-free path
+                that neither starts with a `.` component nor contains any `..`
+                component (an absolute path is recommended; a plain relative
+                path such as `spool` resolves against the gateway's working
+                directory), and ignores `dir`, `max_bytes`, `replay_interval_secs`, and
                 `delivery_queue_capacity` entirely when `enabled` is false.
             max_bytes:
               type: integer

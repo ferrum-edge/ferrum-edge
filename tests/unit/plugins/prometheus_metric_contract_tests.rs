@@ -1271,6 +1271,162 @@ fn bundled_grafana_dashboard_metric_refs_are_inventoried() {
     );
 }
 
+/// One `percentunit` panel target in a bundled dashboard.
+#[derive(Debug)]
+struct RatioPanelTarget {
+    dashboard: &'static str,
+    panel: u64,
+    panel_type: String,
+    instant: bool,
+    expr: String,
+}
+
+/// Every `percentunit` panel target in the bundled dashboards.
+fn bundled_percentunit_panel_exprs() -> Vec<RatioPanelTarget> {
+    const DASHBOARDS: &[(&str, &str)] = &[
+        (
+            "ferrum-mesh/certificate-posture.json",
+            include_str!("../../../charts/ferrum-mesh/dashboards/certificate-posture.json"),
+        ),
+        (
+            "ferrum-mesh/egress-scope.json",
+            include_str!("../../../charts/ferrum-mesh/dashboards/egress-scope.json"),
+        ),
+        (
+            "ferrum-mesh/gateway-overview.json",
+            include_str!("../../../charts/ferrum-mesh/dashboards/gateway-overview.json"),
+        ),
+        (
+            "ferrum-mesh/mesh-overview.json",
+            include_str!("../../../charts/ferrum-mesh/dashboards/mesh-overview.json"),
+        ),
+        (
+            "ferrum-mesh/policy-deny.json",
+            include_str!("../../../charts/ferrum-mesh/dashboards/policy-deny.json"),
+        ),
+        (
+            "ferrum-gateway/gateway-overview.json",
+            include_str!("../../../charts/ferrum-gateway/dashboards/gateway-overview.json"),
+        ),
+    ];
+    fn walk(name: &'static str, panels: &[Value], out: &mut Vec<RatioPanelTarget>) {
+        for panel in panels {
+            if let Some(nested) = panel.get("panels").and_then(Value::as_array) {
+                walk(name, nested, out);
+            }
+            if panel
+                .pointer("/fieldConfig/defaults/unit")
+                .and_then(Value::as_str)
+                != Some("percentunit")
+            {
+                continue;
+            }
+            let id = panel.get("id").and_then(Value::as_u64).unwrap_or_default();
+            for target in panel
+                .get("targets")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(expr) = target.get("expr").and_then(Value::as_str) {
+                    out.push(RatioPanelTarget {
+                        dashboard: name,
+                        panel: id,
+                        panel_type: panel
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        instant: target.get("instant").and_then(Value::as_bool) == Some(true),
+                        expr: expr.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (name, text) in DASHBOARDS {
+        let dashboard: Value = serde_json::from_str(text).expect("bundled dashboard is JSON");
+        let panels = dashboard
+            .get("panels")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        walk(name, &panels, &mut out);
+    }
+    out
+}
+
+/// Issues #7623 / #7626: a ratio panel divides by the denominator filtered to
+/// positive values. `clamp_min(denominator, 1)` replaced any rate below 1/s
+/// with 1/s (6 requests/minute with 2 failures showed 3.33%, not 33.33%), and
+/// `(total > 0) and (unhealthy / total)` keeps the LEFT operand, so the
+/// unhealthy-target panel showed the target count (200%) instead of the ratio.
+/// The fixed forms were checked with `promtool test rules` at 6, 60 and 120
+/// requests/minute, with idle counters, and for 0/1/2 of 2 unhealthy targets.
+/// A ratio stat panel queries instantly: an idle window yields no sample, and a
+/// range query reduced with `lastNotNull` would keep showing the last ratio
+/// from before the traffic stopped.
+#[test]
+fn bundled_dashboard_ratio_panels_divide_by_a_positive_filtered_denominator() {
+    let exprs = bundled_percentunit_panel_exprs();
+    assert!(
+        exprs.len() >= 9,
+        "expected the bundled ratio panels, found {exprs:?}"
+    );
+    for RatioPanelTarget {
+        dashboard,
+        panel,
+        panel_type,
+        instant,
+        expr,
+    } in &exprs
+    {
+        if panel_type == "stat" {
+            assert!(
+                *instant,
+                "{dashboard} panel {panel}: a ratio stat panel must be an instant query: {expr}"
+            );
+        }
+        assert!(
+            !expr.contains("clamp_min("),
+            "{dashboard} panel {panel}: a clamped denominator understates low-volume ratios: {expr}"
+        );
+        assert!(
+            !expr.contains(") and ("),
+            "{dashboard} panel {panel}: `and` returns its left operand, not the ratio: {expr}"
+        );
+        if expr.contains(" / ") {
+            assert!(
+                expr.trim_end().ends_with(" > 0)") || expr.trim_end().ends_with(" > 0))"),
+                "{dashboard} panel {panel}: the divisor must be filtered to positive values: {expr}"
+            );
+        }
+    }
+    let unhealthy: Vec<_> = exprs
+        .iter()
+        .filter(|target| target.expr.contains("ferrum_upstream_unhealthy_targets"))
+        .collect();
+    assert!(
+        !unhealthy.is_empty(),
+        "the unhealthy-target ratio panel is bundled"
+    );
+    for RatioPanelTarget {
+        dashboard,
+        panel,
+        expr,
+        ..
+    } in unhealthy
+    {
+        let numerator = expr.find("ferrum_upstream_unhealthy_targets");
+        let divisor = expr.find("/ (ferrum_upstream_targets");
+        assert!(
+            matches!((numerator, divisor), (Some(n), Some(d)) if n < d),
+            "{dashboard} panel {panel}: unhealthy targets must be divided by the positive total: {expr}"
+        );
+    }
+}
+
 #[test]
 fn bundled_classification_matches_chart_references() {
     let contract = load_contract();
@@ -1628,4 +1784,146 @@ fn mesh_freshness_families_render_as_contiguous_groups() {
             "{family} samples must directly follow its TYPE line:\n{output}"
         );
     }
+}
+
+/// Every `(panel title, expr)` pair of a bundled Grafana dashboard, including
+/// panels nested in rows.
+fn dashboard_panel_exprs(dashboard: &str) -> Vec<(String, String)> {
+    fn walk(panels: &[Value], out: &mut Vec<(String, String)>) {
+        for panel in panels {
+            let title = panel
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            for target in panel
+                .get("targets")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+            {
+                if let Some(expr) = target.get("expr").and_then(Value::as_str) {
+                    out.push((title.clone(), expr.to_string()));
+                }
+            }
+            if let Some(nested) = panel.get("panels").and_then(Value::as_array) {
+                walk(nested, out);
+            }
+        }
+    }
+    let doc: Value = serde_json::from_str(dashboard).expect("bundled dashboard is valid JSON");
+    let mut out = Vec::new();
+    walk(
+        doc.get("panels")
+            .and_then(Value::as_array)
+            .expect("dashboard has panels"),
+        &mut out,
+    );
+    out
+}
+
+/// The label selector bodies (`{...}`) of every occurrence of `family` in
+/// `expr`, where the family name is followed directly by its selector.
+fn metric_selectors<'a>(expr: &'a str, family: &str) -> Vec<&'a str> {
+    let needle = format!("{family}{{");
+    let mut selectors = Vec::new();
+    let mut rest = expr;
+    while let Some(start) = rest.find(&needle) {
+        let body = &rest[start + needle.len()..];
+        let end = body.find('}').expect("selector is closed");
+        selectors.push(&body[..end]);
+        rest = &body[end..];
+    }
+    selectors
+}
+
+const HBONE_TUNNEL_EXCLUSION: &str = "request_protocol!=\"hbone\"";
+const MESH_RED_FAMILIES: &[&str] = &[
+    "ferrum_mesh_requests_total",
+    "ferrum_mesh_request_duration_ms_bucket",
+];
+
+/// In Ambient the destination data plane records one extra RED sample per
+/// inbound HBONE CONNECT tunnel (`request_protocol="hbone"`, status 200,
+/// duration = tunnel lifetime). The mesh-overview RED aggregates must exclude
+/// those samples or request rate, error ratio, latency quantiles and mTLS
+/// coverage are skewed. Panels that intentionally show every sample are listed
+/// here by title; any other panel reading a RED family must filter.
+#[test]
+fn mesh_overview_red_queries_exclude_hbone_tunnel_samples() {
+    const UNFILTERED_BY_DESIGN: &[&str] = &[
+        "Active mesh edges (5m window)",
+        "Mesh requests by protocol",
+        "Mesh response flags (errors and disconnects)",
+    ];
+    let mut filtered_selectors = 0;
+    for (title, expr) in dashboard_panel_exprs(include_str!(
+        "../../../charts/ferrum-mesh/dashboards/mesh-overview.json"
+    )) {
+        let selectors: Vec<&str> = MESH_RED_FAMILIES
+            .iter()
+            .flat_map(|family| metric_selectors(&expr, family))
+            .collect();
+        if UNFILTERED_BY_DESIGN.contains(&title.as_str()) {
+            assert!(
+                !selectors.is_empty(),
+                "exempt panel {title:?} no longer reads a mesh RED family; drop the exemption"
+            );
+            continue;
+        }
+        for selector in selectors {
+            assert!(
+                selector.contains(HBONE_TUNNEL_EXCLUSION),
+                "mesh-overview panel {title:?} reads a mesh RED family without \
+                 excluding HBONE tunnel samples: {{{selector}}}"
+            );
+            filtered_selectors += 1;
+        }
+    }
+    // Rate, error ratio (numerator + denominator), edges rate, three latency
+    // quantiles, mTLS coverage (numerator + denominator).
+    assert_eq!(filtered_selectors, 9);
+}
+
+/// policy-deny keeps the tunnel samples in its `response_code="403"` panels
+/// (an Ambient policy denial is recorded on the destination's CONNECT). Its
+/// deny-ratio denominator drops only ACCEPTED tunnels (always status 200), so
+/// the ratio is not diluted by them, and keeps refused tunnel attempts, so every
+/// deny the numerator counts is also in the denominator and the ratio cannot
+/// exceed 1 (or vanish when every CONNECT is denied).
+#[test]
+fn policy_deny_ratio_denominator_excludes_only_accepted_hbone_tunnels() {
+    const REFUSED_TUNNELS: &str = "request_protocol=\"hbone\", response_code!=\"200\"";
+    let mut request_lane = 0;
+    let mut refused_tunnel_lane = 0;
+    let mut deny_numerators = 0;
+    for (title, expr) in dashboard_panel_exprs(include_str!(
+        "../../../charts/ferrum-mesh/dashboards/policy-deny.json"
+    )) {
+        for selector in metric_selectors(&expr, "ferrum_mesh_requests_total") {
+            if selector.contains("response_code=\"403\"") {
+                assert!(
+                    !selector.contains("request_protocol"),
+                    "policy-deny panel {title:?} drops Ambient CONNECT denials: {{{selector}}}"
+                );
+                deny_numerators += 1;
+            } else if selector.contains(HBONE_TUNNEL_EXCLUSION) {
+                request_lane += 1;
+            } else {
+                assert!(
+                    selector.contains(REFUSED_TUNNELS),
+                    "policy-deny panel {title:?} divides by accepted HBONE tunnel \
+                     samples: {{{selector}}}"
+                );
+                assert!(
+                    expr.contains(" or rate("),
+                    "policy-deny panel {title:?} must union the refused-tunnel lane \
+                     with `or` so either lane alone still yields a denominator"
+                );
+                refused_tunnel_lane += 1;
+            }
+        }
+    }
+    assert_eq!((request_lane, refused_tunnel_lane), (1, 1));
+    assert!(deny_numerators >= 7);
 }

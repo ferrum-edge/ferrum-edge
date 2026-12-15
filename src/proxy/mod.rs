@@ -621,11 +621,23 @@ pub(crate) fn stamp_original_request_metadata(ctx: &mut RequestContext) {
     // snapshot must preserve the distinction even though both currently accept
     // identity.
     let original_accept_encoding = {
-        let raw: Vec<&str> = ctx.raw_header_values("accept-encoding").collect();
-        if raw.is_empty() {
-            ctx.headers.get("accept-encoding").cloned()
-        } else {
-            Some(raw.join(", "))
+        let mut raw = ctx.raw_header_values("accept-encoding");
+        match raw.next() {
+            None => ctx.headers.get("accept-encoding").cloned(),
+            Some(first) => match raw.next() {
+                None => Some(first.to_owned()),
+                Some(second) => {
+                    let mut joined = String::with_capacity(first.len() + 2 + second.len());
+                    joined.push_str(first);
+                    joined.push_str(", ");
+                    joined.push_str(second);
+                    for next in raw {
+                        joined.push_str(", ");
+                        joined.push_str(next);
+                    }
+                    Some(joined)
+                }
+            },
         }
     };
     if let Some(original_accept_encoding) = original_accept_encoding {
@@ -1314,6 +1326,18 @@ pub(crate) fn annotate_gateway_mesh_metadata(
                 ctx.metadata.insert(metadata_key.to_string(), value.clone());
             }
         }
+        // The selected target pins the destination workload: report it, not
+        // the generated route the request matched (issue #7768).
+        if let Some((workload, app)) =
+            crate::plugins::mesh::telemetry_facts::pinned_destination_workload_labels(&target.tags)
+        {
+            ctx.metadata.insert(
+                "mesh.destination.workload".to_string(),
+                workload.into_owned(),
+            );
+            ctx.metadata
+                .insert("mesh.destination.app".to_string(), app.into_owned());
+        }
     }
     // Keep the typed label projection in step with the keys an eager request
     // carries, so mesh metrics built from it report the dispatched peer
@@ -1665,8 +1689,10 @@ fn collect_reqwest_warmup_candidates_for_proxy(
     // is nothing to warm — do NOT synthesize a `:0` candidate from the empty
     // backend. A direct-backend proxy has no LB-selected target, so dispatch
     // resolves nothing either (`resolve_effective_proxy_for_target(_, None)`
-    // borrows the base proxy) — mirror that exactly.
-    if targets.is_empty() && !proxy.backend_host.is_empty() {
+    // borrows the base proxy) — mirror that exactly. A proxy bound to an
+    // upstream never dials its own `backend_host`, even while that upstream
+    // has no targets (#7778), so it warms nothing here either.
+    if targets.is_empty() && proxy.upstream_id.is_none() && !proxy.backend_host.is_empty() {
         targets.push((
             proxy.backend_host.clone(),
             proxy.backend_port,
@@ -3631,13 +3657,15 @@ pub(crate) fn can_use_direct_http2_pool(
 /// `can_dispatch` is the body-compat/`enable_http2` gate
 /// ([`can_use_direct_http2_pool`]). `supports` is the registry's
 /// `h2_tls == Supported`; `known_unsupported` is `h2_tls == Unsupported`
-/// (absence / `Unknown` is neither). `requires_sni` forces direct-H2 because
-/// reqwest cannot apply a per-request backend SNI.
+/// (absence / `Unknown` is neither). `requires_sni` (a backend TLS SNI
+/// override) prefers direct-H2; when direct-H2 is not taken the caller honors
+/// the override on the reqwest/H1 SNI dial (issue #3276), or refuses `502`
+/// `backend_tls_sni_requires_direct_h2` when that dial cannot be built.
 ///
 /// Policy interaction (scope is strictly plain-HTTPS h1-vs-h2; gRPC and
 /// HBONE/mesh-mTLS never reach this):
-/// * `DoNotUpgrade` → never take direct-H2 (force reqwest/H1), UNLESS a
-///   backend-TLS SNI override mandates it (`requires_sni` wins).
+/// * `DoNotUpgrade` → never take direct-H2 (force reqwest/H1), an SNI override
+///   included: the override rides the reqwest/H1 SNI dial (issue #7762).
 /// * `Upgrade` → also take direct-H2 when the registry verdict is `Unknown`
 ///   (no record yet / `h2_tls == Unknown`), as a hint to try H2 instead of
 ///   defaulting to reqwest — but stays fail-safe: a target proven
@@ -3655,8 +3683,9 @@ pub(crate) fn should_dispatch_direct_h2(
     if !can_dispatch {
         return false;
     }
-    // DO_NOT_UPGRADE forces reqwest/H1 unless a per-request SNI mandates H2.
-    if matches!(policy, Some(H2UpgradePolicy::DoNotUpgrade)) && !requires_sni {
+    // DO_NOT_UPGRADE forces reqwest/H1. A backend TLS SNI override does not
+    // win over it: the reqwest/H1 SNI dial carries the override (issue #7762).
+    if matches!(policy, Some(H2UpgradePolicy::DoNotUpgrade)) {
         return false;
     }
     // UPGRADE treats an unclassified target as a hint to try H2, but never
@@ -7102,12 +7131,11 @@ pub(crate) fn apply_effective_backend_scheme_headers(
     let forwarded = add_forwarded_header
         .then(|| build_forwarded_value(client_ip, scheme, headers.get("host").map(String::as_str)));
     let peer_trusted = forwarding_peer_is_trusted(peer_ip, trusted_proxies);
+    // Same predicates as the canonical HTTP builders, so backend-equivalent
+    // `_` spellings of the regenerated family are removed here too.
     headers.retain(|name, _| {
-        !name.eq_ignore_ascii_case("x-forwarded-for")
-            && !name.eq_ignore_ascii_case("x-forwarded-proto")
-            && !name.eq_ignore_ascii_case("x-forwarded-host")
-            && (!add_forwarded_header || !name.eq_ignore_ascii_case("forwarded"))
-            && (peer_trusted || !name.eq_ignore_ascii_case("x-real-ip"))
+        !headers_mod::is_proxy_owned_forwarding_header(name, add_forwarded_header)
+            && !headers_mod::is_untrusted_real_ip_header(name, peer_trusted)
     });
     headers.insert("x-forwarded-for".to_string(), xff_val);
     headers.insert("x-forwarded-proto".to_string(), scheme.to_string());
@@ -7117,6 +7145,90 @@ pub(crate) fn apply_effective_backend_scheme_headers(
     if let Some(forwarded) = forwarded {
         headers.insert("forwarded".to_string(), forwarded);
     }
+}
+
+/// Build the outbound gRPC `HeaderMap` directly from a passthrough
+/// [`request_headers::RequestHeaders`] view without materializing an
+/// intermediate `HashMap<String, String>`.
+///
+/// Matches the exact header contract of [`apply_effective_backend_scheme_headers`]
+/// followed by [`headers_mod::merge_proxy_headers_and_strip_for_grpc`] for
+/// direct streaming native gRPC requests whose wire headers passed
+/// [`request_headers::raw_request_headers_passthrough_eligible`]:
+/// - Strips hop-by-hop headers (including any `Connection`-listed names),
+///   gateway-owned forwarding headers (including underscore aliases), and
+///   untrusted `X-Real-IP` / `X_Real_IP` headers.
+/// - Preserves wire `HeaderName`/`HeaderValue` entries without re-parsing.
+/// - Regenerates `x-forwarded-for`, `x-forwarded-proto`, `x-forwarded-host`,
+///   and optional RFC 7239 `forwarded` from the gateway's authoritative trust
+///   verdict, using [`build_xff_value_cow`] to avoid allocating for direct
+///   clients.
+/// - Synthesizes `te: trailers` unconditionally as required by gRPC over HTTP/2.
+pub(crate) fn build_direct_grpc_passthrough_headers(
+    headers: &request_headers::RequestHeaders<'_>,
+    client_ip: &str,
+    peer_ip: &str,
+    trusted_proxies: &client_ip::TrustedProxies,
+    request_is_secure: bool,
+    add_forwarded_header: bool,
+) -> hyper::HeaderMap {
+    let scheme = if request_is_secure { "https" } else { "http" };
+    let existing_xff = headers.get("x-forwarded-for");
+    let original_host = headers.get("host");
+    let xff_val = build_xff_value_cow(existing_xff, client_ip, peer_ip, trusted_proxies);
+    let forwarded =
+        add_forwarded_header.then(|| build_forwarded_value(client_ip, scheme, original_host));
+    let peer_trusted = forwarding_peer_is_trusted(peer_ip, trusted_proxies);
+    let connection_listed_strip = headers.connection_listed();
+
+    let mut out = hyper::HeaderMap::with_capacity(headers.len().saturating_add(5));
+    for entry in headers.entries() {
+        if headers_mod::is_backend_request_strip_header(entry.name)
+            || headers_mod::is_proxy_owned_forwarding_header(entry.name, add_forwarded_header)
+            || headers_mod::is_untrusted_real_ip_header(entry.name, peer_trusted)
+            || (!connection_listed_strip.is_empty()
+                && connection_listed_strip.iter().any(|s| s == entry.name))
+        {
+            continue;
+        }
+        if let Some((name, value)) = entry.wire() {
+            out.insert(name.clone(), value.clone());
+        } else if let (Ok(name), Ok(value)) = (
+            hyper::header::HeaderName::from_bytes(entry.name.as_bytes()),
+            hyper::header::HeaderValue::from_str(entry.value),
+        ) {
+            out.insert(name, value);
+        }
+    }
+
+    if let Ok(val) = hyper::header::HeaderValue::from_str(&xff_val) {
+        out.insert(
+            hyper::header::HeaderName::from_static("x-forwarded-for"),
+            val,
+        );
+    }
+    out.insert(
+        hyper::header::HeaderName::from_static("x-forwarded-proto"),
+        hyper::header::HeaderValue::from_static(scheme),
+    );
+    if let Some(host) = original_host
+        && let Ok(val) = hyper::header::HeaderValue::from_str(host)
+    {
+        out.insert(
+            hyper::header::HeaderName::from_static("x-forwarded-host"),
+            val,
+        );
+    }
+    if let Some(forwarded) = forwarded
+        && let Ok(val) = hyper::header::HeaderValue::from_str(&forwarded)
+    {
+        out.insert(hyper::header::FORWARDED, val);
+    }
+    out.insert(
+        hyper::header::TE,
+        hyper::header::HeaderValue::from_static("trailers"),
+    );
+    out
 }
 
 /// Snapshot of the gateway-owned forwarding headers computed once at native
@@ -7161,11 +7273,8 @@ impl SealedBackendForwardingHeaders {
 
     fn reapply(&self, headers: &mut HashMap<String, String>) {
         headers.retain(|name, _| {
-            !name.eq_ignore_ascii_case("x-forwarded-for")
-                && !name.eq_ignore_ascii_case("x-forwarded-proto")
-                && !name.eq_ignore_ascii_case("x-forwarded-host")
-                && (!self.add_forwarded_header || !name.eq_ignore_ascii_case("forwarded"))
-                && (self.peer_trusted || !name.eq_ignore_ascii_case("x-real-ip"))
+            !headers_mod::is_proxy_owned_forwarding_header(name, self.add_forwarded_header)
+                && !headers_mod::is_untrusted_real_ip_header(name, self.peer_trusted)
                 && self.rejected_real_ip.as_deref().is_none_or(|rejected| {
                     !headers_mod::field_names_equivalent_for_backends(name, rejected)
                 })
@@ -8814,23 +8923,76 @@ fn empty_mesh_inbound_tls_policy_slot() -> SharedMeshInboundTlsPolicy {
     Arc::new(ArcSwap::new(Arc::new(MeshInboundTlsPolicy::default())))
 }
 
-fn load_gateway_svid_bundle(env_config: &EnvConfig) -> Result<SharedSvidBundle, anyhow::Error> {
-    let configured = (
+/// What `ferrum-edge validate`'s gateway SVID check did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewaySvidValidation {
+    /// No `FERRUM_GATEWAY_SVID_*` source is set.
+    NotConfigured,
+    /// The bundle loaded exactly as `ProxyState` construction loads it.
+    Loaded,
+    /// A source is a URI (for example a `managed://` store reference). Loading
+    /// it can create store directories or reach a remote source, which
+    /// `validate` must not do, so it is left to `run`.
+    SkippedUriSource,
+}
+
+/// `ferrum-edge validate`'s gateway SVID check (issue #7766): load the
+/// configured `FERRUM_GATEWAY_SVID_*` bundle exactly as `ProxyState`
+/// construction does, so a bundle `run` would refuse (expired or CA leaf, key
+/// that does not match the leaf, incomplete tuple) fails validation too. The
+/// loaded bundle is discarded. Only local file paths and inline PEM are read;
+/// a URI source is skipped because loading it is not side-effect free.
+pub fn validate_gateway_svid_bundle(
+    env_config: &EnvConfig,
+) -> Result<GatewaySvidValidation, anyhow::Error> {
+    // The all-or-nothing rule is checked first, so a URI source never hides an
+    // incomplete tuple `run` refuses.
+    let Some((cert, key, trust_bundle)) = configured_gateway_svid_sources(env_config)? else {
+        return Ok(GatewaySvidValidation::NotConfigured);
+    };
+    let has_uri_source = [
+        (cert, MaterialKind::Cert),
+        (key, MaterialKind::Key),
+        (trust_bundle, MaterialKind::CaBundle),
+    ]
+    .into_iter()
+    .any(|(value, kind)| matches!(CertSource::parse(value, kind), CertSource::Uri(_)));
+    if has_uri_source {
+        return Ok(GatewaySvidValidation::SkippedUriSource);
+    }
+    Ok(if load_gateway_svid_bundle(env_config)?.load().is_some() {
+        GatewaySvidValidation::Loaded
+    } else {
+        GatewaySvidValidation::NotConfigured
+    })
+}
+
+/// The configured gateway SVID `(cert, key, trust bundle)` sources: `None`
+/// when none is set, an error when only some are (they are all-or-nothing).
+fn configured_gateway_svid_sources(
+    env_config: &EnvConfig,
+) -> Result<Option<(&str, &str, &str)>, anyhow::Error> {
+    match (
         env_config.gateway_svid_cert_path.as_deref(),
         env_config.gateway_svid_key_path.as_deref(),
         env_config.gateway_svid_trust_bundle_path.as_deref(),
-    );
-    let (cert_path, key_path, trust_bundle_path) = match configured {
-        (None, None, None) => return Ok(empty_svid_bundle_slot()),
+    ) {
+        (None, None, None) => Ok(None),
         (Some(cert_path), Some(key_path), Some(trust_bundle_path)) => {
-            (cert_path, key_path, trust_bundle_path)
+            Ok(Some((cert_path, key_path, trust_bundle_path)))
         }
-        _ => {
-            return Err(anyhow::anyhow!(
-                "gateway SVID configuration requires FERRUM_GATEWAY_SVID_CERT_PATH, \
+        _ => Err(anyhow::anyhow!(
+            "gateway SVID configuration requires FERRUM_GATEWAY_SVID_CERT_PATH, \
              FERRUM_GATEWAY_SVID_KEY_PATH, and FERRUM_GATEWAY_SVID_TRUST_BUNDLE_PATH together"
-            ));
-        }
+        )),
+    }
+}
+
+fn load_gateway_svid_bundle(env_config: &EnvConfig) -> Result<SharedSvidBundle, anyhow::Error> {
+    let Some((cert_path, key_path, trust_bundle_path)) =
+        configured_gateway_svid_sources(env_config)?
+    else {
+        return Ok(empty_svid_bundle_slot());
     };
 
     let bundle = crate::identity::file_loader::load_svid_bundle_from_sources(
@@ -12724,6 +12886,27 @@ impl ProxyState {
             effective_proxy.resolved_tls = tls.clone();
         }
 
+        // A rule that keeps the base proxy's upstream (for example a
+        // redirect-only rule) dispatches to that upstream's targets, never to
+        // the proxy's own `backend_host` (#7778): probe those targets, and
+        // nothing while the upstream has none.
+        if let Some(upstream_id) = effective_proxy.upstream_id.as_deref() {
+            if let Some(upstream) = upstream_map.get(&(base_proxy.namespace.as_str(), upstream_id))
+            {
+                for target in &upstream.targets {
+                    if crate::proxy::hbone_pool::target_hbone_cross_cluster(target) {
+                        continue;
+                    }
+                    let probe_target =
+                        BackendCapabilityProbeTarget::from_proxy(&effective_proxy, Some(target));
+                    if seen.insert(probe_target.key.clone()) {
+                        targets.push(probe_target);
+                    }
+                }
+            }
+            return;
+        }
+
         let probe_target = BackendCapabilityProbeTarget::from_proxy(&effective_proxy, None);
         if seen.insert(probe_target.key.clone()) {
             targets.push(probe_target);
@@ -13931,6 +14114,13 @@ impl ProxyState {
     ///     freeze the entire control plane.
     ///   - `validate_hosts` (hostname syntax). Same rationale.
     ///
+    ///   The DP FULL_SNAPSHOT pre-filter refuses on
+    ///   `validate_all_fields_without_node_local_checks` (every field check
+    ///   except backend TLS file reads/expiry and the node's egress policy)
+    ///   and on `validate_hosts`; the node-local checks are warn-only here
+    ///   for snapshots too, so a DP never applies by DELTA what it would
+    ///   refuse in its next FULL_SNAPSHOT for a node-local reason (#7858).
+    ///
     /// - *Reject* — accumulate into the returned error vector and abort
     ///   the reload:
     ///   - `validate_resource_ids` — delimiter-bearing or otherwise malformed
@@ -13984,9 +14174,17 @@ impl ProxyState {
         trusted_mesh_ids: Option<&TrustedMeshGeneratedResourceIds>,
     ) -> Result<(), Vec<String>> {
         // Warn-only — TLS field validation (cert paths, expiry, IP policy).
-        if let Err(errors) = config.validate_all_fields_with_ip_policy(
+        // Trusted mesh-generated plaintext proxies keep
+        // `backend_tls_verify_server_cert: false` on purpose, so that finding
+        // is not reported for them on every re-apply (issue #7770).
+        let generated = |proxy: &Proxy| {
+            trusted_mesh_ids
+                .is_some_and(|trusted| trusted.allows_proxy(&proxy.namespace, &proxy.id))
+        };
+        if let Err(errors) = config.validate_all_fields_with_ip_policy_for_generated(
             self.env_config.tls_cert_expiry_warning_days,
             &self.env_config.backend_allow_ips,
+            &generated,
         ) {
             for msg in &errors {
                 warn!("Config field validation: {}", msg);
@@ -18221,6 +18419,28 @@ async fn handle_websocket_request_authenticated(
                             .map(|refusal| refusal.status.as_u16()),
                     );
                 }
+                // Passive health and least-latency see every dispatched
+                // handshake attempt, retried or final, as the HTTP and gRPC
+                // paths report theirs (#7823). The breaker is settled by the
+                // retry and terminal arms below, so it is skipped here. A dial
+                // refused before it began, or an egress-policy refusal, reached
+                // no backend and is not reported.
+                if ws_attempt_dispatched && !ws_egress_denied {
+                    backend_dispatch::record_backend_outcome_no_conn_end(
+                        &state,
+                        &proxy,
+                        &epoch.load_balancer,
+                        upstream_balancer.as_ref(),
+                        current_target.as_deref(),
+                        current_cb_target_key.as_deref(),
+                        ws_failure_status.as_u16(),
+                        ws_is_pre_wire,
+                        ws_outcome_error_class,
+                        BreakerSettlement::none(),
+                        true,
+                        backend_admission_start.elapsed(),
+                    );
+                }
 
                 // Retry only on PRE-WIRE failures (DNS / TCP refused / TLS
                 // handshake / port exhaustion). A backend that got the
@@ -18740,6 +18960,22 @@ async fn handle_websocket_request_authenticated(
                         backend_elapsed: backend_admission_start.elapsed(),
                     });
                 }
+                // The same fault reaches passive health and least-latency as a
+                // failed handshake (#7823); the breaker already saw a success.
+                backend_dispatch::record_backend_outcome_no_conn_end(
+                    &state,
+                    &proxy,
+                    &epoch.load_balancer,
+                    upstream_balancer.as_ref(),
+                    current_target.as_deref(),
+                    current_cb_target_key.as_deref(),
+                    502,
+                    false,
+                    Some(retry::ErrorClass::ProtocolError),
+                    BreakerSettlement::none(),
+                    true,
+                    backend_admission_start.elapsed(),
+                );
                 log_rejected_request_with_path(
                     &plugins,
                     &ctx,
@@ -18760,6 +18996,29 @@ async fn handle_websocket_request_authenticated(
             }
         },
     };
+    // A completed handshake whose extension answer was accepted is a
+    // passive-health success and a least-latency sample for the target that
+    // answered it (#7823). The breaker was settled when the handshake
+    // returned; a session deadline that expired meanwhile is gateway-side and
+    // reports nothing here. The status is the backend's own answer (`101`, or
+    // a `2xx` from an h2c backend); a mesh tunnel does not retain its
+    // handshake status and reports `101`.
+    backend_dispatch::record_backend_outcome_no_conn_end(
+        &state,
+        &proxy,
+        &epoch.load_balancer,
+        upstream_balancer.as_ref(),
+        current_target.as_deref(),
+        current_cb_target_key.as_deref(),
+        backend_handshake
+            .backend_upgrade_status()
+            .unwrap_or(StatusCode::SWITCHING_PROTOCOLS.as_u16()),
+        false,
+        None,
+        BreakerSettlement::none(),
+        true,
+        backend_admission_start.elapsed(),
+    );
 
     let ws_lb_guard =
         LoadBalancerConnectionGuard::new(current_target.as_deref(), upstream_balancer.as_deref());
@@ -30562,11 +30821,14 @@ pub(crate) async fn apply_reject_after_proxy_and_synthetic_body_hooks(
     // metadata (Content-Length) but omits content bytes; 204/205/304 omit both
     // content and Content-Length. Applied here so H1/H2 finalize and every H3
     // path that runs this shared hook cannot diverge.
-    if crate::plugins::utils::synthetic_response::prepare_synthetic_response_wire(
+    // A cached `HEAD` stored without `Content-Length` has no known
+    // representation length; its empty replay body must not become `0`.
+    let representation_len = (!ctx.head_replay_length_unknown).then_some(body.len());
+    if crate::plugins::utils::synthetic_response::prepare_synthetic_response_wire_with_representation_len(
         &ctx.method,
         *status,
         headers,
-        body.len(),
+        representation_len,
     ) {
         // Drop the shared reference (and any uniquely owned allocation) rather
         // than clearing in place and retaining capacity.
@@ -31271,6 +31533,14 @@ pub(crate) fn apply_authoritative_gateway_error_header_for_response(
         false
     }
 }
+
+/// Body of the `503` a proxy bound to an upstream answers when that upstream
+/// has no target to select (#7778). Shared with the HTTP/3 frontend.
+pub(crate) const NO_UPSTREAM_TARGET_REJECT_BODY: &[u8] =
+    br#"{"error":"Service unavailable (no upstream target available)"}"#;
+
+/// Log phase of that refusal.
+pub(crate) const NO_UPSTREAM_TARGET_PHASE: &str = "no_upstream_target";
 
 /// Snapshot of the open-breaker 503 header map. Callers clone it into the
 /// reject builder so the token is not assembled per request.
@@ -36135,6 +36405,32 @@ pub fn adapt_auth_reject_for_openai_envelope(
     (status_code, adapted_body, headers)
 }
 
+/// Name the authentication plugin behind a missing-credential `401` in the
+/// request's diagnostic reference, but only when exactly one authentication
+/// plugin applied: then that plugin is the one whose credential was missing.
+/// With several applicable mechanisms no single plugin refused the request,
+/// so `rejection.plugin` stays absent (issue #7690). Only the reference name
+/// is recorded: the `401` itself is gateway-authored, never an origin
+/// representation.
+fn note_sole_missing_credential_plugin(
+    auth_plugins: &[Arc<dyn Plugin>],
+    ctx: &RequestContext,
+    applicable_auth_plugin_count: usize,
+) {
+    if applicable_auth_plugin_count != 1 {
+        return;
+    }
+    let Some(slot) = ctx.diagnostic_slot() else {
+        return;
+    };
+    if let Some(plugin) = auth_plugins
+        .iter()
+        .find(|plugin| plugin.authentication_applies(ctx))
+    {
+        slot.note_rejecting_plugin(plugin.name());
+    }
+}
+
 fn missing_authentication_reject(
     auth_plugins: &[Arc<dyn Plugin>],
     ctx: &RequestContext,
@@ -37224,6 +37520,231 @@ pub async fn run_authentication_phase(
         .await
 }
 
+type BoxedAuthPhaseFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Option<(u16, Bytes, HashMap<String, String>)>> + Send + 'a,
+    >,
+>;
+
+/// Out-of-line boxed factory for [`run_authentication_phase_with_envelope`] so
+/// `handle_proxy_request_inner` does not embed the multi-auth future's state
+/// machine inline in its coroutine frame on unauthenticated hot paths (mirrors
+/// `http3::server::boxed_run_authentication_phase_with_envelope`).
+#[inline(never)]
+fn boxed_run_authentication_phase_with_envelope<'a>(
+    auth_mode: AuthMode,
+    auth_plugins: &'a [Arc<dyn Plugin>],
+    ctx: &'a mut RequestContext,
+    consumer_index: &'a ConsumerIndex,
+    uses_openai_auth_error_envelope: bool,
+) -> BoxedAuthPhaseFuture<'a> {
+    Box::pin(run_authentication_phase_with_envelope(
+        auth_mode,
+        auth_plugins,
+        ctx,
+        consumer_index,
+        uses_openai_auth_error_envelope,
+    ))
+}
+
+/// Out-of-line partition lookup and host/authority validation for an L7
+/// ServiceWaypoint inner request (issue #7501), kept out of
+/// `handle_proxy_request_inner` so ordinary non-waypoint traffic does not pay
+/// the stack/code-layout cost of its validation closures and refusal branch.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn resolve_service_waypoint_l7_partition<'a>(
+    state: &ProxyState,
+    epoch: &'a crate::request_epoch::RequestEpoch,
+    req: &Request<Incoming>,
+    ctx: &mut RequestContext,
+    service_waypoint: &crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7Context,
+    request_host: Option<&str>,
+    authority_port: Option<u16>,
+    request_uses_grpc_content_type: bool,
+    grpc_web_response_content_type: Option<&str>,
+) -> Result<
+    &'a crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7RoutePartition,
+    Box<Response<ProxyBody>>,
+> {
+    let partition = epoch
+        .route_table
+        .service_waypoint_l7_routes()
+        .partition(&service_waypoint.target);
+    // Validate BOTH any explicit `Host` header (directly from `req.headers()`,
+    // so non-ASCII/undecodable or duplicate `Host` headers cannot fall through
+    // `raw_header_get` onto an HTTP/1.0 absolute-form URI) AND any explicit
+    // request-URI authority: both host and optional port must be well-formed
+    // and admitted by this tunnel's partition.
+    let host_header_refused =
+        |partition: &crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7RoutePartition| {
+            let mut seen = false;
+            for value in req.headers().get_all(hyper::header::HOST) {
+                if seen {
+                    return true;
+                }
+                seen = true;
+                let Ok(raw) = value.to_str() else {
+                    return true;
+                };
+                let Some((hdr_host, hdr_port_str)) = split_request_authority(raw) else {
+                    return true;
+                };
+                let normalized_hdr_host = normalize_authority_host(hdr_host);
+                if normalized_hdr_host.is_empty() {
+                    return true;
+                }
+                let hdr_port = match hdr_port_str {
+                    Some(p) => match p.parse::<u16>() {
+                        Ok(port) => Some(port),
+                        Err(_) => return true,
+                    },
+                    None => None,
+                };
+                if !partition.admits_request_host(Some(normalized_hdr_host.as_str()), hdr_port) {
+                    return true;
+                }
+            }
+            false
+        };
+    let uri_authority_refused =
+        |partition: &crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7RoutePartition| {
+            let Some(authority) = req.uri().authority() else {
+                return false;
+            };
+            let Some((uri_host, uri_port_str)) = split_request_authority(authority.as_str()) else {
+                return true;
+            };
+            let normalized_uri_host = normalize_authority_host(uri_host);
+            if normalized_uri_host.is_empty() {
+                return true;
+            }
+            let uri_port = match uri_port_str {
+                Some(p) => match p.parse::<u16>() {
+                    Ok(port) => Some(port),
+                    Err(_) => return true,
+                },
+                None => None,
+            };
+            !partition.admits_request_host(Some(normalized_uri_host.as_str()), uri_port)
+        };
+    let refusal = match partition {
+        None => Some((
+            service_waypoint_l7_proxy::ServiceWaypointRouteRefusal::BindingAbsent,
+            service_waypoint_l7_proxy::SERVICE_WAYPOINT_BINDING_ABSENT_POLICY,
+            service_waypoint_l7_proxy::BINDING_ABSENT_BODY,
+        )),
+        Some(partition)
+            if !partition.admits_request_host(request_host, authority_port)
+                || host_header_refused(partition)
+                || uri_authority_refused(partition) =>
+        {
+            Some((
+                service_waypoint_l7_proxy::ServiceWaypointRouteRefusal::HostMismatch,
+                service_waypoint_l7_proxy::SERVICE_WAYPOINT_HOST_MISMATCH_POLICY,
+                service_waypoint_l7_proxy::HOST_MISMATCH_BODY,
+            ))
+        }
+        Some(_) => None,
+    };
+    if let Some((reason, deny_policy, body)) = refusal {
+        // Transport facts only: never the request host.
+        crate::warn_sampled!(
+            service_port = service_waypoint.target.service_port,
+            denial = deny_policy,
+            "Refused ServiceWaypoint inner request outside its tunnel's bound Service"
+        );
+        state
+            .service_waypoint_l7_metrics
+            .record_route_refusal(reason, 1);
+        service_waypoint_l7_proxy::record_inner_refusal(ctx, deny_policy);
+        ctx.terminal_record.mark_counted();
+        state.request_count.fetch_add(1, Ordering::Relaxed);
+        let response = build_pre_plugin_reject_response(
+            StatusCode::FORBIDDEN,
+            body.as_bytes(),
+            &EMPTY_HEADERS,
+            request_uses_grpc_content_type,
+            grpc_web_response_content_type,
+        );
+        record_status(state, response.status().as_u16());
+        return Err(Box::new(response));
+    }
+    partition.ok_or_else(|| {
+        Box::new(build_pre_plugin_reject_response(
+            StatusCode::FORBIDDEN,
+            service_waypoint_l7_proxy::BINDING_ABSENT_BODY.as_bytes(),
+            &EMPTY_HEADERS,
+            request_uses_grpc_content_type,
+            grpc_web_response_content_type,
+        ))
+    })
+}
+
+/// Out-of-line boxed async handler for an L7 ServiceWaypoint partition route
+/// miss (issue #7501), keeping its two unrouted-correlation / transaction-log
+/// `.await` states out of `handle_proxy_request_inner`'s coroutine frame.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn boxed_service_waypoint_route_miss_response<'a>(
+    state: &'a ProxyState,
+    epoch: &'a crate::request_epoch::RequestEpoch,
+    ctx: &'a mut RequestContext,
+    request_scheme: &'a str,
+    start_time: Instant,
+    request_uses_grpc_content_type: bool,
+    grpc_web_response_content_type: Option<&'a str>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response<ProxyBody>> + Send + 'a>> {
+    Box::pin(async move {
+        ctx.terminal_record.mark_counted();
+        state.request_count.fetch_add(1, Ordering::Relaxed);
+        let mut response = build_pre_plugin_reject_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            br#"{"error":"ServiceWaypoint bound Service has no reachable endpoints or matching route"}"#,
+            &EMPTY_HEADERS,
+            request_uses_grpc_content_type,
+            grpc_web_response_content_type,
+        );
+        if let Some(correlation_plugins) = epoch.plugin_cache.unrouted_correlation_plugins() {
+            let headers = prepare_unrouted_correlation(&correlation_plugins, ctx).await;
+            for (name, value) in &headers {
+                if let (Ok(name), Ok(value)) = (
+                    hyper::header::HeaderName::from_bytes(name.as_bytes()),
+                    hyper::header::HeaderValue::from_str(value),
+                ) {
+                    response.headers_mut().insert(name, value);
+                }
+            }
+        }
+        crate::diagnostic_ref::record_route_miss(
+            ctx.diagnostic_slot(),
+            crate::diagnostic_ref::ROUTE_NOT_FOUND_PHASE,
+            start_time,
+            response.status().as_u16(),
+            grpc_web_response_content_type.is_some(),
+        );
+        record_status(state, response.status().as_u16());
+        if let Some(unrouted_log_plugins) = epoch.plugin_cache.unrouted_transaction_log_plugins() {
+            ctx.materialize_headers();
+            if !ctx.metadata.contains_key("ferrum.frontend_scheme") {
+                ctx.metadata.insert(
+                    "ferrum.frontend_scheme".to_string(),
+                    request_scheme.to_string(),
+                );
+            }
+            log_unrouted_request(
+                &unrouted_log_plugins,
+                ctx,
+                &state.env_config.namespace,
+                StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                start_time,
+            )
+            .await;
+        }
+        response
+    })
+}
+
 pub async fn run_authentication_phase_with_envelope(
     auth_mode: AuthMode,
     auth_plugins: &[Arc<dyn Plugin>],
@@ -37366,6 +37887,12 @@ pub async fn run_authentication_phase_with_envelope(
                     let used_missing_reject = server_reject.is_none() && last_reject.is_none();
                     if let Some(plugin) = server_reject_plugin.or(last_reject_plugin) {
                         crate::diagnostic_ref::note_rejecting_plugin(ctx, plugin.as_ref());
+                    } else if used_missing_reject {
+                        note_sole_missing_credential_plugin(
+                            auth_plugins,
+                            ctx,
+                            applicable_auth_plugin_count,
+                        );
                     }
                     let mut reject = server_reject
                         .or(last_reject)
@@ -37438,6 +37965,11 @@ pub async fn run_authentication_phase_with_envelope(
                 {
                     None
                 } else {
+                    note_sole_missing_credential_plugin(
+                        auth_plugins,
+                        ctx,
+                        applicable_auth_plugin_count,
+                    );
                     let reject = missing_authentication_reject(auth_plugins, ctx);
                     Some(adapt_auth_reject_for_openai_envelope(
                         uses_openai_auth_error_envelope,
@@ -39166,111 +39698,20 @@ async fn handle_proxy_request_inner(
     // `403 service_waypoint_host_mismatch` and never consults another route.
     let service_waypoint_partition = match ctx.service_waypoint_l7.clone() {
         None => None,
-        Some(service_waypoint) => {
-            let partition = epoch
-                .route_table
-                .service_waypoint_l7_routes()
-                .partition(&service_waypoint.target);
-            // Validate BOTH any explicit `Host` header (directly from
-            // `req.headers()`, so non-ASCII/undecodable or duplicate `Host`
-            // headers cannot fall through `raw_header_get` onto an HTTP/1.0
-            // absolute-form URI) AND any explicit request-URI authority: both
-            // host and optional port must be well-formed and admitted by this
-            // tunnel's partition.
-            let host_header_refused = |partition: &crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7RoutePartition| {
-                let mut seen = false;
-                for value in req.headers().get_all(hyper::header::HOST) {
-                    if seen {
-                        return true;
-                    }
-                    seen = true;
-                    let Ok(raw) = value.to_str() else {
-                        return true;
-                    };
-                    let Some((hdr_host, hdr_port_str)) = split_request_authority(raw) else {
-                        return true;
-                    };
-                    let normalized_hdr_host = normalize_authority_host(hdr_host);
-                    if normalized_hdr_host.is_empty() {
-                        return true;
-                    }
-                    let hdr_port = match hdr_port_str {
-                        Some(p) => match p.parse::<u16>() {
-                            Ok(port) => Some(port),
-                            Err(_) => return true,
-                        },
-                        None => None,
-                    };
-                    if !partition.admits_request_host(Some(normalized_hdr_host.as_str()), hdr_port) {
-                        return true;
-                    }
-                }
-                false
-            };
-            let uri_authority_refused = |partition: &crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7RoutePartition| {
-                let Some(authority) = req.uri().authority() else {
-                    return false;
-                };
-                let Some((uri_host, uri_port_str)) = split_request_authority(authority.as_str()) else {
-                    return true;
-                };
-                let normalized_uri_host = normalize_authority_host(uri_host);
-                if normalized_uri_host.is_empty() {
-                    return true;
-                }
-                let uri_port = match uri_port_str {
-                    Some(p) => match p.parse::<u16>() {
-                        Ok(port) => Some(port),
-                        Err(_) => return true,
-                    },
-                    None => None,
-                };
-                !partition.admits_request_host(Some(normalized_uri_host.as_str()), uri_port)
-            };
-            let refusal = match partition {
-                None => Some((
-                    service_waypoint_l7_proxy::ServiceWaypointRouteRefusal::BindingAbsent,
-                    service_waypoint_l7_proxy::SERVICE_WAYPOINT_BINDING_ABSENT_POLICY,
-                    service_waypoint_l7_proxy::BINDING_ABSENT_BODY,
-                )),
-                Some(partition)
-                    if !partition.admits_request_host(request_host.as_deref(), authority_port)
-                        || host_header_refused(partition)
-                        || uri_authority_refused(partition) =>
-                {
-                    Some((
-                        service_waypoint_l7_proxy::ServiceWaypointRouteRefusal::HostMismatch,
-                        service_waypoint_l7_proxy::SERVICE_WAYPOINT_HOST_MISMATCH_POLICY,
-                        service_waypoint_l7_proxy::HOST_MISMATCH_BODY,
-                    ))
-                }
-                Some(_) => None,
-            };
-            if let Some((reason, deny_policy, body)) = refusal {
-                // Transport facts only: never the request host.
-                crate::warn_sampled!(
-                    service_port = service_waypoint.target.service_port,
-                    denial = deny_policy,
-                    "Refused ServiceWaypoint inner request outside its tunnel's bound Service"
-                );
-                state
-                    .service_waypoint_l7_metrics
-                    .record_route_refusal(reason, 1);
-                service_waypoint_l7_proxy::record_inner_refusal(&mut ctx, deny_policy);
-                ctx.terminal_record.mark_counted();
-                state.request_count.fetch_add(1, Ordering::Relaxed);
-                let response = build_pre_plugin_reject_response(
-                    StatusCode::FORBIDDEN,
-                    body.as_bytes(),
-                    &EMPTY_HEADERS,
-                    request_uses_grpc_content_type,
-                    grpc_web_response_content_type,
-                );
-                record_status(&state, response.status().as_u16());
-                return Ok(response);
-            }
-            partition
-        }
+        Some(service_waypoint) => match resolve_service_waypoint_l7_partition(
+            &state,
+            &epoch,
+            &req,
+            &mut ctx,
+            &service_waypoint,
+            request_host.as_deref(),
+            authority_port,
+            request_uses_grpc_content_type,
+            grpc_web_response_content_type,
+        ) {
+            Ok(partition) => Some(partition),
+            Err(response) => return Ok(*response),
+        },
     };
 
     // Direct Pod-IP HTTP mesh egress is selected by captured original
@@ -39303,57 +39744,16 @@ async fn handle_proxy_request_inner(
         match partition.resolve(request_host.as_deref().unwrap_or_default(), &path) {
             Some(matched) => Some(matched),
             None => {
-                ctx.terminal_record.mark_counted();
-                state.request_count.fetch_add(1, Ordering::Relaxed);
-                let mut response = build_pre_plugin_reject_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    br#"{"error":"ServiceWaypoint bound Service has no reachable endpoints or matching route"}"#,
-                    &EMPTY_HEADERS,
+                return Ok(boxed_service_waypoint_route_miss_response(
+                    &state,
+                    &epoch,
+                    &mut ctx,
+                    request_scheme,
+                    start_time,
                     request_uses_grpc_content_type,
                     grpc_web_response_content_type,
-                );
-                if let Some(correlation_plugins) = epoch.plugin_cache.unrouted_correlation_plugins()
-                {
-                    let headers =
-                        Box::pin(prepare_unrouted_correlation(&correlation_plugins, &mut ctx))
-                            .await;
-                    for (name, value) in &headers {
-                        if let (Ok(name), Ok(value)) = (
-                            hyper::header::HeaderName::from_bytes(name.as_bytes()),
-                            hyper::header::HeaderValue::from_str(value),
-                        ) {
-                            response.headers_mut().insert(name, value);
-                        }
-                    }
-                }
-                crate::diagnostic_ref::record_route_miss(
-                    ctx.diagnostic_slot(),
-                    crate::diagnostic_ref::ROUTE_NOT_FOUND_PHASE,
-                    start_time,
-                    response.status().as_u16(),
-                    grpc_web_response_content_type.is_some(),
-                );
-                record_status(&state, response.status().as_u16());
-                if let Some(unrouted_log_plugins) =
-                    epoch.plugin_cache.unrouted_transaction_log_plugins()
-                {
-                    ctx.materialize_headers();
-                    if !ctx.metadata.contains_key("ferrum.frontend_scheme") {
-                        ctx.metadata.insert(
-                            "ferrum.frontend_scheme".to_string(),
-                            request_scheme.to_string(),
-                        );
-                    }
-                    Box::pin(log_unrouted_request(
-                        &unrouted_log_plugins,
-                        &ctx,
-                        &state.env_config.namespace,
-                        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                        start_time,
-                    ))
-                    .await;
-                }
-                return Ok(response);
+                )
+                .await);
             }
         }
     } else {
@@ -39597,6 +39997,25 @@ async fn handle_proxy_request_inner(
                     // authz). Stamped before the plugin chain runs.
                     ctx.mesh_inbound_listener_authz_port = ingress_authz_port;
                     Some(rm)
+                }
+                Err(reason) if is_hbone_connect_any => {
+                    // An HBONE CONNECT's authority is a relay target, not an
+                    // HTTP host (issue #7755). One whose host names the local
+                    // service but whose port no inbound route serves is a
+                    // route miss: relay synthesis decides it below, so it gets
+                    // the documented relay terminal (`unresolvable_authority`
+                    // for an undeclared name, the unauthenticated-peer `403`
+                    // for a peerless CONNECT) and a transaction record, never
+                    // a pre-plugin `502`. Synthesis is the same open-relay
+                    // guard every other unmatched CONNECT authority faces.
+                    debug!(
+                        proxy_id = %representative_id.id,
+                        authority_port = ?authority_port,
+                        reason = ?reason,
+                        "Mesh inbound port selection matched no route for an HBONE CONNECT; \
+                         deciding it as a relay"
+                    );
+                    None
                 }
                 Err(reason) => {
                     debug!(
@@ -40051,16 +40470,20 @@ async fn handle_proxy_request_inner(
             .request_view(&proxy.namespace, &proxy.id, request_protocol)
     };
     // Request-header passthrough (issue #6671): a plain HTTP/1.x or HTTP/2
-    // request outside the mesh whose resolved plugin chain is empty dispatches
-    // from its wire headers, provided they project 1:1 onto the materialized
-    // map (`RequestContext::try_begin_request_header_passthrough`). Excluded
-    // are the dispatch families that still consume the map directly (gRPC,
-    // gRPC-Web, WebSocket, HTTP/3 and mesh), `OPTIONS` (Max-Forwards rewrites
-    // the map), and egress baggage stripping. Anything else materializes now,
-    // before any route-level reject or plugin can read `ctx.headers`.
+    // request or direct native gRPC request outside the mesh whose resolved
+    // plugin chain is empty (or passthrough-safe) dispatches from its wire
+    // headers, provided they project 1:1 onto the materialized map
+    // (`RequestContext::try_begin_request_header_passthrough`). Excluded are
+    // gRPC-Web, WebSocket, HTTP/3, mesh, `OPTIONS` (Max-Forwards rewrites the
+    // map), and egress baggage stripping. Any native gRPC request that later
+    // requires buffering, retries, mesh transport, or materialized policy hooks
+    // materializes cleanly before entering those arms via
+    // `ctx.end_request_header_passthrough()`.
     if request_headers_deferred {
-        let passthrough = matches!(request_protocol, ProxyProtocol::Http)
-            && matches!(flavor, HttpFlavor::Plain)
+        let passthrough = ((matches!(request_protocol, ProxyProtocol::Http)
+            && matches!(flavor, HttpFlavor::Plain))
+            || (matches!(request_protocol, ProxyProtocol::Grpc)
+                && matches!(flavor, HttpFlavor::Grpc)))
             && !grpc_web_request
             && matches!(
                 req.version(),
@@ -40070,6 +40493,8 @@ async fn handle_proxy_request_inner(
             && !is_hbone_connect_any
             && method != "OPTIONS"
             && state.mesh_egress_strip_baggage_keys.is_empty()
+            && ctx.configured_real_ip_header().is_none()
+            && ctx.rejected_real_ip_header().is_none()
             && (!plugin_cache_view.has_plugins()
                 || plugin_cache_view
                     .capabilities()
@@ -40423,6 +40848,26 @@ async fn handle_proxy_request_inner(
     let plugins = plugin_cache_view.plugins();
     // From here a client abort is logged through this chain (issue #6768).
     client_abort_record.observe_plugins(&plugins);
+    // A peerless HBONE CONNECT (no verified SPIFFE identity) is refused with
+    // the unauthenticated-peer terminal before ANY plugin runs (issue #7756).
+    // The relay handlers refuse it anyway, but only after the chain, so an
+    // authorization policy (`mesh_authz` implicit deny) answered first with
+    // its own body and `deny_policy`, which told an unauthenticated peer that
+    // the destination carries policy. The handlers keep their own gate.
+    if is_hbone_connect_any
+        && !crate::plugins::mesh::spiffe_identity::has_verified_peer_spiffe_identity(&ctx)
+    {
+        return Ok(Box::pin(hbone_proxy::reject_unauthenticated_peer_connect(
+            &state,
+            &proxy.id,
+            &mut ctx,
+            &plugins,
+            is_udp_hbone_connect,
+            start_time,
+            0,
+        ))
+        .await);
+    }
     if !plugin_cache_view
         .request_headers_to_redact_slice()
         .is_empty()
@@ -40843,7 +41288,7 @@ async fn handle_proxy_request_inner(
 
     if !auth_plugins.is_empty() {
         let auth_phase_start = Instant::now();
-        if let Some((status_code, body, headers)) = run_authentication_phase_with_envelope(
+        if let Some((status_code, body, headers)) = boxed_run_authentication_phase_with_envelope(
             proxy.auth_mode.clone(),
             auth_plugins,
             &mut ctx,
@@ -42826,6 +43271,50 @@ async fn handle_proxy_request_inner(
     let mut backend_admission_permits: Option<BackendAdmissionPermitSet> = None;
     let mut preacquired_backend_admission = PreacquiredBackendAdmission::default();
 
+    // A proxy bound to an upstream dials only that upstream's targets; its own
+    // `backend_host`/`backend_port` are ignored (`openapi.yaml`). When the
+    // upstream has nothing to select (an empty or withdrawn service-discovery
+    // set, or a discovery that never succeeded), refuse here, before the
+    // breaker, admission and any dial, exactly as the stream proxies do with
+    // `NoHealthyTargets` (#7778). Nothing reached a backend, so passive health
+    // and the breaker are not charged.
+    if proxy.upstream_id.is_some() && upstream_target.is_none() {
+        let reject = finalize_reject_response_with_after_proxy_hooks_and_commit_policy(
+            &plugins,
+            &mut ctx,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Bytes::from_static(NO_UPSTREAM_TARGET_REJECT_BODY),
+            HashMap::new(),
+            is_grpc_request,
+            grpc_web_response_content_type.is_none(),
+        )
+        .await;
+        apply_grpc_reject_metadata(&mut ctx, &reject);
+        let grpc_web_response = boxed_build_grpc_web_reject_response(
+            &plugins,
+            &mut ctx,
+            grpc_web_response_content_type,
+            &reject,
+        )
+        .await;
+        boxed_log_rejected_request_with_path(
+            &plugins,
+            &ctx,
+            reject.http_status.as_u16(),
+            start_time,
+            NO_UPSTREAM_TARGET_PHASE,
+            plugin_execution_ns,
+            Some(&original_request_path),
+        )
+        .await;
+        ctx.terminal_record.mark_counted();
+        record_request(&state, reject.http_status.as_u16());
+        if let Some(response) = grpc_web_response {
+            return Ok(response);
+        }
+        return Ok(build_response_from_normalized_reject(reject));
+    }
+
     // Circuit breaker check — per-target when upstream is configured, per-proxy otherwise
     // `cb_admission_open_epoch` is re-captured on retry-target rotation (the gRPC
     // and direct-H2 retry loops below) so a deferred streaming outcome is
@@ -43407,27 +43896,69 @@ async fn handle_proxy_request_inner(
     //     `MeshMtls` still falls through for native gRPC and translated
     //     gRPC-Web, including request-body representations finalized by policy.
     if grpc_uses_native_dispatch {
-        let sealed_grpc_forwarding = {
-            let configured_real_ip = ctx.configured_real_ip_header().map(str::to_owned);
-            let rejected_real_ip = ctx.rejected_real_ip_header().map(str::to_owned);
-            let peer_trusted = ctx.forwarding_peer_trusted;
-            let grpc_proxy_headers = owned_proxy_headers.as_mut().unwrap_or(&mut ctx.headers);
-            apply_effective_backend_scheme_headers(
-                grpc_proxy_headers,
-                &ctx.client_ip,
-                &socket_ip,
-                &state.trusted_proxies,
-                ctx.request_is_secure,
-                state.add_forwarded_header,
-            );
-            SealedBackendForwardingHeaders::capture(
-                grpc_proxy_headers,
-                peer_trusted,
-                state.add_forwarded_header,
-                configured_real_ip.as_deref(),
-                rejected_real_ip.as_deref(),
-            )
-        };
+        let grpc_has_retry = crate::retry::can_retry_connection_failures(proxy.retry.as_ref());
+        let grpc_needs_request_body_hooks =
+            requires_request_body_buffering && !request_body_prepared;
+        // Direct streaming native gRPC requests with an active passthrough view
+        // build their outbound `HeaderMap` directly from the wire view instead
+        // of materializing and mutating `ctx.headers`. Gate strictly on static
+        // capabilities here so per-request `should_stream_response_body` hooks
+        // on the materialized path still observe normalized forwarding headers
+        // (after `apply_effective_backend_scheme_headers`, below). Every other
+        // native gRPC arm (buffered/retry, body hooks, mesh HBONE, tracing, or
+        // configured real-IP policy) ends passthrough here so the materialized
+        // path stays unchanged.
+        let grpc_uses_header_passthrough = ctx.request_header_passthrough_active()
+            && owned_proxy_headers.is_none()
+            && !grpc_needs_request_body_hooks
+            && !grpc_has_retry
+            && matches!(proxy.response_body_mode, ResponseBodyMode::Stream)
+            && !plugin_cache_view.requires_response_body_buffering()
+            && !grpc_request_is_web_translated
+            && matches!(client_request_body, ClientRequestBody::Streaming(_))
+            && !capabilities.has(PluginCapabilities::DISPATCHES_FINALIZED_REQUEST_EGRESS)
+            && ctx.configured_real_ip_header().is_none()
+            && ctx.rejected_real_ip_header().is_none()
+            && !ctx.records_backend_attempts()
+            && upstream_target.as_deref().is_none_or(|target| {
+                matches!(
+                    grpc_proxy::classify_grpc_mesh_dispatch(target),
+                    grpc_proxy::GrpcMeshDispatch::Direct
+                )
+            });
+        let sealed_grpc_forwarding: Option<Box<SealedBackendForwardingHeaders>> =
+            if grpc_uses_header_passthrough {
+                None
+            } else {
+                ctx.end_request_header_passthrough();
+                let need_sealed_forwarding = grpc_needs_request_body_hooks
+                    && capabilities.has(PluginCapabilities::DISPATCHES_FINALIZED_REQUEST_EGRESS);
+                let configured_real_ip = need_sealed_forwarding
+                    .then(|| ctx.configured_real_ip_header().map(str::to_owned))
+                    .flatten();
+                let rejected_real_ip = need_sealed_forwarding
+                    .then(|| ctx.rejected_real_ip_header().map(str::to_owned))
+                    .flatten();
+                let peer_trusted = ctx.forwarding_peer_trusted;
+                let grpc_proxy_headers = owned_proxy_headers.as_mut().unwrap_or(&mut ctx.headers);
+                apply_effective_backend_scheme_headers(
+                    grpc_proxy_headers,
+                    &ctx.client_ip,
+                    &socket_ip,
+                    &state.trusted_proxies,
+                    ctx.request_is_secure,
+                    state.add_forwarded_header,
+                );
+                need_sealed_forwarding.then(|| {
+                    Box::new(SealedBackendForwardingHeaders::capture(
+                        grpc_proxy_headers,
+                        peer_trusted,
+                        state.add_forwarded_header,
+                        configured_real_ip.as_deref(),
+                        rejected_real_ip.as_deref(),
+                    ))
+                })
+            };
         // `owned_proxy_headers` is read back through `as_ref()` at each use rather
         // than held in a long-lived borrow: the finalized-request-egress phase below
         // needs `&mut ctx` and may publish backend header overlay entries.
@@ -43706,7 +44237,8 @@ async fn handle_proxy_request_inner(
         let mut grpc_final_upstream_target = upstream_target.clone();
         let mut grpc_lb_connection_guard: Option<LoadBalancerConnectionGuard> = None;
 
-        // Streaming-response safety:
+        // Streaming-response safety (evaluated AFTER `apply_effective_backend_scheme_headers`
+        // so materialized response-buffering hooks see authoritative forwarding headers):
         //   * Retries are triggered by CONNECTION errors (BackendUnavailable,
         //     BackendTimeout::Connect) that fire BEFORE response headers
         //     arrive. Once headers arrive we have already committed to a
@@ -43719,36 +44251,14 @@ async fn handle_proxy_request_inner(
         //   * Streaming IS unsafe when a plugin (or explicit
         //     `response_body_mode = Buffer`) requires the full response
         //     body in memory to make an admission decision.
-        //
-        // Fixing the old `!grpc_has_retry &&` gate eliminates the
-        // trailer-stall on server-streaming RPCs where retry was
-        // configured: previously the gateway collected every data frame
-        // into a Vec before surfacing `grpc-status`, which turned a
-        // stream-of-small-frames RPC into a "wait for the whole body"
-        // pattern (500 KB p99 = 732 ms under 100 concurrency).
-        let grpc_has_retry = crate::retry::can_retry_connection_failures(proxy.retry.as_ref());
         let grpc_should_stream = should_stream_response_body(
             &proxy,
             &plugins,
             &ctx,
             plugin_cache_view.requires_response_body_buffering(),
         );
-
-        // When plugins need request body access (e.g., protobuf validation),
-        // collect the body first, run hooks, then dispatch to backend.
-        // Otherwise, use the fast combined collect+dispatch path.
-        // An earlier terminal preparation already ran transforms and final
-        // hooks. Reusing that buffer must not invoke either phase a second
-        // time merely because the selected transport is native gRPC.
-        let grpc_needs_request_body_hooks =
-            requires_request_body_buffering && !request_body_prepared;
-        // `proxy_grpc_request_streaming` streams BOTH the request AND the
-        // response, which means the request body is consumed on the wire
-        // and cannot be replayed — incompatible with retry. Gate it on
-        // `!grpc_has_retry` so retry-enabled streaming proxies still use the
-        // buffered-request path (collects request body up-front, streams
-        // response frame-by-frame).
         let grpc_can_use_streaming_fast_path = grpc_should_stream && !grpc_has_retry;
+
         // Deferred circuit-breaker probe recorder for the fully-streaming fast
         // path. Set only when that path is taken AND the request was admitted as
         // a HALF_OPEN probe; it defers classification + probe-slot release to
@@ -44071,8 +44581,10 @@ async fn handle_proxy_request_inner(
                 // header) after a late egress overlay without re-running
                 // `build_xff_value` and appending the peer hop twice (issue
                 // #7547).
-                sealed_grpc_forwarding
-                    .reapply(owned_proxy_headers.as_mut().unwrap_or(&mut ctx.headers));
+                if let Some(sealed_grpc_forwarding) = sealed_grpc_forwarding.as_deref() {
+                    sealed_grpc_forwarding
+                        .reapply(owned_proxy_headers.as_mut().unwrap_or(&mut ctx.headers));
+                }
                 plugin_execution_ns += egress_start.elapsed().as_nanos() as u64;
                 rejected_by_egress = !matches!(egress.result, PluginResult::Continue);
                 final_body_result = egress.result;
@@ -44184,6 +44696,11 @@ async fn handle_proxy_request_inner(
                 grpc_replay_headers = grpc_headers.clone();
             }
             let headers_view = owned_proxy_headers.as_ref().unwrap_or(&ctx.headers);
+            #[cfg(debug_assertions)]
+            state
+                .grpc_pool
+                .materialized_dispatches
+                .fetch_add(1, Ordering::Relaxed);
             // The attempt's `otel_tracing` CLIENT span (issue #5864).
             let attempt_span = ctx.begin_backend_attempt_span(&grpc_backend_url, headers_view);
             let result = {
@@ -44280,6 +44797,18 @@ async fn handle_proxy_request_inner(
                 // handoff). A CLOSED-state (non-probe) request has no slot to
                 // settle.
                 let body_size_exceeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let prebuilt_grpc_headers = grpc_uses_header_passthrough.then(|| {
+                    grpc_proxy::DirectGrpcPrebuiltHeaders::new(
+                        build_direct_grpc_passthrough_headers(
+                            &ctx.request_headers_view(None),
+                            &ctx.client_ip,
+                            &socket_ip,
+                            &state.trusted_proxies,
+                            ctx.request_is_secure,
+                            state.add_forwarded_header,
+                        ),
+                    )
+                });
                 // Build the recorder whenever a breaker is configured (not just for
                 // HALF_OPEN probes): on the fully-streaming path it owns the gRPC
                 // circuit-breaker outcome, settling it at the join of request-upload
@@ -44303,12 +44832,20 @@ async fn handle_proxy_request_inner(
                             // Pass the guard window as a duration; the recorder
                             // anchors it to response-header arrival rather than
                             // dispatch start (see `start_post_header_upload_timeout`).
-                            let post_header_upload_timeout_ms =
-                                grpc_proxy::streaming_post_header_upload_timeout_ms_after_proxy_headers(
+                            let post_header_upload_timeout_ms = match prebuilt_grpc_headers.as_ref()
+                            {
+                                Some(prebuilt) => {
+                                    grpc_proxy::streaming_post_header_upload_timeout_ms(
+                                        prebuilt.as_header_map(),
+                                        proxy.as_ref(),
+                                    )
+                                }
+                                None => grpc_proxy::streaming_post_header_upload_timeout_ms_after_proxy_headers(
                                     request.headers(),
                                     owned_proxy_headers.as_ref().unwrap_or(&ctx.headers),
                                     proxy.as_ref(),
-                                );
+                                ),
+                            };
                             let recorder = Arc::new(GrpcStreamingProbeRecorder::new(
                                 cb,
                                 cb_probe.held_ticket(),
@@ -44371,10 +44908,39 @@ async fn handle_proxy_request_inner(
                     Arc::clone(&ctx.bytes_sent_observed),
                     request_bytes_latch,
                 );
-                let headers_view = owned_proxy_headers.as_ref().unwrap_or(&ctx.headers);
-                // The attempt's `otel_tracing` CLIENT span (issue #5864).
-                let attempt_span = ctx.begin_backend_attempt_span(&grpc_backend_url, headers_view);
+                let attempt_span = if grpc_uses_header_passthrough {
+                    ctx.begin_backend_attempt_span_for_view(
+                        &grpc_backend_url,
+                        ctx.request_headers_view(None),
+                    )
+                } else {
+                    ctx.begin_backend_attempt_span(
+                        &grpc_backend_url,
+                        owned_proxy_headers.as_ref().unwrap_or(&ctx.headers),
+                    )
+                };
                 let result = {
+                    let streaming_headers = match prebuilt_grpc_headers {
+                        Some(prebuilt) => {
+                            #[cfg(debug_assertions)]
+                            state
+                                .grpc_pool
+                                .streaming_prebuilt_dispatches
+                                .fetch_add(1, Ordering::Relaxed);
+                            grpc_proxy::GrpcStreamingRequestHeaders::Prebuilt(prebuilt)
+                        }
+                        None => {
+                            #[cfg(debug_assertions)]
+                            state
+                                .grpc_pool
+                                .materialized_dispatches
+                                .fetch_add(1, Ordering::Relaxed);
+                            grpc_proxy::GrpcStreamingRequestHeaders::Materialized(
+                                attempt_span
+                                    .headers(owned_proxy_headers.as_ref().unwrap_or(&ctx.headers)),
+                            )
+                        }
+                    };
                     let attempt = boxed_proxy_future(|| {
                         grpc_proxy::proxy_grpc_request_streaming(
                             request,
@@ -44385,22 +44951,27 @@ async fn handle_proxy_request_inner(
                             // the Ambient HBONE tunnel's nested HTTP/2 connection with
                             // frames committed incrementally and no retry (issue #3728).
                             &grpc_transport,
-                            attempt_span.headers(headers_view),
+                            streaming_headers,
                             effective_max_grpc_recv_size_bytes,
                             body_size_exceeded,
                             upload_observer,
                             ctx.grpc_deadline_at(),
                             &mut held_frontend_grpc_upload,
-                            // Scans the upload's own framing: a pass-through
-                            // gRPC-Web upload counts decoded message frames only.
-                            Some(
-                                crate::plugins::mesh::prometheus_helpers::GrpcMessageTap::new(
-                                    Arc::clone(&ctx.grpc_request_messages_observed),
-                                    crate::plugins::grpc_web::request_upload_grpc_message_framing(
-                                        &ctx,
-                                    ),
-                                ),
-                            ),
+                            // Scans the upload's own framing only when a plugin observes
+                            // gRPC message counts (prometheus_metrics or a terminal-summary /
+                            // logging consumer), avoiding per-DATA-frame scanning on
+                            // uninstrumented hot paths while keeping TransactionSummary
+                            // `grpc_request_messages` intact for logging plugins.
+                            (capabilities.has(PluginCapabilities::HAS_TERMINAL_SUMMARY_CONSUMER)
+                                || crate::plugins::mesh::prometheus_helpers::request_observes_grpc_messages(&ctx))
+                                .then(|| {
+                                    crate::plugins::mesh::prometheus_helpers::GrpcMessageTap::new(
+                                        Arc::clone(&ctx.grpc_request_messages_observed),
+                                        crate::plugins::grpc_web::request_upload_grpc_message_framing(
+                                            &ctx,
+                                        ),
+                                    )
+                                }),
                             // The buffered arms `fetch_max` the collected length into
                             // this counter; the streamed arm has no collected length,
                             // so the body publishes its forwarded DATA tally at upload
@@ -44529,6 +45100,11 @@ async fn handle_proxy_request_inner(
                             grpc_replay_headers = grpc_headers.clone();
                         }
                         let headers_view = owned_proxy_headers.as_ref().unwrap_or(&ctx.headers);
+                        #[cfg(debug_assertions)]
+                        state
+                            .grpc_pool
+                            .materialized_dispatches
+                            .fetch_add(1, Ordering::Relaxed);
                         // The attempt's `otel_tracing` CLIENT span (issue #5864).
                         let attempt_span =
                             ctx.begin_backend_attempt_span(&grpc_backend_url, headers_view);
@@ -46785,6 +47361,9 @@ async fn handle_proxy_request_inner(
                 // step below can distinguish a hook-contributed value from the
                 // backend's untouched trailer.
                 let original_trailer_set_cookie = response_trailers.get("set-cookie").cloned();
+                // Status of the reframed translated gRPC-Web trailer frame,
+                // recorded over the map-based refresh below (#7811).
+                let mut translated_frame_grpc_status: Option<u32> = None;
                 if !after_proxy_rejected {
                     // Reconcile hook mutations from the merged view back into
                     // the wire trailers: a trailer-originated key now absent
@@ -46845,6 +47424,16 @@ async fn handle_proxy_request_inner(
                             initial_response_header_policy_plugins,
                         );
                         if let Some((synced_len, true)) = stored {
+                            // The body's trailer frame now is exactly the one
+                            // built from these trailers: record its status, not
+                            // the looser map parse, so the log matches the
+                            // client (#7811).
+                            translated_frame_grpc_status = Some(
+                                crate::plugins::grpc_web::translated_trailer_frame_grpc_status(
+                                    &response_trailers,
+                                    http_status,
+                                ),
+                            );
                             plugin_response_headers
                                 .insert("content-length".to_string(), synced_len.to_string());
                         } else if stored.is_none() {
@@ -46902,6 +47491,10 @@ async fn handle_proxy_request_inner(
                     &response_headers,
                     terminal_metadata_is_body_framed,
                 );
+                if let Some(status) = translated_frame_grpc_status {
+                    ctx.metadata
+                        .insert("grpc_status".to_string(), status.to_string());
+                }
                 if response_body.is_empty() {
                     // True Trailers-Only encoding: no DATA frame, grpc-status
                     // and friends ride in the initial HEADERS with END_STREAM.
@@ -48158,6 +48751,26 @@ async fn handle_proxy_request_inner(
                     );
                 }
             }
+            // Report the failed attempt to passive health and least-latency
+            // for the target that produced it, as the gRPC loop does (#7742).
+            // Without this a target whose failures a retry absorbs elsewhere
+            // is never ejected. The breaker was settled just above, so it is
+            // skipped here; the post-loop record skips health for an attempt
+            // reported here (`last_attempt_recorded`).
+            backend_dispatch::record_backend_outcome_no_conn_end(
+                &state,
+                &proxy,
+                &epoch.load_balancer,
+                upstream_balancer.as_ref(),
+                current_target.as_deref(),
+                current_cb_target_key.as_deref(),
+                result.status_code,
+                result.connection_error,
+                result.error_class,
+                BreakerSettlement::none(),
+                true,
+                backend_admission_started_at.elapsed(),
+            );
 
             // Diagnostic reference detail (issue #5846): this attempt is settled
             // and a retry replaces it.
@@ -49101,7 +49714,11 @@ async fn handle_proxy_request_inner(
                 .cloned()
                 .collect::<HashSet<String>>()
         });
+    // `last_attempt_recorded`: the response is an attempt the retry loop
+    // already reported to passive health and least-latency (#7742), so its
+    // body completion must not report it again.
     let defer_streaming_h2_dispatch = matches!(&response_body, ResponseBody::StreamingH2(_))
+        && !last_attempt_recorded
         && streaming_dispatch_should_defer(
             &proxy,
             response_status,
@@ -49117,6 +49734,7 @@ async fn handle_proxy_request_inner(
             ),
         );
     let defer_streaming_h3_dispatch = matches!(&response_body, ResponseBody::StreamingH3(_))
+        && !last_attempt_recorded
         && streaming_dispatch_should_defer(
             &proxy,
             response_status,
@@ -49408,12 +50026,22 @@ async fn handle_proxy_request_inner(
         } else {
             cb_probe.settle()
         };
+        // A loop that ended without dispatching again serves either the
+        // attempt the retry loop already reported to passive health and
+        // least-latency (#7742) or a gateway-synthesized terminal that reached
+        // no backend. Neither is reported again: no target, so only the
+        // breaker settles here.
+        let final_health_target = if last_attempt_recorded {
+            None
+        } else {
+            final_upstream_target.as_deref()
+        };
         backend_dispatch::record_backend_outcome_no_conn_end(
             &state,
             &proxy,
             &epoch.load_balancer,
             upstream_balancer.as_ref(),
-            final_upstream_target.as_deref(),
+            final_health_target,
             final_cb_target_key.as_deref(),
             recorded_backend_status,
             backend_resp.connection_error,
@@ -52596,14 +53224,14 @@ pub(crate) async fn proxy_to_backend_retry(
     }
 
     // Add proxy-managed forwarding metadata.
-    let xff_val = build_xff_value(
+    let xff_val = build_xff_value_cow(
         headers.get("x-forwarded-for"),
         client_ip,
         xff_append_ip,
         &state.trusted_proxies,
     );
     let proto_str = if request_is_secure { "https" } else { "http" };
-    req_builder = req_builder.header("X-Forwarded-For", xff_val);
+    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_ref());
     req_builder = req_builder.header("X-Forwarded-Proto", proto_str);
     if let Some(host) = headers.get("host") {
         req_builder = req_builder.header("X-Forwarded-Host", host);
@@ -54228,8 +54856,9 @@ fn buffered_backend_response_from_eager_collect(
 /// * Genuine connect-refused / DNS / TLS / pool / protocol failures stay 502
 ///   with the generic unavailable body.
 ///
-/// Path-specific overlays (DNS wording, H3 "request failed") may replace the
-/// 502 body; they must not override the 503/504 pairs.
+/// Path-specific overlays (H3 "request failed") may replace the 502 body;
+/// they must not override the 503/504 pairs. The backend DNS preflight uses
+/// the generic body (issue #7691).
 ///
 /// gRPC keeps its protocol-appropriate Trailers-Only / `DEADLINE_EXCEEDED`
 /// shape and does not use this mapper.
@@ -54547,7 +55176,10 @@ fn backend_dns_resolution_failed_response(
     );
     retry::BackendResponse {
         status_code: 502,
-        body: ResponseBody::buffered(br#"{"error":"Backend DNS resolution failed"}"#.to_vec()),
+        // The documented generic body for the refused/DNS/TLS/pool/protocol
+        // classes (docs/error_classification.md, issue #7691). The DNS class
+        // stays visible in logs, metrics and diagnostic references.
+        body: ResponseBody::buffered(br#"{"error":"Backend unavailable"}"#.to_vec()),
         headers: HashMap::new(),
         connection_error: !policy_rejected,
         backend_resolved_ip: None,
@@ -55962,10 +56594,11 @@ async fn proxy_to_backend(
             // after its own request-body collection / final-body hooks.
         }
         if requires_direct_h2_for_sni && sni_dial.is_none() {
-            // Retry body replay, a request-body-buffering plugin, or
-            // `pool_enable_http2: false` makes this request incompatible with the
-            // direct-H2 sender. The reqwest/H1 path supports all three, so honor
-            // the overridden TLS server name there rather than failing closed.
+            // Retry body replay, a request-body-buffering plugin,
+            // `pool_enable_http2: false`, or a DestinationRule `DO_NOT_UPGRADE`
+            // (issue #7762) keeps this request off the direct-H2 sender. The
+            // reqwest/H1 path supports all of them, so honor the overridden TLS
+            // server name there rather than failing closed.
             let sni_ip_fallback;
             let sni_resolved_ip = match resolved_ip.as_deref() {
                 Some(ip) => Some(ip),
@@ -56298,14 +56931,14 @@ async fn proxy_to_backend(
     }
 
     // Add proxy-managed forwarding metadata.
-    let xff_val = build_xff_value(
+    let xff_val = build_xff_value_cow(
         headers.get("x-forwarded-for"),
         client_ip,
         xff_append_ip,
         &state.trusted_proxies,
     );
     let proto_str = if request_is_secure { "https" } else { "http" };
-    req_builder = req_builder.header("X-Forwarded-For", xff_val);
+    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_ref());
     req_builder = req_builder.header("X-Forwarded-Proto", proto_str);
     if let Some(host) = headers.get("host") {
         req_builder = req_builder.header("X-Forwarded-Host", host);
@@ -56338,6 +56971,9 @@ async fn proxy_to_backend(
     // streams, and the transport body owns the upload from that point — so
     // `cancel_on_drop` stays disarmed.
     let mut upload_pump: Option<upload_pump::UploadPumpJoin> = None;
+    // A streaming upload with NO pump records its client-upload stall
+    // evidence here instead; see `attach_unpumped_upload_wait`.
+    let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
     // Replay source for a PUMPED buffered upload (issue #4074). Pumping makes
     // reqwest's carrier streaming, which disables its own HTTP/2 protocol-NACK
     // replay; this is what lets Ferrum reproduce it. Streaming uploads leave it
@@ -56553,12 +57189,13 @@ async fn proxy_to_backend(
                     // response still streams, so the upload's lifetime stays
                     // the transport body's and `UploadPumpSource`'s abort guard
                     // ends the task when reqwest drops that body.
-                    let (limited, pump) = install_streaming_upload_authorization(
+                    let (limited, pump, wait) = install_streaming_upload_authorization(
                         limited,
                         upload_auth_deadline.as_ref(),
                         proxy.backend_write_timeout_ms,
                     );
                     upload_pump = pump;
+                    unpumped_upload_wait = wait;
                     let grpc_tap =
                         crate::plugins::grpc_web::request_stream_grpc_message_tap(request_ctx);
                     let limited = match grpc_tap {
@@ -56580,12 +57217,13 @@ async fn proxy_to_backend(
                     // Same pairing as the size-limited arm above; see there for
                     // why the join point is observed rather than awaited to
                     // completion.
-                    let (counting, pump) = install_counting_upload_authorization(
+                    let (counting, pump, wait) = install_counting_upload_authorization(
                         counting,
                         upload_auth_deadline.as_ref(),
                         proxy.backend_write_timeout_ms,
                     );
                     upload_pump = pump;
+                    unpumped_upload_wait = wait;
                     let grpc_tap =
                         crate::plugins::grpc_web::request_stream_grpc_message_tap(request_ctx);
                     let counting = match grpc_tap {
@@ -57039,10 +57677,25 @@ async fn proxy_to_backend(
         }
     };
     let Some(header_wait) = header_wait else {
+        // Judged before the cancel below: a response-header bound that fired
+        // while the transport was waiting on the client's own unfinished
+        // upload (pumped or not) is the client's timeout, not the backend's.
+        let client_upload_stalled = !write_watermark_expired
+            && crate::proxy::upload_pump::client_upload_stalled_at_header_bound(
+                upload_pump.as_ref(),
+                unpumped_upload_wait.as_deref(),
+            );
         if let Some(pump) = upload_pump.as_mut() {
             // Stop reading the client body now rather than leaving the task to
             // notice when the transport eventually drops its source.
             pump.cancel();
+        }
+        if client_upload_stalled {
+            return backend_dispatch_response(
+                client_upload_stall_backend_response(&proxy.id, "reqwest", resolved_ip),
+                retained_body,
+                backend_admission_permits,
+            );
         }
         // One macro, two attributions: `proxy_to_backend` is one of the two
         // deepest coroutines on the request path and every `warn!` site it
@@ -58275,6 +58928,9 @@ async fn proxy_to_backend_direct_h1(
     let body_size_exceeded = (effective_max_request_body_size_bytes > 0)
         .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let mut upload_pump: Option<upload_pump::UploadPumpJoin> = None;
+    // A streaming upload with NO pump records its client-upload stall
+    // evidence here instead; see `attach_unpumped_upload_wait`.
+    let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
     let mut retained_body: Option<Bytes> = None;
     let request_body = if !has_body {
         body::DirectH1RequestBody::Empty
@@ -58353,13 +59009,14 @@ async fn proxy_to_backend_direct_h1(
                     .with_trailer_credential_header_names(
                         request_ctx.request_trailer_credential_header_names(),
                     );
-                    let (limited, pump) =
+                    let (limited, pump, wait) =
                         install_streaming_upload_authorization_inline_for_direct_h1(
                             limited,
                             upload_auth_deadline.as_ref(),
                             proxy.backend_write_timeout_ms,
                         );
                     upload_pump = pump;
+                    unpumped_upload_wait = wait;
                     body::DirectH1RequestBody::Limited(match grpc_tap {
                         Some(tap) => limited.with_grpc_message_tap(tap),
                         None => limited,
@@ -58373,13 +59030,14 @@ async fn proxy_to_backend_direct_h1(
                     .with_trailer_credential_header_names(
                         request_ctx.request_trailer_credential_header_names(),
                     );
-                    let (counting, pump) =
+                    let (counting, pump, wait) =
                         install_counting_upload_authorization_inline_for_direct_h1(
                             counting,
                             upload_auth_deadline.as_ref(),
                             proxy.backend_write_timeout_ms,
                         );
                     upload_pump = pump;
+                    unpumped_upload_wait = wait;
                     body::DirectH1RequestBody::Counting(match grpc_tap {
                         Some(tap) => counting.with_grpc_message_tap(tap),
                         None => counting,
@@ -58631,6 +59289,14 @@ async fn proxy_to_backend_direct_h1(
             }
             // The response-header read bound, or the backend write watermark.
             Ok(Err(())) | Err(()) => {
+                // Judged before the cancel: the header bound fired while the
+                // transport was waiting on the client's own unfinished upload
+                // (pumped or not), so the client stalled, not the backend.
+                let client_upload_stalled = !write_watermark_expired
+                    && crate::proxy::upload_pump::client_upload_stalled_at_header_bound(
+                        upload_pump.as_ref(),
+                        unpumped_upload_wait.as_deref(),
+                    );
                 if let Some(pump) = upload_pump.as_mut() {
                     pump.cancel();
                 }
@@ -58640,6 +59306,13 @@ async fn proxy_to_backend_direct_h1(
                 {
                     return backend_dispatch_response(
                         direct_h1_request_body_too_large(resolved_ip),
+                        retained_body,
+                        backend_admission_permits,
+                    );
+                }
+                if client_upload_stalled {
+                    return backend_dispatch_response(
+                        client_upload_stall_backend_response(&proxy.id, "direct_h1", resolved_ip),
                         retained_body,
                         backend_admission_permits,
                     );
@@ -58733,8 +59406,28 @@ async fn proxy_to_backend_direct_h1(
                     .at
                     .is_some_and(|at| tokio::time::Instant::now() >= at)
                 {
+                    // The response-header bound with the client's own upload
+                    // still unfinished is the client's timeout, as in the
+                    // timer arm above.
+                    let client_upload_stalled = handoff_bound.source
+                        == BackendHandoffBoundSource::ResponseHeader
+                        && crate::proxy::upload_pump::client_upload_stalled_at_header_bound(
+                            upload_pump.as_ref(),
+                            unpumped_upload_wait.as_deref(),
+                        );
                     if let Some(pump) = upload_pump.as_mut() {
                         pump.cancel();
+                    }
+                    if client_upload_stalled {
+                        return backend_dispatch_response(
+                            client_upload_stall_backend_response(
+                                &proxy.id,
+                                "direct_h1",
+                                resolved_ip,
+                            ),
+                            retained_body,
+                            backend_admission_permits,
+                        );
                     }
                     return direct_h1_handoff_bound_expired(
                         proxy,
@@ -60963,6 +61656,33 @@ pub(crate) fn request_buffer_capacity_backend_response(
     }
 }
 
+/// The response-header bound fired while the CLIENT had not finished its own
+/// streaming upload: the gateway-owned pump was parked on the client's next
+/// body frame with backend capacity in hand.
+///
+/// A backend that waits for the complete request before answering is healthy,
+/// so this is the client's timeout: `408` with the health-neutral
+/// `ClientDisconnect` class, exactly like the buffered-upload read timeout
+/// below. It must never reach the circuit breaker, passive health, or the
+/// adaptive-concurrency limiter as a backend `504` / `ReadWriteTimeout`:
+/// the time spent waiting on the client is the client's, not the backend's.
+pub(crate) fn client_upload_stall_backend_response(
+    proxy_id: &str,
+    transport: &'static str,
+    resolved_ip: Option<String>,
+) -> retry::BackendResponse {
+    debug!(
+        proxy_id = %proxy_id,
+        transport,
+        error_kind = retry::error_class_log_kind(retry::ErrorClass::ClientDisconnect),
+        "Client had not finished its request upload when the response-header bound expired"
+    );
+    let mut response = request_body_timeout_backend_response(resolved_ip);
+    // Part of the request head (and possibly body) reached the backend.
+    response.request_on_wire = true;
+    response
+}
+
 fn request_body_timeout_backend_response(resolved_ip: Option<String>) -> retry::BackendResponse {
     retry::BackendResponse {
         status_code: StatusCode::REQUEST_TIMEOUT.as_u16(),
@@ -62715,6 +63435,41 @@ where
     raced
 }
 
+/// A streaming upload adapter that can carry the unpumped client-upload stall
+/// evidence ([`upload_pump::UnpumpedUploadWait`]).
+trait UnpumpedUploadWaitAdapter: http_body::Body + Sized {
+    fn attach_upload_wait(self, wait: Arc<upload_pump::UnpumpedUploadWait>) -> Self;
+}
+
+impl UnpumpedUploadWaitAdapter for body::SizeLimitedIncoming {
+    fn attach_upload_wait(self, wait: Arc<upload_pump::UnpumpedUploadWait>) -> Self {
+        body::SizeLimitedIncoming::with_unpumped_upload_wait(self, wait)
+    }
+}
+
+impl UnpumpedUploadWaitAdapter for body::CountingIncoming {
+    fn attach_upload_wait(self, wait: Arc<upload_pump::UnpumpedUploadWait>) -> Self {
+        body::CountingIncoming::with_unpumped_upload_wait(self, wait)
+    }
+}
+
+/// The no-pump branch of the streaming upload installers: the backend
+/// transport polls the adapter (and the adapter the client body) directly, so
+/// the adapter records whether the transport's latest poll found a client
+/// frame. A dispatcher whose response-header bound fires reads that through
+/// [`upload_pump::client_upload_stalled_at_header_bound`], exactly as it reads
+/// a pump's evidence, so a client that stalls its own upload is never charged
+/// to the backend. `None`, at no cost, for a body that has already ended.
+fn attach_unpumped_upload_wait<B: UnpumpedUploadWaitAdapter>(
+    body: B,
+) -> (B, Option<Arc<upload_pump::UnpumpedUploadWait>>) {
+    if http_body::Body::is_end_stream(&body) {
+        return (body, None);
+    }
+    let wait = Arc::new(upload_pump::UnpumpedUploadWait::default());
+    (body.attach_upload_wait(Arc::clone(&wait)), Some(wait))
+}
+
 /// Install the FULL upload lifecycle on a size-limited streaming client body
 /// (issue #3815 / #3816).
 ///
@@ -62748,6 +63503,7 @@ pub(crate) fn install_streaming_upload_authorization(
 ) -> (
     body::SizeLimitedIncoming,
     Option<upload_pump::UploadPumpJoin>,
+    Option<Arc<upload_pump::UnpumpedUploadWait>>,
 ) {
     let body = if let Some(plan) = auth {
         let (deadline, family, latch) = plan;
@@ -62756,9 +63512,11 @@ pub(crate) fn install_streaming_upload_authorization(
         body
     };
     if auth.is_none() && write_timeout_ms == 0 {
-        return (body, None);
+        let (body, wait) = attach_unpumped_upload_wait(body);
+        return (body, None, wait);
     }
-    body.with_gateway_upload_pump(auth, write_timeout_ms)
+    let (body, pump) = body.with_gateway_upload_pump(auth, write_timeout_ms);
+    (body, pump, None)
 }
 
 /// [`install_streaming_upload_authorization`] for the unlimited-size streaming
@@ -62770,6 +63528,7 @@ pub(crate) fn install_streaming_upload_authorization_inline_for_direct_h1(
 ) -> (
     body::SizeLimitedIncoming,
     Option<upload_pump::UploadPumpJoin>,
+    Option<Arc<upload_pump::UnpumpedUploadWait>>,
 ) {
     let body = if let Some(plan) = auth {
         let (deadline, family, latch) = plan;
@@ -62778,16 +63537,22 @@ pub(crate) fn install_streaming_upload_authorization_inline_for_direct_h1(
         body
     };
     if auth.is_none() && write_timeout_ms == 0 {
-        return (body, None);
+        let (body, wait) = attach_unpumped_upload_wait(body);
+        return (body, None, wait);
     }
-    body.with_gateway_upload_pump_inline_for_direct_h1(auth, write_timeout_ms)
+    let (body, pump) = body.with_gateway_upload_pump_inline_for_direct_h1(auth, write_timeout_ms);
+    (body, pump, None)
 }
 
 pub(crate) fn install_counting_upload_authorization(
     body: body::CountingIncoming,
     auth: Option<&RequestAuthLifetimePlan>,
     write_timeout_ms: u64,
-) -> (body::CountingIncoming, Option<upload_pump::UploadPumpJoin>) {
+) -> (
+    body::CountingIncoming,
+    Option<upload_pump::UploadPumpJoin>,
+    Option<Arc<upload_pump::UnpumpedUploadWait>>,
+) {
     let body = if let Some(plan) = auth {
         let (deadline, family, latch) = plan;
         body.with_authorization_deadline(*deadline, *family, latch.clone())
@@ -62795,16 +63560,22 @@ pub(crate) fn install_counting_upload_authorization(
         body
     };
     if auth.is_none() && write_timeout_ms == 0 {
-        return (body, None);
+        let (body, wait) = attach_unpumped_upload_wait(body);
+        return (body, None, wait);
     }
-    body.with_gateway_upload_pump(auth, write_timeout_ms)
+    let (body, pump) = body.with_gateway_upload_pump(auth, write_timeout_ms);
+    (body, pump, None)
 }
 
 pub(crate) fn install_counting_upload_authorization_inline_for_direct_h1(
     body: body::CountingIncoming,
     auth: Option<&RequestAuthLifetimePlan>,
     write_timeout_ms: u64,
-) -> (body::CountingIncoming, Option<upload_pump::UploadPumpJoin>) {
+) -> (
+    body::CountingIncoming,
+    Option<upload_pump::UploadPumpJoin>,
+    Option<Arc<upload_pump::UnpumpedUploadWait>>,
+) {
     let body = if let Some(plan) = auth {
         let (deadline, family, latch) = plan;
         body.with_authorization_deadline(*deadline, *family, latch.clone())
@@ -62812,9 +63583,11 @@ pub(crate) fn install_counting_upload_authorization_inline_for_direct_h1(
         body
     };
     if auth.is_none() && write_timeout_ms == 0 {
-        return (body, None);
+        let (body, wait) = attach_unpumped_upload_wait(body);
+        return (body, None, wait);
     }
-    body.with_gateway_upload_pump_inline_for_direct_h1(auth, write_timeout_ms)
+    let (body, pump) = body.with_gateway_upload_pump_inline_for_direct_h1(auth, write_timeout_ms);
+    (body, pump, None)
 }
 
 /// Install the gateway-owned backend write watermark on a fully BUFFERED
@@ -63647,7 +64420,7 @@ pub(crate) fn settle_precommit_authorization_expiry(
 
 /// Whether this request is native gRPC (not gRPC-Web, which
 /// [`authorization_expired_pre_commitment_response`] frames for itself).
-fn is_native_grpc_request(ctx: &RequestContext) -> bool {
+pub(crate) fn is_native_grpc_request(ctx: &RequestContext) -> bool {
     matches!(
         request_upload_auth_family(ctx),
         crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Grpc
@@ -63663,6 +64436,12 @@ fn request_upload_auth_family(
     use crate::proxy::auth_lifetime::StreamAuthProtocolFamily;
     if crate::plugins::grpc_web::request_is_grpc_web_translated(ctx) {
         return StreamAuthProtocolFamily::GrpcWeb;
+    }
+    // An admitted native gRPC request keeps its immutable flavor even if a
+    // passthrough credential strip (`key_auth` `hide_credentials` on
+    // `content-type`) hid the outbound `content-type` header.
+    if ctx.is_native_grpc_request() {
+        return StreamAuthProtocolFamily::Grpc;
     }
     match ctx.effective_request_header("content-type") {
         Some(content_type) if crate::plugins::grpc_web::is_grpc_web_content_type(content_type) => {
@@ -65026,6 +65805,9 @@ async fn proxy_to_backend_hbone_after_ready(
         &client_request_body,
         MeshClientRequestBody::Replayable { .. }
     );
+    // A streaming upload with NO pump records its client-upload stall
+    // evidence here instead; see `attach_unpumped_upload_wait`.
+    let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
     let (mut parts, body, mut upload_pump, client_fault_latch) = match client_request_body {
         MeshClientRequestBody::Streaming(request) => {
             let (parts, body) = request.into_parts();
@@ -65058,11 +65840,12 @@ async fn proxy_to_backend_hbone_after_ready(
                 Some(latch) => body.with_client_fault_latch(Arc::clone(latch)),
                 None => body,
             };
-            let (body, upload_pump) = install_streaming_upload_authorization(
+            let (body, upload_pump, wait) = install_streaming_upload_authorization(
                 body,
                 upload_auth.as_ref(),
                 proxy.backend_write_timeout_ms,
             );
+            unpumped_upload_wait = wait;
             let grpc_tap = ctx.and_then(crate::plugins::grpc_web::request_stream_grpc_message_tap);
             let body = match grpc_tap {
                 Some(tap) => body.with_grpc_message_tap(tap),
@@ -65153,7 +65936,7 @@ async fn proxy_to_backend_hbone_after_ready(
         );
     }
 
-    let xff_val = build_xff_value(
+    let xff_val = build_xff_value_cow(
         headers.get("x-forwarded-for").map(|s| s.as_str()),
         client_ip,
         xff_append_ip,
@@ -65341,6 +66124,22 @@ async fn proxy_to_backend_hbone_after_ready(
                         {
                             return (
                                 authorization_expired_dispatch_placeholder(resolved_ip, true),
+                                None,
+                                None,
+                            );
+                        }
+                        // The client had not finished its own upload: its
+                        // timeout, not the backend's.
+                        if crate::proxy::upload_pump::client_upload_stalled_at_header_bound(
+                            upload_pump.as_ref(),
+                            unpumped_upload_wait.as_deref(),
+                        ) {
+                            return (
+                                client_upload_stall_backend_response(
+                                    &proxy.id,
+                                    "hbone",
+                                    resolved_ip,
+                                ),
                                 None,
                                 None,
                             );
@@ -66176,6 +66975,9 @@ async fn proxy_to_backend_unix(
         &client_request_body,
         MeshClientRequestBody::Replayable { .. }
     );
+    // A streaming upload with NO pump records its client-upload stall
+    // evidence here instead; see `attach_unpumped_upload_wait`.
+    let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
     let (mut parts, body, mut upload_pump, client_fault_latch) = match client_request_body {
         MeshClientRequestBody::Streaming(request) => {
             let (parts, body) = request.into_parts();
@@ -66210,11 +67012,12 @@ async fn proxy_to_backend_unix(
                 Some(latch) => body.with_client_fault_latch(Arc::clone(latch)),
                 None => body,
             };
-            let (body, upload_pump) = install_streaming_upload_authorization(
+            let (body, upload_pump, wait) = install_streaming_upload_authorization(
                 body,
                 upload_auth,
                 proxy.backend_write_timeout_ms,
             );
+            unpumped_upload_wait = wait;
             let grpc_tap = ctx.and_then(crate::plugins::grpc_web::request_stream_grpc_message_tap);
             let body = match grpc_tap {
                 Some(tap) => body.with_grpc_message_tap(tap),
@@ -66302,7 +67105,7 @@ async fn proxy_to_backend_unix(
         );
     }
 
-    let xff_val = build_xff_value(
+    let xff_val = build_xff_value_cow(
         headers.get("x-forwarded-for").map(|s| s.as_str()),
         client_ip,
         xff_append_ip,
@@ -66473,6 +67276,22 @@ async fn proxy_to_backend_unix(
                         {
                             return (
                                 authorization_expired_dispatch_placeholder(resolved_ip, true),
+                                None,
+                                None,
+                            );
+                        }
+                        // The client had not finished its own upload: its
+                        // timeout, not the backend's.
+                        if crate::proxy::upload_pump::client_upload_stalled_at_header_bound(
+                            upload_pump.as_ref(),
+                            unpumped_upload_wait.as_deref(),
+                        ) {
+                            return (
+                                client_upload_stall_backend_response(
+                                    &proxy.id,
+                                    "unix",
+                                    resolved_ip,
+                                ),
                                 None,
                                 None,
                             );
@@ -67878,6 +68697,9 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         &client_request_body,
         MeshClientRequestBody::Replayable { .. }
     );
+    // A streaming upload with NO pump records its client-upload stall
+    // evidence here instead; see `attach_unpumped_upload_wait`.
+    let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
     let (mut parts, body, mut upload_pump, client_fault_latch, pipe_write_timeout) =
         match client_request_body {
             MeshClientRequestBody::Streaming(request) => {
@@ -67933,11 +68755,12 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                     Some(latch) => body.with_client_fault_latch(Arc::clone(latch)),
                     None => body,
                 };
-                let (body, upload_pump) = install_streaming_upload_authorization(
+                let (body, upload_pump, wait) = install_streaming_upload_authorization(
                     body,
                     upload_auth.as_ref(),
                     pumped_write_timeout_ms,
                 );
+                unpumped_upload_wait = wait;
                 let grpc_tap =
                     crate::plugins::grpc_web::request_stream_grpc_message_tap(request_ctx);
                 let body = match grpc_tap {
@@ -68035,7 +68858,7 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
     // for the generated forwarding fields below.
     parts.headers.remove(hyper::header::HOST);
 
-    let xff_val = build_xff_value(
+    let xff_val = build_xff_value_cow(
         headers.get("x-forwarded-for").map(|s| s.as_str()),
         client_ip,
         xff_append_ip,
@@ -68214,6 +69037,31 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                 {
                     return (
                         authorization_expired_dispatch_placeholder(resolved_ip, true),
+                        None,
+                        None,
+                    );
+                }
+                // The client had not finished its own upload: its timeout, not
+                // the backend's. gRPC-flavored requests
+                // get the health-neutral client-deadline terminal.
+                if crate::proxy::upload_pump::client_upload_stalled_at_header_bound(
+                    upload_pump.as_ref(),
+                    unpumped_upload_wait.as_deref(),
+                ) {
+                    return (
+                        if is_grpc_flavored {
+                            client_grpc_deadline_exceeded_response_for_request(
+                                request_ctx,
+                                headers,
+                                resolved_ip,
+                            )
+                        } else {
+                            client_upload_stall_backend_response(
+                                &proxy.id,
+                                "sidecar_mtls",
+                                resolved_ip,
+                            )
+                        },
                         None,
                         None,
                     );
@@ -68894,7 +69742,6 @@ async fn proxy_to_backend_http2(
     // the backend as a reset, never as a complete request (issue #6022). Never
     // for HTTP/1.1, whose valid chunked EOF need not update `is_end_stream()`.
     let require_end_stream = parts.version == hyper::Version::HTTP_2;
-    let body_size_exceeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let effective_max_request_body_size_bytes =
         effective_request_body_limit(state.max_request_body_size_bytes, route_request_body_limit);
     let effective_max_response_body_size_bytes = effective_request_body_limit(
@@ -68954,14 +69801,22 @@ async fn proxy_to_backend_http2(
         needs_upload_completion_gate,
         observe_grpc.is_some(),
     );
+    let mut body_size_exceeded: Option<Arc<std::sync::atomic::AtomicBool>> = None;
     let mut passthrough_write_timeout: Option<hyper::ext::Http2BodyWriteTimeout> = None;
+    // Client-upload stall evidence when NO pump carries the upload: the
+    // limited arms' adapter flag (`attach_unpumped_upload_wait`), or the
+    // passthrough arm's, which rides its per-request bytes latch.
+    let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
+    let mut passthrough_upload_latch: Option<Arc<body::DirectH2BytesLatch>> = None;
     let (body, body_completion_rx, mut upload_pump) =
         if use_limit_adapter && needs_upload_completion_gate {
+            let exceeded =
+                body_size_exceeded.insert(Arc::new(std::sync::atomic::AtomicBool::new(false)));
             let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
             let mut body = body::SizeLimitedIncoming::new_with_counter_and_completion(
                 body,
                 max_request_body_size,
-                Arc::clone(&body_size_exceeded),
+                Arc::clone(exceeded),
                 Arc::clone(ctx_bytes_sent_observed),
                 completion_tx,
                 cancel_rx,
@@ -68981,11 +69836,12 @@ async fn proxy_to_backend_http2(
             // exit. Once that join returns, the pump task has published its
             // outcome, which it does after dropping the inbound client body: no
             // gateway-owned upload survives this function.
-            let (body, upload_pump) = install_streaming_upload_authorization(
+            let (body, upload_pump, wait) = install_streaming_upload_authorization(
                 body,
                 upload_auth_deadline.as_ref(),
                 proxy.backend_write_timeout_ms,
             );
+            unpumped_upload_wait = wait;
             (
                 body::DirectH2RequestBody::Limited(Box::new(body)),
                 Some(completion_rx),
@@ -68994,10 +69850,12 @@ async fn proxy_to_backend_http2(
         } else if let (true, Some(tap)) = (use_limit_adapter, observe_grpc) {
             // gRPC message observation with no size cap and no auth deadline
             // still needs the limiter's length-prefixed scanner.
+            let exceeded =
+                body_size_exceeded.insert(Arc::new(std::sync::atomic::AtomicBool::new(false)));
             let body = body::SizeLimitedIncoming::new_with_counter(
                 body,
                 max_request_body_size,
-                Arc::clone(&body_size_exceeded),
+                Arc::clone(exceeded),
                 Arc::clone(ctx_bytes_sent_observed),
             )
             .with_cancel(cancel_rx)
@@ -69013,8 +69871,9 @@ async fn proxy_to_backend_http2(
             // dispatcher returns at response headers with the upload still
             // in flight, and arming it would truncate a healthy full-duplex
             // response.
-            let (body, upload_pump) =
+            let (body, upload_pump, wait) =
                 install_streaming_upload_authorization(body, None, proxy.backend_write_timeout_ms);
+            unpumped_upload_wait = wait;
             (
                 body::DirectH2RequestBody::Limited(Box::new(body)),
                 None,
@@ -69037,6 +69896,7 @@ async fn proxy_to_backend_http2(
             // deliberately None here. Summaries wait on `latch` instead.
             let latch = Arc::new(body::DirectH2BytesLatch::new());
             *passthrough_request_bytes = Some(Arc::clone(&latch));
+            passthrough_upload_latch = Some(Arc::clone(&latch));
             // `backend_write_timeout_ms` with no pump: hyper's HTTP/2 pipe
             // bounds how long a ready chunk may wait to be written and resets
             // the stream when it fires (vendored hyper patch 004, #5588).
@@ -69143,7 +70003,7 @@ async fn proxy_to_backend_http2(
     }
 
     // Add proxy-managed forwarding metadata.
-    let xff_val = build_xff_value(
+    let xff_val = build_xff_value_cow(
         headers.get("x-forwarded-for"),
         client_ip,
         xff_append_ip,
@@ -69289,14 +70149,16 @@ async fn proxy_to_backend_http2(
         // which build an owned response, clone the resolved IP (issue #7166).
         let resolved_ip = &resolved_ip;
         let proxy_id = proxy.id.as_str();
-        let body_size_exceeded = &body_size_exceeded;
+        let body_size_exceeded = body_size_exceeded.as_deref();
         let passthrough_write_timeout = passthrough_write_timeout.as_ref();
         let write_timeout_ms = proxy.backend_write_timeout_ms;
         move |e: hyper::Error| {
             // A locally-generated 413 is not a wire failure: keep
             // connection_error=false so retry policy treats it as a terminal
             // client error rather than a replayable connect failure.
-            if body_size_exceeded.load(std::sync::atomic::Ordering::Acquire) {
+            if body_size_exceeded
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+            {
                 return (
                     retry::BackendResponse {
                         status_code: 413,
@@ -69375,7 +70237,9 @@ async fn proxy_to_backend_http2(
         // and write-watermark terminals keep precedence.
         let bounded = match bounded {
             Ok(Ok(Err(_)))
-                if !body_size_exceeded.load(std::sync::atomic::Ordering::Acquire)
+                if !body_size_exceeded
+                    .as_deref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
                     && !passthrough_write_timeout
                         .as_ref()
                         .is_some_and(hyper::ext::Http2BodyWriteTimeout::expired)
@@ -69408,13 +70272,27 @@ async fn proxy_to_backend_http2(
                 // client upload, whatever the backend's flow-control window is
                 // doing. Bytes already handed to hyper before this point may
                 // still be transport-buffered; those are not ours to recall.
+                // Judged before the pump is cancelled,
+                // from the pump's evidence or, with no pump, the adapter's.
+                let client_upload_stalled =
+                    crate::proxy::upload_pump::client_upload_stalled_at_header_bound(
+                        upload_pump.as_ref(),
+                        unpumped_upload_wait.as_deref().or_else(|| {
+                            passthrough_upload_latch
+                                .as_deref()
+                                .map(body::DirectH2BytesLatch::upload_wait)
+                        }),
+                    );
                 if let Some(cancel_tx) = body_cancel_tx.take() {
                     let _ = cancel_tx.send(());
                 }
                 if let Some(pump) = upload_pump.take() {
                     pump.cancel_and_join().await;
                 }
-                if body_size_exceeded.load(std::sync::atomic::Ordering::Acquire) {
+                if body_size_exceeded
+                    .as_deref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                {
                     return request_body_too_large();
                 }
                 match deadline_source {
@@ -69439,6 +70317,18 @@ async fn proxy_to_backend_http2(
                             client_grpc_deadline_exceeded_response_for_optional_request(
                                 ctx,
                                 &headers,
+                                resolved_ip,
+                            ),
+                            None,
+                        );
+                    }
+                    // The client had not finished its own upload: its timeout,
+                    // not the backend's.
+                    ResponseHeaderDeadlineSource::Operator if client_upload_stalled => {
+                        return (
+                            client_upload_stall_backend_response(
+                                &proxy.id,
+                                "direct_h2",
                                 resolved_ip,
                             ),
                             None,
@@ -69493,7 +70383,10 @@ async fn proxy_to_backend_http2(
             if let Some(pump) = upload_pump.take() {
                 pump.cancel_and_join().await;
             }
-            if body_size_exceeded.load(std::sync::atomic::Ordering::Acquire) {
+            if body_size_exceeded
+                .as_deref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+            {
                 return request_body_too_large();
             }
             warn!(
@@ -69593,7 +70486,10 @@ async fn proxy_to_backend_http2(
                         if let Some(pump) = upload_pump.take() {
                             pump.cancel_and_join().await;
                         }
-                        if body_size_exceeded.load(std::sync::atomic::Ordering::Acquire) {
+                        if body_size_exceeded
+                            .as_deref()
+                            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                        {
                             return request_body_too_large();
                         }
                         return match bound_kind {
@@ -69756,7 +70652,10 @@ async fn proxy_to_backend_http2(
             }
         }
     }
-    if body_size_exceeded.load(std::sync::atomic::Ordering::Acquire) {
+    if body_size_exceeded
+        .as_deref()
+        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    {
         return request_body_too_large();
     }
 
@@ -69818,7 +70717,7 @@ async fn proxy_to_backend_http2(
                 request_on_wire: true,
                 buffered_trailers: None,
             },
-            Some(body_size_exceeded),
+            body_size_exceeded,
         )
     } else {
         // Buffer the full response body, enforcing the operator size cap. The
@@ -70068,7 +70967,7 @@ fn build_http3_backend_headers(
         http3_headers.push((hyper::header::CONTENT_LENGTH, content_length));
     }
 
-    let xff = build_xff_value(
+    let xff = build_xff_value_cow(
         headers.get("x-forwarded-for").map(String::as_str),
         ctx.client_ip,
         ctx.xff_append_ip,
@@ -81426,6 +82325,8 @@ mod tests {
         let probe = BackendCapabilityProbeTarget::from_proxy(&proxy, Some(&target));
         let mut record = BackendCapabilityRecord::default();
         record.plain_http.h3 = ProtocolSupport::Supported;
+        // The downgrade needs a proven TCP fallback to land.
+        record.plain_http.h2_tls = ProtocolSupport::Supported;
         registry.upsert(probe.key.clone(), record);
 
         assert!(
@@ -84355,17 +85256,26 @@ mod tests {
             ),
             "DO_NOT_UPGRADE must force reqwest/H1 even when h2_tls is Supported"
         );
-        // ...unless a backend-TLS SNI override mandates direct-H2 (reqwest can't
-        // do per-request SNI). SNI wins; documented.
+        // A backend-TLS SNI override does not win over DO_NOT_UPGRADE (issue
+        // #7762): the reqwest/H1 SNI dial carries the override, so the request
+        // stays on HTTP/1.1, whether or not the target is H2-capable.
+        for supports in [false, true] {
+            assert!(
+                !should_dispatch_direct_h2(
+                    true,
+                    supports,
+                    false,
+                    true, // requires_sni
+                    Some(H2UpgradePolicy::DoNotUpgrade),
+                ),
+                "DO_NOT_UPGRADE must force reqwest/H1 even with a backend-TLS SNI override \
+                 (supports={supports})"
+            );
+        }
+        // Without DO_NOT_UPGRADE an SNI override still prefers direct-H2.
         assert!(
-            should_dispatch_direct_h2(
-                true,
-                false,
-                false,
-                true, // requires_sni
-                Some(H2UpgradePolicy::DoNotUpgrade),
-            ),
-            "a backend-TLS SNI override still requires direct-H2 under DO_NOT_UPGRADE"
+            should_dispatch_direct_h2(true, false, false, true, None),
+            "a backend-TLS SNI override keeps preferring direct-H2 under the default policy"
         );
     }
 

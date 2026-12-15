@@ -311,6 +311,265 @@ fn test_proxy_backend_host_contains_scheme() {
     assert!(errs.iter().any(|e| e.contains("scheme")));
 }
 
+/// Issue #7678: the proxy appends the forwarded path to `backend_path` as
+/// text, so `?`, `#` or whitespace would move the forwarded path into the
+/// backend query, drop it, or break the request line. Operator entry points
+/// refuse such a value; database/CP/DP loads keep loading a stored one.
+#[test]
+fn test_backend_path_must_be_a_path_prefix_on_operator_entry_points() {
+    for bad in [
+        "/base?k=v",
+        "/base#frag",
+        "/ba se",
+        "/base\u{a0}x",
+        "?",
+        "#",
+    ] {
+        let mut proxy = make_proxy("p", "/p");
+        proxy.backend_path = Some(bad.to_string());
+        let errs = proxy.validate_fields().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("backend_path must be a path prefix")),
+            "{bad:?}: {errs:?}"
+        );
+        // Stored-row loads are not refused.
+        let loaded = GatewayConfig {
+            proxies: vec![proxy.clone()],
+            ..Default::default()
+        };
+        assert!(loaded.validate_all_fields(30).is_ok(), "{bad:?}");
+        // File mode refuses it through the operator-provided pass.
+        let errs = loaded.validate_operator_provided_fields().unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.starts_with("Proxy \"p\":")
+                && e.contains("backend_path must be a path prefix")),
+            "{bad:?}: {errs:?}"
+        );
+
+        let mut upstream = make_upstream("u");
+        upstream.targets[0].path = Some(bad.to_string());
+        assert!(upstream.validate_fields().is_ok(), "{bad:?}");
+        let errs = upstream.validate_operator_provided_fields().unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("targets[0].path must be a path prefix")),
+            "{bad:?}: {errs:?}"
+        );
+    }
+
+    for good in ["/base", "/base/", "base", "/a/b%3Fc", "/"] {
+        let mut proxy = make_proxy("p", "/p");
+        proxy.backend_path = Some(good.to_string());
+        assert!(proxy.validate_fields().is_ok(), "{good:?}");
+        let mut upstream = make_upstream("u");
+        upstream.targets[0].path = Some(good.to_string());
+        assert!(
+            upstream.validate_operator_provided_fields().is_ok(),
+            "{good:?}"
+        );
+    }
+
+    // Restore and `validate --backup` re-admit each stored API spec document;
+    // its embedded proxy and upstream get the same checks as a submission.
+    let extractor = include_str!("../../../src/admin/api_specs/extractor.rs");
+    let stored = extractor
+        .split("pub(crate) fn admit_stored_spec_extensions(")
+        .nth(1)
+        .and_then(|tail| tail.split("\n}\n").next())
+        .expect("stored-spec admission");
+    assert!(stored.contains("proxy.backend_path_admission_error()"));
+    assert!(stored.contains("upstream.validate_operator_provided_fields()"));
+}
+
+/// Issue #7678: file mode refuses a backend path that is not a path prefix
+/// before the validation pipeline runs, so a refused document never logs the
+/// stored-row warning ("the stored value is still loaded"), on load or reload.
+#[test]
+fn test_file_mode_refusal_of_backend_path_does_not_log_stored_row_warning() {
+    use std::io::Write;
+
+    let document = serde_json::json!({
+        "version": "1",
+        "proxies": [{
+            "id": "path-proxy",
+            "listen_path": "/p",
+            "backend_scheme": "http",
+            "backend_host": "localhost",
+            "backend_port": 3000,
+            "backend_path": "/base?token=zz9"
+        }],
+        "upstreams": [{
+            "id": "path-upstream",
+            "targets": [{"host": "localhost", "port": 3001, "path": "/x#frg"}]
+        }],
+        "consumers": [],
+        "plugin_configs": []
+    });
+    let mut file = tempfile::NamedTempFile::with_suffix(".json").unwrap();
+    write!(file, "{}", serde_json::to_string(&document).unwrap()).unwrap();
+    let path = file.path().to_str().unwrap();
+    let policy = ferrum_edge::config::BackendEgressPolicy::unrestricted();
+
+    let (logs, guard) = capture_ws_origin_logs();
+    let load = ferrum_edge::config::file_loader::load_config_from_file(path, 30, &policy, "ferrum");
+    let reload =
+        ferrum_edge::config::file_loader::reload_config_from_file(path, 30, &policy, "ferrum");
+    drop(guard);
+    for (operation, result) in [("load", load), ("reload", reload)] {
+        let error = format!("{:#}", result.expect_err(operation));
+        assert!(
+            error.contains("2 backend path(s) are not a path prefix")
+                && error.contains("backend_path must be a path prefix")
+                && error.contains("targets[0].path must be a path prefix"),
+            "{operation}: {error}"
+        );
+    }
+    let output = logs.contents();
+    assert!(
+        !output.contains("stored proxy `backend_path`")
+            && !output.contains("stored upstream target `path`")
+            && !output.contains("still loaded"),
+        "a refused file-mode document must not log the stored-row warning: {output}"
+    );
+}
+
+/// Issue #7678: the refusal's rule text must survive the startup / `validate`
+/// diagnostic sanitizer, which withholds every quoted span (issue #7720).
+#[test]
+fn test_backend_path_prefix_rule_survives_the_startup_sanitizer() {
+    let mut proxy = make_proxy("p", "/p");
+    proxy.backend_path = Some("/base?k=v".to_string());
+    let config = GatewayConfig {
+        proxies: vec![proxy],
+        ..Default::default()
+    };
+    let errors = config.validate_operator_provided_fields().unwrap_err();
+    let rendered = ferrum_edge::util::deserialization::sanitize_custom_message(&errors.join("; "));
+    assert!(
+        rendered.contains(
+            "backend_path must be a path prefix: it must not contain `?`, `#` or whitespace"
+        ),
+        "{rendered}"
+    );
+}
+
+/// Issue #7678: database, CP and DP loads keep loading a stored row whose
+/// `backend_path` / target `path` admission now refuses, and warn once per
+/// resource per validation pass, naming the resource and field but never the path value
+/// (a query string can carry a token). Restore (the admission variant) and
+/// clean paths do not warn.
+#[test]
+fn test_stored_backend_path_not_a_prefix_warns_on_load() {
+    let secret_path = "/hook?token=s3cr3t-value";
+
+    let mut proxy = make_proxy("bad-path-proxy", "/p");
+    proxy.backend_path = Some(secret_path.to_string());
+    let mut upstream = make_upstream("bad-path-upstream");
+    upstream.targets[0].path = Some("/ok".to_string());
+    for port in [3001, 3002] {
+        let mut target = upstream.targets[0].clone();
+        target.port = port;
+        target.path = Some("/x#frg-zz9".to_string());
+        upstream.targets.push(target);
+    }
+    let mut clean_proxy = make_proxy("clean-proxy", "/c");
+    clean_proxy.backend_path = Some("/a/b%3Fc".to_string());
+    let config = GatewayConfig {
+        proxies: vec![proxy.clone(), clean_proxy.clone()],
+        upstreams: vec![upstream.clone()],
+        ..Default::default()
+    };
+
+    // The load path warns and still accepts the rows.
+    let (logs, guard) = capture_ws_origin_logs();
+    assert!(config.validate_all_fields(30).is_ok());
+    drop(guard);
+    let output = logs.contents();
+    let proxy_warnings = output
+        .lines()
+        .filter(|line| line.contains("stored proxy `backend_path`"))
+        .count();
+    let upstream_warnings = output
+        .lines()
+        .filter(|line| line.contains("stored upstream target `path`"))
+        .count();
+    assert_eq!(proxy_warnings, 1, "one warning per proxy: {output}");
+    assert_eq!(upstream_warnings, 1, "one warning per upstream: {output}");
+    assert!(
+        output.contains("bad-path-proxy"),
+        "names the proxy: {output}"
+    );
+    assert!(
+        output.contains("bad-path-upstream"),
+        "names the upstream: {output}"
+    );
+    assert!(
+        output.contains("field=\"backend_path\"") || output.contains("field=backend_path"),
+        "names the proxy field: {output}"
+    );
+    assert!(
+        output.contains("targets[1].path") && output.contains("affected_targets=2"),
+        "names the first affected target and the count: {output}"
+    );
+    assert!(
+        output.contains("next Admin API write"),
+        "says the next write is refused: {output}"
+    );
+    assert!(!output.contains("clean-proxy"), "clean path: {output}");
+    assert!(
+        !output.contains("s3cr3t") && !output.contains("frg-zz9"),
+        "the path value is never logged: {output}"
+    );
+
+    // Direct triggers: exactly the values admission refuses.
+    for (path, warns) in [
+        ("/base?k=v", true),
+        ("/base#frag", true),
+        ("/ba se", true),
+        ("/base", false),
+        ("/a/b%3Fc", false),
+    ] {
+        let mut proxy = make_proxy("p", "/p");
+        proxy.backend_path = Some(path.to_string());
+        assert_eq!(
+            proxy.warn_stored_backend_path_not_a_prefix(),
+            warns,
+            "{path:?}"
+        );
+        assert_eq!(
+            proxy.backend_path_admission_error().is_some(),
+            warns,
+            "{path:?}"
+        );
+        let mut upstream = make_upstream("u");
+        upstream.targets[0].path = Some(path.to_string());
+        assert_eq!(
+            upstream.warn_stored_target_paths_not_a_prefix(),
+            warns,
+            "{path:?}"
+        );
+    }
+    let mut no_path = make_proxy("p", "/p");
+    no_path.backend_path = None;
+    assert!(!no_path.warn_stored_backend_path_not_a_prefix());
+
+    // Restore validates through the admission variant, which refuses these
+    // values elsewhere and must not claim they are still loaded.
+    let (logs, guard) = capture_ws_origin_logs();
+    let _ = config.validate_all_fields_for_admission_with_ip_policy(
+        30,
+        &ferrum_edge::config::BackendEgressPolicy::unrestricted(),
+    );
+    drop(guard);
+    let output = logs.contents();
+    assert!(
+        !output.contains("stored proxy `backend_path`")
+            && !output.contains("stored upstream target `path`"),
+        "restore must not warn: {output}"
+    );
+}
+
 #[test]
 fn test_proxy_backend_path_too_long() {
     let mut proxy = make_proxy("test", "/api");
@@ -350,8 +609,22 @@ fn test_proxy_http_listen_path_must_start_with_slash_or_regex_prefix() {
     let errs = proxy.validate_fields().unwrap_err();
     assert!(
         errs.iter()
-            .any(|e| e.contains("listen_path must start with '/', '~' (regex), or '=/' (exact)"))
+            .any(|e| e.contains("listen_path must start with `/`, `~` (regex), or `=/` (exact)"))
     );
+    // Issue #7720: the allowed prefixes are fixed text and must survive the
+    // startup diagnostic sanitizer used by `validate` and startup.
+    for errors in [
+        errs,
+        make_proxy("test", "=api").validate_fields().unwrap_err(),
+    ] {
+        for error in errors
+            .iter()
+            .filter(|e| e.contains("listen_path must start"))
+        {
+            let rendered = ferrum_edge::util::deserialization::sanitize_custom_message(error);
+            assert_eq!(&rendered, error, "nothing in the rule is withheld");
+        }
+    }
 }
 
 #[test]
@@ -769,6 +1042,43 @@ fn test_consumer_username_too_long() {
     let consumer = make_consumer("test", &"a".repeat(MAX_USERNAME_LENGTH + 1));
     let errs = consumer.validate_fields().unwrap_err();
     assert!(errs.iter().any(|e| e.contains("username")));
+}
+
+/// Issue #7666: resource string limits are UTF-8 byte bounds, and the
+/// diagnostic says so. 200 two-byte characters are 400 bytes.
+#[test]
+fn test_consumer_username_limit_is_reported_in_utf8_bytes() {
+    let consumer = make_consumer("test", &"\u{e9}".repeat(200));
+    let errs = consumer.validate_fields().unwrap_err();
+    assert!(
+        errs.iter().any(|e| e
+            == &format!(
+                "username must not exceed {MAX_USERNAME_LENGTH} bytes (UTF-8) (got 400 bytes)"
+            )),
+        "unexpected diagnostics: {errs:?}"
+    );
+    assert!(
+        !errs.iter().any(|e| e.contains("characters")),
+        "a byte bound must not be reported as characters: {errs:?}"
+    );
+
+    // Exactly at the byte bound is accepted, whatever the character count.
+    let at_bound = "\u{e9}".repeat(MAX_USERNAME_LENGTH / 2);
+    assert!(make_consumer("test", &at_bound).validate_fields().is_ok());
+
+    // Proxy host entries: 90 x `€` is 90 characters but 270 UTF-8 bytes.
+    let mut proxy = make_proxy("test", "/api");
+    proxy.hosts = vec!["\u{20ac}".repeat(90)];
+    let errs = proxy.validate_fields().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.starts_with("host entry") && e.ends_with("bytes (UTF-8) (got 270 bytes)")),
+        "unexpected diagnostics: {errs:?}"
+    );
+    assert!(
+        !errs.iter().any(|e| e.contains("characters")),
+        "a byte bound must not be reported as characters: {errs:?}"
+    );
 }
 
 #[test]
@@ -1853,6 +2163,69 @@ fn test_plugin_config_deeply_nested_json() {
     pc.config = val;
     let errs = pc.validate_fields().unwrap_err();
     assert!(errs.iter().any(|e| e.contains("nesting depth")));
+}
+
+/// Issue #7670: `body_validator` schemas are bounded by the plugin's own
+/// documented 32-level schema audit, not the generic 10-level config budget.
+/// Other `body_validator` fields keep the ordinary budget.
+#[test]
+fn test_body_validator_schema_depth_uses_the_plugin_schema_budget() {
+    use ferrum_edge::plugins::body_validator::BodyValidator;
+
+    /// Schema for a payload whose objects nest `objects` deep; its JSON
+    /// container depth is `2 * objects + 1`.
+    fn nested_schema(objects: usize) -> serde_json::Value {
+        let mut schema = serde_json::json!({"type": "string"});
+        for _ in 0..objects {
+            schema = serde_json::json!({"type": "object", "properties": {"a": schema}});
+        }
+        schema
+    }
+
+    let mut pc = make_plugin_config("bv");
+    pc.plugin_name = "body_validator".into();
+    // 5 and 15 objects deep: container depths 11 and 31 (refused before).
+    for objects in [5, 15] {
+        for field in ["json_schema", "response_json_schema"] {
+            pc.config = serde_json::json!({ field: nested_schema(objects) });
+            assert!(
+                pc.validate_fields().is_ok(),
+                "{field} {objects} objects deep: {:?}",
+                pc.validate_fields()
+            );
+            assert!(BodyValidator::new(&pc.config).is_ok(), "{field} {objects}");
+        }
+    }
+
+    // Past the plugin budget (container depth 33 → scalar at schema depth 33):
+    // still refused, by the generic check or the plugin audit.
+    pc.config = serde_json::json!({"json_schema": nested_schema(16)});
+    let generic = pc.validate_fields();
+    let plugin = BodyValidator::new(&pc.config).err();
+    assert!(
+        generic.is_err() || plugin.as_deref().is_some_and(|e| e.contains("32-level")),
+        "a schema deeper than 32 levels must be refused: {generic:?} / {plugin:?}"
+    );
+    pc.config = serde_json::json!({"json_schema": nested_schema(17)});
+    let errs = pc.validate_fields().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("nesting depth must not exceed 34") && e.contains("json_schema")),
+        "{errs:?}"
+    );
+
+    // Non-schema fields keep the ordinary 10-level budget.
+    let mut deep = serde_json::json!("leaf");
+    for _ in 0..12 {
+        deep = serde_json::json!([deep]);
+    }
+    pc.config = serde_json::json!({"required_fields": deep});
+    let errs = pc.validate_fields().unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("nesting depth must not exceed 10")),
+        "{errs:?}"
+    );
 }
 
 #[test]
@@ -3853,4 +4226,235 @@ fn malformed_credentials_keep_schema_names_when_rendered() {
             assert!(rendered.contains(&format!("`{field}`")), "{rendered}");
         }
     }
+}
+
+// ---- Issue #7858: node-independent field checks for the DP snapshot gate ----
+
+/// A self-signed CA certificate whose validity window ended yesterday.
+fn expired_ca_pem() -> String {
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Expired Backend CA");
+    let now = time::OffsetDateTime::now_utc();
+    params.not_before = now - time::Duration::days(30);
+    params.not_after = now - time::Duration::days(1);
+    params.self_signed(&key_pair).unwrap().pem()
+}
+
+/// A config whose only field problems are node-local: backend TLS sources
+/// that are missing on this node or carry an expired certificate.
+fn config_with_node_local_tls_problems(expired_ca: &std::path::Path) -> GatewayConfig {
+    let mut missing = make_proxy("missing-files", "/missing");
+    missing.backend_scheme = Some(BackendScheme::Https);
+    missing.backend_tls_server_ca_cert_path = Some("/nonexistent/7858/ca.pem".into());
+    missing.backend_tls_client_cert_path = Some("/nonexistent/7858/client.pem".into());
+    missing.backend_tls_client_key_path = Some("/nonexistent/7858/client.key".into());
+
+    let mut expired = make_proxy("expired-ca", "/expired");
+    expired.backend_scheme = Some(BackendScheme::Https);
+    expired.backend_tls_server_ca_cert_path = Some(expired_ca.to_str().unwrap().to_string());
+
+    let mut upstream = make_upstream("missing-upstream-ca");
+    upstream.backend_tls_server_ca_cert_path = Some("/nonexistent/7858/upstream-ca.pem".into());
+
+    GatewayConfig {
+        proxies: vec![make_proxy("healthy", "/healthy"), missing, expired],
+        upstreams: vec![upstream],
+        ..Default::default()
+    }
+}
+
+/// Issue #7858: a DP refused a whole FULL_SNAPSHOT because one proxy's backend
+/// TLS file was missing or expired on that node, although the same proxy
+/// applied by DELTA with a warning. The snapshot gate must use checks whose
+/// result does not depend on the node's filesystem or clock.
+#[test]
+fn node_independent_field_checks_ignore_unreadable_or_expired_backend_tls_sources() {
+    let ca_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(ca_file.path(), expired_ca_pem()).unwrap();
+    let config = config_with_node_local_tls_problems(ca_file.path());
+
+    // The full (load) check still sees every node-local problem, so the swap
+    // path keeps warning about them.
+    let errors = config
+        .validate_all_fields_with_ip_policy(30, &BackendEgressPolicy::unrestricted())
+        .expect_err("the load check reads the TLS sources on this node");
+    for needle in [
+        "Proxy \"missing-files\"",
+        "Proxy \"expired-ca\"",
+        "Upstream \"missing-upstream-ca\"",
+    ] {
+        assert!(
+            errors.iter().any(|e| e.contains(needle)),
+            "expected a node-local error for {needle}: {errors:?}"
+        );
+    }
+
+    assert_eq!(
+        config.validate_all_fields_without_node_local_checks(),
+        Ok(()),
+        "node-local TLS material must not fail the node-independent checks"
+    );
+    for proxy in &config.proxies {
+        assert_eq!(
+            proxy.validate_fields_without_node_local_material(),
+            Ok(()),
+            "proxy {} has only node-local problems",
+            proxy.id
+        );
+    }
+}
+
+/// This node's `FERRUM_BACKEND_ALLOW_IPS` is node-local too: the request path
+/// enforces it per connection, and the DELTA path only warns about it.
+#[test]
+fn node_independent_field_checks_ignore_this_nodes_egress_policy() {
+    let config = GatewayConfig {
+        proxies: vec![Proxy {
+            backend_host: "169.254.169.254".to_string(),
+            ..make_proxy("metadata", "/meta")
+        }],
+        ..Default::default()
+    };
+    let default_policy =
+        BackendEgressPolicy::from_env(BackendAllowIps::Both, "", "", true).expect("valid");
+    assert!(
+        config
+            .validate_all_fields_with_ip_policy(30, &default_policy)
+            .is_err()
+    );
+    assert_eq!(
+        config.validate_all_fields_without_node_local_checks(),
+        Ok(())
+    );
+}
+
+/// Field errors that are the same on every node still fail the
+/// node-independent checks, so the DP keeps refusing such a snapshot (for
+/// example a keyauth key below the length floor, issue #6577).
+#[test]
+fn node_independent_field_checks_still_refuse_structural_errors() {
+    let mut unpaired = make_proxy("unpaired", "/unpaired");
+    unpaired.backend_tls_client_cert_path = Some("/nonexistent/7858/client.pem".into());
+    let mut short_key = make_consumer("legacy", "legacy-user");
+    short_key.credentials.insert(
+        "keyauth".to_string(),
+        serde_json::json!([{"key": "short-key"}]),
+    );
+    let config = GatewayConfig {
+        proxies: vec![unpaired],
+        consumers: vec![short_key],
+        ..Default::default()
+    };
+
+    let errors = config
+        .validate_all_fields_without_node_local_checks()
+        .expect_err("structural field errors must still be reported");
+    assert!(
+        errors.iter().any(|e| e.contains("Proxy \"unpaired\"")
+            && e.contains("backend_tls_client_key_path is missing")),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("Consumer \"legacy\"")),
+        "{errors:?}"
+    );
+    // The pairing error is not reported twice and no file was read for it.
+    assert!(
+        !errors.iter().any(|e| e.contains("failed to")),
+        "no TLS source may be loaded: {errors:?}"
+    );
+}
+
+/// Inline PEM is part of the configuration, not of the node: malformed inline
+/// material still fails the node-independent checks on proxies and upstreams.
+#[test]
+fn node_independent_field_checks_still_parse_inline_pem() {
+    let garbage_ca = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
+    let mut proxy = make_proxy("inline-ca", "/inline");
+    proxy.backend_scheme = Some(BackendScheme::Https);
+    proxy.backend_tls_server_ca_cert_path = Some(garbage_ca.to_string());
+    let mut upstream = make_upstream("inline-upstream-ca");
+    upstream.backend_tls_server_ca_cert_path = Some(garbage_ca.to_string());
+    let config = GatewayConfig {
+        proxies: vec![proxy],
+        upstreams: vec![upstream],
+        ..Default::default()
+    };
+
+    let errors = config
+        .validate_all_fields_without_node_local_checks()
+        .expect_err("malformed inline PEM is a node-independent error");
+    for needle in ["Proxy \"inline-ca\"", "Upstream \"inline-upstream-ca\""] {
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains(needle) && e.contains("backend_tls_server_ca_cert_path")),
+            "expected an inline PEM error for {needle}: {errors:?}"
+        );
+    }
+
+    // A well-formed inline CA passes, and its validity dates are not checked.
+    let mut expired_inline = make_proxy("expired-inline-ca", "/expired-inline");
+    expired_inline.backend_scheme = Some(BackendScheme::Https);
+    expired_inline.backend_tls_server_ca_cert_path = Some(expired_ca_pem());
+    assert_eq!(
+        expired_inline.validate_fields_without_node_local_material(),
+        Ok(())
+    );
+}
+
+/// The inline PEM check is node-independent too: it must not apply this
+/// node's `FERRUM_TLS_MAX_MATERIAL_SIZE_BYTES`, which can be lower on a DP
+/// than on the CP that admitted the bundle.
+#[test]
+fn node_independent_inline_pem_check_ignores_this_nodes_material_size_limit() {
+    let ca = expired_ca_pem();
+    let bundle = ca.repeat(((70 * 1024) / ca.len()) + 1);
+    assert!(bundle.len() > 64 * 1024);
+    let mut proxy = make_proxy("large-inline-ca", "/large-inline");
+    proxy.backend_scheme = Some(BackendScheme::Https);
+    proxy.backend_tls_server_ca_cert_path = Some(bundle);
+    // When no gateway installed a process ceiling, the material loader reads
+    // this variable; the node-independent check must not consult it at all.
+    crate::unit::env_lock::with_env_vars(
+        &[("FERRUM_TLS_MAX_MATERIAL_SIZE_BYTES", "65536")],
+        || {
+            assert_eq!(proxy.validate_fields_without_node_local_material(), Ok(()));
+        },
+    );
+}
+
+/// Correct PEM framing around bytes that are not X.509 is a node-independent
+/// error: an inline client certificate (or CA) must still decode as X.509
+/// even though its validity dates are no longer checked here.
+#[test]
+fn node_independent_inline_pem_check_decodes_x509() {
+    let not_x509 = "-----BEGIN CERTIFICATE-----\nAQIDBA==\n-----END CERTIFICATE-----\n";
+    let mut proxy = make_proxy("inline-client", "/inline-client");
+    proxy.backend_scheme = Some(BackendScheme::Https);
+    proxy.backend_tls_client_cert_path = Some(not_x509.to_string());
+    proxy.backend_tls_client_key_path = Some(
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .serialize_pem(),
+    );
+    let errors = proxy
+        .validate_fields_without_node_local_material()
+        .expect_err("framed non-X.509 bytes must be refused");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("backend_tls_client_cert_path") && e.contains("X.509")),
+        "{errors:?}"
+    );
+    assert!(
+        !errors
+            .iter()
+            .any(|e| e.contains("backend_tls_client_key_path")),
+        "a well-formed inline key passes: {errors:?}"
+    );
 }

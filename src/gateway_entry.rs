@@ -661,6 +661,7 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
             }
         };
         secrets::emit_deferred_startup_warnings();
+        crate::plugins::utils::metadata_redaction::init_operator_metadata_lists();
         // Printed after logging init so any warning emitted by a later stage
         // still has a live subscriber, and before `execute_validate()` so the
         // report reads in resolution order: secrets, then settings, then spec.
@@ -707,6 +708,9 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
         }
     };
     secrets::emit_deferred_startup_warnings();
+    // Parse the metadata allowlist now so its ignored-entry warnings are part
+    // of startup output, not of the first request's logs (issue #7693).
+    crate::plugins::utils::metadata_redaction::init_operator_metadata_lists();
 
     // Raise the soft FD cap to the hard cap before any subsystem opens
     // sockets. The call never asks for privileges we don't have (it caps at
@@ -1219,7 +1223,9 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
         // stream SIGHUP keeps its POSIX default disposition and *terminates*
         // the gateway with no drain in every mode that does not install its
         // own handler (database, cp, dp, injector, node_agent, migrate, and
-        // native-MeshSubscribe mesh). `ferrum-edge reload` resolves its target
+        // native-MeshSubscribe / Ferrum-xDS mesh). A `file` / `stock_xds` mesh
+        // owns a real reload handler, so this task stays silent for it
+        // (issue #7759). `ferrum-edge reload` resolves its target
         // by process name, so the documented command could take production
         // traffic down. This task registers hangup for every mode and logs
         // what the signal actually means.
@@ -1233,6 +1239,7 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
         #[cfg(unix)]
         {
             let sighup_mode = env_config.mode.clone();
+            let sighup_mesh_protocol = env_config.mesh_config_protocol.clone();
             tokio::spawn(async move {
                 use tokio::signal::unix::{SignalKind, signal};
                 let mut sighup = match signal(SignalKind::hangup()) {
@@ -1246,7 +1253,10 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
                     }
                 };
                 while sighup.recv().await.is_some() {
-                    match startup::sighup_disposition(&sighup_mode) {
+                    match startup::sighup_disposition_for_mesh_protocol(
+                        &sighup_mode,
+                        &sighup_mesh_protocol,
+                    ) {
                         startup::SighupDisposition::ReloadsConfig => {
                             debug!(
                                 "SIGHUP received; handled by this mode's own config reload watcher"

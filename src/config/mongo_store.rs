@@ -3922,6 +3922,7 @@ mod inner {
                     .find_one(doc! {
                         "namespace": namespace,
                         "resource_type": { "$in": types },
+                        "sequence": numeric_change_sequence(),
                     })
                     .sort(doc! { "sequence": -1 })
                     .await?
@@ -3932,7 +3933,9 @@ mod inner {
                 None
             } else {
                 config_changes
-                    .find_one(doc! { "namespace": namespace })
+                    .find_one(
+                        doc! { "namespace": namespace, "sequence": numeric_change_sequence() },
+                    )
                     .sort(doc! { "sequence": 1 })
                     .await?
                     .map(|doc| mongo_change_sequence_from_bson(doc.get("sequence"), "sequence"))
@@ -5726,7 +5729,7 @@ mod inner {
             }
             let earliest_doc = self
                 .config_changes()
-                .find_one(doc! { "namespace": namespace })
+                .find_one(doc! { "namespace": namespace, "sequence": numeric_change_sequence() })
                 .sort(doc! { "sequence": 1 })
                 .await?;
             let Some(earliest_doc) = earliest_doc else {
@@ -5744,7 +5747,7 @@ mod inner {
             // retained history.
             let mut cutoff_cursor = self
                 .config_changes()
-                .find(doc! { "namespace": namespace })
+                .find(doc! { "namespace": namespace, "sequence": numeric_change_sequence() })
                 .sort(doc! { "sequence": -1 })
                 .skip(CHANGE_LOG_RETAIN_PER_NAMESPACE)
                 .limit(1)
@@ -7519,7 +7522,7 @@ mod inner {
                 .await?;
             let latest = self
                 .config_changes()
-                .find_one(doc! { "namespace": namespace })
+                .find_one(doc! { "namespace": namespace, "sequence": numeric_change_sequence() })
                 .sort(doc! { "sequence": -1 })
                 .session(&mut *session)
                 .await?;
@@ -11405,6 +11408,35 @@ mod inner {
         }
     }
 
+    /// Filter that keeps only `config_changes` rows whose `sequence` has a
+    /// numeric BSON type (issue #7727).
+    ///
+    /// BSON orders every string, object, array, ... above every number, so one
+    /// hand-written non-numeric `sequence` would otherwise be the "newest" row
+    /// for every `sort({sequence: -1})` reader and fail it on decode: the
+    /// post-commit live-apply watermark (every Admin write answered `503`
+    /// `sequence_unavailable`), the list revision, the deployment snapshot,
+    /// and the CP boundaries. Ferrum only writes `Int64`, and the incremental
+    /// poll's `$gt` cursor never matches a non-numeric value, so such a row is
+    /// not a change any of these reads can wait for. A numeric value that is
+    /// still out of contract (negative, fractional, beyond 2^53, Decimal128)
+    /// keeps failing closed in [`mongo_change_sequence_from_bson`].
+    ///
+    /// `$type` also matches an array holding a number, and a descending sort
+    /// keys an array by its largest element (`[1, "x"]` sorts as `"x"`), so
+    /// arrays are excluded explicitly.
+    fn numeric_change_sequence() -> Document {
+        doc! { "$type": "number", "$not": { "$type": "array" } }
+    }
+
+    /// The BSON types `numeric_change_sequence` admits.
+    fn bson_is_numeric(value: &Bson) -> bool {
+        matches!(
+            value,
+            Bson::Int32(_) | Bson::Int64(_) | Bson::Double(_) | Bson::Decimal128(_)
+        )
+    }
+
     /// Decode a `config_changes.sequence` value (or an aggregated `max_sequence`).
     ///
     /// Accepts `Int64`, `Int32`, and an integral non-negative `Double` — the
@@ -12190,9 +12222,11 @@ mod inner {
         }
 
         async fn latest_change_sequence(&self, namespace: &str) -> Result<u64, anyhow::Error> {
+            // Numeric `sequence` rows only (issue #7727); see
+            // `numeric_change_sequence`.
             let doc = self
                 .config_changes()
-                .find_one(doc! { "namespace": namespace })
+                .find_one(doc! { "namespace": namespace, "sequence": numeric_change_sequence() })
                 .sort(doc! { "sequence": -1 })
                 .await?;
             let Some(doc) = doc else {
@@ -12221,8 +12255,23 @@ mod inner {
             let mut total: u64 = 0;
             while cursor.advance().await? {
                 let doc = cursor.deserialize_current()?;
-                let ns_max =
-                    mongo_change_sequence_from_bson(doc.get("max_sequence"), "max_sequence")?;
+                let ns_max = match mongo_change_sequence_from_bson(
+                    doc.get("max_sequence"),
+                    "max_sequence",
+                ) {
+                    Ok(ns_max) => ns_max,
+                    // A non-numeric `sequence` sorts above every number, so
+                    // `$first` picked it (issue #7727). Keep the index-backed
+                    // grouping for the common case and re-read only this
+                    // namespace's newest numeric row. A numeric value that is
+                    // out of contract still fails closed.
+                    Err(error) => match (doc.get("max_sequence"), doc.get_str("_id")) {
+                        (Some(value), Ok(namespace)) if !bson_is_numeric(value) => {
+                            self.latest_change_sequence(namespace).await?
+                        }
+                        _ => return Err(error),
+                    },
+                };
                 total = total.checked_add(ns_max).ok_or_else(|| {
                     anyhow::anyhow!("all-scope config-change sequence overflowed u64")
                 })?;
@@ -12236,9 +12285,9 @@ mod inner {
             after_sequence: u64,
         ) -> Result<IncrementalResult, anyhow::Error> {
             if !self.replica_set_configured() {
-                anyhow::bail!(
-                    "standalone MongoDB uses non-transactional config_changes writes; forcing full reload"
-                );
+                return Err(anyhow::Error::new(
+                    crate::config::db_backend::StandaloneMongoIncrementalUnsupported,
+                ));
             }
             let start = std::time::Instant::now();
             let poll_timestamp = crate::time_compat::UtcTimestamp::now();
@@ -16887,8 +16936,14 @@ mod inner {
                         let upstream_ids = self
                             .load_collection_ids_filtered("upstreams", ns_filter.clone())
                             .await?;
-                        self.plugin_configs().delete_many(ns_filter.clone()).await?;
+                        // Proxies go first: a reload that reads proxies after
+                        // their delete sees no route (404), whatever it reads
+                        // of plugin configs. Only a read that straddles both
+                        // deletes (proxies before, plugin configs after) can
+                        // still pair a route with missing plugins; only a
+                        // replica set closes that.
                         self.proxies().delete_many(ns_filter.clone()).await?;
+                        self.plugin_configs().delete_many(ns_filter.clone()).await?;
                         self.consumers().delete_many(ns_filter.clone()).await?;
                         // Namespace wipe releases every consumer identity reservation
                         // in the namespace.

@@ -229,9 +229,10 @@ pub(crate) fn checked_backend_namespace_with_grant_policy(
         return Err(invalid_resource(
             object,
             format!(
-                "{from_kind} backendRef to {} in namespace {backend_namespace:?} requires a \
-                 matching ReferenceGrant",
-                backend_kind.kind()
+                "{from_kind} backendRef to {} {backend_namespace:?}/{:?} in another namespace \
+                 requires a matching ReferenceGrant",
+                backend_kind.kind(),
+                backend_name.unwrap_or_default()
             ),
         ));
     }
@@ -643,8 +644,11 @@ pub(crate) fn message_is_unsupported_backend_protocol(message: &str) -> bool {
 /// Materialize one authorized, port-resolved backend into route backends.
 ///
 /// Service targets may expand onto ready EndpointSlice addresses when pod
-/// discovery is enabled. When expansion is empty, ClusterIP Services fall
-/// back to Service DNS on `backendRefs[].port` (kube-proxy maps it), while
+/// discovery is enabled; a selector-backed ClusterIP Service expands only with
+/// `pin_cluster_ip_endpoints` (session persistence, see
+/// `core::endpoint_route_backends_for_service`). When expansion is empty,
+/// ClusterIP Services fall back to Service DNS on `backendRefs[].port`
+/// (kube-proxy maps it), while
 /// headless Services fall back to Service DNS on `targetPort` because CoreDNS
 /// returns pod IPs that listen on the container port. ServiceImport targets
 /// expand onto MCS-labeled EndpointSlices when present; otherwise they use
@@ -656,11 +660,17 @@ pub(crate) fn materialize_backend(
     name: &str,
     port: u16,
     weight: u32,
+    pin_cluster_ip_endpoints: bool,
 ) -> Vec<RouteBackend> {
     match kind {
         BackendKind::Service => {
-            let endpoint_backends =
-                acc.endpoint_route_backends_for_service(namespace, name, port, weight);
+            let endpoint_backends = acc.endpoint_route_backends_for_service(
+                namespace,
+                name,
+                port,
+                weight,
+                pin_cluster_ip_endpoints,
+            );
             if !endpoint_backends.is_empty() {
                 return endpoint_backends;
             }
@@ -709,7 +719,29 @@ pub(crate) struct BackendRefStatusInventory<'a> {
     pub endpoint_slices: &'a EndpointSliceGuard,
 }
 
-/// Shared `ResolvedRefs` reason for one non-zero-weight `backendRef`.
+/// One unresolved `backendRef`: its `ResolvedRefs` reason plus, for
+/// `RefNotPermitted`, which check refused it. A missing ReferenceGrant and an
+/// EndpointSlice attribution refusal share the reason, but only the first can
+/// be lifted by a grant, so status names the cause (issue #7806).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnresolvedBackendRef {
+    pub(crate) reason: &'static str,
+    /// Human-readable cause naming the backendRef; `None` when the reason
+    /// alone says it.
+    pub(crate) detail: Option<String>,
+}
+
+impl UnresolvedBackendRef {
+    fn reason(reason: &'static str) -> Self {
+        Self {
+            reason,
+            detail: None,
+        }
+    }
+}
+
+/// Shared `ResolvedRefs` reason, and its cause, for one non-zero-weight
+/// `backendRef`.
 ///
 /// Returns `None` when the ref is resolved. Reasons match Gateway API
 /// `RouteConditionReason` vocabulary (`InvalidKind`, `RefNotPermitted`,
@@ -724,12 +756,12 @@ pub(crate) struct BackendRefStatusInventory<'a> {
 /// evaluated only after that capability gate.
 ///
 /// `reference_grant_allows` receives `(to_namespace, to_group, to_kind, to_name)`.
-pub(crate) fn unresolved_backend_ref_reason<'a, F>(
+pub(crate) fn unresolved_backend_ref<'a, F>(
     route: &K8sObject,
     backend_ref: &Value,
     inventory: &BackendRefStatusInventory<'a>,
     mut reference_grant_allows: F,
-) -> Option<&'static str>
+) -> Option<UnresolvedBackendRef>
 where
     F: FnMut(&str, &str, &str, Option<&str>) -> bool,
 {
@@ -746,7 +778,7 @@ where
     // ReferenceGrant would otherwise authorize it.
     let Ok(backend_kind) = classify_backend_kind_for_route(route.kind.as_str(), to_group, to_kind)
     else {
-        return Some("InvalidKind");
+        return Some(UnresolvedBackendRef::reason("InvalidKind"));
     };
 
     let backend_namespace = backend_ref
@@ -763,7 +795,15 @@ where
             backend_name,
         )
     {
-        return Some("RefNotPermitted");
+        return Some(UnresolvedBackendRef {
+            reason: "RefNotPermitted",
+            detail: Some(format!(
+                "backendRef to {} {backend_namespace:?}/{:?} in another namespace has no \
+                 ReferenceGrant permitting it",
+                backend_kind.kind(),
+                backend_name.unwrap_or_default()
+            )),
+        });
     }
 
     let requested_port = backend_ref
@@ -779,43 +819,51 @@ where
                 return None;
             }
             let Some(backend_name) = backend_name else {
-                return Some("BackendNotFound");
+                return Some(UnresolvedBackendRef::reason("BackendNotFound"));
             };
             let Some(service) = inventory
                 .services_by_ns_name
                 .get(&(backend_namespace, backend_name))
             else {
-                return Some("BackendNotFound");
+                return Some(UnresolvedBackendRef::reason("BackendNotFound"));
             };
             if service_object_is_external_name(service) {
-                return Some("UnsupportedProtocol");
+                return Some(UnresolvedBackendRef::reason("UnsupportedProtocol"));
             }
-            if inventory
-                .endpoint_slices
-                .refusal(&route.metadata.namespace, backend_namespace, backend_name)
-                .is_some()
-            {
-                return Some("RefNotPermitted");
+            if let Some(refusal) = inventory.endpoint_slices.refusal(
+                &route.metadata.namespace,
+                backend_namespace,
+                backend_name,
+            ) {
+                return Some(UnresolvedBackendRef {
+                    reason: "RefNotPermitted",
+                    detail: Some(format!(
+                        "{}; a ReferenceGrant does not apply",
+                        endpoint_slice_backend_message(backend_namespace, backend_name, refusal)
+                    )),
+                });
             }
             if !object_has_numeric_port(service, backend_port) {
-                return Some("BackendNotFound");
+                return Some(UnresolvedBackendRef::reason("BackendNotFound"));
             }
         }
         BackendKind::ServiceImport => {
             let Some(backend_name) = backend_name else {
-                return Some("BackendNotFound");
+                return Some(UnresolvedBackendRef::reason("BackendNotFound"));
             };
             let Some(import) = inventory
                 .service_imports_by_ns_name
                 .get(&(backend_namespace, backend_name))
             else {
-                return Some("BackendNotFound");
+                return Some(UnresolvedBackendRef::reason("BackendNotFound"));
             };
             match resolve_service_import_object_port(import, requested_port) {
                 Ok(_) => {}
-                Err(ServiceImportPortError::BackendNotFound) => return Some("BackendNotFound"),
+                Err(ServiceImportPortError::BackendNotFound) => {
+                    return Some(UnresolvedBackendRef::reason("BackendNotFound"));
+                }
                 Err(ServiceImportPortError::UnsupportedProtocol) => {
-                    return Some("UnsupportedProtocol");
+                    return Some(UnresolvedBackendRef::reason("UnsupportedProtocol"));
                 }
             }
         }

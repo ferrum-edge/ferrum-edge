@@ -54,7 +54,7 @@ Ferrum supports dynamic upstream target discovery through four providers, config
 ### Providers
 
 - **DNS-SD** — discovers targets via DNS SRV record lookups. Suitable for environments using mDNS or service-aware DNS infrastructure. Implements health-aware RFC 2782 priority: every admissible tier is published, and traffic uses only the lowest-numbered tier that still has a healthy target, failing over to the next tier when a tier goes fully unhealthy and returning as soon as it recovers. ASCII-lowercases SRV hosts for target admission and uses the same `1..=65535` registry-port admission as Kubernetes/Consul. Configurable service name and poll interval.
-- **Kubernetes** — queries the Kubernetes API for endpoint addresses backing a named Service. Supports namespace scoping and named port selection. Requires in-cluster credentials or a configured kubeconfig.
+- **Kubernetes** — queries the Kubernetes API for endpoint addresses backing a named Service. Supports namespace scoping and named port selection. Authenticates with the pod's service-account token; outside a pod, with a bearer token in `KUBE_TOKEN` against the API server named by `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT`. It does not read a kubeconfig.
 - **Consul** — queries a Consul agent or server for healthy service instances. Supports datacenter selection and ACL token authentication.
 - **Ferrum Mesh** — resolves CP-delivered mesh services and workload SPIFFE references into gateway upstream targets tagged with mesh identity metadata.
 
@@ -274,6 +274,7 @@ All in-memory caches are bounded to prevent unbounded memory growth under advers
 - DTLS 1.2/1.3 frontend termination and backend origination (ECDSA P-256/P-384)
 - Configurable cipher suites, key exchange groups, and protocol versions
 - Database TLS/SSL with PostgreSQL, MySQL, and MongoDB support (mTLS client cert auth for all three)
+- ACME certificates: import ACME-issued certificates and serve them through `acme://` TLS sources on every build; ordering, finalization and automatic renewal (HTTP-01, TLS-ALPN-01, DNS-01) need the optional `acme` Cargo feature, which is **not** in published release binaries or images (build with `--features acme,cloud-secrets`, or `docker build --build-arg FEATURES=acme,cloud-secrets .`; for an `-ebpf`/`-ebpf-tools` image build the `runtime-ebpf`/`runtime-ebpf-tools` target with `FEATURES=acme,cloud-secrets,ebpf`)
 - Protocol-level request validation (anti-smuggling, desync prevention):
   - HTTP/1.x: Content-Length + Transfer-Encoding conflict rejection
   - All versions: Multiple Content-Length with mismatched values rejection

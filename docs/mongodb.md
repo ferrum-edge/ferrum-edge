@@ -716,7 +716,7 @@ spec:
           image: docker.io/ferrumedge/ferrum-edge:1.1.1
           ports:
             - containerPort: 8000  # Proxy
-            - containerPort: 9000  # Admin API
+            # No admin port: admin binds 127.0.0.1 inside the pod by default.
           env:
             - name: FERRUM_MODE
               value: database
@@ -739,6 +739,19 @@ spec:
             - name: FERRUM_LOG_LEVEL
               value: info
 ```
+
+The Admin API listens on loopback inside the pod by default, so the example
+declares no admin `containerPort` and a Service could not reach one. Use
+`kubectl port-forward deploy/ferrum-edge 9000:9000` (which connects to the
+pod's loopback) for operator access and an exec probe
+(`["/app/ferrum-edge","health","-p","9000","--host","127.0.0.1"]`) for health
+checks. To reach admin from other pods, set `FERRUM_ADMIN_BIND_ADDRESS=0.0.0.0`
+together with one of the protections described in
+[Kubernetes Deployment: Port Layout](kubernetes_deployment.md#port-layout):
+admin TLS with plaintext disabled (`FERRUM_ADMIN_HTTP_PORT=0`),
+`FERRUM_ADMIN_ALLOWED_CIDRS`, or the NetworkPolicy-backed
+`FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true` opt-in. Without one of them the gateway
+refuses to start.
 
 For MongoDB itself, consider using the [MongoDB Community Kubernetes Operator](https://github.com/mongodb/mongodb-kubernetes-operator) to manage replica sets.
 
@@ -934,5 +947,17 @@ A `sequence` value that no reader can decode does not wedge the gateway: the
 full-reload fallback logs a warning and continues with a `0` watermark rather
 than aborting, so fresh config is still published; the next incremental poll
 re-reads the retained change log.
+
+Every reader that takes the newest (or oldest) `config_changes` row by
+`sequence` considers only rows whose `sequence` has a numeric BSON type: the
+per-namespace watermark read after every Admin API write to wait for live
+apply, the CP's namespace boundaries and All-scope watermark, the Admin list
+revision, the deployment snapshot, and change-log compaction. BSON sorts every
+non-numeric value (a string, an object, …) above every number, so without that
+filter one such row would be the "newest" record on every read, and every
+Admin write would answer `503` `sequence_unavailable` although it committed. A
+non-numeric row is never a change Ferrum wrote and the incremental cursor never
+matches it; delete it when convenient. A numeric value that is out of contract
+(negative, fractional, or beyond 2^53) still fails these reads closed.
 
 Standalone MongoDB does not provide multi-document transactions, so resource writes and their `config_changes` records cannot be made crash-atomic. Ferrum therefore forces standalone MongoDB pollers through the full-load fallback path instead of accepting an incremental cursor that could miss a resource mutation whose change record was not committed.

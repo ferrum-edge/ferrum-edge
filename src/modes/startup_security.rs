@@ -44,8 +44,8 @@ impl StartupSecurityScope {
     /// Mode-specific surfaces that `run` hard-fails on before accepting
     /// traffic. Injector/migrate keep their own specialized loaders and are
     /// out of scope here. Admin JWT is intentionally excluded: file/mesh/
-    /// node_agent mint a random secret on unset (a serve-time side effect),
-    /// while database/cp/dp require a secret — validate covers the TLS/CIDR/
+    /// node_agent/dp mint a random secret on unset (a serve-time side effect),
+    /// while database/cp require a secret — validate covers the TLS/CIDR/
     /// metrics loaders listed in issue #2976 without changing JWT semantics.
     pub fn for_mode(mode: &OperatingMode) -> Self {
         match mode {
@@ -505,14 +505,26 @@ pub fn load_admin_https_tls_fail_closed(
         env_config.admin_tls_key_path.as_ref(),
     ) {
         (None, None) => {
-            if env_config.admin_https_explicitly_requested() {
+            if !env_config.admin_https_explicitly_requested() {
+                return Ok(None);
+            }
+            if env_config.admin_https_port_configured {
                 return Err(anyhow::anyhow!(
                     "{error_label}: FERRUM_ADMIN_HTTPS_PORT is explicitly configured but \
                      FERRUM_ADMIN_TLS_CERT_PATH and FERRUM_ADMIN_TLS_KEY_PATH are missing — \
                      set both TLS paths or set FERRUM_ADMIN_HTTPS_PORT=0"
                 ));
             }
-            Ok(None)
+            // The port was inherited; another admin TLS setting requested
+            // HTTPS. Name that setting (never its value) rather than blaming a
+            // port the operator never set (#7784).
+            let signals = env_config.admin_https_request_signals().join(", ");
+            Err(anyhow::anyhow!(
+                "{error_label}: {signals} requests admin HTTPS (FERRUM_ADMIN_HTTPS_PORT is not \
+                 set, so its default applies) but FERRUM_ADMIN_TLS_CERT_PATH and \
+                 FERRUM_ADMIN_TLS_KEY_PATH are missing — set both TLS paths, remove {signals} if \
+                 admin HTTPS is not wanted, or set FERRUM_ADMIN_HTTPS_PORT=0"
+            ))
         }
         (Some(_), None) => Err(anyhow::anyhow!(
             "{error_label}: FERRUM_ADMIN_TLS_CERT_PATH is set but FERRUM_ADMIN_TLS_KEY_PATH is \

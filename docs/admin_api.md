@@ -52,7 +52,7 @@ Enforcement details, in either case:
 - The `/namespaces` registry is a global surface (the header does not select a tenant). When the flag is on, or the token carries an `ns` claim, `GET /namespaces` is **filtered** to the JWT `ns` claim — with the flag on, a token with no claim receives an empty list rather than `403`. `GET`/`PUT`/`DELETE /namespaces/{name}` and `POST /namespaces` return `403` when the token cannot address that name; rename checks both the current and target names.
 - Other global surfaces (observability, `/cluster`, TLS management, backend capabilities, mesh introspection, `GET /plugins` type listing) are not selected by `X-Ferrum-Namespace`; a token without an `ns` claim reaches them whatever the flag says, and a token with one is refused (see below). Audit events for those fleet-global mutations (including TLS/ACME management and `POST /mesh/config-revision/reset`) are stored under the canonical default namespace (`ferrum`), not the request header. The same canonical bucket is used for an invalid `X-Ferrum-Namespace` and for an `ns`-claim denial, so a scoped caller cannot file a privileged record under another tenant.
 - Malformed `ns` claims (non-string entries, empty strings) are rejected at authentication time regardless of the flag — a garbled tenancy claim never widens access.
-- With enforcement on, or whenever the token carries an `ns` claim (even with enforcement off), an `operator` creating or updating a proxy or upstream may introduce only inline PEM, `system://`, or a `k8s://` Secret in the addressed namespace in `backend_tls_client_cert_path`, `backend_tls_client_key_path`, and `backend_tls_server_ca_cert_path`. The same rule covers every plugin config field that names gateway TLS material: the route-local `client_cert_path`, `client_key_path`, and `server_ca_cert_path` in each `rules[].destination.backend_tls` of a `mesh_route_dispatch` plugin config, the `dtls_cert_path`, `dtls_key_path`, and `dtls_ca_cert_path` of a `udp_logging` plugin config, and each `x509_signature.trusted_certs` and `saml.trusted_signing_certs` entry of a `soap_ws_security` plugin config. Plugin fields that name a gateway filesystem path or a native library setting cannot be introduced by such an operator at all. These are the `kafka_logging` `ssl_certificate_location`, `ssl_key_location`, and `ssl_ca_location`, any `kafka_logging` `producer_config` key outside a reviewed tuning-only list, the `api_chargeback_sink` `clickhouse.tls.*_file` fields and `spool.dir`, `grpc.descriptor_path` of `ai_response_guard` and `ai_transcript_audit`, `body_validator` `protobuf_descriptor_path`, and `geo_restriction` `db_path`. A plugin that is not a built-in (a custom plugin) cannot be classified, so such an operator may not introduce or change its config. Every classified field is listed in `src/admin/crud/scoped_references.rs`. The gateway resolves these references with its own credentials, so another namespace's Secret, a secret-manager or managed/ACME/PKCS#11 store, and a gateway-local file are refused with `400` before anything is loaded; the answer does not depend on whether the material exists. A value already stored at the same field path of the resource (for array fields, the same index) is left alone, and `admin` tokens are unaffected. The check maps the Ferrum namespace an operator is scoped to onto the Kubernetes namespace of the same name: `k8s://<that namespace>/…` is admitted and is read with the gateway's own ServiceAccount, so do not give a Ferrum tenant namespace the name of a Kubernetes namespace that tenant must not read (for example `kube-system` or a platform namespace).
+- With enforcement on, or whenever the token carries an `ns` claim (even with enforcement off), an `operator` creating or updating a proxy or upstream may introduce only inline PEM, `system://`, or a `k8s://` Secret in the addressed namespace in `backend_tls_client_cert_path`, `backend_tls_client_key_path`, and `backend_tls_server_ca_cert_path`. The same rule covers every plugin config field that names gateway TLS material: the route-local `client_cert_path`, `client_key_path`, and `server_ca_cert_path` in each `rules[].destination.backend_tls` of a `mesh_route_dispatch` plugin config, the `dtls_cert_path`, `dtls_key_path`, and `dtls_ca_cert_path` of a `udp_logging` plugin config, and each `x509_signature.trusted_certs` and `saml.trusted_signing_certs` entry of a `soap_ws_security` plugin config. Plugin fields that name a gateway filesystem path or a native library setting cannot be introduced by such an operator at all. These are the `kafka_logging` `ssl_certificate_location`, `ssl_key_location`, and `ssl_ca_location`, any `kafka_logging` `producer_config` key outside a reviewed tuning-only list, the `api_chargeback_sink` `clickhouse.tls.*_file` fields and `spool.dir`, `grpc.descriptor_path` of `ai_response_guard` and `ai_transcript_audit`, `body_validator` `protobuf_descriptor_path`, and `geo_restriction` `db_path`. An explicit `redis_key_prefix` on any Redis-backed plugin (`rate_limiting`, `graphql`, `grpc_method_router`, `ai_rate_limiter`, `ws_rate_limiting`, `udp_rate_limiting`, `request_deduplication`, `ai_semantic_cache`, and the `jwks_auth` / `hmac_auth` / `soap_ws_security` replay stores) must be the addressed namespace or start with `<addressed namespace>:`, the shape of the namespace-isolated default, so such an operator cannot point its policy at another namespace's keys on a shared Redis. A plugin that is not a built-in (a custom plugin) cannot be classified, so such an operator may not introduce or change its config. Every classified field is listed in `src/admin/crud/scoped_references.rs`. The gateway resolves these references with its own credentials, so another namespace's Secret, a secret-manager or managed/ACME/PKCS#11 store, and a gateway-local file are refused with `400` before anything is loaded; the answer does not depend on whether the material exists. A value already stored at the same field path of the resource (for array fields, the same index) is left alone, and `admin` tokens are unaffected. The check maps the Ferrum namespace an operator is scoped to onto the Kubernetes namespace of the same name: `k8s://<that namespace>/…` is admitted and is read with the gateway's own ServiceAccount, so do not give a Ferrum tenant namespace the name of a Kubernetes namespace that tenant must not read (for example `kube-system` or a platform namespace).
 
 With enforcement off — the flag unset and the CP scope single-namespace — the namespace header remains a routing selector only for tokens without an `ns` claim.
 
@@ -121,9 +121,11 @@ gets `403` on operator and admin routes such as `POST /proxies` and
 - Startup and `ferrum-edge validate` refuse a viewer secret equal to
   `FERRUM_ADMIN_JWT_SECRET` or `FERRUM_CP_DP_GRPC_JWT_SECRET`, or one shorter
   than 32 characters. The error names the settings and never the values.
-- In `file`/`mesh`/`node_agent` mode without `FERRUM_ADMIN_JWT_SECRET`, the
-  random read-only primary secret still applies and the viewer secret keeps
-  working.
+- In `file`/`dp`/`mesh`/`node_agent` mode without `FERRUM_ADMIN_JWT_SECRET`,
+  the random read-only primary secret still applies and the viewer secret keeps
+  working. This is the recommended way to query a data plane: a DP must never
+  hold a control plane's `FERRUM_ADMIN_JWT_SECRET`, and its viewer secret
+  should be a value no CP uses.
 - **`scope` claims grant nothing.** A viewer-secret token cannot obtain
   `diagnostics:read` (or any later scope) from its own claim, so diagnostic
   reference lookups answer `403`.
@@ -542,7 +544,9 @@ localized `file` mesh source, which consumes no stream, and before the active
 consumer's first publication. Fields are `protocol` (`native`/`xds`/
 `stock_xds`), `state` (`connected`, `never_received_slice`,
 `stream_liveness_failed`, `serving_last_good` — a liveness failure is sticky
-and outranks the other three until a stream installs usable configuration),
+and outranks the other three until a stream installs usable configuration; the
+admin listener binds only after the first slice, so `never_received_slice` is
+not observable over HTTP),
 `last_attempt_outcome` (a closed-set label matching
 `ferrum_mesh_config_stream_attempts_total{outcome}`), `fallback_active` (true
 only while a stream is actually established on a non-primary endpoint),
@@ -561,6 +565,8 @@ and reason needed for node-local repair while HBONE/TCP control remains
 diagnosable.
 
 In database **and control-plane** mode, if a **full** config load is rejected by the runtime-config validation contract (a reachable backend served a semantically-invalid snapshot — e.g. a partial/direct-DB write) **or by typed SQL row decoding** (a reachable backend served an undecodable row — e.g. malformed JSON in a column) the gateway keeps serving the last known-good config **and keeps the admin API writable**: `db_available` stays true because admin writes are the in-band repair path for the offending resource. Re-enabling writes is gated on any deferred schema migration applying first, so a reachable backend whose schema is still pending keeps writes blocked while `config_rejected` stays set. The rejection also skips failover (the same invalid snapshot lives on every replica). The authenticated `/health` detail then carries `config_rejected: true` and `status: "degraded"` (the boolean detail is authenticated-only; the coarse `degraded` status is also visible unauthenticated). The flag is sticky and clears only after an accepted authoritative **full** reload (an accepted incremental poll does not clear it). While the backend is later unreachable (`admin_writes_enabled` false) the `config_rejected` detail is suppressed so it never advertises the writable repair path during an outage, even though the underlying flag remains set. A genuine connectivity failure is unaffected and still flips `admin_writes_enabled` to false. Startup still fails loudly for undecodable rows (backup bootstrap is not eligible), matching the non-transient decode policy.
+
+While `admin_writes_enabled` is false because a database poll failed, every config-database mutation (CRUD, API specs, `POST /batch`, `POST /restore`) is refused before its handler runs with `503 {"error": "Database is currently unavailable — admin API is temporarily read-only", "failure_class": "connectivity"}`. Nothing was written; retry once a poll succeeds. `failure_class` is the same retryable class restore uses for its own connectivity aborts ([admin_backup_restore.md](admin_backup_restore.md)).
 
 In **database** mode a stored `plugin_configs` row that the shared plugin **construction** gate refuses (unknown key, bad regex, out-of-range value) is **quarantined** rather than fatal **only when the plugin's failure policy is `OptionalFailOpen`** (metrics, tracing, alerting and other instrumentation; log sinks are `KeepLastKnownGood` and are never quarantined): the serving-mode full load drops that row, logs one `error!` naming the plugin, its config id, and the constructor error, omits it from the plugin cache, and raises `config_rejected`. The process therefore reaches its admin listener with the offending row still visible through `GET /plugins/config/{id}` and deletable through `DELETE /plugins/config/{id}`, which is the in-band repair path. `config_rejected` is *not* cleared by a later accepted reload that still had to quarantine a row. A refused `FailClosed` or `KeepLastKnownGood` row, and any unknown or retired plugin name, is **never** quarantined: the serving-mode load rejects the whole snapshot and the process refuses to start, because silently omitting an authentication, authorization or traffic-policy plugin would serve requests without the control the operator configured. Repair those rows out of band (directly in the database) before restarting. Control-plane mode **rejects** every unconstructible snapshot outright, so such a row is never broadcast to the data-plane fleet.
 
@@ -685,6 +691,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 
 ## ACME-Issued Certificates
 
+> **Published artifacts do not include ACME issuance.** Release images and binaries (including the `-ebpf` and `-ebpf-tools` image variants) are built with `--features cloud-secrets` and without the optional `acme` Cargo feature. On them, ACME certificate import (`/admin/tls/acme/certificates`) and `acme://` TLS sources work, but `POST /admin/tls/acme/orders`, order finalization and `POST /admin/tls/acme/renew/{cert_id}` return `501`, and `FERRUM_ACME_AUTO_RENEW_ENABLED` renews nothing. To issue or renew through Ferrum, build with the feature: `docker build --build-arg FEATURES=acme,cloud-secrets .` or `cargo build --release --features acme,cloud-secrets` (to replace an `-ebpf` or `-ebpf-tools` image, build the matching Dockerfile target, `runtime-ebpf` or `runtime-ebpf-tools`, with `--build-arg FEATURES=acme,cloud-secrets,ebpf`).
+
 Ferrum persists issued ACME certificates in the same TLS store directory used by managed TLS records. Imported records can be referenced from any TLS source field:
 
 ```bash
@@ -736,9 +744,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   http://localhost:9000/admin/tls/acme/orders
 ```
 
-Creating orders requires the optional `acme` Cargo feature. Every ACME endpoint must be an absolute `https` URL without userinfo or a fragment. Hosts must use an ordinary DNS name or a canonical IP literal; percent-encoded hosts and ambiguous legacy numeric IPv4 spellings (including integer, abbreviated, mixed-radix, and overflow forms) are rejected before DNS or network activity. Ferrum deliberately applies a fail-closed same-origin transition policy: `newNonce`, `newAccount`, `newOrder`, account, order, authorization, challenge, finalize, certificate, and optional directory endpoints must use the configured directory's normalized host and effective port. Different paths and queries are allowed; a host or port transition is rejected. Persisted credentials must contain that exact normalized directory URL and a same-origin account URL. Legacy credentials containing an embedded `urls` endpoint set are rejected and must be recreated from the configured directory.
+Creating orders requires the optional `acme` Cargo feature, which published release artifacts do not include (see the note at the top of this section). Every ACME endpoint must be an absolute `https` URL without userinfo or a fragment. Hosts must use an ordinary DNS name or a canonical IP literal; percent-encoded hosts and ambiguous legacy numeric IPv4 spellings (including integer, abbreviated, mixed-radix, and overflow forms) are rejected before DNS or network activity. Ferrum deliberately applies a fail-closed same-origin transition policy: `newNonce`, `newAccount`, `newOrder`, account, order, authorization, challenge, finalize, certificate, and optional directory endpoints must use the configured directory's normalized host and effective port. Different paths and queries are allowed; a host or port transition is rejected. Persisted credentials must contain that exact normalized directory URL and a same-origin account URL. Legacy credentials containing an embedded `urls` endpoint set are rejected and must be recreated from the configured directory.
 
-Every new ACME connection bypasses the DNS cache and has one 30-second wall-clock budget covering the complete fresh A/AAAA lookup plus all concrete TCP attempts. Ferrum screens the entire answer for non-public addresses before applying an explicit 64-address cardinality limit; mixed or excessive answers are rejected whole and never truncated. Each approved candidate is checked again immediately before its concrete socket is opened, and each attempt receives only the shared deadline's remaining time. This covers stalled resolution, candidate-count amplification, DNS rebinding, and mixed public/private answers without first-answer pinning. The original hostname remains the rustls SNI and certificate-verification identity. Redirects are not followed and any redirect response is rejected.
+Every new ACME connection bypasses the DNS cache and has one 30-second wall-clock budget covering the complete fresh A/AAAA lookup plus all concrete TCP attempts. Ferrum screens the entire answer for non-public addresses before applying an explicit 64-address cardinality limit; mixed or excessive answers are rejected whole and never truncated. Each approved candidate is checked again immediately before its concrete socket is opened, and each attempt receives only the shared deadline's remaining time. This covers stalled resolution, candidate-count amplification, DNS rebinding, and mixed public/private answers without first-answer pinning. The original hostname remains the rustls SNI and certificate-verification identity. Redirects are not followed and any redirect response is rejected. ACME endpoints must resolve to public addresses whatever `FERRUM_BACKEND_ALLOW_IPS` says; ACME CAs on private or reserved addresses (an internal step-ca, Pebble, or a Kubernetes Service) are not supported. A directory host that is such an IP literal, or a name that resolves to one, fails order creation with `400` and the egress-policy reason, never the generic `502` client error. Finalization keeps its `502` for every CA-side failure, but a host that resolves to such an address there also reports the egress-policy reason rather than `client error (Connect)`.
 
 Every ACME response body, including an issued certificate chain, is limited to 1 MiB while Hyper streams it. An oversized declared `Content-Length` is rejected before collection, and streamed/chunked responses fail as soon as they cross the cap. The identical connection, response, and endpoint boundary applies to manual order creation/finalization, persisted `order_url` values, forced renewal, and automatic renewal. A rejected operator URL returns `400 Bad Request`; a hostile endpoint discovered while processing an ACME response fails the operation without contacting that destination.
 
@@ -1199,6 +1207,8 @@ Writing a proxy (or other resource) with a new `X-Ferrum-Namespace` still isolat
 
 `GET /namespaces` stays a paginated list of **name strings** (`data: string[]`) so existing clients, including Ferrum Foundry, do not break. The list is the union of registry names and derived resource names, so nothing disappears during rollout and empty tenants appear. Viewer and operator may list and get; create, rename, and delete require `admin`. File mode and other read-only topologies return `403` on writes.
 
+Without a database, the list (and `GET /namespaces/{name}`) comes from the loaded configuration: `file` mode lists the document's namespaces, a `dp` lists the namespace its control plane serves it, and a `mesh` data plane lists the namespace of its mesh slice (the one `/health` reports as `namespace.active`).
+
 ```bash
 # List (string[] envelope — unchanged for existing clients)
 curl -H "Authorization: Bearer $TOKEN" http://localhost:9000/namespaces
@@ -1484,7 +1494,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 The Admin API validates `listen_port` at creation and update time:
 - **409 Conflict** if the port is already used by another stream proxy
 - **409 Conflict** if the port conflicts with a gateway reserved port (proxy HTTP/HTTPS, admin HTTP/HTTPS, or CP gRPC)
-- **409 Conflict** if the port is already bound by another process on the host (OS-level probe)
+- **409 Conflict** if the port is already bound by another process on the host (OS-level probe). The probe is skipped in CP mode and for a namespace this gateway does not serve (`x-ferrum-namespace-unserved`), whose listeners run on other hosts
 
 In **CP mode**, the gateway reserved port and OS-level checks are skipped since stream proxies run on remote Data Plane nodes.
 
@@ -2029,7 +2039,7 @@ through `PUT /proxies/{id}` and stay valid for any proxy in the namespace. File
 mode is unchanged: the configuration file's association arrays are the only
 attachment surface there.
 
-Disabled plugin configs are stored without plugin-specific construction, so operators can stage configuration before runtime-only prerequisites are present. For example, `basic_auth` may be created or imported with `enabled: false` before `FERRUM_BASIC_AUTH_HMAC_SECRET` is provisioned. Enabling the config performs normal construction and fails closed unless the secret is present and at least 32 bytes. The shared OpenAPI wrapper matches that admission: plugin-specific `config` schemas apply only while `enabled` is true (or omitted on `POST`, which defaults to true), and plugins whose constructors accept JSON `null` (`stdout_logging`, `prometheus_metrics`, `mtls_auth`, `compression`) document `config` as `[object, null]`.
+Disabled plugin configs are stored without plugin-specific construction, so operators can stage configuration before runtime-only prerequisites are present. For example, `basic_auth` may be created or imported with `enabled: false` before `FERRUM_BASIC_AUTH_HMAC_SECRET` is provisioned. Enabling the config performs normal construction and fails closed unless the secret is present and at least 32 bytes. The shared OpenAPI wrapper matches that admission: plugin-specific `config` schemas apply only while `enabled` is true (or omitted on `POST`, which defaults to true), and plugins whose constructors accept JSON `null` (`stdout_logging`, `prometheus_metrics`, `mtls_auth`, `compression`) document `config` as `[object, null]`. An omitted `config` is stored and validated as the empty object `{}` (the documented default), not as `null`; an explicit `null` is kept as sent. Plugins whose schema declares `config` required while enabled — those for which `{}` is not a valid config (for example `cors`, `graphql`, `request_transformer`) and those where `{}` has a consequential meaning (an empty `request_termination` config answers every request with `503`; an empty `mesh_outbound_registry` admits no egress destination) — keep refusing an omitted `config` instead of defaulting it.
 
 Global-scope requirements for `transaction_log_schema` and `prometheus_metrics` still apply while disabled.
 
@@ -2319,11 +2329,11 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 The backup output can be passed unchanged to `POST /batch` (additive) or `POST /restore` (full replacement). Backup resources always include `id`s; restore requires them, while batch generates them if a caller strips them. [admin_backup_restore.md](admin_backup_restore.md) is the full reference; in summary:
 
 - **Backup is audited unconditionally**, independent of `FERRUM_ADMIN_AUDIT_ENABLED`; if no audit sink accepts the success record, the export returns `503` with no attachment. See [Audit Log](#audit-log).
-- **Strict `resources` filter.** Malformed, duplicate, or unknown filter tokens fail closed with `400`.
+- **Strict `resources` filter.** A malformed `resources` parameter (key-only, repeated, or not strictly percent-decodable) and unknown filter tokens fail closed with `400`. Inside the one `resources=` value, empty segments and a token listed twice are ignored, so `resources=proxies,proxies` and `resources=proxies,` select the same classes as `resources=proxies`; neither can widen the export.
 - **Closed restore envelope.** `POST /restore` rejects unknown top-level keys with `400` before anything is deleted.
 - **Validate, snapshot, then replace.** Restore validates the payload and snapshots the current namespace under a persistent namespace guard before the destructive clear; if the snapshot cannot be taken it aborts with `503` before deleting anything.
 
-Two destructive-restore exceptions to know: restoring a backup without an `api_specs` section into a namespace that still holds specs requires `?confirm_api_spec_deletion=true`, and an **absent** `gateway_trust_bundles` array leaves trust untouched while a **present** one (including an empty one, which revokes) is authoritative. A full export carries the namespace's registry row (`namespace_registry`), which restore writes back only into the namespace it came from ([details](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)); stored API-spec documents go through the same extension admission a spec submit runs; `ferrum-edge validate --backup <file>` runs the same payload admission offline ([details](admin_backup_restore.md#checking-a-backup-offline--ferrum-edge-validate---backup)); and [MongoDB restore refuses malformed split identities](admin_backup_restore.md#mongodb-restore-refuses-malformed-split-identities).
+Destructive-restore exceptions to know: restoring a backup without an `api_specs` section into a namespace that still holds specs requires `?confirm_api_spec_deletion=true`, an unconditional restore on MongoDB without `FERRUM_MONGO_REPLICA_SET` requires `?confirm_non_atomic=true` (it cannot be committed atomically, so routes may briefly be served without their plugins), and an **absent** `gateway_trust_bundles` array leaves trust untouched while a **present** one (including an empty one, which revokes) is authoritative. A full export carries the namespace's registry row (`namespace_registry`), which restore writes back only into the namespace it came from ([details](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)); stored API-spec documents go through the same extension admission a spec submit runs; `ferrum-edge validate --backup <file>` runs the same payload admission offline ([details](admin_backup_restore.md#checking-a-backup-offline--ferrum-edge-validate---backup)); and [MongoDB restore refuses malformed split identities](admin_backup_restore.md#mongodb-restore-refuses-malformed-split-identities).
 
 ### Read-only configuration export (`GET /config/export`)
 
@@ -2753,8 +2763,11 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:9000/cluster
 
 Returns all currently connected Data Plane nodes and Mesh nodes. Each registry is independent: a node that subscribes to both `ConfigSync.Subscribe` (DP) and `MeshConfigSync.MeshSubscribe` (mesh) appears in both arrays with separate `connected_at` timestamps.
 
-Both subscription services require the request's trimmed `node_id` to equal the
-authenticated bearer JWT's `sub`. A mismatched identity is rejected before
+Both subscription services require the request's `node_id` to equal the
+authenticated bearer JWT's `sub` (surrounding whitespace is ignored in the
+comparison). The `node_id` must also be non-empty printable ASCII, so one with
+surrounding whitespace is still refused, with `INVALID_ARGUMENT` when it
+otherwise matches. A mismatched identity is rejected before
 registration and cannot replace another node's `GET /cluster` entry. Built-in
 DP token minting uses the node ID as `sub`; external issuers must do the same.
 
@@ -3579,7 +3592,7 @@ The endpoint is cold-path: it iterates the unified cookie-record map and identit
 
 The service-waypoint topology accepts HBONE traffic for services bound to one GAMMA waypoint. `GET /service-waypoint/services` exposes the currently installed slice projection so operators can answer "which services is this waypoint actually serving?" without inspecting raw Gateway API resources.
 
-The endpoint returns `404 Not Found` when service-waypoint topology is not active, when no mesh slice has been installed yet, or when the installed slice has no `waypoint_name`. This avoids surfacing an empty stub list on unrelated sidecar/ambient/node-waypoint/east-west/egress DPs.
+The endpoint returns `404 Not Found` when service-waypoint topology is not active, when no mesh slice has been installed yet, or when the installed slice has no `waypoint_name`. This avoids surfacing an empty stub list on unrelated sidecar/ambient/node-waypoint/east-west/egress DPs. (A mesh DP binds its admin listener only after its first slice, so the "no slice yet" case is not observable over HTTP.)
 
 ### `GET /service-waypoint/services`
 
@@ -3635,7 +3648,7 @@ Field semantics:
 curl -H "Authorization: Bearer $TOKEN" http://localhost:9000/mesh/config-drift
 ```
 
-Returns `404 Not Found` outside mesh mode (no `mesh_runtime_state`). Returns `200 OK` with zeroed `resources` and omitted `last_received_at` when mesh runtime is wired but no slice has been accepted yet — operators rely on the difference between **`404` = wrong mode** and **`200` + absent `last_received_at` = mesh mode, not converged yet**. See [docs/mesh.md](mesh.md#authoritative-config-revisions-and-stale-fallback-rejection) for revision semantics and [openapi.yaml](../openapi.yaml) for the full response schema.
+Returns `404 Not Found` outside mesh mode (no `mesh_runtime_state`). A mesh DP binds its admin listeners only after it accepts its first slice, for every `FERRUM_MESH_CONFIG_PROTOCOL`, so this endpoint is not reachable before then: the admin port refuses connections. Diagnose a DP that has not converged from its logs (see [docs/mesh.md](mesh.md#config-drift-introspection)). See [docs/mesh.md](mesh.md#authoritative-config-revisions-and-stale-fallback-rejection) for revision semantics and [openapi.yaml](../openapi.yaml) for the full response schema.
 
 ## Mesh Config Revision Reset (mesh mode)
 
@@ -3768,8 +3781,12 @@ Returns `503 Service Unavailable` when proxy state is not yet available, `404 No
 
 Dry-runs a candidate destination against the current scope. Accepts a JSON object with `host` (required) and `port` (optional). Returns whether the destination is admitted by the resolved scope. Never mutates slice state. `host` may embed a port (`reviews.alpha.svc.cluster.local:8080`, `[2001:db8::1]:443`) using the data-plane grammar (decimal 1–65535, leading zeros allowed); an explicit `port` overrides it. Any other suffix (`:0`, `:+8080`, `:http`) stays part of the host and the candidate is reported as a `deny`, matching how the `mesh_outbound_registry` plugin judges that `Host`.
 
-Because this is a non-mutating diagnostic, it remains available in read-only
-mesh and DP admin states with the standard admin JWT authentication.
+Requires an `operator` or `admin` JWT (see the role table under
+[Authentication](#authentication)); a `viewer` token gets `403`, although it
+can read `GET /mesh/egress-scope`. The route reads a request body, and every
+body-consuming admin route is role-gated before the body is buffered. Because
+it never mutates slice state, it remains available in read-only mesh and DP
+admin states.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" \
@@ -3861,7 +3878,7 @@ Response:
 
 **Disclosure surface**: the payload reveals the cross-cluster topology shape the DP participates in — remote cluster names, trust domains, networks, and per-cluster endpoint counts. It deliberately omits raw workload addresses, SPIFFE IDs, and the control-plane / federation URLs themselves (those are reported only as booleans), keeping the same sensitive detail that `/mesh/config-drift` keeps off `/metrics` behind the JWT.
 
-Returns `404 Not Found` outside mesh mode (when the mesh runtime state is not wired into the admin API). In mesh mode with nothing configured or discovered yet, both lists are empty (a `200`, not a `404`) so dashboards can poll continuously across boot.
+Returns `404 Not Found` outside mesh mode (when the mesh runtime state is not wired into the admin API). In mesh mode with nothing configured or discovered yet, both lists are empty (a `200`, not a `404`). A mesh DP binds its admin listener only after its first slice, so this endpoint is unreachable before then.
 
 ### Related environment variables
 
@@ -3874,7 +3891,7 @@ Returns `404 Not Found` outside mesh mode (when the mesh runtime state is not wi
 
 ## Mesh Runtime Overlay (mesh mode)
 
-`GET /mesh/runtime-overlay` is JWT-authenticated and mesh-only. It returns the merged xDS RTDS runtime overlay built from every `envoy.service.runtime.v3.Runtime` layer the mesh xDS client has received: each layer's top-level fields are flattened into a single keyed map, with later layers overriding earlier ones on key conflicts. Values are typed (`number` → `f64`, `string` → UTF-8 string, etc.). Returns `404` only outside mesh mode or before the first proxy-accepted slice; an active mesh that has received no RTDS layers returns `200` with an empty overlay (matching `/mesh/egress-scope`), so dashboards/health checks can poll continuously.
+`GET /mesh/runtime-overlay` is JWT-authenticated and mesh-only. It returns the merged xDS RTDS runtime overlay built from every `envoy.service.runtime.v3.Runtime` layer the mesh xDS client has received: each layer's top-level fields are flattened into a single keyed map, with later layers overriding earlier ones on key conflicts. Values are typed (`number` → `f64`, `string` → UTF-8 string, etc.). Returns `404` outside mesh mode (a mesh DP's admin listener binds only after its first slice, so no pre-slice response is observable); an active mesh that has received no RTDS layers returns `200` with an empty overlay (matching `/mesh/egress-scope`), so dashboards/health checks can poll continuously.
 
 ## Mesh Policy Denies (mesh mode)
 

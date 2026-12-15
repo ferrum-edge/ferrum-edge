@@ -414,6 +414,16 @@ fn resolve_custom_action_provider(
     }
     let display = sanitize_mesh_ext_authz_diagnostic(name);
     let root_namespace = &acc.options.istio_root_namespace;
+    if let Some(reason) = acc.mesh_config_registry.refused_provider_reason(name) {
+        return Err(invalid_resource(
+            object,
+            format!(
+                "AuthorizationPolicy provider.name {display:?} is declared in \
+                 meshConfig.extensionProviders in the Istio root namespace {root_namespace:?}, \
+                 but that entry was refused: {reason}"
+            ),
+        ));
+    }
     if acc
         .mesh_config_registry
         .is_unsupported_ext_authz_provider(name)
@@ -1587,7 +1597,14 @@ pub(crate) fn refused_request_authentication(
 /// or the mesh in the Istio root namespace: the narrowest scope that still
 /// contains every target it could name. A selector that does not parse also
 /// falls back to that scope.
-fn refused_policy_scope(options: &K8sTranslationOptions, object: &K8sObject) -> PolicyScope {
+///
+/// The status writer reports this scope from the same function (issue
+/// #7863), so the `FerrumAccepted=False` message names who the marker really
+/// applies to, sidecars included.
+pub(crate) fn refused_policy_scope(
+    options: &K8sTranslationOptions,
+    object: &K8sObject,
+) -> PolicyScope {
     let selector = if has_istio_target_refs(&object.spec) {
         None
     } else {
@@ -3353,6 +3370,19 @@ fn translate_load_balancer(
                 object,
                 "loadBalancer.consistentHash requires one of httpHeaderName, httpCookie, or useSourceIp",
             ));
+        }
+        // Ring/table tuning is accepted but not applied: Ferrum hashes onto its
+        // own consistent-hash ring (issue #7815). Keep the key list in sync
+        // with `DEFERRED_CONSISTENT_HASH_FIELDS` in `istio_status.rs`, which
+        // reports the same gap in `deferred_fields`.
+        for key in ["maglev", "ringHash", "minimumRingSize"] {
+            if ch.get(key).is_some_and(|v| !v.is_null()) {
+                acc.warnings.push(format!(
+                    "DestinationRule {:?}/{:?}: loadBalancer.consistentHash.{key} is accepted \
+                     but not applied; Ferrum uses its own consistent-hash ring",
+                    object.metadata.namespace, object.metadata.name
+                ));
+            }
         }
         return Ok(MeshLoadBalancer::ConsistentHash(MeshConsistentHash {
             http_header_name,
@@ -6327,12 +6357,45 @@ fn unsupported_match_paths(http: &Value) -> Vec<Option<String>> {
     paths
 }
 
+/// Whether an `http[]` route names a DestinationRule subset on any of its
+/// destinations (issue #7862).
+///
+/// Ferrum does not select a subset from an HTTP route: every destination
+/// resolves to the whole Service, so a subset split or a header match to a
+/// subset is served by all of the Service's endpoints. The translator warns
+/// and the status writer reports the field in `deferred_fields` from this one
+/// predicate, so the omission is never silent.
+pub(crate) fn virtual_service_route_subset_is_deferred(http: &Value) -> bool {
+    http.get("route")
+        .and_then(Value::as_array)
+        .is_some_and(|routes| {
+            routes.iter().any(|route| {
+                route
+                    .get("destination")
+                    .and_then(|destination| destination.get("subset"))
+                    .is_some_and(|subset| !subset.is_null())
+            })
+        })
+}
+
 fn route_backends(
     object: &K8sObject,
     http: &Value,
     acc: &mut K8sAccumulator,
     route_index: usize,
 ) -> Result<Vec<RouteBackend>, K8sTranslateError> {
+    if virtual_service_route_subset_is_deferred(http) {
+        // Reported in `deferred_fields` by the status writer.
+        crate::warn_sampled!(
+            namespace = %sanitize_startup_cause(
+                format!("{:?}", object.metadata.namespace.to_string()),
+                &[]
+            ),
+            name = %sanitize_startup_cause(format!("{:?}", object.metadata.name.to_string()), &[]),
+            "VirtualService http[].route[].destination.subset is not translated; the route is \
+             served by every endpoint of the destination Service, not only the subset's"
+        );
+    }
     let mut backends = Vec::new();
     let routes: Vec<_> = http
         .get("route")
@@ -7905,13 +7968,20 @@ fn workload_ports(object: &K8sObject) -> Result<Vec<WorkloadPort>, K8sTranslateE
 /// takes the datagram lanes (in-mesh UDP capture/egress and the external-UDP
 /// egress allowlist, issue #3263). Unrecognized tokens (e.g. `sctp`) stay
 /// `Unknown`.
+///
+/// `https` maps to `Tls`, as the Kubernetes Service `appProtocol` hint
+/// (`core::app_protocol_from_hint`) and the Gateway API listener classifier
+/// already do, and as Istio treats `HTTPS` like `TLS` on a sidecar. Leaving it
+/// in the `Unknown` catch-all made the EgressGateway dial a port declared
+/// `HTTPS` in plaintext unless a DestinationRule originated TLS; as `Tls` the
+/// gateway always re-originates verified TLS to it.
 fn app_protocol(value: Option<&str>) -> AppProtocol {
     match value.unwrap_or_default().to_ascii_lowercase().as_str() {
         "http" => AppProtocol::Http,
         "http2" => AppProtocol::Http2,
         "grpc" => AppProtocol::Grpc,
         "tcp" => AppProtocol::Tcp,
-        "tls" => AppProtocol::Tls,
+        "tls" | "https" => AppProtocol::Tls,
         "udp" => AppProtocol::Udp,
         // Same L4 transport as `udp`; selects frontend DTLS termination on a
         // NodeWaypoint UDP listener (issue #3286). Every UDP-family predicate
@@ -7976,7 +8046,8 @@ pub(crate) fn service_entry_endpoint_is_network_gateway_only(endpoint: &Value) -
 /// translator uses and mirrors the EgressGateway materializer's stream/HTTP
 /// split (`egress_is_stream_protocol` in `src/modes/mesh/mod.rs`) minus the
 /// UDP lane, which [`service_entry_port_protocol_is_udp`] reports separately.
-/// `tls` is HTTP-family there, so it is HTTP-family here.
+/// `tls` (and `https`, which classifies as `Tls`) is HTTP-family there, so it
+/// is HTTP-family here.
 pub(crate) fn service_entry_port_protocol_is_stream_family(protocol: Option<&str>) -> bool {
     matches!(
         app_protocol(protocol),
@@ -8031,13 +8102,97 @@ pub(crate) fn service_entry_spec_has_unresolvable_stream_wildcard_host_with_endp
         .any(|host| egress_host_is_unresolvable_wildcard(host.trim(), resolution, endpoint_count))
 }
 
+/// Whether a raw Istio `ServiceEntry` spec carries a wildcard `spec.hosts[]`
+/// element on an HTTP-family port under `resolution: STATIC` with no usable
+/// endpoint (issue #7805).
+///
+/// HTTP-family dispatch concretizes a wildcard target from the request
+/// authority only for `DNS`/`NONE`. `STATIC` dials the declared endpoints and
+/// never falls back to the route host, so with no active endpoint the
+/// materializer has no target and refuses the host (the
+/// [`egress_host_is_unresolvable_wildcard`] case under `STATIC`).
+/// `endpoint_count` is the active (non-drained) endpoint count, as for the
+/// stream predicate above.
+pub(crate) fn service_entry_spec_has_unresolvable_static_http_wildcard_host(
+    spec: &Value,
+    endpoint_count: usize,
+) -> bool {
+    if service_entry_resolution(spec) != Some(Resolution::Static) {
+        return false;
+    }
+    let has_http_family_port = spec
+        .get("ports")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|port| {
+            let protocol = port.get("protocol").and_then(Value::as_str);
+            !service_entry_port_protocol_is_stream_family(protocol)
+                && !service_entry_port_protocol_is_udp(protocol)
+        });
+    has_http_family_port
+        && spec
+            .get("hosts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|host| {
+                egress_host_is_unresolvable_wildcard(
+                    host.trim(),
+                    Resolution::Static,
+                    endpoint_count,
+                )
+            })
+}
+
+/// Whether a raw Istio `ServiceEntry` spec carries a wildcard `spec.hosts[]`
+/// element on a UDP/DTLS port (issue #7805). The datagram egress materializer
+/// refuses EVERY wildcard host, under any resolution: a UDP destination is
+/// matched by exact CONNECT authority, which a wildcard can never be.
+pub(crate) fn service_entry_spec_has_udp_wildcard_host(spec: &Value) -> bool {
+    service_entry_spec_has_udp_port(spec)
+        && spec
+            .get("hosts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|host| host.contains('*'))
+}
+
+/// Whether a raw Istio `ServiceEntry` spec carries a UDP/DTLS port AND at least
+/// one non-wildcard host, i.e. a host the datagram lanes may serve under their
+/// documented conditions.
+pub(crate) fn service_entry_spec_has_udp_exact_host(spec: &Value) -> bool {
+    service_entry_spec_has_udp_port(spec)
+        && spec
+            .get("hosts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|host| !host.trim().is_empty() && !host.contains('*'))
+}
+
+fn service_entry_spec_has_udp_port(spec: &Value) -> bool {
+    spec.get("ports")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|port| {
+            service_entry_port_protocol_is_udp(port.get("protocol").and_then(Value::as_str))
+        })
+}
+
 /// Map a Sidecar `ingress[].port.protocol` string to the `AppProtocol` carried on
 /// [`MeshSidecarIngress`], distinguishing a recognized protocol from an
 /// unrecognized one.
 ///
-/// Unlike the generic [`app_protocol`] (which collapses BOTH `https` and a typo
-/// like `HTPS` — and a missing value — to `AppProtocol::Unknown`, the HTTP-family
-/// catch-all), this classifier is fail-closed for a custom inbound listener:
+/// Unlike the generic [`app_protocol`] (which collapses a typo like `HTPS` —
+/// and a missing value — to `AppProtocol::Unknown`, the HTTP-family catch-all,
+/// and maps `https` to the egress `Tls` class), this classifier is fail-closed
+/// for a custom inbound listener:
 ///
 /// - Recognized HTTP-family tokens → HTTP/Http2/Grpc (HTTP inbound routes).
 /// - Recognized stream-family tokens (`tcp`/`tls`/db) → their `AppProtocol`
@@ -8692,7 +8847,7 @@ fn telemetry_tracing_provider(
         if let Some(provider) = acc.mesh_config_registry.tracing_provider(name).cloned() {
             return Ok(Some(provider));
         }
-        warn_missing_mesh_config_provider(acc, object, name);
+        warn_missing_mesh_config_provider(acc, object, name, "spec.tracing[].providers[].name");
         return Ok(None);
     }
     let provider = match name {
@@ -8744,6 +8899,16 @@ fn telemetry_tracing_provider(
                 "{}",
                 sanitize_startup_cause(&warning, &[])
             );
+            record_skipped_tracing_provider(
+                acc,
+                object,
+                format!("spec.tracing[].providers[].name\0{other}"),
+                format!(
+                    "spec.tracing[].providers[].name: {} is not a recognised inline provider \
+                     type (supported: zipkin/datadog/lightstep/opentelemetry); provider skipped",
+                    status_provider_name(other)
+                ),
+            );
             acc.warnings.push(warning);
             return Ok(None);
         }
@@ -8764,14 +8929,68 @@ fn default_telemetry_tracing_providers(
         if let Some(provider) = acc.mesh_config_registry.tracing_provider(&name).cloned() {
             providers.push(provider);
         } else {
-            warn_missing_mesh_config_provider(acc, object, &name);
+            warn_missing_mesh_config_provider(
+                acc,
+                object,
+                &name,
+                "meshConfig.defaultProviders.tracing",
+            );
         }
     }
     providers
 }
 
-fn warn_missing_mesh_config_provider(acc: &mut K8sAccumulator, object: &K8sObject, name: &str) {
-    let warning = if acc.mesh_config_registry.is_known_non_tracing_provider(name) {
+/// Longest provider name echoed into a Telemetry status entry; longer names
+/// are truncated so one object cannot bloat its own status.
+const STATUS_PROVIDER_NAME_MAX_CHARS: usize = 253;
+
+/// Render an operator-supplied provider name for a status entry: Debug-quoted
+/// (control characters escaped) and bounded.
+fn status_provider_name(name: &str) -> String {
+    let mut bounded: String = name.chars().take(STATUS_PROVIDER_NAME_MAX_CHARS).collect();
+    if bounded.len() < name.len() {
+        bounded.push('…');
+    }
+    format!("{bounded:?}")
+}
+
+/// Record one skipped tracing provider for the Telemetry's status
+/// `deferred_fields` (issue #7814). `key` identifies the reference in full
+/// (field and untruncated provider name) so two names that render alike are
+/// still counted separately.
+fn record_skipped_tracing_provider(
+    acc: &mut K8sAccumulator,
+    object: &K8sObject,
+    key: String,
+    entry: String,
+) {
+    acc.telemetry_skipped_tracing_providers
+        .entry((
+            object.metadata.namespace.clone(),
+            object.metadata.name.clone(),
+        ))
+        .or_default()
+        .record(key, entry);
+}
+
+fn warn_missing_mesh_config_provider(
+    acc: &mut K8sAccumulator,
+    object: &K8sObject,
+    name: &str,
+    field: &str,
+) {
+    let refused = acc
+        .mesh_config_registry
+        .refused_provider_reason(name)
+        .is_some();
+    let known_non_tracing = acc.mesh_config_registry.is_known_non_tracing_provider(name);
+    let warning = if let Some(reason) = acc.mesh_config_registry.refused_provider_reason(name) {
+        format!(
+            "Telemetry {:?}/{:?} references meshConfig extensionProvider {:?} whose entry was \
+             refused ({reason}); provider skipped",
+            object.metadata.namespace, object.metadata.name, name
+        )
+    } else if known_non_tracing {
         format!(
             "Telemetry {:?}/{:?} references meshConfig extensionProvider {:?} which is \
              declared but \
@@ -8795,6 +9014,26 @@ fn warn_missing_mesh_config_provider(acc: &mut K8sAccumulator, object: &K8sObjec
         provider_name = %sanitize_startup_cause(format!("{:?}", name.to_string()), &[]),
         "{}",
         sanitize_startup_cause(&warning, &[])
+    );
+    // The refusal reason itself is in the warning above; the status entry
+    // stays bounded (issue #7864 poisons a refused name rather than treating
+    // it as undeclared).
+    let reason = if refused {
+        "is declared in meshConfig.extensionProviders but its entry was refused"
+    } else if known_non_tracing {
+        "is declared in meshConfig.extensionProviders but is not a tracing provider type \
+         Ferrum supports (zipkin/datadog/lightstep/opentelemetry)"
+    } else {
+        "is not declared in meshConfig.extensionProviders"
+    };
+    record_skipped_tracing_provider(
+        acc,
+        object,
+        format!("{field}\0{name}"),
+        format!(
+            "{field}: {} {reason}; provider skipped",
+            status_provider_name(name)
+        ),
     );
     acc.warnings.push(warning);
 }
@@ -9922,6 +10161,21 @@ mod tests {
         assert_eq!(app_protocol(Some("tcp")), AppProtocol::Tcp);
         assert_eq!(app_protocol(Some("sctp")), AppProtocol::Unknown);
         assert_eq!(app_protocol(None), AppProtocol::Unknown);
+    }
+
+    #[test]
+    fn app_protocol_classifies_https_as_tls() {
+        // `HTTPS` is a recognized Istio port protocol, not the `Unknown`
+        // catch-all: it classifies as `Tls` like the Kubernetes Service and
+        // Gateway API classifiers, so the EgressGateway re-originates TLS to
+        // it. A misspelling still stays `Unknown`.
+        assert_eq!(app_protocol(Some("HTTPS")), AppProtocol::Tls);
+        assert_eq!(app_protocol(Some("https")), AppProtocol::Tls);
+        assert_eq!(app_protocol(Some("TLS")), AppProtocol::Tls);
+        assert_eq!(app_protocol(Some("HTPS")), AppProtocol::Unknown);
+        // Still HTTP-family for the status writer's stream/wildcard checks.
+        assert!(!service_entry_port_protocol_is_stream_family(Some("HTTPS")));
+        assert!(!service_entry_port_protocol_is_udp(Some("HTTPS")));
     }
 
     #[test]

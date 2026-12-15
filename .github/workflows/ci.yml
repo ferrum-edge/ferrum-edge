@@ -956,7 +956,7 @@ jobs:
           shared-key: "ci-debug"
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest
 
@@ -1052,7 +1052,7 @@ jobs:
           shared-key: "ci-debug"
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest
 
@@ -1210,7 +1210,7 @@ jobs:
           shared-key: "ci-debug"
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest
 
@@ -1433,6 +1433,7 @@ jobs:
               integration::mesh_l7_routing_tests
               integration::mesh_l4_weighted_routing_tests
               integration::mesh_topology_hbone_tests
+              integration::mesh_prometheus_exporter_tests
               integration::mesh_authz_e2e_tests
               integration::mesh_authz_negative_match_tests
               integration::mesh_ext_authz_custom_tests
@@ -1535,7 +1536,7 @@ jobs:
         # Same prebuilt-binary install action as `test-functional`. Nextest
         # gives us per-test process isolation, OR'd substring filters via
         # positional args, and a much nicer progress UI than libtest.
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest
 
@@ -1881,7 +1882,7 @@ jobs:
           toolchain: stable
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           # Pinned to the version the deny.toml schema was validated against, so
           # a future cargo-deny release can't silently change gate behavior.
@@ -2092,12 +2093,14 @@ jobs:
           shared-key: "ci-vendor-patches"
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest
 
-      - name: Run vendored h3 frame-drain regressions
-        run: cargo test --manifest-path vendor/h3-0.0.8-ferrum-patched/Cargo.toml --lib frame
+      - name: Run vendored h3 frame-drain and header-section regressions
+        run: |
+          cargo test --manifest-path vendor/h3-0.0.8-ferrum-patched/Cargo.toml --lib frame
+          cargo test --manifest-path vendor/h3-0.0.8-ferrum-patched/Cargo.toml --lib headers
 
       - name: Run vendored tungstenite raw-takeover and parser-policy regressions
         run: |
@@ -2115,6 +2118,14 @@ jobs:
 
       - name: Run vendored dimpl DTLS 1.3 CertificateRequest regression
         run: cargo test --manifest-path vendor/dimpl-0.6.1-ferrum-patched/Cargo.toml --lib certificate_request_omits_empty_certificate_authorities
+
+      - name: Run vendored dimpl ClientHello offer regressions
+        # Issue #7646: a cookie retry must re-send the first ClientHello's
+        # offer (backported algesten/dimpl#184), and `offer_srtp(false)`
+        # must keep `use_srtp` out of every ClientHello (dimpl patch 002).
+        run: |
+          cargo test --manifest-path vendor/dimpl-0.6.1-ferrum-patched/Cargo.toml --test auto client_retry
+          cargo test --manifest-path vendor/dimpl-0.6.1-ferrum-patched/Cargo.toml --test auto srtp_offer
 
       - name: Run vendored sqlx-core exclusive-root-CA regressions
         # `verify-ca` waives only the hostname check, so a configured
@@ -2384,6 +2395,7 @@ jobs:
               functional_h3_drain_refusal_hooks_test
               functional_h3_grpc_streaming_test
               functional_h3_local_policy_test
+              functional_h3_malformed_request_test
               functional_header_limits_test
               functional_load_testing_replay_test
               functional_mcp_aggregate_sse_test
@@ -2478,7 +2490,7 @@ jobs:
         # Nextest's process-per-test model isolates port/process contention
         # and ships built-in slow-test + retry support, which fits this E2E
         # suite better than libtest's shared-process scheduler.
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest
 
@@ -3113,7 +3125,7 @@ jobs:
           toolchain: stable
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest
 
@@ -5215,11 +5227,17 @@ jobs:
               echo "::error title=Gateway CP secret not via valueFrom::${name} must be a Secret reference in cp-values.yaml"
               exit 1
             fi
-            if ! grep -A5 "name: ${name}" "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-rendered.yaml" | grep -q 'valueFrom:'; then
-              echo "::error title=Gateway DP secret not via valueFrom::${name} must use a Secret reference in dp-values.yaml"
-              exit 1
-            fi
           done
+          if ! grep -A5 "name: FERRUM_CP_DP_GRPC_JWT_SECRET" "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-rendered.yaml" | grep -q 'valueFrom:'; then
+            echo "::error title=Gateway DP secret not via valueFrom::FERRUM_CP_DP_GRPC_JWT_SECRET must use a Secret reference in dp-values.yaml"
+            exit 1
+          fi
+          # A data plane must never be handed the control plane's admin JWT
+          # signing secret: the DP example renders no FERRUM_ADMIN_JWT_SECRET.
+          if grep -Fq 'name: FERRUM_ADMIN_JWT_SECRET' "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-rendered.yaml"; then
+            echo "::error title=Gateway DP example carries an admin JWT secret::dp-values.yaml must not give data planes FERRUM_ADMIN_JWT_SECRET"
+            exit 1
+          fi
           # database/cp mode without an admin JWT secret must fail render.
           if helm template ferrum ./charts/ferrum-gateway --namespace ferrum \
             --set mode=database --set database.type=sqlite \
@@ -5230,18 +5248,17 @@ jobs:
             exit 1
           fi
           grep -F 'admin.jwtSecret requires exactly one of' "$RUNNER_TEMP/ferrum-gateway-helm-results/missing-admin-jwt.err"
-          # DP also creates the admin JWT manager at startup and must not render
-          # without an admin JWT source.
-          if helm template ferrum-dp ./charts/ferrum-gateway --namespace ferrum \
+          # DP admin JWT is optional (the read-only DP admin plane generates a
+          # random key), so a DP never has to hold the CP's admin secret.
+          helm template ferrum-dp ./charts/ferrum-gateway --namespace ferrum \
             --set mode=dp \
             --set-string dp.cpGrpcUrls=https://ferrum-cp.example:50051 \
             --set grpc.jwtSecret.existingSecret.name=ferrum-grpc-credentials \
-            > "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-missing-admin-jwt.yaml" \
-            2> "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-missing-admin-jwt.err"; then
-            echo "::error title=Missing DP admin JWT rendered successfully::dp mode must require an admin JWT source"
+            > "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-without-admin-jwt.yaml"
+          if grep -Fq 'name: FERRUM_ADMIN_JWT_SECRET' "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-without-admin-jwt.yaml"; then
+            echo "::error title=DP without admin JWT rendered one::dp mode must not invent an admin JWT source"
             exit 1
           fi
-          grep -F 'admin.jwtSecret requires exactly one of' "$RUNNER_TEMP/ferrum-gateway-helm-results/dp-missing-admin-jwt.err"
           # Required JWTs may be supplied through the documented _FILE path.
           helm template ferrum-dp ./charts/ferrum-gateway --namespace ferrum \
             --set mode=dp \

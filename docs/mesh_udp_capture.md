@@ -62,10 +62,13 @@ per-datagram recoverable original address, and there is no UDP equivalent of
   mis-captured as egress. There is no host-netns-safe `addrtype`-style
   discriminator, so the **node-agent's host-netns iptables fallback emits NO UDP
   TPROXY rules** (`CaptureConfig::host_netns` short-circuits
-  `udp_tproxy_commands_for_family`) and logs the limitation when
-  `FERRUM_MESH_CAPTURE_UDP_ENABLED=true`. The node-agent has no UDP listener
+  `udp_tproxy_commands_for_family`); it logs nothing specific about UDP for this,
+  because it never owns UDP capture in any mode. The node-agent has no UDP listener
   either, and rules without a socket are a black hole, so it stays out of the UDP
-  datapath entirely; **eBPF does not cover UDP** — the eBPF capture programs are
+  datapath entirely. A node in iptables fallback therefore changes nothing for
+  Sidecar UDP, which the injector captures in the pod netns, and an Ambient
+  node-agent whose UDP lifecycle registry is configured refuses to start in
+  fallback rather than leave pod UDP uncaptured (#2013); **eBPF does not cover UDP** — the eBPF capture programs are
   `connect()`-cgroup-hooked and TCP-only (no UDP hooks; see the node-waypoint
   UDP/DTLS limitation in [mesh.md](mesh.md#limitations-and-not-supported)). What DOES capture UDP in the host namespace is the
   mesh proxy's **host-network UDP capture path**
@@ -95,8 +98,9 @@ per-datagram recoverable original address, and there is no UDP equivalent of
   `|| true` (a failed add aborts the script). Only the delete-before-add stays
   best-effort. **Idempotent setup:** `ip rule add` appends, so the rule is assigned
   the explicit priority (`100`) and is delete-by-priority **before** add (and the
-  route is delete-before-add), so a node-agent fallback crash/retry before cleanup
-  never stacks a duplicate rule. **Routing installed BEFORE the PREROUTING jumps.**
+  route is delete-before-add), so a re-run of the setup script (an init-container
+  restart, or an Ambient per-pod producer retry before cleanup) never stacks a
+  duplicate rule. **Routing installed BEFORE the PREROUTING jumps.**
   The `ip rule`/`ip route` plumbing is emitted **before** the two `mangle
   PREROUTING -j FERRUM_MESH_UDP_*` jumps (which is what actually starts steering UDP
   into the chains). The injector init container runs the whole `set -e` script with
@@ -104,8 +108,9 @@ per-datagram recoverable original address, and there is no UDP equivalent of
   rule`/`ip route` would leave the pod with TPROXY chains live but no policy routing
   — the exact half-installed black-hole this design avoids. Emitting routing first
   means a routing failure aborts the `set -e` script before any capture is wired
-  (the chains/rules are inert until the jumps are appended last); the node-agent's
-  sequential runner gets the same ordering. The mark (default `0x733`, 1843) is **Ferrum-owned
+  (the chains/rules are inert until the jumps are appended last); the Ambient
+  per-pod producer runs the same script in each enrolled pod netns and gets the
+  same ordering. The mark (default `0x733`, 1843) is **Ferrum-owned
   and deliberately NOT Istio's conventional TPROXY mark `0x539`**: Ferrum's
   higher-priority fwmark rule (priority `100`) matches the mark and steers it to
   the Ferrum table, so defaulting to `0x539` would hijack a co-resident Istio's
@@ -161,7 +166,9 @@ per-datagram recoverable original address, and there is no UDP equivalent of
   with no UDP relay (EastWestGateway / EgressGateway / waypoints) would divert the
   pod's UDP into a listener with no relay and **black-hole every captured
   datagram**; instead, such a topology with the flag set logs a **one-time
-  warning** and emits **no** capture listener, leaving UDP **un-captured** (it
+  warning** at mesh startup (`FERRUM_MESH_CAPTURE_UDP_ENABLED is set but UDP
+  egress is only supported on the Ambient ... and Sidecar ... topologies`, with a
+  `topology` field) and emits **no** capture listener, leaving UDP **un-captured** (it
   passes through) rather than captured-then-dropped. (The injector/init
   TPROXY-rule emission for a Sidecar pod is gated to MATCH this — see "Default
   OFF" above: the injector installs the UDP rules and sets the UDP-enable env
@@ -393,7 +400,17 @@ per-datagram recoverable original address, and there is no UDP equivalent of
   RETURN** and clears only the implicit sidecar-port exclude defaults — there is no
   co-located proxy in the pod netns to exclude, so all app UDP egress is captured
   unless the operator explicitly set `FERRUM_MESH_CAPTURE_EXCLUDE_PORTS`; keeping the
-  sidecar's `1337` or implicit port exclusions here would fail OPEN.
+  sidecar's `1337` or implicit port exclusions here would fail OPEN. The one exception
+  is DNS: every UDP capture chain and fail-closed guard RETURNs destination port 53
+  (`capture::udp_exclude_ports`, issue #7852), because cluster DNS is never a mesh UDP
+  destination and capturing it would drop every lookup.
+  `FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED=true` keeps DNS captured (for a mesh UDP
+  Service on port 53); the injector reads it too. The Sidecar inbound catch-all
+  RETURNs conntrack-established replies from
+  every UDP-excluded port, so the reply to an uncaptured query is not TPROXY'd into
+  the app's own socket and dropped. This does not reach the node-agent's BPF
+  UDP-not-ready gate above: until the pod's UDP capture is ready, its DNS is dropped
+  with the rest of its UDP.
   **Scoped policy:** the registry-derived source workload SPIFFE ID and pod UID are
   fixed per capture manager and stamped into the already-authenticated HBONE baggage
   on every `udp` CONNECT. Destination `mesh_authz` evaluates the `udp` CONNECT against

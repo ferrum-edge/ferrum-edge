@@ -914,6 +914,36 @@ async fn seed_rotating_consumer(base: &str, entries: &[&str]) {
     .await;
 }
 
+/// Issue #7715: with the default cap of 2 and two stored keys, the refused
+/// append reports the stored count (2), not the post-append length (3), and
+/// stores nothing.
+#[tokio::test]
+async fn credential_cap_refusal_reports_the_stored_count() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = make_store(&dir).await;
+    let (base, _shutdown) = start_admin(admin_state(db.clone(), JWT_SECRET)).await;
+    seed_rotating_consumer(&base, &[ENTRY_A, ENTRY_B]).await;
+
+    let refused = send(
+        Method::POST,
+        &base,
+        "/consumers/rotating/credentials/keyauth",
+        &admin_token(),
+        None,
+        Some(&json!({"key": ENTRY_C})),
+    )
+    .await;
+    assert_eq!(refused.status, 400, "over-cap append: {}", refused.body);
+    assert_eq!(
+        refused.body["error"].as_str().unwrap_or_default(),
+        "Cannot exceed 2 credentials per type (currently 2; this append would make 3)",
+    );
+    assert!(
+        stored_entries(db.as_ref()).await == [ENTRY_A, ENTRY_B],
+        "a refused append stores nothing"
+    );
+}
+
 /// The race from issue #7393. The operator reads `[A, B]` and selects index 0
 /// to revoke A. Before the delete lands, automation removes A and appends C,
 /// so index 0 is now B. The operator's delete carries the tag of the read it
@@ -3185,6 +3215,29 @@ async fn assert_mongo_legacy_consumer_tags(db: Arc<dyn DatabaseBackend>, raw: &m
             "changed.example.com"
         );
     }
+}
+
+/// Issue #7718: standalone MongoDB cannot serve deployment snapshots and
+/// answers `501`. A snapshot read never opens a mutation transaction, so the
+/// acknowledgement must say `durable: not_started`, not `not_committed`. The
+/// refusal precedes any I/O, so an unconnected standalone store exercises the
+/// real handler path.
+#[tokio::test]
+async fn standalone_mongo_deployment_snapshot_refusal_reports_not_started() {
+    let store = ferrum_edge::_test_support::mongo_store_new_unconnected_for_test(vec![]).unwrap();
+    let (base, _shutdown) = start_admin(admin_state(Arc::new(store), JWT_SECRET)).await;
+
+    let refused = get(&base, "/deployment-snapshot").await;
+    assert_eq!(refused.status, 501, "standalone snapshot: {}", refused.body);
+    assert_eq!(
+        refused.body,
+        json!({
+            "error": "Deployment authority or dependency graph is unsupported",
+            "durable": "not_started",
+            "live": "unconfirmed",
+            "recovery_cleanup_authorized": false,
+        })
+    );
 }
 
 #[tokio::test]

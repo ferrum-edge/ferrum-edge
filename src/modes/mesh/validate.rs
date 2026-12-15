@@ -16,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::conf_file::resolve_ferrum_var;
+use crate::config::conf_file::{resolve_ferrum_mode_var, resolve_ferrum_var};
 use crate::modes::mesh::MeshConfigProtocol;
 use crate::modes::mesh::config_consumer::file_source::probe_localized_mesh_file_document;
 
@@ -64,7 +64,7 @@ fn native_or_xds_spec_conflict(protocol: MeshConfigProtocol) -> String {
 }
 
 fn mode_is_mesh() -> bool {
-    resolve_ferrum_var("FERRUM_MODE").is_some_and(|mode| mode.trim().eq_ignore_ascii_case("mesh"))
+    resolve_ferrum_mode_var().is_some_and(|mode| mode.trim().eq_ignore_ascii_case("mesh"))
 }
 
 fn explicit_mesh_config_protocol() -> Result<Option<MeshConfigProtocol>, String> {
@@ -263,6 +263,26 @@ impl MeshValidateInventory {
     pub fn surviving(&self) -> usize {
         self.workloads + self.services + self.policies
     }
+}
+
+/// Run the slice-to-config preparation `run` applies to a localized mesh file
+/// before installing it (plugin injection, materialization, DestinationRule
+/// projection), discarding the result (issue #7766). This is where `run`
+/// refuses, for example, a DestinationRule `ISTIO_MUTUAL` that a CA backend
+/// cannot serve; without it `validate` passed a document `run` refuses. Binds
+/// nothing and starts no task.
+pub fn prepare_localized_slice_for_validate(
+    slice: &crate::modes::mesh::slice::MeshSlice,
+    runtime: &crate::modes::mesh::MeshRuntimeConfig,
+) -> Result<(), anyhow::Error> {
+    let empty_federation_snapshot = super::federation::FederationSnapshot::default();
+    super::gateway_config_from_mesh_slice_with_federation(
+        slice,
+        runtime,
+        Some(&empty_federation_snapshot),
+        None,
+    )
+    .map(|_| ())
 }
 
 /// Localized-slice load used only by `ferrum-edge validate`.

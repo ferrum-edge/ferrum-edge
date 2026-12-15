@@ -6078,8 +6078,15 @@ impl AdminResource for Proxy {
             let transport_changed = existing
                 .map(|proxy| proxy.dispatch_kind.is_udp() != resource.dispatch_kind.is_udp())
                 .unwrap_or(false);
+            // The OS probe asks whether *this host* can bind the port. A
+            // namespace this process does not serve is bound by another fleet
+            // on other hosts, never here, so this host's sockets (including
+            // this gateway's own listener for its namespace) say nothing
+            // about it (issue #7716). In-namespace port uniqueness is still
+            // enforced by the stream-proxy validation above.
             let should_probe = (existing.is_none() || port_changed || transport_changed)
-                && !shares_existing_stream_port;
+                && !shares_existing_stream_port
+                && super::namespace_served_by_local_data_plane(state, namespace);
             if should_probe
                 && let Err(error) = check_port_available(
                     port,
@@ -6457,9 +6464,11 @@ fn backend_tls_material_references<'a>(
 /// Where the `ns` claim is an authorization boundary, an `operator` may
 /// therefore name only inline PEM, `system://`, or a `k8s://` Secret in the
 /// addressed namespace. The check never resolves the reference, so its answer
-/// does not depend on whether the material exists. A reference already stored
-/// on the resource is left alone, so an unrelated update does not fail on
-/// material an `admin` configured.
+/// does not depend on whether the material exists. A shared-store key prefix
+/// (`redis_key_prefix`) must be the addressed namespace or start with
+/// `<addressed namespace>:` so it cannot reach another namespace's keys. A reference already stored on the resource
+/// is left alone, so an unrelated update does not fail on material an `admin`
+/// configured.
 fn tls_reference_refusal<R: AdminResource>(
     state: &AdminState,
     actor: &AuditActor,
@@ -6516,6 +6525,15 @@ fn tls_reference_refusal<R: AdminResource>(
                     "`{field}`: gateway filesystem paths and native library settings are not \
                      available to namespace-scoped configuration"
                 ));
+            }
+            ScopedReferenceClass::NamespacedKeyPrefix => {
+                if !scoped_references::key_prefix_is_namespaced(value, namespace) {
+                    return refuse(format!(
+                        "`{field}`: namespace-scoped configuration may only use a shared-store \
+                         key prefix that is `{namespace}` or starts with `{namespace}:`, so it \
+                         cannot reach another namespace's keys"
+                    ));
+                }
             }
         }
     }

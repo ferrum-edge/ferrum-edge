@@ -6548,7 +6548,19 @@ fn build_phase_data(plugins: &[Arc<dyn Plugin>]) -> PluginPhaseData {
         | PluginCapabilities::HAS_QUERY_READING_TRIGGER
         | PluginCapabilities::HAS_AFTER_PROXY_HOOK
         | PluginCapabilities::HAS_TERMINAL_SUMMARY_CONSUMER;
+    // `geo_restriction` writes `x-geo-country` into `ctx.headers` during
+    // `on_request_received` on the materialized path, whereas passthrough holds
+    // it in private state until dispatch. If an auth plugin on the same chain
+    // also reads `x-geo-country` as a credential header, keep the chain on the
+    // materialized path so credential lookup sees the exact same header state.
+    let geo_credential_header_overlap = plugins
+        .iter()
+        .any(|p| is_builtin_named(p, "geo_restriction"))
+        && request_headers_to_redact
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("x-geo-country"));
     if supports_request_header_passthrough
+        && !geo_credential_header_overlap
         && (caps & passthrough_blocked_caps) == 0
         && backend_path.is_empty()
         && grpc_deadline.is_empty()

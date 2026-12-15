@@ -25,6 +25,13 @@
 //!   [`CpAuthority::Reconnecting`] and does not latch; a DP whose reconnect
 //!   attempt actually failed is [`CpAuthority::Lost`] and latches the instant
 //!   the applied snapshot reaches the bound.
+//! * A connected CP is authoritative only while it can reach its own
+//!   configuration source (issue #7639). A CP that has lost its database keeps
+//!   its stream up and serves cached configuration, and it reports that on
+//!   every frame (`ConfigUpdate.config_source_stale_ms`). While the attached CP
+//!   reports an unavailable source, the bound is measured from that CP's last
+//!   successful source sync instead of being suspended, and a snapshot applied
+//!   from such a CP is dated at that sync, not at the apply.
 //! * Once the DP has gone stale, recovery requires an applied snapshot.
 //!   Reconnecting alone does not restore readiness or traffic admission — the
 //!   sticky flag clears in `record_snapshot_applied` and nowhere else.
@@ -136,8 +143,8 @@ impl StaleAction {
             "fail_closed" => Ok(Self::FailClosed),
             "readiness_only" => Ok(Self::ReadinessOnly),
             other => Err(format!(
-                "FERRUM_DP_CONFIG_STALE_ACTION must be 'fail_closed' or \
-                 'readiness_only', got '{other}'"
+                "FERRUM_DP_CONFIG_STALE_ACTION must be `fail_closed` or \
+                 `readiness_only`, got {other:?}"
             )),
         }
     }
@@ -167,10 +174,13 @@ pub enum CpAuthority {
     /// attempt has not resolved yet. The DP does not latch stale here: a
     /// successful handoff to a fallback or alternate CP must not blip traffic.
     Reconnecting,
-    /// No CP is authoritative: a connect/subscribe attempt failed, or a stream
-    /// ended without ever delivering usable authoritative config. This is the
-    /// only state in which the bound can latch, so the detection latency is
-    /// exactly one failed transport attempt and never a configured grace.
+    /// No CP is authoritative: an attempt ended without accepted config (a
+    /// failed connect/subscribe, or a stream that closed or failed first) and
+    /// the CP URL tried next had also failed since an attempt last delivered
+    /// config (always, for a single-CP DP), or a CP answered with config this
+    /// DP refused. This is the only state in which the bound can latch, so
+    /// the detection latency is at most one failed pass over the configured
+    /// URLs (issue #7829) and never a configured grace.
     Lost,
 }
 
@@ -212,8 +222,14 @@ pub enum FreshnessReason {
     AwaitingFirstSnapshot,
     /// No CP is connected, but the applied snapshot is still inside the bound.
     CpDisconnected,
-    /// The applied snapshot has aged past the configured bound with no CP.
+    /// The applied snapshot has aged past the configured bound with no CP, or
+    /// the attached CP's configuration source has been unavailable for longer
+    /// than the bound.
     SnapshotStale,
+    /// A CP is connected, but it reports that its own configuration source is
+    /// unavailable and it is serving cached configuration (issue #7639). The
+    /// CP's last successful source sync is still inside the bound.
+    CpSourceUnavailable,
     /// The most recent CP payload was refused before apply (fenced snapshot or
     /// rejected delta). Last-known-good config keeps serving.
     SnapshotRejected,
@@ -229,6 +245,7 @@ impl FreshnessReason {
             Self::AwaitingFirstSnapshot => "awaiting_first_snapshot",
             Self::CpDisconnected => "cp_disconnected",
             Self::SnapshotStale => "snapshot_stale",
+            Self::CpSourceUnavailable => "cp_source_unavailable",
             Self::SnapshotRejected => "snapshot_rejected",
             Self::SnapshotApplyFailed => "snapshot_apply_failed",
         }
@@ -244,6 +261,11 @@ const OUTCOME_APPLY_FAILED: u8 = 3;
 /// Low bit of a state/admission word: sticky stale (state) or blocked
 /// (admission). The remaining bits are the generation.
 const STALE_BIT: u64 = 1;
+
+/// Offset added to `cp_source_synced_ms` so a CP-source sync that predates this
+/// process (a restarted DP attached to a CP that lost its source long ago)
+/// keeps its real age (issue #7639). 2^62 ms is far beyond any reported age.
+const CP_SOURCE_BIAS_MS: u64 = 1 << 62;
 
 /// Fixed-cardinality projection of the freshness state for `/health`, the
 /// Prometheus render pass, and tests.
@@ -287,6 +309,11 @@ pub struct DpConfigFreshnessSnapshot {
     /// reconnect rather than authority loss and never latches the bound
     /// (issue #4531).
     pub cp_admission_refused_total: u64,
+    /// How long ago the most recent CP last loaded from its configuration
+    /// source successfully, in seconds, while that CP reports the source
+    /// unavailable (issue #7639). `0` while the CP's source is reachable or the
+    /// CP does not report it.
+    pub cp_source_stale_seconds: u64,
 }
 
 /// Monotonic freshness accounting for the DP's applied configuration.
@@ -305,7 +332,20 @@ pub struct DpConfigFreshness {
     /// can mean "never applied" without a separate flag. Written **before** the
     /// generation bump, so an evaluator that observed the older generation and
     /// then reads this cannot commit (its CAS fails).
+    ///
+    /// A snapshot applied from a CP whose configuration source is unavailable
+    /// is dated at that CP's last successful source sync, not at the apply: it
+    /// carries no newer knowledge than that (issue #7639).
     last_applied_ms: AtomicU64,
+    /// Offset of the attached CP's last successful configuration-source sync
+    /// while that CP reports its source unavailable, stored as
+    /// `offset_ms + 1 + CP_SOURCE_BIAS_MS` so a sync older than this process
+    /// stays representable (a restarted DP must not date it at its own
+    /// start); `0` while the CP's source is reachable or unreported
+    /// (issue #7639).
+    /// Updated from every admitted CP frame. While the DP is not `Lost` this is
+    /// the base the bound is measured from.
+    cp_source_synced_ms: AtomicU64,
     /// Offset at which the current configuration-outage began, stored as
     /// `offset_ms + 1` so `0` can mean "usable config is serving". Diagnostic
     /// only — the staleness predicate does not read it, because the bound is
@@ -356,6 +396,7 @@ impl DpConfigFreshness {
             epoch,
             state: AtomicU64::new(0),
             last_applied_ms: AtomicU64::new(0),
+            cp_source_synced_ms: AtomicU64::new(0),
             // A DP that has not yet reached a CP is already in an outage that
             // started at the epoch, so startup without any accepted snapshot is
             // bounded by exactly the same rule as a mid-life outage.
@@ -460,6 +501,68 @@ impl DpConfigFreshness {
         self.evaluate_at(now);
     }
 
+    /// Record the configuration-source freshness the attached CP stamped on a
+    /// frame (`ConfigUpdate.config_source_stale_ms`, issue #7639).
+    /// `Duration::ZERO` means the CP's source is reachable (or the CP does not
+    /// report it) and clears the CP-source base; a non-zero value places the
+    /// CP's last successful sync that far before `now`.
+    pub fn record_cp_source_status(&self, stale_for: Duration) {
+        self.record_cp_source_status_at(Instant::now(), stale_for);
+    }
+
+    /// [`Self::record_cp_source_status`] with an explicit instant (tests).
+    pub fn record_cp_source_status_at(&self, now: Instant, stale_for: Duration) {
+        let synced = if stale_for.is_zero() {
+            0
+        } else {
+            let stale_ms = u64::try_from(stale_for.as_millis())
+                .unwrap_or(u64::MAX)
+                .min(CP_SOURCE_BIAS_MS);
+            // Biased so a sync older than this process keeps its real age: a
+            // freshly restarted DP attached to a CP that lost its source hours
+            // ago is already past the bound, not granted a new one.
+            self.stamp(now)
+                .saturating_add(CP_SOURCE_BIAS_MS)
+                .saturating_sub(stale_ms)
+                .max(1)
+        };
+        let previous = self.cp_source_synced_ms.swap(synced, Ordering::AcqRel);
+        if previous != synced {
+            // Bump the generation (keeping the stale bit) so a concurrent
+            // evaluator that read the previous source state cannot commit a
+            // latch after this change: a source that recovered just as the
+            // monitor computed its verdict must not leave the DP stale with
+            // nothing left to trigger the recovery resubscribe.
+            let _ = self
+                .state
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    Some((((current >> 1) + 1) << 1) | (current & STALE_BIT))
+                });
+            self.wake();
+            self.evaluate_at(now);
+        }
+    }
+
+    /// Time since the attached CP's last successful source sync, for a
+    /// non-zero `cp_source_synced_ms` value.
+    fn cp_source_age(&self, synced: u64, now: Instant) -> Duration {
+        Duration::from_millis(
+            self.stamp(now)
+                .saturating_add(CP_SOURCE_BIAS_MS)
+                .saturating_sub(synced),
+        )
+    }
+
+    /// Whether the attached CP currently reports an unavailable source.
+    pub fn cp_source_unavailable(&self) -> bool {
+        self.cp_source_synced_ms.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether the stale state is currently latched.
+    pub fn is_stale(&self) -> bool {
+        self.state.load(Ordering::Acquire) & STALE_BIT != 0
+    }
+
     fn stamp_outage_start(&self, now: Instant) {
         if self.disconnected_since_ms.load(Ordering::Relaxed) == 0 {
             self.disconnected_since_ms
@@ -491,7 +594,9 @@ impl DpConfigFreshness {
     /// A snapshot or delta was validated and successfully applied. This is the
     /// only event that resets the age, clears the configuration-outage
     /// diagnostic, and clears the sticky stale flag — a reconnect on its own must
-    /// not restore admission.
+    /// not restore admission. A snapshot from a CP that reports its source
+    /// unavailable resets the age only to that CP's last successful source
+    /// sync, and does not clear a stale state that sync is already past.
     pub fn record_snapshot_applied(&self) {
         self.record_snapshot_applied_at(Instant::now());
     }
@@ -503,7 +608,26 @@ impl DpConfigFreshness {
     /// generation now fails its compare-and-swap, so a verdict computed against
     /// the superseded snapshot can never re-block this one.
     pub fn record_snapshot_applied_at(&self, now: Instant) {
-        let stamp = self.stamp(now);
+        // A snapshot from a CP whose source is unavailable is only as fresh as
+        // that CP's last successful source sync (issue #7639).
+        let source_synced = self.cp_source_synced_ms.load(Ordering::Acquire);
+        let (stamp, source_age) = match source_synced {
+            0 => (self.stamp(now), None),
+            synced => {
+                let age = self.cp_source_age(synced, now);
+                // Dated at the sync, floored at process start (the oldest
+                // date the applied-snapshot stamp can hold).
+                let dated = self
+                    .stamp(now)
+                    .saturating_sub(u64::try_from(age.as_millis()).unwrap_or(u64::MAX))
+                    .max(1);
+                (dated, Some(age))
+            }
+        };
+        // Such a snapshot cannot clear a stale state its own date already
+        // exceeds: keep the sticky bit across the generation bump instead of
+        // clearing it and re-latching (which would count a new transition).
+        let still_stale = self.enabled() && source_age.is_some_and(|age| age >= self.max_stale);
         self.disconnected_since_ms.store(0, Ordering::Relaxed);
         self.last_applied_ms.store(stamp, Ordering::Release);
         self.applied_total.fetch_add(1, Ordering::Relaxed);
@@ -514,7 +638,8 @@ impl DpConfigFreshness {
         let _ = self
             .state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                Some(((current >> 1) + 1) << 1)
+                let keep = if still_stale { current & STALE_BIT } else { 0 };
+                Some((((current >> 1) + 1) << 1) | keep)
             });
         self.wake();
         self.evaluate_at(now);
@@ -596,17 +721,40 @@ impl DpConfigFreshness {
         if self.state.load(Ordering::Acquire) & STALE_BIT != 0 {
             return None;
         }
-        if self.cp_authority() != CpAuthority::Lost {
-            return None;
-        }
-        let applied = self.last_applied_ms.load(Ordering::Acquire);
-        let base = match applied {
+        let base_stamp = match self.cp_authority() {
+            CpAuthority::Lost => self.last_applied_ms.load(Ordering::Acquire),
+            // A reachable CP is authoritative only while its own source is
+            // (issue #7639); otherwise there is nothing to schedule.
+            CpAuthority::Connected | CpAuthority::Reconnecting => {
+                match self.cp_source_synced_ms.load(Ordering::Acquire) {
+                    0 => return None,
+                    synced => {
+                        let remaining = self
+                            .max_stale
+                            .saturating_sub(self.cp_source_age(synced, now));
+                        return now.checked_add(remaining);
+                    }
+                }
+            }
+        };
+        let base = match base_stamp {
             0 => self.epoch,
             stamp => self
                 .epoch
                 .checked_add(Duration::from_millis(stamp.saturating_sub(1)))?,
         };
         let deadline = base.checked_add(self.max_stale)?;
+        // Lost after a CP served the configuration without its source: that
+        // CP's sync age may reach the bound first (see `evaluate_at`).
+        let deadline = match self.cp_source_synced_ms.load(Ordering::Acquire) {
+            0 => deadline,
+            synced => {
+                let remaining = self
+                    .max_stale
+                    .saturating_sub(self.cp_source_age(synced, now));
+                deadline.min(now.checked_add(remaining)?)
+            }
+        };
         Some(deadline.max(now))
     }
 
@@ -666,8 +814,28 @@ impl DpConfigFreshness {
             }
             let applied = self.last_applied_ms.load(Ordering::Acquire);
             let should_latch = self.enabled()
-                && self.cp_authority() == CpAuthority::Lost
-                && self.age_from(applied, now) >= self.max_stale;
+                && match self.cp_authority() {
+                    // The applied snapshot's age; and if the last CP served
+                    // it without its source, that CP's sync age, which a
+                    // snapshot applied before this process started can
+                    // exceed (the applied stamp cannot predate the process).
+                    CpAuthority::Lost => {
+                        self.age_from(applied, now) >= self.max_stale
+                            || match self.cp_source_synced_ms.load(Ordering::Acquire) {
+                                0 => false,
+                                synced => self.cp_source_age(synced, now) >= self.max_stale,
+                            }
+                    }
+                    // Connected (or handing off) to a CP that cannot reach its
+                    // own source: measure from that CP's last successful
+                    // source sync (issue #7639).
+                    CpAuthority::Connected | CpAuthority::Reconnecting => {
+                        match self.cp_source_synced_ms.load(Ordering::Acquire) {
+                            0 => false,
+                            synced => self.cp_source_age(synced, now) >= self.max_stale,
+                        }
+                    }
+                };
             if !should_latch {
                 break observed;
             }
@@ -710,6 +878,10 @@ impl DpConfigFreshness {
             apply_failed_total: self.apply_failed_total.load(Ordering::Relaxed),
             stale_transitions_total: self.stale_transitions_total.load(Ordering::Relaxed),
             cp_admission_refused_total: self.cp_admission_refused_total.load(Ordering::Relaxed),
+            cp_source_stale_seconds: match self.cp_source_synced_ms.load(Ordering::Acquire) {
+                0 => 0,
+                synced => self.cp_source_age(synced, now).as_secs(),
+            },
         }
     }
 
@@ -726,6 +898,9 @@ impl DpConfigFreshness {
         }
         if authority != CpAuthority::Connected {
             return FreshnessReason::CpDisconnected;
+        }
+        if self.cp_source_unavailable() {
+            return FreshnessReason::CpSourceUnavailable;
         }
         match self.last_outcome.load(Ordering::Relaxed) {
             OUTCOME_REJECTED => FreshnessReason::SnapshotRejected,
@@ -796,6 +971,19 @@ pub fn record_cp_reconnecting() {
     if let Some(freshness) = global() {
         freshness.record_cp_reconnecting();
     }
+}
+
+/// Record the attached CP's configuration-source staleness on the installed
+/// tracker, if any (issue #7639).
+pub fn record_cp_source_status(stale_for: Duration) {
+    if let Some(freshness) = global() {
+        freshness.record_cp_source_status(stale_for);
+    }
+}
+
+/// Whether the installed tracker has latched stale (`false` outside DP mode).
+pub fn is_stale() -> bool {
+    global().is_some_and(|freshness| freshness.is_stale())
 }
 
 /// Record loss of every authoritative CP on the installed tracker, if any.

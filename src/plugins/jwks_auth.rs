@@ -48,8 +48,8 @@ use super::utils::jwks_store::{
     JwksKeyStore, canonical_managed_jwks_source, check_managed_jwks_source, redacted_jwks_uri,
 };
 use super::utils::jwt_verifier::{
-    CompiledJwtValidation, JwtVerifyParams, peek_unverified_issuer,
-    verify_jwt_with_compiled_validation,
+    CompiledJwtValidation, JwtVerifyParams, VerifiedJwt, peek_unverified_issuer,
+    verify_jwt_with_compiled_validation_and_header_typ,
 };
 use super::utils::redis_rate_limiter::{
     REDIS_PLUGIN_CONFIG_KEYS, RedisConfig, RedisRateLimitClient,
@@ -96,6 +96,21 @@ pub const MAX_JWT_CLOCK_SKEW_SECONDS: u64 = 300;
 /// admission so an unauthenticated token costs a bounded number of signature
 /// verifications.
 pub const MAX_JWKS_CANDIDATE_PROVIDERS: usize = 8;
+/// Maximum entries in `providers[].required_token_types`.
+pub const MAX_REQUIRED_TOKEN_TYPES: usize = 16;
+/// Maximum byte length of one `providers[].required_token_types` entry.
+pub const MAX_REQUIRED_TOKEN_TYPE_BYTES: usize = 128;
+/// Maximum claims named by `providers[].required_claims`.
+pub const MAX_REQUIRED_CLAIMS: usize = 16;
+/// Maximum byte length of one `providers[].required_claims` claim name.
+pub const MAX_REQUIRED_CLAIM_NAME_BYTES: usize = 256;
+/// Maximum accepted values for one `providers[].required_claims` claim.
+pub const MAX_REQUIRED_CLAIM_VALUES: usize = 16;
+/// Maximum byte length of one accepted `providers[].required_claims` value.
+pub const MAX_REQUIRED_CLAIM_VALUE_BYTES: usize = 256;
+/// The optional media-type prefix RFC 7515 section 4.1.9 lets a JOSE `typ`
+/// omit.
+const JOSE_TYP_APPLICATION_PREFIX: &str = "application/";
 
 /// JWKS authentication plugin.
 ///
@@ -271,6 +286,22 @@ struct JwksProvider {
     consumer_header_claim: Option<String>,
     /// Whether to forward the original token-bearing header or query param upstream.
     forward_original_token: bool,
+    /// Admit tokens that identify themselves as OpenID Connect ID tokens
+    /// (`allow_id_tokens`, default `false`). See [`id_token_marker`].
+    allow_id_tokens: bool,
+    /// Accepted JOSE header `typ` values (`required_token_types`), stored
+    /// ASCII-lowercased without the optional `application/` prefix, sorted
+    /// and deduplicated. Empty means any header `typ` is accepted.
+    required_token_types: Vec<String>,
+    /// Top-level claims a token must carry with an accepted string value
+    /// (`required_claims`), sorted by claim name; each value list is sorted
+    /// and deduplicated. Empty means no claim is required.
+    required_claims: Vec<(String, Vec<String>)>,
+    /// Position of this provider in `providers`, for operator diagnostics.
+    config_index: usize,
+    /// Latch for the once-per-provider WARN emitted the first time this
+    /// provider refuses a verified token for its token type.
+    token_type_refusal_warned: AtomicBool,
     /// JWT `exp`/`nbf` clock leeway in seconds (`clock_skew_seconds`). Also
     /// extends the authenticated-stream credential deadline by the same
     /// amount so the stream lifetime agrees with verification.
@@ -398,6 +429,9 @@ const PROVIDER_FIELDS: &[&str] = &[
     "from_headers",
     "from_params",
     "forward_original_token",
+    "allow_id_tokens",
+    "required_token_types",
+    "required_claims",
     "require_exp",
     "required_scopes",
     "required_roles",
@@ -531,7 +565,8 @@ impl JwksAuth {
             Some(_) => return Err("jwks_auth: `sync_mode` must be a string".to_string()),
         }
         let default_redis_prefix = default_dpop_redis_key_prefix(&namespace, &policy_config_id);
-        let redis_config = RedisConfig::from_plugin_config(config, &default_redis_prefix)?;
+        let redis_config =
+            RedisConfig::from_plugin_config_for("jwks_auth", config, &default_redis_prefix)?;
         let redis_configured = redis_config.is_some();
         // One client per plugin generation, shared by every `shared` provider:
         // the marker already binds each provider's semantic identity, so
@@ -647,7 +682,9 @@ impl JwksAuth {
         // Equivalent providers (same exact issuer) converge on one replay
         // domain. They may share that domain only when they agree on
         // `require_dpop`, `require_mtls_binding`, `required_scopes`,
-        // `required_roles`, and when DPoP is required, on replay scope/store
+        // `required_roles`, the token-type policy (`allow_id_tokens`,
+        // `required_token_types`, `required_claims`), and when DPoP is
+        // required, on replay scope/store
         // and process-lane capacity. Matching order, a reload, or a rolling
         // replica would otherwise pick which sibling validates the token and
         // which sender-constraint or scope/role gate applies. Track the first
@@ -731,6 +768,10 @@ impl JwksAuth {
                 optional_provider_claim_path(prov_obj, "consumer_header_claim", idx)?;
             let forward_original_token =
                 optional_provider_bool(prov_obj, "forward_original_token", idx)?.unwrap_or(true);
+            let allow_id_tokens =
+                optional_provider_bool(prov_obj, "allow_id_tokens", idx)?.unwrap_or(false);
+            let required_token_types = parse_required_token_types(prov_obj, idx)?;
+            let required_claims = parse_required_claims(prov_obj, idx)?;
             let provider_require_exp =
                 optional_bool(prov_obj, "require_exp")?.unwrap_or(global_require_exp);
             let provider_clock_skew_seconds =
@@ -873,6 +914,9 @@ impl JwksAuth {
                     role_claim: role_claim
                         .clone()
                         .unwrap_or_else(|| global_role_claim.clone()),
+                    allow_id_tokens,
+                    required_token_types: required_token_types.clone(),
+                    required_claims: required_claims.clone(),
                 };
                 if let Some(earlier) = equivalent_provider_replay.get(identity) {
                     reject_equivalent_provider_replay_disagreement(earlier, &admission)?;
@@ -1000,6 +1044,11 @@ impl JwksAuth {
                 consumer_identity_claim: prov_consumer_identity_claim,
                 consumer_header_claim: prov_consumer_header_claim,
                 forward_original_token,
+                allow_id_tokens,
+                required_token_types,
+                required_claims,
+                config_index: idx,
+                token_type_refusal_warned: AtomicBool::new(false),
                 clock_skew_seconds: provider_clock_skew_seconds,
                 validation,
                 claim_headers: provider_claim_headers,
@@ -2704,15 +2753,179 @@ where
 /// Try to validate a JWT against a single provider's current trusted JWKS.
 ///
 /// Key selection is the JWT header `kid` via
-/// [`verify_jwt_with_compiled_validation`]: missing, empty, and unknown
-/// identifiers fail closed, and a matching `kid` binds verification to that
-/// one key. The provider's validation policy was compiled at construction;
-/// JWT `exp`/`nbf` use its `clock_skew_seconds` leeway, while DPoP
-/// `dpop_clock_skew` is a separate proof-validation contract.
+/// [`verify_jwt_with_compiled_validation_and_header_typ`]: missing, empty, and
+/// unknown identifiers fail closed, and a matching `kid` binds verification to
+/// that one key. The provider's validation policy was compiled at
+/// construction; JWT `exp`/`nbf` use its `clock_skew_seconds` leeway, while
+/// DPoP `dpop_clock_skew` is a separate proof-validation contract.
+///
+/// After signature, issuer, audience and time verification the provider also
+/// applies its token-type policy ([`token_type_refusal`]). A provider that
+/// refuses the token does not vouch for it, so the token falls through to the
+/// next candidate and, failing every one, to the generic 401.
 async fn try_validate_with_provider(provider: &JwksProvider, token: &str) -> Option<Value> {
     let guard = provider.jwks_store.load();
     let store = guard.as_ref().as_ref()?;
-    verify_jwt_with_compiled_validation(token, store, &provider.validation)
+    let VerifiedJwt { claims, header_typ } =
+        verify_jwt_with_compiled_validation_and_header_typ(token, store, &provider.validation)?;
+    if let Some(reason) = token_type_refusal(provider, &claims, header_typ.as_deref()) {
+        note_token_type_refusal(provider, reason);
+        return None;
+    }
+    Some(claims)
+}
+
+/// Why a provider refuses a VERIFIED token for its token type, or `None`
+/// when the token is admissible.
+///
+/// The JOSE header and the payload are both covered by the signature, so a
+/// client cannot add or remove any marker read here. Three checks apply in
+/// order:
+///
+/// 1. unless `allow_id_tokens` is set, a token that marks itself as an
+///    OpenID Connect ID token ([`id_token_marker`]);
+/// 2. when `required_token_types` is set, a header `typ` that is absent or
+///    not listed;
+/// 3. when `required_claims` is set, any named claim that is absent or
+///    carries no accepted value.
+fn token_type_refusal(
+    provider: &JwksProvider,
+    claims: &Value,
+    header_typ: Option<&str>,
+) -> Option<&'static str> {
+    if !provider.allow_id_tokens
+        && let Some(marker) = id_token_marker(claims, header_typ)
+    {
+        return Some(marker);
+    }
+    if !provider.required_token_types.is_empty()
+        && !header_typ_is_listed(header_typ, &provider.required_token_types)
+    {
+        return Some("JOSE header `typ` absent or not listed in `required_token_types`");
+    }
+    if !claims_satisfy_required_claims(claims, &provider.required_claims) {
+        return Some("`required_claims` not satisfied");
+    }
+    None
+}
+
+/// The marker by which a VERIFIED token identifies itself as an OpenID
+/// Connect ID token, or `None`.
+///
+/// An ID token is addressed to the client that requested it, not to an API,
+/// yet it is signed by the same IdP key and carries `aud = <client id>`. When
+/// a provider's `audiences` names that client it would otherwise verify like
+/// an access token. These markers appear only on ID tokens:
+///
+/// - a payload `typ` claim of `ID` (any case), the marker Keycloak stamps on
+///   ID tokens (its access tokens carry `typ: "Bearer"`);
+/// - a payload `token_use` claim of `id` (any case), the marker Amazon
+///   Cognito stamps on ID tokens (its access tokens carry `access`);
+/// - an `at_hash` or `c_hash` claim (OpenID Connect Core 1.0 sections 3.1.3.6
+///   and 3.3.2.11), which bind an ID token to an access token or code issued
+///   with it and have no meaning on an access token;
+/// - a JOSE header `typ` of `id_token+jwt` (any case, with or without the
+///   `application/` media-type prefix).
+///
+/// `nonce` is deliberately not a marker: some IdPs copy it into access tokens.
+/// For an IdP that marks none of these, `required_token_types` and
+/// `required_claims` let the operator require the IdP's access-token shape.
+fn id_token_marker(claims: &Value, header_typ: Option<&str>) -> Option<&'static str> {
+    if claims
+        .get("typ")
+        .and_then(Value::as_str)
+        .is_some_and(|typ| typ.trim().eq_ignore_ascii_case("ID"))
+    {
+        return Some("ID-token marker: payload `typ` claim `ID`");
+    }
+    if claims
+        .get("token_use")
+        .and_then(Value::as_str)
+        .is_some_and(|token_use| token_use.trim().eq_ignore_ascii_case("id"))
+    {
+        return Some("ID-token marker: `token_use` claim `id`");
+    }
+    if claims.get("at_hash").is_some_and(|value| !value.is_null()) {
+        return Some("ID-token marker: `at_hash` claim");
+    }
+    if claims.get("c_hash").is_some_and(|value| !value.is_null()) {
+        return Some("ID-token marker: `c_hash` claim");
+    }
+    if header_typ.is_some_and(|typ| {
+        jose_typ_without_application_prefix(typ).eq_ignore_ascii_case("id_token+jwt")
+    }) {
+        return Some("ID-token marker: JOSE header `typ` `id_token+jwt`");
+    }
+    None
+}
+
+/// A JOSE `typ` value with surrounding whitespace and the optional
+/// `application/` media-type prefix (any case) removed (RFC 7515 section
+/// 4.1.9). Allocation-free.
+fn jose_typ_without_application_prefix(typ: &str) -> &str {
+    let typ = typ.trim();
+    let prefix_len = JOSE_TYP_APPLICATION_PREFIX.len();
+    match typ.get(..prefix_len) {
+        // `get` returned `Some`, so `prefix_len` is a char boundary of `typ`.
+        Some(prefix) if prefix.eq_ignore_ascii_case(JOSE_TYP_APPLICATION_PREFIX) => {
+            &typ[prefix_len..]
+        }
+        _ => typ,
+    }
+}
+
+/// Whether a token's JOSE header `typ` is one of the provider's
+/// `required_token_types` (stored lowercased and prefix-free). An absent
+/// `typ` is never listed.
+fn header_typ_is_listed(header_typ: Option<&str>, accepted: &[String]) -> bool {
+    let Some(typ) = header_typ else {
+        return false;
+    };
+    let media_type = jose_typ_without_application_prefix(typ);
+    accepted
+        .iter()
+        .any(|accepted| accepted.eq_ignore_ascii_case(media_type))
+}
+
+/// Whether a token carries every `required_claims` entry with an accepted
+/// value: a string claim equal to one accepted value, or an array claim with
+/// a string member equal to one. Comparison is exact (case-sensitive). Any
+/// other claim shape, or an absent claim, fails.
+fn claims_satisfy_required_claims(claims: &Value, required: &[(String, Vec<String>)]) -> bool {
+    required.iter().all(|(name, accepted)| {
+        let is_accepted = |value: &str| accepted.iter().any(|candidate| candidate == value);
+        match claims.get(name.as_str()) {
+            Some(Value::String(value)) => is_accepted(value.as_str()),
+            Some(Value::Array(items)) => items
+                .iter()
+                .any(|item| item.as_str().is_some_and(is_accepted)),
+            _ => false,
+        }
+    })
+}
+
+/// Emit the once-per-provider WARN for a token-type refusal.
+///
+/// The request still gets the generic 401; this is the operator's only signal
+/// that a provider is refusing verified tokens for their type (for example ID
+/// tokens that an earlier release admitted). It names the provider position
+/// and the fixed refusal reason only: never the token, its claims, or any
+/// configured value.
+fn note_token_type_refusal(provider: &JwksProvider, reason: &'static str) {
+    if provider
+        .token_type_refusal_warned
+        .swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    warn!(
+        provider_index = provider.config_index,
+        reason,
+        "jwks_auth: provider refused a verified token because of its token type; the request \
+         gets the generic 401 unless another provider accepts the token. ID tokens are refused \
+         by default (`allow_id_tokens`); `required_token_types` and `required_claims` refuse \
+         tokens without the configured shape. Further refusals by this provider are not logged"
+    );
 }
 
 /// A validated `jwks_uri` / `discovery_url` and its hostname.
@@ -2957,6 +3170,12 @@ struct EquivalentProviderReplayAdmission {
     scope_claim: String,
     /// EFFECTIVE claim path the role gate reads, resolved the same way.
     role_claim: String,
+    /// `allow_id_tokens`.
+    allow_id_tokens: bool,
+    /// Normalized `required_token_types` (sorted, deduplicated, lowercased).
+    required_token_types: Vec<String>,
+    /// Normalized `required_claims` (sorted by name, values sorted).
+    required_claims: Vec<(String, Vec<String>)>,
 }
 
 /// Refuse an equivalent provider that would split DPoP or authorization authority.
@@ -3043,6 +3262,29 @@ fn reject_equivalent_provider_replay_disagreement(
             "jwks_auth: equivalent providers that require roles must agree on \
              `role_claim`; `provider[{earlier_idx}]` and `provider[{idx}]` share one \
              issuer realm but read their required roles from different claim paths"
+        ));
+    }
+    // Token-type policy: a refused token falls through to the next candidate,
+    // so a permissive sibling would make the whole issuer permissive.
+    if earlier.allow_id_tokens != later.allow_id_tokens {
+        return Err(format!(
+            "jwks_auth: equivalent providers must agree on `allow_id_tokens`; \
+             `provider[{earlier_idx}]` and `provider[{idx}]` share one issuer \
+             realm with incompatible ID-token policies"
+        ));
+    }
+    if earlier.required_token_types != later.required_token_types {
+        return Err(format!(
+            "jwks_auth: equivalent providers must agree on `required_token_types`; \
+             `provider[{earlier_idx}]` and `provider[{idx}]` share one issuer \
+             realm with incompatible token-type requirements"
+        ));
+    }
+    if earlier.required_claims != later.required_claims {
+        return Err(format!(
+            "jwks_auth: equivalent providers must agree on `required_claims`; \
+             `provider[{earlier_idx}]` and `provider[{idx}]` share one issuer \
+             realm with incompatible claim requirements"
         ));
     }
     Ok(())
@@ -3305,6 +3547,175 @@ fn parse_token_locations(
     locations.extend(params.into_iter().map(TokenLocation::QueryParam));
 
     Ok(locations)
+}
+
+/// Parse `providers[].required_token_types`: a non-empty array of JOSE header
+/// `typ` values. Each is stored ASCII-lowercased without the optional
+/// `application/` prefix; the list is sorted and deduplicated so equivalent
+/// spellings compare equal in the same-issuer agreement rule.
+fn parse_required_token_types(
+    config: &Map<String, Value>,
+    provider_idx: usize,
+) -> Result<Vec<String>, String> {
+    let field = "required_token_types";
+    let Some(value) = config.get(field) else {
+        return Ok(Vec::new());
+    };
+    let Some(entries) = value.as_array() else {
+        return Err(format!(
+            "jwks_auth: `provider[{provider_idx}].{field}` must be an array of strings, got: {value:?}",
+            value = value.to_string()
+        ));
+    };
+    if entries.is_empty() {
+        return Err(format!(
+            "jwks_auth: `provider[{provider_idx}].{field}` must not be empty; omit it to accept \
+             any token type"
+        ));
+    }
+    if entries.len() > MAX_REQUIRED_TOKEN_TYPES {
+        return Err(format!(
+            "jwks_auth: `provider[{provider_idx}].{field}` supports at most \
+             {MAX_REQUIRED_TOKEN_TYPES} entries"
+        ));
+    }
+    let mut types: Vec<String> = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        let raw = entry.as_str().ok_or_else(|| {
+            format!(
+                "jwks_auth: `provider[{provider_idx}].{field}[{idx}]` must be a string, got: {entry:?}",
+                entry = entry.to_string()
+            )
+        })?;
+        if raw.len() > MAX_REQUIRED_TOKEN_TYPE_BYTES {
+            return Err(format!(
+                "jwks_auth: `provider[{provider_idx}].{field}[{idx}]` must be at most \
+                 {MAX_REQUIRED_TOKEN_TYPE_BYTES} bytes"
+            ));
+        }
+        let media_type = jose_typ_without_application_prefix(raw);
+        if media_type.is_empty() {
+            return Err(format!(
+                "jwks_auth: `provider[{provider_idx}].{field}[{idx}]` must name a media type \
+                 (for example `at+jwt`)"
+            ));
+        }
+        if !media_type.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(format!(
+                "jwks_auth: `provider[{provider_idx}].{field}[{idx}]` must contain only visible \
+                 ASCII characters"
+            ));
+        }
+        types.push(media_type.to_ascii_lowercase());
+    }
+    types.sort();
+    types.dedup();
+    Ok(types)
+}
+
+/// Parse `providers[].required_claims`: a non-empty object mapping a
+/// top-level claim name to one accepted string value or a non-empty array of
+/// accepted string values. Claim names are literal top-level keys (a `.` is
+/// part of the name, not a path). Values compare exactly. The result is
+/// sorted by claim name with each value list sorted and deduplicated, so
+/// equivalent declarations compare equal in the same-issuer agreement rule.
+fn parse_required_claims(
+    config: &Map<String, Value>,
+    provider_idx: usize,
+) -> Result<Vec<(String, Vec<String>)>, String> {
+    let field = "required_claims";
+    let Some(value) = config.get(field) else {
+        return Ok(Vec::new());
+    };
+    let Some(entries) = value.as_object() else {
+        return Err(format!(
+            "jwks_auth: `provider[{provider_idx}].{field}` must be an object mapping a top-level \
+             claim name to a string or an array of strings, got: {value:?}",
+            value = value.to_string()
+        ));
+    };
+    if entries.is_empty() {
+        return Err(format!(
+            "jwks_auth: `provider[{provider_idx}].{field}` must not be empty; omit it to require \
+             no claim"
+        ));
+    }
+    if entries.len() > MAX_REQUIRED_CLAIMS {
+        return Err(format!(
+            "jwks_auth: `provider[{provider_idx}].{field}` supports at most \
+             {MAX_REQUIRED_CLAIMS} claims"
+        ));
+    }
+    let mut required: Vec<(String, Vec<String>)> = Vec::with_capacity(entries.len());
+    for (name, accepted) in entries {
+        if name.is_empty() {
+            return Err(format!(
+                "jwks_auth: `provider[{provider_idx}].{field}` must not name an empty claim"
+            ));
+        }
+        if name.len() > MAX_REQUIRED_CLAIM_NAME_BYTES {
+            return Err(format!(
+                "jwks_auth: `provider[{provider_idx}].{field}` claim names must be at most \
+                 {MAX_REQUIRED_CLAIM_NAME_BYTES} bytes"
+            ));
+        }
+        let mut values: Vec<String> = match accepted {
+            Value::String(single) => vec![single.clone()],
+            Value::Array(items) => {
+                if items.is_empty() {
+                    return Err(format!(
+                        "jwks_auth: `provider[{provider_idx}].{field}.{name:?}` must not be an \
+                         empty array"
+                    ));
+                }
+                if items.len() > MAX_REQUIRED_CLAIM_VALUES {
+                    return Err(format!(
+                        "jwks_auth: `provider[{provider_idx}].{field}.{name:?}` supports at most \
+                         {MAX_REQUIRED_CLAIM_VALUES} accepted values"
+                    ));
+                }
+                let mut values = Vec::with_capacity(items.len());
+                for (value_idx, item) in items.iter().enumerate() {
+                    let accepted_value = item.as_str().ok_or_else(|| {
+                        format!(
+                            "jwks_auth: `provider[{provider_idx}].{field}.{name:?}[{value_idx}]` \
+                             must be a string, got: {item:?}",
+                            item = item.to_string()
+                        )
+                    })?;
+                    values.push(accepted_value.to_string());
+                }
+                values
+            }
+            other => {
+                return Err(format!(
+                    "jwks_auth: `provider[{provider_idx}].{field}.{name:?}` must be a string or \
+                     an array of strings, got: {other:?}",
+                    other = other.to_string()
+                ));
+            }
+        };
+        for accepted_value in &values {
+            if accepted_value.is_empty() {
+                return Err(format!(
+                    "jwks_auth: `provider[{provider_idx}].{field}.{name:?}` accepted values must \
+                     not be empty"
+                ));
+            }
+            if accepted_value.len() > MAX_REQUIRED_CLAIM_VALUE_BYTES {
+                return Err(format!(
+                    "jwks_auth: `provider[{provider_idx}].{field}.{name:?}` accepted values must \
+                     be at most {MAX_REQUIRED_CLAIM_VALUE_BYTES} bytes"
+                ));
+            }
+        }
+        values.sort();
+        values.dedup();
+        required.push((name.clone(), values));
+    }
+    // Claim names are unique object keys, so this orders by name.
+    required.sort();
+    Ok(required)
 }
 
 fn optional_provider_bool(

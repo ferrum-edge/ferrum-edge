@@ -3167,6 +3167,7 @@ const EXPECTED_OBJECT_ADMISSION_FIELDS: &[&str] = &[
     "src/config/types.rs:HealthCheckConfig.active",
     "src/config/types.rs:HealthCheckConfig.passive",
     "src/config/types.rs:PluginConfig.trigger",
+    "src/config/types.rs:PluginConfigWire.trigger",
     "src/config/types.rs:Proxy.circuit_breaker",
     "src/config/types.rs:Proxy.retry",
     "src/config/types.rs:Proxy.stream_match",
@@ -5591,7 +5592,12 @@ fn node_waypoint_route_branch_verdicts_gate_every_destination_decision() {
 /// in one column, so a refusing path cannot silently pick up a false warning.
 #[test]
 fn allowed_ws_origins_grandfathering_warning_never_precedes_an_admission_refusal() {
-    const WARNING_CALL: &str = ".validate_all_fields_with_ip_policy(";
+    // The `_for_generated` form is the same warning variant with the
+    // trusted mesh-generated plaintext verify finding skipped (issue #7770).
+    const WARNING_CALLS: [&str; 2] = [
+        ".validate_all_fields_with_ip_policy(",
+        ".validate_all_fields_with_ip_policy_for_generated(",
+    ];
     const ADMISSION_CALL: &str = ".validate_all_fields_for_admission_with_ip_policy(";
     // (file, warning-variant call sites, admission-variant call sites)
     let expected: BTreeMap<&str, (usize, usize)> = BTreeMap::from([
@@ -5603,11 +5609,12 @@ fn allowed_ws_origins_grandfathering_warning_never_precedes_an_admission_refusal
         ("src/config/validation_pipeline.rs", (1, 1)),
         // File mode: reached only after the admission refusal (pinned below).
         ("src/config/file_loader.rs", (1, 0)),
-        // Database, CP and DP loads and the pre-swap guard keep #5454.
+        // Database and CP loads and the pre-swap guard keep #5454. The DP
+        // snapshot gate uses the node-independent variant (pinned below) and
+        // reaches the warning through the pre-swap guard (issue #7858).
         ("src/config/db_loader.rs", (1, 0)),
         ("src/config/mongo_store.rs", (1, 0)),
         ("src/modes/control_plane.rs", (1, 0)),
-        ("src/grpc/dp_client.rs", (1, 0)),
         ("src/proxy/mod.rs", (1, 0)),
     ]);
     // `validate_all_fields` delegates to the warning variant. No production
@@ -5629,7 +5636,10 @@ fn allowed_ws_origins_grandfathering_warning_never_precedes_an_admission_refusal
         .into_iter()
         .filter_map(|(path, text)| {
             let counts = (
-                text.matches(WARNING_CALL).count(),
+                WARNING_CALLS
+                    .iter()
+                    .map(|call| text.matches(call).count())
+                    .sum::<usize>(),
                 text.matches(ADMISSION_CALL).count(),
             );
             (counts != (0, 0)).then_some((path, counts))
@@ -5664,11 +5674,67 @@ fn allowed_ws_origins_grandfathering_warning_never_precedes_an_admission_refusal
         .find("config.allowed_ws_origins_admission_errors()")
         .expect("file mode refuses `*` / non-origin entries");
     let pipeline = core
-        .find(WARNING_CALL)
+        .find(WARNING_CALLS[0])
         .expect("file mode runs the field validators");
     assert!(
         refusal < pipeline,
         "file mode must refuse before the warning-emitting field validators run"
+    );
+}
+
+/// Issue #7858: the DP FULL_SNAPSHOT gate refuses only on field errors that are
+/// the same on every node. Backend TLS file reads, certificate dates and this
+/// node's egress policy are warn-only in the pre-swap guard for snapshots and
+/// deltas alike; a snapshot gate that refused on them would let a DP apply a
+/// proxy by DELTA and then refuse every later snapshot that carries it.
+#[test]
+fn dp_snapshot_gate_refuses_only_on_node_independent_field_errors() {
+    let dp_client = source("src/grpc/dp_client.rs");
+    assert_eq!(
+        dp_client
+            .matches(".validate_all_fields_without_node_local_checks()")
+            .count(),
+        1,
+        "the DP snapshot gate screens fields with the node-independent variant"
+    );
+    for node_local in [
+        ".validate_all_fields_with_ip_policy(",
+        ".validate_all_fields_for_admission_with_ip_policy(",
+        ".validate_all_fields(",
+    ] {
+        assert!(
+            !dp_client.contains(node_local),
+            "dp_client must not gate a snapshot on node-local field checks: {node_local}"
+        );
+    }
+
+    // The pre-swap guard still runs the full check, warn-only, before any
+    // refusing validator, for snapshots and deltas alike. It uses the
+    // `_for_generated` form of the load variant, which only skips the trusted
+    // mesh-generated plaintext verify finding (issue #7770).
+    let proxy = source("src/proxy/mod.rs");
+    let guard = item_body(
+        &proxy,
+        "fn validate_full_config_with_mesh_ids(",
+        "\n    }\n",
+    );
+    let full = guard
+        .find(".validate_all_fields_with_ip_policy_for_generated(")
+        .expect("the pre-swap guard runs the node-local field checks");
+    let warn = guard[full..]
+        .find("warn!(")
+        .expect("the pre-swap guard reports node-local field errors");
+    let first_reject = guard
+        .find("errors.extend(")
+        .expect("the pre-swap guard has refusing validators");
+    assert!(
+        full + warn < first_reject,
+        "node-local field errors are warned about before the refusing validators run"
+    );
+    let warn_block = &guard[full..first_reject];
+    assert!(
+        !warn_block.contains("errors.push(") && !warn_block.contains("return Err"),
+        "node-local field errors must never refuse the candidate"
     );
 }
 
@@ -5767,5 +5833,234 @@ fn destination_rule_host_matching_has_one_implementation() {
         2,
         "a wildcard naming a direct external backend (own or rule) refuses the route: no \
          rule can apply to a direct backend (review round 2, sol F3)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A client that stalls its own streamed upload is never charged to the backend.
+//
+// Every dispatcher that streams a client upload to a backend and bounds the
+// wait for response headers must, when that bound fires, first consult the
+// "transport is waiting on the client" evidence: the gateway-owned upload
+// pump's when one carries the upload, otherwise the unpumped body adapter's.
+// A bound that fires while the client has not finished sending is the
+// client's `408` (gRPC: client-deadline `DEADLINE_EXCEEDED`) with the
+// health-neutral `ClientDisconnect` class, never a backend `504` that trains
+// the circuit breaker and passive health. The fix first landed for the pumped
+// paths only; the unpumped siblings (`backend_write_timeout_ms: 0` without an
+// authorization lifetime, sidecar mesh-mTLS at default timeouts, and the
+// direct-H2 passthrough arm) are pinned here so a new dispatcher or a new
+// upload arm cannot ship without the evidence.
+// ---------------------------------------------------------------------------
+
+/// `(dispatcher signature in src/proxy/mod.rs, streaming upload installer
+/// calls, response-header bound arms that consult the stall evidence)`.
+const CLIENT_UPLOAD_STALL_DISPATCHERS: &[(&str, usize, usize)] = &[
+    // reqwest: size-limited and counting arms; one header-bound arm.
+    ("async fn proxy_to_backend(", 2, 1),
+    // Direct HTTP/1.1 pool: the timer arm and the already-elapsed check.
+    ("async fn proxy_to_backend_direct_h1(", 2, 2),
+    ("async fn proxy_to_backend_hbone_after_ready(", 1, 1),
+    ("#[cfg(unix)]\nasync fn proxy_to_backend_unix(", 1, 1),
+    // Unpumped at default timeouts for every unauthenticated upload.
+    ("async fn proxy_to_backend_mesh_mtls_after_ready(", 1, 1),
+    // Direct HTTP/2: two limited arms through the installer, plus the
+    // passthrough arm checked separately below.
+    ("async fn proxy_to_backend_http2(", 2, 1),
+];
+
+/// The streaming upload installers. Each one decides pumped vs unpumped, so
+/// each one must hand back the unpumped evidence on its no-pump branch.
+const STREAMING_UPLOAD_INSTALLERS: &[&str] = &[
+    "install_streaming_upload_authorization(",
+    "install_streaming_upload_authorization_inline_for_direct_h1(",
+    "install_counting_upload_authorization(",
+    "install_counting_upload_authorization_inline_for_direct_h1(",
+];
+
+/// The one shared read of the evidence, whitespace-stripped with its
+/// arguments: the pump's, falling back to the unpumped adapter's.
+const STALL_EVIDENCE_READ: &str =
+    "client_upload_stalled_at_header_bound(upload_pump.as_ref(),unpumped_upload_wait.as_deref()";
+
+fn stripped(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+#[test]
+fn every_streamed_upload_header_bound_consults_the_client_stall_evidence() {
+    let proxy = source("src/proxy/mod.rs");
+
+    // Set equality by count: every streaming upload installer call and every
+    // stall read in mod.rs belongs to a listed dispatcher.
+    let installer_calls: usize = STREAMING_UPLOAD_INSTALLERS
+        .iter()
+        .map(|name| proxy.matches(name).count() - proxy.matches(&format!("fn {name}")).count())
+        .sum();
+    let listed_installs: usize = CLIENT_UPLOAD_STALL_DISPATCHERS
+        .iter()
+        .map(|(_, installs, _)| installs)
+        .sum();
+    assert_eq!(
+        installer_calls, listed_installs,
+        "a dispatcher streams a client upload but is not listed in \
+         CLIENT_UPLOAD_STALL_DISPATCHERS; give its response-header bound the \
+         client-upload stall check and list it"
+    );
+    let listed_checks: usize = CLIENT_UPLOAD_STALL_DISPATCHERS
+        .iter()
+        .map(|(_, _, checks)| checks)
+        .sum();
+    assert_eq!(
+        proxy
+            .matches("client_upload_stalled_at_header_bound(")
+            .count(),
+        listed_checks,
+        "every stall check in mod.rs must belong to a listed dispatcher"
+    );
+
+    for &(signature, installs, checks) in CLIENT_UPLOAD_STALL_DISPATCHERS {
+        let body = item_body(&proxy, signature, "\n}\n");
+        let flat = stripped(body);
+        let calls: usize = STREAMING_UPLOAD_INSTALLERS
+            .iter()
+            .map(|name| body.matches(name).count())
+            .sum();
+        assert_eq!(calls, installs, "{signature}: unexpected installer calls");
+        // Every installer call keeps the unpumped evidence it hands back...
+        assert_eq!(
+            flat.matches("wait)=install_").count(),
+            installs,
+            "{signature}: an installer call drops the unpumped stall evidence"
+        );
+        assert_eq!(
+            flat.matches("unpumped_upload_wait=wait;").count(),
+            installs,
+            "{signature}: an installer's unpumped stall evidence is not kept for the header bound"
+        );
+        // ...and every header-bound arm reads it, with the pump's evidence
+        // first, and answers with the neutral client terminal.
+        assert_eq!(
+            flat.matches(STALL_EVIDENCE_READ).count(),
+            checks,
+            "{signature}: a response-header bound arm does not consult the \
+             pumped-or-unpumped client stall evidence"
+        );
+        assert_eq!(
+            body.matches("client_upload_stall_backend_response(")
+                .count(),
+            checks,
+            "{signature}: a stalled client upload must answer the neutral 408 terminal"
+        );
+    }
+
+    // Direct-H2 passthrough: no pump and no installer; the evidence rides the
+    // per-request bytes latch and is read by the same check.
+    let h2 = stripped(item_body(
+        &proxy,
+        "async fn proxy_to_backend_http2(",
+        "\n}\n",
+    ));
+    assert!(
+        h2.contains("passthrough_upload_latch=Some(Arc::clone(&latch));")
+            && h2.contains(".map(body::DirectH2BytesLatch::upload_wait)"),
+        "the direct-H2 passthrough arm must feed its stall evidence to the header bound"
+    );
+
+    // The installers: the no-pump branch attaches and returns the evidence.
+    for name in STREAMING_UPLOAD_INSTALLERS {
+        let installer = stripped(item_body(&proxy, &format!("pub(crate) fn {name}"), "\n}\n"));
+        assert!(
+            installer.contains("ifauth.is_none()&&write_timeout_ms==0{")
+                && installer.contains("attach_unpumped_upload_wait(body);")
+                && installer.contains("return(body,None,wait);"),
+            "{name}: the no-pump branch must attach the unpumped stall evidence"
+        );
+    }
+
+    // The unpumped adapters record every transport poll of the client body.
+    let body_rs = source("src/proxy/body.rs");
+    for adapter in [
+        "impl http_body::Body for SizeLimitedIncoming {",
+        "impl http_body::Body for CountingIncoming {",
+    ] {
+        assert!(
+            stripped(item_body(&body_rs, adapter, "\n}\n"))
+                .contains("wait.record_poll(polled.is_pending());"),
+            "{adapter}: the unpumped adapter must record whether the client had a frame"
+        );
+    }
+    assert!(
+        stripped(item_body(
+            &body_rs,
+            "impl http_body::Body for DirectH2RequestBody {",
+            "\n}\n"
+        ))
+        .contains("latch.upload_wait().record_poll(polled.is_pending());"),
+        "the direct-H2 passthrough arm must record whether the client had a frame"
+    );
+
+    // Native gRPC: its own body type carries the evidence; the dispatcher
+    // reads the pump's when pumped and the body's otherwise.
+    let grpc = source("src/proxy/grpc_proxy.rs");
+    let grpc_dispatch = stripped(item_body(
+        &grpc,
+        "async fn proxy_grpc_streaming_dispatch(",
+        "\n}\n",
+    ));
+    assert!(
+        grpc_dispatch.contains("Some(pump)=>pump.client_upload_stalled(),None=>{client_wait")
+            && grpc_dispatch.contains(
+                "returnErr(GrpcProxyError::ClientDeadlineExceeded(GrpcDeadlinePhase::StreamingResponseHeaders,"
+            ),
+        "native gRPC streaming must settle a client-stalled upload as the client deadline"
+    );
+    let grpc_body = stripped(item_body(
+        &grpc,
+        "impl http_body::Body for GrpcBody {",
+        "\n}\n",
+    ));
+    assert!(
+        grpc_body.contains("letwaiting=polled.is_pending();ifflag.load(Ordering::Relaxed)!=waiting{flag.store(waiting,Ordering::Release);}")
+            && grpc_body.contains("client_wait.store(true,Ordering::Release);")
+            && grpc_body
+                .contains("if!receiver.is_empty(){client_wait.store(false,Ordering::Release);}"),
+        "both native gRPC streaming bodies must record whether the client had a frame"
+    );
+    // A channel body also needs its producer, the HTTP/3-to-gRPC bridge's
+    // reader, to be waiting on the client: the dispatcher requires both, and
+    // the reader marks every client read and the end of its upload.
+    assert!(
+        grpc_dispatch.contains(
+            "&&channel_reader_waiting.as_ref().is_none_or(|reader|reader.load(Ordering::Acquire))}}=>"
+        ),
+        "native gRPC must require the channel producer's evidence as well"
+    );
+    let h3_grpc = stripped(&source("src/http3/cross_protocol.rs"));
+    assert!(
+        h3_grpc.contains(
+            "pump_reader_waiting.store(true,Ordering::Release);tokio::select!{biased;_=pump_shutdown_signal.notified()=>{cancelled_before_eof=true;break;},recv=recv_half.recv_data()=>{pump_reader_waiting.store(false,Ordering::Release);"
+        ) && h3_grpc.contains("grpc_auth.as_ref(),channel_reader_waiting,);"),
+        "the HTTP/3-to-gRPC reader must mark its client reads and hand the flag to the dispatcher"
+    );
+
+    // HTTP/3 plain bridge: every header-bound expiry snapshots the evidence
+    // before the reader is halted, and the 504 writer defers to it.
+    let h3 = stripped(&source("src/http3/cross_protocol.rs"));
+    assert_eq!(
+        h3.matches(
+            "client_upload_stalled_at_header_expiry=operator_owns_header_wait&&!reader_done&&client_upload_stalled_now();"
+        )
+        .count(),
+        2,
+        "both HTTP/3 bridge header-bound timer arms must snapshot the stall evidence"
+    );
+    assert!(
+        h3.contains("client_upload_stalled_at_header_expiry=client_upload_stalled_at_send;")
+            && h3.contains(
+                "client_upload_stalled:client_upload_stalled_at_header_expiry&&!backend_write_watermark_expired,"
+            )
+            && h3.contains("ifargs.client_upload_stalled{returnwrite_plain_client_upload_stall_terminal("),
+        "the HTTP/3 bridge must answer a client-stalled upload with the neutral 408"
     );
 }

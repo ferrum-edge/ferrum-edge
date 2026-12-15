@@ -31,13 +31,13 @@ use crate::admin::jwt_auth::create_jwt_manager_from_env;
 use crate::admin::{self, AdminState};
 use crate::capture::{
     CaptureConfig, CaptureMode, FERRUM_INCLUDE_OUTBOUND_PORTS_ANNOTATION,
-    ISTIO_INCLUDE_OUTBOUND_PORTS_ANNOTATION, IncludeOutboundPorts, Ip6TablesMode, IptablesPlan,
-    XTABLES_LOCK_WAIT_SECONDS, include_outbound_ports_from_annotations,
+    ISTIO_INCLUDE_OUTBOUND_PORTS_ANNOTATION, IncludeOutboundPorts, IptablesPlan,
+    include_outbound_ports_from_annotations,
 };
 use crate::cni::ownership::{
     DurableCniCleanupSnapshot, DurableCniOwnershipRecord, cni_ownership_store_state,
     configure_cni_ownership_store, is_safe_cni_pod_uid, load_configured_cni_ownership,
-    load_durable_cni_ownership, ownership_store_path_for_socket, persist_configured_cni_ownership,
+    ownership_store_path_for_socket, persist_configured_cni_ownership,
 };
 use crate::cni::rpc::{CniRpcRequest, CniRpcResponse, RpcVerb};
 use crate::cni::spec::{
@@ -59,10 +59,10 @@ use crate::ebpf::{
     CaptureContract, DEFAULT_NODE_AGENT_SOCKET_PATH, EbpfBackend, FallbackMode, INCLUDE_PORTS_MAX,
     IncludePortsPolicy, NODE_AGENT_CAPTURE_STATE_IDENTITY_BRIDGE_UNAVAILABLE,
     NODE_AGENT_CAPTURE_STATE_INTERFACE_TOPOLOGY_UNAVAILABLE,
-    NODE_AGENT_CAPTURE_STATE_NODE_GLOBAL_FALLBACK, NODE_AGENT_CAPTURE_STATE_PARTIALLY_ATTACHED,
-    NODE_AGENT_CAPTURE_STATE_READY, NODE_AGENT_CAPTURE_STATE_UNAVAILABLE,
-    NODE_WAYPOINT_INGRESS_REDIRECT_MARK, NODE_WAYPOINT_INGRESS_REDIRECT_TABLE, NodeAgentMetrics,
-    NodeAgentProxyMode, PodAttachmentState, PodInfo, TcAttachDirection,
+    NODE_AGENT_CAPTURE_STATE_PARTIALLY_ATTACHED, NODE_AGENT_CAPTURE_STATE_READY,
+    NODE_AGENT_CAPTURE_STATE_UNAVAILABLE, NODE_WAYPOINT_INGRESS_REDIRECT_MARK,
+    NODE_WAYPOINT_INGRESS_REDIRECT_TABLE, NodeAgentMetrics, NodeAgentProxyMode, PodAttachmentState,
+    PodInfo, TcAttachDirection,
 };
 use crate::modes::node_agent_cni_server::{
     self, CniListenerExit, CniWorkItem, CniWorkReceiver, cni_work_channel, spawn_cni_listener,
@@ -117,6 +117,15 @@ const VERIFIED_UDP_HANDSHAKE_RETENTION_MULTIPLIER: u32 = 20;
 
 static FAILED_POD_ENROLLMENT_ATTEMPTS: LazyLock<DashMap<String, FailedPodEnrollmentAttempt>> =
     LazyLock::new(DashMap::new);
+/// Pods (keyed by `pod_state_key`) whose hostNetwork enrollment skip was
+/// already logged at `WARN` (issue #7818). Every watcher `Apply` event and
+/// every relist re-evaluates enrollment, so without this the WARN repeated for
+/// the pod's whole life. Cleared when the pod is deleted.
+static HOST_NETWORK_SKIP_WARNED: LazyLock<DashMap<String, ()>> = LazyLock::new(DashMap::new);
+/// Upper bound on [`HOST_NETWORK_SKIP_WARNED`]. A node runs far fewer pods;
+/// past the bound a skip is still logged, only at `debug!`, so a watch gap that
+/// misses Deletes can never grow the set without limit.
+const HOST_NETWORK_SKIP_WARNED_MAX: usize = 4096;
 /// Pending per-pod capture failures, keyed by `pod_state_key` (owning
 /// `pod_states` instance + pod UID). An entry is present only while its set is
 /// non-empty; it is mutated only through the remember/forget API below.
@@ -400,6 +409,60 @@ fn node_agent_mesh_topology() -> Result<crate::modes::mesh::MeshTopology, String
     crate::modes::mesh::MeshTopology::parse(
         &resolve_ferrum_var("FERRUM_MESH_TOPOLOGY").unwrap_or_else(|| "sidecar".to_string()),
     )
+}
+
+/// Set when a non-Ambient node-agent could not remove a node identity or
+/// registry-sync proof an earlier Ambient incarnation left (issue #7820); the
+/// maintenance tick retries until both are gone.
+static STALE_AMBIENT_NODE_PUBLICATIONS_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Remove the node-bound publications an earlier Ambient node-agent may have
+/// left in the shared registry, in `publish_node_identity`'s order: the
+/// registry-sync proof first, then the identity. A topology that does not
+/// publish them must not let a predecessor's proof outlive the registry
+/// contents it vouched for, or a later rollback to Ambient could let the
+/// preflight accept it before the new agent relists. Returns whether both are
+/// gone.
+fn retract_stale_ambient_node_publications(registry_dir: &std::path::Path) -> bool {
+    let mut retracted = true;
+    if let Err(error) =
+        crate::proxy::udp_placement_migration::clear_registry_sync_marker(registry_dir)
+    {
+        warn!(
+            error = %crate::startup::sanitize_startup_scalar(&error),
+            "could not remove an Ambient UDP registry proof left by an earlier Ambient \
+             node-agent; retrying on the maintenance cadence"
+        );
+        retracted = false;
+    }
+    if let Err(error) = crate::proxy::udp_placement_migration::retract_node_identity(registry_dir) {
+        warn!(
+            error = %crate::startup::sanitize_startup_scalar(&error),
+            "could not remove a node identity left by an earlier Ambient node-agent; \
+             retrying on the maintenance cadence"
+        );
+        retracted = false;
+    }
+    retracted
+}
+
+/// Whether this node-agent resolves and publishes its Node UID (issue #7820).
+fn node_identity_lookup_enabled(config: &NodeAgentConfig) -> bool {
+    node_identity_lookup_enabled_for(
+        config.node_waypoint_pod_registry_dir.is_some(),
+        node_agent_mesh_topology(),
+    )
+}
+
+/// Only the Ambient topology consumes the published node identity (its UDP
+/// placement proof and the privileged preflight), and the chart grants
+/// `get nodes` only for it. NodeWaypoint also publishes the pod registry, but a
+/// lookup there could only fail with a 403 every maintenance tick.
+fn node_identity_lookup_enabled_for(
+    registry_published: bool,
+    topology: Result<crate::modes::mesh::MeshTopology, String>,
+) -> bool {
+    registry_published && topology == Ok(crate::modes::mesh::MeshTopology::Ambient)
 }
 
 impl NodeAgentConfig {
@@ -1177,9 +1240,11 @@ fn valid_probe_port(port: i32) -> Option<u16> {
 fn log_node_agent_startup(config: &NodeAgentConfig) {
     // Configuration and opaque provider fields are withheld independently at
     // tracing boundaries. Fixed event text identifies the operation; provider
-    // text must never be treated as a safely quoted validation cause.
+    // text must never be treated as a safely quoted validation cause. The node
+    // name is a Kubernetes identifier and is shown when it has that shape
+    // (issue #7819).
     info!(
-        node_name = %crate::startup::sanitize_startup_scalar(&config.node_name),
+        node_name = %crate::startup::sanitize_config_k8s_identifier("FERRUM_NODE_AGENT_NODE_NAME", &config.node_name),
         capture_mode = %crate::startup::sanitize_startup_scalar(format_args!("{:?}", config.capture_config.mode)),
         proxy_mode = %crate::startup::sanitize_startup_scalar(config.capture_contract.proxy_mode),
         outbound_capture_port = %crate::startup::sanitize_startup_scalar(config.capture_contract.outbound_capture_port),
@@ -1196,6 +1261,22 @@ pub async fn run(
     shutdown_tx: crate::overload::ShutdownSender,
 ) -> Result<(), anyhow::Error> {
     let config = NodeAgentConfig::from_env_config(&env_config).map_err(anyhow::Error::msg)?;
+    log_node_agent_startup(&config);
+    if matches!(config.fallback_mode, FallbackMode::Iptables) {
+        // Accepted for compatibility, but no longer a way to keep a degraded
+        // node serving (issue #7851): see `handle_fallback`.
+        warn!(
+            "FERRUM_NODE_AGENT_FALLBACK_MODE=iptables is deprecated: a node that fails the eBPF \
+             kernel probe now refuses startup exactly like fallback_mode=fail (after removing any \
+             Ferrum host iptables capture rules an earlier release left behind). Set \
+             FERRUM_NODE_AGENT_FALLBACK_MODE=fail"
+        );
+        // First, before anything below can fail: stale host jumps cut the
+        // node off whatever happens next (topology read error, admin bind
+        // error, failed probe, Ambient refusal, healthy eBPF start).
+        remove_stale_fallback_host_rules(&mut execute_owned_iptables_commands).await;
+    }
+
     // Read before any listener starts, so the `?` needs no cleanup.
     // `from_env_config` already refused an unparseable value.
     let ambient_topology = node_agent_mesh_topology().map_err(anyhow::Error::msg)?
@@ -1205,8 +1286,6 @@ pub async fn run(
     let startup_ready = Arc::new(AtomicBool::new(false));
     let admin_handles =
         start_node_agent_admin_listeners(&env_config, &shutdown_tx, startup_ready.clone()).await?;
-
-    log_node_agent_startup(&config);
 
     let probe = kernel_probe::probe_kernel(&config.cgroup_root, &config.bpf_fs_path);
     info!(
@@ -1231,7 +1310,7 @@ pub async fn run(
     // directory while enabled capture bypasses authz or disabled cleanup strands
     // stale fail-closed guards. Host-netns iptables also cannot install pod-netns UDP TPROXY
     // rules at all (the `addrtype --dst-type LOCAL` direction split is
-    // pod-netns-only; see `handle_fallback_with`). Refuse startup with an
+    // pod-netns-only; see `handle_fallback`). Refuse startup with an
     // actionable error rather than silently break either lifecycle phase,
     // mirroring `create_backend`'s refusal to no-op when eBPF is unavailable.
     if ambient_udp_registry_requires_ebpf(
@@ -1265,15 +1344,7 @@ pub async fn run(
     }
 
     let result = if !probe.supports_ebpf() {
-        handle_fallback(
-            &config,
-            &probe,
-            metrics.clone(),
-            &shutdown_tx,
-            startup_ready,
-            cni_config,
-        )
-        .await
+        handle_fallback(&config, &probe, metrics.as_ref()).await
     } else {
         // A backend failure takes the common tail below like every other exit,
         // so the admin listeners are shut down and joined (#2372, #3704).
@@ -1751,22 +1822,22 @@ fn decide_admin_bind_address(
 
     // No opt-in signal: keep the safe loopback default, pinning 127.0.0.1 even
     // if a non-loopback bind was passed without a signal so /metrics is never
-    // silently exposed.
-    if !configured_ip.is_loopback() {
-        warn!(
-            "FERRUM_NODE_AGENT_ADMIN_ENABLED=true with no allowlist or explicit bind address configured; \
-             defaulting node-agent admin listener to 127.0.0.1:{} so the admin surface is not exposed \
-             on the network. To expose it, set FERRUM_ADMIN_ALLOWED_CIDRS=<cidr-list> \
-             or FERRUM_ADMIN_BIND_ADDRESS=<address>.",
-            crate::startup::sanitize_startup_scalar(port)
-        );
-        return Ok(std::net::SocketAddr::new(
-            std::net::Ipv4Addr::LOCALHOST.into(),
-            port,
-        ));
-    }
-
-    Ok(std::net::SocketAddr::new(configured_ip, port))
+    // silently exposed. Warn in either case (issue #7785): the usual no-signal
+    // configuration already resolves to loopback, and that is exactly the
+    // operator who enabled the listener for scraping and cannot reach it.
+    let addr = if configured_ip.is_loopback() {
+        std::net::SocketAddr::new(configured_ip, port)
+    } else {
+        std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port)
+    };
+    warn!(
+        "FERRUM_NODE_AGENT_ADMIN_ENABLED=true with no allowlist or explicit bind address configured; \
+         keeping the node-agent admin listener on loopback port {} so the admin surface is not exposed \
+         on the network. To expose it, set FERRUM_ADMIN_ALLOWED_CIDRS=<cidr-list> \
+         or FERRUM_ADMIN_BIND_ADDRESS=<address>.",
+        crate::startup::sanitize_startup_scalar(port)
+    );
+    Ok(addr)
 }
 
 fn create_backend(
@@ -1922,9 +1993,21 @@ async fn run_with_backend(
     // object's pod inventory. An unresolved UID publishes the marker unbound,
     // which the preflight refuses and the migration cleanup phase — which
     // decides from durable node-bound ownership — still accepts.
+    //
+    // Only the Ambient topology consumes this identity (its UDP placement
+    // proof), and the chart grants `get nodes` only there (issue #7820). Every
+    // other topology that publishes the pod registry (NodeWaypoint) makes no
+    // Node API call; it only removes an identity a previous Ambient incarnation
+    // may have left, so nothing can read a predecessor's UID from this registry.
     let udp_node_uid = match config.node_waypoint_pod_registry_dir.as_deref() {
-        Some(registry_dir) => {
+        Some(registry_dir) if node_identity_lookup_enabled(config) => {
             publish_node_identity(&client, config.node_name.as_str(), registry_dir).await
+        }
+        Some(registry_dir) => {
+            if !retract_stale_ambient_node_publications(registry_dir) {
+                STALE_AMBIENT_NODE_PUBLICATIONS_PENDING.store(true, Ordering::Relaxed);
+            }
+            None
         }
         None => None,
     };
@@ -2460,7 +2543,10 @@ where
 
     info!(
         "Node agent initialized, watching pod events on node {}",
-        crate::startup::sanitize_startup_scalar(&config.node_name)
+        crate::startup::sanitize_config_k8s_identifier(
+            "FERRUM_NODE_AGENT_NODE_NAME",
+            &config.node_name
+        )
     );
 
     // Periodic re-drive of transiently-failed enrollments. Failed pods are not
@@ -2478,6 +2564,8 @@ where
     // retry cadence; this loop applies its result when it lands, so pod
     // events, CNI calls and the other timers never wait on the API (#7254).
     let mut node_uid_lookup: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
+    // Only the Ambient topology resolves its Node UID (issue #7820).
+    let node_identity_lookup_enabled = node_identity_lookup_enabled(config);
     // The last applied refresh left identity fenced; the capture retry pass
     // stays deferred while its registry-proof retraction is outstanding.
     let mut node_identity_fenced = false;
@@ -2584,6 +2672,7 @@ where
                             }
                         };
                         if let Some(uid) = pod_uid(&pod) {
+                            forget_host_network_enrollment_skip(&pod_state_key(&pod_states, &uid));
                             handle_pod_removed(owner.backend_mut(), &pod_states, config, metrics.as_ref(), &uid);
                         }
                         if refresh_udp_registry_sync {
@@ -2928,10 +3017,18 @@ where
                 }
             }
             _ = retry_interval.tick() => {
+                // A non-Ambient topology retries removing a predecessor's
+                // node-bound publications until they are gone (issue #7820).
+                if STALE_AMBIENT_NODE_PUBLICATIONS_PENDING.load(Ordering::Relaxed)
+                    && let Some(registry_dir) = config.node_waypoint_pod_registry_dir.as_deref()
+                    && retract_stale_ambient_node_publications(registry_dir)
+                {
+                    STALE_AMBIENT_NODE_PUBLICATIONS_PENDING.store(false, Ordering::Relaxed);
+                }
                 // Start the next node-identity revalidation in the background
                 // (see `node_uid_lookup`); at most one is in flight.
                 if node_uid_lookup.is_none()
-                    && config.node_waypoint_pod_registry_dir.is_some()
+                    && node_identity_lookup_enabled
                     && let Some(client) = kube_client.as_ref()
                 {
                     let client = client.clone();
@@ -3810,8 +3907,8 @@ async fn apply_cni_request_with_kube_metadata(
                 // The Kubernetes error text and request URI are
                 // remote-controlled; log only fixed fields.
                 warn!(
-                    namespace = %crate::startup::sanitize_startup_scalar(&request.pod_namespace),
-                    pod_name = %crate::startup::sanitize_startup_scalar(&request.pod_name),
+                    namespace = %crate::startup::sanitize_k8s_identifier(&request.pod_namespace),
+                    pod_name = %crate::startup::sanitize_k8s_identifier(&request.pod_name),
                     attempts = attempt,
                     timed_out = outcome.is_err(),
                     "CNI ADD refused: Kubernetes pod metadata is unavailable, so the node-agent cannot evaluate mesh enrollment; failing closed (kubelet retries the sandbox)"
@@ -4026,8 +4123,8 @@ fn apply_cni_add_from_pod(
     ) == EnrollmentDecision::Enroll;
     if enrollment_required && enrolled_uid.is_none() {
         warn!(
-            namespace = %crate::startup::sanitize_startup_scalar(namespace),
-            pod_name = %crate::startup::sanitize_startup_scalar(pod_name),
+            namespace = %crate::startup::sanitize_k8s_identifier(namespace),
+            pod_name = %crate::startup::sanitize_k8s_identifier(pod_name),
             cni_addresses = request.pod_ips.len(),
             "CNI ADD refused: the pod is opted in to the mesh but capture enrollment did not complete; failing closed (kubelet retries the sandbox)"
         );
@@ -4218,18 +4315,6 @@ pub fn apply_cni_request(
     }
 }
 
-async fn wait_for_shutdown(shutdown_tx: &crate::overload::ShutdownSender) {
-    let mut shutdown_rx = shutdown_tx.subscribe();
-    if *shutdown_rx.borrow() {
-        return;
-    }
-    while shutdown_rx.changed().await.is_ok() {
-        if *shutdown_rx.borrow() {
-            return;
-        }
-    }
-}
-
 async fn build_node_agent_kube_client() -> Result<kube::Client, anyhow::Error> {
     let config = match kube::Config::incluster() {
         Ok(config) => config,
@@ -4289,7 +4374,7 @@ fn include_outbound_ports_to_policy(
     }
     if include.ports.len() > INCLUDE_PORTS_MAX {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
             requested = include.ports.len(),
             cap = INCLUDE_PORTS_MAX,
             "includeOutboundPorts annotation exceeds BPF map capacity; capturing all outbound ports subject to earlier exclusions"
@@ -4336,7 +4421,7 @@ fn apply_include_outbound_ports(
         Ok(None) => return None,
         Err(e) => {
             warn!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                 error = %crate::startup::sanitize_startup_scalar(&e),
                 "Skipping includeOutboundPorts BPF narrowing; pod will capture all outbound ports"
             );
@@ -4346,7 +4431,7 @@ fn apply_include_outbound_ports(
     let cgroup_ids = cgroup::collect_cgroup_tree_inodes(std::path::Path::new(cgroup_path));
     if cgroup_ids.is_empty() {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
             cgroup_path = %crate::startup::sanitize_startup_scalar(cgroup_path),
             "Could not read any cgroup inode for pod; includeOutboundPorts narrowing will not engage"
         );
@@ -4359,7 +4444,7 @@ fn apply_include_outbound_ports(
             Ok(()) => written.push(cgroup_id),
             Err(e) => {
                 warn!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                     cgroup_id,
                     error = %crate::startup::sanitize_startup_scalar(&e),
                     "Failed to write FERRUM_INCLUDE_PORTS for a pod cgroup inode; that cgroup's capture will not narrow"
@@ -4369,13 +4454,13 @@ fn apply_include_outbound_ports(
     }
     if written.is_empty() {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
             "No FERRUM_INCLUDE_PORTS entries written for pod; capture will not narrow"
         );
         return None;
     }
     debug!(
-        pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+        pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
         cgroup_ids = written.len(),
         all_ports = %crate::startup::sanitize_startup_scalar(policy.is_all_ports()),
         port_count = policy.port_count,
@@ -4426,7 +4511,7 @@ fn apply_workload_identity(
     let cgroup_ids = cgroup::collect_cgroup_tree_inodes(std::path::Path::new(cgroup_path));
     if cgroup_ids.is_empty() {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
             cgroup_path = %crate::startup::sanitize_startup_scalar(cgroup_path),
             "Could not read any cgroup inode for pod; node-waypoint identity resolution will \
              fail closed for traffic from this pod"
@@ -4440,7 +4525,7 @@ fn apply_workload_identity(
             Ok(()) => written.push(cgroup_id),
             Err(e) => {
                 warn!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                     cgroup_id,
                     error = %crate::startup::sanitize_startup_scalar(&e),
                     "Failed to write FERRUM_WORKLOAD_IDENTITY for a pod cgroup inode; \
@@ -4451,13 +4536,13 @@ fn apply_workload_identity(
     }
     if written.is_empty() {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
             "No FERRUM_WORKLOAD_IDENTITY entries written for pod; node-waypoint identity \
              resolution will fail closed for traffic from this pod"
         );
     } else {
         debug!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
             cgroup_ids = written.len(),
             "Wrote source workload identity to FERRUM_WORKLOAD_IDENTITY across pod cgroup tree"
         );
@@ -4496,7 +4581,7 @@ fn cleanup_pre_enrollment_maps(
     for cgroup_id in &state.include_ports_cgroup_ids {
         if let Err(e) = backend.remove_pod_include_ports(*cgroup_id) {
             warn!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                 cgroup_id = *cgroup_id,
                 error = %crate::startup::sanitize_startup_scalar(&e),
                 "Failed to remove pre-enrollment includeOutboundPorts entry from BPF map"
@@ -4506,7 +4591,7 @@ fn cleanup_pre_enrollment_maps(
     for cgroup_id in &state.workload_identity_cgroup_ids {
         if let Err(e) = backend.remove_workload_identity(*cgroup_id) {
             warn!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                 cgroup_id = *cgroup_id,
                 error = %crate::startup::sanitize_startup_scalar(&e),
                 "Failed to remove pre-enrollment workload-identity entry from BPF map"
@@ -4599,7 +4684,7 @@ fn apply_node_probe_ports_collecting(
     }
     if !state.node_probe_ports.is_empty() {
         debug!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
             state.node_probe_ports = %crate::startup::sanitize_startup_scalar(format_args!("{:?}", state.node_probe_ports)),
             "Wrote node-source probe-port exemptions for enrolled pod"
         );
@@ -4684,9 +4769,9 @@ fn remove_node_probe_port_if_unowned(
         other_pod_owning_probe_port_addr(pod_states, removal.pod_uid, removal.ip, removal.port)
     {
         debug!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(removal.pod_uid),
-            owner_pod_uid = %crate::startup::sanitize_startup_scalar(&owner_pod_uid),
-            ip = %crate::startup::sanitize_startup_scalar(removal.ip),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(removal.pod_uid),
+            owner_pod_uid = %crate::startup::sanitize_k8s_identifier(&owner_pod_uid),
+            ip = %crate::startup::sanitize_k8s_identifier(removal.ip),
             port = %crate::startup::sanitize_startup_scalar(removal.port),
             removal_reason = removal.reason,
             "Skipping node probe-port map removal; key is owned by another tracked pod"
@@ -4709,8 +4794,8 @@ fn remove_node_probe_port_if_unowned(
     };
     if let Err(e) = result {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(removal.pod_uid),
-            ip = %crate::startup::sanitize_startup_scalar(removal.ip),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(removal.pod_uid),
+            ip = %crate::startup::sanitize_k8s_identifier(removal.ip),
             port = %crate::startup::sanitize_startup_scalar(removal.port),
             error = %crate::startup::sanitize_startup_scalar(&e),
             removal_reason = removal.reason,
@@ -4760,7 +4845,7 @@ fn cleanup_partial_pod_enrollment(
     state: &PodAttachmentState,
 ) {
     if let Err(e) = backend.detach_pod(pod_uid) {
-        warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to clean up partially attached pod");
+        warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to clean up partially attached pod");
     }
     cleanup_pre_enrollment_maps(backend, pod_states, metrics, pod_uid, state);
 }
@@ -4784,7 +4869,7 @@ fn build_workload_spiffe_id(
         Ok(id) => Some(id),
         Err(e) => {
             warn!(
-                namespace = %crate::startup::sanitize_startup_scalar(namespace),
+                namespace = %crate::startup::sanitize_k8s_identifier(namespace),
                 service_account = %crate::startup::sanitize_startup_scalar(service_account),
                 error = %crate::startup::sanitize_startup_cause(&e, &[]),
                 "Cannot derive workload identity: invalid SPIFFE components"
@@ -4806,7 +4891,7 @@ fn build_workload_identity(
     let uid_bytes = match crate::modes::mesh::node_waypoint::parse_pod_uid(pod_uid) {
         Ok(bytes) => bytes,
         Err(e) => {
-            warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), error = %crate::startup::sanitize_startup_scalar(&e), "Cannot derive workload identity: invalid pod UID");
+            warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), error = %crate::startup::sanitize_startup_scalar(&e), "Cannot derive workload identity: invalid pod UID");
             return None;
         }
     };
@@ -5012,6 +5097,49 @@ fn pod_state_key_prefix(pod_states: &DashMap<String, PodAttachmentState>) -> Str
 
 fn pod_state_key(pod_states: &DashMap<String, PodAttachmentState>, pod_uid: &str) -> String {
     format!("{}{pod_uid}", pod_state_key_prefix(pod_states))
+}
+
+/// Log a hostNetwork enrollment skip (issue #7818): one `WARN` per pod that
+/// asked to be meshed (`ferrum.io/mesh` / `ferrum.io/inject` opt-in), for as
+/// long as the pod exists; every repeat, and every hostNetwork pod that never
+/// opted in (kube-proxy, CNI daemons, ...), at `debug!`.
+fn log_host_network_enrollment_skip(
+    state_key: &str,
+    requested_enrollment: bool,
+    pod_uid: &str,
+    pod_name: &str,
+    namespace: &str,
+) {
+    let first_for_pod = requested_enrollment
+        && !HOST_NETWORK_SKIP_WARNED.contains_key(state_key)
+        && HOST_NETWORK_SKIP_WARNED.len() < HOST_NETWORK_SKIP_WARNED_MAX
+        && HOST_NETWORK_SKIP_WARNED
+            .insert(state_key.to_string(), ())
+            .is_none();
+    if first_for_pod {
+        warn!(
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            pod_name = %crate::startup::sanitize_k8s_identifier(pod_name),
+            namespace = %crate::startup::sanitize_k8s_identifier(namespace),
+            "Node-agent skipping enrollment for pod with spec.hostNetwork=true: \
+             the pod shares the node's network namespace, so cgroup-keyed capture \
+             and per-pod veth tc attachment cannot be scoped safely; leaving the \
+             pod uncaptured"
+        );
+    } else {
+        debug!(
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            pod_name = %crate::startup::sanitize_k8s_identifier(pod_name),
+            namespace = %crate::startup::sanitize_k8s_identifier(namespace),
+            requested_enrollment,
+            "Node-agent skipping enrollment for pod with spec.hostNetwork=true"
+        );
+    }
+}
+
+/// Forget a deleted pod's hostNetwork skip `WARN` (issue #7818).
+fn forget_host_network_enrollment_skip(state_key: &str) {
+    HOST_NETWORK_SKIP_WARNED.remove(state_key);
 }
 
 fn durable_cleanup_snapshot_from_state(state: &PodAttachmentState) -> DurableCniCleanupSnapshot {
@@ -5826,9 +5954,9 @@ fn retry_backed_off_pod_enrollments(
     for (_state_key, snapshot) in due {
         let event = snapshot.as_event();
         debug!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(event.pod_uid),
-            pod_name = %crate::startup::sanitize_startup_scalar(event.pod_name),
-            namespace = %crate::startup::sanitize_startup_scalar(event.namespace),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(event.pod_uid),
+            pod_name = %crate::startup::sanitize_k8s_identifier(event.pod_name),
+            namespace = %crate::startup::sanitize_k8s_identifier(event.namespace),
             "Re-driving backed-off pod enrollment after retry window"
         );
         handle_pod_added_after_backoff(backend, pod_states, config, metrics, &event);
@@ -5930,7 +6058,7 @@ fn retry_pending_node_probe_port_updates(
         let Some(mut state) = pod_states.get_mut(&pod_uid) else {
             forget_capture_failure(&state_key, &failure);
             debug!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(&pod_uid),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(&pod_uid),
                 "Cleared pending node probe-port update because the pod is no longer tracked"
             );
             continue;
@@ -5976,7 +6104,7 @@ fn retry_pending_node_probe_port_updates(
                 }
                 forget_pending_node_probe_port_update_failures_for_state(&state_key);
                 debug!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(&pod_uid),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(&pod_uid),
                     desired_ports = %crate::startup::sanitize_startup_scalar(format_args!("{:?}", desired_ports)),
                     "Recovered pending node probe-port map update failure"
                 );
@@ -5986,7 +6114,7 @@ fn retry_pending_node_probe_port_updates(
                     remember_applied_node_probe_port(&mut state.node_probe_ports, port);
                 }
                 warn!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(&pod_uid),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(&pod_uid),
                     error = %crate::startup::sanitize_startup_scalar(&e.message),
                     "Retrying pending node probe-port map update failed; keeping capture state degraded"
                 );
@@ -6013,8 +6141,8 @@ fn retry_pending_node_probe_port_removals(
         if let Some(owner_pod_uid) = pod_owning_probe_port_addr(pod_states, ip, port) {
             forget_capture_failure(&state_key, &failure);
             debug!(
-                owner_pod_uid = %crate::startup::sanitize_startup_scalar(&owner_pod_uid),
-                ip = %crate::startup::sanitize_startup_scalar(ip),
+                owner_pod_uid = %crate::startup::sanitize_k8s_identifier(&owner_pod_uid),
+                ip = %crate::startup::sanitize_k8s_identifier(ip),
                 port = %crate::startup::sanitize_startup_scalar(port),
                 "Cleared pending node probe-port removal because another tracked pod owns the key"
             );
@@ -6029,12 +6157,12 @@ fn retry_pending_node_probe_port_removals(
         match result {
             Ok(()) => {
                 forget_capture_failure(&state_key, &failure);
-                debug!(ip = %crate::startup::sanitize_startup_scalar(ip), port = %crate::startup::sanitize_startup_scalar(port), "Recovered pending node probe-port map removal failure");
+                debug!(ip = %crate::startup::sanitize_k8s_identifier(ip), port = %crate::startup::sanitize_startup_scalar(port), "Recovered pending node probe-port map removal failure");
                 complete_removed_udp_close_handoff(pod_states, config, &state_key, &pod_uid);
             }
             Err(e) => {
                 warn!(
-                    ip = %crate::startup::sanitize_startup_scalar(ip),
+                    ip = %crate::startup::sanitize_k8s_identifier(ip),
                     port = %crate::startup::sanitize_startup_scalar(port),
                     error = %crate::startup::sanitize_startup_scalar(&e),
                     "Retrying pending node probe-port map removal failed; keeping capture state degraded"
@@ -6075,8 +6203,8 @@ fn retry_pending_cgroup_map_removals(
             if let Some(owner_pod_uid) = live_owner {
                 forget_capture_failure(&state_key, &failure);
                 debug!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(&pod_uid),
-                    owner_pod_uid = %crate::startup::sanitize_startup_scalar(&owner_pod_uid),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(&pod_uid),
+                    owner_pod_uid = %crate::startup::sanitize_k8s_identifier(&owner_pod_uid),
                     cgroup_id,
                     operation,
                     "Cleared stale cgroup map removal because a tracked pod owns the key"
@@ -6093,14 +6221,14 @@ fn retry_pending_cgroup_map_removals(
                 Ok(()) => {
                     forget_capture_failure(&state_key, &failure);
                     debug!(
-                        pod_uid = %crate::startup::sanitize_startup_scalar(&pod_uid),
+                        pod_uid = %crate::startup::sanitize_k8s_identifier(&pod_uid),
                         cgroup_id, operation, "Recovered pending cgroup map removal failure"
                     );
                     complete_removed_udp_close_handoff(pod_states, config, &state_key, &pod_uid);
                 }
                 Err(e) => {
                     warn!(
-                        pod_uid = %crate::startup::sanitize_startup_scalar(&pod_uid),
+                        pod_uid = %crate::startup::sanitize_k8s_identifier(&pod_uid),
                         cgroup_id,
                         operation,
                         error = %crate::startup::sanitize_startup_scalar(&e),
@@ -6130,8 +6258,8 @@ fn retry_pending_pod_ip_removals(
         if let Some(owner_pod_uid) = pod_owning_ip_addr(pod_states, ip) {
             forget_capture_failure(&state_key, &failure);
             debug!(
-                owner_pod_uid = %crate::startup::sanitize_startup_scalar(&owner_pod_uid),
-                ip = %crate::startup::sanitize_startup_scalar(ip),
+                owner_pod_uid = %crate::startup::sanitize_k8s_identifier(&owner_pod_uid),
+                ip = %crate::startup::sanitize_k8s_identifier(ip),
                 "Cleared pending pod IP removal failure because another tracked pod owns the IP"
             );
             complete_removed_udp_close_handoff(pod_states, config, &state_key, &pod_uid);
@@ -6148,7 +6276,7 @@ fn retry_pending_pod_ip_removals(
         };
         if let Err(e) = remove_result {
             warn!(
-                ip = %crate::startup::sanitize_startup_scalar(ip),
+                ip = %crate::startup::sanitize_k8s_identifier(ip),
                 error = %crate::startup::sanitize_startup_scalar(&e),
                 "Retrying pending pod IP map removal failed; keeping capture state degraded"
             );
@@ -6161,12 +6289,12 @@ fn retry_pending_pod_ip_removals(
         match clear_result {
             Ok(()) => {
                 forget_capture_failure(&state_key, &failure);
-                debug!(ip = %crate::startup::sanitize_startup_scalar(ip), "Recovered pending pod IP map removal and inbound redirect scope clear");
+                debug!(ip = %crate::startup::sanitize_k8s_identifier(ip), "Recovered pending pod IP map removal and inbound redirect scope clear");
                 complete_removed_udp_close_handoff(pod_states, config, &state_key, &pod_uid);
             }
             Err(e) => {
                 warn!(
-                    ip = %crate::startup::sanitize_startup_scalar(ip),
+                    ip = %crate::startup::sanitize_k8s_identifier(ip),
                     error = %crate::startup::sanitize_startup_scalar(&e),
                     "Retrying pending inbound redirect scope clear after pod IP removal failed; \
                      keeping capture state degraded"
@@ -6198,12 +6326,12 @@ fn retry_pending_pod_detaches(
         match backend.detach_pod(&pod_uid) {
             Ok(()) => {
                 forget_capture_failure(&state_key, &CaptureFailureOp::PodDetach);
-                debug!(pod_uid = %crate::startup::sanitize_startup_scalar(&pod_uid), "Recovered pending pod BPF detach failure");
+                debug!(pod_uid = %crate::startup::sanitize_k8s_identifier(&pod_uid), "Recovered pending pod BPF detach failure");
                 complete_removed_udp_close_handoff(pod_states, config, &state_key, &pod_uid);
             }
             Err(e) => {
                 warn!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(&pod_uid),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(&pod_uid),
                     error = %crate::startup::sanitize_startup_scalar(&e),
                     "Retrying pending pod BPF detach failed; keeping capture state degraded"
                 );
@@ -6241,7 +6369,7 @@ fn publish_pod_registry(
 ) -> bool {
     if pod_registry_uid_is_unsafe(pod_uid) {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
             "Refusing to publish node-waypoint pod registry entry: pod UID is empty or contains \
              path separators / '..'"
         );
@@ -6249,7 +6377,7 @@ fn publish_pod_registry(
     }
     if let Err(e) = std::fs::create_dir_all(dir) {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
             dir = %crate::startup::sanitize_startup_scalar(dir.display()),
             error = %crate::startup::sanitize_startup_scalar(&e),
             "Failed to create node-waypoint pod registry directory"
@@ -6276,7 +6404,7 @@ fn publish_pod_registry(
     {
         Ok(temporary) => temporary,
         Err(e) => {
-            warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), path = %crate::startup::sanitize_startup_scalar(path.display()), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to create node-waypoint pod registry temporary file");
+            warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), path = %crate::startup::sanitize_startup_scalar(path.display()), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to create node-waypoint pod registry temporary file");
             return false;
         }
     };
@@ -6299,7 +6427,7 @@ fn publish_pod_registry(
     })();
     if let Err(e) = publication {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
             path = %crate::startup::sanitize_startup_scalar(path.display()),
             error = %crate::startup::sanitize_startup_scalar(&e),
             "Failed to write node-waypoint pod registry entry"
@@ -6316,7 +6444,7 @@ fn publish_pod_registry(
 fn remove_pod_registry(dir: &std::path::Path, pod_uid: &str) {
     if pod_registry_uid_is_unsafe(pod_uid) {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
             "Refusing to remove node-waypoint pod registry entry: pod UID is empty or contains \
              path separators / '..'"
         );
@@ -6327,7 +6455,7 @@ fn remove_pod_registry(dir: &std::path::Path, pod_uid: &str) {
         Ok(()) => {
             if let Err(e) = std::fs::File::open(dir).and_then(|directory| directory.sync_all()) {
                 warn!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                     path = %crate::startup::sanitize_startup_scalar(path.display()),
                     error = %crate::startup::sanitize_startup_scalar(&e),
                     "Failed to sync node-waypoint pod registry removal"
@@ -6337,7 +6465,7 @@ fn remove_pod_registry(dir: &std::path::Path, pod_uid: &str) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             warn!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                 path = %crate::startup::sanitize_startup_scalar(path.display()),
                 error = %crate::startup::sanitize_startup_scalar(&e),
                 "Failed to remove node-waypoint pod registry entry"
@@ -6363,7 +6491,7 @@ fn remove_pod_ready_marker(dir: &std::path::Path, pod_uid: &str) -> bool {
         {
             removed = false;
             warn!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                 path = %crate::startup::sanitize_startup_scalar(path.display()),
                 error = %crate::startup::sanitize_startup_scalar(&e),
                 "Failed to remove node-waypoint readiness marker"
@@ -6379,11 +6507,11 @@ fn write_udp_not_ready_ack(dir: &std::path::Path, pod_uid: &str) {
     }
     let ack_dir = dir.join(".udp-not-ready");
     if let Err(error) = std::fs::create_dir_all(&ack_dir) {
-        warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), error = %crate::startup::sanitize_startup_scalar(&error), "Failed to create Ambient UDP not-ready acknowledgement dir");
+        warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), error = %crate::startup::sanitize_startup_scalar(&error), "Failed to create Ambient UDP not-ready acknowledgement dir");
         return;
     }
     if let Err(error) = std::fs::write(ack_dir.join(pod_uid), b"") {
-        warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), error = %crate::startup::sanitize_startup_scalar(&error), "Failed to publish Ambient UDP not-ready acknowledgement");
+        warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), error = %crate::startup::sanitize_startup_scalar(&error), "Failed to publish Ambient UDP not-ready acknowledgement");
     }
 }
 
@@ -6394,7 +6522,7 @@ fn remove_udp_not_ready_ack(dir: &std::path::Path, pod_uid: &str) {
     if let Err(error) = std::fs::remove_file(dir.join(".udp-not-ready").join(pod_uid))
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), error = %crate::startup::sanitize_startup_scalar(&error), "Failed to remove Ambient UDP not-ready acknowledgement");
+        warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), error = %crate::startup::sanitize_startup_scalar(&error), "Failed to remove Ambient UDP not-ready acknowledgement");
     }
 }
 
@@ -6424,7 +6552,7 @@ fn remove_udp_ack_requirement_older_than(
     if let Err(error) = std::fs::remove_file(&path)
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), error = %crate::startup::sanitize_startup_scalar(&error), "Failed to remove stale Ambient UDP close request");
+        warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), error = %crate::startup::sanitize_startup_scalar(&error), "Failed to remove stale Ambient UDP close request");
     }
 }
 
@@ -6444,11 +6572,11 @@ fn write_udp_gate_cleaned_proof(dir: &std::path::Path, pod_uid: &str) -> bool {
         return false;
     };
     if let Err(error) = std::fs::create_dir_all(proof_dir) {
-        warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), error = %crate::startup::sanitize_startup_scalar(&error), "Failed to create Ambient UDP cleaned-gate proof dir");
+        warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), error = %crate::startup::sanitize_startup_scalar(&error), "Failed to create Ambient UDP cleaned-gate proof dir");
         return false;
     }
     if let Err(error) = std::fs::write(&path, b"") {
-        warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), path = %crate::startup::sanitize_startup_scalar(path.display()), error = %crate::startup::sanitize_startup_scalar(&error), "Failed to persist Ambient UDP cleaned-gate proof");
+        warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), path = %crate::startup::sanitize_startup_scalar(path.display()), error = %crate::startup::sanitize_startup_scalar(&error), "Failed to persist Ambient UDP cleaned-gate proof");
         return false;
     }
     true
@@ -6462,7 +6590,7 @@ fn remove_udp_gate_cleaned_proof(dir: &std::path::Path, pod_uid: &str) -> bool {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Err(error) => {
-            warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), path = %crate::startup::sanitize_startup_scalar(path.display()), error = %crate::startup::sanitize_startup_scalar(&error), "Failed to remove Ambient UDP cleaned-gate proof");
+            warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), path = %crate::startup::sanitize_startup_scalar(path.display()), error = %crate::startup::sanitize_startup_scalar(&error), "Failed to remove Ambient UDP cleaned-gate proof");
             false
         }
     }
@@ -6497,7 +6625,7 @@ fn complete_removed_udp_close_handoff(
         write_udp_not_ready_ack(dir, pod_uid);
     } else {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
             "Withholding Ambient UDP not-ready acknowledgement because durable cleaned-gate proof could not be persisted after removal cleanup retry"
         );
     }
@@ -6555,7 +6683,7 @@ fn reconcile_removed_udp_close_acknowledgements(
             udp_gate_cleaned_proof_path(dir, &uid).is_some_and(|path| path.is_file());
         if !gate_cleaned {
             debug!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(uid.as_str()),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(uid.as_str()),
                 "Withholding Ambient UDP close acknowledgement for unknown pod without verified cleaned-gate proof"
             );
             continue;
@@ -6674,7 +6802,7 @@ fn reap_orphaned_udp_handshake_markers_older_than(
                 && let Err(error) = std::fs::write(&ack_path, b"")
             {
                 warn!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(uid.as_str()),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(uid.as_str()),
                     path = %crate::startup::sanitize_startup_scalar(ack_path.display()),
                     error = %crate::startup::sanitize_startup_scalar(&error),
                     "Failed to refresh Ambient UDP acknowledgement for TTL drain"
@@ -6686,7 +6814,7 @@ fn reap_orphaned_udp_handshake_markers_older_than(
             && error.kind() != std::io::ErrorKind::NotFound
         {
             warn!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(uid.as_str()),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(uid.as_str()),
                 marker_dir,
                 error = %crate::startup::sanitize_startup_scalar(&error),
                 "Failed to reap orphaned Ambient UDP handshake marker"
@@ -7347,7 +7475,7 @@ fn reconcile_udp_capture_readiness_with_sync_state(
                 metrics.record_attach_error();
                 remember_capture_failure(&state_key, CaptureFailureOp::UdpReadiness);
                 warn!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(uid.as_str()),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(uid.as_str()),
                     "Failed to verify disabled Ambient UDP pod-map posture; withholding cleanup acknowledgement and retrying"
                 );
             }
@@ -7428,7 +7556,7 @@ fn reconcile_udp_capture_readiness_with_sync_state(
                 }
             }
             debug!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(uid.as_str()),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(uid.as_str()),
                 udp_ready = ready,
                 "Reconciled Ambient UDP producer readiness guard"
             );
@@ -7436,7 +7564,7 @@ fn reconcile_udp_capture_readiness_with_sync_state(
             metrics.record_attach_error();
             remember_capture_failure(&state_key, CaptureFailureOp::UdpReadiness);
             warn!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(uid.as_str()),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(uid.as_str()),
                 udp_ready = ready,
                 "Failed to reconcile Ambient UDP producer readiness guard; will retry"
             );
@@ -7516,20 +7644,18 @@ fn handle_pod_added_inner(
         handle_pod_removed(backend, pod_states, config, metrics, pod_uid);
         match decision {
             EnrollmentDecision::SkipHostNetwork => {
-                warn!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-                    pod_name = %crate::startup::sanitize_startup_scalar(pod_name),
-                    namespace = %crate::startup::sanitize_startup_scalar(namespace),
-                    "Node-agent skipping enrollment for pod with spec.hostNetwork=true: \
-                     the pod shares the node's network namespace, so cgroup-keyed capture \
-                     and per-pod veth tc attachment cannot be scoped safely; leaving the \
-                     pod uncaptured"
+                log_host_network_enrollment_skip(
+                    &state_key,
+                    pod_watcher::requests_enrollment(event.labels, event.annotations),
+                    pod_uid,
+                    pod_name,
+                    namespace,
                 );
             }
             _ => {
                 debug!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-                    pod_name = %crate::startup::sanitize_startup_scalar(pod_name), namespace = %crate::startup::sanitize_startup_scalar(namespace), "Pod does not meet enrollment criteria"
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+                    pod_name = %crate::startup::sanitize_k8s_identifier(pod_name), namespace = %crate::startup::sanitize_k8s_identifier(namespace), "Pod does not meet enrollment criteria"
                 );
             }
         }
@@ -7671,8 +7797,8 @@ fn handle_pod_added_inner(
             let current_pod_ip6 = state.pod_ip6;
             let stale_node_probe_ports = node_probe_reconcile.stale_probe_ports.clone();
             debug!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-                pod_name = %crate::startup::sanitize_startup_scalar(pod_name),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+                pod_name = %crate::startup::sanitize_k8s_identifier(pod_name),
                 inbound_redirect_retry_pending = inbound_redirect_reconcile.update_failed,
                 "Pod already enrolled, reconciled state"
             );
@@ -7763,7 +7889,7 @@ fn handle_pod_added_inner(
             } else {
                 if let Err(error) = cleanup_snapshot_result {
                     warn!(
-                        pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                        pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                         error = %crate::startup::sanitize_startup_scalar(&error),
                         "Failed to persist refreshed CNI cleanup ownership; GC will retry after reconciliation"
                     );
@@ -7790,8 +7916,8 @@ fn handle_pod_added_inner(
         pod_enrollment_attempt_signature(event, pod_ip, &cgroup_path, &veth_iface);
     if !bypass_retry_backoff && recently_failed_pod_enrollment(&state_key, &attempt_signature) {
         debug!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-            pod_name = %crate::startup::sanitize_startup_scalar(pod_name), namespace = %crate::startup::sanitize_startup_scalar(namespace), "Skipping repeated pod enrollment attempt during retry backoff"
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            pod_name = %crate::startup::sanitize_k8s_identifier(pod_name), namespace = %crate::startup::sanitize_k8s_identifier(namespace), "Skipping repeated pod enrollment attempt during retry backoff"
         );
         return;
     }
@@ -7808,9 +7934,9 @@ fn handle_pod_added_inner(
 
     if config.capture_config.udp_capture_enabled && pod_ip.is_none() && pod_ip6.is_none() {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-            pod_name = %crate::startup::sanitize_startup_scalar(pod_name),
-            namespace = %crate::startup::sanitize_startup_scalar(namespace),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            pod_name = %crate::startup::sanitize_k8s_identifier(pod_name),
+            namespace = %crate::startup::sanitize_k8s_identifier(namespace),
             "Ambient UDP enrollment has no pod source IP yet; deferring until the readiness guard can be keyed"
         );
         metrics.record_attach_error();
@@ -7915,7 +8041,7 @@ fn handle_pod_added_inner(
         let mut attach_ok = true;
         for prog in programs {
             if let Err(e) = backend.attach_cgroup(pod_uid, cgroup, prog) {
-                warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), program = prog, error = %crate::startup::sanitize_startup_scalar(&e), "Failed to attach cgroup program");
+                warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), program = prog, error = %crate::startup::sanitize_startup_scalar(&e), "Failed to attach cgroup program");
                 metrics.record_attach_error();
                 attach_ok = false;
                 break;
@@ -7930,7 +8056,7 @@ fn handle_pod_added_inner(
                 if let Some(ip) = pod_ip
                     && let Err(e) = backend.update_pod_ip(ip, &info)
                 {
-                    warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), ip = %crate::startup::sanitize_startup_scalar(ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to arm UDP enrollment guard");
+                    warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), ip = %crate::startup::sanitize_k8s_identifier(ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to arm UDP enrollment guard");
                     metrics.record_attach_error();
                     cleanup_partial_pod_enrollment(backend, pod_states, metrics, pod_uid, &state);
                     remember_failed_pod_enrollment_with_merged_cleanup_state(
@@ -7945,7 +8071,7 @@ fn handle_pod_added_inner(
                 if let Some(ip) = pod_ip6
                     && let Err(e) = backend.update_pod_ip6(ip, &info)
                 {
-                    warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), ip = %crate::startup::sanitize_startup_scalar(ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to arm IPv6 UDP enrollment guard");
+                    warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), ip = %crate::startup::sanitize_k8s_identifier(ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to arm IPv6 UDP enrollment guard");
                     metrics.record_attach_error();
                     cleanup_partial_pod_enrollment(backend, pod_states, metrics, pod_uid, &state);
                     remember_failed_pod_enrollment_with_merged_cleanup_state(
@@ -7960,9 +8086,9 @@ fn handle_pod_added_inner(
             }
             let Some(ref iface) = veth_iface else {
                 warn!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-                    pod_name = %crate::startup::sanitize_startup_scalar(pod_name),
-                    namespace = %crate::startup::sanitize_startup_scalar(namespace),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+                    pod_name = %crate::startup::sanitize_k8s_identifier(pod_name),
+                    namespace = %crate::startup::sanitize_k8s_identifier(namespace),
                     "Could not resolve pod veth interface, skipping attachment"
                 );
                 metrics.record_attach_error();
@@ -7980,8 +8106,8 @@ fn handle_pod_added_inner(
             for direction in [TcAttachDirection::Ingress, TcAttachDirection::Egress] {
                 if let Err(e) = backend.attach_tc(pod_uid, iface, "ferrum_tc_inbound", direction) {
                     warn!(
-                        pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-                        iface = %crate::startup::sanitize_startup_scalar(iface),
+                        pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+                        iface = %crate::startup::sanitize_interface_name(iface),
                         direction = direction.as_str(),
                         error = %crate::startup::sanitize_startup_scalar(&e),
                         "Failed to attach tc program"
@@ -8008,7 +8134,7 @@ fn handle_pod_added_inner(
             if config.capture_contract.proxy_mode == NodeAgentProxyMode::NodeWaypoint {
                 if pod_ip.is_some() && !backend.has_node_source_ipv4() {
                     warn!(
-                        pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                        pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                         "NodeWaypoint enrolled an IPv4 pod but no trusted IPv4 node source IP is \
                          configured (FERRUM_NODE_AGENT_NODE_IP / FERRUM_NODE_AGENT_NODE_IPS); the \
                          inbound relay dial to this pod will be dropped until an IPv4 node source \
@@ -8018,7 +8144,7 @@ fn handle_pod_added_inner(
                 }
                 if pod_ip6.is_some() && !backend.has_node_source_ipv6() {
                     warn!(
-                        pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                        pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                         "NodeWaypoint enrolled an IPv6 pod but no trusted IPv6 node source IP is \
                          configured (FERRUM_NODE_AGENT_NODE_IP / FERRUM_NODE_AGENT_NODE_IPS); the \
                          inbound relay dial to this pod will be dropped until an IPv6 node source \
@@ -8075,7 +8201,7 @@ fn handle_pod_added_inner(
                 }
                 if let Err(e) = scope_result {
                     warn!(
-                        pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                        pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                         redirect_ports = %crate::startup::sanitize_startup_scalar(format_args!("{:?}", redirect_ports)),
                         error = %crate::startup::sanitize_startup_scalar(&e),
                         "Failed to write the inbound redirect scope; the pod is not enrolled for \
@@ -8099,12 +8225,12 @@ fn handle_pod_added_inner(
                 if let Some(ip) = pod_ip
                     && let Err(e) = backend.clear_pod_inbound_ports(ip)
                 {
-                    warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), ip = %crate::startup::sanitize_startup_scalar(ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to clear stale inbound redirect scope");
+                    warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), ip = %crate::startup::sanitize_k8s_identifier(ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to clear stale inbound redirect scope");
                 }
                 if let Some(ip) = pod_ip6
                     && let Err(e) = backend.clear_pod_inbound_ports6(ip)
                 {
-                    warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), ip = %crate::startup::sanitize_startup_scalar(ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to clear stale IPv6 inbound redirect scope");
+                    warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), ip = %crate::startup::sanitize_k8s_identifier(ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to clear stale IPv6 inbound redirect scope");
                 }
             }
 
@@ -8115,7 +8241,7 @@ fn handle_pod_added_inner(
             if let Some(ip) = pod_ip {
                 let info = pod_map_info(config, false).with_inbound_redirect(redirect_pod_v4);
                 if let Err(e) = backend.update_pod_ip(ip, &info) {
-                    warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), ip = %crate::startup::sanitize_startup_scalar(ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to update pod IP map");
+                    warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), ip = %crate::startup::sanitize_k8s_identifier(ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to update pod IP map");
                     metrics.record_attach_error();
                     cleanup_partial_pod_enrollment(backend, pod_states, metrics, pod_uid, &state);
                     remember_failed_pod_enrollment_with_merged_cleanup_state(
@@ -8131,7 +8257,7 @@ fn handle_pod_added_inner(
             if let Some(ip) = pod_ip6 {
                 let info = pod_map_info(config, false).with_inbound_redirect(redirect_pod_v6);
                 if let Err(e) = backend.update_pod_ip6(ip, &info) {
-                    warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), ip = %crate::startup::sanitize_startup_scalar(ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to update pod IPv6 map");
+                    warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), ip = %crate::startup::sanitize_k8s_identifier(ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to update pod IPv6 map");
                     metrics.record_attach_error();
                     cleanup_partial_pod_enrollment(backend, pod_states, metrics, pod_uid, &state);
                     remember_failed_pod_enrollment_with_merged_cleanup_state(
@@ -8145,7 +8271,7 @@ fn handle_pod_added_inner(
                 }
             }
             if let Err(e) = apply_node_probe_ports(backend, pod_uid, &state) {
-                warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to update node probe-port maps");
+                warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to update node probe-port maps");
                 metrics.record_attach_error();
                 cleanup_partial_pod_enrollment(backend, pod_states, metrics, pod_uid, &state);
                 remember_failed_pod_enrollment_with_merged_cleanup_state(
@@ -8160,11 +8286,11 @@ fn handle_pod_added_inner(
             state.attached = true;
             metrics.pods_enrolled.fetch_add(1, Ordering::Relaxed);
             info!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-                pod_name = %crate::startup::sanitize_startup_scalar(pod_name),
-                namespace = %crate::startup::sanitize_startup_scalar(namespace),
-                pod_ip = %crate::startup::sanitize_startup_scalar(format_args!("{:?}", pod_ip)),
-                pod_ip6 = %crate::startup::sanitize_startup_scalar(format_args!("{:?}", pod_ip6)),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+                pod_name = %crate::startup::sanitize_k8s_identifier(pod_name),
+                namespace = %crate::startup::sanitize_k8s_identifier(namespace),
+                pod_ip = %crate::startup::sanitize_k8s_identifier(pod_ip.map_or_else(|| "none".to_string(), |ip| ip.to_string())),
+                pod_ip6 = %crate::startup::sanitize_k8s_identifier(pod_ip6.map_or_else(|| "none".to_string(), |ip| ip.to_string())),
                 include_ports_cgroups = state.include_ports_cgroup_ids.len(),
                 workload_identity_cgroups = state.workload_identity_cgroup_ids.len(),
                 "Pod enrolled for eBPF capture"
@@ -8181,8 +8307,8 @@ fn handle_pod_added_inner(
         }
     } else {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-            pod_name = %crate::startup::sanitize_startup_scalar(pod_name), "Could not resolve cgroup path, skipping attachment"
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            pod_name = %crate::startup::sanitize_k8s_identifier(pod_name), "Could not resolve cgroup path, skipping attachment"
         );
         metrics.record_attach_error();
         remember_failed_pod_enrollment_preserving_cleanup(
@@ -8198,7 +8324,7 @@ fn handle_pod_added_inner(
         forget_failed_pod_enrollment(&state_key);
         if forget_capture_failure(&state_key, &CaptureFailureOp::PodDetach) {
             debug!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                 "Cleared superseded detach failure after same-UID pod re-enrollment"
             );
         }
@@ -8212,7 +8338,7 @@ fn handle_pod_added_inner(
         pod_states.insert(pod_uid.to_string(), state);
         if let Err(error) = refresh_cni_owned_cleanup_snapshot(pod_states, pod_uid) {
             warn!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                 error = %crate::startup::sanitize_startup_scalar(&error),
                 "Failed to persist refreshed CNI cleanup ownership; GC will retry after reconciliation"
             );
@@ -8369,7 +8495,7 @@ fn reconcile_existing_node_probe_ports(
             remember_applied_node_probe_port(&mut state.node_probe_ports, port);
         }
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
             error = %crate::startup::sanitize_startup_scalar(&e.message),
             "Failed to reconcile node probe-port maps for existing pod"
         );
@@ -8425,8 +8551,8 @@ fn reconcile_existing_pod_ip(
         && let Err(e) = backend.update_pod_inbound_ports(new_ip, &redirect_ports)
     {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-            new_ip = %crate::startup::sanitize_startup_scalar(new_ip),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            new_ip = %crate::startup::sanitize_k8s_identifier(new_ip),
             error = %crate::startup::sanitize_startup_scalar(&e),
             "Failed to move the inbound redirect scope to the pod's new IP"
         );
@@ -8440,7 +8566,7 @@ fn reconcile_existing_pod_ip(
     let info = pod_map_info(config, udp_ready_marker_exists(config, pod_uid))
         .with_inbound_redirect(!redirect_ports.is_empty());
     if let Err(e) = backend.update_pod_ip(new_ip, &info) {
-        warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), new_ip = %crate::startup::sanitize_startup_scalar(new_ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to update pod IP map for existing pod");
+        warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), new_ip = %crate::startup::sanitize_k8s_identifier(new_ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to update pod IP map for existing pod");
         metrics.record_attach_error();
         remember_capture_failure(state_key, CaptureFailureOp::PodIpUpdate(new_ip));
         return PodIpReconcileResult {
@@ -8494,8 +8620,8 @@ fn reconcile_existing_pod_ip6(
         && let Err(e) = backend.update_pod_inbound_ports6(new_ip, &redirect_ports)
     {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-            new_ip = %crate::startup::sanitize_startup_scalar(new_ip),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            new_ip = %crate::startup::sanitize_k8s_identifier(new_ip),
             error = %crate::startup::sanitize_startup_scalar(&e),
             "Failed to move the IPv6 inbound redirect scope to the pod's new IP"
         );
@@ -8509,7 +8635,7 @@ fn reconcile_existing_pod_ip6(
     let info = pod_map_info(config, udp_ready_marker_exists(config, pod_uid))
         .with_inbound_redirect(!redirect_ports.is_empty());
     if let Err(e) = backend.update_pod_ip6(new_ip, &info) {
-        warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), new_ip = %crate::startup::sanitize_startup_scalar(new_ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to update pod IPv6 map for existing pod");
+        warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), new_ip = %crate::startup::sanitize_k8s_identifier(new_ip), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to update pod IPv6 map for existing pod");
         metrics.record_attach_error();
         remember_capture_failure(state_key, CaptureFailureOp::PodIp6Update(new_ip));
         return PodIpReconcileResult {
@@ -8653,8 +8779,8 @@ fn reconcile_existing_pod_inbound_redirect(
         && let Err(e) = apply_pod_inbound_redirect_v4(backend, base.clone(), ip, &desired)
     {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-            ip = %crate::startup::sanitize_startup_scalar(ip),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            ip = %crate::startup::sanitize_k8s_identifier(ip),
             desired = %crate::startup::sanitize_startup_scalar(format_args!("{:?}", desired)),
             error = %crate::startup::sanitize_startup_scalar(&e),
             "Failed to reconcile the inbound redirect scope for an existing pod; will retry"
@@ -8665,8 +8791,8 @@ fn reconcile_existing_pod_inbound_redirect(
         && let Err(e) = apply_pod_inbound_redirect_v6(backend, base, ip, desired_v6)
     {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-            ip = %crate::startup::sanitize_startup_scalar(ip),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            ip = %crate::startup::sanitize_k8s_identifier(ip),
             desired = %crate::startup::sanitize_startup_scalar(format_args!("{:?}", desired_v6)),
             error = %crate::startup::sanitize_startup_scalar(&e),
             "Failed to reconcile the IPv6 inbound redirect scope for an existing pod; will retry"
@@ -8702,9 +8828,9 @@ fn remove_pod_ip_if_unowned(
 ) {
     if let Some(owner_pod_uid) = other_pod_owning_ip(pod_states, pod_uid, ip) {
         debug!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-            owner_pod_uid = %crate::startup::sanitize_startup_scalar(&owner_pod_uid),
-            ip = %crate::startup::sanitize_startup_scalar(ip),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            owner_pod_uid = %crate::startup::sanitize_k8s_identifier(&owner_pod_uid),
+            ip = %crate::startup::sanitize_k8s_identifier(ip),
             removal_reason,
             "Skipping pod IP map removal; IP is owned by another tracked pod"
         );
@@ -8719,7 +8845,7 @@ fn remove_pod_ip_if_unowned(
     }
     let state_key = pod_state_key(pod_states, pod_uid);
     if let Err(e) = backend.remove_pod_ip(ip) {
-        warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), ip = %crate::startup::sanitize_startup_scalar(ip), error = %crate::startup::sanitize_startup_scalar(&e), removal_reason, "Failed to remove pod IP from map");
+        warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), ip = %crate::startup::sanitize_k8s_identifier(ip), error = %crate::startup::sanitize_startup_scalar(&e), removal_reason, "Failed to remove pod IP from map");
         metrics.record_attach_error();
         remember_capture_failure(
             &state_key,
@@ -8757,9 +8883,9 @@ fn remove_pod_ip6_if_unowned(
 ) {
     if let Some(owner_pod_uid) = other_pod_owning_ip6(pod_states, pod_uid, ip) {
         debug!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-            owner_pod_uid = %crate::startup::sanitize_startup_scalar(&owner_pod_uid),
-            ip = %crate::startup::sanitize_startup_scalar(ip),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            owner_pod_uid = %crate::startup::sanitize_k8s_identifier(&owner_pod_uid),
+            ip = %crate::startup::sanitize_k8s_identifier(ip),
             removal_reason,
             "Skipping pod IPv6 map removal; IP is owned by another tracked pod"
         );
@@ -8774,7 +8900,7 @@ fn remove_pod_ip6_if_unowned(
     }
     let state_key = pod_state_key(pod_states, pod_uid);
     if let Err(e) = backend.remove_pod_ip6(ip) {
-        warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), ip = %crate::startup::sanitize_startup_scalar(ip), error = %crate::startup::sanitize_startup_scalar(&e), removal_reason, "Failed to remove pod IPv6 from map");
+        warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), ip = %crate::startup::sanitize_k8s_identifier(ip), error = %crate::startup::sanitize_startup_scalar(&e), removal_reason, "Failed to remove pod IPv6 from map");
         metrics.record_attach_error();
         remember_capture_failure(
             &state_key,
@@ -8887,9 +9013,9 @@ fn remove_pre_enrollment_pod_ip_if_unowned(
     let state_key = pod_state_key(pod_states, pod_uid);
     if let Some(owner_pod_uid) = other_pod_owning_ip(pod_states, pod_uid, ip) {
         debug!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-            owner_pod_uid = %crate::startup::sanitize_startup_scalar(&owner_pod_uid),
-            ip = %crate::startup::sanitize_startup_scalar(ip),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            owner_pod_uid = %crate::startup::sanitize_k8s_identifier(&owner_pod_uid),
+            ip = %crate::startup::sanitize_k8s_identifier(ip),
             removal_reason,
             "Skipping pre-enrollment pod IP map removal; IP is owned by another tracked pod"
         );
@@ -8902,8 +9028,8 @@ fn remove_pre_enrollment_pod_ip_if_unowned(
     }
     if let Err(e) = backend.remove_pod_ip(ip) {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-            ip = %crate::startup::sanitize_startup_scalar(ip),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            ip = %crate::startup::sanitize_k8s_identifier(ip),
             error = %crate::startup::sanitize_startup_scalar(&e),
             removal_reason,
             "Failed to remove pre-enrollment pod IP from map"
@@ -8942,9 +9068,9 @@ fn remove_pre_enrollment_pod_ip6_if_unowned(
     let state_key = pod_state_key(pod_states, pod_uid);
     if let Some(owner_pod_uid) = other_pod_owning_ip6(pod_states, pod_uid, ip) {
         debug!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-            owner_pod_uid = %crate::startup::sanitize_startup_scalar(&owner_pod_uid),
-            ip = %crate::startup::sanitize_startup_scalar(ip),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            owner_pod_uid = %crate::startup::sanitize_k8s_identifier(&owner_pod_uid),
+            ip = %crate::startup::sanitize_k8s_identifier(ip),
             removal_reason,
             "Skipping pre-enrollment pod IPv6 map removal; IP is owned by another tracked pod"
         );
@@ -8957,8 +9083,8 @@ fn remove_pre_enrollment_pod_ip6_if_unowned(
     }
     if let Err(e) = backend.remove_pod_ip6(ip) {
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-            ip = %crate::startup::sanitize_startup_scalar(ip),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            ip = %crate::startup::sanitize_k8s_identifier(ip),
             error = %crate::startup::sanitize_startup_scalar(&e),
             removal_reason,
             "Failed to remove pre-enrollment pod IPv6 from map"
@@ -9013,8 +9139,8 @@ fn finish_pod_ip_removal_scope_clear(
             "Failed to clear inbound redirect scope after pod IP removal"
         };
         warn!(
-            pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
-            ip = %crate::startup::sanitize_startup_scalar(ip),
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            ip = %crate::startup::sanitize_k8s_identifier(ip),
             error = %crate::startup::sanitize_startup_scalar(&e),
             removal_reason,
             "{scope_label}"
@@ -9067,7 +9193,7 @@ fn reconcile_existing_pod_include_ports(
         Ok(None) => None,
         Err(e) => {
             warn!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                 error = %crate::startup::sanitize_startup_scalar(&e),
                 "Mid-life pod annotation update failed to parse; keeping previous includeOutboundPorts policy"
             );
@@ -9105,7 +9231,7 @@ fn reconcile_existing_pod_include_ports(
                 // watcher before kubelet created the cgroup). Skip and let a
                 // future event retry; operationally normal, not a failure.
                 debug!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                     "Mid-life includeOutboundPorts update deferred: no cgroup inode available"
                 );
                 return;
@@ -9126,7 +9252,7 @@ fn reconcile_existing_pod_include_ports(
                     && let Err(e) = backend.remove_pod_include_ports(*cgroup_id)
                 {
                     warn!(
-                        pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                        pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                         cgroup_id = *cgroup_id,
                         error = %crate::startup::sanitize_startup_scalar(&e),
                         "Failed to remove stale includeOutboundPorts entry for a departed cgroup inode"
@@ -9138,7 +9264,7 @@ fn reconcile_existing_pod_include_ports(
                 match backend.update_pod_include_ports(cgroup_id, &new_policy) {
                     Ok(()) => written.push(cgroup_id),
                     Err(e) => warn!(
-                        pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                        pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                         cgroup_id,
                         error = %crate::startup::sanitize_startup_scalar(&e),
                         "Failed to write mid-life includeOutboundPorts update for a cgroup inode"
@@ -9154,7 +9280,7 @@ fn reconcile_existing_pod_include_ports(
             let prev_summary = describe_policy(state.include_ports_policy.as_ref());
             let new_summary = describe_policy(Some(&new_policy));
             info!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                 cgroup_ids = written.len(),
                 prev_policy = %crate::startup::sanitize_startup_scalar(&prev_summary),
                 new_policy = %crate::startup::sanitize_startup_scalar(&new_summary),
@@ -9179,7 +9305,7 @@ fn reconcile_existing_pod_include_ports(
             for cgroup_id in &state.include_ports_cgroup_ids {
                 if let Err(e) = backend.remove_pod_include_ports(*cgroup_id) {
                     warn!(
-                        pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                        pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                         cgroup_id = *cgroup_id,
                         error = %crate::startup::sanitize_startup_scalar(&e),
                         "Failed to drop mid-life pod includeOutboundPorts BPF entry"
@@ -9188,7 +9314,7 @@ fn reconcile_existing_pod_include_ports(
             }
             let prev_summary = describe_policy(state.include_ports_policy.as_ref());
             info!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                 cgroup_ids = state.include_ports_cgroup_ids.len(),
                 prev_policy = %crate::startup::sanitize_startup_scalar(&prev_summary),
                 "Mid-life pod removed includeOutboundPorts annotation; dropped BPF map entries"
@@ -9266,12 +9392,12 @@ fn reconcile_existing_pod_workload_identity(
         }
         match backend.remove_workload_identity(*cgroup_id) {
             Ok(()) => debug!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                 cgroup_id = *cgroup_id,
                 "Removed stale (restarted-container) cgroup inode from FERRUM_WORKLOAD_IDENTITY"
             ),
             Err(e) => warn!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                 cgroup_id = *cgroup_id,
                 error = %crate::startup::sanitize_startup_scalar(&e),
                 "Failed to remove stale pod cgroup inode from FERRUM_WORKLOAD_IDENTITY"
@@ -9296,7 +9422,7 @@ fn reconcile_existing_pod_workload_identity(
         match backend.update_workload_identity(cgroup_id, &identity) {
             Ok(()) => {
                 debug!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                     cgroup_id,
                     "Enrolled newly-observed pod cgroup inode into FERRUM_WORKLOAD_IDENTITY"
                 );
@@ -9304,7 +9430,7 @@ fn reconcile_existing_pod_workload_identity(
             }
             Err(e) => {
                 warn!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                     cgroup_id,
                     error = %crate::startup::sanitize_startup_scalar(&e),
                     "Failed to write FERRUM_WORKLOAD_IDENTITY for a newly-observed pod cgroup inode"
@@ -9342,7 +9468,7 @@ fn record_removed_pod_detach_result(
             true
         }
         Err(e) => {
-            warn!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to detach BPF programs");
+            warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to detach BPF programs");
             metrics.record_attach_error();
             remember_capture_failure(state_key, CaptureFailureOp::PodDetach);
             false
@@ -9375,7 +9501,7 @@ fn remove_pod_cgroup_maps_recording_failures(
             }
             Err(e) => {
                 warn!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                     cgroup_id = *cgroup_id,
                     error = %crate::startup::sanitize_startup_scalar(&e),
                     "Failed to remove pod includeOutboundPorts entry"
@@ -9405,7 +9531,7 @@ fn remove_pod_cgroup_maps_recording_failures(
             }
             Err(e) => {
                 warn!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                     cgroup_id = *cgroup_id,
                     error = %crate::startup::sanitize_startup_scalar(&e),
                     "Failed to remove pod workload-identity entry"
@@ -9547,7 +9673,7 @@ pub fn handle_pod_removed(
                 complete_removed_udp_close_handoff(pod_states, config, &state_key, pod_uid);
             } else {
                 warn!(
-                    pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                    pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                     "Withholding Ambient UDP not-ready acknowledgement because failed-enrollment BPF cleanup is incomplete"
                 );
             }
@@ -9570,7 +9696,7 @@ pub fn handle_pod_removed(
             // success merely because live `pod_states` is empty. Plant a
             // removal blocker so GC retains ownership and retries.
             warn!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                 "Retaining Ferrum CNI ownership because rehydrated attachment lacks a cleanup snapshot"
             );
             remember_capture_failure(&state_key, CaptureFailureOp::PodDetach);
@@ -9623,7 +9749,7 @@ fn unenroll_pod_attachment_state(
             backend, pod_states, metrics, state_key, pod_uid, state,
         );
         metrics.pods_unenrolled.fetch_add(1, Ordering::Relaxed);
-        info!(pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid), pod_name = %crate::startup::sanitize_startup_scalar(&state.pod_name), "Pod unenrolled from eBPF capture");
+        info!(pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid), pod_name = %crate::startup::sanitize_k8s_identifier(&state.pod_name), "Pod unenrolled from eBPF capture");
         udp_gate_cleanup_succeeded &= !has_pending_removal_blocking_failure(state_key);
     }
     if udp_readiness_reconcile_enabled(config) {
@@ -9633,206 +9759,150 @@ fn unenroll_pod_attachment_state(
                     write_udp_not_ready_ack(dir, pod_uid);
                 } else {
                     warn!(
-                        pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                        pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                         "Withholding Ambient UDP not-ready acknowledgement because durable cleaned-gate proof could not be persisted"
                     );
                 }
             }
         } else {
             warn!(
-                pod_uid = %crate::startup::sanitize_startup_scalar(pod_uid),
+                pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
                 "Withholding Ambient UDP not-ready acknowledgement because BPF gate cleanup is incomplete"
             );
         }
     }
 }
 
-async fn handle_fallback(
-    config: &NodeAgentConfig,
-    probe: &KernelProbeResult,
-    metrics: Arc<NodeAgentMetrics>,
-    shutdown_tx: &crate::overload::ShutdownSender,
-    startup_ready: Arc<AtomicBool>,
-    cni_config: CniListenerConfig,
+async fn execute_owned_iptables_commands(
+    commands: Vec<String>,
+    phase: &'static str,
 ) -> Result<(), anyhow::Error> {
-    let cni_handles = if cni_config.enabled
-        && matches!(config.fallback_mode, FallbackMode::Iptables)
-    {
-        let ownership_store_path = ownership_store_path_for_socket(&cni_config.socket_path);
-        if ownership_store_path.is_none() {
-            warn!(
-                "Node-agent iptables fallback cannot derive the durable CNI ownership path; GC will fail closed"
-            );
-        }
-        Some(spawn_cni_passthrough_listener(
-            cni_config.socket_path.clone(),
-            metrics.clone(),
-            shutdown_tx.subscribe(),
-            startup_ready.clone(),
-            ownership_store_path,
-        ))
-    } else {
-        None
-    };
-
-    let fallback = handle_fallback_with(
-        config,
-        probe,
-        metrics.as_ref(),
-        shutdown_tx,
-        |cmds, phase| async move { execute_iptables_commands(&cmds, phase).await },
-        startup_ready,
-    );
-
-    let Some((mut listener, worker)) = cni_handles else {
-        return fallback.await;
-    };
-    // A passthrough listener that stops serving outside shutdown is the same
-    // node-wide pod-creation outage as on the eBPF path (#7253): shut the
-    // fallback down through its normal cleanup and exit nonzero.
-    tokio::pin!(fallback);
-    let mut listener_failure = None;
-    let mut listener_joined = false;
-    let result = tokio::select! {
-        result = &mut fallback => result,
-        exit = &mut listener => {
-            listener_joined = true;
-            let exit = exit.unwrap_or(CniListenerExit::Failed);
-            if matches!(
-                exit,
-                CniListenerExit::Failed | CniListenerExit::ReplacedByAnotherOwner
-            ) && !*shutdown_tx.borrow()
-            {
-                error!(
-                    listener_exit = ?exit,
-                    "Node-agent CNI passthrough listener stopped serving; exiting so a restart restores CNI ADD on this node"
-                );
-                listener_failure = Some(exit);
-                shutdown_tx.shutdown();
-            }
-            fallback.await
-        }
-    };
-
-    shutdown_tx.shutdown();
-    if !listener_joined && let Err(err) = listener.await {
-        warn!(error = %crate::startup::sanitize_startup_scalar(&err), "Node agent CNI passthrough listener task panicked");
-    }
-    if let Err(err) = worker.await {
-        warn!(error = %crate::startup::sanitize_startup_scalar(&err), "Node agent CNI passthrough worker task panicked");
-    }
-
-    match (result, listener_failure) {
-        (Ok(()), Some(_)) => Err(anyhow::anyhow!(
-            "Node-agent CNI passthrough listener stopped serving the CNI socket"
-        )),
-        (result, _) => result,
-    }
+    execute_iptables_commands(&commands, phase).await
 }
 
-fn spawn_cni_passthrough_listener(
-    socket_path: String,
-    metrics: Arc<NodeAgentMetrics>,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-    startup_ready: Arc<AtomicBool>,
-    ownership_store_path: Option<std::path::PathBuf>,
-) -> (
-    tokio::task::JoinHandle<CniListenerExit>,
-    tokio::task::JoinHandle<()>,
-) {
-    let (cni_work_tx, mut cni_work_rx) = cni_work_channel();
-    let listener = spawn_cni_listener(socket_path, cni_work_tx.clone(), metrics, shutdown);
-    drop(cni_work_tx);
-    let worker = tokio::spawn(async move {
-        while let Some(work) = cni_work_rx.recv().await {
-            let response = fallback_cni_response(
-                &work.request,
-                startup_ready.load(Ordering::Acquire),
-                ownership_store_path.as_deref(),
-            );
-            let _ = work.respond.send(response);
-        }
-    });
-    (listener, worker)
-}
-
-/// CNI behavior for the explicit node-global iptables fallback.
+/// Exact, best-effort removal of the Ferrum host capture rules that the
+/// iptables fallback of releases before issue #7851 installed. The shutdown
+/// cleanup of those releases removed them, so only an agent that crashed while
+/// in the fallback leaves them behind. `run` calls this FIRST on every start
+/// with `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`, before the admin listeners
+/// and the kernel probe, so neither a startup error nor a recovered probe can
+/// skip it.
 ///
-/// That mode has no per-pod eBPF backend or pod watcher. ADD/CHECK/STATUS may
-/// therefore succeed only after the fallback rules are fully installed, while
-/// DEL remains an idempotent no-op during startup. GC may acknowledge only when
-/// the requested network has no stale claim in the socket-bound durable store;
-/// a stale eBPF claim needs an eBPF-capable generation to perform its exact
-/// teardown and must never be discarded or reported reconciled here.
-fn fallback_cni_response(
-    request: &CniRpcRequest,
-    startup_ready: bool,
-    ownership_store_path: Option<&std::path::Path>,
-) -> CniRpcResponse {
-    if request.verb == RpcVerb::Del {
-        return CniRpcResponse::Ok;
-    }
-    if !startup_ready {
-        return CniRpcResponse::Error {
-            reason: "node-agent iptables fallback capture is not ready".to_string(),
-        };
-    }
-    if request.verb != RpcVerb::Gc {
-        return CniRpcResponse::Ok;
-    }
-
-    let Some(path) = ownership_store_path else {
-        return CniRpcResponse::Error {
-            reason: "gc refused because durable Ferrum CNI ownership is unavailable".to_string(),
-        };
-    };
-    let records = match load_durable_cni_ownership(path) {
-        Ok(records) => records,
-        Err(_) => {
-            return CniRpcResponse::Error {
-                reason: "gc refused because durable Ferrum CNI ownership state is rejected"
-                    .to_string(),
-            };
-        }
-    };
-    let valid = request
-        .valid_attachments
-        .iter()
-        .map(|attachment| (attachment.container_id.as_str(), attachment.ifname.as_str()))
-        .collect::<HashSet<_>>();
-    if records.iter().any(|record| {
-        record.network_name == request.network_name
-            && !valid.contains(&(record.container_id.as_str(), record.ifname.as_str()))
-    }) {
-        return CniRpcResponse::Error {
-            reason: "gc cannot clean stale eBPF ownership in iptables fallback mode".to_string(),
-        };
-    }
-    CniRpcResponse::Ok
-}
-
-/// Test seam for [`handle_fallback`]. The production path passes
-/// `execute_iptables_commands` (real `sh -c`); the unit test passes a no-op
-/// closure so it can assert the control flow (setup → wait → cleanup) without
-/// spawning ~11 subprocesses, which (a) is wall-clock expensive on a loaded
-/// CI box and (b) drags real-time scheduling into a test that should be
-/// purely deterministic.
-async fn handle_fallback_with<F, Fut>(
-    config: &NodeAgentConfig,
-    probe: &KernelProbeResult,
-    metrics: &NodeAgentMetrics,
-    shutdown_tx: &crate::overload::ShutdownSender,
-    mut execute: F,
-    startup_ready: Arc<AtomicBool>,
-) -> Result<(), anyhow::Error>
+/// Always includes IPv6: an earlier process/config may have created ip6tables
+/// chains even when the current config has none. Every command deletes exact
+/// Ferrum-owned state; nothing is installed. The TCP nat jumps are what cut a
+/// node off, so the TCP batch (a batch stops at its first failure) opens with
+/// [`stale_fallback_jumps_removal_script`], which removes and verifies them
+/// under every iptables backend the image ships; the `|| true` chain deletions
+/// of the selected backend follow.
+async fn remove_stale_fallback_host_rules<F, Fut>(execute: &mut F)
 where
     F: FnMut(Vec<String>, &'static str) -> Fut,
     Fut: std::future::Future<Output = Result<(), anyhow::Error>>,
 {
+    let include_v6_cleanup = true;
+    let mut tcp_cleanup = vec![stale_fallback_jumps_removal_script().to_string()];
+    tcp_cleanup.extend(cleanup_commands_for_plan(include_v6_cleanup));
+    for (commands, phase) in [
+        (tcp_cleanup, "stale TCP rule cleanup"),
+        (
+            udp_pre_setup_teardown_commands(include_v6_cleanup),
+            "stale UDP rule cleanup",
+        ),
+    ] {
+        if let Err(cleanup_err) = execute(commands, phase).await {
+            warn!(
+                error = %crate::startup::sanitize_startup_scalar(&cleanup_err),
+                phase,
+                "Failed to remove stale Ferrum host iptables capture rules; remove them \
+                 by hand if an earlier node-agent release ran the iptables fallback on \
+                 this node"
+            );
+        }
+    }
+}
+
+/// Removes the two host TCP jumps the old fallback installed
+/// (`nat OUTPUT -p tcp -j FERRUM_MESH_OUTBOUND` and
+/// `nat PREROUTING -p tcp -j FERRUM_MESH_INBOUND`) under EVERY iptables
+/// backend present: `iptables`/`ip6tables` and their `-legacy`/`-nft`
+/// variants. A release that ran the fallback from another image may have
+/// installed them under a backend other than the one the current image
+/// selects, and those rules stay live in the kernel.
+///
+/// Each jump is deleted while `-C` finds it, and absence is accepted only
+/// from an unambiguous `-C` answer: exit 1 (no such rule), exit 2 naming
+/// the Ferrum chain (the jump target does not exist, so no jump can), or
+/// exit 3 saying the table does not exist (a backend whose kernel side is
+/// absent). Anything else, such as exit 4 for a held xtables lock or a
+/// permission error, fails the script, as do a failed delete, a jump that
+/// survives 16 deletions, and a family (`iptables` or `ip6tables`) with no
+/// tool at all, since its rules then cannot be checked.
+fn stale_fallback_jumps_removal_script() -> &'static str {
+    r#"remove_jump() {
+  n=0
+  while :; do
+    out=$("$1" -t nat -w 5 -C "$2" -p tcp -j "$3" 2>&1)
+    rc=$?
+    absent=0
+    case "$rc" in
+      1) absent=1 ;;
+      2) case "$out" in *"$3"*) absent=1 ;; esac ;;
+      3) case "$out" in *"does not exist"*) absent=1 ;; esac ;;
+    esac
+    [ "$absent" = 1 ] && return 0
+    if [ "$rc" != 0 ]; then
+      echo "$1: cannot verify the Ferrum host capture jump in nat $2 (exit $rc)" >&2
+      return 1
+    fi
+    n=$((n + 1))
+    if [ "$n" -gt 16 ]; then
+      echo "$1: a Ferrum host capture jump is still installed in nat $2" >&2
+      return 1
+    fi
+    "$1" -t nat -w 5 -D "$2" -p tcp -j "$3" >/dev/null 2>&1 || {
+      echo "$1: failed to delete the Ferrum host capture jump in nat $2" >&2
+      return 1
+    }
+  done
+}
+status=0
+for family in iptables ip6tables; do
+  found=0
+  for tool in "$family" "$family-legacy" "$family-nft"; do
+    command -v "$tool" >/dev/null 2>&1 || continue
+    found=1
+    remove_jump "$tool" OUTPUT FERRUM_MESH_OUTBOUND || status=1
+    remove_jump "$tool" PREROUTING FERRUM_MESH_INBOUND || status=1
+  done
+  if [ "$found" != 1 ]; then
+    echo "$family not found; cannot check for stale Ferrum host capture rules" >&2
+    status=1
+  fi
+done
+exit "$status""#
+}
+
+/// Both fallback modes refuse startup on a node that failed the kernel probe
+/// (issue #7851). `iptables` used to install the injector's pod-netns TCP
+/// capture chains in the node-agent's HOST network namespace (the DaemonSet runs
+/// `hostNetwork: true`): `nat OUTPUT` sent every host-originated connection
+/// (kubelet, container runtime, loopback, the agent's own probes) to `:15001`
+/// and `nat PREROUTING` sent every inbound connection to `:15006`. No
+/// host-netns listener serves either port in any topology, and pod traffic
+/// never traverses the host `OUTPUT` chain, so those rules captured nothing the
+/// mesh could serve and cut the node off. `iptables` now refuses like `fail`;
+/// `run` has already removed the exact Ferrum-owned host chains an earlier
+/// release's fallback may have left behind (a crash skips the shutdown
+/// cleanup), see [`remove_stale_fallback_host_rules`].
+async fn handle_fallback(
+    config: &NodeAgentConfig,
+    probe: &KernelProbeResult,
+    metrics: &NodeAgentMetrics,
+) -> Result<(), anyhow::Error> {
     // Stamp the degradation reason on the shared metrics handle BEFORE the
-    // warn/fallback decision so /metrics consistently reports `1` for the
-    // exact reason that drove the fallback, even if iptables setup later
-    // fails. `degradation_reason()` is `None` only when supports_ebpf() is
+    // refusal so /metrics reports `1` for the exact reason while the process
+    // is exiting. `degradation_reason()` is `None` only when supports_ebpf() is
     // true — but we only reach this function when supports_ebpf() is false,
     // so the unwrap-or-fallback branch is purely defensive (e.g., a future
     // caller that probes more capability bits than the helper checks).
@@ -9842,81 +9912,34 @@ where
 
     match config.fallback_mode {
         FallbackMode::Iptables => {
-            warn!(
+            error!(
                 kernel_release = %crate::startup::sanitize_startup_scalar(&probe.kernel_release),
                 meets_version = probe.meets_version_requirement,
                 cgroup_v2 = probe.cgroup_v2_available,
                 bpf_fs = probe.bpf_fs_available,
                 degradation_reason = reason,
-                "Kernel does not support eBPF capture, falling back to iptables mode. \
-                 Remediation: upgrade kernel to >= 5.7 with cgroup v2 + bpffs mounted, \
-                 FERRUM_NODE_AGENT_FALLBACK_MODE=iptables is explicit opt-in and requires a runtime image \
-                 with /bin/sh plus iptables/ip6tables. Per-pod ambient capture remains available via iptables \
-                 injection — configure the injector NodeSelector so pods on this node receive an iptables init container."
+                "Kernel does not support eBPF capture; FERRUM_NODE_AGENT_FALLBACK_MODE=iptables \
+                 no longer installs node-global host iptables capture (it redirected every host \
+                 TCP connection to ports no host-netns listener serves) and now refuses startup \
+                 like fallback_mode=fail. Startup already tried to remove any Ferrum host \
+                 capture rules an earlier release left behind (a failure is logged as a \
+                 warning). Remediation: upgrade the node to kernel >= 5.7 with \
+                 cgroup v2 + bpffs mounted. The injector applies one cluster-wide capture mode, \
+                 so keep workloads that require capture off this node (for example with node \
+                 affinity) until it is upgraded."
             );
 
-            let plan =
-                IptablesPlan::for_config(&config.capture_config).map_err(anyhow::Error::msg)?;
-            // Always try IPv6 cleanup: an earlier process/config may have
-            // created ip6tables chains even when the current plan has none.
-            let include_v6_cleanup = true;
-
-            // The fallback never captures UDP: only the Ambient topology enables
-            // it, and `run` refuses this fallback for Ambient (#7254). Host-netns
-            // UDP TPROXY is unsupported anyway (pod IPs are FORWARDED, not LOCAL).
-
-            // UNCONDITIONAL pre-setup teardown of the EXACT Ferrum-owned UDP TPROXY
-            // state, regardless of the CURRENT `udp_capture_enabled` flag (codex
-            // r4). A prior UDP-enabled run that crashed before its shutdown cleanup
-            // leaves the UDP mangle chains/jumps + the fwmark `ip rule` + the local
-            // route installed; restarting with `FERRUM_MESH_CAPTURE_UDP_ENABLED=false`
-            // would otherwise NEVER remove them (both the shutdown cleanup and the
-            // setup-failure cleanup gate the UDP teardown on the now-false flag, and
-            // disabled setup emits no UDP rules to overwrite them), so captured UDP
-            // stays diverted into table 33133 while disabled — and with no Stage 3
-            // listener that is a black-hole. This teardown touches ONLY exact
-            // Ferrum-owned UDP state (mangle chains by name + fwmark rule by stable
-            // priority + route by exact table spec) — never the TCP nat chains,
-            // which setup is about to rebuild — and every command is
-            // idempotent/best-effort (`|| true`), so it is harmless when no stale
-            // UDP state exists. Setup then (re)installs the UDP rules only when the
-            // current flag is enabled. Failures only warn — a stale-state cleanup
-            // must never block bringing the current capture posture up.
-            let pre_setup_udp_teardown = udp_pre_setup_teardown_commands(include_v6_cleanup);
-            if let Err(teardown_err) =
-                execute(pre_setup_udp_teardown, "pre-setup UDP teardown").await
-            {
-                warn!(
-                    error = %crate::startup::sanitize_startup_scalar(&teardown_err),
-                    "Failed to tear down stale Ferrum UDP capture state before setup; continuing"
-                );
-            }
-
-            let setup = setup_commands_for_plan(&plan);
-            if let Err(setup_err) = execute(setup, "setup").await {
-                let cleanup = cleanup_commands_for_plan(include_v6_cleanup);
-                if let Err(cleanup_err) = execute(cleanup, "cleanup").await {
-                    warn!(
-                        error = %crate::startup::sanitize_startup_scalar(&cleanup_err),
-                        "Failed to clean up iptables fallback rules after setup failure"
-                    );
-                }
-                return Err(setup_err);
-            }
-            metrics.set_capture_state(NODE_AGENT_CAPTURE_STATE_NODE_GLOBAL_FALLBACK);
-            startup_ready.store(true, Ordering::Release);
-
-            info!("Iptables fallback rules applied, awaiting shutdown signal");
-
-            wait_for_shutdown(shutdown_tx).await;
-
-            info!("Shutdown signal received, cleaning up iptables rules");
-            let cleanup = cleanup_commands_for_plan(include_v6_cleanup);
-            if let Err(e) = execute(cleanup, "cleanup").await {
-                warn!(error = %crate::startup::sanitize_startup_scalar(&e), "Failed to clean up iptables fallback rules");
-            }
-
-            Ok(())
+            anyhow::bail!(
+                "eBPF capture requires kernel >= 5.7 with cgroup v2 and bpffs. \
+                 Detected: kernel={}, cgroup_v2={}, bpf_fs={}, reason={}. \
+                 FERRUM_NODE_AGENT_FALLBACK_MODE=iptables no longer installs node-global host \
+                 iptables capture and refuses startup like fallback_mode=fail; upgrade the node \
+                 and keep workloads that require capture off it until then.",
+                probe.kernel_release,
+                probe.cgroup_v2_available,
+                probe.bpf_fs_available,
+                reason,
+            );
         }
         FallbackMode::Fail => {
             error!(
@@ -9930,8 +9953,7 @@ where
             anyhow::bail!(
                 "eBPF capture requires kernel >= 5.7 with cgroup v2 and bpffs. \
                  Detected: kernel={}, cgroup_v2={}, bpf_fs={}, reason={}. \
-                 Set FERRUM_NODE_AGENT_FALLBACK_MODE=iptables to use iptables instead \
-                 when the runtime image includes /bin/sh plus iptables/ip6tables.",
+                 Upgrade the node, and keep workloads that require capture off it until then.",
                 probe.kernel_release,
                 probe.cgroup_v2_available,
                 probe.bpf_fs_available,
@@ -9941,38 +9963,9 @@ where
     }
 }
 
-fn setup_commands_for_plan(plan: &IptablesPlan) -> Vec<String> {
-    let ip6tables_mode = plan.ip6tables_mode;
-    let mut commands = Vec::with_capacity(
-        plan.v4_commands.len() + plan.v6_commands.len() + usize::from(!plan.v6_commands.is_empty()),
-    );
-
-    if !plan.v6_commands.is_empty() && ip6tables_mode == Ip6TablesMode::Required {
-        commands.push(format!(
-            "command -v ip6tables >/dev/null 2>&1 || {{ echo \"ip6tables is required for IPv6 mesh capture\" >&2; exit 1; }}\n\
-             ip6tables -t nat -w {XTABLES_LOCK_WAIT_SECONDS} -L >/dev/null 2>&1 || {{ echo \"ip6tables nat table is required for IPv6 mesh capture\" >&2; exit 1; }}"
-        ));
-    }
-
-    commands.extend(plan.v4_commands.iter().cloned());
-    match ip6tables_mode {
-        // The node agent runs commands one-by-one for clearer fallback errors, so
-        // auto-mode probes are wrapped per command instead of batched like the init script.
-        Ip6TablesMode::Auto => commands.extend(
-            plan.v6_commands
-                .iter()
-                .map(|cmd| ip6tables_best_effort_wrapped_command(cmd)),
-        ),
-        Ip6TablesMode::Required => commands.extend(plan.v6_commands.iter().cloned()),
-        Ip6TablesMode::Disabled => {}
-    }
-    commands
-}
-
-/// TCP-capture teardown for the iptables fallback. The fallback never installs
-/// UDP capture: `NodeAgentConfig::from_env_config` enables it only for the
-/// Ambient topology, and `run` refuses the fallback for Ambient (#7254). Stale
-/// UDP state from an earlier run is reaped by [`udp_pre_setup_teardown_commands`].
+/// Exact removal of the host TCP nat chains and jumps that the iptables
+/// fallback of releases before issue #7851 installed. Stale UDP state is reaped
+/// by [`udp_pre_setup_teardown_commands`].
 fn cleanup_commands_for_plan(include_v6: bool) -> Vec<String> {
     let v4 = IptablesPlan::cleanup_split();
     let mut commands = v4.iptables;
@@ -10052,10 +10045,9 @@ fn ip6tables_best_effort_wrapped_command_for_table(cmd: &str, table: &str) -> St
 /// after an absent chain is safe.
 ///
 /// Only invoked from `handle_fallback`, which is reached only on `node_agent`
-/// mode after kernel-probe failure. The commands are formed from
-/// `IptablesPlan::for_config` / `cleanup_commands`, both of which use
-/// hardcoded chain names and operator inputs validated upstream
-/// (`validate_cidr_list`, `parse_port_list`, `parse_proxy_uid`).
+/// mode after kernel-probe failure with `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`.
+/// The commands are the fixed, exact deletions from [`cleanup_commands_for_plan`]
+/// and [`udp_pre_setup_teardown_commands`]; no operator input reaches them.
 async fn execute_iptables_commands(
     commands: &[String],
     phase: &'static str,
@@ -10142,8 +10134,7 @@ fn initialize_backend(
         metrics.set_capture_state(NODE_AGENT_CAPTURE_STATE_UNAVAILABLE);
         anyhow::bail!(
             "node_agent mode requires FERRUM_MESH_CAPTURE_MODE=ebpf for the managed capture backend; \
-             got {:?}. Use the explicit injector path or set FERRUM_NODE_AGENT_FALLBACK_MODE=iptables \
-             only for explicit node-global fallback on unsupported kernels.",
+             got {:?}. Use the explicit injector path for iptables capture.",
             config.capture_config.mode
         );
     }
@@ -10375,9 +10366,13 @@ fn initialize_backend_after_load(
                 metrics.set_capture_state(NODE_AGENT_CAPTURE_STATE_UNAVAILABLE);
                 anyhow::bail!(
                     "Failed to attach the NodeWaypoint inbound tc ingress redirect to \
-                     {iface:?} (backend details withheld). Verify the interface exists on this node \
+                     {} (backend details withheld). Verify the interface exists on this node \
                      (FERRUM_NODE_AGENT_INGRESS_REDIRECT_IFACES) and the container has \
-                     NET_ADMIN."
+                     NET_ADMIN.",
+                    crate::startup::sanitize_config_interface_name(
+                        "FERRUM_NODE_AGENT_INGRESS_REDIRECT_IFACES",
+                        iface
+                    )
                 );
             }
         }
@@ -10711,7 +10706,7 @@ fn detach_enrolled_pods(
         if state.attached
             && let Err(e) = backend.detach_pod(&state.pod_uid)
         {
-            warn!(pod_uid = %crate::startup::sanitize_startup_scalar(&state.pod_uid), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to detach BPF programs during shutdown");
+            warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(&state.pod_uid), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to detach BPF programs during shutdown");
         }
     }
 }
@@ -11007,6 +11002,18 @@ pub mod startup_cleanup_test_seams {
 #[cfg(test)]
 #[path = "../../tests/unit/gateway_core/node_agent_capture_boundary_tests.rs"]
 mod capture_boundary_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/gateway_core/node_agent_log_identifier_tests.rs"]
+mod log_identifier_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/gateway_core/node_agent_node_identity_scope_tests.rs"]
+mod node_identity_scope_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/gateway_core/node_agent_host_network_skip_tests.rs"]
+mod host_network_skip_tests;
 
 #[cfg(test)]
 mod tests {
@@ -12436,6 +12443,7 @@ mod tests {
                 udp_capture_enabled: false,
                 udp_outbound_port: crate::capture::DEFAULT_UDP_OUTBOUND_PORT,
                 tproxy_mark: crate::capture::DEFAULT_TPROXY_MARK,
+                udp_dns_capture_enabled: false,
                 host_netns: true,
             },
             cgroup_root: "/sys/fs/cgroup".to_string(),
@@ -14166,23 +14174,8 @@ mod tests {
         );
     }
 
-    // Verifies handle_fallback's control flow (setup → wait → cleanup → Ok)
-    // without spawning real subprocesses. The earlier shape — invoking
-    // `handle_fallback` directly on non-Linux so each `sh -c iptables …`
-    // would fail fast — coupled a real-time sleep+signal race to ~11
-    // fork/exec calls. Under CI contention either the subprocess storm or
-    // the wall-clock race could push the test past its outer timeout.
-    //
-    // This version uses `handle_fallback_with` to inject a no-op runner and
-    // pre-signals shutdown so `wait_for_shutdown`'s `borrow()` returns
-    // immediately. End-to-end: no I/O, no real-time dependency, no flake.
-    // The standalone `wait_for_shutdown_blocks_until_signal` test still
-    // exercises the blocking path, and `IptablesPlan` has its own coverage
-    // for command generation, so nothing of value is lost by mocking the
-    // executor here.
-    #[tokio::test]
-    async fn handle_fallback_iptables_succeeds() {
-        let config = NodeAgentConfig {
+    fn iptables_fallback_test_config() -> NodeAgentConfig {
+        NodeAgentConfig {
             node_name: "test-node".to_string(),
             capture_config: CaptureConfig::explicit(15006, 15001),
             cgroup_root: "/sys/fs/cgroup".to_string(),
@@ -14192,61 +14185,37 @@ mod tests {
             capture_contract: CaptureContract::local_pod_defaults(),
             trust_domain: "cluster.local".to_string(),
             node_waypoint_pod_registry_dir: None,
-        };
+        }
+    }
+
+    /// Issue #7851: the node-agent runs `hostNetwork: true`, so the old
+    /// iptables fallback put the pod-netns TCP capture chains in the HOST
+    /// netns and redirected every host connection to ports nothing there
+    /// serves. The deprecated mode must now refuse startup like `fail`.
+    #[tokio::test]
+    async fn handle_fallback_iptables_refuses_like_fail() {
+        let config = iptables_fallback_test_config();
         let probe = kernel_probe::KernelProbeResult {
             kernel_release: "4.19.0".to_string(),
             meets_version_requirement: false,
             cgroup_v2_available: false,
             bpf_fs_available: false,
         };
-        let (shutdown_tx, _shutdown_rx) =
-            crate::overload::ShutdownSender::channel(std::time::Duration::from_secs(30));
-        shutdown_tx.shutdown();
-        let startup_ready = Arc::new(AtomicBool::new(false));
         let metrics = NodeAgentMetrics::default();
 
-        let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
-        let phases_for_runner = std::sync::Arc::clone(&phases);
-        let command_counts =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(&'static str, usize)>::new()));
-        let command_counts_for_runner = std::sync::Arc::clone(&command_counts);
-
-        let result = tokio::time::timeout(
+        let error = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            handle_fallback_with(
-                &config,
-                &probe,
-                &metrics,
-                &shutdown_tx,
-                move |commands, phase| {
-                    let phases = std::sync::Arc::clone(&phases_for_runner);
-                    let command_counts = std::sync::Arc::clone(&command_counts_for_runner);
-                    async move {
-                        phases.lock().expect("phases mutex").push(phase);
-                        command_counts
-                            .lock()
-                            .expect("command counts mutex")
-                            .push((phase, commands.len()));
-                        Ok(())
-                    }
-                },
-                startup_ready.clone(),
-            ),
+            handle_fallback(&config, &probe, &metrics),
         )
         .await
-        .expect("handle_fallback should complete within timeout");
-        assert!(result.is_ok());
-        assert!(startup_ready.load(Ordering::Acquire));
-        assert_eq!(
-            *phases.lock().expect("phases mutex"),
-            // The unconditional pre-setup UDP teardown (codex r4) always runs
-            // first to reap stale UDP state from a prior UDP-enabled run, before
-            // the current capture posture is (re)installed.
-            vec!["pre-setup UDP teardown", "setup", "cleanup"]
+        .expect("handle_fallback should complete within timeout")
+        .expect_err("iptables fallback must refuse startup");
+        assert!(
+            error
+                .to_string()
+                .contains("FERRUM_NODE_AGENT_FALLBACK_MODE=iptables no longer installs"),
+            "{error}"
         );
-        // The degraded gauge must reflect the first-failing kernel
-        // prerequisite even when iptables setup succeeded — operators rely
-        // on it to filter dashboards by remediation type.
         assert_eq!(
             metrics.snapshot().topology_degraded_reason,
             Some("kernel_too_old"),
@@ -14254,198 +14223,95 @@ mod tests {
         );
         assert_eq!(
             metrics.snapshot().capture_state,
-            NODE_AGENT_CAPTURE_STATE_NODE_GLOBAL_FALLBACK,
-            "explicit iptables fallback should be observable as node-global fallback"
+            NODE_AGENT_CAPTURE_STATE_UNAVAILABLE,
+            "a refused fallback is unavailable, never node-global fallback"
         );
+    }
+
+    /// The stale-rule removal installs nothing, removes the TCP nat jumps
+    /// first under every iptables backend, and only then the chains.
+    #[tokio::test]
+    async fn stale_fallback_host_rule_removal_only_deletes() {
+        let mut executed = Vec::<(&'static str, Vec<String>)>::new();
+        remove_stale_fallback_host_rules(&mut |commands: Vec<String>, phase: &'static str| {
+            executed.push((phase, commands));
+            std::future::ready(Ok::<(), anyhow::Error>(()))
+        })
+        .await;
+
+        let phases: Vec<&str> = executed.iter().map(|(phase, _)| *phase).collect();
+        assert_eq!(
+            phases,
+            vec!["stale TCP rule cleanup", "stale UDP rule cleanup"],
+            "the TCP nat jumps that cut a node off are removed first, in their own batch"
+        );
+        for (_, commands) in executed.iter() {
+            for command in commands {
+                for installing in [" -A ", " -I ", " -N ", "REDIRECT", "TPROXY", "ip rule add"] {
+                    assert!(
+                        !command.contains(installing),
+                        "the removal must never install host capture state, got {command}"
+                    );
+                }
+            }
+        }
+        let tcp_cleanup = &executed[0].1;
+        assert_eq!(
+            tcp_cleanup.first().map(String::as_str),
+            Some(stale_fallback_jumps_removal_script()),
+            "the TCP batch opens with the all-backend jump removal and verification: \
+             {tcp_cleanup:?}"
+        );
+        // Every backend of both address families: the script walks each
+        // family's default tool and its `-legacy` / `-nft` variants.
+        let script = stale_fallback_jumps_removal_script();
+        for needle in [
+            "for family in iptables ip6tables",
+            r#"for tool in "$family" "$family-legacy" "$family-nft""#,
+        ] {
+            assert!(
+                script.contains(needle),
+                "jumps installed under every iptables backend must be removed too: {needle}"
+            );
+        }
+        for stale_jump in [
+            "-D OUTPUT -p tcp -j FERRUM_MESH_OUTBOUND",
+            "-D PREROUTING -p tcp -j FERRUM_MESH_INBOUND",
+        ] {
+            assert!(
+                tcp_cleanup.iter().any(|cmd| cmd.contains(stale_jump)),
+                "stale host jump {stale_jump} must be removed: {tcp_cleanup:?}"
+            );
+        }
     }
 
     #[test]
-    fn cni_iptables_fallback_gates_readiness_and_durable_gc() {
-        use crate::cni::ownership::{
-            DurableCniOwnershipRecord, ownership_store_path_for_socket, store_durable_cni_ownership,
-        };
-        use crate::cni::spec::CniValidAttachment;
+    fn stale_fallback_host_rule_removal_failures_only_warn() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut phases = Vec::<&'static str>::new();
 
-        let request = |verb, network_name: &str, valid_attachments| CniRpcRequest {
-            verb,
-            network_name: network_name.to_string(),
-            pod_namespace: String::new(),
-            pod_name: String::new(),
-            pod_uid: None,
-            container_id: String::new(),
-            ifname: None,
-            netns_path: None,
-            valid_attachments,
-            pod_ips: Vec::new(),
-        };
-        let dir = tempfile::tempdir().expect("tempdir");
-        let socket_path = dir.path().join("node-agent-cni.sock");
-        let store_path = ownership_store_path_for_socket(&socket_path.to_string_lossy())
-            .expect("ownership path");
-
-        assert!(matches!(
-            fallback_cni_response(
-                &request(RpcVerb::Add, "network-a", Vec::new()),
-                false,
-                Some(&store_path),
-            ),
-            CniRpcResponse::Error { .. }
-        ));
-        assert_eq!(
-            fallback_cni_response(
-                &request(RpcVerb::Del, "network-a", Vec::new()),
-                false,
-                Some(&store_path),
-            ),
-            CniRpcResponse::Ok,
-            "DEL remains an idempotent no-op while fallback setup is incomplete"
-        );
-        assert_eq!(
-            fallback_cni_response(
-                &request(RpcVerb::Status, "network-a", Vec::new()),
-                true,
-                Some(&store_path),
-            ),
-            CniRpcResponse::Ok
-        );
-        assert_eq!(
-            fallback_cni_response(
-                &request(RpcVerb::Gc, "network-a", Vec::new()),
-                true,
-                Some(&store_path),
-            ),
-            CniRpcResponse::Ok,
-            "a missing durable store proves fallback has no attachment state to reconcile"
-        );
-
-        store_durable_cni_ownership(
-            &store_path,
-            &[DurableCniOwnershipRecord {
-                network_name: "network-a".to_string(),
-                container_id: "ctr-stale".to_string(),
-                ifname: "eth0".to_string(),
-                pod_uid: "pod-uid-stale".to_string(),
-                cleanup: durable_cleanup_snapshot_from_state(&enrolled_pod_state("pod-uid-stale")),
-            }],
-        )
-        .expect("seed durable ownership");
+        let ((), logs) = crate::modes::tests::capture_logs(|| {
+            runtime.block_on(remove_stale_fallback_host_rules(
+                &mut |_commands: Vec<String>, phase: &'static str| {
+                    phases.push(phase);
+                    std::future::ready(Err(anyhow::anyhow!("cleanup failed")))
+                },
+            ))
+        });
 
         assert_eq!(
-            fallback_cni_response(
-                &request(
-                    RpcVerb::Gc,
-                    "network-a",
-                    vec![CniValidAttachment {
-                        container_id: "ctr-stale".to_string(),
-                        ifname: "eth0".to_string(),
-                    }],
-                ),
-                true,
-                Some(&store_path),
-            ),
-            CniRpcResponse::Ok,
-            "a still-valid durable attachment requires no fallback cleanup"
+            phases,
+            // A failed TCP batch must not skip the UDP batch, or vice versa.
+            vec!["stale TCP rule cleanup", "stale UDP rule cleanup"]
         );
-        assert!(matches!(
-            fallback_cni_response(
-                &request(RpcVerb::Gc, "network-a", Vec::new()),
-                true,
-                Some(&store_path),
-            ),
-            CniRpcResponse::Error { .. }
-        ));
-        assert_eq!(
-            fallback_cni_response(
-                &request(RpcVerb::Gc, "network-b", Vec::new()),
-                true,
-                Some(&store_path),
-            ),
-            CniRpcResponse::Ok,
-            "fallback GC remains network-scoped"
-        );
-    }
-
-    #[tokio::test]
-    async fn handle_fallback_iptables_setup_failure_is_not_ready() {
-        let config = NodeAgentConfig {
-            node_name: "test-node".to_string(),
-            capture_config: CaptureConfig::explicit(15006, 15001),
-            cgroup_root: "/sys/fs/cgroup".to_string(),
-            bpf_fs_path: "/sys/fs/bpf".to_string(),
-            fallback_mode: FallbackMode::Iptables,
-            excluded_namespaces: HashSet::new(),
-            capture_contract: CaptureContract::local_pod_defaults(),
-            trust_domain: "cluster.local".to_string(),
-            node_waypoint_pod_registry_dir: None,
-        };
-        let probe = kernel_probe::KernelProbeResult {
-            kernel_release: "4.19.0".to_string(),
-            meets_version_requirement: false,
-            cgroup_v2_available: false,
-            bpf_fs_available: false,
-        };
-        let (shutdown_tx, _shutdown_rx) =
-            crate::overload::ShutdownSender::channel(std::time::Duration::from_secs(30));
-        let startup_ready = Arc::new(AtomicBool::new(false));
-        let metrics = NodeAgentMetrics::default();
-        let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
-        let phases_for_runner = std::sync::Arc::clone(&phases);
-        let command_counts =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(&'static str, usize)>::new()));
-        let command_counts_for_runner = std::sync::Arc::clone(&command_counts);
-
-        let result = handle_fallback_with(
-            &config,
-            &probe,
-            &metrics,
-            &shutdown_tx,
-            move |commands, phase| {
-                let phases = std::sync::Arc::clone(&phases_for_runner);
-                let command_counts = std::sync::Arc::clone(&command_counts_for_runner);
-                async move {
-                    phases.lock().expect("phases mutex").push(phase);
-                    command_counts
-                        .lock()
-                        .expect("command counts mutex")
-                        .push((phase, commands.len()));
-                    anyhow::bail!("setup failed")
-                }
-            },
-            startup_ready.clone(),
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert!(!startup_ready.load(Ordering::Acquire));
-        assert_eq!(
-            metrics.snapshot().capture_state,
-            NODE_AGENT_CAPTURE_STATE_UNAVAILABLE
-        );
-        assert_eq!(
-            *phases.lock().expect("phases mutex"),
-            // The unconditional pre-setup UDP teardown (codex r4) always runs
-            // first to reap stale UDP state from a prior UDP-enabled run, before
-            // the current capture posture is (re)installed.
-            vec!["pre-setup UDP teardown", "setup", "cleanup"]
-        );
-        let command_counts = command_counts.lock().expect("command counts mutex");
         assert!(
-            command_counts
-                .iter()
-                .any(|(phase, count)| *phase == "setup" && *count > 1),
-            "fallback setup should execute individual plan commands, got {command_counts:?}"
+            logs.contains("Failed to remove stale Ferrum host iptables capture rules"),
+            "{logs}"
         );
-        // Iptables setup failure does not erase the degraded gauge — the
-        // node is still degraded, just also failed. Operators can read
-        // both signals together: gauge=1 + missing pod-enrollment counts.
-        assert_eq!(
-            metrics.snapshot().topology_degraded_reason,
-            Some("kernel_too_old"),
-        );
-        assert_eq!(
-            metrics.snapshot().capture_state,
-            NODE_AGENT_CAPTURE_STATE_UNAVAILABLE,
-        );
+        assert!(!logs.contains("injector NodeSelector"), "{logs}");
     }
 
     #[test]
@@ -14572,80 +14438,6 @@ mod tests {
                 && c.contains("FERRUM_MESH_UDP")
                 && c.contains("command -v ip6tables")),
             "v6 mangle-chain teardown must stay ip6tables-guarded: {commands:?}"
-        );
-    }
-
-    #[test]
-    fn setup_commands_wait_for_xtables_lock() {
-        let plan = IptablesPlan::for_config(&CaptureConfig::explicit(15006, 15001)).unwrap();
-        let commands = setup_commands_for_plan(&plan);
-
-        assert!(
-            commands.iter().all(|cmd| cmd.contains(" -w 5 ")),
-            "setup commands should wait briefly for xtables lock: {commands:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn handle_fallback_iptables_setup_failure_is_fatal() {
-        let config = NodeAgentConfig {
-            node_name: "test-node".to_string(),
-            capture_config: CaptureConfig::explicit(15006, 15001),
-            cgroup_root: "/sys/fs/cgroup".to_string(),
-            bpf_fs_path: "/sys/fs/bpf".to_string(),
-            fallback_mode: FallbackMode::Iptables,
-            excluded_namespaces: HashSet::new(),
-            capture_contract: CaptureContract::local_pod_defaults(),
-            trust_domain: "cluster.local".to_string(),
-            node_waypoint_pod_registry_dir: None,
-        };
-        let probe = kernel_probe::KernelProbeResult {
-            kernel_release: "4.19.0".to_string(),
-            meets_version_requirement: false,
-            cgroup_v2_available: false,
-            bpf_fs_available: false,
-        };
-        let (shutdown_tx, _shutdown_rx) =
-            crate::overload::ShutdownSender::channel(std::time::Duration::from_secs(30));
-        let startup_ready = Arc::new(AtomicBool::new(false));
-        let metrics = NodeAgentMetrics::default();
-        let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
-        let phases_for_runner = std::sync::Arc::clone(&phases);
-
-        let result = handle_fallback_with(
-            &config,
-            &probe,
-            &metrics,
-            &shutdown_tx,
-            move |commands, phase| {
-                let phases = std::sync::Arc::clone(&phases_for_runner);
-                async move {
-                    if phase == "setup" {
-                        assert!(
-                            commands.len() > 1,
-                            "setup should pass individual commands, got {commands:?}"
-                        );
-                        assert!(
-                            commands.iter().all(|cmd| !cmd.contains('\n')),
-                            "v4-only setup should not be collapsed into a shell script: {commands:?}"
-                        );
-                    }
-                    phases.lock().expect("phases mutex").push(phase);
-                    anyhow::bail!("setup failed")
-                }
-            },
-            startup_ready.clone(),
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert!(!startup_ready.load(Ordering::Acquire));
-        assert_eq!(
-            *phases.lock().expect("phases mutex"),
-            // The unconditional pre-setup UDP teardown (codex r4) always runs
-            // first to reap stale UDP state from a prior UDP-enabled run, before
-            // the current capture posture is (re)installed.
-            vec!["pre-setup UDP teardown", "setup", "cleanup"]
         );
     }
 
@@ -20320,27 +20112,15 @@ mod tests {
             cgroup_v2_available: false,
             bpf_fs_available: false,
         };
-        let (shutdown_tx, _) =
-            crate::overload::ShutdownSender::channel(std::time::Duration::from_secs(30));
-        let startup_ready = Arc::new(AtomicBool::new(false));
-        let metrics = Arc::new(NodeAgentMetrics::default());
+        let metrics = NodeAgentMetrics::default();
 
-        assert!(
-            handle_fallback(
-                &config,
-                &probe,
-                metrics.clone(),
-                &shutdown_tx,
-                startup_ready.clone(),
-                CniListenerConfig {
-                    enabled: false,
-                    socket_path: "/tmp/ferrum-test.sock".to_string(),
-                }
-            )
+        let error = handle_fallback(&config, &probe, &metrics)
             .await
-            .is_err()
+            .expect_err("fail mode refuses startup");
+        assert!(
+            !error.to_string().contains("FALLBACK_MODE=iptables"),
+            "fail mode must not steer operators to the withdrawn iptables fallback: {error}"
         );
-        assert!(!startup_ready.load(Ordering::Acquire));
         // Even in fail mode the gauge briefly records the reason before
         // the process exits — operators scraping during the failure window
         // (or in tests like this) get a structured diagnostic.
@@ -20372,53 +20152,24 @@ mod tests {
             cgroup_v2_available: false,
             bpf_fs_available: true,
         };
-        let (shutdown_tx, _shutdown_rx) =
-            crate::overload::ShutdownSender::channel(std::time::Duration::from_secs(30));
-        shutdown_tx.shutdown();
-        let startup_ready = Arc::new(AtomicBool::new(false));
         let metrics = NodeAgentMetrics::default();
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            handle_fallback_with(
-                &config,
-                &probe,
-                &metrics,
-                &shutdown_tx,
-                |_cmds, _phase| async { Ok(()) },
-                startup_ready.clone(),
-            ),
+            handle_fallback(&config, &probe, &metrics),
         )
         .await
         .expect("handle_fallback should complete within timeout");
 
-        assert!(result.is_ok());
+        assert!(result.is_err(), "the iptables fallback refuses startup");
         assert_eq!(
             metrics.snapshot().topology_degraded_reason,
             Some("cgroup_v1"),
         );
         assert_eq!(
             metrics.snapshot().capture_state,
-            NODE_AGENT_CAPTURE_STATE_NODE_GLOBAL_FALLBACK,
+            NODE_AGENT_CAPTURE_STATE_UNAVAILABLE,
         );
-    }
-
-    #[tokio::test]
-    async fn wait_for_shutdown_blocks_until_signal() {
-        let (shutdown_tx, _) =
-            crate::overload::ShutdownSender::channel(std::time::Duration::from_secs(30));
-        let wait = wait_for_shutdown(&shutdown_tx);
-        tokio::pin!(wait);
-
-        tokio::select! {
-            _ = &mut wait => panic!("wait_for_shutdown returned before shutdown was signalled"),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
-        }
-
-        shutdown_tx.shutdown();
-        tokio::time::timeout(std::time::Duration::from_secs(1), wait)
-            .await
-            .expect("shutdown wait should resolve after signal");
     }
 
     #[tokio::test]
@@ -20605,6 +20356,36 @@ mod tests {
             addr,
             std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), 9000)
         );
+    }
+
+    /// Issue #7785: the no-signal warning fires for the default loopback bind
+    /// too, not only when a non-loopback bind is pinned back to loopback.
+    #[test]
+    fn decide_admin_bind_warns_on_every_no_signal_bind() {
+        const OPT_INS: &str = "FERRUM_ADMIN_ALLOWED_CIDRS=<cidr-list>";
+        for (configured, signals, expect_warn) in [
+            ("127.0.0.1", signals(false, false), true),
+            ("::1", signals(false, false), true),
+            ("0.0.0.0", signals(false, false), true),
+            ("127.0.0.1", signals(true, false), false),
+            ("127.0.0.1", signals(false, true), false),
+        ] {
+            let (addr, logs) = crate::modes::tests::capture_logs(|| {
+                decide_admin_bind_address(configured, 9000, &signals).expect("valid bind")
+            });
+            assert!(
+                addr.ip().is_loopback()
+                    || signals.allowed_cidrs_set
+                    || signals.bind_address_explicit
+            );
+            let warned = logs
+                .lines()
+                .any(|line| line.trim_start().starts_with("WARN") && line.contains(OPT_INS));
+            assert_eq!(warned, expect_warn, "{configured} {signals:?}:\n{logs}");
+        }
+        // A configured loopback address is kept as is.
+        let addr = decide_admin_bind_address("::1", 9000, &signals(false, false)).unwrap();
+        assert_eq!(addr, "[::1]:9000".parse().unwrap());
     }
 
     #[test]

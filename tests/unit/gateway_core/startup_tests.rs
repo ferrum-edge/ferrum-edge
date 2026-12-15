@@ -236,7 +236,9 @@ fn healthy_mesh_listener_set_keeps_ready_and_has_no_failure_snapshot() {
 // ── SIGHUP disposition (issue #4548) ────────────────────────────────────────
 
 use ferrum_edge::config::env_config::OperatingMode;
-use ferrum_edge::startup::{SighupDisposition, sighup_disposition};
+use ferrum_edge::startup::{
+    SighupDisposition, sighup_disposition, sighup_disposition_for_mesh_protocol,
+};
 
 /// Every operating mode, matched exhaustively so a newly added variant forces
 /// this file to be updated rather than silently inheriting a default.
@@ -283,6 +285,52 @@ fn sighup_reloads_config_only_in_file_mode() {
                 "{mode:?} has no SIGHUP reload path and must be a logged no-op"
             );
         }
+    }
+}
+
+/// Issue #7759: a mesh data plane whose config protocol reloads on SIGHUP
+/// (`file`, `stock_xds`) must not log that the signal is ignored right before
+/// it reloads. `native` and the Ferrum-private `xds` stream from the control
+/// plane and keep a notice that names that mechanism.
+#[test]
+fn mesh_sighup_disposition_follows_the_config_protocol() {
+    for protocol in ["file", "stock_xds", "stock-xds", " FILE "] {
+        assert_eq!(
+            sighup_disposition_for_mesh_protocol(&OperatingMode::Mesh, protocol),
+            SighupDisposition::ReloadsConfig,
+            "FERRUM_MESH_CONFIG_PROTOCOL={protocol:?} reloads its local document on SIGHUP"
+        );
+    }
+    for protocol in ["native", "xds"] {
+        let SighupDisposition::IgnoredWithNotice(text) =
+            sighup_disposition_for_mesh_protocol(&OperatingMode::Mesh, protocol)
+        else {
+            panic!("FERRUM_MESH_CONFIG_PROTOCOL={protocol:?} has no SIGHUP reload path");
+        };
+        assert!(text.starts_with("SIGHUP received"), "{text}");
+        assert!(text.contains("control plane"), "{text}");
+        assert!(text.contains("will not terminate"), "{text}");
+        assert!(
+            !text.contains("reloads on SIGHUP;"),
+            "the notice must not claim a reload it will not do: {text}"
+        );
+    }
+    // An unparsable protocol (refused at startup anyway) keeps the generic
+    // mesh notice rather than claiming a reload.
+    assert_eq!(
+        sighup_disposition_for_mesh_protocol(&OperatingMode::Mesh, "bogus"),
+        sighup_disposition(&OperatingMode::Mesh)
+    );
+    // Every other mode ignores the mesh protocol entirely.
+    for mode in all_modes() {
+        if mode == OperatingMode::Mesh {
+            continue;
+        }
+        assert_eq!(
+            sighup_disposition_for_mesh_protocol(&mode, "file"),
+            sighup_disposition(&mode),
+            "{mode:?}"
+        );
     }
 }
 

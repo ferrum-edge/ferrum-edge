@@ -2158,7 +2158,7 @@ const H3_CANDIDATE_HANDSHAKES: &str = concat!(
     "builder.max_field_section_size(h3_backend_response_max_field_section_size)",
     ".max_buffered_frame_len(h3_max_buffered_frame_len);",
     "let(mutdriver,send_request)=",
-    "boxed_h3_future(||builder.build(h3_quinn::Connection::new(connection)))",
+    "boxed_h3_future(||builder.build(H3BackendQuicConnection::new(connection)))",
     ".await.map_err(|e|anyhow::anyhow!(\"HTTP/3handshakefailed:{}\",e))?;"
 );
 
@@ -2269,7 +2269,7 @@ fn native_h3_cold_connect_bound_keeps_dns_outside_and_quic_h3_readiness_inside()
             .expect("boxed authorization-bounded candidate future");
         let quic = compact.find(".connect_with(").expect("QUIC/TLS handshake");
         let h3 = compact
-            .find("boxed_h3_future(||builder.build(h3_quinn::Connection::new(connection)))")
+            .find("boxed_h3_future(||builder.build(H3BackendQuicConnection::new(connection)))")
             .expect("boxed H3 readiness future");
         assert!(
             dns < connect
@@ -2348,8 +2348,8 @@ fn the_h3_cold_connect_source_guard_rejects_candidate_scope_and_completion_bypas
             ),
             (
                 "H3 future not boxed",
-                "boxed_h3_future(||builder.build(h3_quinn::Connection::new(connection)))",
-                "builder.build(h3_quinn::Connection::new(connection))",
+                "boxed_h3_future(||builder.build(H3BackendQuicConnection::new(connection)))",
+                "builder.build(H3BackendQuicConnection::new(connection))",
             ),
             (
                 "H3 future not awaited",

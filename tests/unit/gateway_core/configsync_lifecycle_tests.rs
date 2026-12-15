@@ -16,11 +16,11 @@ use ferrum_edge::grpc::configsync_lifecycle::{
     AppliedSnapshotAuthority, CONFIGSYNC_HTTP2_KEEPALIVE_INTERVAL_SECS,
     CONFIGSYNC_HTTP2_KEEPALIVE_TIMEOUT_SECS, CONFIGSYNC_MAX_FUTURE_SKEW_SECS,
     CONFIGSYNC_MAX_SILENCE_SECS, CONFIGSYNC_TCP_KEEPALIVE_SECS, ConfigSyncAttemptOutcome,
-    ConfigSyncDivergenceMetrics, DeltaRefuse, DeltaRejectionKind, DeltaRejectionStreamDisposition,
-    FullSnapshotStreamDisposition, GatewayTrustEquivalenceState, MultiCpBackoffState,
-    SnapshotFailureStreamDisposition, StaleSnapshotReject, SubscriberSnapshotCursor,
-    SubscriptionApplyState, VersionCompatError, VersionReconcileError,
-    advance_authority_from_committed, advance_multi_cp_backoff,
+    ConfigSyncDivergenceMetrics, CpConfigSourceFreshness, CpSourceFailoverState, DeltaRefuse,
+    DeltaRejectionKind, DeltaRejectionStreamDisposition, FullSnapshotStreamDisposition,
+    GatewayTrustEquivalenceState, MultiCpBackoffState, SnapshotFailureStreamDisposition,
+    StaleSnapshotReject, SubscriberSnapshotCursor, SubscriptionApplyState, VersionCompatError,
+    VersionReconcileError, advance_authority_from_committed, advance_multi_cp_backoff,
     authoritative_snapshot_payload_matches, check_config_sync_build_identity,
     check_peer_version_compatibility, config_sync_build_identity, connection_error_outcome,
     cp_endpoints_same_source, delta_rejection_stream_disposition,
@@ -35,7 +35,8 @@ use ferrum_edge::grpc::configsync_lifecycle::{
 };
 use ferrum_edge::grpc::dp_client::{
     DpCpConnectionState, check_cp_version_compatibility, configure_configsync_endpoint,
-    filter_incremental_to_namespace, subscribe_admission_refusal, subscribe_build_mismatch,
+    filter_incremental_to_namespace, refused_cp_build_identity, subscribe_admission_refusal,
+    subscribe_build_mismatch,
 };
 use ferrum_edge::identity::{TrustBundle, TrustBundleSet as RuntimeTrustBundleSet, TrustDomain};
 use ferrum_edge::time_compat::UtcTimestamp;
@@ -170,6 +171,263 @@ fn connection_error_after_accepted_config_resets_backoff() {
         "post-config transport failure must not fail over CP index"
     );
     assert_eq!(after.backoff_secs, BACKOFF_INITIAL_SECS);
+}
+
+/// Issue #7829: an attempt that ends without config is authority loss only once
+/// the URL the loop tries next has also failed since an attempt last delivered
+/// config.
+#[test]
+fn connect_failure_round_keeps_authority_until_every_cp_url_failed() {
+    use ferrum_edge::grpc::configsync_lifecycle::ConfigSyncAttemptOutcome as Outcome;
+    use ferrum_edge::grpc::configsync_lifecycle::CpConnectFailureRound;
+
+    // A single CP: the first failure is authority loss, as before.
+    let mut single = CpConnectFailureRound::new(1);
+    assert!(!single.connect_failed_retains_authority(0));
+
+    // Two CPs: the dead primary is retried first; the fallback is untried.
+    let mut round = CpConnectFailureRound::new(2);
+    assert!(round.connect_failed_retains_authority(0));
+    round.finish_attempt(0, false, Outcome::ConnectionError);
+    // The same URL failing again does not exhaust the round.
+    assert!(round.connect_failed_retains_authority(0));
+    assert!(
+        !round.connect_failed_retains_authority(1),
+        "every configured CP URL failed: authority is lost"
+    );
+
+    // An attempt that delivered config starts a new round, whatever ended it:
+    // even after every URL failed, the next failure keeps authority again.
+    for outcome in [
+        Outcome::IntentionalDisconnect,
+        Outcome::CleanCloseAfterConfig,
+        Outcome::ConnectionErrorAfterConfig,
+    ] {
+        let mut round = CpConnectFailureRound::new(2);
+        assert!(round.connect_failed_retains_authority(0));
+        assert!(!round.connect_failed_retains_authority(1));
+        round.finish_attempt(1, true, outcome);
+        assert!(
+            round.connect_failed_retains_authority(0),
+            "{outcome:?} after delivered config must start a new failover round"
+        );
+        assert!(
+            !round.connect_failed_retains_authority(1),
+            "the new round still ends once both URLs failed again"
+        );
+    }
+
+    // Three CPs, primary and first fallback refuse the connect, the second
+    // fallback is reached next: authority holds until the list wraps back to
+    // a URL that already failed.
+    let mut round = CpConnectFailureRound::new(3);
+    assert!(round.connect_failed_retains_authority(0));
+    assert!(round.connect_failed_retains_authority(1));
+    assert!(!round.connect_failed_retains_authority(2));
+
+    // Three CPs, dead primary, first fallback connects but never sends config.
+    // A primary retry jumps back to the primary, and the failure after it
+    // advances to the silent fallback again, so the loop never reaches the
+    // third URL: that untried URL must not keep authority alive.
+    let mut round = CpConnectFailureRound::new(3);
+    assert!(round.connect_failed_retains_authority(0));
+    round.finish_attempt(1, false, Outcome::IntentionalDisconnect);
+    assert!(
+        !round.connect_failed_retains_authority(0),
+        "the URL tried next already failed in this round"
+    );
+
+    // A stream that ended before delivering config fails its URL, including a
+    // deliberate primary retry away from a silent fallback.
+    for outcome in [
+        Outcome::IntentionalDisconnect,
+        Outcome::CleanCloseWithoutConfig,
+        Outcome::ConnectionError,
+        Outcome::BuildMismatch,
+        Outcome::StaleSnapshotFenced,
+        Outcome::InvalidSubscriptionBase,
+        Outcome::InvalidDeltaFreshness,
+        Outcome::ResyncAfterAcceptedConfig,
+    ] {
+        let mut round = CpConnectFailureRound::new(2);
+        round.finish_attempt(1, false, outcome);
+        assert!(
+            !round.connect_failed_retains_authority(0),
+            "{outcome:?} without config must fail the fallback URL in the round"
+        );
+    }
+
+    // An admission refusal does not: that CP is alive (#4618).
+    let mut round = CpConnectFailureRound::new(2);
+    assert!(round.connect_failed_retains_authority(0));
+    round.finish_attempt(1, false, Outcome::AdmissionRefused);
+    assert!(round.connect_failed_retains_authority(0));
+}
+
+/// Issue #7829, end to end through the freshness tracker: with a dead primary
+/// and a healthy fallback, a primary-retry cycle on a snapshot older than the
+/// bound never latches stale; a fallback that stays connected but silent, or
+/// losing the fallback too, still does, after one pass over the URL list.
+#[test]
+fn failed_primary_retry_with_untried_fallback_never_latches_an_aged_snapshot() {
+    use ferrum_edge::dp_config_freshness::{CpAuthority, DpConfigFreshness, StaleAction};
+    use ferrum_edge::grpc::configsync_lifecycle::ConfigSyncAttemptOutcome as Outcome;
+    use ferrum_edge::grpc::configsync_lifecycle::CpConnectFailureRound;
+    use std::time::{Duration, Instant};
+
+    let epoch = Instant::now();
+    let at = |seconds: u64| epoch + Duration::from_secs(seconds);
+    let freshness =
+        DpConfigFreshness::new_at(epoch, Duration::from_secs(4), StaleAction::FailClosed);
+    let cp_count = 2;
+    let mut backoff = MultiCpBackoffState::new();
+    let mut round = CpConnectFailureRound::new(cp_count);
+    // The reconnect loop's handling of a failed connect against the URL the
+    // backoff state points at.
+    let connect_fails =
+        |round: &mut CpConnectFailureRound, backoff: &mut MultiCpBackoffState, now: Instant| {
+            let index = backoff.current_cp_index;
+            if round.connect_failed_retains_authority(index) {
+                freshness.record_cp_reconnecting_at(now);
+            } else {
+                freshness.record_cp_authority_lost_at(now);
+            }
+            round.finish_attempt(index, false, Outcome::ConnectionError);
+            advance_multi_cp_backoff(backoff, cp_count, Outcome::ConnectionError);
+        };
+
+    // Serving from the fallback (index 1); the configuration is quiet, so the
+    // applied snapshot grows far older than the 4 s bound.
+    backoff.current_cp_index = 1;
+    freshness.record_cp_connected_at(epoch);
+    freshness.record_snapshot_applied_at(epoch);
+
+    for cycle in 0..3u64 {
+        let t = 10 + cycle * 10;
+        // Primary retry: the healthy fallback stream, which delivered config,
+        // is dropped on purpose.
+        freshness.record_cp_reconnecting_at(at(t));
+        round.finish_attempt(1, true, Outcome::IntentionalDisconnect);
+        backoff.current_cp_index = 0;
+
+        // The dead primary refuses the connect. The fallback is untried.
+        connect_fails(&mut round, &mut backoff, at(t));
+        let window = freshness.evaluate_at(at(t + 1));
+        assert!(
+            !window.stale && !window.new_traffic_blocked,
+            "cycle {cycle}: a failed primary with an untried fallback must not latch"
+        );
+        assert_eq!(freshness.cp_authority(), CpAuthority::Reconnecting);
+
+        // The fallback answers and re-delivers the same (quiet) config.
+        assert_eq!(backoff.current_cp_index, 1);
+        freshness.record_cp_connected_at(at(t + 1));
+    }
+    assert_eq!(freshness.evaluate_at(at(41)).stale_transitions_total, 0);
+
+    // The fallback now connects but stays silent: the primary retry ends a
+    // stream that delivered nothing, which fails the fallback URL, so the next
+    // dead-primary attempt exhausts the round.
+    freshness.record_cp_reconnecting_at(at(50));
+    round.finish_attempt(1, false, Outcome::IntentionalDisconnect);
+    backoff.current_cp_index = 0;
+    connect_fails(&mut round, &mut backoff, at(51));
+    assert_eq!(freshness.cp_authority(), CpAuthority::Lost);
+    assert!(
+        freshness.evaluate_at(at(51)).stale,
+        "a silent fallback must not keep an aged snapshot serving"
+    );
+}
+
+/// Issue #7829: every arm for an attempt that ended without config through a
+/// connect failure, clean close or transport failure consults the failover
+/// round, every attempt is accounted to it before backoff advances, and the wait for
+/// the Subscribe response is bounded by the stream silence budget.
+#[test]
+fn dp_client_connect_failure_arm_consults_the_failover_round() {
+    let compact: String = DP_CLIENT_SOURCE
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    // The generic connect-failure arm, and the clean-close and transport-failure
+    // arms for a stream that ended before any config.
+    assert_eq!(
+        compact
+            .matches(
+                "connect_failure_round.connect_failed_retains_authority(backoff.current_cp_index)"
+            )
+            .count(),
+        3
+    );
+    assert_eq!(
+        compact
+            .matches(
+                "letauthority_retained=received_config||(authority_held_entering_attempt&&connect_failure_round.connect_failed_retains_authority(backoff.current_cp_index));"
+            )
+            .count(),
+        2
+    );
+    assert_eq!(
+        compact
+            .matches(
+                "update_state_disconnected(&connection_state,cp_url,is_primary,authority_retained,)"
+            )
+            .count(),
+        3
+    );
+    let finish = compact
+        .find(
+            "connect_failure_round.finish_attempt(attempt_cp_index,attempt_delivered_config,attempt_outcome,);",
+        )
+        .expect("every attempt outcome is accounted to the failover round");
+    let advance = compact
+        .find("letshould_sleep=advance_multi_cp_backoff(&mutbackoff,cp_count,attempt_outcome);")
+        .expect("backoff advances after each attempt");
+    assert!(finish < advance);
+    assert!(
+        compact.contains("tokio::time::timeout(timings.max_silence,client.subscribe(request))"),
+        "a CP that never answers Subscribe must not hold the DP in reconnecting"
+    );
+    // Establishing a stream records `Connected`; the authority the DP held is
+    // read before the attempt so a stream that ends without config cannot lift
+    // an earlier authority loss.
+    let held = compact
+        .find("letauthority_held_entering_attempt=")
+        .expect("authority is captured before each attempt");
+    let attempt = compact
+        .find("letresult=connect_and_subscribe_with_startup_ready_inner(")
+        .expect("the attempt itself");
+    assert!(held < attempt);
+}
+
+/// Issue #7829: which stream ends start a new failover round. Every session
+/// that accepted config does, including a deliberate primary retry or TLS
+/// rotation away from a healthy stream; one that never accepted config, or a
+/// CP whose payload this DP refused, does not.
+#[test]
+fn dp_stream_end_delivered_config_classifies_every_variant() {
+    use ferrum_edge::grpc::dp_client::DpStreamEnd;
+
+    for received_config in [true, false] {
+        for end in [
+            DpStreamEnd::Clean { received_config },
+            DpStreamEnd::PrimaryRetry { received_config },
+            DpStreamEnd::TlsReload { received_config },
+            DpStreamEnd::TransportFailure { received_config },
+        ] {
+            assert_eq!(end.delivered_config(), received_config, "{end:?}");
+        }
+    }
+    for end in [
+        DpStreamEnd::Shutdown,
+        DpStreamEnd::StaleSnapshotFenced,
+        DpStreamEnd::InvalidDeltaFreshness,
+        DpStreamEnd::InvalidSubscriptionBase,
+        DpStreamEnd::ResyncAfterAcceptedConfig,
+        DpStreamEnd::BuildMismatch,
+    ] {
+        assert!(!end.delivered_config(), "{end:?}");
+    }
 }
 
 #[test]
@@ -1166,6 +1424,68 @@ fn build_mismatch_subscribe_refusal_backs_off_without_retaining_authority() {
     assert!(DP_CLIENT_SOURCE.contains(frame_end));
 }
 
+/// Issue #7699: the DP logs the refusing CP's build identity, parsed from the
+/// CP's own refusal text, and never echoes peer text that is not
+/// identity-shaped.
+#[test]
+fn build_mismatch_refusal_names_the_cp_build_identity() {
+    // The CP's refusal names the CP's own build first (local role "CP").
+    let dp_build = format!("{FERRUM_VERSION}+configsync.r0");
+    let refusal = check_config_sync_build_identity(&dp_build).unwrap_err();
+    let status = tonic::Status::failed_precondition(refusal.message("CP", "DP"));
+    assert_eq!(
+        refused_cp_build_identity(&status),
+        Some(config_sync_build_identity()),
+        "the CP identity in its refusal: {}",
+        status.message()
+    );
+
+    let hostile = [
+        // Not identity-shaped: whitespace, quotes, control bytes, no marker.
+        "ConfigSync build mismatch: CP build is \"1.1.1+configsync.r1 evil\" but DP",
+        "ConfigSync build mismatch: CP build is \"secret-token-abc\" but DP",
+        "ConfigSync build mismatch: CP build is \"1.1.1+configsync.r1\nx\" but DP",
+        "ConfigSync build mismatch: CP build is \"\" but DP",
+        // Marker present, but not `<semver>+configsync.r<u32>`.
+        "ConfigSync build mismatch: CP build is \"garbage+configsync.r\" but DP",
+        "ConfigSync build mismatch: CP build is \"1.1.1+configsync.rabc\" but DP",
+        "ConfigSync build mismatch: CP build is \"garbage+configsync.r1\" but DP",
+        "ConfigSync build mismatch: CP build is \"1.1.1+configsync.r99999999999\" but DP",
+        // No closing quote, other shapes, other prefix.
+        "ConfigSync build mismatch: CP build is \"1.1.1+configsync.r1",
+        "ConfigSync build mismatch: DP build is \"1.1.1+configsync.r1\" but CP",
+        "namespace refused",
+    ];
+    for message in hostile {
+        let status = tonic::Status::failed_precondition(message);
+        assert_eq!(refused_cp_build_identity(&status), None, "{message:?}");
+    }
+    let long = format!(
+        "ConfigSync build mismatch: CP build is \"{}+configsync.r1\" but DP",
+        "9".repeat(200)
+    );
+    let status = tonic::Status::failed_precondition(long);
+    assert_eq!(refused_cp_build_identity(&status), None);
+    // Only the FAILED_PRECONDITION refusal counts.
+    let status = tonic::Status::unavailable(refusal.message("CP", "DP"));
+    assert_eq!(refused_cp_build_identity(&status), None);
+
+    // The refusal log names both identities as fields and in the message,
+    // instead of the scalar-sanitized peer text.
+    let refusal_arm = DP_CLIENT_SOURCE
+        .split("if let Some(status) = subscribe_build_mismatch(&e) {")
+        .nth(1)
+        .and_then(|tail| tail.split("subscribe_admission_refusal(&e)").next())
+        .expect("build-mismatch Subscribe refusal arm");
+    assert!(refusal_arm.contains("refused_cp_build_identity(status)"));
+    assert!(refusal_arm.contains("cp_build,") && refusal_arm.contains("dp_build,"));
+    assert!(refusal_arm.contains("CP build is"));
+    assert!(
+        !refusal_arm.contains("sanitize_startup_cause(status.message()"),
+        "peer text must not replace the identities"
+    );
+}
+
 #[test]
 fn semver_version_negotiation_rejects_empty_malformed_and_incompatible() {
     // Issue #2395: the MeshSubscribe version floor fails closed on
@@ -1819,4 +2139,208 @@ fn subscriber_snapshot_cursor_drops_only_positions_queued_before_its_snapshots()
     let mut cursor = SubscriberSnapshotCursor::new(0);
     assert!(cursor.admit_next());
     assert!(cursor.admit_next());
+}
+
+// ---------------------------------------------------------------------------
+// Issue #7639: CP configuration-source freshness and the failover choice.
+// ---------------------------------------------------------------------------
+
+const POLL: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[test]
+fn cp_config_source_freshness_reports_zero_while_polls_keep_completing() {
+    let epoch = std::time::Instant::now();
+    let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available, POLL);
+    freshness.observe_at(epoch + std::time::Duration::from_secs(10));
+    assert_eq!(
+        freshness.stale_ms_at(epoch + std::time::Duration::from_secs(100)),
+        0,
+        "an available source is fresh up to three poll intervals after the last poll"
+    );
+    assert_eq!(freshness.stale_ms_for("ferrum"), 0);
+}
+
+/// A poll hung on a database that stopped answering leaves `db_available` set;
+/// once no poll has completed for three intervals the CP reports its source
+/// stale anyway (review of #7639).
+#[test]
+fn cp_config_source_freshness_reports_a_hung_poll_after_three_intervals() {
+    use std::time::Duration;
+    let epoch = std::time::Instant::now();
+    let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available.clone(), POLL);
+    freshness.observe_at(epoch + Duration::from_secs(10));
+    assert_eq!(
+        freshness.stale_ms_at(epoch + Duration::from_secs(101)),
+        91_000
+    );
+    // A short poll interval is floored at 60 s.
+    let short = CpConfigSourceFreshness::new_at(epoch, available, Duration::from_secs(2));
+    assert_eq!(short.stale_ms_at(epoch + Duration::from_secs(60)), 0);
+    assert_eq!(short.stale_ms_at(epoch + Duration::from_secs(61)), 61_000);
+}
+
+/// A namespace whose loads keep failing while others succeed serves cached
+/// configuration: only its DPs see it as stale, measured from before its
+/// failures began (review of #7639).
+#[test]
+fn cp_config_source_freshness_reports_a_failing_namespace_to_its_dps() {
+    use std::time::Duration;
+    let epoch = std::time::Instant::now();
+    let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available, POLL);
+    freshness.observe_at(epoch + Duration::from_secs(30));
+    freshness.record_namespace_load_failures(["tenant-a"]);
+    freshness.observe_at(epoch + Duration::from_secs(60));
+    // Still failing: the date its failures began is kept.
+    freshness.record_namespace_load_failures(["tenant-a"]);
+    let now = epoch + Duration::from_secs(70);
+    assert_eq!(freshness.stale_ms_for_at("tenant-a", now), 40_000);
+    assert_eq!(freshness.stale_ms_for_at("tenant-b", now), 0);
+    // It loads again: cleared.
+    freshness.record_namespace_load_failures(std::iter::empty());
+    assert_eq!(freshness.stale_ms_for_at("tenant-a", now), 0);
+}
+
+#[test]
+fn cp_config_source_freshness_measures_from_the_last_available_poll() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let epoch = std::time::Instant::now();
+    let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available.clone(), POLL);
+    freshness.observe_at(epoch + Duration::from_secs(30));
+    freshness.observe_at(epoch + Duration::from_secs(60));
+
+    // The next poll fails: observations no longer advance the sync point.
+    available.store(false, Ordering::Relaxed);
+    freshness.observe_at(epoch + Duration::from_secs(90));
+    assert_eq!(
+        freshness.stale_ms_at(epoch + Duration::from_secs(100)),
+        40_000,
+        "stale since the last poll that left the source available"
+    );
+
+    // Never reports 0 (which would read as available) while unavailable.
+    assert_eq!(
+        freshness.stale_ms_at(epoch + Duration::from_secs(60)),
+        1,
+        "an unavailable source never reports 0"
+    );
+
+    // Recovery: available again, and the next poll records a new sync point.
+    available.store(true, Ordering::Relaxed);
+    assert_eq!(freshness.stale_ms_at(epoch + Duration::from_secs(120)), 0);
+    freshness.observe_at(epoch + Duration::from_secs(120));
+    available.store(false, Ordering::Relaxed);
+    assert_eq!(
+        freshness.stale_ms_at(epoch + Duration::from_secs(125)),
+        5_000
+    );
+}
+
+#[test]
+fn cp_config_source_freshness_counts_from_startup_before_any_poll() {
+    use std::time::Duration;
+    let epoch = std::time::Instant::now();
+    let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available, POLL);
+    assert_eq!(freshness.stale_ms_at(epoch + Duration::from_secs(7)), 7_000);
+}
+
+#[test]
+fn source_failover_never_leaves_the_only_cp() {
+    let state = CpSourceFailoverState::new();
+    assert!(!state.should_leave(0));
+    assert!(!state.should_leave(1));
+}
+
+#[test]
+fn source_failover_tries_every_cp_once_then_stays() {
+    // Three CPs, all of them without their source: leave the first two, stay
+    // on the third rather than churning.
+    let mut state = CpSourceFailoverState::new();
+    state.note_attempt(0);
+    assert!(state.should_leave(3));
+    state.note_attempt(1);
+    assert!(state.should_leave(3));
+    state.note_attempt(2);
+    assert!(!state.should_leave(3), "every CP has been tried this round");
+    assert_eq!(state.tried_count(), 3);
+
+    // The re-probe interval (or usable config from a CP whose source is
+    // reachable) starts a fresh round.
+    state.reset();
+    state.note_attempt(0);
+    assert!(state.should_leave(3));
+
+    // Two CPs: leave the first, stay on the second.
+    let mut two = CpSourceFailoverState::new();
+    two.note_attempt(0);
+    assert!(two.should_leave(2));
+    two.note_attempt(1);
+    assert!(!two.should_leave(2));
+}
+
+/// Four CPs: one serves cached config without its source, the other three are
+/// unreachable. Unreachable CPs count as tried, so after one round the DP
+/// settles on the only usable CP instead of abandoning it on every pass
+/// (review of #7639).
+#[test]
+fn source_failover_counts_unreachable_cps_as_tried() {
+    let mut state = CpSourceFailoverState::new();
+    state.note_attempt(0);
+    assert!(state.should_leave(4), "untried CPs remain");
+    for unreachable in 1..4 {
+        state.note_attempt(unreachable);
+    }
+    state.note_attempt(0);
+    assert!(
+        !state.should_leave(4),
+        "back on the source-stale CP after every other CP failed: stay"
+    );
+}
+
+/// The re-probe deadline is fixed by the round's first stay and survives
+/// reconnects, so a primary-retry timer shorter than the re-probe interval
+/// cannot postpone it forever (review of #7639).
+#[test]
+fn source_failover_reprobe_deadline_survives_reconnects() {
+    use std::time::Duration;
+    let start = std::time::Instant::now();
+    let after = Duration::from_secs(60);
+    let mut state = CpSourceFailoverState::new();
+    assert_eq!(state.reprobe_deadline(start, after), start + after);
+    // A later stream (after a primary retry) gets the same deadline.
+    assert_eq!(
+        state.reprobe_deadline(start + Duration::from_secs(45), after),
+        start + after
+    );
+    state.reset();
+    let later = start + Duration::from_secs(90);
+    assert_eq!(state.reprobe_deadline(later, after), later + after);
+}
+
+#[test]
+fn source_unavailable_failover_moves_to_the_next_cp_without_sleeping_or_backoff() {
+    let mut state = MultiCpBackoffState::new();
+    state.backoff_secs = 8;
+    let should_sleep =
+        advance_multi_cp_backoff(&mut state, 3, ConfigSyncAttemptOutcome::CpSourceUnavailable);
+    assert!(!should_sleep, "the CP is alive; move on at once");
+    assert_eq!(state.current_cp_index, 1);
+    assert_eq!(state.backoff_secs, 8, "backoff is neither reset nor grown");
+
+    state.current_cp_index = 2;
+    advance_multi_cp_backoff(&mut state, 3, ConfigSyncAttemptOutcome::CpSourceUnavailable);
+    assert_eq!(state.current_cp_index, 0, "wraps to the primary");
+
+    let mut single = MultiCpBackoffState::new();
+    advance_multi_cp_backoff(
+        &mut single,
+        1,
+        ConfigSyncAttemptOutcome::CpSourceUnavailable,
+    );
+    assert_eq!(single.current_cp_index, 0);
 }

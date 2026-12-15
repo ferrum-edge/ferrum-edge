@@ -783,8 +783,13 @@ async fn load_incremental_config_multi<B: CpIncrementalLoadSource + ?Sized>(
             }
             Err(error) => {
                 // Consumer changes escalate to full reload for the whole CP —
-                // credential rehydration is not safe to partition.
-                if db_backend::is_incremental_full_reload_required(&error) {
+                // credential rehydration is not safe to partition. A
+                // standalone MongoDB refuses incremental loads for every
+                // namespace by design, so it takes the same full-reload
+                // path instead of an ERROR per namespace (#7682).
+                if db_backend::is_incremental_full_reload_required(&error)
+                    || db_backend::is_standalone_mongo_incremental_refusal(&error)
+                {
                     // Admit nothing more. Loads already started run to
                     // completion (never dropped mid-query) and are discarded.
                     while in_flight.next().await.is_some() {}
@@ -1668,6 +1673,7 @@ fn namespace_rejection_error(rejected_namespaces: &[(String, String)]) -> Option
 /// untouched so a partial reload is never mistaken for proof of a clean
 /// snapshot.
 async fn settle_full_reload_rejection_state(
+    source_freshness: &crate::grpc::configsync_lifecycle::CpConfigSourceFreshness,
     db: &Arc<dyn DatabaseBackend>,
     db_available: &AtomicBool,
     config_rejected: &AtomicBool,
@@ -1675,6 +1681,10 @@ async fn settle_full_reload_rejection_state(
     failed_namespaces: &[String],
     context: &str,
 ) {
+    // A namespace whose load failed is serving cached configuration: its DPs
+    // see that CP-source staleness even though other namespaces loaded
+    // (issue #7639).
+    source_freshness.record_namespace_load_failures(failed_namespaces.iter().map(String::as_str));
     if let Some(rejection) = namespace_rejection_error(rejected_namespaces) {
         crate::modes::record_config_validation_rejection(
             db,
@@ -1744,6 +1754,7 @@ enum CpFailoverFullReloadOutcome {
 
 #[allow(clippy::too_many_arguments)]
 async fn attempt_cp_failover_full_reload(
+    source_freshness: &crate::grpc::configsync_lifecycle::CpConfigSourceFreshness,
     db_poll: &Arc<dyn DatabaseBackend>,
     db_url_for_reconnect: &str,
     nslist: &[String],
@@ -1830,6 +1841,7 @@ async fn attempt_cp_failover_full_reload(
                         poll_slow_threshold_ms,
                     );
                     settle_full_reload_rejection_state(
+                        source_freshness,
                         db_poll,
                         db_available_poll,
                         config_rejected_poll,
@@ -2872,6 +2884,17 @@ pub async fn run(
     }
     let stream_admission =
         crate::grpc::admission::CpGrpcAdmissionController::new(stream_admission_limits);
+    // Shared flag: DB polling loop sets this to false when the database is
+    // unreachable, causing the admin API to reject writes early and preserve
+    // the cached config until the DB recovers. Created before the gRPC server
+    // because every ConfigSync frame reports it to the DPs (issue #7639).
+    let db_available = Arc::new(AtomicBool::new(true));
+    let config_source_freshness = Arc::new(
+        crate::grpc::configsync_lifecycle::CpConfigSourceFreshness::new(
+            db_available.clone(),
+            Duration::from_secs(env_config.db_poll_interval),
+        ),
+    );
     let grpc_server = CpGrpcServer::builder(config_arc.clone(), grpc_secret.clone())
         .channel_capacity(env_config.cp_broadcast_channel_capacity)
         .admission(stream_admission.clone())
@@ -2885,6 +2908,7 @@ pub async fn run(
         // Subscribe streams capture snapshot coverage under the same gate
         // both config writers publish through (issue #6163).
         .publication_gate(publication_gate.clone())
+        .config_source_freshness(config_source_freshness.clone())
         .build();
     let broadcasts = grpc_server.broadcasts();
     let (mesh_grpc_server, mesh_update_tx) =
@@ -2962,9 +2986,6 @@ pub async fn run(
     let jwt_manager = create_jwt_manager_from_env()
         .map_err(|e| anyhow::anyhow!("Failed to create JWT manager: {}", e))?;
 
-    // Shared flag: DB polling loop sets this to false when the database is
-    // unreachable, causing the admin API to reject writes early and preserve
-    // the cached config until the DB recovers.
     let startup_ready = Arc::new(AtomicBool::new(false));
     // Sticky serving-degradation flag: set true (never unset) if the gRPC serve
     // future exits with an error after startup. `/health` reports not-ready when
@@ -2972,7 +2993,6 @@ pub async fn run(
     // between the gRPC start signal and the main task's `startup_ready.store(true)`
     // below is not re-masked by that store.
     let serving_degraded = Arc::new(AtomicBool::new(false));
-    let db_available = Arc::new(AtomicBool::new(true));
     // Raised by the poll loop when a full config load is rejected by the
     // runtime-config validation contract (reachable backend, invalid snapshot).
     // Distinct from `db_available`: the CP is a writer, so admin stays writable
@@ -3662,6 +3682,10 @@ pub async fn run(
         let mut last_change_sequences = initial_change_sequences;
 
         loop {
+            // Every pass through here follows a completed poll (or startup's
+            // initial load): if it left the source available, that is the CP's
+            // last successful source sync (issue #7639).
+            config_source_freshness.observe();
             tokio::select! {
                 _ = interval.tick() => {
                     // Check if the database FQDN now resolves to different IPs
@@ -3825,6 +3849,7 @@ pub async fn run(
                                     poll_slow_threshold_ms,
                                 );
                                 settle_full_reload_rejection_state(
+                                    &config_source_freshness,
                                     &db_poll,
                                     &db_available_poll,
                                     &config_rejected_poll,
@@ -3874,6 +3899,7 @@ pub async fn run(
                                     );
                                     if matches!(
                                         attempt_cp_failover_full_reload(
+                                            &config_source_freshness,
                                             &db_poll,
                                             &db_url_for_reconnect,
                                             &nslist,
@@ -3944,6 +3970,9 @@ pub async fn run(
                                 }
                                 db_available_poll.store(true, Ordering::Relaxed);
                                 last_polled_namespaces = nslist.clone();
+                                config_source_freshness.record_namespace_load_failures(
+                                    load_failures.iter().map(|(namespace, _)| namespace.as_str()),
+                                );
 
                                 // Per-namespace delta-load failures are
                                 // connectivity/decode faults, NOT validation
@@ -4169,6 +4198,7 @@ pub async fn run(
                                                 rejected_delta_tracker.record_accepted();
                                                 db_available_poll.store(true, Ordering::Relaxed);
                                                 settle_full_reload_rejection_state(
+                                                    &config_source_freshness,
                                                     &db_poll,
                                                     &db_available_poll,
                                                     &config_rejected_poll,
@@ -4202,6 +4232,7 @@ pub async fn run(
                                                     );
                                                     if matches!(
                                                         attempt_cp_failover_full_reload(
+                                                            &config_source_freshness,
                                                             &db_poll,
                                                             &db_url_for_reconnect,
                                                             &nslist,
@@ -4298,6 +4329,15 @@ pub async fn run(
                                     info!(
                                         "Consumer change detected; using authoritative full reload for credential rehydration"
                                     );
+                                } else if db_backend::is_standalone_mongo_incremental_refusal(&e) {
+                                    // Designed standalone path, not a failure (#7682).
+                                    if db_backend::first_standalone_mongo_full_reload() {
+                                        info!(
+                                            "Standalone MongoDB: incremental polling is unavailable, so every config poll is a full reload"
+                                        );
+                                    } else {
+                                        debug!("Standalone MongoDB config poll: full reload");
+                                    }
                                 } else {
                                     warn!(
                                         reason = db_backend::incremental_fallback_reason(&e),
@@ -4354,6 +4394,7 @@ pub async fn run(
                                             poll_slow_threshold_ms,
                                         );
                                         settle_full_reload_rejection_state(
+                                            &config_source_freshness,
                                             &db_poll,
                                             &db_available_poll,
                                             &config_rejected_poll,
@@ -4401,6 +4442,7 @@ pub async fn run(
                                         // try failover URLs before giving up.
                                         if matches!(
                                             attempt_cp_failover_full_reload(
+                                                &config_source_freshness,
                                                 &db_poll,
                                                 &db_url_for_reconnect,
                                                 &nslist,

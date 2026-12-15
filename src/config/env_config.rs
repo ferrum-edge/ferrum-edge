@@ -208,8 +208,31 @@ fn secret_fetch_timeout_contract_error() -> String {
 /// renewal claim. A setting that is simply absent yields `None`, which selects
 /// the always-distinct generated identity.
 pub fn tls_store_instance_id_from_env() -> Option<String> {
-    let key = "FERRUM_TLS_STORE_INSTANCE_ID";
-    crate::config::conf_file::resolve_ferrum_var(key)
+    crate::config::conf_file::resolve_ferrum_var(TLS_STORE_INSTANCE_ID_KEY)
+}
+
+/// Settings key for the operator-pinned TLS store lease identity.
+pub const TLS_STORE_INSTANCE_ID_KEY: &str = "FERRUM_TLS_STORE_INSTANCE_ID";
+
+/// Refuse, at settings time, the lazily read TLS store settings that the
+/// stores would otherwise reject only at first use (issue #7710).
+///
+/// The store limits and the lease identity are read again where they are
+/// used; those checks stay as a backstop. Parsing them once here, with the
+/// same parsers, makes `ferrum-edge validate` and startup fail with the same
+/// messages instead of passing and then failing every ACME read or renewal
+/// scan. `resolve` returns the configured value of a key (`None` = unset).
+pub fn validate_tls_store_settings(resolve: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    parse_tls_store_max_document_bytes(resolve(TLS_STORE_MAX_DOCUMENT_BYTES_KEY).as_deref())?;
+    parse_tls_managed_max_records(resolve(TLS_MANAGED_MAX_RECORDS_KEY).as_deref())?;
+    parse_tls_acme_max_certificates(resolve(TLS_ACME_MAX_CERTIFICATES_KEY).as_deref())?;
+    parse_tls_acme_max_accounts(resolve(TLS_ACME_MAX_ACCOUNTS_KEY).as_deref())?;
+    parse_tls_acme_terminal_order_history(resolve(TLS_ACME_TERMINAL_ORDER_HISTORY_KEY).as_deref())?;
+    if let Some(instance_id) = resolve(TLS_STORE_INSTANCE_ID_KEY) {
+        crate::tls::lease::validate_instance_id(&instance_id)
+            .map_err(|reason| format!("{TLS_STORE_INSTANCE_ID_KEY} is invalid: {reason}"))?;
+    }
+    Ok(())
 }
 
 /// Settings key for the TLS material source byte ceiling.
@@ -1067,7 +1090,17 @@ impl OperatingMode {
     }
 
     fn resolve(conf: &ConfFile) -> Result<Self, String> {
-        let raw = resolve_var(conf, "FERRUM_MODE").unwrap_or_default();
+        // A blank value at either level configures nothing: `FERRUM_MODE=`
+        // must not hide the settings file's mode.
+        let env_value = env::var("FERRUM_MODE").ok();
+        let conf_value = conf.get("FERRUM_MODE");
+        let raw = super::conf_file::configured_mode_from(env_value.as_deref(), conf_value)
+            .unwrap_or_default();
+        if env_value.as_deref() == Some(raw.as_str())
+            && conf_value.is_some_and(|conf_val| !conf_val.trim().is_empty() && conf_val != raw)
+        {
+            tracing::info!("FERRUM_MODE: environment variable overrides ferrum.conf default");
+        }
         match raw.to_lowercase().as_str() {
             "database" => Ok(Self::Database),
             "file" => Ok(Self::File),
@@ -2841,6 +2874,14 @@ pub struct EnvConfig {
     /// when `FERRUM_MESH_OUTBOUND_TRAFFIC_POLICY=registry_only` rejects an
     /// unknown destination. Must be 4xx/5xx. Default: 502.
     pub mesh_outbound_registry_reject_status: u16,
+    /// Opt-in (issue #7635): when `true`, mesh preparation installs one
+    /// process-global `prometheus_metrics` exporter (reserved id
+    /// `__mesh_prometheus_metrics`) so the mesh RED/lifecycle families behind
+    /// the bundled dashboards and alerts are recorded (an enabled
+    /// operator-managed exporter keeps precedence). Default `false`: mesh
+    /// mode does not inject the exporter. Sourced from
+    /// `FERRUM_MESH_PROMETHEUS_METRICS_ENABLED`.
+    pub mesh_prometheus_metrics_enabled: bool,
     /// When `true`, the slice builder applies Istio `Sidecar` egress scope
     /// narrowing: services / service-entries / destination-rules outside the
     /// applicable Sidecar's egress scope are filtered out before being sent
@@ -4593,6 +4634,7 @@ impl Default for EnvConfig {
             mesh_egress_strip_baggage_keys: Vec::new(),
             mesh_outbound_traffic_policy: "allow_any".to_string(),
             mesh_outbound_registry_reject_status: 502,
+            mesh_prometheus_metrics_enabled: false,
             mesh_sidecar_enforced: false,
             mesh_sidecar_enforced_dry_run: false,
             mesh_sidecar_identity_narrowing: true,
@@ -4979,7 +5021,7 @@ impl EnvConfig {
             admin_bind_address: String = "FERRUM_ADMIN_BIND_ADDRESS" => "127.0.0.1".to_string();
             allow_insecure_admin_http: bool = "FERRUM_ALLOW_INSECURE_ADMIN_HTTP" => false;
             admin_jwt_secret: Option<String> = "FERRUM_ADMIN_JWT_SECRET"
-                => required_for(["database", "cp", "dp"]) min_len(crate::config::types::MIN_JWT_SECRET_LENGTH);
+                => required_for(["database", "cp"]) min_len(crate::config::types::MIN_JWT_SECRET_LENGTH);
             admin_jwt_viewer_secret: Option<String> = "FERRUM_ADMIN_JWT_VIEWER_SECRET";
             admin_jwt_viewer_namespaces: Option<String> = "FERRUM_ADMIN_JWT_VIEWER_NAMESPACES";
             admin_config_export_fingerprint_secret: Option<String> = "FERRUM_ADMIN_CONFIG_EXPORT_FINGERPRINT_SECRET";
@@ -5262,6 +5304,7 @@ impl EnvConfig {
             mesh_egress_strip_baggage_keys: Vec<String> = "FERRUM_MESH_EGRESS_STRIP_BAGGAGE_KEYS" => Vec::new();
             mesh_outbound_traffic_policy: String = "FERRUM_MESH_OUTBOUND_TRAFFIC_POLICY" => "allow_any".to_string();
             mesh_outbound_registry_reject_status: u16 = "FERRUM_MESH_OUTBOUND_REGISTRY_REJECT_STATUS" => 502u16;
+            mesh_prometheus_metrics_enabled: bool = "FERRUM_MESH_PROMETHEUS_METRICS_ENABLED" => false;
             mesh_sidecar_enforced: bool = "FERRUM_MESH_SIDECAR_ENFORCED" => false;
             mesh_sidecar_enforced_dry_run: bool = "FERRUM_MESH_SIDECAR_ENFORCED_DRY_RUN" => false;
             mesh_sidecar_identity_narrowing: bool = "FERRUM_MESH_SIDECAR_IDENTITY_NARROWING" => true;
@@ -5490,6 +5533,9 @@ impl EnvConfig {
                 crate::tls::source::MaterialError::InvalidSource { details, .. } => details,
                 other => other.to_string(),
             })?;
+
+        // Lazily read TLS store limits and lease identity (issue #7710).
+        validate_tls_store_settings(|key| resolve_var(conf, key))?;
 
         // Shared by the Kubernetes translator, mesh slice validation, and
         // DestinationRule application, so install one process snapshot.
@@ -6172,6 +6218,7 @@ impl EnvConfig {
             mesh_egress_strip_baggage_keys,
             mesh_outbound_traffic_policy,
             mesh_outbound_registry_reject_status,
+            mesh_prometheus_metrics_enabled,
             mesh_sidecar_enforced,
             mesh_sidecar_enforced_dry_run,
             mesh_sidecar_identity_narrowing,
@@ -6696,6 +6743,37 @@ impl EnvConfig {
             || self.admin_tls_client_ca_bundle_path.is_some()
             || self.admin_tls_ocsp_response_source.is_some()
             || self.admin_tls_no_verify
+    }
+
+    /// The settings that make [`Self::admin_https_explicitly_requested`] true,
+    /// by name (never value), in a fixed order, so a fail-closed diagnostic
+    /// can name the setting that actually requested admin HTTPS (#7784). A
+    /// path field that its `_SOURCE` spelling also populates names both, since
+    /// the resolved value does not record which one was set.
+    pub fn admin_https_request_signals(&self) -> Vec<&'static str> {
+        [
+            (self.admin_https_port_configured, "FERRUM_ADMIN_HTTPS_PORT"),
+            (
+                self.admin_tls_cert_path.is_some(),
+                "FERRUM_ADMIN_TLS_CERT_PATH (or FERRUM_ADMIN_TLS_CERT_SOURCE)",
+            ),
+            (
+                self.admin_tls_key_path.is_some(),
+                "FERRUM_ADMIN_TLS_KEY_PATH (or FERRUM_ADMIN_TLS_KEY_SOURCE)",
+            ),
+            (
+                self.admin_tls_client_ca_bundle_path.is_some(),
+                "FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH (or FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_SOURCE)",
+            ),
+            (
+                self.admin_tls_ocsp_response_source.is_some(),
+                "FERRUM_ADMIN_TLS_OCSP_RESPONSE_SOURCE",
+            ),
+            (self.admin_tls_no_verify, "FERRUM_ADMIN_TLS_NO_VERIFY=true"),
+        ]
+        .into_iter()
+        .filter_map(|(present, name)| present.then_some(name))
+        .collect()
     }
 
     /// Classify the network exposure of the **plaintext** admin HTTP listener
@@ -7896,7 +7974,7 @@ impl EnvConfig {
                     return Err(
                         "FERRUM_DP_CP_GRPC_TOKEN_FILE is not supported in dp mode: a DP \
                          sends a random per-process node_id and ConfigSync.Subscribe requires \
-                         the token's sub to equal it, so the CP would refuse the token. Use \
+                         the `sub` claim of the token to equal it, so the CP would refuse the token. Use \
                          FERRUM_CP_DP_GRPC_JWT_SECRET (plus FERRUM_CP_DP_GRPC_JWT_KEY_ID \
                          against a trust-bundle CP) instead"
                             .into(),
@@ -7904,6 +7982,20 @@ impl EnvConfig {
                 }
                 if !has_cp_dp_secret {
                     return Err("FERRUM_CP_DP_GRPC_JWT_SECRET is required in dp mode".into());
+                }
+                // The DP admin secret is optional: when unset the read-only
+                // DP admin plane generates a random primary key, so a data
+                // plane never has to hold a key that can mint control-plane
+                // admin tokens. When one *is* configured it must still clear
+                // the minimum length, as startup enforces.
+                if let Some(secret) = self.admin_jwt_secret.as_deref()
+                    && secret.len() < crate::config::types::MIN_JWT_SECRET_LENGTH
+                {
+                    return Err(format!(
+                        "FERRUM_ADMIN_JWT_SECRET must be at least {} characters (got {})",
+                        crate::config::types::MIN_JWT_SECRET_LENGTH,
+                        secret.len()
+                    ));
                 }
             }
             _ => {}
@@ -8920,6 +9012,9 @@ impl EnvConfig {
         // A TLS source must not select material of another kind (issue #5959).
         self.validate_tls_source_field_kinds()?;
 
+        // ACME auto-renewal on a build without the `acme` feature (#7705).
+        self.validate_acme_renewal_feature()?;
+
         // ACME auto-renewal in a mode that never runs the scheduler (#7251).
         self.validate_acme_renewal_mode()?;
 
@@ -8930,6 +9025,34 @@ impl EnvConfig {
         self.validate_acme_renewal_challenge_type()?;
 
         Ok(())
+    }
+
+    /// Refuse `FERRUM_ACME_AUTO_RENEW_ENABLED=true` on a binary built without
+    /// the `acme` Cargo feature (issue #7705).
+    ///
+    /// Such a binary has no renewal scheduler: it used to log one warning and
+    /// start healthy, so certificates expired while `ferrum-edge validate`
+    /// reported success. Like the mode and challenge-type checks, automation
+    /// that cannot renew must not start silently.
+    pub fn validate_acme_renewal_feature(&self) -> Result<(), String> {
+        Self::acme_renewal_feature_check(self.acme_auto_renew_enabled, cfg!(feature = "acme"))
+    }
+
+    /// Feature-independent core of [`Self::validate_acme_renewal_feature`], so
+    /// both outcomes are testable from either build.
+    pub fn acme_renewal_feature_check(
+        auto_renew_enabled: bool,
+        acme_feature_compiled: bool,
+    ) -> Result<(), String> {
+        if !auto_renew_enabled || acme_feature_compiled {
+            return Ok(());
+        }
+        Err(
+            "FERRUM_ACME_AUTO_RENEW_ENABLED=true requires a build with the `acme` Cargo feature; \
+             this binary was built without it, so it has no renewal scheduler and certificates \
+             would silently stop renewing"
+                .to_string(),
+        )
     }
 
     /// Refuse `FERRUM_ACME_AUTO_RENEW_ENABLED=true` in a mode that never runs

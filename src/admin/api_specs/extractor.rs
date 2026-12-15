@@ -526,6 +526,11 @@ pub fn extract_with_external_refs(
             &version,
             McpBridgeRoute {
                 listen_prefix,
+                literal_listen_path: proxy
+                    .listen_path
+                    .as_deref()
+                    .filter(|path| path.starts_with('/'))
+                    .unwrap_or(""),
                 endpoint_scope: endpoint_path.trim_end_matches('/'),
             },
             proxy.allowed_methods.as_deref(),
@@ -846,7 +851,24 @@ pub(crate) fn admit_stored_spec_extensions(
     namespace: &str,
 ) -> Result<(), ExtractError> {
     let (root, _) = parse_root_document(body, Some(declared_format))?;
-    let (proxy, _upstream, _plugins) = admit_spec_resource_extensions(&root, namespace)?;
+    let (proxy, upstream, _plugins) = admit_spec_resource_extensions(&root, namespace)?;
+    // Submission refuses a backend path that is not a path prefix through
+    // `Proxy::validate_fields` / `Upstream::validate_operator_provided_fields`,
+    // so a stored document carrying one is refused here too (issue #7678).
+    if let Some(error) = proxy.backend_path_admission_error() {
+        return Err(ExtractError::MalformedExtension {
+            which: "x-ferrum-proxy",
+            error,
+        });
+    }
+    if let Some(upstream) = upstream.as_ref()
+        && let Err(errors) = upstream.validate_operator_provided_fields()
+    {
+        return Err(ExtractError::MalformedExtension {
+            which: "x-ferrum-upstream",
+            error: errors.join("; "),
+        });
+    }
     let validate_ext = parse_x_ferrum_validate_extension(&root)?;
     let validate_enabled = validate_ext.is_some();
     if let Some(validate_ext) = validate_ext {
@@ -1783,11 +1805,15 @@ fn mcp_bridge_endpoint_path(
 }
 
 /// Where the generated gateway is served: the proxy's literal listen prefix
-/// (empty for none) and the MCP endpoint scope (`endpoint.path` without a
-/// trailing slash).
+/// without a trailing slash (empty for none), the same listen path exactly as
+/// configured, and the MCP endpoint scope (`endpoint.path` without a trailing
+/// slash).
 #[derive(Clone, Copy)]
 struct McpBridgeRoute<'a> {
     listen_prefix: &'a str,
+    /// The router keeps a trailing slash on a listen path, so the Paths-key
+    /// root `/` maps onto this, not onto `listen_prefix` (#7683).
+    literal_listen_path: &'a str,
     endpoint_scope: &'a str,
 }
 
@@ -1809,6 +1835,7 @@ fn extract_mcp_bridge_operations(
 ) -> Result<Vec<Value>, ExtractError> {
     let McpBridgeRoute {
         listen_prefix,
+        literal_listen_path,
         endpoint_scope,
     } = route;
     if version == "2.0" {
@@ -1868,8 +1895,13 @@ fn extract_mcp_bridge_operations(
             };
             let public_path_under = |base: &str| -> Result<String, ExtractError> {
                 let spec_path = join_server_base_and_path(base, path_template)?;
+                // As in the validator generator: a root operation is the
+                // literal route key, trailing slash included. Joining it onto
+                // the trimmed prefix would produce a path outside the route
+                // (`/orders` for listen path `/orders/`), and every call of
+                // that tool would be refused.
                 Ok(if !listen_prefix.is_empty() && spec_path == "/" {
-                    listen_prefix.to_string()
+                    literal_listen_path.to_string()
                 } else {
                     format!("{listen_prefix}{spec_path}")
                 })

@@ -268,6 +268,9 @@ const GATEWAY_REJECTION_PHASES: &[&str] = &[
     "max_forwards",
     "backend_max_connections",
     "circuit_breaker_open",
+    // An upstream-bound proxy whose upstream had no target to select
+    // (#7778): a gateway refusal before any backend was dialed.
+    crate::proxy::NO_UPSTREAM_TARGET_PHASE,
     "finalized_request_egress",
     "websocket_connection_limit",
     "websocket_per_ip_connection_limit",

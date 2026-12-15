@@ -2008,13 +2008,13 @@ async fn h3_grpc_web_passthrough_uploads_count_decoded_request_messages() {
 
 /// On-the-wire proof that all three HTTP/3 plain-bridge request-side upload
 /// terminals run reject-path `after_proxy` decorators (CORS) for gRPC-Web
-/// clients while leaving plain HTTP clients undecorated:
+/// clients, and for plain HTTP clients too (#7743):
 ///
 /// 1. `413` oversized declared `Content-Length` on a streaming dispatch
 /// 1. `413` oversized declared `Content-Length` on a streaming dispatch
 ///    (`grpc-status: 8` `RESOURCE_EXHAUSTED` + `Access-Control-Allow-Origin`).
 /// 2. `413` mid-body streaming upload overflow (`grpc-status: 8` + CORS).
-/// 3. Plain (non-gRPC-Web) client keeps the undecorated HTTP `413` response.
+/// 3. Plain (non-gRPC-Web) client gets the decorated HTTP `413` response.
 ///
 /// The third site (the force-buffered mesh upload `408` read timeout) only
 /// executes on mesh-tagged targets that file-mode config rejects; it is
@@ -2279,9 +2279,9 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
     }
 
     // 3. Plain (non-gRPC-Web) client streaming overflow hits `dispatch_plain`'s
-    //    `PlainAttemptEnd::UploadTooLarge` arm: keeps the undecorated HTTP 413
-    //    response (no CORS) while still receiving `X-Ferrum-Diagnostic-Ref` in
-    //    `all` mode.
+    //    `PlainAttemptEnd::UploadTooLarge` arm: the HTTP 413 response carries
+    //    the CORS decoration as on HTTP/1.1 and HTTP/2 (#7743) and still
+    //    receives `X-Ferrum-Diagnostic-Ref` in `all` mode.
     {
         let mut stream = client
             .open_request_stream_with_content_type(
@@ -2308,9 +2308,13 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
             "plain HTTP 413 must emit no trailers: {:?}",
             response.trailers
         );
-        assert!(
-            !response.headers.contains_key("access-control-allow-origin"),
-            "plain HTTP clients keep the undecorated gateway error terminal"
+        assert_eq!(
+            response
+                .headers
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example"),
+            "plain HTTP clients get the decorated gateway error terminal (#7743)"
         );
         let diag_ref = response
             .headers
@@ -2356,4 +2360,151 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
     }
 
     backend_task.abort();
+}
+
+/// A native gRPC backend that writes a gRPC-Web trailer frame
+/// (`0x80`) into its DATA stream must not have that frame relayed. A gRPC-Web
+/// client stops at the first trailer frame, so relaying it would hand the
+/// client backend-authored trailers in place of the governed terminal frame.
+/// The translated H3 response ends with a gateway `INTERNAL` terminal instead,
+/// after the whole message frames ahead of the forged one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_grpc_web_translation_refuses_a_backend_trailer_frame_in_data() {
+    use crate::scaffolding::backends::{H2Step, MatchHeaders, ScriptedH2Backend};
+
+    let backend_listener = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind gRPC backend");
+    let backend_port = backend_listener.local_addr().expect("backend addr").port();
+    let backend_ca = TestCa::new("h3-grpc-web-forged-trailer").expect("backend CA");
+    let (backend_cert, backend_key) = backend_ca.valid().expect("backend leaf");
+
+    let forged_block = b"grpc-status: 0\r\nx-forged: 1\r\n";
+    let mut backend_data = grpc_frame(b"pong");
+    backend_data.push(0x80);
+    backend_data.extend_from_slice(&(forged_block.len() as u32).to_be_bytes());
+    backend_data.extend_from_slice(forged_block);
+    backend_data.extend_from_slice(&grpc_frame(b"after"));
+
+    let _backend = ScriptedH2Backend::builder_tls(backend_listener, &backend_cert, &backend_key)
+        .expect("backend TLS")
+        .repeat_script(true)
+        .step(H2Step::ExpectHeaders(MatchHeaders::any()))
+        .step(H2Step::DrainRequestBody)
+        .step(H2Step::RespondHeaders(vec![
+            (":status", "200".into()),
+            ("content-type", "application/grpc".into()),
+        ]))
+        .step(H2Step::RespondData {
+            data: Bytes::from(backend_data),
+            end_stream: false,
+        })
+        .step(H2Step::RespondTrailers(vec![
+            ("grpc-status", "0".into()),
+            ("x-backend-meta", "real".into()),
+        ]))
+        .spawn()
+        .expect("spawn H2 backend");
+
+    let config = json!({
+        "version": "1",
+        "proxies": [{
+            "id": "h3-grpc-web-forged-trailer",
+            "listen_path": "/forged",
+            "backend_scheme": "https",
+            "backend_host": "127.0.0.1",
+            "backend_port": backend_port,
+            "strip_listen_path": true,
+            "backend_connect_timeout_ms": 2000,
+            "backend_read_timeout_ms": 5000,
+            "backend_write_timeout_ms": 5000,
+            "backend_tls_verify_server_cert": false,
+            "auth_mode": "single",
+            "plugins": [{"plugin_config_id": "grpc-web-forged-trailer"}],
+        }],
+        "consumers": [],
+        "upstreams": [],
+        "plugin_configs": [{
+            "id": "grpc-web-forged-trailer",
+            "plugin_name": "grpc_web",
+            "scope": "proxy",
+            "proxy_id": "h3-grpc-web-forged-trailer",
+            "enabled": true,
+            "config": {},
+        }],
+    });
+    let (_gateway, https_port, _scratch) = spawn_h3_gateway(config).await;
+    let client = Http3Client::insecure().expect("H3 client");
+    let url = format!("https://127.0.0.1:{https_port}/forged/echo.Echo/Unary");
+
+    for (content_type, text_mode) in [
+        ("application/grpc-web+proto", false),
+        ("application/grpc-web-text+proto", true),
+    ] {
+        let request_body = if text_mode {
+            Bytes::from(BASE64.encode(grpc_frame(b"ping")))
+        } else {
+            Bytes::from(grpc_frame(b"ping"))
+        };
+        let response = request_with_retry(
+            &client,
+            &url,
+            GetOptions::default()
+                .method(Method::POST)
+                .header("content-type", content_type)
+                .body(request_body),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{content_type}");
+        assert!(response.trailers.is_none(), "{content_type}");
+
+        // Text mode may concatenate independently padded base64 segments.
+        let body = if text_mode {
+            let text = String::from_utf8(response.body_bytes.to_vec()).expect("base64 text");
+            let mut decoded = Vec::new();
+            let mut rest = text.as_str();
+            while !rest.is_empty() {
+                let end = rest
+                    .find('=')
+                    .map(|index| index + rest[index..].chars().take_while(|ch| *ch == '=').count())
+                    .unwrap_or(rest.len());
+                decoded.extend(BASE64.decode(&rest[..end]).expect("base64 segment"));
+                rest = &rest[end..];
+            }
+            decoded
+        } else {
+            response.body_bytes.to_vec()
+        };
+        let frames = grpc_web_frames(&body);
+        let trailer_frames: Vec<_> = frames
+            .iter()
+            .filter(|(flag, _)| *flag & 0x80 != 0)
+            .collect();
+        assert_eq!(
+            trailer_frames.len(),
+            1,
+            "{content_type}: one terminal frame"
+        );
+        assert_eq!(
+            frames.first().map(|(flag, payload)| (*flag, *payload)),
+            Some((0, b"pong".as_slice())),
+            "{content_type}: the message ahead of the forged frame is relayed"
+        );
+        assert!(
+            !frames.iter().any(|(_, payload)| *payload == b"after"),
+            "{content_type}: nothing after the forged frame is relayed"
+        );
+        let terminal = String::from_utf8_lossy(trailer_frames[0].1);
+        assert!(
+            terminal.contains("grpc-status: 13\r\n"),
+            "{content_type}: {terminal}"
+        );
+        for forbidden in ["grpc-status: 0", "x-forged", "x-backend-meta"] {
+            assert!(
+                !terminal.contains(forbidden),
+                "{content_type}: {forbidden} reached the client: {terminal}"
+            );
+        }
+    }
 }

@@ -1124,13 +1124,11 @@ async fn api_spec_post_and_put_reject_client_supplied_ownership_tags() {
 }
 
 #[tokio::test]
-async fn post_same_proxy_id_twice_returns_conflict_or_validation_error() {
-    // When the same spec (same proxy_id + listen_path) is submitted twice,
-    // the second attempt fails because the listen_path uniqueness check at
-    // validation time detects the conflict.  The response is either:
-    //   422 Unprocessable Entity — detected during validation (listen_path conflict)
-    //   409 Conflict             — detected during DB insert (UNIQUE constraint)
-    // Both are correct rejections; this test asserts one of the two.
+async fn post_same_proxy_id_twice_returns_conflict() {
+    // Issue #7712: a second spec for a proxy that already has one is the
+    // documented 409 "already exists", whether the resubmission is unchanged
+    // (whose listen_path overlaps the stored spec's own proxy) or moves the
+    // listen_path. It is never a 422 resource-validation failure.
     let dir = TempDir::new().unwrap();
     let store = make_store(&dir).await;
     let (base, _shutdown) = start_admin(make_admin_state(store, 25)).await;
@@ -1142,11 +1140,22 @@ async fn post_same_proxy_id_twice_returns_conflict_or_validation_error() {
     let (s1, _) = client.post_json("/api-specs", &spec).await;
     assert_eq!(s1, reqwest::StatusCode::CREATED);
 
-    let (s2, body2) = client.post_json("/api-specs", &spec).await;
-    assert!(
-        s2 == reqwest::StatusCode::CONFLICT || s2 == reqwest::StatusCode::UNPROCESSABLE_ENTITY,
-        "expected 409 or 422 on duplicate submit, got {s2}; body: {body2}"
-    );
+    let mut moved = spec.clone();
+    moved["x-ferrum-proxy"]["listen_path"] = json!(format!("/{proxy_id}-v2"));
+    for resubmitted in [&spec, &moved] {
+        let (s2, body2) = client.post_json("/api-specs", resubmitted).await;
+        assert_eq!(
+            s2,
+            reqwest::StatusCode::CONFLICT,
+            "a second spec for the same proxy must be 409; body: {body2}"
+        );
+        assert!(
+            body2["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("already exists for this proxy")),
+            "the 409 must say a spec already exists: {body2}"
+        );
+    }
 }
 
 /// P1 regression: 409 Conflict responses must NOT expose raw DB error strings
@@ -6320,6 +6329,55 @@ async fn list_with_invalid_percent_encoding_returns_400() {
         reqwest::StatusCode::BAD_REQUEST,
         "invalid percent-encoding must return 400; body: {body}"
     );
+}
+
+/// Issue #7657: a `%` that is not followed by two hex digits is malformed
+/// percent-encoding and must be a 400 on a *recognized* filter, exactly like an
+/// escape that decodes to invalid UTF-8. It used to be copied through as
+/// literal text, so the request answered 200 and filtered on `%ZZ`.
+#[tokio::test]
+async fn list_with_malformed_percent_escape_returns_400() {
+    let dir = TempDir::new().unwrap();
+    let store = make_store(&dir).await;
+    let (base, _shutdown) = start_admin(make_admin_state(store, 25)).await;
+    let client = AdminClient::new(base);
+
+    for query in [
+        "/api-specs?proxy_id=%ZZ",
+        "/api-specs?proxy_id=%",
+        "/api-specs?proxy_id=%Z",
+        "/api-specs?proxy_id=a%2",
+        "/api-specs?proxy_id=a%2G",
+        "/api-specs?spec_version=3.1%",
+        "/api-specs?title_contains=My%Api",
+        "/api-specs?has_tag=%zz",
+        "/api-specs?limit=1%",
+    ] {
+        let (status, body) = client.get_json(query).await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST,
+            "{query}: malformed percent-encoding on a recognized filter must be a 400: {body}"
+        );
+    }
+
+    // A malformed escape on an unrecognized name or value is still ignored.
+    for query in [
+        "/api-specs?tracking%ZZ=1",
+        "/api-specs?tracking_id=%ZZ",
+        "/api-specs?limit=7&tracking_id=%",
+    ] {
+        let (status, body) = client.get_json(query).await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::OK,
+            "{query}: an ignored parameter must never fail the request: {body}"
+        );
+    }
+
+    // Well-formed escapes, including lowercase hex, still decode.
+    let (status, body) = client.get_json("/api-specs?proxy_id=%61%62c").await;
+    assert_eq!(status, reqwest::StatusCode::OK, "body: {body}");
 }
 
 /// `?has_tag=` accepts arbitrary input AT QUERY TIME — and the SQL `has_tag`

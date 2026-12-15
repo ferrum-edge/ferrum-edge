@@ -148,6 +148,7 @@ Database connections have their own TLS surface: see
 | Serve CP gRPC over TLS | `FERRUM_CP_GRPC_TLS_CERT_PATH`, `FERRUM_CP_GRPC_TLS_KEY_PATH` | file or provider-backed material | [Transport security](cp_dp_mode.md#transport-security-tlsmtls) |
 | Pin the CP's CA on every data plane | `FERRUM_DP_GRPC_TLS_CA_CERT_PATH` | the CP issuing CA | [Transport security](cp_dp_mode.md#transport-security-tlsmtls) |
 | Use a distinct plane secret | `FERRUM_CP_DP_GRPC_JWT_SECRET` | >= 32 chars, distinct from `FERRUM_ADMIN_JWT_SECRET` | [Control Plane / Data Plane](configuration.md#control-plane--data-plane) |
+| Never give a data plane a control plane's admin signing secret | `FERRUM_ADMIN_JWT_SECRET` on DPs | unset (DP admin generates a random key; query DPs with a DP-only `FERRUM_ADMIN_JWT_VIEWER_SECRET`) or a DP-tier value no CP shares | [DP admin credentials](cp_dp_mode.md#dp-admin-credentials) |
 | Prefer an externally issued token so no signing key sits on the node (mesh/xDS clients only; `dp` mode refuses it at startup, so stock DPs need a per-tenant secret plus `FERRUM_CP_DP_GRPC_JWT_KEY_ID`, see [Data-plane side](cp_namespace_tenancy.md#data-plane-side)) | `FERRUM_DP_CP_GRPC_TOKEN_FILE` | a short-lived issued token file | [Control Plane / Data Plane](configuration.md#control-plane--data-plane) |
 | Bind namespace authority to the credential in multi-tenant CPs | `FERRUM_CP_REQUIRE_NAMESPACE_CLAIM` | `true` | [JWT tenancy claim](cp_namespace_tenancy.md#jwt-tenancy-claim) |
 | Use per-namespace verification credentials rather than one shared secret | `FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH` | a trust-bundle document | [Trust binding](cp_namespace_tenancy.md#trust-binding-ghsa-3f2j-wwqw-grmg) |
@@ -169,8 +170,12 @@ Database connections have their own TLS surface: see
 | Give each remote cluster its own discovery credential | `FERRUM_MESH_REMOTE_DISCOVERY_CREDENTIALS` | a per-remote map, >= 32 chars each | [Mesh Runtime](configuration.md#mesh-runtime) |
 
 `FERRUM_MESH_PRODUCTION_MODE=true` unconditionally refuses the four dev opt-ins
-above and refuses `FERRUM_TLS_NO_VERIFY` / `FERRUM_ADMIN_TLS_NO_VERIFY` at the
-shared validation path used by both `ferrum-edge validate` and startup. Set it
+above and, in `mesh` mode, refuses `FERRUM_TLS_NO_VERIFY` /
+`FERRUM_ADMIN_TLS_NO_VERIFY` at the shared validation path used by both
+`ferrum-edge validate` and startup. That NO_VERIFY refusal is part of the mesh
+settings validation: in `file`, `database`, `cp` and `dp` mode the flag does not
+guard those two switches, so keep them unset there (FIPS enforce refuses both in
+every mode). Set it
 first; it converts several of the rows above from a review item into a startup
 failure.
 
@@ -238,9 +243,9 @@ warnings.
 
 | Setting | Why not |
 |---|---|
-| `FERRUM_TLS_NO_VERIFY=true` | Disables outbound TLS verification for **all** connections and bypasses backend SAN allow-list enforcement. Any on-path attacker becomes a valid backend. Refused when `FERRUM_MESH_PRODUCTION_MODE=true`. |
+| `FERRUM_TLS_NO_VERIFY=true` | Disables outbound TLS verification for **all** connections and bypasses backend SAN allow-list enforcement. Any on-path attacker becomes a valid backend. Refused in `mesh` mode when `FERRUM_MESH_PRODUCTION_MODE=true`; other modes do not consult that flag for this switch (FIPS enforce refuses it in every mode). |
 | `FERRUM_DP_GRPC_TLS_NO_VERIFY=true` | Not supported: **rejected at startup**. To reach a CP presenting a self-signed certificate, pin its CA with `FERRUM_DP_GRPC_TLS_CA_CERT_PATH`. |
-| `FERRUM_ADMIN_TLS_NO_VERIFY=true` | The admin HTTPS listener neither requires nor verifies client certificates, so any TLS client reaches the admin API. Refused when `FERRUM_MESH_PRODUCTION_MODE=true`, and refused together with `FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH` because a configured client CA demands verification. |
+| `FERRUM_ADMIN_TLS_NO_VERIFY=true` | The admin HTTPS listener neither requires nor verifies client certificates, so any TLS client reaches the admin API. Refused in `mesh` mode when `FERRUM_MESH_PRODUCTION_MODE=true` (other modes do not consult that flag for this switch; FIPS enforce refuses it in every mode), and refused together with `FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH` because a configured client CA demands verification. |
 | `FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true` with a non-loopback plaintext admin bind | Downgrades the `database`/`cp` startup refusal to a warning and serves the management plane — and every operator bearer token that reaches it — in cleartext on a network-reachable interface. |
 | `FERRUM_BACKEND_BLOCK_DANGEROUS_RANGES=false` | Removes the cloud-metadata / link-local / multicast / unspecified baseline. With `FERRUM_BACKEND_ALLOW_IPS=both` and no deny list this makes the gateway an unrestricted SSRF bridge; the gateway logs a startup warning to that effect. |
 | `FERRUM_SHUTDOWN_DRAIN_SECONDS=0` | Skips the in-flight connection drain, so a rolling deploy severs live requests instead of finishing them. |
@@ -268,4 +273,7 @@ curl -s http://127.0.0.1:9000/metrics -o /dev/null -w '%{http_code}\n'   # expec
 ```
 
 `ferrum-edge validate` runs the same `EnvConfig` validation path as startup, so a
-setting refused at runtime is refused here too. See [cli.md](cli.md).
+setting refused at runtime is refused here too. See [cli.md](cli.md). Inside the
+published Docker images, add `--mode <mode>`: the images preset
+`FERRUM_MODE=database` in the environment, which outranks `FERRUM_MODE` in the
+settings file (see [docker.md](docker.md#variables-the-image-presets)).
