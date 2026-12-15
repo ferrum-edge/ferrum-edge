@@ -233,3 +233,14 @@ fn a_namespace_a_data_plane_already_refuses_does_not_block_publication() {
     assert!(harness.publish(&translation("/api", "/b2")).is_some());
     assert_eq!(harness.live_path(TEAM_B_ROUTE).as_deref(), Some("/b2"));
 }
+
+#[test]
+fn the_gate_runs_the_data_plane_host_checks_first() {
+    // A data plane refuses a host it cannot parse before it compares routes.
+    let harness = Harness::new(active_with_db_proxy());
+    let mut bad = translation("/other", "/b1");
+    bad.proxies[0].hosts = vec!["*".to_string()];
+    assert!(harness.publish(&bad).is_some(), "team-b still publishes");
+    assert_eq!(harness.live_path(FERRUM_ROUTE), None);
+    assert_eq!(harness.live_path(TEAM_B_ROUTE).as_deref(), Some("/b1"));
+}

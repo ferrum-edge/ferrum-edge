@@ -34,13 +34,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
 - **The Kubernetes controller no longer publishes a route table that makes
-  data planes refuse a namespace (#8052).** Two Istio VirtualServices with
-  overlapping hosts on one `http` path, two TCPRoutes on one TCP Gateway
+  data planes refuse a namespace (#8052).** A VirtualService with a host the
+  data plane rejects (a literal `*`, more than 100 hosts), two Istio
+  VirtualServices with overlapping hosts on one `http` path, two TCPRoutes on one TCP Gateway
   listener, a TCPRoute with several rules on a listener, or a VirtualService
   `tcp[]` route and a passthrough `tls[]` route on one port were all
   published, and every data plane of the namespace then refused the snapshot
   and stopped applying any change to it. The translator now runs the data
-  plane's own listen-path and stream-port checks per namespace: of two
+  plane's own field, host, listen-path and stream-port checks per namespace: of two
   conflicting route objects the older one keeps its routes and the newer one
   is refused (`FerrumAccepted=False` / `Accepted=False`); a newer TCPRoute on
   a taken listener stays attached but unprogrammed (`Conflicted`), as

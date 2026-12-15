@@ -7,6 +7,8 @@
 //! configuration. Before this change the translator published, among others:
 //!
 //! - two Istio VirtualServices sharing a host and an `http` path;
+//! - a VirtualService whose host the data plane refuses outright (a literal
+//!   `*`, or more hosts than a proxy admits);
 //! - a VirtualService `tcp[]` route and another VirtualService's `tls[]`
 //!   passthrough route on one port (also when one is projected into the
 //!   other's namespace by a public `exportTo`);
@@ -355,22 +357,51 @@ fn newer_virtual_service_sharing_a_host_and_path_is_refused_not_published() {
 }
 
 #[test]
-fn a_catch_all_virtual_service_beside_a_host_on_the_same_path_is_refused() {
-    // `*` overlaps every host: the data plane refuses the pair as an
-    // ambiguous host+path overlap.
-    let older = http_virtual_service(
+fn a_virtual_service_host_the_data_plane_refuses_is_refused_alone() {
+    // A literal `*` is not a host a data plane accepts (`validate_hosts`), so
+    // the VirtualService carrying it is refused instead of freezing the
+    // namespace; the other VirtualService still publishes.
+    let specific = http_virtual_service(
         "specific",
-        "2026-01-01T00:00:00Z",
+        "2026-02-01T00:00:00Z",
         &["api.example.com"],
         "svc-a",
     );
-    let newer = http_virtual_service("catch-all", "2026-02-01T00:00:00Z", &["*"], "svc-b");
-    let (translation, skipped) = translate(&[newer, older]);
+    let star = http_virtual_service("star", "2026-01-01T00:00:00Z", &["*"], "svc-b");
+    let (translation, skipped) = translate(&[star, specific]);
+    let message = skipped
+        .get("VirtualService/team-a/star")
+        .expect("the VirtualService with a `*` host is refused")
+        .to_string();
     assert!(
-        skipped.contains_key("VirtualService/team-a/catch-all"),
-        "the newer catch-all VirtualService is refused: {skipped:?}"
+        message.contains("fail the data plane's checks"),
+        "the refusal names the failed check: {message}"
     );
     assert!(!skipped.contains_key("VirtualService/team-a/specific"));
+    assert!(
+        translation
+            .config
+            .proxies
+            .iter()
+            .any(|proxy| proxy.backend_host.starts_with("svc-a")),
+        "{:?}",
+        backend_hosts(&translation.config)
+    );
+    assert_data_plane_accepts(&translation.config);
+}
+
+#[test]
+fn a_virtual_service_with_more_hosts_than_a_proxy_admits_is_refused() {
+    let hosts: Vec<String> = (0..101)
+        .map(|index| format!("h{index}.example.com"))
+        .collect();
+    let host_refs: Vec<&str> = hosts.iter().map(String::as_str).collect();
+    let wide = http_virtual_service("wide", "2026-01-01T00:00:00Z", &host_refs, "svc-a");
+    let (translation, skipped) = translate(&[wide]);
+    assert!(
+        skipped.contains_key("VirtualService/team-a/wide"),
+        "every data plane refuses a proxy with more than 100 hosts: {skipped:?}"
+    );
     assert_data_plane_accepts(&translation.config);
 }
 
@@ -480,6 +511,30 @@ fn a_public_virtual_service_l4_route_is_arbitrated_in_every_namespace_it_reaches
         backends_on_port(&translation.config, "team-b", 3306)
     );
     assert_data_plane_accepts(&translation.config);
+}
+
+#[test]
+fn a_projected_virtual_service_is_judged_in_one_order_across_namespaces() {
+    // `team-b/db-old` is the oldest, the public `team-a/edge` (projected into
+    // `team-b` too) is next, and `team-a/db-new` is the newest. `edge` loses
+    // to `db-old` in `team-b`, so it is refused; `db-new` then conflicts with
+    // nothing and must not be refused because `edge` was considered in
+    // `team-a` first.
+    let oldest = tcp_virtual_service("team-b", "db-old", "2026-01-01T00:00:00Z", "mysql-a", LOCAL);
+    let public = tls_virtual_service("team-a", "edge", "2026-02-01T00:00:00Z", "mysql-b", None);
+    let newest = tcp_virtual_service("team-a", "db-new", "2026-03-01T00:00:00Z", "mysql-c", LOCAL);
+    for objects in [
+        vec![oldest.clone(), public.clone(), newest.clone()],
+        vec![newest.clone(), public.clone(), oldest.clone()],
+    ] {
+        let (translation, skipped) = translate(&objects);
+        assert!(
+            skipped.contains_key("VirtualService/team-a/edge"),
+            "the projected VirtualService loses to the older route: {skipped:?}"
+        );
+        assert_eq!(skipped.len(), 1, "only it is refused: {skipped:?}");
+        assert_data_plane_accepts(&translation.config);
+    }
 }
 
 #[test]

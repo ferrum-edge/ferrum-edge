@@ -855,7 +855,7 @@ pub fn publish_k8s_reconcile(
             managed_namespaces,
         ) {
             K8sOverlayAdmission::Admitted => None,
-            K8sOverlayAdmission::Contained(contained) => Some(contained),
+            K8sOverlayAdmission::Contained(contained) => Some(*contained),
             K8sOverlayAdmission::Refused => return None,
         };
         let effective_translation = contained_translation
@@ -931,7 +931,7 @@ enum K8sOverlayAdmission {
     Admitted,
     /// Publish this translation instead: the namespaces whose new view a data
     /// plane would refuse carry their previously accepted Kubernetes resources.
-    Contained(GatewayConfig),
+    Contained(Box<GatewayConfig>),
     /// Even the contained translation would newly break a namespace a data
     /// plane accepts today: publish nothing and keep the last accepted overlay.
     Refused,
@@ -1003,11 +1003,7 @@ fn admit_k8s_overlay_for_data_planes(
     let mut newly_rejected = false;
     for (namespace, errors) in &still_rejected {
         let active_view = CpGrpcServer::filter_config_to_namespace(active, namespace);
-        let already_rejected = !collect_rejecting_runtime_config_errors_with_cluster_domain(
-            &active_view,
-            &cluster_domain,
-        )
-        .is_empty();
+        let already_rejected = !k8s_namespace_view_errors(&active_view, &cluster_domain).is_empty();
         newly_rejected |= !already_rejected;
         for message in errors {
             error!(
@@ -1026,7 +1022,7 @@ fn admit_k8s_overlay_for_data_planes(
         );
         return K8sOverlayAdmission::Refused;
     }
-    K8sOverlayAdmission::Contained(contained)
+    K8sOverlayAdmission::Contained(Box::new(contained))
 }
 
 /// Namespaces whose data-plane view composing `translation` onto `active` can
@@ -1093,15 +1089,36 @@ fn k8s_overlay_namespace_rejections(
         .iter()
         .filter_map(|namespace| {
             let view = CpGrpcServer::filter_config_to_namespace(&candidate, namespace);
-            let errors =
-                collect_rejecting_runtime_config_errors_with_cluster_domain(&view, cluster_domain);
+            let errors = k8s_namespace_view_errors(&view, cluster_domain);
             (!errors.is_empty()).then(|| (namespace.clone(), errors))
         })
         .collect()
 }
 
+/// What a data plane of one namespace would refuse `view` for: the snapshot
+/// field and host checks it runs first (`grpc::dp_client`), then the CP's
+/// shared rejecting contract.
+fn k8s_namespace_view_errors(view: &GatewayConfig, cluster_domain: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    if let Err(found) = view.validate_all_fields_without_node_local_checks() {
+        errors.extend(found);
+    }
+    if let Err(found) = view.validate_hosts() {
+        errors.extend(found);
+    }
+    errors.extend(collect_rejecting_runtime_config_errors_with_cluster_domain(
+        view,
+        cluster_domain,
+    ));
+    errors
+}
+
 /// `translation` with the Kubernetes-owned resources of `namespaces` replaced
-/// by those of the last accepted overlay (none, before the first one).
+/// by those of the last accepted overlay (none, before the first one): the
+/// proxies, upstreams and plugin configs, the listener-port flags and frontend
+/// certificate sources that describe those proxies' listeners, and the mesh
+/// bindings that name those proxies, so a restored proxy is never published
+/// under a newer binding or certificate set than it was accepted with.
 fn contain_k8s_overlay_namespaces(
     translation: &GatewayConfig,
     previous: Option<&GatewayConfig>,
@@ -1161,7 +1178,69 @@ fn contain_k8s_overlay_namespaces(
                 .cloned(),
         );
     }
+    contain_k8s_frontend_tls(&mut contained, previous, &contained_namespace);
+    contain_k8s_virtual_service_bindings(&mut contained, previous, &contained_namespace);
     contained
+}
+
+/// Frontend certificate sources of contained namespaces come from the last
+/// accepted overlay, and so does the single-certificate frontend TLS block when
+/// either side attributes it to a contained namespace.
+fn contain_k8s_frontend_tls(
+    contained: &mut GatewayConfig,
+    previous: Option<&GatewayConfig>,
+    contained_namespace: &dyn Fn(&str) -> bool,
+) {
+    contained
+        .frontend_tls_certificate_sources
+        .retain(|source| !contained_namespace(&source.namespace));
+    if let Some(previous) = previous {
+        contained.frontend_tls_certificate_sources.extend(
+            previous
+                .frontend_tls_certificate_sources
+                .iter()
+                .filter(|source| contained_namespace(&source.namespace))
+                .cloned(),
+        );
+    }
+    let single_certificate_contained = contained
+        .frontend_tls_source_namespace
+        .as_deref()
+        .is_some_and(contained_namespace)
+        || previous
+            .and_then(|previous| previous.frontend_tls_source_namespace.as_deref())
+            .is_some_and(contained_namespace);
+    if single_certificate_contained {
+        contained.frontend_tls_cert_path = previous.and_then(|p| p.frontend_tls_cert_path.clone());
+        contained.frontend_tls_key_path = previous.and_then(|p| p.frontend_tls_key_path.clone());
+        contained.frontend_tls_source_namespace =
+            previous.and_then(|p| p.frontend_tls_source_namespace.clone());
+    }
+}
+
+/// VirtualService mesh route bindings of contained namespaces come from the
+/// last accepted overlay. A binding names route proxy ids that ride mesh
+/// slices; pairing a new binding with a restored proxy could carry a route to
+/// mesh workloads that its accepted VirtualService never bound to the mesh.
+fn contain_k8s_virtual_service_bindings(
+    contained: &mut GatewayConfig,
+    previous: Option<&GatewayConfig>,
+    contained_namespace: &dyn Fn(&str) -> bool,
+) {
+    let Some(mesh) = contained.mesh.as_mut() else {
+        return;
+    };
+    mesh.virtual_service_http_routes
+        .retain(|binding| !contained_namespace(&binding.namespace));
+    if let Some(previous_mesh) = previous.and_then(|previous| previous.mesh.as_ref()) {
+        mesh.virtual_service_http_routes.extend(
+            previous_mesh
+                .virtual_service_http_routes
+                .iter()
+                .filter(|binding| contained_namespace(&binding.namespace))
+                .cloned(),
+        );
+    }
 }
 
 /// Outcome of [`bind_k8s_mesh_revision_publication`]: the revision that must

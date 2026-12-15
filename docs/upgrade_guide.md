@@ -364,9 +364,12 @@ rules. Header-only
 **Breaking.** The Kubernetes controller now refuses route objects whose
 routes a data plane would refuse, instead of publishing them:
 
+- A VirtualService whose own routes a data plane refuses, such as a literal
+  `*` in `hosts` or more than 100 hosts, is refused with
+  `FerrumAccepted=False`.
 - Of two Istio VirtualServices whose `http` routes share a host and listen
-  path in one namespace (a `*` host overlaps every host), the newer one is
-  refused with `FerrumAccepted=False`. The same applies to a VirtualService
+  path in one namespace, the newer one is refused with
+  `FerrumAccepted=False`. The same applies to a VirtualService
   `tcp[]` route and another VirtualService's passthrough `tls[]` route on one
   port, and to a VirtualService and a Gateway API route that collide.
 - Of two TCPRoutes on one TCP Gateway listener, the newer one stays attached

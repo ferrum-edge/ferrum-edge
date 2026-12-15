@@ -1,25 +1,28 @@
-//! The data plane's route-table rules, applied to the translated snapshot
-//! before it can leave the controller (issue #8052).
+//! The data plane's route checks, applied to the translated snapshot before it
+//! can leave the controller (issue #8052).
 //!
-//! Every ConfigSync data plane runs `validate_unique_listen_paths` and
-//! `validate_stream_proxies` on its namespace's view of a snapshot and refuses
-//! the WHOLE snapshot when either fails (`grpc::dp_client`): it keeps its last
-//! accepted configuration and applies no later change to that namespace. The
-//! translator's own arbitration (Gateway API route conflicts, VirtualService id
-//! claims) covers the shapes it models. This pass is the structural guarantee
-//! for everything else: it runs those exact validators over each namespace of
-//! the translated proxies, so a translation they reject is never published.
+//! Every ConfigSync data plane checks its namespace's view of a snapshot
+//! (`grpc::dp_client`: node-independent field validation, hosts, regex and
+//! encoded listen paths, `validate_unique_listen_paths`,
+//! `validate_stream_proxies`, ...) and refuses the WHOLE snapshot when one
+//! fails: it keeps its last accepted configuration and applies no later change
+//! to that namespace. The translator's own arbitration (Gateway API route
+//! conflicts, VirtualService id claims) covers the shapes it models. This pass
+//! is the structural guarantee for the route-table part: it runs those exact
+//! checks over each namespace's translated proxies, so a translation they
+//! reject is never published.
 //!
 //! A rejected namespace is resolved per route-owning object. Proxies no route
 //! object owns (a GAMMA Service proxy, say) are kept. Owning objects (Istio
-//! VirtualServices and Gateway API routes) are admitted in conflict order:
-//! oldest `creationTimestamp`, then `{namespace}/{name}`, then kind. The first
-//! object whose proxies make the namespace fail is refused as a whole with
-//! `invalid_resource`. The translation loop
-//! (`translate_k8s_objects_collecting_skips`) then retranslates without it, so
-//! the refusal is atomic, independent of object order, and visible in status:
-//! `FerrumAccepted=False` on a VirtualService, `Accepted=False` on a Gateway
-//! API route. A newer object never displaces an older one's routes.
+//! VirtualServices and Gateway API routes) are admitted in one conflict order
+//! across all failing namespaces: oldest `creationTimestamp`, then
+//! `{namespace}/{name}`, then kind. The first object whose proxies make a
+//! namespace fail is refused as a whole with `invalid_resource`. The
+//! translation loop (`translate_k8s_objects_collecting_skips`) then
+//! retranslates without it, so the refusal is atomic, independent of object
+//! order, and visible in status: `FerrumAccepted=False` on a VirtualService,
+//! `Accepted=False` on a Gateway API route. A newer object never displaces an
+//! older one's routes.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -34,11 +37,12 @@ use super::{
     namespaced_resource_key,
 };
 
-/// One route-owning object and the proxies it materialized in one namespace.
+/// One route-owning object and the proxies it materialized in each namespace
+/// that fails the data plane's checks.
 struct OwnedRoutes<'a> {
     object: &'a K8sObject,
     created: Option<UtcTimestamp>,
-    proxies: Vec<&'a Proxy>,
+    proxies: BTreeMap<&'a str, Vec<&'a Proxy>>,
 }
 
 impl OwnedRoutes<'_> {
@@ -61,14 +65,28 @@ impl OwnedRoutes<'_> {
     }
 }
 
+/// The proxies of one failing namespace and what the data plane needs to
+/// judge them.
+struct FailingNamespace<'a> {
+    mesh: Option<Box<MeshConfig>>,
+    unowned: Vec<&'a Proxy>,
+}
+
 /// Refuse the first route-owning object whose proxies would make a data plane
-/// refuse its namespace's snapshot. See the module documentation.
+/// refuse a namespace's snapshot. See the module documentation.
 ///
 /// Returns `Ok(())` when every namespace passes (the normal case: one
 /// validator run per namespace and no further work), or when the only failures
 /// come from proxies no route object owns, which no refusal here could repair;
 /// those are left for the publication gate (`publish_k8s_reconcile`), which
 /// keeps the namespace on its last accepted Kubernetes resources.
+///
+/// Owners are admitted in ONE global conflict order across every failing
+/// namespace, not namespace by namespace. A public VirtualService projects its
+/// L4 routes into several namespaces; judging namespaces one at a time could
+/// refuse a newer route in one namespace because of a VirtualService that a
+/// later pass then refuses in another, and a refused object is never
+/// reconsidered.
 pub(super) fn refuse_data_plane_rejected_route_owners(
     acc: &mut K8sAccumulator,
     objects: &[&K8sObject],
@@ -82,16 +100,15 @@ pub(super) fn refuse_data_plane_rejected_route_owners(
             .push(proxy);
     }
 
-    let mut objects_by_key: Option<HashMap<K8sResourceKey, &K8sObject>> = None;
+    let mut failing: BTreeMap<&str, FailingNamespace<'_>> = BTreeMap::new();
+    let mut owners: BTreeMap<K8sResourceKey, OwnedRoutes<'_>> = BTreeMap::new();
     let mut unresolvable: Vec<String> = Vec::new();
-    let mut refusal: Option<K8sTranslateError> = None;
+    let mut objects_by_key: Option<HashMap<K8sResourceKey, &K8sObject>> = None;
     for (namespace, proxies) in by_namespace {
         let mesh = namespace_mesh_routes(&acc.mesh.virtual_service_http_routes, namespace);
-        let accepts = |proxies: &[&Proxy]| namespace_view_accepted(proxies, &mesh, &cluster_domain);
-        if accepts(&proxies) {
+        if namespace_view_errors(&proxies, &mesh, &cluster_domain).is_empty() {
             continue;
         }
-
         let objects_by_key = objects_by_key.get_or_insert_with(|| {
             objects
                 .iter()
@@ -99,7 +116,7 @@ pub(super) fn refuse_data_plane_rejected_route_owners(
                 .collect()
         });
         let mut unowned: Vec<&Proxy> = Vec::new();
-        let mut owned: BTreeMap<K8sResourceKey, OwnedRoutes<'_>> = BTreeMap::new();
+        let mut owned: Vec<(&K8sObject, &Proxy)> = Vec::new();
         for proxy in proxies {
             let owner = namespaced_resource_key(&proxy.namespace, &proxy.id).and_then(|key| {
                 acc.istio_virtual_service_proxy_owners
@@ -107,11 +124,17 @@ pub(super) fn refuse_data_plane_rejected_route_owners(
                     .or_else(|| acc.gateway_api_route_proxy_owners.get(&key))
                     .cloned()
             });
-            let Some(object) = owner.and_then(|owner| objects_by_key.get(&owner).copied()) else {
-                unowned.push(proxy);
-                continue;
-            };
-            owned
+            match owner.and_then(|owner| objects_by_key.get(&owner).copied()) {
+                Some(object) => owned.push((object, proxy)),
+                None => unowned.push(proxy),
+            }
+        }
+        if !namespace_view_errors(&unowned, &mesh, &cluster_domain).is_empty() {
+            unresolvable.push(namespace.to_string());
+            continue;
+        }
+        for (object, proxy) in owned {
+            owners
                 .entry(K8sResourceKey::from_object(object))
                 .or_insert_with(|| OwnedRoutes {
                     object,
@@ -120,51 +143,58 @@ pub(super) fn refuse_data_plane_rejected_route_owners(
                         .creation_timestamp
                         .as_deref()
                         .and_then(parse_k8s_timestamp),
-                    proxies: Vec::new(),
+                    proxies: BTreeMap::new(),
                 })
                 .proxies
+                .entry(namespace)
+                .or_default()
                 .push(proxy);
         }
-        if !accepts(&unowned) {
-            unresolvable.push(namespace.to_string());
-            continue;
-        }
+        failing.insert(namespace, FailingNamespace { mesh, unowned });
+    }
 
-        let mut owners: Vec<OwnedRoutes<'_>> = owned.into_values().collect();
-        owners.sort_by(OwnedRoutes::conflict_order);
-        let mut admitted: Vec<&OwnedRoutes<'_>> = Vec::new();
-        let mut kept: Vec<&Proxy> = unowned.clone();
-        for candidate in &owners {
-            let mut trial = kept.clone();
-            trial.extend(candidate.proxies.iter().copied());
-            if accepts(&trial) {
-                kept = trial;
-                admitted.push(candidate);
+    let mut owners: Vec<OwnedRoutes<'_>> = owners.into_values().collect();
+    owners.sort_by(OwnedRoutes::conflict_order);
+    let mut kept: BTreeMap<&str, Vec<&Proxy>> = failing
+        .iter()
+        .map(|(namespace, view)| (*namespace, view.unowned.clone()))
+        .collect();
+    let mut admitted: Vec<&OwnedRoutes<'_>> = Vec::new();
+    let mut refusal: Option<K8sTranslateError> = None;
+    'owners: for candidate in &owners {
+        let mut trials: Vec<(&str, Vec<&Proxy>)> = Vec::with_capacity(candidate.proxies.len());
+        for (namespace, proxies) in &candidate.proxies {
+            let Some(view) = failing.get(namespace) else {
                 continue;
+            };
+            let mut trial = kept.get(namespace).cloned().unwrap_or_default();
+            trial.extend(proxies.iter().copied());
+            if !namespace_view_errors(&trial, &view.mesh, &cluster_domain).is_empty() {
+                let reason = refusal_reason(candidate, namespace, &admitted, view, &cluster_domain);
+                refusal = Some(invalid_resource(
+                    candidate.object,
+                    format!(
+                        "{} routes are refused in namespace {:?}: {reason}. A data plane \
+                         refuses the whole snapshot of a namespace that fails its checks, so \
+                         an older resource keeps its routes",
+                        candidate.object.kind, namespace
+                    ),
+                ));
+                break 'owners;
             }
-            let reason = refusal_reason(candidate, &admitted, &unowned, &accepts);
-            refusal = Some(invalid_resource(
-                candidate.object,
-                format!(
-                    "{} routes are refused in namespace {:?}: {reason}. A data plane refuses \
-                     the whole snapshot of a namespace holding both (an overlapping host on \
-                     the same listen path and port, or stream proxies that cannot share one \
-                     listen port), so the older resource keeps its routes",
-                    candidate.object.kind, namespace
-                ),
-            ));
-            break;
+            trials.push((*namespace, trial));
         }
-        if refusal.is_some() {
-            break;
+        for (namespace, trial) in trials {
+            kept.insert(namespace, trial);
         }
+        admitted.push(candidate);
     }
 
     for namespace in unresolvable {
         acc.push_warning_once(format!(
-            "translated routes in namespace {namespace:?} that no route object owns conflict \
-             with each other on the data plane; the controller keeps that namespace on its last \
-             accepted Kubernetes configuration until the conflict is removed"
+            "translated routes in namespace {namespace:?} that no route object owns fail the \
+             data plane's checks; the controller keeps that namespace on its last accepted \
+             Kubernetes configuration until they are fixed"
         ));
     }
     match refusal {
@@ -173,26 +203,37 @@ pub(super) fn refuse_data_plane_rejected_route_owners(
     }
 }
 
-/// Name what `candidate` conflicts with, as precisely as the validators allow.
+/// Name what `candidate` conflicts with in `namespace`, as precisely as the
+/// validators allow.
 fn refusal_reason(
     candidate: &OwnedRoutes<'_>,
+    namespace: &str,
     admitted: &[&OwnedRoutes<'_>],
-    unowned: &[&Proxy],
-    accepts: &impl Fn(&[&Proxy]) -> bool,
+    view: &FailingNamespace<'_>,
+    cluster_domain: &str,
 ) -> String {
-    if !accepts(&candidate.proxies) {
-        return "its own routes conflict with each other".to_string();
+    let own: &[&Proxy] = candidate
+        .proxies
+        .get(namespace)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let errors = |proxies: &[&Proxy]| namespace_view_errors(proxies, &view.mesh, cluster_domain);
+    if let Some(first) = errors(own).into_iter().next() {
+        return format!("its routes fail the data plane's checks ({first})");
     }
-    let mut with_unowned: Vec<&Proxy> = unowned.to_vec();
-    with_unowned.extend(candidate.proxies.iter().copied());
-    if !accepts(&with_unowned) {
+    let mut with_unowned: Vec<&Proxy> = view.unowned.clone();
+    with_unowned.extend(own.iter().copied());
+    if !errors(&with_unowned).is_empty() {
         return "its routes conflict with routes the controller generates for that namespace"
             .to_string();
     }
     for older in admitted {
+        let Some(older_proxies) = older.proxies.get(namespace) else {
+            continue;
+        };
         let mut pair = with_unowned.clone();
-        pair.extend(older.proxies.iter().copied());
-        if !accepts(&pair) {
+        pair.extend(older_proxies.iter().copied());
+        if !errors(&pair).is_empty() {
             return format!("its routes conflict with the older {}", older.describe());
         }
     }
@@ -220,21 +261,41 @@ fn namespace_mesh_routes(
     }))
 }
 
-/// Whether a data plane would accept these proxies' route tables, judged by the
-/// data plane's own validators on the proxies as `normalize_fields` publishes
+/// The errors a data plane would refuse these proxies for, judged by the data
+/// plane's own snapshot checks in its order (`grpc::dp_client`): node-
+/// independent field validation, hosts, listen paths and stream ports, on the
+/// proxies as `normalize_fields` publishes them. Empty when it would accept
 /// them.
-fn namespace_view_accepted(
+fn namespace_view_errors(
     proxies: &[&Proxy],
     mesh: &Option<Box<MeshConfig>>,
     cluster_domain: &str,
-) -> bool {
+) -> Vec<String> {
     let mut view = GatewayConfig {
         proxies: proxies.iter().map(|proxy| (*proxy).clone()).collect(),
         mesh: mesh.clone(),
         ..GatewayConfig::default()
     };
     view.normalize_fields();
-    view.validate_unique_listen_paths_with_cluster_domain(cluster_domain)
-        .is_ok()
-        && view.validate_stream_proxies().is_ok()
+    view.resolve_upstream_tls();
+    let mut errors = Vec::new();
+    if let Err(found) = view.validate_all_fields_without_node_local_checks() {
+        errors.extend(found);
+    }
+    if let Err(found) = view.validate_hosts() {
+        errors.extend(found);
+    }
+    if let Err(found) = view.validate_regex_listen_paths() {
+        errors.extend(found);
+    }
+    if let Err(found) = view.validate_listen_path_encodings() {
+        errors.extend(found);
+    }
+    if let Err(found) = view.validate_unique_listen_paths_with_cluster_domain(cluster_domain) {
+        errors.extend(found);
+    }
+    if let Err(found) = view.validate_stream_proxies() {
+        errors.extend(found);
+    }
+    errors
 }
