@@ -367,8 +367,10 @@ field the gateway strips before the backend (`Content_Length`,
 `TE` in any case, `X_Grpc_Web_Mode`, `X_Ferrum_Original_Content_Encoding`,
 and the other hop-by-hop and framing names) is now removed too, on every
 protocol path, the request-trailer boundary and `request_mirror` /
-`load_testing` secondaries. On HTTP/3 a client `early_data` (any case) is
-removed like a client `Early-Data`, and a backend WebSocket handshake drops
+`load_testing` secondaries. On HTTP/3 every client `Early-Data` spelling
+(`early_data`, any case) is removed at ingress, and a 0-RTT request now carries
+`Early-Data: 1` on mesh dispatch, rotated retries and mirrors as well as the
+native and bridge paths. A backend WebSocket handshake drops
 `Sec_WebSocket_Key`-style spellings of the handshake fields.
 
 **Who is affected.** Only a client or plugin that relied on sending such a

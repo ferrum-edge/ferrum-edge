@@ -26,7 +26,8 @@ use ferrum_edge::proxy::headers::{
     WEBSOCKET_HANDSHAKE_STRIP_HEADER_NAMES, filter_secondary_request_headers,
     is_backend_request_strip_header, is_early_data_request_header,
     is_websocket_backend_request_strip_header, is_websocket_handshake_strip_header,
-    merge_proxy_headers_and_strip_for_grpc, strip_backend_request_headers,
+    merge_proxy_headers_and_strip_for_grpc, own_h3_early_data_request_header,
+    strip_backend_request_headers,
 };
 
 /// Every non-exact spelling a folding backend reads as `name`: all `-` as `_`,
@@ -268,8 +269,87 @@ fn secondary_request_filter_removes_underscore_spellings() {
     let headers = hostile_request_headers();
     let out =
         filter_secondary_request_headers(&headers, SecondaryRequestHostPolicy::Strip, false, &[]);
+    // `Early-Data` is not hop-by-hop on the shared secondary boundary: on
+    // HTTP/1.1 and HTTP/2 it is an upstream CDN's statement and is forwarded.
+    // An HTTP/3 request reaches this filter only after
+    // `own_h3_early_data_request_header` replaced every client spelling at
+    // ingress (see the tests below).
+    assert_eq!(early_data_values(&out), vec!["1"], "{out:?}");
     let names: Vec<String> = out.into_iter().map(|(name, _)| name).collect();
     assert_no_strip_alias(&names, "secondary request filter");
+}
+
+/// The HTTP/3 ingress owner removes every client spelling and writes the
+/// gateway's value once, so the mesh dispatch, the rotated-retry reqwest
+/// fallback and `request_mirror` (which reach the HTTP/1.1 / HTTP/2 and
+/// secondary boundaries, where `Early-Data` is forwarded) never carry a client
+/// copy.
+#[test]
+fn h3_ingress_owns_every_early_data_spelling() {
+    for is_early_data in [false, true] {
+        let mut headers = http::HeaderMap::new();
+        for name in ["early-data", "early_data", "Early_Data", "EARLY-DATA"] {
+            headers.append(
+                http::header::HeaderName::from_bytes(name.as_bytes()).expect("valid name"),
+                http::HeaderValue::from_static("1"),
+            );
+        }
+        headers.insert("x_request_id", http::HeaderValue::from_static("keep-me"));
+        own_h3_early_data_request_header(&mut headers, is_early_data);
+        let early: Vec<(String, String)> = headers
+            .iter()
+            .filter(|(name, _)| is_early_data_request_header(name.as_str()))
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    value.to_str().expect("ascii").to_string(),
+                )
+            })
+            .collect();
+        let expected: Vec<(String, String)> = if is_early_data {
+            vec![("early-data".to_string(), "1".to_string())]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(early, expected, "0-RTT={is_early_data}");
+        assert_eq!(
+            headers.get("x_request_id").map(|v| v.as_bytes()),
+            Some(&b"keep-me"[..])
+        );
+    }
+}
+
+/// A client-free block is left alone on 1-RTT and gains exactly one value on
+/// 0-RTT.
+#[test]
+fn h3_ingress_early_data_owner_is_a_no_op_without_client_copies() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert("accept", http::HeaderValue::from_static("*/*"));
+    own_h3_early_data_request_header(&mut headers, false);
+    assert_eq!(headers.len(), 1);
+    own_h3_early_data_request_header(&mut headers, true);
+    assert_eq!(headers.get_all("early-data").iter().count(), 1);
+}
+
+/// The ingress owner is applied to the stored HTTP/3 block before it reaches
+/// the request context, so no later dispatch path can read a client copy.
+#[test]
+fn h3_frontend_applies_the_early_data_owner_before_storing_raw_headers() {
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http3/server.rs"),
+    )
+    .expect("read src/http3/server.rs");
+    let owner = source
+        .find("own_h3_early_data_request_header(&mut raw_headers, is_early_data);")
+        .expect("HTTP/3 ingress must own Early-Data in the captured block");
+    let store = source[owner..]
+        .find("ctx.set_raw_headers(raw_headers);")
+        .expect("the owned block must be the one stored on the context");
+    assert!(
+        !source[owner..owner + store].contains("raw_headers.insert")
+            && !source[owner..owner + store].contains("raw_headers.append"),
+        "nothing may add a header between the Early-Data owner and the store"
+    );
 }
 
 #[test]

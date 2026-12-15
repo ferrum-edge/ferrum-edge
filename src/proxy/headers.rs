@@ -320,6 +320,39 @@ pub fn is_early_data_request_header(name: &str) -> bool {
     field_names_equivalent_for_backends(name, "early-data")
 }
 
+/// Makes the HTTP/3 frontend the owner of `Early-Data` in a captured request
+/// block: every client spelling ([`is_early_data_request_header`]) is removed,
+/// and `early-data: 1` is written once when the request arrived in 0-RTT.
+///
+/// Runs at HTTP/3 ingress, before the block is stored on the request context,
+/// so every later consumer reads the gateway's value: the native, bridge and
+/// WebSocket builders (which also drop and re-write it themselves), the mesh
+/// and rotated-retry dispatches that go through the HTTP/1.1 / HTTP/2 backend
+/// boundary (which forwards `Early-Data` because there it is an upstream CDN's
+/// statement), and secondary requests such as `request_mirror` (issue #8053).
+/// Scans the field names once; collects only when a client copy is present.
+pub fn own_h3_early_data_request_header(headers: &mut http::HeaderMap, is_early_data: bool) {
+    if headers
+        .keys()
+        .any(|name| is_early_data_request_header(name.as_str()))
+    {
+        let client_copies: Vec<http::header::HeaderName> = headers
+            .keys()
+            .filter(|name| is_early_data_request_header(name.as_str()))
+            .cloned()
+            .collect();
+        for name in client_copies {
+            headers.remove(name);
+        }
+    }
+    if is_early_data {
+        headers.insert(
+            http::header::HeaderName::from_static("early-data"),
+            http::HeaderValue::from_static("1"),
+        );
+    }
+}
+
 /// Returns `true` for a request header name a plugin-owned gateway assertion
 /// (`claim_headers`, `output_claim_headers`, OPA `decision_request_headers`,
 /// mesh `outputClaimToHeaders`) may never use as its destination.

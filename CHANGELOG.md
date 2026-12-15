@@ -44,8 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the WebSocket handshake strip set now match ASCII case-insensitively with
   `_` read as `-`, as the forwarding headers already did, on every protocol
   path, request trailers, and `request_mirror` / `load_testing` secondaries.
-  The HTTP/3 builders also drop every client spelling of `Early-Data`
-  (`early_data`) before writing their own `Early-Data: 1`. Lowercase
+  HTTP/3 now owns `Early-Data` at ingress: every client spelling
+  (`early_data` included) is dropped and `Early-Data: 1` is recorded for a
+  0-RTT request, so mesh dispatch, retries rotated onto a non-H3 target and
+  `request_mirror` secondaries also carry the gateway's value (they previously
+  forwarded the client's copy and omitted the 0-RTT marker). Lowercase
   hyphenated names still take the exact match; the folded comparison runs only
   for a name of a member's length that carries an uppercase byte or `_`.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)

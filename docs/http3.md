@@ -1240,9 +1240,13 @@ application-layer admission control (there is no finite QUIC TLS byte cap). On
 accepted 0-RTT requests the gateway forwards `Early-Data: 1` to the backend
 (same shim as plain H3 / cross-protocol bridge) so origins can apply their own
 replay-safety policy. `Early-Data` is gateway-owned on every HTTP/3 backend
-path: a client copy is dropped first, in every spelling a CGI-style backend
-reads as the same field (`early_data`, `Early_Data`, any case), so the
-backend sees only the gateway's own value.
+path: at ingress the frontend drops every client copy, in every spelling a
+CGI-style backend reads as the same field (`early_data`, `Early_Data`, any
+case), and records `Early-Data: 1` for a 0-RTT request before any plugin runs.
+Native H3, the cross-protocol bridges, the WebSocket bridge, mesh (HBONE /
+Sidecar mTLS) dispatch, a retry rotated onto a non-H3 target, and
+`request_mirror` secondaries therefore all carry the gateway's value and
+never the client's (issue #8053).
 
 A request counts as early data only when the handshake was still pending
 when the accept loop checked it, right after accepting the request's stream.
