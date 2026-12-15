@@ -19983,6 +19983,9 @@ pub fn refresh_backend_gateway_assertion_headers(
         hop_limit::effective_outbound_proxy_hops(ctx),
         headers,
     );
+    // RFC 8470: a plugin pass cannot remove or contradict the early-data
+    // marker of a request classified as early data (issue #8053).
+    headers_mod::reassert_early_data_request_header_in_map(ctx.is_early_data, headers);
     let principal_username = ctx.backend_consumer_username().map(str::to_string);
     let external_identity = ctx.backend_authenticated_identity().map(str::to_string);
     let principal_custom_id = principal_username

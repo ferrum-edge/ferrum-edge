@@ -353,6 +353,40 @@ pub fn own_h3_early_data_request_header(headers: &mut http::HeaderMap, is_early_
     }
 }
 
+/// Re-asserts the RFC 8470 marker on an outbound request map after plugins
+/// ran: for a request the gateway classified as early data, every spelling
+/// of `Early-Data` collapses to exactly one `early-data: 1`, so a plugin that
+/// removed the marker or added `early_data: 0` beside it cannot make a
+/// backend read a replayable request as safe. A request that is not early
+/// data is left alone (issue #8053).
+///
+/// Called from every gateway-assertion refresh and from the HTTP/3 ladder at
+/// its hop-limit re-assertion point. The common already-canonical map pays one
+/// scan of the key lengths and allocates nothing.
+pub fn reassert_early_data_request_header_in_map(
+    is_early_data: bool,
+    headers: &mut std::collections::HashMap<String, String>,
+) {
+    if !is_early_data {
+        return;
+    }
+    let mut spellings = 0usize;
+    let mut canonical = false;
+    for (name, value) in headers.iter() {
+        if is_early_data_request_header(name) {
+            spellings += 1;
+            canonical = name == "early-data" && value == "1";
+        }
+    }
+    if spellings == 1 && canonical {
+        return;
+    }
+    if spellings > 0 {
+        headers.retain(|name, _| !is_early_data_request_header(name));
+    }
+    headers.insert("early-data".to_string(), "1".to_string());
+}
+
 /// Returns `true` for a request header name a plugin-owned gateway assertion
 /// (`claim_headers`, `output_claim_headers`, OPA `decision_request_headers`,
 /// mesh `outputClaimToHeaders`) may never use as its destination.

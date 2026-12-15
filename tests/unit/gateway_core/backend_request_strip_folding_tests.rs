@@ -20,6 +20,7 @@ use ferrum_edge::_test_support::{
 use ferrum_edge::config::env_config::EnvConfig;
 use ferrum_edge::config::types::{GatewayConfig, Proxy};
 use ferrum_edge::dns::{DnsCache, DnsConfig};
+use ferrum_edge::plugins::RequestContext;
 use ferrum_edge::proxy::ProxyState;
 use ferrum_edge::proxy::headers::{
     BACKEND_REQUEST_STRIP_HEADER_NAMES, SecondaryRequestHostPolicy,
@@ -27,7 +28,7 @@ use ferrum_edge::proxy::headers::{
     is_backend_request_strip_header, is_early_data_request_header,
     is_websocket_backend_request_strip_header, is_websocket_handshake_strip_header,
     merge_proxy_headers_and_strip_for_grpc, own_h3_early_data_request_header,
-    strip_backend_request_headers,
+    reassert_early_data_request_header_in_map, strip_backend_request_headers,
 };
 
 /// Every non-exact spelling a folding backend reads as `name`: all `-` as `_`,
@@ -453,4 +454,85 @@ async fn h3_plain_bridge_request_removes_underscore_spellings_and_client_early_d
             "H3 plain bridge (0-RTT={is_early_data}): {out:?}"
         );
     }
+}
+
+/// After plugins, an early-data request carries exactly one canonical marker
+/// whatever a plugin removed or added; any other request is left alone.
+#[test]
+fn early_data_marker_is_reasserted_after_plugins_only_for_early_data() {
+    // A plugin removed the marker.
+    let mut removed = HashMap::from([("accept".to_string(), "*/*".to_string())]);
+    reassert_early_data_request_header_in_map(true, &mut removed);
+    assert_eq!(removed.get("early-data").map(String::as_str), Some("1"));
+    assert_eq!(removed.len(), 2);
+
+    // A plugin added a contradicting spelling beside the gateway's value.
+    let mut contradicted = HashMap::from([
+        ("early-data".to_string(), "1".to_string()),
+        ("early_data".to_string(), "0".to_string()),
+        ("Early-Data".to_string(), "0".to_string()),
+    ]);
+    reassert_early_data_request_header_in_map(true, &mut contradicted);
+    assert_eq!(
+        contradicted,
+        HashMap::from([("early-data".to_string(), "1".to_string())])
+    );
+
+    // A plugin rewrote the value.
+    let mut rewritten = HashMap::from([("early-data".to_string(), "0".to_string())]);
+    reassert_early_data_request_header_in_map(true, &mut rewritten);
+    assert_eq!(rewritten.get("early-data").map(String::as_str), Some("1"));
+
+    // Not early data: nothing is added or removed here (HTTP/1.1 and HTTP/2
+    // forward an upstream statement; HTTP/3 already owned the field at ingress).
+    let mut untouched = HashMap::from([("early_data".to_string(), "1".to_string())]);
+    reassert_early_data_request_header_in_map(false, &mut untouched);
+    assert_eq!(
+        untouched,
+        HashMap::from([("early_data".to_string(), "1".to_string())])
+    );
+}
+
+/// The shared gateway-assertion refresh (deferred passes and the finalized
+/// egress overlay on every frontend) re-asserts the marker, so a deferred
+/// plugin cannot strip it from a mirror or a mesh dispatch either.
+#[test]
+fn gateway_assertion_refresh_reasserts_the_early_data_marker() {
+    let mut ctx = RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/".to_string());
+    ctx.is_early_data = true;
+    let mut outbound = HashMap::from([
+        ("accept".to_string(), "*/*".to_string()),
+        ("early_data".to_string(), "0".to_string()),
+    ]);
+    ferrum_edge::proxy::refresh_backend_gateway_assertion_headers(&ctx, &mut outbound);
+    let early: Vec<(&String, &String)> = outbound
+        .iter()
+        .filter(|(name, _)| is_early_data_request_header(name))
+        .collect();
+    assert_eq!(early, vec![(&"early-data".to_string(), &"1".to_string())]);
+
+    ctx.is_early_data = false;
+    let mut plain = HashMap::from([("accept".to_string(), "*/*".to_string())]);
+    ferrum_edge::proxy::refresh_backend_gateway_assertion_headers(&ctx, &mut plain);
+    assert!(!plain.keys().any(|name| is_early_data_request_header(name)));
+}
+
+/// The HTTP/3 ladder re-asserts the marker on the outbound map right after
+/// the request-phase plugins, beside the hop-limit re-assertion.
+#[test]
+fn h3_ladder_reasserts_the_early_data_marker_after_request_plugins() {
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http3/server.rs"),
+    )
+    .expect("read src/http3/server.rs");
+    let hops = source
+        .find("crate::proxy::hop_limit::reassert_outbound_proxy_hops(\n        crate::proxy::hop_limit::effective_outbound_proxy_hops(&ctx),")
+        .expect("H3 hop-limit re-assertion");
+    let max_forwards = source[hops..]
+        .find("apply_options_max_forwards(")
+        .expect("Max-Forwards decision follows the re-assertions");
+    assert!(
+        source[hops..hops + max_forwards].contains("reassert_early_data_request_header_in_map("),
+        "the H3 ladder must re-assert Early-Data after the request-phase plugins"
+    );
 }
