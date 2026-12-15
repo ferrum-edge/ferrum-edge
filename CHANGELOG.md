@@ -535,6 +535,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reference. See the upgrade guide (Gateway API Listener Certificates Fail Per
   Listener).
 
+- **Interim `1xx` responses from HTTP/3 backends are no longer taken as
+  the final response (#7828).** A `103 Early Hints`, `100 Continue` or
+  `102 Processing` from a native HTTP/3 backend became the client's response:
+  HTTP/1.1 clients got an empty `500`, HTTP/2 and HTTP/3 clients got the `1xx`
+  and a reset stream. The gateway now skips interim responses and returns the
+  final one, within the same response-header wait.
+
 - **Rebuild the route table when a reload only reorders regex routes.**
   Regex listen paths match first-wins in configuration order, but a file-mode
   reload that only permuted proxies with fixed `updated_at` values produced an
