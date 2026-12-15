@@ -5957,9 +5957,21 @@ paths:
         namespace holds specs require `?confirm_api_spec_deletion=true` in
         addition to `?confirm=true`.
 
+        An unconditional restore (no `If-Match`) on a store that cannot commit
+        it atomically (standalone MongoDB: neither `FERRUM_MONGO_REPLICA_SET`
+        nor a `?replicaSet=` URL option) is refused with `409` before anything
+        is deleted unless the request also carries `?confirm_non_atomic=true`.
+        Without multi-document transactions the proxies, plugin configs and
+        their associations are written in separate steps, so a gateway or data
+        plane that reloads during the restore may briefly serve routes without
+        their plugins. The clear deletes proxies before plugin configs and the
+        import writes global and proxy-group plugin configs (except
+        named-schema participants) before proxies; this narrows the window but
+        does not close it, and a route's proxy-scoped plugins still follow it.
+
         Accepts the same JSON format produced by `GET /backup`. Resources are
-        imported in dependency order (consumers & upstreams first, then proxies,
-        then plugin configs, then API specs). Every restored proxy, consumer,
+        imported in dependency order (consumers & upstreams first, then proxies
+        with their plugin configs and associations, then API specs). Every restored proxy, consumer,
         plugin config, and upstream must carry a non-empty `id` — the ids
         `GET /backup` always emits. `POST /batch` auto-generates omitted ids;
         restore does not, because repeating the same body would otherwise
@@ -6079,6 +6091,23 @@ paths:
             versioned `api_specs` section while the target namespace currently
             holds API specs. Without it, restore returns `409 Conflict` and
             deletes nothing.
+          schema:
+            type: boolean
+            enum: [true]
+        - name: confirm_non_atomic
+          in: query
+          required: false
+          description: |
+            Required (as `true`) for an unconditional restore (no `If-Match`)
+            on a store that cannot commit it atomically: standalone MongoDB
+            (neither `FERRUM_MONGO_REPLICA_SET` nor a `?replicaSet=` URL
+            option). Without it, restore returns `409 Conflict` and deletes
+            nothing, because a gateway or data plane that reloads during the
+            per-family writes may briefly serve routes without their plugins,
+            including authentication and access control. Ignored on stores
+            that commit atomically. A conditional restore (`If-Match`) on
+            standalone MongoDB is refused with `501` whether or not this
+            parameter is present.
           schema:
             type: boolean
             enum: [true]
@@ -6212,22 +6241,30 @@ paths:
           $ref: "#/components/responses/RequestTimeout"
         "409":
           description: >-
-            Restore refused because the backup omits the versioned `api_specs`
-            section while the target namespace currently holds API specs.
-            Nothing was deleted. Retry with `confirm_api_spec_deletion=true` or
-            restore from a backup that includes `api_specs`.
+            Restore refused before anything was deleted. Either the backup
+            omits the versioned `api_specs` section while the target namespace
+            currently holds API specs (retry with
+            `confirm_api_spec_deletion=true` or restore from a backup that
+            includes `api_specs`; the body carries `api_specs_at_risk`), or the
+            store cannot commit an unconditional restore atomically
+            (standalone MongoDB; retry with
+            `confirm_non_atomic=true` while no live gateway polls the database,
+            or configure a replica set). `confirmation_required` names the
+            query parameter that admits the restore.
           content:
             application/json:
               schema:
                 type: object
-                required: [error, api_specs_at_risk, confirmation_required]
+                required: [error, confirmation_required]
                 properties:
                   error:
                     type: string
                   api_specs_at_risk:
                     type: integer
+                    description: Present only on the `api_specs` refusal.
                   confirmation_required:
                     type: string
+                    enum: [confirm_api_spec_deletion=true, confirm_non_atomic=true]
                     example: confirm_api_spec_deletion=true
         "413":
           description: Request body too large (default max 100 MiB, configurable via FERRUM_ADMIN_RESTORE_MAX_BODY_SIZE_MIB), or on MongoDB backends a serialized `api_specs` document in a conditional restore exceeds the ~15 MiB BSON preflight limit

@@ -371,7 +371,21 @@ does not infer controller ownership from the class name spelling; disable
 independent `ferrum-mesh` release in the same cluster must set a unique
 `gatewayClass.name`; Helm ownership of the cluster-scoped object is
 intentional, and a later release must not force-import or skip-create to share
-another release's class.
+another release's class. A unique class name only avoids that Helm ownership
+conflict; it does not isolate the releases. Every Ferrum control plane accepts
+every `GatewayClass` whose `controllerName` is `ferrum.io/gateway-controller`,
+whatever its name, and programs the Gateways of any such class in the
+namespaces it watches. Separate releases by giving their control planes
+non-overlapping control-plane namespace scopes that cover their own Gateways:
+`FERRUM_NAMESPACE` (which defaults to `ferrum` in every release, not the
+release namespace) or `FERRUM_CP_NAMESPACES`. That scope is what a control
+plane serves its data planes; a data plane subscribing to a namespace outside it
+is refused. Leave `FERRUM_K8S_WATCH_NAMESPACES` unset so the controller watches
+exactly that scope. Setting it only changes which namespaces the controller
+watches, not which namespaces the control plane serves, so it cannot separate
+releases on its own. Running two Gateway API control planes over the same
+namespace is unsupported, because both would program and status-write the same
+Gateways and routes.
 
 The control plane is held to the CP gRPC transport check at render time: a
 non-loopback, non-zero `FERRUM_CP_GRPC_LISTEN_ADDR` (default
@@ -1548,6 +1562,14 @@ ignored; gateway-to-mesh identity remains refused until an authoritative databas
 Ferrum Edge can discover upstream targets directly from Kubernetes `EndpointSlice` objects. When you use that feature, the service account needs permission to list EndpointSlices in the target namespace.
 
 The gateway calls the in-cluster API server (`KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT`, else `https://kubernetes.default.svc`) with the pod's projected service-account token and verifies the API server certificate against the mounted service-account CA, `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`, as Kubernetes client libraries do in-cluster (plus `FERRUM_TLS_CA_BUNDLE_PATH` when that is configured, so an API endpoint it already verified keeps working). All Kubernetes upstreams share one such client and connection pool. No extra TLS configuration is needed, and you should not point `FERRUM_TLS_CA_BUNDLE_PATH` at the cluster CA for discovery: that setting replaces the trust roots of every outbound plugin and backend TLS call. The CA file is re-read on each poll, so a cluster CA rotation is picked up without a restart. If the file is absent (service-account automount disabled), discovery falls back to the gateway's shared outbound trust store; an unreadable or invalid file fails the poll and keeps the last-known targets. `FERRUM_TLS_NO_VERIFY=true` still disables verification gateway-wide. A failed poll logs the transport cause (for example the certificate verification error) without the request URL.
+
+Discovery does not read a kubeconfig: `KUBECONFIG`, `~/.kube/config` and `FERRUM_K8S_KUBECONFIG_PATH` (which configures only the Gateway API / Istio CRD controller) are ignored. To run a gateway outside the cluster against a cluster whose pod IPs it can route to, set:
+
+- `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT` to the API server's address. Without both, discovery dials `https://kubernetes.default.svc`.
+- `KUBE_TOKEN` to a bearer token allowed to list EndpointSlices, for example from `kubectl create token <serviceaccount>`. It is read from the process environment, not from `ferrum.conf`, and only when the service-account token file (`/var/run/secrets/kubernetes.io/serviceaccount/token`) does not exist. A token file that exists but cannot be read fails the poll instead. The environment cannot change after the gateway starts, so the token must stay valid for the life of the process: `kubectl create token` issues a one-hour token by default, after which every poll fails with `401` and the upstream keeps its last-known targets until a restart. Ask for a longer `--duration` (the API server may cap it), or use the token file below. The external-secret suffixes (`_FILE`, `_VAULT`, `_AWS`, `_AZURE`, `_GCP`) do not apply, because only `FERRUM_*` variables are resolved; treat the process environment as holding a credential.
+- `FERRUM_TLS_CA_BUNDLE_PATH` to a bundle containing the API server's CA, since there is no mounted `ca.crt` outside a pod. That bundle replaces the trust roots of every outbound plugin and backend TLS call, so include any public roots those calls need.
+
+Where you can write to that path (for example a container run outside the cluster), prefer placing a `token` and `ca.crt` at `/var/run/secrets/kubernetes.io/serviceaccount/` instead of `KUBE_TOKEN` and `FERRUM_TLS_CA_BUNDLE_PATH`. Both files are re-read on every poll, so a token you rotate there is picked up without a restart, and the `ca.crt` is trusted for discovery only, leaving every other outbound call's trust roots unchanged.
 
 Eligibility matches the Kubernetes controller path: endpoints with `conditions.terminating=true` are never routable (including `publishNotReadyAddresses`-style `ready=true` while terminating), explicitly non-serving endpoints are skipped, and omitted `ready`/`serving` fields follow Kubernetes tri-state defaults (missing `conditions` is eligible). Snapshot ingestion recomputes the published load-balancer target set, so an endpoint that transitions to terminating or non-serving is removed atomically on the next successful poll without affecting healthy peers.
 

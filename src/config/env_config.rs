@@ -8944,6 +8944,9 @@ impl EnvConfig {
         // A TLS source must not select material of another kind (issue #5959).
         self.validate_tls_source_field_kinds()?;
 
+        // ACME auto-renewal on a build without the `acme` feature (#7705).
+        self.validate_acme_renewal_feature()?;
+
         // ACME auto-renewal in a mode that never runs the scheduler (#7251).
         self.validate_acme_renewal_mode()?;
 
@@ -8954,6 +8957,34 @@ impl EnvConfig {
         self.validate_acme_renewal_challenge_type()?;
 
         Ok(())
+    }
+
+    /// Refuse `FERRUM_ACME_AUTO_RENEW_ENABLED=true` on a binary built without
+    /// the `acme` Cargo feature (issue #7705).
+    ///
+    /// Such a binary has no renewal scheduler: it used to log one warning and
+    /// start healthy, so certificates expired while `ferrum-edge validate`
+    /// reported success. Like the mode and challenge-type checks, automation
+    /// that cannot renew must not start silently.
+    pub fn validate_acme_renewal_feature(&self) -> Result<(), String> {
+        Self::acme_renewal_feature_check(self.acme_auto_renew_enabled, cfg!(feature = "acme"))
+    }
+
+    /// Feature-independent core of [`Self::validate_acme_renewal_feature`], so
+    /// both outcomes are testable from either build.
+    pub fn acme_renewal_feature_check(
+        auto_renew_enabled: bool,
+        acme_feature_compiled: bool,
+    ) -> Result<(), String> {
+        if !auto_renew_enabled || acme_feature_compiled {
+            return Ok(());
+        }
+        Err(
+            "FERRUM_ACME_AUTO_RENEW_ENABLED=true requires a build with the `acme` Cargo feature; \
+             this binary was built without it, so it has no renewal scheduler and certificates \
+             would silently stop renewing"
+                .to_string(),
+        )
     }
 
     /// Refuse `FERRUM_ACME_AUTO_RENEW_ENABLED=true` in a mode that never runs
