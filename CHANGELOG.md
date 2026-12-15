@@ -528,6 +528,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   say `bytes (UTF-8)` and the size-limit tables say "UTF-8 bytes"; credential
   values keep their character limits. No limit changed.
 
+- **Mesh config re-applies no longer warn about Ferrum-generated proxies
+  (#7770).** The generated plaintext mesh proxies (`__mesh-inbound-…`,
+  `__mesh-outbound-…`, east-west passthrough and the HBONE/TCP/UDP relays) set
+  `backend_tls_verify_server_cert: false`, so every re-apply of a changed mesh
+  config (a SIGHUP with edited content, a federation poll that changed the
+  trust set) logged one `Config field validation` WARN per generated proxy,
+  naming a field the operator cannot change. The re-apply validator now skips
+  that one finding for the mesh-generated proxies the materialization pass
+  trusts; operator proxies still get it. The flag stays `false` on the
+  generated proxies, so their reqwest clients do not load the backend CA
+  bundle for a backend that never speaks TLS.
+
 - **Gateway API: a route whose generated listen path the data plane refuses no
   longer stops configuration for the whole Gateway.** An HTTPRoute or GRPCRoute
   that translates to a listen path longer than 500 bytes, a non-canonical path,

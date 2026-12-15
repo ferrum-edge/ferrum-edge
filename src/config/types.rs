@@ -9272,6 +9272,20 @@ impl Proxy {
         };
     }
 
+    /// The field finding for `backend_tls_verify_server_cert: false` on a
+    /// plaintext scheme, where there is no TLS to verify. `None` when the flag
+    /// is on or the scheme is TLS.
+    pub(crate) fn plaintext_verify_opt_out_finding(&self) -> Option<String> {
+        if self.backend_tls_verify_server_cert || self.effective_scheme().is_tls_backend() {
+            return None;
+        }
+        let scheme = self.scheme_display();
+        Some(format!(
+            "backend_tls_verify_server_cert cannot be set to false when backend_scheme is \
+             {scheme:?} — there is no TLS to verify on plaintext schemes"
+        ))
+    }
+
     /// Human-readable scheme for error messages. Returns `"<unset>"` before
     /// normalization has resolved the default, so errors point operators at
     /// the missing field without pretending a value exists.
@@ -9966,11 +9980,8 @@ impl Proxy {
                      dtls)"
                 ));
             }
-            if !self.backend_tls_verify_server_cert {
-                errors.push(format!(
-                    "backend_tls_verify_server_cert cannot be set to false when backend_scheme is \
-                     {scheme:?} — there is no TLS to verify on plaintext schemes"
-                ));
+            if let Some(finding) = self.plaintext_verify_opt_out_finding() {
+                errors.push(finding);
             }
         }
 
@@ -12443,6 +12454,26 @@ impl GatewayConfig {
             cert_expiry_warning_days,
             backend_allow_ips,
             FieldCheckScope::Load,
+            &|_| false,
+        )
+    }
+
+    /// [`Self::validate_all_fields_with_ip_policy`] without the plaintext
+    /// `backend_tls_verify_server_cert: false` finding for proxies that
+    /// `generated` selects. Mesh-generated plaintext proxies set the flag to
+    /// `false` on purpose: with it on, building their reqwest client would load
+    /// the backend CA bundle for a backend that never speaks TLS (issue #7770).
+    pub fn validate_all_fields_with_ip_policy_for_generated(
+        &self,
+        cert_expiry_warning_days: u64,
+        backend_allow_ips: &crate::config::BackendEgressPolicy,
+        generated: &dyn Fn(&Proxy) -> bool,
+    ) -> Result<(), Vec<String>> {
+        self.validate_all_fields_with_ip_policy_inner(
+            cert_expiry_warning_days,
+            backend_allow_ips,
+            FieldCheckScope::Load,
+            generated,
         )
     }
 
@@ -12467,6 +12498,7 @@ impl GatewayConfig {
             cert_expiry_warning_days,
             backend_allow_ips,
             FieldCheckScope::Admission,
+            &|_| false,
         )
     }
 
@@ -12492,6 +12524,7 @@ impl GatewayConfig {
             crate::tls::DEFAULT_CERT_EXPIRY_WARNING_DAYS,
             &crate::config::BackendEgressPolicy::unrestricted(),
             FieldCheckScope::NodeIndependent,
+            &|_| false,
         )
     }
 
@@ -12500,6 +12533,7 @@ impl GatewayConfig {
         cert_expiry_warning_days: u64,
         backend_allow_ips: &crate::config::BackendEgressPolicy,
         scope: FieldCheckScope,
+        generated: &dyn Fn(&Proxy) -> bool,
     ) -> Result<(), Vec<String>> {
         let node_local = scope != FieldCheckScope::NodeIndependent;
         let mut errors = Vec::new();
@@ -12560,7 +12594,12 @@ impl GatewayConfig {
             } else {
                 proxy.validate_fields_without_node_local_material()
             };
-            if let Err(errs) = result {
+            if let Err(mut errs) = result {
+                if generated(proxy)
+                    && let Some(inert) = proxy.plaintext_verify_opt_out_finding()
+                {
+                    errs.retain(|e| *e != inert);
+                }
                 for e in errs {
                     errors.push(format!("Proxy {:?}: {}", proxy.id, e));
                 }
