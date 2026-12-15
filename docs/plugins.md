@@ -6388,7 +6388,11 @@ A `grpc-web-text` body must be a total base64 parse (one run, or concatenated
 independently padded flush segments); a body that is not is refused with that
 same 400 before dispatch, even when its raw bytes happen to form valid native
 gRPC frames, so binary framing cannot reach the backend undecoded under a text
-media type.
+media type. The decoded size is reserved against the request-decode budget
+(`FERRUM_REQUEST_DECODE_MAX_TOTAL_BYTES`) before the decode allocates it and
+stays reserved until the buffered-request charge covers the translated body. A
+budget refusal is the gateway-local capacity terminal (`503` /
+`RESOURCE_EXHAUSTED`), never a client `400`, and nothing is dispatched.
 **Request trailer frames.** A gRPC-Web client cannot emit HTTP/2 trailers, so it
 encodes end-of-stream metadata as a final `0x80` frame in the request body.
 Ferrum splits that frame off the message frames, validates it, and re-emits it
@@ -8115,7 +8119,7 @@ Provider objects require `kind` and `config`; unknown keys in the envelope or in
 
 `metrics.disabled_metrics` accepts `ALL_METRICS`, `REQUEST_COUNT`, `REQUEST_DURATION`, `REQUEST_SIZE`, `RESPONSE_SIZE`, `TCP_OPENED_CONNECTIONS`, `TCP_CLOSED_CONNECTIONS`, `TCP_SENT_BYTES`, `TCP_RECEIVED_BYTES`, `GRPC_REQUEST_MESSAGES`, `GRPC_RESPONSE_MESSAGES`, or the corresponding `ferrum_mesh_*` names. Selectors are trimmed and case-insensitive. Unknown names fail direct construction; Istio translation separately warns and omits recognized families Ferrum does not emit.
 
-Each `metrics.tag_overrides` entry requires `name` and `operation`; optional `metric` uses the same selectors, with omitted/null meaning all metrics. Names and rename targets must belong to the fixed mesh label vocabulary (Istio underscore or Ferrum `mesh.*` spelling), which includes `grpc_response_status` for the HTTP/gRPC families. Operations are `remove`, `rename` with string `new_name`, `set` with string `value` (at most 256 UTF-8 bytes), or `set_expr` with exactly one of string `cel` or compiled `expression` (supplying both is rejected). CEL uses the [bounded mesh attribute language](mesh.md#telemetry-api): at most 512 source bytes, 32 tokens, depth 8, and 24 AST nodes. Compiled ASTs require the operation-specific fields shown in OpenAPI and reject unknown fields. HTTP-only attributes cannot target TCP or all metrics. At most 128 entries and 16384 encoded plan bytes are admitted per instance and across the surviving effective family plans. Later instances replace only the families they configure.
+Each `metrics.tag_overrides` entry requires `name` and `operation`; optional `metric` uses the same selectors, with omitted/null meaning all metrics. Names and rename targets must belong to the fixed mesh label vocabulary (Istio underscore or Ferrum `mesh.*` spelling), which includes `grpc_response_status` for the HTTP/gRPC families. The `reporter` label (`source` / `destination`, issue #8057) is not in that vocabulary: it is fixed by the hop's direction, and an override naming it is rejected. Operations are `remove`, `rename` with string `new_name`, `set` with string `value` (at most 256 UTF-8 bytes), or `set_expr` with exactly one of string `cel` or compiled `expression` (supplying both is rejected). CEL uses the [bounded mesh attribute language](mesh.md#telemetry-api): at most 512 source bytes, 32 tokens, depth 8, and 24 AST nodes. Compiled ASTs require the operation-specific fields shown in OpenAPI and reject unknown fields. HTTP-only attributes cannot target TCP or all metrics. At most 128 entries and 16384 encoded plan bytes are admitted per instance and across the surviving effective family plans. Later instances replace only the families they configure.
 
 The HTTP-family service graph records each terminal client transaction once across effective instances, using final metadata and the memoized execution triggers. HTTP errors, transport/body failures, and nonzero finalized gRPC status contribute to error totals; mirror attempts are excluded. Each configured tracing exporter remains independent.
 

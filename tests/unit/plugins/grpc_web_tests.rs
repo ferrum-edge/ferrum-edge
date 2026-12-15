@@ -2935,6 +2935,160 @@ fn final_trailer_reconciliation_is_bounded_for_binary_and_text() {
     assert!(live_payload.contains("request-id: mutated\r\n"));
 }
 
+/// #8060: the mesh-mTLS translated gRPC-Web reframe records the status its
+/// rebuilt trailer frame carries, as the direct gRPC and H3 bridge buffered
+/// reframes do (#7811). Before the fix the mesh path built the frame but
+/// recorded nothing, so logs and gRPC status metrics had no `grpc_status`.
+#[test]
+fn mesh_translated_reframe_records_the_trailer_frame_grpc_status() {
+    use ferrum_edge::_test_support::{
+        build_trailer_frame, reconcile_mesh_translated_grpc_web_body_for_test,
+    };
+    use ferrum_edge::plugins::grpc_web::{
+        bridge_backend_trailer_provenance_for_frame, capture_bridged_trailer_split_for_policy,
+        promote_bridged_trailer_provenance,
+    };
+
+    let backend_trailers = HashMap::from([
+        ("grpc-status".to_string(), "5".to_string()),
+        ("grpc-message".to_string(), "missing".to_string()),
+    ]);
+    // What the sidecar mesh-mTLS dispatch hands back: trailer provenance on the
+    // internal bridge headers and the trailers folded into the header map.
+    let mut response_headers = HashMap::from([(
+        "content-type".to_string(),
+        "application/grpc-web".to_string(),
+    )]);
+    bridge_backend_trailer_provenance_for_frame(&mut response_headers, &backend_trailers);
+    response_headers.extend(backend_trailers.clone());
+    let split =
+        capture_bridged_trailer_split_for_policy(&response_headers).expect("bridged trailer split");
+
+    let mut ctx = create_grpc_web_context("application/grpc-web");
+    promote_bridged_trailer_provenance(&mut ctx.metadata, &mut response_headers);
+    assert!(!ctx.metadata.contains_key("grpc_status"));
+
+    // A body whose trailer frame does not match the reconciled trailers yet.
+    let mut body = vec![0x00, 0x00, 0x00, 0x00, 0x04];
+    body.extend_from_slice(b"pong");
+    body.extend(build_trailer_frame(&HashMap::from([(
+        "grpc-status".to_string(),
+        "0".to_string(),
+    )])));
+    let mut body = bytes::Bytes::from(body);
+    let mut response_status = 200u16;
+
+    let refused = reconcile_mesh_translated_grpc_web_body_for_test(
+        &mut ctx,
+        &mut response_status,
+        &mut body,
+        &mut response_headers,
+        split,
+    );
+    assert!(!refused, "an in-ceiling reframe is not a capacity terminal");
+    let payload = trailing_grpc_web_trailer_payload(&body);
+    assert!(
+        payload.contains("grpc-status: 5\r\n"),
+        "the client receives the backend status: {payload:?}"
+    );
+    assert_eq!(
+        ctx.metadata.get("grpc_status").map(String::as_str),
+        Some("5"),
+        "the recorded status must be the one in the client-visible trailer frame"
+    );
+    assert_eq!(
+        response_headers
+            .get("content-length")
+            .and_then(|value| value.parse::<usize>().ok()),
+        Some(body.len())
+    );
+}
+
+/// A response-phase plugin rejection replaces a response whose status the
+/// reframe already recorded (#8060): logs and metrics take the rejection's own
+/// status, never the replaced response's.
+#[tokio::test]
+async fn response_rejection_replaces_a_recorded_grpc_status() {
+    use ferrum_edge::_test_support::{
+        build_trailer_frame, finalize_plugin_rejection_parts_for_test,
+    };
+
+    // A gRPC-Web error document: the status rides in the body's trailer frame.
+    let mut ctx = create_grpc_web_context("application/grpc-web");
+    ctx.metadata
+        .insert("grpc_status".to_string(), "0".to_string());
+    let frame = build_trailer_frame(&HashMap::from([
+        ("grpc-status".to_string(), "7".to_string()),
+        ("grpc-message".to_string(), "denied".to_string()),
+    ]));
+    let headers = HashMap::from([(
+        "content-type".to_string(),
+        "application/grpc-web+proto".to_string(),
+    )]);
+    finalize_plugin_rejection_parts_for_test(&[], &mut ctx, 200, frame, headers).await;
+    assert_eq!(
+        ctx.metadata.get("grpc_status").map(String::as_str),
+        Some("7")
+    );
+
+    // The gRPC-Web writer strips a `grpc-status` header, so the body trailer
+    // frame the client receives wins over a header claiming success.
+    let mut ctx = create_grpc_web_context("application/grpc-web");
+    let frame = build_trailer_frame(&HashMap::from([(
+        "grpc-status".to_string(),
+        "7".to_string(),
+    )]));
+    let headers = HashMap::from([
+        (
+            "content-type".to_string(),
+            "application/grpc-web+proto".to_string(),
+        ),
+        ("grpc-status".to_string(), "0".to_string()),
+    ]);
+    finalize_plugin_rejection_parts_for_test(&[], &mut ctx, 200, frame, headers).await;
+    assert_eq!(
+        ctx.metadata.get("grpc_status").map(String::as_str),
+        Some("7")
+    );
+
+    // A trailers-only rejection carries the status in its headers.
+    let mut ctx = create_grpc_web_context("application/grpc-web");
+    ctx.metadata
+        .insert("grpc_status".to_string(), "0".to_string());
+    let headers = HashMap::from([
+        ("content-type".to_string(), "application/grpc".to_string()),
+        ("grpc-status".to_string(), "16".to_string()),
+        ("grpc-message".to_string(), "expired".to_string()),
+    ]);
+    finalize_plugin_rejection_parts_for_test(&[], &mut ctx, 200, Vec::new(), headers).await;
+    assert_eq!(
+        ctx.metadata.get("grpc_status").map(String::as_str),
+        Some("16")
+    );
+    assert_eq!(
+        ctx.metadata.get("grpc_message").map(String::as_str),
+        Some("expired")
+    );
+
+    // A rejection that names no gRPC status leaves none recorded rather than
+    // keeping the replaced response's success.
+    let mut ctx = create_grpc_web_context("application/grpc-web");
+    ctx.metadata
+        .insert("grpc_status".to_string(), "0".to_string());
+    ctx.metadata
+        .insert("grpc_message".to_string(), "ok".to_string());
+    finalize_plugin_rejection_parts_for_test(
+        &[],
+        &mut ctx,
+        403,
+        br#"{"error":"blocked"}"#.to_vec(),
+        HashMap::new(),
+    )
+    .await;
+    assert!(!ctx.metadata.contains_key("grpc_status"));
+    assert!(!ctx.metadata.contains_key("grpc_message"));
+}
+
 /// Mesh-mTLS translated path must discard trailer-only names from initial
 /// headers after syncing the body trailer frame (H1/H2/H3 parity).
 #[test]
@@ -5888,4 +6042,201 @@ async fn buffered_translation_keeps_data_frames_with_high_payload_bytes() {
     assert!(!take_buffered_response_capacity_refusal_pending_for_test(
         &mut ctx
     ));
+}
+
+// ── Text-mode representation check without a whole-body decode (issue #7811) ──
+
+/// The text-mode representation check decodes and parses in bounded chunks
+/// instead of materializing the decoded body. It must answer exactly what the
+/// whole-body reference (decode, then parse the binary grammar) answers, for
+/// valid bodies, every truncation of them, and the shapes the grammar refuses.
+#[test]
+fn text_mode_frame_check_matches_the_whole_body_reference() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use ferrum_edge::_test_support::grpc_web_text_frames_verdicts_for_test as verdicts;
+
+    fn frame(flag: u8, len: usize, fill: u8) -> Vec<u8> {
+        let mut out = vec![flag];
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+        out.extend(std::iter::repeat_n(fill, len));
+        out
+    }
+    fn concat(parts: &[Vec<u8>]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    let big = 9_000; // spans several 3 KiB decode chunks
+    let bodies: Vec<Vec<u8>> = vec![
+        frame(0x00, 0, 0),
+        frame(0x00, 5, b'a'),
+        frame(0x01, big, b'b'),
+        concat(&[frame(0x00, 3, b'c'), frame(0x80, 20, b'd')]),
+        concat(&[frame(0x00, big, b'e'), frame(0x81, 0, 0)]),
+        concat(&[
+            frame(0x00, 1, b'f'),
+            frame(0x00, big, b'g'),
+            frame(0x80, 7, b'h'),
+        ]),
+        frame(0x80, 4, b'i'),
+        // A trailer that is not last.
+        concat(&[frame(0x80, 2, b'j'), frame(0x00, 2, b'k')]),
+        // Two trailers.
+        concat(&[frame(0x80, 2, b'l'), frame(0x80, 2, b'm')]),
+        // Undefined flag.
+        frame(0x02, 3, b'n'),
+        // Declared length beyond the body.
+        {
+            let mut f = frame(0x00, 10, b'o');
+            f.truncate(12);
+            f
+        },
+    ];
+
+    let mut cases: Vec<Vec<u8>> = Vec::new();
+    for body in &bodies {
+        // One padded run.
+        cases.push(STANDARD.encode(body).into_bytes());
+        // Each byte its own flush: maximal interior padding.
+        cases.push(
+            body.iter()
+                .flat_map(|byte| STANDARD.encode([*byte]).into_bytes())
+                .collect(),
+        );
+        // A flush at every frame-ish boundary of 7 bytes.
+        cases.push(
+            body.chunks(7)
+                .flat_map(|chunk| STANDARD.encode(chunk).into_bytes())
+                .collect(),
+        );
+        // Truncations at whole groups, and one that is not a multiple of four.
+        let encoded = STANDARD.encode(body).into_bytes();
+        for cut in [4usize, 8, 4096, 4100, 8192] {
+            if cut < encoded.len() {
+                cases.push(encoded[..cut].to_vec());
+            }
+        }
+        if encoded.len() > 1 {
+            cases.push(encoded[..encoded.len() - 1].to_vec());
+        }
+        // Trailing bytes after the body.
+        let mut extra = body.clone();
+        extra.push(0);
+        cases.push(STANDARD.encode(&extra).into_bytes());
+    }
+    cases.push(Vec::new());
+    cases.push(b"{\"a\":1}".to_vec());
+    cases.push(b"AA=B".to_vec());
+    cases.push(b"AAAA====".to_vec());
+    // Non-canonical trailing bits in a padded group.
+    cases.push(b"AB==".to_vec());
+
+    let mut accepted = 0;
+    for case in &cases {
+        let (streamed, reference) = verdicts(case);
+        assert_eq!(
+            streamed,
+            reference,
+            "text-mode check disagrees with the whole-body reference for {:?}",
+            String::from_utf8_lossy(&case[..case.len().min(64)])
+        );
+        accepted += usize::from(reference);
+    }
+    assert!(
+        accepted >= 15,
+        "the case set must exercise accepting bodies too"
+    );
+}
+
+/// #7811: a text-mode request decode is charged to the request-decode budget
+/// before it allocates. A refused charge is the gateway's `503` /
+/// `RESOURCE_EXHAUSTED` capacity terminal, never a client `400` and never
+/// untranslated base64 at the backend. An admitted decode hands its charge to
+/// the transform chain, which holds it until the replacement is covered.
+#[tokio::test]
+async fn text_mode_request_decode_is_charged_and_refused_at_capacity() {
+    use ferrum_edge::_test_support::{
+        ResponseBufferBudgetProbe, bind_grpc_web_request_decode_budget_for_test,
+        with_replacement_decode_charge_for_test,
+    };
+
+    // The smallest isolated budget: one reservation block.
+    let probe: &'static ResponseBufferBudgetProbe =
+        Box::leak(Box::new(ResponseBufferBudgetProbe::new(0, 0)));
+    let idle = probe.available_bytes();
+    assert!(idle > 0);
+    let mut plugin = GrpcWebPlugin::new(&json!({})).unwrap();
+    bind_grpc_web_request_decode_budget_for_test(&mut plugin, probe);
+    let raw = request_frame(0x00, b"hello");
+    let wire = grpc_web_text_body(&raw);
+
+    async fn start(
+        plugin: &GrpcWebPlugin,
+    ) -> (
+        ferrum_edge::plugins::RequestContext,
+        std::collections::HashMap<String, String>,
+    ) {
+        let mut ctx = create_grpc_web_context("application/grpc-web-text+proto");
+        assert!(matches!(
+            plugin.on_request_received(&mut ctx).await,
+            PluginResult::Continue
+        ));
+        let mut headers = ctx.headers.clone();
+        assert!(matches!(
+            plugin.before_proxy(&mut ctx, &mut headers).await,
+            PluginResult::Continue
+        ));
+        (ctx, headers)
+    }
+
+    // Admitted: the charge outlives the transform inside the chain's scope.
+    let (mut ctx, headers) = start(&plugin).await;
+    let (transformed, charge) = with_replacement_decode_charge_for_test(
+        plugin.transform_request_body_with_context(&mut ctx, &wire, None, &headers),
+    )
+    .await;
+    assert_eq!(transformed.as_deref(), Some(raw.as_slice()));
+    assert!(charge.is_some(), "the decode charge must be handed off");
+    assert!(
+        probe.available_bytes() < idle,
+        "the decode stays charged until the chain releases it"
+    );
+    drop(charge);
+    assert_eq!(probe.available_bytes(), idle);
+    assert!(matches!(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, &raw)
+            .await,
+        PluginResult::Continue
+    ));
+
+    // Refused: the only block is held elsewhere.
+    let held = probe
+        .try_reserve(1)
+        .expect("the idle budget admits one block");
+    let (mut ctx, headers) = start(&plugin).await;
+    let transformed = plugin
+        .transform_request_body_with_context(&mut ctx, &wire, None, &headers)
+        .await;
+    assert!(
+        transformed.is_none(),
+        "nothing may be decoded past the budget"
+    );
+    let outcome = plugin
+        .on_final_request_body_with_context(&mut ctx, &headers, &wire)
+        .await;
+    match outcome {
+        PluginResult::Reject {
+            status_code,
+            body,
+            headers,
+        } => {
+            assert_eq!(status_code, 503);
+            assert!(body.contains("capacity"), "{body}");
+            assert_eq!(headers.get("grpc-status").map(String::as_str), Some("8"));
+        }
+        other => panic!("expected the capacity terminal, got {other:?}"),
+    }
+    drop(held);
+    assert_eq!(probe.available_bytes(), idle);
 }
