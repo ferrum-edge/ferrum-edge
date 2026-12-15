@@ -38,6 +38,141 @@ deploying a build from `main`.
 These changes are on `main` and ship in the next 1.x release. Some refuse a
 configuration that 1.1.1 accepted; check each section before upgrading.
 
+### Backend path with a query, fragment or whitespace is refused (#7678)
+
+**Breaking.** A proxy `backend_path` or an upstream target `path` that
+contains `?`, `#` or a whitespace character (including non-ASCII whitespace
+such as a no-break space) is now refused on every operator entry point.
+
+**Who is affected.** Any deployment with such a value in a file-mode config,
+in a database (database and CP modes), in a `GET /backup` export it may
+restore, or in the `x-ferrum-proxy` / `x-ferrum-upstream` extension of a
+stored API spec.
+
+**What 1.1.1 does with such a path.** The proxy appends the forwarded request
+path to the base path as text and then parses the result as a URL, so the
+value never worked as a base path:
+
+- `?`: everything after it, including the forwarded path, becomes the backend
+  query string. `backend_path: /base?k=v` sends a request for `/q/x?c=1` to
+  path `/base` with query `k=v/x?c=1`.
+- `#`: everything after it, including the forwarded path and the client's
+  query string, is a fragment and is not sent. `backend_path: /base#frag`
+  sends `/base`.
+- Whitespace: the HTTP/1.1 backend client removes an ASCII tab, CR or LF
+  (`/a<TAB>b` sends `/ab/...`), trims a space at the very end of the URL (a
+  trailing space on a fully stripped request with no query), and
+  percent-encodes any other space or non-ASCII whitespace (`%20`, ...). The
+  direct HTTP/2 and Unix-socket backend clients refuse an ASCII space, tab, CR
+  or LF in the URL and answer `502`.
+
+**What changes on upgrade.**
+
+- File mode: startup, SIGHUP reload and `ferrum-edge validate` fail with
+  ``Configuration validation failed: N backend path(s) are not a path prefix:
+  Proxy <redacted scalar>: backend_path must be a path prefix: it must not
+  contain `?`, `#` or whitespace (query strings and fragments are not
+  supported)`` (for a target: ``Upstream <redacted scalar>: targets[N].path
+  must be a path prefix: ...``). The startup diagnostic withholds the resource
+  id; the field name and rule are shown. A failed SIGHUP reload keeps serving
+  the previous config. No stored-row warning is logged for a refused file.
+- Admin API: `POST` / `PUT` of a proxy or upstream return `400` with
+  ``Invalid proxy fields: backend_path must be a path prefix: ...`` or
+  ``Invalid upstream fields: targets[N].path must be a path prefix: ...``.
+  A `PUT` of an existing row that still carries such a path is refused even
+  when it changes another field, so fix the path in the same request.
+  `POST /batch` returns `400` with `"error": "Batch validation failed"` and
+  the bare field error (without the `Invalid proxy fields:` /
+  `Invalid upstream fields:` prefix), prefixed ``Proxy '<id>':`` or
+  ``Upstream '<id>':``, in `validation_errors`. `POST /api-specs` and `PUT /api-specs/{id}` return
+  `422` with `"error": "Spec validation failed"` and the refusal in
+  `failures`.
+- `POST /restore` and `ferrum-edge validate -m database --backup <file>` (or
+  `-m cp`) refuse a backup that carries such a path, including inside a stored
+  API spec document.
+- Rows already stored in a database or received from a CP keep loading and
+  route exactly as on 1.1.1. Each database, CP and DP config load logs a WARN
+  for each affected proxy or upstream (never per request), for example
+  ``stored proxy `backend_path` contains `?`, `#` or whitespace, which is not a
+  path prefix (issue #7678); the stored value is still loaded, but the next
+  Admin API write to this proxy is refused until `backend_path` is fixed ...``
+  with `proxy_id` (or `upstream_id`, plus the first affected
+  `targets[N].path` and an `affected_targets` count), `namespace` and `field`.
+  The path value is not logged.
+
+**How to check before upgrading.**
+
+- File mode: run the new binary's `ferrum-edge validate -m file -c <config
+  file>` with the deployment's settings (`-s`) or environment.
+- Database and CP modes: take a `GET /backup` export and run the new binary's
+  `ferrum-edge validate -m database --backup backup.json` (`-m cp` on a control
+  plane) with the deployment's environment. This applies the `POST /restore`
+  admission checks that do not need the target database, which include this
+  one for proxies, upstream targets and stored API spec documents, with any
+  whitespace. `GET /backup` exports one namespace (the `X-Ferrum-Namespace`
+  header, default `ferrum`), so take and check one export per namespace in
+  use. Take each export while the database is reachable and without a
+  `resources` filter: an export served from the cached config during a
+  database outage has no `api_specs` section, so it cannot check stored specs.
+- Or query the database directly. These find `?`, `#` and ASCII whitespace
+  (space, tab, CR, LF) in proxy and upstream rows only. They do not look
+  inside stored API spec documents, which `POST /restore` also checks (a spec
+  can still carry the old path after its proxy was fixed directly), so use the
+  backup check above for every namespace that has API specs:
+
+  PostgreSQL:
+
+  ```sql
+  SELECT namespace, id FROM proxies WHERE backend_path ~ '[?#[:space:]]';
+  SELECT DISTINCT u.namespace, u.id
+    FROM upstreams u, json_array_elements(u.targets::json) AS t
+   WHERE t->>'path' ~ '[?#[:space:]]';
+  ```
+
+  MySQL:
+
+  ```sql
+  SELECT namespace, id FROM proxies WHERE backend_path REGEXP '[?#[:space:]]';
+  SELECT DISTINCT u.namespace, u.id
+    FROM upstreams u,
+         JSON_TABLE(u.targets, '$[*]' COLUMNS (path TEXT PATH '$.path')) AS t
+   WHERE t.path REGEXP '[?#[:space:]]';
+  ```
+
+  SQLite:
+
+  ```sql
+  SELECT namespace, id FROM proxies
+   WHERE backend_path GLOB '*[?#' || char(9, 10, 13, 32) || ']*';
+  SELECT DISTINCT u.namespace, u.id
+    FROM upstreams u, json_each(u.targets) AS t
+   WHERE json_extract(t.value, '$.path') GLOB '*[?#' || char(9, 10, 13, 32) || ']*';
+  ```
+
+  MongoDB (`mongosh`):
+
+  ```js
+  db.proxies.find({ backend_path: { $regex: "[?#\\s]" } }, { _id: 0, namespace: 1, id: 1 })
+  db.upstreams.find({ "targets.path": { $regex: "[?#\\s]" } }, { _id: 0, namespace: 1, id: 1 })
+  ```
+
+**How to fix.** A base path is a path only. If the character belongs to a path
+segment, percent-encode it (`%3F`, `%23`; `%20` for a space inside the path,
+which is what the HTTP/1.1 client already sent). A trailing space was sent as
+`%20` when a forwarded path followed it (`/base ` + `/x` sent `/base%20/x`)
+and trimmed only on a fully stripped request with no query: encode it as
+`%20` to keep the first behaviour, or remove it to keep the second. Remove any
+tab, CR or LF: the HTTP/1.1 client already dropped them. If you relied on a query string in the base path, add the
+parameter to the request instead (for example with a `request_transformer`
+query rule) and keep only the path in `backend_path` / `path`. Drop a
+fragment: it was never sent. Update the row with `PUT` (database/CP) or edit
+the file (file mode) before you upgrade, or right after it; a stored row keeps
+routing as before until you change it. A proxy or upstream created from an
+API spec (`api_spec_id` set) is fixed in the spec document's `x-ferrum-proxy`
+/ `x-ferrum-upstream` with `PUT /api-specs/{id}`, which recreates the
+spec-owned resources; fixing only the resource leaves the stored spec
+document, which `POST /restore` and `validate --backup` still refuse.
+
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
 **Who is affected:** every `database`, `file` or `dp` deployment that sets
@@ -83,6 +218,101 @@ a previous order for that certificate) and skips the rest, for example
 certificates imported without their account. Keep the external renewal in
 place until the acme build has renewed each certificate (see
 [admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
+
+### HEAD responses lose Content-Length under response_transformer body rules (#7652)
+
+**Breaking.** When an enabled `response_transformer` instance that has body
+rules (a rule with `"target": "body"`) applies to a request, a backend `HEAD`
+response is now sent without `Content-Length`. (A mesh instance whose
+`runtime_overlay_scope` gate resolves to off runs no rules and keeps the
+length.) This happens whatever the response
+`Content-Type`, so it also covers non-JSON responses (files, images, archives)
+whose `HEAD` length was correct and equal to the `GET` length on 1.1.1. Body
+rules only ever rewrite JSON, but the length is removed on every backend
+`HEAD` once such an instance is in the chain, because a later header rule can
+still change the `Content-Type` before a `GET`'s body rules decide.
+
+Unchanged: `GET` responses, instances with header rules only, and `HEAD`
+responses the gateway generates itself (a `serverless_function` terminate
+response, a plugin rejection, a `response_caching` replay), which keep the
+length the gateway derived from the body it holds, or the stored length for a
+cache replay. A `response_caching` `HEAD` entry stored without
+`Content-Length` (the origin omitted it, or body rules removed it on the miss)
+is now replayed without the field, on any route, instead of as
+`Content-Length: 0`.
+
+**Who is affected.** Routes covered by an enabled `response_transformer`
+plugin config with body rules, either at `global` scope or attached to a proxy
+(`proxy` / `proxy_group` scope, listed in the proxy's `plugins`), that also
+serve downloads or other non-JSON content to clients
+that read the length from `HEAD`: download managers, sync tools, resumable
+uploaders/downloaders, and object-storage `HeadObject`-style clients. Those
+clients get no length on such routes after the upgrade.
+
+**How to check before upgrading.** Find `response_transformer` plugin configs
+with a body rule:
+
+- `GET /backup` export (any database or CP deployment):
+
+  ```bash
+  jq -r '.plugin_configs[]
+         | select(.plugin_name == "response_transformer" and .enabled
+                  and any(.config.rules[]?; .target == "body"))
+         | [.namespace, .id, .scope, (.proxy_id // "-")] | @tsv' backup.json
+  ```
+
+- PostgreSQL:
+
+  ```sql
+  SELECT namespace, id, scope, proxy_id FROM plugin_configs
+   WHERE plugin_name = 'response_transformer' AND enabled = 1
+     AND config::jsonb -> 'rules' @> '[{"target": "body"}]';
+  ```
+
+- MySQL:
+
+  ```sql
+  SELECT namespace, id, scope, proxy_id FROM plugin_configs
+   WHERE plugin_name = 'response_transformer' AND enabled = 1
+     AND JSON_CONTAINS(config, '{"target": "body"}', '$.rules');
+  ```
+
+- SQLite:
+
+  ```sql
+  SELECT namespace, id, scope, proxy_id FROM plugin_configs
+   WHERE plugin_name = 'response_transformer' AND enabled = 1
+     AND EXISTS (SELECT 1 FROM json_each(config, '$.rules') AS r
+                  WHERE json_extract(r.value, '$.target') = 'body');
+  ```
+
+- MongoDB (`mongosh`):
+
+  ```js
+  db.plugin_configs.find(
+    { plugin_name: "response_transformer", enabled: true, "config.rules.target": "body" },
+    { _id: 0, namespace: 1, id: 1, scope: 1, proxy_id: 1 })
+  ```
+
+- File mode: look for `plugin_name: response_transformer` entries under
+  `plugin_configs` whose `rules` contain `target: body`.
+
+A `proxy` or `proxy_group` result covers the proxies whose `plugins` list
+names its `id`. A `global` result covers every proxy in its namespace except
+those that attach their own enabled `response_transformer`: an enabled
+proxy-scoped instance of the same plugin replaces the global one on that
+proxy, so such a proxy is affected only if its own instance has body rules. A
+disabled attached instance, or a mesh-generated Istio route-transform instance
+(`istio-vs-resp-xform-*`), does not replace the global one. Check whether any affected
+proxy serves downloads.
+
+**How to fix.** Keep `response_transformer` body rules off routes that serve
+downloads: scope the plugin to the JSON routes (`proxy` or `proxy_group`
+scope on those proxies only) instead of `global`, give a download proxy its
+own enabled header-only `response_transformer` (it replaces the global
+instance there), or move the download paths to a proxy that does not carry the body
+rules. Header-only
+`response_transformer` instances are not affected.
 
 ## Upgrading to 1.1.1
 

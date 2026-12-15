@@ -684,6 +684,16 @@ observability:
       labels: {}
       annotations: {}
       tlsConfig: {}
+    meshExporter:
+      # Mesh data planes record the mesh request/latency/mTLS families that
+      # the bundled mesh dashboards and the policy-deny alert read ONLY when
+      # this is `true` (issue #7635). It sets
+      # FERRUM_MESH_PROMETHEUS_METRICS_ENABLED on the ambient and east-west
+      # workloads and on the injector (which forwards it to injected sidecars),
+      # so mesh preparation installs one global `prometheus_metrics` exporter.
+      # Default `false`: mesh mode injects no exporter and those panels stay
+      # empty. Independent of `observability.enabled`.
+      enabled: false
   dashboards:
     # When `observability.enabled` is `true`, render a `ConfigMap` that
     # contains the five bundled Grafana dashboards
@@ -951,6 +961,30 @@ nodeAgent:
   # See docs/node_agent.md "CNI plugin install".
   cni:
     enabled: false
+    # Removing the chain after CNI is turned off (issue #7853).
+    #
+    # `helm upgrade` with `enabled: false` removes the installer and the
+    # node-agent's CNI socket, but not the chained conflist on each node, and
+    # every pod ADD there would then fail against a socket nothing serves. So
+    # while CNI is off the node-agent can run `ferrum-cni uninstall` as an init
+    # container, which removes only this release's marker-matched artifacts.
+    #   auto   - only when the installed node-agent DaemonSet still has the CNI
+    #            installer (CNI is being turned off) or this cleanup step (kept
+    #            until you set `never`, so a node that was down during the
+    #            rollout is still cleaned). Needs `lookup`: `helm template` and
+    #            client-side dry runs render nothing.
+    #   always - whenever CNI is off. Use it if CNI was disabled with an older
+    #            chart that left the chain behind, or under a GitOps tool that
+    #            cannot `lookup`.
+    #   never  - never.
+    # While rendered, the node-agent mounts the CNI host dirs, and the
+    # `helm uninstall` cleanup hook below is rendered too. Both use the paths
+    # of the installed installer when `lookup` finds it, so changing
+    # hostBinDir/hostConfDir/confFileName in the same upgrade is safe.
+    # Only the node-agent can remove the chain: turn CNI off first, let the
+    # node-agent roll out to every node, and only then set
+    # nodeAgent.enabled=false.
+    cleanupWhenDisabled: auto
     # Primary CNI to chain behind. The installer finds an existing config
     # whose plugin list contains this `type` (calico, cilium-cni, bridge,
     # flannel, etc.), preserves that config, and appends Ferrum as a

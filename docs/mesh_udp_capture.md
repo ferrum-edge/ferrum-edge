@@ -166,7 +166,9 @@ per-datagram recoverable original address, and there is no UDP equivalent of
   with no UDP relay (EastWestGateway / EgressGateway / waypoints) would divert the
   pod's UDP into a listener with no relay and **black-hole every captured
   datagram**; instead, such a topology with the flag set logs a **one-time
-  warning** and emits **no** capture listener, leaving UDP **un-captured** (it
+  warning** at mesh startup (`FERRUM_MESH_CAPTURE_UDP_ENABLED is set but UDP
+  egress is only supported on the Ambient ... and Sidecar ... topologies`, with a
+  `topology` field) and emits **no** capture listener, leaving UDP **un-captured** (it
   passes through) rather than captured-then-dropped. (The injector/init
   TPROXY-rule emission for a Sidecar pod is gated to MATCH this — see "Default
   OFF" above: the injector installs the UDP rules and sets the UDP-enable env
@@ -398,7 +400,17 @@ per-datagram recoverable original address, and there is no UDP equivalent of
   RETURN** and clears only the implicit sidecar-port exclude defaults — there is no
   co-located proxy in the pod netns to exclude, so all app UDP egress is captured
   unless the operator explicitly set `FERRUM_MESH_CAPTURE_EXCLUDE_PORTS`; keeping the
-  sidecar's `1337` or implicit port exclusions here would fail OPEN.
+  sidecar's `1337` or implicit port exclusions here would fail OPEN. The one exception
+  is DNS: every UDP capture chain and fail-closed guard RETURNs destination port 53
+  (`capture::udp_exclude_ports`, issue #7852), because cluster DNS is never a mesh UDP
+  destination and capturing it would drop every lookup.
+  `FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED=true` keeps DNS captured (for a mesh UDP
+  Service on port 53); the injector reads it too. The Sidecar inbound catch-all
+  RETURNs conntrack-established replies from
+  every UDP-excluded port, so the reply to an uncaptured query is not TPROXY'd into
+  the app's own socket and dropped. This does not reach the node-agent's BPF
+  UDP-not-ready gate above: until the pod's UDP capture is ready, its DNS is dropped
+  with the rest of its UDP.
   **Scoped policy:** the registry-derived source workload SPIFFE ID and pod UID are
   fixed per capture manager and stamped into the already-authenticated HBONE baggage
   on every `udp` CONNECT. Destination `mesh_authz` evaluates the `udp` CONNECT against

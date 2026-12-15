@@ -1,4 +1,4 @@
-//! Generated from the Public Suffix List bundled with `psl` 2.1.265
+//! Generated from the Public Suffix List bundled with `psl` 2.1.275
 //! (`data/rules.txt`). Do not edit by hand: regenerate with
 //! `python3 scripts/generate_cors_psl_ancestors.py`.
 //!
@@ -27,6 +27,8 @@ pub(crate) const PSL_SUFFIX_ANCESTORS: &[&str] = &[
     "amazonwebservices.com.cn",
     "amazonwebservices.eu",
     "amba.host",
+    "aos.qa.quanticxusercontent.com",
+    "aos.quanticxusercontent.com",
     "ap-east-1.amazonaws.com",
     "ap-east-1.amazoncognito.com",
     "ap-east-1.on.aws",
@@ -388,6 +390,8 @@ pub(crate) const PSL_SUFFIX_ANCESTORS: &[&str] = &[
     "prod.fastly.net",
     "prod.thingdust.io",
     "project-study.com",
+    "qa.quanticxusercontent.com",
+    "quanticxusercontent.com",
     "quickconnect.cn",
     "quickconnect.to",
     "railway.app",
@@ -460,11 +464,13 @@ pub(crate) const PSL_SUFFIX_ANCESTORS: &[&str] = &[
     "us-west-2.on.aws",
     "us-west-2.sagemaker.aws",
     "usgovcloudapi.net",
+    "vekrunapp.com",
     "vestfold.no",
     "w3s.link",
     "wafaicloud.com",
     "webaccel.jp",
     "website.ncloudstorage.com",
+    "weweb.app",
     "wiardweb.com",
     "windows.net",
     "xn--mre-og-romsdal-qqb.no",

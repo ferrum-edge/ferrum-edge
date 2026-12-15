@@ -4,7 +4,7 @@
 > change to `vendor/h3-0.0.8-ferrum-patched/` must regenerate the drift manifest
 > (`scripts/update_vendor_integrity.sh`).
 
-Tracks fixes we've drafted for [hyperium/h3](https://github.com/hyperium/h3) that address bugs surfacing in our HTTP/3 backend dispatch path. Each numbered subdirectory is a self-contained patch with the issue draft, PR description, unified diff, and a lifecycle README explaining how to file the upstream artifacts and how to retire the patch when it merges.
+Tracks fixes we've drafted for [hyperium/h3](https://github.com/hyperium/h3) that address bugs surfacing in our HTTP/3 backend dispatch path. Each numbered subdirectory is a self-contained patch with the issue draft, PR description, unified diff, and a lifecycle README (a backport of an already-merged upstream change, such as 006, carries only the README and the diff) explaining how to file the upstream artifacts and how to retire the patch when it merges.
 
 ## Active patches
 
@@ -15,6 +15,7 @@ Tracks fixes we've drafted for [hyperium/h3](https://github.com/hyperium/h3) tha
 | [003](003-peek-buffered-trailers-before-fin/) | stream: peek already-buffered trailers before terminal FIN | `h3` | Applied (vendored at [`vendor/h3-0.0.8-ferrum-patched/`](../../vendor/h3-0.0.8-ferrum-patched/)) | Ferrum Edge delayed-FIN backend trailer preservation (#1948) |
 | [004](004-send-stream-stopped-watch/) | quic: observe peer STOP_SENDING without exclusive send-stream access | `h3` | Applied (vendored at [`vendor/h3-0.0.8-ferrum-patched/`](../../vendor/h3-0.0.8-ferrum-patched/)) | Ferrum Edge H3 destination-permit release on per-stream cancel (#3775) |
 | [005](005-max-buffered-frame-len/) | frame: bound the declared payload length of a buffered non-`DATA` frame | `h3` | Applied (vendored at [`vendor/h3-0.0.8-ferrum-patched/`](../../vendor/h3-0.0.8-ferrum-patched/)) | Ferrum Edge HTTP/3 unauthenticated declared-frame-length OOM (#4261) |
+| [006](006-reject-malformed-pseudo-header-sections/) | headers: refuse repeated pseudo-headers, late pseudo-headers, and repeated `host` (backport of hyperium/h3#395 and #359, shipped in h3 0.0.9) | `h3` | Applied (vendored at [`vendor/h3-0.0.8-ferrum-patched/`](../../vendor/h3-0.0.8-ferrum-patched/)) | Ferrum Edge HTTP/3 malformed-request forwarding (#7679) |
 
 ## Conventions
 

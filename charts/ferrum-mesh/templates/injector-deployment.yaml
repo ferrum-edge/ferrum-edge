@@ -68,6 +68,7 @@ spec:
               value: {{ .Values.injector.tls.certPath | quote }}
             - name: FERRUM_INJECTOR_TLS_KEY_PATH
               value: {{ .Values.injector.tls.keyPath | quote }}
+            {{- include "ferrum-mesh.meshExporterEnv" . | nindent 12 }}
             {{- range $name, $value := .Values.injector.env }}
             {{- if ne $name "FERRUM_INJECTOR_SIDECAR_IMAGE" }}
             - name: {{ $name }}
