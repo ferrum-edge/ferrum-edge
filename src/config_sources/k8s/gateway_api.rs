@@ -6410,6 +6410,43 @@ fn ensure_http_route_features(object: &K8sObject) -> Result<(), K8sTranslateErro
     Ok(())
 }
 
+/// Refuse a route whose materialized listen path a data plane would refuse.
+///
+/// A data plane validates every proxy of a snapshot and refuses the whole
+/// snapshot when one listen path fails, so one tenant route with such a path
+/// would freeze configuration for every tenant of a shared Gateway. Called
+/// with the exact listen path [`route_match_descriptor_for_entry`] produced,
+/// immediately before that proxy is built, and with the same path-parameter
+/// opt-in as `proxy_for_route` (a literal match containing `;`): a rule, match
+/// or parent that publishes no proxy (no backends or actions, no resolved
+/// listener, GAMMA `Service` parents, which compile to `mesh_route_dispatch`
+/// rules) is never refused for its path.
+fn ensure_route_listen_path_admissible(
+    object: &K8sObject,
+    rule_index: usize,
+    match_index: usize,
+    listen_path: &str,
+) -> Result<(), K8sTranslateError> {
+    let mut reasons = crate::config::types::listen_path_field_errors(
+        listen_path,
+        crate::config::types::listen_path_requires_path_parameters(listen_path),
+    );
+    if let Some(reason) = crate::config::types::regex_listen_path_error(listen_path) {
+        reasons.push(reason.to_string());
+    }
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    Err(invalid_resource(
+        object,
+        format!(
+            "rules[{rule_index}].matches[{match_index}] path {UNSUPPORTED_SHAPE_MARKER}: \
+             the data plane would refuse its listen path ({})",
+            reasons.join("; ")
+        ),
+    ))
+}
+
 /// Validate one admitted `HTTPRoute.rules[].timeouts` exactly as the pinned
 /// v1.5.1 CRD does. A file/CP-delivered object never passed through the API
 /// server's validation, so Ferrum re-checks it rather than guessing.
@@ -7456,6 +7493,16 @@ fn http_route_resources(
                             host_scope.listener.as_ref(),
                         );
                     }
+                    // This claim owns its proxy id and is about to be built:
+                    // refuse the route if a data plane would refuse the proxy.
+                    ensure_route_listen_path_admissible(
+                        object,
+                        rule_index,
+                        entry_descriptors_for_path
+                            .first()
+                            .map_or(match_index, |entry| entry.match_index),
+                        &listen_path,
+                    )?;
                     let mut proxy = proxy_for_route(RouteProxySpec {
                         id: proxy_id.clone(),
                         namespace: config_namespace.clone(),

@@ -106,7 +106,8 @@ use super::{
 };
 use crate::plugins::utils::auth_flow::constant_time_eq;
 use crate::plugins::utils::log_schema::view::{
-    MetadataNested, emit_timestamp, extract_host_from_url, serialize_schema_metadata, status_class,
+    MetadataNested, emit_timestamp, extract_host_from_url, serialize_schema_metadata,
+    serialize_summary_schema_metadata, status_class,
 };
 use crate::plugins::utils::log_schema::{
     DerivedKind, EmittedKeys, MetadataPolicy, SchemaCapabilities, SchemaSerializable, SchemaView,
@@ -1972,6 +1973,10 @@ impl<'a> SchemaSerializable for DebugHttpRecord<'a> {
         self.summary.metadata.get(key).map(String::as_str)
     }
 
+    fn is_mirror_summary(&self) -> bool {
+        self.summary.mirror
+    }
+
     fn serialize_native<S>(
         &self,
         source: &'static str,
@@ -2045,7 +2050,13 @@ impl<'a> SchemaSerializable for DebugHttpRecord<'a> {
             "latency_gw_overhead_ms" => {
                 map.serialize_entry(out_key, &summary.latency_gateway_overhead_ms)
             }
-            "metadata" => map.serialize_entry(out_key, &MetadataNested(&summary.metadata)),
+            "metadata" => map.serialize_entry(
+                out_key,
+                &crate::plugins::utils::metadata_redaction::RedactedSummaryMetadata {
+                    metadata: &summary.metadata,
+                    mirror: summary.mirror,
+                },
+            ),
             // Fields owned by another entry kind in a `both`/ws schema.
             _ => Ok(()),
         }
@@ -2099,7 +2110,13 @@ impl<'a> SchemaSerializable for DebugHttpRecord<'a> {
     where
         S: SerializeMap,
     {
-        serialize_schema_metadata(&self.summary.metadata, policy, emitted, map)
+        serialize_summary_schema_metadata(
+            &self.summary.metadata,
+            self.summary.mirror,
+            policy,
+            emitted,
+            map,
+        )
     }
 }
 
