@@ -1703,10 +1703,11 @@ impl H3PoolError {
 
     #[cfg(test)]
     pub(crate) fn request_header_section_too_large_for_test() -> Self {
-        h3_send_request_error(h3::error::StreamError::HeaderTooBig {
-            actual_size: 4096,
-            max_size: 1024,
-        })
+        h3_request_stream_open_error(
+            H3RequestStreamOpenFailure::HeaderSectionTooLarge,
+            "send_request failed: Header too big: actual size 4096 exceeds max size 1024"
+                .to_string(),
+        )
     }
 
     /// Why h3 `send_request` failed to open this request's stream, when that
@@ -1757,6 +1758,17 @@ impl std::fmt::Display for H3RequestStreamOpenFailed {
 
 impl std::error::Error for H3RequestStreamOpenFailed {}
 
+fn h3_request_stream_open_error(kind: H3RequestStreamOpenFailure, message: String) -> H3PoolError {
+    let handoff = match kind {
+        H3RequestStreamOpenFailure::HeaderSectionTooLarge => H3AttemptHandoff::RefusedPreWire,
+        H3RequestStreamOpenFailure::StreamTerminatedByBackend
+        | H3RequestStreamOpenFailure::ConnectionUnusable => H3AttemptHandoff::PreWire,
+    };
+    let mut err = H3PoolError::pre_wire(H3RequestStreamOpenFailed { kind, message });
+    err.handoff = handoff;
+    err
+}
+
 /// The pre-wire error for a failed h3 `send_request`. The text is unchanged
 /// for every cause; the cause is typed so the pool evicts a pooled connection
 /// only when the connection itself failed the open (see
@@ -1767,23 +1779,16 @@ impl std::error::Error for H3RequestStreamOpenFailed {}
 /// backend connect failure.
 fn h3_send_request_error(error: h3::error::StreamError) -> H3PoolError {
     let message = format!("send_request failed: {error}");
-    let (kind, handoff) = match error {
-        h3::error::StreamError::HeaderTooBig { .. } => (
-            H3RequestStreamOpenFailure::HeaderSectionTooLarge,
-            H3AttemptHandoff::RefusedPreWire,
-        ),
-        h3::error::StreamError::RemoteTerminate { .. } => (
-            H3RequestStreamOpenFailure::StreamTerminatedByBackend,
-            H3AttemptHandoff::PreWire,
-        ),
-        _ => (
-            H3RequestStreamOpenFailure::ConnectionUnusable,
-            H3AttemptHandoff::PreWire,
-        ),
+    let kind = match error {
+        h3::error::StreamError::HeaderTooBig { .. } => {
+            H3RequestStreamOpenFailure::HeaderSectionTooLarge
+        }
+        h3::error::StreamError::RemoteTerminate { .. } => {
+            H3RequestStreamOpenFailure::StreamTerminatedByBackend
+        }
+        _ => H3RequestStreamOpenFailure::ConnectionUnusable,
     };
-    let mut err = H3PoolError::pre_wire(H3RequestStreamOpenFailed { kind, message });
-    err.handoff = handoff;
-    err
+    h3_request_stream_open_error(kind, message)
 }
 
 /// Whether a failed request on a cached pooled connection proves that the
@@ -6658,10 +6663,7 @@ mod h3_pool_error_tests {
 
     #[test]
     fn h3_send_request_header_too_big_is_typed_non_connection_client_error() {
-        let e = h3_send_request_error(h3::error::StreamError::HeaderTooBig {
-            actual_size: 4096,
-            max_size: 1024,
-        });
+        let e = H3PoolError::request_header_section_too_large_for_test();
         assert!(e.is_request_header_section_too_large());
         assert!(
             !e.request_on_wire(),
@@ -6687,10 +6689,9 @@ mod h3_pool_error_tests {
         // Text alone (for example a backend response header exceeding our own
         // decode limit via recv_response_err) must NOT classify as the typed
         // client request-header refusal.
-        let response_header_too_big = recv_response_err(h3::error::StreamError::HeaderTooBig {
-            actual_size: 8192,
-            max_size: 4096,
-        });
+        let response_header_too_big = H3PoolError::post_wire(anyhow::anyhow!(
+            "recv_response failed: Header too big: actual size 8192 exceeds max size 4096"
+        ));
         assert!(!response_header_too_big.is_request_header_section_too_large());
         assert!(response_header_too_big.request_on_wire());
         assert_ne!(
