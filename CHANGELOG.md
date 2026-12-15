@@ -45,6 +45,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Mesh: buffered gRPC-Web responses translated over a Sidecar mTLS hop now
+  record their `grpc_status` (#8060).** When another response policy buffered
+  a translated gRPC-Web response on the mesh-mTLS path, the gateway rebuilt the
+  body trailer frame from the backend trailers but never recorded the status,
+  so transaction logs and the gRPC status metrics carried none. The mesh
+  reframe now records the status that trailer frame carries, as the direct
+  gRPC and HTTP/3 bridge buffered reframes already did (#7811). When a later
+  gateway terminal replaces that response (the gateway deadline, the final
+  authorization gate, or a response-phase plugin rejection), logs and metrics
+  now record the replacement's status instead of the replaced response's.
 - **Mesh `federation_endpoint` and `control_plane_url` screens now refuse
   the whole dangerous-range baseline (#8055).** The slice-apply SSRF screen
   for `multi_cluster.remote_clusters[].federation_endpoint` and
