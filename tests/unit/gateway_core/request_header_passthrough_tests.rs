@@ -1361,3 +1361,97 @@ fn passthrough_content_type_credential_strip_keeps_native_grpc_auth_terminal_cla
         "admitted native gRPC request must remain classified as Grpc after ending passthrough"
     );
 }
+
+#[test]
+fn geo_restriction_overlapping_credential_header_disables_passthrough() {
+    const COUNTRY_MMDB_B64: &str =
+        include_str!("../../fixtures/maxmind/GeoIP2-Country-Test.mmdb.b64");
+    let encoded: String = COUNTRY_MMDB_B64.lines().collect();
+    let mmdb_bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("MaxMind fixture base64 decodes");
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let mmdb_path = dir.path().join("GeoIP2-Country-Test.mmdb");
+    std::fs::write(&mmdb_path, mmdb_bytes).expect("write MMDB fixture");
+    let db_path = mmdb_path.to_str().expect("utf8 mmdb path");
+
+    let proxy = make_proxy("geo-key-overlap", "/grpc", vec!["geo-1", "key-1"]);
+    let cfg = GatewayConfig {
+        version: "1".to_string(),
+        proxies: vec![proxy],
+        plugin_configs: vec![
+            make_plugin_config_with_json(
+                "geo-1",
+                "geo_restriction",
+                json!({
+                    "db_path": db_path,
+                    "deny_countries": ["KP"],
+                    "inject_headers": true
+                }),
+                PluginScope::Proxy,
+                Some("geo-key-overlap"),
+            ),
+            make_plugin_config_with_json(
+                "key-1",
+                "key_auth",
+                json!({
+                    "key_location": ["header:X-API-Key", "header:X-Geo-Country"],
+                    "hide_credentials": true
+                }),
+                PluginScope::Proxy,
+                Some("geo-key-overlap"),
+            ),
+        ],
+        ..Default::default()
+    };
+    let cache = PluginCache::new(&cfg).expect("plugin cache builds");
+    for protocol in [ProxyProtocol::Http, ProxyProtocol::Grpc] {
+        let view = cache.request_view("ferrum", "geo-key-overlap", protocol);
+        assert!(
+            !view
+                .capabilities()
+                .has(PluginCapabilities::SUPPORTS_REQUEST_HEADER_PASSTHROUGH),
+            "geo_restriction + key_auth reading X-Geo-Country must stay materialized on {protocol:?}"
+        );
+    }
+
+    // Without overlap (`key_auth` reads only `X-API-Key`), passthrough remains enabled.
+    let non_overlap_proxy = make_proxy("geo-key-disjoint", "/grpc", vec!["geo-2", "key-2"]);
+    let non_overlap_cfg = GatewayConfig {
+        version: "1".to_string(),
+        proxies: vec![non_overlap_proxy],
+        plugin_configs: vec![
+            make_plugin_config_with_json(
+                "geo-2",
+                "geo_restriction",
+                json!({
+                    "db_path": db_path,
+                    "deny_countries": ["KP"],
+                    "inject_headers": true
+                }),
+                PluginScope::Proxy,
+                Some("geo-key-disjoint"),
+            ),
+            make_plugin_config_with_json(
+                "key-2",
+                "key_auth",
+                json!({
+                    "key_location": "header:X-API-Key",
+                    "hide_credentials": true
+                }),
+                PluginScope::Proxy,
+                Some("geo-key-disjoint"),
+            ),
+        ],
+        ..Default::default()
+    };
+    let non_overlap_cache = PluginCache::new(&non_overlap_cfg).expect("plugin cache builds");
+    for protocol in [ProxyProtocol::Http, ProxyProtocol::Grpc] {
+        let view = non_overlap_cache.request_view("ferrum", "geo-key-disjoint", protocol);
+        assert!(
+            view.capabilities()
+                .has(PluginCapabilities::SUPPORTS_REQUEST_HEADER_PASSTHROUGH),
+            "disjoint geo_restriction + key_auth remains passthrough-eligible on {protocol:?}"
+        );
+    }
+}

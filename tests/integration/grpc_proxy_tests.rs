@@ -5687,11 +5687,12 @@ async fn buffered_grpc_expiry_during_response_hooks_logs_one_unauthenticated_sum
     );
 }
 
-/// Start an h2c gRPC backend that records the exact request headers it received
-/// into a shared vector and returns a valid Trailers-Only gRPC OK response.
+/// Start an h2c gRPC backend that records every raw request header line
+/// `(lowercase_name, raw_bytes)` preserving multiplicity and returns a valid
+/// Trailers-Only gRPC OK response.
 async fn start_header_recording_grpc_backend() -> (
     SocketAddr,
-    Arc<std::sync::Mutex<Vec<HashMap<String, String>>>>,
+    Arc<std::sync::Mutex<Vec<Vec<(String, Vec<u8>)>>>>,
     tokio::task::JoinHandle<()>,
 ) {
     let listener = TcpListener::bind_test("127.0.0.1:0").await.unwrap();
@@ -5714,12 +5715,14 @@ async fn start_header_recording_grpc_backend() -> (
                 let service = service_fn(move |req: Request<Incoming>| {
                     let seen_req = Arc::clone(&seen_conn);
                     async move {
-                        let mut recorded = HashMap::new();
-                        for (name, value) in req.headers() {
-                            if let Ok(text) = value.to_str() {
-                                recorded.insert(name.as_str().to_string(), text.to_string());
-                            }
-                        }
+                        let mut recorded: Vec<(String, Vec<u8>)> = req
+                            .headers()
+                            .iter()
+                            .map(|(name, value)| {
+                                (name.as_str().to_string(), value.as_bytes().to_vec())
+                            })
+                            .collect();
+                        recorded.sort();
                         let _ = req.into_body().collect().await;
                         seen_req.lock().unwrap().push(recorded);
                         Ok::<_, hyper::Error>(
@@ -5866,54 +5869,78 @@ async fn native_grpc_passthrough_and_retry_fallback_produce_identical_backend_he
 
     let recorded = seen.lock().unwrap().clone();
     assert_eq!(recorded.len(), 2, "both gRPC calls must reach backend");
-    for (label, hdrs) in [
+    let normalize_dynamic_timeout = |entries: &[(String, Vec<u8>)]| -> Vec<(String, Vec<u8>)> {
+        let mut out: Vec<(String, Vec<u8>)> = entries
+            .iter()
+            .map(|(k, v)| {
+                if k == "grpc-timeout" {
+                    (k.clone(), b"<dynamic-grpc-timeout>".to_vec())
+                } else {
+                    (k.clone(), v.clone())
+                }
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    assert_eq!(
+        normalize_dynamic_timeout(&recorded[0]),
+        normalize_dynamic_timeout(&recorded[1]),
+        "direct streaming gRPC passthrough and materialized retry-fallback must emit identical complete header sets"
+    );
+
+    for (label, entries) in [
         ("passthrough streaming", &recorded[0]),
         ("retry fallback", &recorded[1]),
     ] {
+        let has_name = |name: &str| entries.iter().any(|(k, _)| k == name);
+        let has_pair = |name: &str, value: &[u8]| {
+            entries
+                .iter()
+                .any(|(k, v)| k == name && v.as_slice() == value)
+        };
         assert!(
-            !hdrs.contains_key("x-api-key"),
+            has_pair("content-type", b"application/grpc"),
+            "{label}: native gRPC content-type must survive"
+        );
+        assert!(
+            !has_name("x-api-key"),
             "{label}: hide_credentials must strip x-api-key"
         );
         assert!(
-            !hdrs.contains_key("x-real-ip") && !hdrs.contains_key("x_forwarded_for"),
+            !has_name("x-real-ip") && !has_name("x_forwarded_for"),
             "{label}: untrusted real-ip and underscore forwarding alias must be stripped"
         );
-        assert_eq!(
-            hdrs.get("x-consumer-username").map(String::as_str),
-            Some("grpc-pt-alice"),
+        assert!(
+            has_pair("x-consumer-username", b"grpc-pt-alice"),
             "{label}: consumer username assertion must be injected"
         );
-        assert_eq!(
-            hdrs.get("x-consumer-custom-id").map(String::as_str),
-            Some("cust-grpc-99"),
+        assert!(
+            has_pair("x-consumer-custom-id", b"cust-grpc-99"),
             "{label}: consumer custom_id assertion must be injected"
         );
-        assert_eq!(
-            hdrs.get("x-forwarded-for").map(String::as_str),
-            Some("127.0.0.1"),
+        assert!(
+            has_pair("x-forwarded-for", b"127.0.0.1"),
             "{label}: spoofed XFF must be replaced by peer IP"
         );
-        assert_eq!(
-            hdrs.get("x-forwarded-proto").map(String::as_str),
-            Some("http"),
+        assert!(
+            has_pair("x-forwarded-proto", b"http"),
             "{label}: X-Forwarded-Proto must reflect frontend scheme"
         );
         assert!(
-            hdrs.contains_key("x-forwarded-host"),
+            has_name("x-forwarded-host"),
             "{label}: X-Forwarded-Host must be populated"
         );
-        assert_eq!(
-            hdrs.get("te").map(String::as_str),
-            Some("trailers"),
+        assert!(
+            has_pair("te", b"trailers"),
             "{label}: te: trailers must be present"
         );
-        assert_eq!(
-            hdrs.get("x-custom-meta").map(String::as_str),
-            Some("grpc-pt-ok"),
+        assert!(
+            has_pair("x-custom-meta", b"grpc-pt-ok"),
             "{label}: custom metadata must pass through"
         );
         assert!(
-            hdrs.contains_key("grpc-timeout"),
+            has_name("grpc-timeout"),
             "{label}: remaining grpc-timeout must be forwarded"
         );
     }
