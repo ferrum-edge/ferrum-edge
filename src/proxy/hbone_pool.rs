@@ -3380,7 +3380,7 @@ async fn open_h2_connect_stream_with_lease(
     if let Some(baggage) = baggage {
         request.headers_mut().insert(
             BAGGAGE_HEADER,
-            http::HeaderValue::from_str(baggage).map_err(|e| {
+            crate::util::http_headers::header_value_from_text(baggage).map_err(|e| {
                 HbonePoolError::InvalidConnectRequest {
                     authority: authority.clone(),
                     message: e.to_string(),
@@ -3856,7 +3856,7 @@ fn build_h2_ws_connect_request(
     if let Some(baggage) = baggage {
         request.headers_mut().insert(
             BAGGAGE_HEADER,
-            http::HeaderValue::from_str(baggage).map_err(|e| {
+            crate::util::http_headers::header_value_from_text(baggage).map_err(|e| {
                 HbonePoolError::InvalidConnectRequest {
                     authority: authority.to_string(),
                     message: e.to_string(),
@@ -3876,7 +3876,7 @@ fn build_h2_ws_connect_request(
         }
         if let (Ok(header_name), Ok(header_value)) = (
             http::HeaderName::from_bytes(name.as_bytes()),
-            http::HeaderValue::from_str(value),
+            crate::util::http_headers::header_value_from_text(value),
         ) {
             request.headers_mut().append(header_name, header_value);
         }
@@ -4035,7 +4035,7 @@ fn validate_ws_connect_subprotocol(
     if selected.len() == raw.len() {
         Ok(Some(first.clone()))
     } else {
-        http::HeaderValue::from_str(selected)
+        crate::util::http_headers::header_value_from_text(selected)
             .map(Some)
             .map_err(|_| "backend returned invalid Sec-WebSocket-Protocol")
     }

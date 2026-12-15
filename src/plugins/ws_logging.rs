@@ -1218,8 +1218,8 @@ fn invalid_custom_header_value(name: &str) -> String {
 /// Shape-check one `custom_headers` value without reading the environment.
 fn parse_custom_header_value(name: &str, raw: &str) -> Result<WsCustomHeaderValue, String> {
     let Some(start) = raw.find("${") else {
-        let mut literal =
-            http::HeaderValue::from_str(raw).map_err(|_| invalid_custom_header_value(name))?;
+        let mut literal = crate::util::http_headers::header_value_from_text(raw)
+            .map_err(|_| invalid_custom_header_value(name))?;
         literal.set_sensitive(true);
         return Ok(WsCustomHeaderValue::Literal(literal));
     };
@@ -1238,7 +1238,7 @@ fn parse_custom_header_value(name: &str, raw: &str) -> Result<WsCustomHeaderValu
     validate_plugin_secret_env_name(&label, reference)?;
     let prefix = &raw[..start];
     // The literal text around the reference must already be header-safe.
-    http::HeaderValue::from_str(&format!("{prefix}{suffix}"))
+    crate::util::http_headers::header_value_from_text(&format!("{prefix}{suffix}"))
         .map_err(|_| invalid_custom_header_value(name))?;
     Ok(WsCustomHeaderValue::SecretReference {
         prefix: prefix.to_string(),
@@ -1268,8 +1268,10 @@ fn resolve_ws_custom_headers(
             } => {
                 let label = format!("ws_logging: `custom_headers` value for `{}`", spec.name);
                 let secret = resolve_plugin_secret_env(&label, reference)?;
-                let mut value = http::HeaderValue::from_str(&format!("{prefix}{secret}{suffix}"))
-                    .map_err(|_| invalid_custom_header_value(spec.name.as_str()))?;
+                let mut value = crate::util::http_headers::header_value_from_text(&format!(
+                    "{prefix}{secret}{suffix}"
+                ))
+                .map_err(|_| invalid_custom_header_value(spec.name.as_str()))?;
                 value.set_sensitive(true);
                 value
             }

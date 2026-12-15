@@ -202,7 +202,7 @@ pub fn parse_route_header_transforms(
                 }
                 // Same complete HeaderValue gate used by outbound Hyper / H3 /
                 // reqwest adapters so invalid controls fail at config load.
-                HeaderValue::from_str(value).map_err(|_| {
+                crate::util::http_headers::header_value_from_text(value).map_err(|_| {
                     format!("`{context}[{idx}].value` must be a valid HTTP HeaderValue")
                 })?;
                 out.push(RouteHeaderTransformRule {

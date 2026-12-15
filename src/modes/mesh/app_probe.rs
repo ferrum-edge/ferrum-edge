@@ -1202,14 +1202,14 @@ where
         .as_deref()
         .filter(|host| !host.trim().is_empty())
         .unwrap_or("127.0.0.1");
-    if let Ok(value) = hyper::header::HeaderValue::from_str(default_host) {
+    if let Ok(value) = crate::util::http_headers::header_value_from_text(default_host) {
         builder = builder.header(hyper::header::HOST, value);
     }
     let mut host_overridden = false;
     for header in &action.http_headers {
         let (Ok(name), Ok(value)) = (
             hyper::header::HeaderName::from_bytes(header.name.as_bytes()),
-            hyper::header::HeaderValue::from_str(&header.value),
+            crate::util::http_headers::header_value_from_text(&header.value),
         ) else {
             debug!(
                 port = action.port,

@@ -856,7 +856,7 @@ fn validated_request_trailer_map(trailers: Vec<(String, String)>) -> Option<http
             return None;
         }
         let header_name = HeaderName::from_bytes(name.as_bytes()).ok()?;
-        let header_value = http::HeaderValue::from_str(&value).ok()?;
+        let header_value = crate::util::http_headers::header_value_from_text(&value).ok()?;
         map.append(header_name, header_value);
     }
     Some(map)

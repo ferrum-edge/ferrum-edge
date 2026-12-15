@@ -5773,7 +5773,7 @@ fn insert_outbound_header_or_warn(
             return;
         }
     };
-    let header_value = match hyper::header::HeaderValue::from_str(value) {
+    let header_value = match crate::util::http_headers::header_value_from_text(value) {
         Ok(value) => value,
         Err(e) => {
             warn!(
@@ -7195,13 +7195,13 @@ pub(crate) fn build_direct_grpc_passthrough_headers(
             out.insert(name.clone(), value.clone());
         } else if let (Ok(name), Ok(value)) = (
             hyper::header::HeaderName::from_bytes(entry.name.as_bytes()),
-            hyper::header::HeaderValue::from_str(entry.value),
+            crate::util::http_headers::header_value_from_text(entry.value),
         ) {
             out.insert(name, value);
         }
     }
 
-    if let Ok(val) = hyper::header::HeaderValue::from_str(&xff_val) {
+    if let Ok(val) = crate::util::http_headers::header_value_from_text(&xff_val) {
         out.insert(
             hyper::header::HeaderName::from_static("x-forwarded-for"),
             val,
@@ -7212,7 +7212,7 @@ pub(crate) fn build_direct_grpc_passthrough_headers(
         hyper::header::HeaderValue::from_static(scheme),
     );
     if let Some(host) = original_host
-        && let Ok(val) = hyper::header::HeaderValue::from_str(host)
+        && let Ok(val) = crate::util::http_headers::header_value_from_text(host)
     {
         out.insert(
             hyper::header::HeaderName::from_static("x-forwarded-host"),
@@ -7220,7 +7220,7 @@ pub(crate) fn build_direct_grpc_passthrough_headers(
         );
     }
     if let Some(forwarded) = forwarded
-        && let Ok(val) = hyper::header::HeaderValue::from_str(&forwarded)
+        && let Ok(val) = crate::util::http_headers::header_value_from_text(&forwarded)
     {
         out.insert(hyper::header::FORWARDED, val);
     }
@@ -19938,7 +19938,7 @@ pub(crate) fn permessage_deflate_answer_from(
     answer: &hyper::header::HeaderValue,
 ) -> Option<hyper::header::HeaderValue> {
     let answer = retain_permessage_deflate_extensions(answer.to_str().ok()?)?;
-    hyper::header::HeaderValue::from_str(&answer).ok()
+    crate::util::http_headers::header_value_from_text(&answer).ok()
 }
 
 fn push_forwardable_header_override(
@@ -20929,13 +20929,13 @@ pub(crate) async fn connect_websocket_backend(
     if let Some(host) = preserved_host {
         ws_request.headers_mut().insert(
             hyper::header::HOST,
-            hyper::header::HeaderValue::from_str(host)?,
+            crate::util::http_headers::header_value_from_text(host)?,
         );
     }
     for (name, value) in client_headers {
         if let (Ok(header_name), Ok(header_value)) = (
             hyper::header::HeaderName::from_bytes(name.as_bytes()),
-            hyper::header::HeaderValue::from_str(value),
+            crate::util::http_headers::header_value_from_text(value),
         ) {
             ws_request.headers_mut().append(header_name, header_value);
         }
@@ -21200,12 +21200,12 @@ async fn connect_unix_websocket_backend(
     let mut ws_request = ws_url.into_client_request()?;
     ws_request.headers_mut().insert(
         hyper::header::HOST,
-        hyper::header::HeaderValue::from_str(host)?,
+        crate::util::http_headers::header_value_from_text(host)?,
     );
     for (name, value) in client_headers {
         if let (Ok(header_name), Ok(header_value)) = (
             hyper::header::HeaderName::from_bytes(name.as_bytes()),
-            hyper::header::HeaderValue::from_str(value),
+            crate::util::http_headers::header_value_from_text(value),
         ) {
             ws_request.headers_mut().append(header_name, header_value);
         }
@@ -21456,7 +21456,7 @@ fn unix_websocket_validated_authority(value: &str) -> Option<&str> {
     // survive a URI parse.
     let trimmed = value.trim();
     if split_request_authority(trimmed).is_some()
-        && hyper::header::HeaderValue::from_str(trimmed).is_ok()
+        && crate::util::http_headers::header_value_from_text(trimmed).is_ok()
     {
         Some(trimmed)
     } else {
@@ -21873,12 +21873,12 @@ pub(crate) async fn connect_mesh_websocket_backend(
             // forms and to mirror the HTTP relay's preserved Host).
             ws_request.headers_mut().insert(
                 hyper::header::HOST,
-                hyper::header::HeaderValue::from_str(&inner_host)?,
+                crate::util::http_headers::header_value_from_text(&inner_host)?,
             );
             for (name, value) in client_headers {
                 if let (Ok(header_name), Ok(header_value)) = (
                     hyper::header::HeaderName::from_bytes(name.as_bytes()),
-                    hyper::header::HeaderValue::from_str(value),
+                    crate::util::http_headers::header_value_from_text(value),
                 ) {
                     ws_request.headers_mut().append(header_name, header_value);
                 }
@@ -37710,7 +37710,7 @@ fn boxed_service_waypoint_route_miss_response<'a>(
             for (name, value) in &headers {
                 if let (Ok(name), Ok(value)) = (
                     hyper::header::HeaderName::from_bytes(name.as_bytes()),
-                    hyper::header::HeaderValue::from_str(value),
+                    crate::util::http_headers::header_value_from_text(value),
                 ) {
                     response.headers_mut().insert(name, value);
                 }
@@ -40306,7 +40306,7 @@ async fn handle_proxy_request_inner(
                         for (name, value) in &headers {
                             if let (Ok(name), Ok(value)) = (
                                 hyper::header::HeaderName::from_bytes(name.as_bytes()),
-                                hyper::header::HeaderValue::from_str(value),
+                                crate::util::http_headers::header_value_from_text(value),
                             ) {
                                 response.headers_mut().insert(name, value);
                             }
@@ -51142,7 +51142,7 @@ async fn handle_proxy_request_inner(
             );
         }
         if let Some(alt_svc) = state.alt_svc_for_frontend_port(ctx.frontend_listen_port)
-            && let Ok(value) = http::HeaderValue::from_str(alt_svc.as_ref())
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(alt_svc.as_ref())
         {
             raw.append(http::header::ALT_SVC, value);
         }
@@ -51153,7 +51153,7 @@ async fn handle_proxy_request_inner(
             );
         }
         if let Some(via) = resp_via
-            && let Ok(value) = http::HeaderValue::from_str(via.as_str())
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(via.as_str())
         {
             raw.append(http::header::VIA, value);
         }
@@ -51188,7 +51188,7 @@ async fn handle_proxy_request_inner(
         // the 500 fallback below unreachable and the summary already logged above
         // truthful (#6775).
         if let Some(alt_svc) = state.alt_svc_for_frontend_port(ctx.frontend_listen_port)
-            && let Ok(value) = http::HeaderValue::from_str(alt_svc.as_ref())
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(alt_svc.as_ref())
         {
             resp_builder = resp_builder.header(http::header::ALT_SVC, value);
         }
@@ -51217,7 +51217,7 @@ async fn handle_proxy_request_inner(
         // `FERRUM_VIA_PSEUDONYM` is validated at startup; the typed conversion
         // keeps a hand-built configuration from poisoning the builder (#6775).
         if let Some(via) = resp_via
-            && let Ok(value) = http::HeaderValue::from_str(via.as_str())
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(via.as_str())
         {
             resp_builder = resp_builder.header(http::header::VIA, value);
         }
@@ -53167,7 +53167,7 @@ pub(crate) async fn proxy_to_backend_retry(
                 if proxy.preserve_host_header {
                     req_builder = match entry.wire() {
                         Some((_, value)) => req_builder.header("Host", value.clone()),
-                        None => req_builder.header("Host", entry.value),
+                        None => req_builder.header("Host", entry.value.as_bytes()),
                     };
                 } else {
                     // Use the upstream target's FULL authority when load
@@ -53182,7 +53182,7 @@ pub(crate) async fn proxy_to_backend_retry(
                         effective_port,
                         Some(backend_url_scheme_for_dispatch(proxy)),
                     );
-                    req_builder = req_builder.header("Host", &*outbound_host);
+                    req_builder = req_builder.header("Host", outbound_host.as_bytes());
                 }
             }
             n if headers_mod::is_backend_request_strip_header(n) => continue,
@@ -53197,7 +53197,7 @@ pub(crate) async fn proxy_to_backend_retry(
             _ => {
                 req_builder = match entry.wire() {
                     Some((name, value)) => req_builder.header(name.clone(), value.clone()),
-                    None => req_builder.header(entry.name, entry.value),
+                    None => req_builder.header(entry.name, entry.value.as_bytes()),
                 };
             }
         }
@@ -53220,7 +53220,7 @@ pub(crate) async fn proxy_to_backend_retry(
             effective_port,
             Some(backend_url_scheme_for_dispatch(proxy)),
         );
-        req_builder = req_builder.header("Host", &*outbound_host);
+        req_builder = req_builder.header("Host", outbound_host.as_bytes());
     }
 
     // Add proxy-managed forwarding metadata.
@@ -53231,19 +53231,19 @@ pub(crate) async fn proxy_to_backend_retry(
         &state.trusted_proxies,
     );
     let proto_str = if request_is_secure { "https" } else { "http" };
-    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_ref());
+    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_bytes());
     req_builder = req_builder.header("X-Forwarded-Proto", proto_str);
     if let Some(host) = headers.get("host") {
-        req_builder = req_builder.header("X-Forwarded-Host", host);
+        req_builder = req_builder.header("X-Forwarded-Host", host.as_bytes());
     }
     let via = via_header_for_inbound_version(state, inbound_version);
     if let Some(via) = via {
-        req_builder = req_builder.header("Via", via.as_str());
+        req_builder = req_builder.header("Via", via.as_str().as_bytes());
     }
     if state.add_forwarded_header {
         req_builder = req_builder.header(
             "Forwarded",
-            build_forwarded_value(client_ip, proto_str, headers.get("host")),
+            build_forwarded_value(client_ip, proto_str, headers.get("host")).into_bytes(),
         );
     }
 
@@ -54335,7 +54335,7 @@ pub(crate) async fn proxy_h3_plain_http_mesh_buffered(
         let Ok(header_name) = hyper::header::HeaderName::from_bytes(name.as_bytes()) else {
             continue;
         };
-        let Ok(header_value) = hyper::header::HeaderValue::from_str(value) else {
+        let Ok(header_value) = crate::util::http_headers::header_value_from_text(value) else {
             continue;
         };
         replay_headers.append(header_name, header_value);
@@ -56874,7 +56874,7 @@ async fn proxy_to_backend(
                 if proxy.preserve_host_header {
                     req_builder = match entry.wire() {
                         Some((_, value)) => req_builder.header("Host", value.clone()),
-                        None => req_builder.header("Host", entry.value),
+                        None => req_builder.header("Host", entry.value.as_bytes()),
                     };
                 } else {
                     // Use the upstream target's FULL authority when load
@@ -56889,7 +56889,7 @@ async fn proxy_to_backend(
                         effective_port,
                         Some(backend_url_scheme_for_dispatch(proxy)),
                     );
-                    req_builder = req_builder.header("Host", &*outbound_host);
+                    req_builder = req_builder.header("Host", outbound_host.as_bytes());
                 }
             }
             n if headers_mod::is_backend_request_strip_header(n) => continue,
@@ -56904,7 +56904,7 @@ async fn proxy_to_backend(
             _ => {
                 req_builder = match entry.wire() {
                     Some((name, value)) => req_builder.header(name.clone(), value.clone()),
-                    None => req_builder.header(entry.name, entry.value),
+                    None => req_builder.header(entry.name, entry.value.as_bytes()),
                 };
             }
         }
@@ -56927,7 +56927,7 @@ async fn proxy_to_backend(
             effective_port,
             Some(backend_url_scheme_for_dispatch(proxy)),
         );
-        req_builder = req_builder.header("Host", &*outbound_host);
+        req_builder = req_builder.header("Host", outbound_host.as_bytes());
     }
 
     // Add proxy-managed forwarding metadata.
@@ -56938,19 +56938,19 @@ async fn proxy_to_backend(
         &state.trusted_proxies,
     );
     let proto_str = if request_is_secure { "https" } else { "http" };
-    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_ref());
+    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_bytes());
     req_builder = req_builder.header("X-Forwarded-Proto", proto_str);
     if let Some(host) = headers.get("host") {
-        req_builder = req_builder.header("X-Forwarded-Host", host);
+        req_builder = req_builder.header("X-Forwarded-Host", host.as_bytes());
     }
     let via = via_header_for_inbound_version(state, inbound_version);
     if let Some(via) = via {
-        req_builder = req_builder.header("Via", via.as_str());
+        req_builder = req_builder.header("Via", via.as_str().as_bytes());
     }
     if state.add_forwarded_header {
         req_builder = req_builder.header(
             "Forwarded",
-            build_forwarded_value(client_ip, proto_str, headers.get("host")),
+            build_forwarded_value(client_ip, proto_str, headers.get("host")).into_bytes(),
         );
     }
 
@@ -58804,7 +58804,9 @@ async fn proxy_to_backend_direct_h1(
                 } else {
                     let outbound_host =
                         outbound_host_header_value(effective_host, effective_port, Some(scheme));
-                    if let Ok(val) = hyper::header::HeaderValue::from_str(&outbound_host) {
+                    if let Ok(val) =
+                        crate::util::http_headers::header_value_from_text(&outbound_host)
+                    {
                         out_headers.insert(hyper::header::HOST, val);
                     } else {
                         insert_outbound_header_or_warn(
@@ -58846,7 +58848,7 @@ async fn proxy_to_backend_direct_h1(
         // reqwest derives Host from the request URL when the map carries none.
         let outbound_host =
             outbound_host_header_value(effective_host, effective_port, Some(scheme));
-        if let Ok(val) = hyper::header::HeaderValue::from_str(&outbound_host) {
+        if let Ok(val) = crate::util::http_headers::header_value_from_text(&outbound_host) {
             out_headers.insert(hyper::header::HOST, val);
         } else {
             insert_outbound_header_or_warn(
@@ -58866,7 +58868,7 @@ async fn proxy_to_backend_direct_h1(
         &state.trusted_proxies,
     );
     let proto_str = if request_is_secure { "https" } else { "http" };
-    if let Ok(val) = hyper::header::HeaderValue::from_str(&xff_val) {
+    if let Ok(val) = crate::util::http_headers::header_value_from_text(&xff_val) {
         out_headers.insert(
             hyper::header::HeaderName::from_static("x-forwarded-for"),
             val,
@@ -58886,7 +58888,7 @@ async fn proxy_to_backend_direct_h1(
         hyper::header::HeaderValue::from_static(proto_str),
     );
     if let Some(host) = headers.get("host") {
-        if let Ok(val) = hyper::header::HeaderValue::from_str(host) {
+        if let Ok(val) = crate::util::http_headers::header_value_from_text(host) {
             out_headers.insert(
                 hyper::header::HeaderName::from_static("x-forwarded-host"),
                 val,
@@ -60382,7 +60384,7 @@ const BACKEND_RESPONSE_NON_UTF8_WARN_WINDOW_MS: u64 = 60_000;
 /// visible ASCII, so a raw UTF-8 `Content-Disposition` filename or a `Set-Cookie`
 /// with a UTF-8 byte used to vanish from the client response
 /// (GHSA-j26x-88q2-wq5m). Any valid UTF-8 value is kept byte for byte; the
-/// downstream `HeaderValue::from_str` builders accept obs-text, so the client
+/// downstream `header_value_from_text` builders accept obs-text, so the client
 /// receives the exact bytes the backend sent.
 ///
 /// A value that is not valid UTF-8 (for example ISO-8859-1 bytes) cannot be
@@ -60912,7 +60914,7 @@ pub(crate) fn sync_outbound_h2_host_to_authority(headers: &mut hyper::HeaderMap,
     let Some(authority) = outbound_h2_authority(uri) else {
         return;
     };
-    let Ok(value) = hyper::header::HeaderValue::from_str(authority) else {
+    let Ok(value) = crate::util::http_headers::header_value_from_text(authority) else {
         return;
     };
     headers.insert(hyper::header::HOST, value);
@@ -60953,7 +60955,7 @@ pub(crate) fn apply_outbound_h2_host(
             .and_then(validated_outbound_host)
         && align_outbound_h2_uri_authority(uri, host)
     {
-        if let Ok(value) = hyper::header::HeaderValue::from_str(host) {
+        if let Ok(value) = crate::util::http_headers::header_value_from_text(host) {
             headers.insert(hyper::header::HOST, value);
         }
         return;
@@ -70915,7 +70917,7 @@ fn build_http3_backend_headers(
                         Some("https"),
                     )
                 };
-                if let Ok(hv) = host_value.parse::<hyper::header::HeaderValue>() {
+                if let Ok(hv) = crate::util::http_headers::header_value_from_text(&host_value) {
                     http3_headers.push((hyper::header::HOST, hv));
                 }
             }
@@ -70939,7 +70941,10 @@ fn build_http3_backend_headers(
             }
             n if n.starts_with(':') => continue,
             _ => {
-                if let (Ok(header_name), Ok(header_value)) = (name.parse(), value.parse()) {
+                if let (Ok(header_name), Ok(header_value)) = (
+                    name.parse::<hyper::header::HeaderName>(),
+                    crate::util::http_headers::header_value_from_text(value),
+                ) {
                     http3_headers.push((header_name, header_value));
                 } else {
                     debug!("Skipping invalid HTTP/3 header: {}={}", name, value);
@@ -70956,7 +70961,7 @@ fn build_http3_backend_headers(
     if !host_sent {
         let outbound_host =
             outbound_host_header_value(ctx.effective_host, ctx.effective_port, Some("https"));
-        if let Ok(hv) = outbound_host.parse::<hyper::header::HeaderValue>() {
+        if let Ok(hv) = crate::util::http_headers::header_value_from_text(&outbound_host) {
             http3_headers.push((hyper::header::HOST, hv));
         }
     }

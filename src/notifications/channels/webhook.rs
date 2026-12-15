@@ -98,7 +98,7 @@ impl WebhookChannel {
                 let header_name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
                     format!("channel {name:?} (webhook): invalid header name {k:?} in `headers`")
                 })?;
-                let header_value = HeaderValue::from_str(s).map_err(|_| {
+                let header_value = crate::util::http_headers::header_value_from_text(s).map_err(|_| {
                     format!("channel {name:?} (webhook): invalid header value for key {k:?} in `headers`")
                 })?;
                 if header_name.as_str().eq_ignore_ascii_case("content-type") {

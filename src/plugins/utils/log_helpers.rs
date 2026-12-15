@@ -444,7 +444,7 @@ pub fn parse_custom_headers(
                 "{plugin_name}: invalid `custom_headers` name {key:?}: invalid HTTP header name"
             )
         })?;
-        let header_value = HeaderValue::from_str(value).map_err(|_| {
+        let header_value = crate::util::http_headers::header_value_from_text(value).map_err(|_| {
             format!("{plugin_name}: invalid `custom_headers` value for key {key:?}: invalid HTTP header value")
         })?;
         custom_headers.retain(|(existing, _)| *existing != header_name);

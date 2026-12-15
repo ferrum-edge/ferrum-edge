@@ -257,7 +257,7 @@ impl Http3Client {
             }
         }
         for (name, value) in &options.headers {
-            req_builder = req_builder.header(name.as_str(), value.as_str());
+            req_builder = req_builder.header(name.as_str(), value.as_bytes());
         }
         let req = req_builder
             .body(())
@@ -507,7 +507,7 @@ impl Http3Client {
             .uri(url)
             .header(http::header::CONTENT_TYPE, content_type);
         for (name, value) in extra_headers {
-            builder = builder.header(*name, *value);
+            builder = builder.header(*name, value.as_bytes());
         }
         let req = builder
             .body(())
@@ -563,7 +563,7 @@ impl Http3Client {
             }
         }
         for (name, value) in &options.headers {
-            req_builder = req_builder.header(name.as_str(), value.as_str());
+            req_builder = req_builder.header(name.as_str(), value.as_bytes());
         }
         let req = req_builder
             .body(())
@@ -632,7 +632,7 @@ impl Http3Client {
                 req_builder.header("sec-websocket-protocol", options.subprotocols.join(", "));
         }
         for (name, value) in &options.headers {
-            req_builder = req_builder.header(name.as_str(), value.as_str());
+            req_builder = req_builder.header(name.as_str(), value.as_bytes());
         }
 
         let mut req = req_builder
@@ -731,7 +731,7 @@ impl Http3Client {
             .header("capsule-protocol", "?1")
             .header("user-agent", "ferrum-test-h3-connect-udp/1.0");
         for (name, value) in extra_headers {
-            builder = builder.header(*name, *value);
+            builder = builder.header(*name, value.as_bytes());
         }
         let mut req = builder
             .body(())
@@ -1042,7 +1042,7 @@ impl Http3Connection {
             }
         }
         for (name, value) in &options.headers {
-            req_builder = req_builder.header(name.as_str(), value.as_str());
+            req_builder = req_builder.header(name.as_str(), value.as_bytes());
         }
         let req = req_builder
             .body(())
@@ -1088,7 +1088,7 @@ impl Http3Connection {
                 req_builder.header("sec-websocket-protocol", options.subprotocols.join(", "));
         }
         for (name, value) in &options.headers {
-            req_builder = req_builder.header(name.as_str(), value.as_str());
+            req_builder = req_builder.header(name.as_str(), value.as_bytes());
         }
 
         let mut req = req_builder

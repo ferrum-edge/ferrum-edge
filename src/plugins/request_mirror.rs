@@ -3466,7 +3466,7 @@ impl Plugin for RequestMirror {
             // Connection-listed, framing, proxy-owned forwarding, and Host
             // fields; credential policy then stripped origin-bound secrets.
             for (key, value) in &mirror_headers {
-                req_builder = req_builder.header(key.as_str(), value.as_str());
+                req_builder = req_builder.header(key.as_str(), value.as_bytes());
             }
             req_builder =
                 crate::proxy::hop_limit::stamp_plugin_call_proxy_hops(req_builder, proxy_hops);

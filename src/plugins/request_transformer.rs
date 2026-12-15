@@ -553,7 +553,7 @@ impl HeaderRule {
             .ok_or(RULE_SKIPPED_TEMPLATE_UNRESOLVED)?;
         // A resolved request value (a decoded query parameter, a consumer
         // name) can carry CR/LF or other bytes no protocol may emit.
-        if HeaderValue::from_str(&resolved).is_err() {
+        if crate::util::http_headers::header_value_from_text(&resolved).is_err() {
             return Err(RULE_SKIPPED_TEMPLATE_INVALID_HEADER_VALUE);
         }
         Ok(Cow::Owned(resolved))
@@ -657,7 +657,7 @@ fn contains_crlf(s: &str) -> bool {
 }
 
 /// Validate a configured header value the same way outbound Hyper / H3 /
-/// reqwest adapters do (`HeaderValue::from_str`), while keeping the
+/// reqwest adapters do (`header_value_from_text`), while keeping the
 /// historical CR/LF-specific diagnostic for injection typos.
 fn validate_configured_header_value(value: &str, idx: usize) -> Result<(), String> {
     if contains_crlf(value) {
@@ -665,7 +665,7 @@ fn validate_configured_header_value(value: &str, idx: usize) -> Result<(), Strin
             "request_transformer: `rule[{idx}]`: header `value` must not contain CR or LF"
         ));
     }
-    HeaderValue::from_str(value).map_err(|_| {
+    crate::util::http_headers::header_value_from_text(value).map_err(|_| {
         format!(
             "request_transformer: `rule[{idx}]`: header `value` must be a valid HTTP HeaderValue"
         )

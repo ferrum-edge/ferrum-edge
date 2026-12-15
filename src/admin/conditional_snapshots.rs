@@ -182,7 +182,7 @@ pub(super) async fn consumer_verification(
 }
 
 fn with_tag(mut response: Response<Full<Bytes>>, tag: &str) -> Response<Full<Bytes>> {
-    let Ok(value) = hyper::header::HeaderValue::from_str(tag) else {
+    let Ok(value) = crate::util::http_headers::header_value_from_text(tag) else {
         return unavailable();
     };
     response.headers_mut().insert(hyper::header::ETAG, value);
