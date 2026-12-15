@@ -26,6 +26,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **ServiceWaypoint: stream-family CONNECTs now reach NodeWaypoint-enrolled pods (#7780).** The
+  L4 byte-stream relay dialed the CONNECT authority directly, and the node-agent's direct-pod
+  guard drops non-relay traffic to an enrolled pod, so the client got `504`
+  (`hbone_connect_timeout`) after the connect timeout while the L7 path to the same pod worked.
+  The relay now rides HBONE mTLS to the pod's NodeWaypoint, as the L7 path does: the pod's
+  address stays the inner CONNECT authority, the NodeWaypoint's SPIFFE ID is pinned, and the
+  original client is asserted as the source. There is no direct-dial fallback, and the
+  direct-pod guard is unchanged. `connect-udp` to an enrolled pod is still dialed directly and
+  remains unsupported.
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode
