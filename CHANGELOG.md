@@ -477,16 +477,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `workloads`), keep only mesh-wide policies, or leave NodeWaypoint UDP/DTLS
     authorization to the mesh-injected `__mesh_authz`.
 
-- **Mesh: the EgressGateway materializes a STATIC ServiceEntry whose port is
-  named and whose endpoints have no `ports` map (#7849, #7844).** The usual
-  Istio shape (`ports: [{number: 443, name: https}]`,
-  `endpoints: [{address: ...}]`) produced no HTTP route and no TCP listener,
-  logged only at DEBUG. An endpoint with no `ports` map now dials the service
-  port, as in Istio and as the UDP egress builder already did. An endpoint
-  whose map lacks the port's name, or that does not resolve a named
-  `targetPort`, or whose port name is shared by another declared port, is
-  still skipped, and a host or port left with no usable
-  endpoint is now skipped with a WARN naming the ServiceEntry.
+- **ferrum-mesh chart: turning CNI off with `helm upgrade` now removes the chain.** Setting `nodeAgent.cni.enabled=false` on an existing release removed the installer and the node-agent's CNI socket but left the Ferrum conflist on every node, so every new pod there failed CNI ADD. While CNI is off, the node-agent now runs `ferrum-cni uninstall` (this release's artifacts only) as the `ferrum-cni-disabled-cleanup` init container, and the `helm uninstall` hook stays rendered. New `nodeAgent.cni.cleanupWhenDisabled` (`auto` default: only when the installed DaemonSet had CNI or this cleanup; `always`; `never`). (#7853)
 
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
@@ -881,6 +872,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   offer is still refused. Carried as vendored tungstenite patch 006.
   The `ws_logging` collector connection uses the same client, so a collector
   that selects none of the offered subprotocols is now accepted too.
+
+- **Mesh: the EgressGateway materializes a STATIC ServiceEntry whose port is
+  named and whose endpoints have no `ports` map (#7849, #7844).** The usual
+  Istio shape (`ports: [{number: 443, name: https}]`,
+  `endpoints: [{address: ...}]`) produced no HTTP route and no TCP listener,
+  logged only at DEBUG. An endpoint with no `ports` map now dials the service
+  port, as in Istio and as the UDP egress builder already did. An endpoint
+  whose map lacks the port's name, or that does not resolve a named
+  `targetPort`, or whose port name is shared by another declared port, is
+  still skipped, and a host or port left with no usable
+  endpoint is now skipped with a WARN naming the ServiceEntry.
 
 - **DestinationRule `h2UpgradePolicy: DO_NOT_UPGRADE` now applies when the same
   rule sets `tls.sni` (#7762).** The dispatch fork let a backend TLS SNI
