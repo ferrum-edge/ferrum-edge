@@ -499,6 +499,11 @@ policy decides whether it is retried):
   one stream, or a read or write timeout) while the connection itself stays
   open.
 
+A request-scoped cause wins even when the connection closes while the failure
+is reported: the request goes back to the gateway's retry policy rather than
+being reopened on another connection, and the next pool lookup drops the
+closed connection.
+
 One predicate, `cached_h3_failure_evicts_connection` in
 [src/http3/client.rs](../src/http3/client.rs), makes this decision for every
 pool entry point: buffered, streaming-response, both streaming-upload variants

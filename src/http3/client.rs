@@ -1754,8 +1754,7 @@ fn h3_send_request_error(error: h3::error::StreamError) -> H3PoolError {
 ///
 /// Only connection-level failures evict:
 /// - the QUIC connection has closed (peer `CONNECTION_CLOSE`, a transport or
-///   h3 connection error, idle timeout, or a local close). A connection that
-///   died while a request-scoped error was being reported is evicted too;
+///   h3 connection error, idle timeout, or a local close);
 /// - the backend closed the connection gracefully (`GOAWAY` / `H3_NO_ERROR`),
 ///   so it accepts no new streams;
 /// - the request stream could not be opened because the connection failed
@@ -1771,17 +1770,23 @@ fn h3_send_request_error(error: h3::error::StreamError) -> H3PoolError {
 /// one stream, a read or write timeout) on a connection that is still open.
 /// Such a failure says nothing about the connection the other requests
 /// share, so it stays warm for them.
+///
+/// A request-scoped cause wins over a connection that closed while it was
+/// being reported: the buffered and streaming-response callers reopen the
+/// request on another connection whenever this returns `true`, and a
+/// request-scoped failure goes back to the gateway's retry policy instead. The
+/// closed connection does not linger: every pool lookup checks
+/// `close_reason()` and drops it.
 fn cached_h3_failure_evicts_connection(
     error: &H3PoolError,
     connection: &quinn::Connection,
 ) -> bool {
-    if connection.close_reason().is_some() {
-        return true;
-    }
     if cached_h3_failure_is_request_scoped(error) {
         return false;
     }
-    error.is_graceful_close() || error.is_connection_level_open_failure()
+    connection.close_reason().is_some()
+        || error.is_graceful_close()
+        || error.is_connection_level_open_failure()
 }
 
 /// Whether a failed request ended for a reason scoped to that one request,

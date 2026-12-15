@@ -2176,9 +2176,13 @@ mod tests {
             .get(&proxy, "backend.example.com", 443, 0)
             .await
             .unwrap();
+        // Two failing checks: the lookup finds the connection unhealthy, and
+        // the removal rechecks it (`invalidate_unhealthy`) so that a healthy
+        // replacement published in between would stay. Real managers' health
+        // is monotonic (a closed connection stays closed).
         manager
             .unhealthy_checks_remaining
-            .store(1, Ordering::Relaxed);
+            .store(2, Ordering::Relaxed);
         let second = pool
             .get(&proxy, "backend.example.com", 443, 0)
             .await

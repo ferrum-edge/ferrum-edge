@@ -2493,6 +2493,19 @@ fn every_http3_cached_failure_evicts_only_through_the_connection_level_predicate
         evicts.contains("error.is_graceful_close()||error.is_connection_level_open_failure()"),
         "a pre-wire failure evicts only on positive evidence that the connection failed the open"
     );
+    // A request-scoped cause wins over a connection that closed meanwhile:
+    // the buffered and streaming-response callers reopen the request on
+    // another connection whenever the predicate evicts.
+    let request_scoped_first = evicts
+        .find("ifcached_h3_failure_is_request_scoped(error){returnfalse;}")
+        .expect("the eviction predicate must check the request-scoped causes");
+    let closed = evicts
+        .find("connection.close_reason().is_some()")
+        .expect("a closed QUIC connection is connection-level evidence");
+    assert!(
+        request_scoped_first < closed,
+        "the request-scoped check must run before the closed-connection check"
+    );
     let predicate = item_body(&client, "fn cached_h3_failure_is_request_scoped(", "\n}\n");
     for request_scoped in [
         "error.client_request_fault().is_some()",
