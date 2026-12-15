@@ -1131,7 +1131,11 @@ node-agent resolve `Node.metadata.uid` with a bounded `get nodes` and publish
 into both DaemonSets and fails rendering if `nodeAgent.env` tries to override
 either; it grants the identity `nodes: get` only when Ambient UDP needs the API
 and an explicit UID is absent (ingress-topology monitoring retains its own
-broader read verbs when independently required). A published record is honoured only while
+broader read verbs when independently required). The node-agent matches that
+grant: only the Ambient topology (`FERRUM_MESH_TOPOLOGY=ambient`) resolves and
+publishes the identity. NodeWaypoint publishes the pod registry too but makes no
+Node API call; at startup it only removes an identity file an earlier Ambient
+incarnation may have left (issue #7820). A published record is honoured only while
 the boot id it recorded is this incarnation's. A transient API, RBAC, or
 publication failure does not freeze that absence for the life of the process:
 the node-agent retries and revalidates on its existing enrollment-retry cadence

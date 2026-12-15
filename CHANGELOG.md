@@ -1248,6 +1248,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signing-secret Secret. All are opt-in; existing injector configurations
   produce the same patch as before.
 
+- **Node-agent: NodeWaypoint no longer looks up its Node object every 30 s.** The node UID lookup ran whenever the pod registry was published, which includes NodeWaypoint. The chart grants `get nodes` only to the Ambient topology, so a default NodeWaypoint install got a forbidden GET and a "could not publish this node's Kubernetes UID" warning on every maintenance tick. Only the Ambient topology, the one that consumes the identity, now resolves it. NodeWaypoint just removes a stale identity file at startup. (#7820)
+
 - **Security: a hostless and a hostname Gateway API route on one path no
   longer stop every data plane from taking new configuration.** An HTTPRoute
   or GRPCRoute with no hostnames (a default site) and another with a hostname
