@@ -1677,8 +1677,10 @@ fn collect_reqwest_warmup_candidates_for_proxy(
     // is nothing to warm — do NOT synthesize a `:0` candidate from the empty
     // backend. A direct-backend proxy has no LB-selected target, so dispatch
     // resolves nothing either (`resolve_effective_proxy_for_target(_, None)`
-    // borrows the base proxy) — mirror that exactly.
-    if targets.is_empty() && !proxy.backend_host.is_empty() {
+    // borrows the base proxy) — mirror that exactly. A proxy bound to an
+    // upstream never dials its own `backend_host`, even while that upstream
+    // has no targets (#7778), so it warms nothing here either.
+    if targets.is_empty() && proxy.upstream_id.is_none() && !proxy.backend_host.is_empty() {
         targets.push((
             proxy.backend_host.clone(),
             proxy.backend_port,
@@ -12733,6 +12735,27 @@ impl ProxyState {
         }
         if let Some(tls) = destination.backend_tls.as_ref() {
             effective_proxy.resolved_tls = tls.clone();
+        }
+
+        // A rule that keeps the base proxy's upstream (for example a
+        // redirect-only rule) dispatches to that upstream's targets, never to
+        // the proxy's own `backend_host` (#7778): probe those targets, and
+        // nothing while the upstream has none.
+        if let Some(upstream_id) = effective_proxy.upstream_id.as_deref() {
+            if let Some(upstream) = upstream_map.get(&(base_proxy.namespace.as_str(), upstream_id))
+            {
+                for target in &upstream.targets {
+                    if crate::proxy::hbone_pool::target_hbone_cross_cluster(target) {
+                        continue;
+                    }
+                    let probe_target =
+                        BackendCapabilityProbeTarget::from_proxy(&effective_proxy, Some(target));
+                    if seen.insert(probe_target.key.clone()) {
+                        targets.push(probe_target);
+                    }
+                }
+            }
+            return;
         }
 
         let probe_target = BackendCapabilityProbeTarget::from_proxy(&effective_proxy, None);
@@ -31290,6 +31313,14 @@ pub(crate) fn apply_authoritative_gateway_error_header_for_response(
     }
 }
 
+/// Body of the `503` a proxy bound to an upstream answers when that upstream
+/// has no target to select (#7778). Shared with the HTTP/3 frontend.
+pub(crate) const NO_UPSTREAM_TARGET_REJECT_BODY: &[u8] =
+    br#"{"error":"Service unavailable (no upstream target available)"}"#;
+
+/// Log phase of that refusal.
+pub(crate) const NO_UPSTREAM_TARGET_PHASE: &str = "no_upstream_target";
+
 /// Snapshot of the open-breaker 503 header map. Callers clone it into the
 /// reject builder so the token is not assembled per request.
 pub(crate) fn circuit_breaker_open_reject_headers() -> HashMap<String, String> {
@@ -42900,6 +42931,50 @@ async fn handle_proxy_request_inner(
     let backend_admission_plugins = plugin_cache_view.backend_admission_plugins_slice();
     let mut backend_admission_permits: Option<BackendAdmissionPermitSet> = None;
     let mut preacquired_backend_admission = PreacquiredBackendAdmission::default();
+
+    // A proxy bound to an upstream dials only that upstream's targets; its own
+    // `backend_host`/`backend_port` are ignored (`openapi.yaml`). When the
+    // upstream has nothing to select (an empty or withdrawn service-discovery
+    // set, or a discovery that never succeeded), refuse here, before the
+    // breaker, admission and any dial, exactly as the stream proxies do with
+    // `NoHealthyTargets` (#7778). Nothing reached a backend, so passive health
+    // and the breaker are not charged.
+    if proxy.upstream_id.is_some() && upstream_target.is_none() {
+        let reject = finalize_reject_response_with_after_proxy_hooks_and_commit_policy(
+            &plugins,
+            &mut ctx,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Bytes::from_static(NO_UPSTREAM_TARGET_REJECT_BODY),
+            HashMap::new(),
+            is_grpc_request,
+            grpc_web_response_content_type.is_none(),
+        )
+        .await;
+        apply_grpc_reject_metadata(&mut ctx, &reject);
+        let grpc_web_response = boxed_build_grpc_web_reject_response(
+            &plugins,
+            &mut ctx,
+            grpc_web_response_content_type,
+            &reject,
+        )
+        .await;
+        boxed_log_rejected_request_with_path(
+            &plugins,
+            &ctx,
+            reject.http_status.as_u16(),
+            start_time,
+            NO_UPSTREAM_TARGET_PHASE,
+            plugin_execution_ns,
+            Some(&original_request_path),
+        )
+        .await;
+        ctx.terminal_record.mark_counted();
+        record_request(&state, reject.http_status.as_u16());
+        if let Some(response) = grpc_web_response {
+            return Ok(response);
+        }
+        return Ok(build_response_from_normalized_reject(reject));
+    }
 
     // Circuit breaker check — per-target when upstream is configured, per-proxy otherwise
     // `cb_admission_open_epoch` is re-captured on retry-target rotation (the gRPC

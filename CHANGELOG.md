@@ -1041,6 +1041,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   certificate under PERMISSIVE is now refused at the TLS handshake, as
   `docs/mesh.md` already described.
 
+- **A proxy bound to an empty upstream no longer dials its own `backend_host`
+  (#7778).** `backend_host`/`backend_port` are documented as ignored when
+  `upstream_id` is set, but on the HTTP-family paths (HTTP/1.1, HTTP/2, gRPC,
+  WebSocket, HTTP/3) an upstream with no target to select fell back to them.
+  An empty or withdrawn service-discovery upstream (scale to zero,
+  `stale_policy: withdraw`, a discovery that never succeeded) therefore failed
+  open to whatever `backend_host` the proxy still carried, and a proxy without
+  one answered a misleading `502` DNS error. These requests are now refused
+  with `503` (`no upstream target available`, log phase `no_upstream_target`)
+  before the circuit breaker and any dial, matching the TCP/UDP stream
+  proxies; passive health and the breaker are not charged.
+
 - **A control plane that has lost its database no longer keeps its data
   planes fresh indefinitely (#7639).** A CP whose database is unreachable keeps
   its ConfigSync streams up and serves cached configuration, so revocations
