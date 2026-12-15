@@ -660,17 +660,22 @@ impl BackendCapabilityRegistry {
     /// spill into unrelated proxies that share the target key.
     ///
     /// Returns `true` when the registry was mutated (including creation of
-    /// that initial H1-only record) and `false` when the key was already
-    /// marked H2/TLS-unsupported.
+    /// that initial H1-only record, and the confirmation of a TCP verdict
+    /// marked `tcp_verdict_unconfirmed`) and `false` when the key was already
+    /// marked H2/TLS-unsupported with a current TCP verdict.
     pub fn mark_h2_tls_unsupported(&self, proxy: &Proxy, target: Option<&UpstreamTarget>) -> bool {
         let key = capability_key_for_proxy_target(proxy, target);
         match self.entries.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                // Already H2/TLS-unsupported and the TCP verdict is current:
+                // nothing to learn. An unconfirmed verdict still takes the
+                // write, because this ALPN observation is fresh TCP evidence.
                 if matches!(entry.get().plain_http.h2_tls, ProtocolSupport::Unsupported)
                     && matches!(
                         entry.get().grpc_transport.h2_tls,
                         ProtocolSupport::Unsupported
                     )
+                    && !entry.get().plain_http.tcp_verdict_unconfirmed
                 {
                     return false;
                 }

@@ -1025,3 +1025,23 @@ fn request_path_alpn_evidence_confirms_the_tcp_verdict_again() {
     let after = registry.get(&proxy, None).expect("entry must exist");
     assert_eq!(after.plain_http.h3, UNSUPPORTED);
 }
+
+/// The same ALPN evidence confirms an unconfirmed verdict on a target already
+/// classified HTTP/1.1-only: the idempotency shortcut must not swallow it.
+#[test]
+fn alpn_evidence_confirms_an_unconfirmed_http1_only_verdict() {
+    let proxy = minimal_proxy();
+    let key = capability_key(&proxy);
+    let mut seed = caps(SUPPORTED, UNSUPPORTED, UNKNOWN);
+    seed.plain_http.h1 = SUPPORTED;
+    seed.plain_http.tcp_verdict_unconfirmed = true;
+    let registry = registry_with(&key, seed);
+
+    assert!(registry.mark_h2_tls_unsupported(&proxy, None));
+    let confirmed = registry.get(&proxy, None).expect("entry must exist");
+    assert!(!confirmed.plain_http.tcp_verdict_unconfirmed);
+    assert!(confirmed.plain_http.has_proven_tcp_fallback());
+
+    // Once current, the same observation is a no-op again.
+    assert!(!registry.mark_h2_tls_unsupported(&proxy, None));
+}
