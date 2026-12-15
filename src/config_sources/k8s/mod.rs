@@ -21,9 +21,9 @@ pub use core::{NodeWaypointInventory, POD_CLAIM_GRACE_WINDOW, PodClaimInventory}
 pub(crate) use gateway_api::{
     TlsListenerMode, allowed_route_namespaces as parse_gateway_listener_allowed_route_namespaces,
     backend_lb_policy_conflict_losers, backend_lb_policy_status, gateway_api_section_name_is_valid,
-    listener_protocol_mode_is_supported, merge_backend_lb_policy_status,
-    namespace_selector_matches, parse_gateway_api_duration_ms, parse_reference_grant_permissions,
-    parse_tls_listener_mode,
+    gateway_frontend_client_validation_error, listener_protocol_mode_is_supported,
+    merge_backend_lb_policy_status, namespace_selector_matches, parse_gateway_api_duration_ms,
+    parse_reference_grant_permissions, parse_tls_listener_mode,
 };
 pub use gateway_class::{
     FERRUM_GATEWAY_CONTROLLER_NAME, FERRUM_MESH_CONTROLLER_NAME, GatewayClassAuthority,
