@@ -95,15 +95,33 @@ fn template_grants_get_on_secrets_only_in_dp_mode() {
             && template.contains("resourceNames:"),
         "resourceNames scope the grant whenever they are set"
     );
+    // Quoted: a valid namespace such as `null` or `true` must not render as
+    // a YAML null or boolean and land the grant somewhere else.
     assert!(
-        template.contains("namespace: {{ $namespace }}")
+        template.contains("namespace: {{ $namespace | quote }}")
+            && !template.contains("namespace: {{ $namespace }}")
             && template.contains("ferrum-gateway.gatewayApiSecretNamespace"),
-        "each Role lives in its entry's namespace"
+        "each Role lives in its entry's namespace, rendered as a string"
     );
     assert!(
-        template.contains("name: {{ include \"ferrum-gateway.serviceAccountName\" $root }}")
-            && template.contains("namespace: {{ $root.Release.Namespace }}"),
+        template
+            .contains("name: {{ include \"ferrum-gateway.serviceAccountName\" $root | quote }}")
+            && template.contains("namespace: {{ $root.Release.Namespace | quote }}"),
         "the subject is this release's ServiceAccount"
+    );
+}
+
+/// A Role can live in a shared namespace (a Secret a ReferenceGrant lends),
+/// where two releases of the same name from different namespaces would
+/// otherwise render the same object name and the second install would fail
+/// Helm's ownership check.
+#[test]
+fn object_names_carry_the_release_namespace() {
+    let template = read("templates/gateway-api-secret-reader.yaml");
+    assert!(
+        template.contains("{{- $releaseKey := .Release.Namespace | sha256sum | trunc 8 -}}")
+            && template.contains("(printf \"-secret-reader-%s-%d\" $releaseKey $index)"),
+        "Role and RoleBinding names must include a digest of the release namespace"
     );
 }
 
@@ -149,7 +167,9 @@ fn validation_refuses_unsafe_or_meaningless_grants() {
     ] {
         assert!(body.contains(needle), "{why}: missing {needle:?}");
     }
-    assert!(body.contains("(include \"ferrum-gateway.serviceAccountName\" .) \"default\""));
+    // Trimmed: `"default "` renders (unquoted, in the Deployment) as the
+    // shared `default` ServiceAccount.
+    assert!(body.contains("(include \"ferrum-gateway.serviceAccountName\" . | trim) \"default\""));
 }
 
 #[test]

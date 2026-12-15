@@ -920,7 +920,7 @@ Validation: fail render on missing/unsafe configuration.
 {{- end -}}
 {{- $_ := set $seen $namespace true -}}
 {{- end -}}
-{{- if eq (include "ferrum-gateway.serviceAccountName" .) "default" -}}
+{{- if eq (include "ferrum-gateway.serviceAccountName" . | trim) "default" -}}
 {{- fail "gatewayApi.secretReaderRbac.enabled=true would grant Secret get to the namespace's shared \"default\" ServiceAccount, and so to every pod that runs as it. Set serviceAccount.create=true (the default) or name a dedicated ServiceAccount in serviceAccount.name." -}}
 {{- end -}}
 {{- end -}}
