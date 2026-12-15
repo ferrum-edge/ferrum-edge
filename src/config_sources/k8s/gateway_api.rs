@@ -867,6 +867,53 @@ fn parse_gateway_api_duration_secs(
     Ok(secs)
 }
 
+/// Whether a route rule's backends should be pinned to Pod endpoints for
+/// session persistence, decided before they are materialized (issues #7835,
+/// #7846).
+///
+/// True when the rule has exactly ONE non-zero-weight backendRef and resolves
+/// session persistence: a rule-level `sessionPersistence`, or a
+/// Service-targeted `BackendLBPolicy` / `XBackendTrafficPolicy` session on
+/// that backendRef's core Service (the lookup
+/// [`resolve_rule_session_persistence`] applies). Such a rule expands a
+/// selector-backed ClusterIP Service onto its Pod endpoints, so the session
+/// binds a Pod rather than the Service VIP.
+///
+/// A traffic split (several non-zero-weight backendRefs) is left as it is: the
+/// consistent-hash ring places a fixed number of virtual nodes per target and
+/// does not weight them, so expanding Services with different Pod counts would
+/// skew the split by Pod count. Zero-weight backendRefs never take part.
+fn rule_requests_session_persistence(
+    object: &K8sObject,
+    rule: &Value,
+    acc: &K8sAccumulator,
+) -> bool {
+    let mut active = rule
+        .get("backendRefs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|backend_ref| backend_ref.get("weight").and_then(Value::as_u64) != Some(0));
+    let (Some(backend_ref), None) = (active.next(), active.next()) else {
+        return false;
+    };
+    if rule.get("sessionPersistence").is_some() {
+        return true;
+    }
+    if !matches!(string_field(backend_ref, "group"), None | Some(""))
+        || !matches!(string_field(backend_ref, "kind"), None | Some("Service"))
+    {
+        return false;
+    }
+    let Some(name) = string_field(backend_ref, "name") else {
+        return false;
+    };
+    let namespace = string_field(backend_ref, "namespace").unwrap_or(&object.metadata.namespace);
+    acc.gateway_api_backend_session_policies
+        .get(&(namespace.to_string(), name.to_string()))
+        .is_some_and(|policy| policy.session.is_some())
+}
+
 fn resolve_rule_session_persistence(
     object: &K8sObject,
     rule: &Value,
@@ -1533,16 +1580,24 @@ pub(super) fn collect_gateway_listener_policy(
     for listener in listeners {
         let listener_name = string_field(listener, "name").unwrap_or("listener");
         let requires_frontend_tls = listener_requires_frontend_tls(listener);
-        let (namespaces, validation_error) = match allowed_route_namespaces(listener) {
-            Ok(namespaces) => (namespaces, None),
-            Err(error) => {
-                acc.warnings.push(format!(
-                    "Gateway API Gateway {:?}/{:?} listener {:?} rejected: {}",
-                    object.metadata.namespace, object.metadata.name, listener_name, error
-                ));
-                (GatewayApiAllowedRoutesNamespaces::Invalid, Some(error))
-            }
-        };
+        let (namespaces, validation_error) =
+            // The Gateway's unsupported `spec.tls.frontend` client validation
+            // refuses the listener like an invalid listener spec.
+            match allowed_route_namespaces(listener).and_then(|namespaces| {
+                match gateway_frontend_client_validation_error(object, listener) {
+                    Some(error) => Err(error),
+                    None => Ok(namespaces),
+                }
+            }) {
+                Ok(namespaces) => (namespaces, None),
+                Err(error) => {
+                    acc.warnings.push(format!(
+                        "Gateway API Gateway {:?}/{:?} listener {:?} rejected: {}",
+                        object.metadata.namespace, object.metadata.name, listener_name, error
+                    ));
+                    (GatewayApiAllowedRoutesNamespaces::Invalid, Some(error))
+                }
+            };
         if !listener_protocol_mode_is_supported(listener) {
             acc.warnings.push(format!(
                 "Gateway API Gateway {:?}/{:?} listener {:?} rejected: spec.listeners[].tls.mode \
@@ -2353,6 +2408,94 @@ pub(crate) fn listener_protocol_mode_is_supported(listener: &Value) -> bool {
 
 pub(crate) fn listener_requires_frontend_tls(listener: &Value) -> bool {
     listener_is_terminating_tls(listener)
+}
+
+const GATEWAY_FRONTEND_TLS_FIELD: &str = "spec.tls.frontend";
+
+/// Refuse a terminating-TLS listener whose parent Gateway asks for client
+/// certificate validation through `spec.tls.frontend`.
+///
+/// Ferrum does not implement Gateway API frontend client certificate
+/// validation. Serving such a listener would admit clients the operator
+/// required to present a certificate from the configured CA, so the listener
+/// is refused instead (fail closed) and status names the field. Translation and
+/// status share this predicate.
+///
+/// The field covers listeners handling HTTPS traffic (Gateway API v1.5.1
+/// `FrontendTLSConfig`): `HTTPS`, and Ferrum's `GRPCS`, which is gRPC over the
+/// same terminating TLS. The validation that applies to such a listener is the
+/// `perPort` entry for its port, otherwise `default`. Any `validation` block,
+/// whatever its `mode`, refuses the listener. A malformed `spec.tls` /
+/// `frontend` shape refuses every such listener of the Gateway, because which
+/// port it was meant for cannot be decided. Plaintext, Passthrough and
+/// `protocol: TLS` listeners are outside the field's scope.
+pub(crate) fn gateway_frontend_client_validation_error(
+    gateway: &K8sObject,
+    listener: &Value,
+) -> Option<GatewayApiListenerValidationError> {
+    let handles_https = string_field(listener, "protocol").is_some_and(|protocol| {
+        protocol.eq_ignore_ascii_case("HTTPS") || protocol.eq_ignore_ascii_case("GRPCS")
+    });
+    if !handles_https || !listener_requires_frontend_tls(listener) {
+        return None;
+    }
+    let malformed = || {
+        Some(listener_validation_error(
+            GATEWAY_FRONTEND_TLS_FIELD,
+            "is malformed; Ferrum refuses this TLS listener rather than serve it without the \
+             requested client certificate validation",
+        ))
+    };
+    let unsupported = || {
+        Some(listener_validation_error(
+            GATEWAY_FRONTEND_TLS_FIELD,
+            "client certificate validation is not supported by Ferrum; this TLS listener is \
+             not served so clients are never admitted without the requested certificate check",
+        ))
+    };
+    let tls = match gateway.spec.get("tls") {
+        None | Some(Value::Null) => return None,
+        Some(Value::Object(tls)) => tls,
+        Some(_) => return malformed(),
+    };
+    let frontend = match tls.get("frontend") {
+        None | Some(Value::Null) => return None,
+        Some(Value::Object(frontend)) => frontend,
+        Some(_) => return malformed(),
+    };
+    let listener_port = listener.get("port").and_then(Value::as_u64);
+    let mut port_config = None;
+    match frontend.get("perPort") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(entries)) => {
+            for entry in entries {
+                let Some(port) = entry.get("port").and_then(Value::as_u64) else {
+                    return malformed();
+                };
+                if listener_port == Some(port) {
+                    port_config = entry.get("tls");
+                    break;
+                }
+            }
+        }
+        Some(_) => return malformed(),
+    }
+    let config = match port_config {
+        Some(config) => config,
+        None => match frontend.get("default") {
+            None | Some(Value::Null) => return None,
+            Some(config) => config,
+        },
+    };
+    let validation = match config {
+        Value::Null => return None,
+        Value::Object(config) => config.get("validation"),
+        _ => return malformed(),
+    };
+    match validation {
+        None | Some(Value::Null) => None,
+        Some(_) => unsupported(),
+    }
 }
 
 /// Every `(cert_source, key_source)` pair a listener's `certificateRefs` name,
@@ -9192,6 +9335,7 @@ fn route_backends(
     let mut invalid_weight = 0u32;
     let mut valid_weight = 0u32;
     let mut skipped_zero = 0usize;
+    let pin_session_endpoints = rule_requests_session_persistence(object, rule, acc);
     for backend_ref in rule
         .get("backendRefs")
         .and_then(Value::as_array)
@@ -9265,7 +9409,31 @@ fn route_backends(
             backend_name,
             backend_port,
             weight,
+            pin_session_endpoints,
         );
+        if pin_session_endpoints
+            && backend_kind == super::backend_ref::BackendKind::Service
+            && endpoint_backends
+                .iter()
+                .any(|backend| backend.host.parse::<std::net::IpAddr>().is_err())
+        {
+            // No eligible Pod endpoint to bind: the rule still serves through
+            // the Service DNS name, but kube-proxy picks a Pod per connection,
+            // so the session cookie cannot pin one. Name the cause.
+            let reason = acc
+                .pinned_service_endpoint_fallback(&backend_namespace, backend_name, backend_port)
+                .unwrap_or(super::core::ServiceEndpointFallback::NoReadyEndpoint)
+                .reason();
+            acc.push_warning_once(format!(
+                "{} {:?}/{:?} sessionPersistence cannot pin a Pod of backendRef Service \
+                 {:?}/{:?} ({reason}), so it is dialed through the Service DNS name",
+                object.kind,
+                object.metadata.namespace,
+                object.metadata.name,
+                backend_namespace,
+                backend_name
+            ));
+        }
         // Match historical Service semantics: only multi-address EndpointSlice
         // expansion triggers weight redistribution across targets.
         let expanded_endpoints = endpoint_backends.len() > 1;

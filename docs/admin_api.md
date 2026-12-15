@@ -121,9 +121,11 @@ gets `403` on operator and admin routes such as `POST /proxies` and
 - Startup and `ferrum-edge validate` refuse a viewer secret equal to
   `FERRUM_ADMIN_JWT_SECRET` or `FERRUM_CP_DP_GRPC_JWT_SECRET`, or one shorter
   than 32 characters. The error names the settings and never the values.
-- In `file`/`mesh`/`node_agent` mode without `FERRUM_ADMIN_JWT_SECRET`, the
-  random read-only primary secret still applies and the viewer secret keeps
-  working.
+- In `file`/`dp`/`mesh`/`node_agent` mode without `FERRUM_ADMIN_JWT_SECRET`,
+  the random read-only primary secret still applies and the viewer secret keeps
+  working. This is the recommended way to query a data plane: a DP must never
+  hold a control plane's `FERRUM_ADMIN_JWT_SECRET`, and its viewer secret
+  should be a value no CP uses.
 - **`scope` claims grant nothing.** A viewer-secret token cannot obtain
   `diagnostics:read` (or any later scope) from its own claim, so diagnostic
   reference lookups answer `403`.

@@ -1121,7 +1121,8 @@ in a failover set must use the same value.
 | `FERRUM_DP_GRPC_TLS_CLIENT_CERT_PATH` | No | PEM client cert for mTLS |
 | `FERRUM_DP_GRPC_TLS_CLIENT_KEY_PATH` | No | PEM client key for mTLS |
 | `FERRUM_DP_GRPC_TLS_NO_VERIFY` | No | **Not supported — rejected at startup when `true`.** Disabling server certificate verification is unsafe; pin the CP CA via `FERRUM_DP_GRPC_TLS_CA_CERT_PATH` for self-signed test certs instead |
-| `FERRUM_ADMIN_JWT_SECRET` | Yes | JWT secret for the read-only Admin API |
+| `FERRUM_ADMIN_JWT_SECRET` | No | Primary JWT secret for the read-only Admin API. **Never give a DP a control plane's value** (see [DP admin credentials](#dp-admin-credentials)). Unset generates a random read-only key at startup |
+| `FERRUM_ADMIN_JWT_VIEWER_SECRET` | No | Viewer-capped JWT secret for querying the DP's read-only Admin API; must be a value no CP uses |
 | `FERRUM_PROXY_HTTP_PORT` | No | HTTP proxy port (default: 8000). Set to `0` to disable the plaintext HTTP proxy listener |
 | `FERRUM_PROXY_HTTPS_PORT` | No | HTTPS proxy port (default: 8443) |
 | `FERRUM_REAL_IP_HEADER` | No | Cluster-wide authoritative client-IP header; must match every CP and peer DP |
@@ -1168,7 +1169,6 @@ with the CP's admin listener on the default `9000`.
 FERRUM_MODE=dp \
 FERRUM_DP_CP_GRPC_URLS=http://localhost:50051 \
 FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret \
-FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret \
 FERRUM_ADMIN_HTTP_PORT=9001 \
 FERRUM_PROXY_HTTP_PORT=8000 \
 FERRUM_PROXY_HTTPS_PORT=8443 \
@@ -1199,7 +1199,6 @@ FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret \
 FERRUM_DP_GRPC_TLS_CA_CERT_PATH=/certs/ca.pem \
 FERRUM_DP_GRPC_TLS_CLIENT_CERT_PATH=/certs/dp-client.pem \
 FERRUM_DP_GRPC_TLS_CLIENT_KEY_PATH=/certs/dp-client-key.pem \
-FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret \
 ./ferrum-edge run
 ```
 
@@ -1274,3 +1273,26 @@ The Data Plane exposes a read-only Admin API for monitoring:
 - Authenticated `/health` detail includes `cached_config` (availability, loaded_at, proxy/consumer counts); unauthenticated probes receive only `status` and `ready`
 - `GET /cluster` shows CP connection status including whether the DP is on its primary or fallback CP
 - The admin API always reflects the DP's currently cached config received from the CP
+
+### DP admin credentials
+
+`FERRUM_ADMIN_JWT_SECRET` is optional on a DP, and a DP must **never** hold a
+control plane's value. The admin secret is a signing authority: its holder can
+mint `role: admin` tokens without an `ns` claim, which every CP sharing that
+secret accepts as fleet-global read/write admin. DPs are the internet-facing
+tier, so one compromised DP holding the CP's secret could read every
+namespace's consumer credentials and rewrite every namespace's routes through
+any reachable CP, bypassing the per-namespace isolation of the gRPC plane.
+
+- Leave `FERRUM_ADMIN_JWT_SECRET` unset on DPs. The DP then generates a random,
+  unguessable primary key at startup, so no externally minted token reaches
+  `operator` or `admin` there (the DP admin API is read-only anyway).
+- To query a DP's admin API, set `FERRUM_ADMIN_JWT_VIEWER_SECRET` on the DP to
+  a value no control plane uses (neither as its admin nor as its viewer
+  secret), and cap it with `FERRUM_ADMIN_JWT_VIEWER_NAMESPACES` if needed.
+- If you do set a primary admin secret on DPs (builds before this change
+  require one in `dp` mode), give the DP tier its own value that no CP shares.
+- If your DPs ever held a CP's admin secret, removing it from the DPs is not
+  enough: every copy that left the CP is still a valid signing key. Rotate
+  `FERRUM_ADMIN_JWT_SECRET` on every CP replica (and any viewer secret that
+  was shared the same way) and reissue legitimate admin tokens.

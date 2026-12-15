@@ -52,6 +52,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **Security: `jwks_auth` no longer admits an OpenID Connect ID token as an API access
+  token, and can require an access-token shape.** An ID token is signed by
+  the same IdP key as an access token and carries `aud = <client id>`, so a
+  provider whose `audiences` named that client admitted it like an access
+  token and made its `sub` the authenticated identity. After signature,
+  issuer, audience and expiry checks a provider now refuses a token that
+  carries an ID-token marker: a payload `typ` claim of `ID`, a `token_use`
+  claim of `id`, an `at_hash` or `c_hash` claim, or a JOSE header `typ` of
+  `id_token+jwt`. Two new opt-in provider settings require an access-token
+  shape for IdPs whose ID tokens carry none of these markers:
+  `required_token_types` (accepted JOSE header `typ` values, for example
+  `["at+jwt"]`) and `required_claims` (top-level claim name to accepted string
+  values, for example `{"typ": "Bearer"}` for Keycloak or
+  `{"token_use": "access"}` for Amazon Cognito). A refused token is tried
+  against the remaining providers and otherwise gets the generic `401`; the
+  first refusal by each provider logs one warning naming the provider index
+  and the reason. Providers that share one exact `issuer` must now agree on
+  `allow_id_tokens`, `required_token_types` and `required_claims`.
+  **Upgrade notes:**
+  - Routes that accept ID tokens as API credentials stop admitting them, as
+    do providers whose access tokens carry one of the markers above. Set
+    `providers[].allow_id_tokens: true` on each provider concerned to keep the
+    earlier behaviour. The warning above identifies the affected provider.
+  - Mesh `RequestAuthentication` rules are unchanged: their translated
+    providers set `allow_id_tokens: true`, matching Istio, which accepts any
+    JWT whose issuer, audience and key match.
+  - A configuration that sets `allow_id_tokens`, `required_token_types` or
+    `required_claims` is rejected by earlier releases as an unknown provider
+    key. Remove those keys before rolling back, and before pushing such a
+    configuration from a control plane to data planes that run an earlier
+    release.
+
 - **The egress-scope diagnostics apply Sidecar identity narrowing (#7841).**
   With Sidecar enforcement and `FERRUM_MESH_SIDECAR_IDENTITY_NARROWING` on,
   `GET /mesh/egress-scope` listed, and `POST /mesh/egress-scope/test` admitted,
@@ -95,17 +127,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   validate its frames). Otherwise keep large gRPC-Web uploads off routes that
   carry these plugins.
 
-- **The gateway's own `502` / `504` to an HTTP/3 client carry the reject-path
-  decorators (#7743, #7857).** A backend dispatch failure answered by the
-  gateway (backend refused, backend read timeout, backend closed the
-  connection), and the native HTTP/3 path's `502` for a backend response whose
-  declared `Content-Length` exceeds the response ceiling, now runs the reject-path `after_proxy` decorators for plain HTTP
-  clients on the HTTP/3 frontend, as on HTTP/1.1 and HTTP/2: `cors`,
-  `correlation_id` and `security_headers` decorate it on the bridge to
-  HTTP/1.1 and HTTP/2 backends and on the native HTTP/3 backend path. Before,
-  only gRPC-Web clients (and native HTTP/3 routes with a `retry` block) got
-  them, so a browser on HTTP/3 saw a gateway error as an opaque CORS failure.
-  Status, body and `X-Gateway-Error` are unchanged.
+- **A gRPC or gRPC-Web route miss on HTTP/3 answers `UNIMPLEMENTED` (12), as
+  on HTTP/1.1 and HTTP/2 (#7825).** The HTTP/3 route-miss exits still passed a
+  hard-coded `NOT_FOUND` (5) after the shared gateway-authored `404` mapping
+  moved to `UNIMPLEMENTED`; they now use the same status.
 
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
@@ -114,6 +139,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `sync_mode: redis` and no `redis_url` reported a rate-limiter problem.
   The message now starts with the calling plugin's name
   (`ai_semantic_cache: \`redis_url\` is required when \`sync_mode=redis\``).
+
+- **Breaking: Gateway API HTTPS listeners under `spec.tls.frontend` client certificate
+  validation are refused instead of served without it.** Ferrum does not
+  implement Gateway-level frontend client certificate validation. A Gateway
+  that set `spec.tls.frontend` (`default` or a `perPort` entry for the
+  listener's port) with a `validation` block was reported accepted and
+  programmed, and its `HTTPS` / `GRPCS` listeners served every client without
+  requesting a certificate. Those listeners, and the parent's ListenerSet
+  `HTTPS` listeners, are now refused: no certificate or route is materialized,
+  the listener reports `Accepted=False` / `Programmed=False` naming
+  `spec.tls.frontend`, and the translator logs a warning. Plaintext,
+  Passthrough and `protocol: TLS` listeners are outside the field's scope and
+  unaffected.
+  Upgrade note: after the control plane is upgraded, every `HTTPS` / `GRPCS`
+  listener of a Gateway whose `spec.tls.frontend.default.validation`, or the
+  `perPort[].tls.validation` entry for its port, is set stops serving at the
+  next reconcile, and routes attached only to those listeners report
+  `Accepted=False`. To serve such a listener again, remove the `validation`
+  block: it then serves without a client certificate check, which is what it
+  did before this release. Ferrum does not check client certificates per
+  Gateway; `docs/frontend_tls.md` describes the gateway-wide options.
 
 - **`ferrum-gateway` chart declares only the container ports a listener binds
   (#7787).** The Deployment declared `proxy-https` (and `proxy-h3-udp` with
@@ -128,6 +174,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   covering `/etc/ferrum/ferrum.conf` or `/app/ferrum.conf`), the HTTPS container
   ports stay declared as before, since that file can supply TLS the chart
   cannot read.
+
+- **Gateway API session persistence pins a Pod behind an ordinary ClusterIP
+  Service (#7835, #7846).** A selector-backed ClusterIP Service was always
+  dialed through its Service DNS name, so a sticky cookie bound the Service VIP
+  and kube-proxy spread one session across Pods per upstream connection. A rule
+  with one non-zero-weight backendRef that resolves session persistence
+  (route-rule `sessionPersistence` or a Service-targeted `BackendLBPolicy` /
+  `XBackendTrafficPolicy`) now expands such a Service onto its ready,
+  attribution-checked EndpointSlice Pod endpoints, as headless Services already
+  were. Without pod discovery, with no attributed ready endpoint, or with more
+  ready endpoints than the per-upstream target limit (1000), the rule keeps the
+  Service DNS target and translation warns that the session cannot pin a Pod,
+  naming the cause. Routes without persistence and persistent multi-Service
+  traffic splits are unchanged. Headless and selector-less Services now expand
+  onto the TCP Service port when a UDP or SCTP port shares its number, and a
+  Service port with an empty name matches the slice's single unnamed port.
 
 - **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
 
@@ -160,6 +222,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "missing". Count and per-entry glob errors (with the index), the
   `model_mapping` count and key errors, and missing versus out-of-range
   (1-128 bytes) tool-call ids are now reported separately.
+
+- **Security: an injected sidecar now adopts the stricter inbound mTLS
+  posture its own workload's policies select, once, when that workload is
+  published.** Without `FERRUM_MESH_PEER_AUTH_LIVE_RELOAD_ENABLED`, a sidecar
+  fixes its inbound PeerAuthentication posture from its first mesh slice, and
+  that slice usually lacks the sidecar's own workload, because a pod is
+  published only once Ready and its sidecar must start first. Selector-scoped
+  policies and `portLevelMtls` overrides for the workload were therefore not
+  applied to its inbound listener. When the startup slice did not resolve the
+  sidecar's own workload, the first slice that does is now applied once
+  through the live-reload rebuild, provided the posture it selects is no
+  weaker on any port than the one in force (`DISABLE` < `PERMISSIVE` <
+  `STRICT`). Until then the sidecar serves the posture resolved without its
+  workload. Workloads that share a service account should set
+  `FERRUM_MESH_WORKLOAD_LABELS` or use one service account each; see
+  `docs/mesh.md` → "Sidecar: one-time adoption of its own workload's posture".
+  **Upgrade note:** sidecars may tighten their inbound posture shortly after
+  start without a restart. A relaxing selector policy still needs live reload
+  (`FERRUM_MESH_PEER_AUTH_LIVE_RELOAD_ENABLED`). When the stricter inbound
+  listener cannot be built, the slice that publishes the sidecar's workload
+  is now refused, and so is every later slice that would adopt a posture,
+  until the listener can be built. This can happen when the workload's policy
+  selects `STRICT` and a non-production sidecar has no TLS server identity or
+  nothing to verify client certificates with (no client CA bundle and no
+  gateway SVID, which requires `FERRUM_MESH_ALLOW_NO_CA`), or when the startup
+  posture was `DISABLE` and the client CA bundle
+  (`FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH`) cannot be read or parsed.
+  Refused slices are reported to the control plane and the last accepted
+  configuration keeps serving. To fix it, give the sidecar a TLS server
+  identity or client CA and restart it, or make the client CA bundle readable
+  and valid, which the next slice picks up.
 
 - **Diagnostic reference records keep sub-millisecond timestamps (#7619).**
   `GET` diagnostic-reference lookups now serialize `created_at` and
@@ -320,12 +413,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   create/update with a message that names the problem; absolute paths and
   plain relative paths such as `spool` are unchanged.
 
+- **Security, behaviour change: a ServiceWaypoint whose binding records no
+  class refuses its configuration while an enforcing `GatewayClass`-targeted
+  AuthorizationPolicy is visible to it.** An `ALLOW`, `DENY` or `CUSTOM`
+  policy that targets a `GatewayClass` can only be judged against the
+  waypoint's class. The slice builder now carries such a policy into the slice
+  of a waypoint whose binding has no `gateway_class_name`, and `mesh_authz`
+  refuses that generation, as `docs/mesh.md` describes. This applies on every
+  configuration source: a file, native or embedded binding without the field,
+  and a Kubernetes binding made only from Services labelled or annotated
+  `istio.io/use-waypoint` while no `istio-waypoint` / `ferrum-waypoint`
+  Gateway of that name exists; an xDS data plane rejects the response. A
+  running waypoint keeps its last accepted configuration. After a restart or
+  upgrade, an affected waypoint does not serve until its binding records a
+  class or the policy is removed or made `AUDIT`. `AUDIT`-only policies, a
+  binding with `waypoint_for: none`, and a waypoint with no binding at all
+  (which admits no destination) are unchanged. See
+  [ServiceWaypoint bindings without a class](docs/upgrade_guide.md#servicewaypoint-bindings-without-a-class-refuse-enforcing-gatewayclass-policies)
+  for how to find and fix affected waypoints before upgrading.
+
 - **`openapi_validator` reports an unmatched request once (#7655).** In
   `log_only` with `fail_on_unknown_operation`, a request matching no operation
   was logged on the request side and then again on the response side, which
   overwrote `openapi_validator.action` with `logged_response_mismatch` and added
   a duplicate `response_error`. The response side now records
   `skip_reason=no_match` when the request side already reported it.
+
+- **Security: a Gateway API listener whose certificate cannot be loaded no
+  longer freezes the data plane.** A data plane used to refuse a whole configuration
+  snapshot when any one HTTPS or TLS-terminate listener certificate could not
+  be read (for example a Secret its ServiceAccount may not read), parsed,
+  paired or was expired, and then applied no configuration change for any
+  listener, HTTP routes included. Behaviour change: such a certificate now
+  withdraws only its own listener and the rest of the snapshot applies. A
+  withdrawn listener's declared hostname refuses TLS handshakes and is never
+  answered with another listener's certificate. A failed Secret re-read for
+  an unchanged, digest-pinned reference keeps serving the certificate already
+  accepted for that listener when the material it was read from matched that
+  digest (an expired one is withdrawn), and failed reads in one snapshot share
+  a bounded time budget. A listener withdrawn because its certificate could
+  not be read is retried in the background (from 2 seconds, backing off to
+  once a minute) until it serves, so a pod that starts while the Kubernetes
+  API is briefly unreachable recovers on its own. The pod is Ready while a
+  listener is withdrawn. Material that was read but is invalid or expired is
+  not retried; only a new snapshot changes it. A configured stapled OCSP
+  response is attached when exactly one Gateway certificate actually loads; a
+  staple that cannot be read or does not belong to that certificate leaves it
+  served without a staple (it no longer refuses the snapshot), and a response
+  reporting that certificate revoked withdraws its listener. Removing a data
+  plane's access to a Secret does not stop a certificate it already accepted:
+  that certificate is served until it expires or the control plane changes
+  the reference. A snapshot whose every Gateway certificate is withdrawn
+  refuses those handshakes and does not fall back to `FERRUM_FRONTEND_TLS_*`
+  material. The data plane needs only `get` on the Secrets its listeners
+  reference. See the upgrade guide (Gateway API Listener Certificates Fail Per
+  Listener).
 
 - **Rebuild the route table when a reload only reorders regex routes.**
   Regex listen paths match first-wins in configuration order, but a file-mode
@@ -357,6 +499,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Clients still send plain HTTP to the gateway inside the mesh mTLS hop: the
   gateway has no opaque SNI passthrough on `HTTPS` or `TLS` ports, so a
   workload that originates its own TLS is not relayed through it, as before.
+
+- **The gateway's own `502` / `504` to an HTTP/3 client carry the reject-path
+  decorators (#7743, #7857).** A backend dispatch failure answered by the
+  gateway (backend refused, backend read timeout, backend closed the
+  connection), and the native HTTP/3 path's `502` for a backend response whose
+  declared `Content-Length` exceeds the response ceiling, now runs the reject-path `after_proxy` decorators for plain HTTP
+  clients on the HTTP/3 frontend, as on HTTP/1.1 and HTTP/2: `cors`,
+  `correlation_id` and `security_headers` decorate it on the bridge to
+  HTTP/1.1 and HTTP/2 backends and on the native HTTP/3 backend path. Before,
+  only gRPC-Web clients (and native HTTP/3 routes with a `retry` block) got
+  them, so a browser on HTTP/3 saw a gateway error as an opaque CORS failure.
+  Status, body and `X-Gateway-Error` are unchanged.
 
 - **Security: client-sent underscore spellings of the forwarding headers no longer reach
   the backend.** The always-on strip of `X-Forwarded-For`,
@@ -568,6 +722,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spuriously. One context per module path is now shared for the life of the
   process.
 
+- **EgressGateway mTLS listeners require a client certificate under
+  PERMISSIVE.** EgressGateway resolves PeerAuthentication PERMISSIVE with a
+  trust anchor to required client authentication, but the SPIFFE client
+  verifier was built from the raw PERMISSIVE mode and so admitted clients that
+  presented no certificate on the `:15090` listener and the stream egress
+  listeners. The verifier is now built from the topology-effective (STRICT)
+  mode, and the mesh TLS builder refuses a required-client-auth listener whose
+  verifier does not mandate a client certificate.
+  Upgrade note: a client that connected to an EgressGateway without a
+  certificate under PERMISSIVE is now refused at the TLS handshake, as
+  `docs/mesh.md` already described.
+
 - **A control plane that has lost its database no longer keeps its data
   planes fresh indefinitely (#7639).** A CP whose database is unreachable keeps
   its ConfigSync streams up and serves cached configuration, so revocations
@@ -605,6 +771,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A prefix stored before this release that points outside its namespace is
   not removed or reported: review the stored `redis_key_prefix` values of
   namespace-scoped plugin configs after upgrading.
+
+- **Data planes no longer need, and are no longer told to hold, an admin JWT
+  signing secret.** `dp` mode now starts without `FERRUM_ADMIN_JWT_SECRET`: its
+  always-read-only admin API falls back to a random primary key (plus
+  `FERRUM_ADMIN_JWT_VIEWER_SECRET` when set), as `file`/`mesh`/`node_agent`
+  already do. A configured DP admin secret must still be at least 32
+  characters. The README, `docs/cp_dp_mode.md`, `docs/multi_region_ha.md`,
+  `docs/admin_read_only_mode.md`, `docs/kubernetes_deployment.md`, the shipped
+  `docker-compose.yml` and the `ferrum-gateway` chart examples no longer hand
+  data planes the control plane's admin secret, which let one compromised DP
+  mint fleet-global admin tokens the CP accepts. Existing DPs that set the
+  secret keep working. Operators who followed the old examples should remove
+  the CP's value from every DP **and rotate `FERRUM_ADMIN_JWT_SECRET` on every
+  CP replica**, reissuing legitimate admin tokens: copies already handed to DPs
+  stay valid signing keys until the CP secret changes.
 
 ## [1.1.1] - 2026-12-12
 

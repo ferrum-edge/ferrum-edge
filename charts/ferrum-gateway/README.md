@@ -16,7 +16,7 @@ Job and gateway pins on the same build.
 | Database | `database` | yes | read/write | `database.*`, `admin.jwtSecret` (>=32) |
 | File | `file` | yes | read-only | `file.inlineConfig` or `file.existingConfigMap` |
 | Control plane | `cp` | no | read/write | `database.*`, `admin.jwtSecret`, `grpc.jwtSecret` (>=32) or `cp.trustBundlePath` |
-| Data plane | `dp` | yes | read-only | `dp.cpGrpcUrls`, `admin.jwtSecret`, `grpc.jwtSecret` (>=32, plus `grpc.jwtKeyId` against a trust-bundle CP); optional `dp.configMaxStaleSeconds` / `dp.configStaleAction` |
+| Data plane | `dp` | yes | read-only | `dp.cpGrpcUrls`, `grpc.jwtSecret` (>=32, plus `grpc.jwtKeyId` against a trust-bundle CP); optional `dp.configMaxStaleSeconds` / `dp.configStaleAction` |
 
 ### Multi-tenant control planes
 
@@ -29,6 +29,16 @@ credentials — and the chart fails render without it. Data planes then present
 a per-tenant secret selected by `grpc.jwtKeyId` (a stock DP cannot present an
 externally issued token; the binary refuses one in dp mode). See
 [docs/cp_namespace_tenancy.md](../../docs/cp_namespace_tenancy.md).
+
+### Data-plane admin credentials
+
+A `dp` release does not need `admin.jwtSecret`, and must **never** be given the
+control plane's: the admin secret mints fleet-global `admin` tokens every CP
+sharing it accepts, so one compromised data plane would gain read/write admin
+over every namespace. Without it the DP's read-only admin API generates a
+random key at startup. To query a DP, supply a viewer secret that no CP uses as
+`FERRUM_ADMIN_JWT_VIEWER_SECRET` (for example via `extraEnv` from a DP-only
+Secret).
 
 Tenancy enforcement spans both planes: set **`cp.requireNamespaceClaim: true`**
 and **`admin.requireNamespaceClaim: true`** together so CP↔DP gRPC JWTs and
@@ -303,11 +313,12 @@ serde default and deserialization uses `deny_unknown_fields`. The default
 ### Control plane + data plane pair
 
 ```bash
-# Shared gRPC JWT secret + CP database + admin secret
+# CP database + CP-only admin secret + shared gRPC JWT secret
 kubectl -n ferrum create secret generic ferrum-cp-db \
   --from-literal=url='postgres://ferrum:<pw>@postgres.ferrum.svc:5432/ferrum'
+kubectl -n ferrum create secret generic ferrum-cp-admin-credentials \
+  --from-literal=admin-jwt-secret="$(openssl rand -hex 32)"
 kubectl -n ferrum create secret generic ferrum-grpc-credentials \
-  --from-literal=admin-jwt-secret="$(openssl rand -hex 32)" \
   --from-literal=cp-dp-grpc-jwt-secret="$(openssl rand -hex 32)"
 
 helm install ferrum-cp ./charts/ferrum-gateway -n ferrum \
