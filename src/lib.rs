@@ -535,7 +535,7 @@ pub mod _test_support {
     }
 
     /// The plugin material registry as `(plugin, field path, class)`, where
-    /// class is `tls`, `gateway_only` or `open_map`.
+    /// class is `tls`, `gateway_only`, `namespaced_key_prefix` or `open_map`.
     pub fn scoped_plugin_registry_for_test() -> Vec<(&'static str, &'static str, &'static str)> {
         use crate::admin::crud::scoped_references::{PLUGIN_SCOPED_FIELDS, ScopedReferenceClass};
         let mut rows = Vec::new();
@@ -544,6 +544,7 @@ pub mod _test_support {
                 let class = match field.class {
                     ScopedReferenceClass::TlsMaterial(_) => "tls",
                     ScopedReferenceClass::GatewayOnly => "gateway_only",
+                    ScopedReferenceClass::NamespacedKeyPrefix => "namespaced_key_prefix",
                 };
                 rows.push((entry.plugin, field.path, class));
             }
@@ -589,6 +590,7 @@ pub mod _test_support {
                 let class = match class {
                     ScopedReferenceClass::TlsMaterial(_) => "tls",
                     ScopedReferenceClass::GatewayOnly => "gateway_only",
+                    ScopedReferenceClass::NamespacedKeyPrefix => "namespaced_key_prefix",
                 };
                 (path, value.to_string(), class)
             })
@@ -841,6 +843,19 @@ pub mod _test_support {
     pub fn restore_envelope_admission_for_test(body: &[u8]) -> Result<(), serde_json::Error> {
         crate::admin::restore_envelope_admission_for_test(body)
     }
+
+    /// The `409` body an unconditional `POST /restore` returns on a store that
+    /// cannot commit it atomically, or `None` when the restore may proceed.
+    pub fn non_atomic_restore_refusal_body_for_test(
+        atomic_supported: bool,
+        query: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        crate::admin::non_atomic_restore_refusal_body_for_test(atomic_supported, query)
+    }
+
+    /// The error text of that `409`.
+    pub const NON_ATOMIC_RESTORE_REFUSAL_MESSAGE: &str =
+        crate::admin::NON_ATOMIC_RESTORE_REFUSAL_MESSAGE;
 
     /// Database-independent `POST /restore` admission errors for `candidate`,
     /// in the order the restore response reports them. Runs on the calling
@@ -2028,6 +2043,9 @@ pub mod _test_support {
         /// The backend answered with this status.
         Response(u16),
         HeaderTimeout,
+        /// A response-header bound that fired while the client had not
+        /// finished its own streamed upload.
+        ClientUploadStall,
         WriteWatermark,
         /// A gRPC-Web deadline that fired after the attempt was handed to the
         /// backend, or before.
@@ -2045,6 +2063,7 @@ pub mod _test_support {
         end: PlainBridgeAttemptEndForTest,
     ) {
         use crate::http3::cross_protocol::PlainAttemptEnd;
+        let client_upload_stalled = matches!(end, PlainBridgeAttemptEndForTest::ClientUploadStall);
         let end: PlainAttemptEnd<reqwest::Result<reqwest::Response>, ()> = match end {
             PlainBridgeAttemptEndForTest::Response(status) => {
                 let mut response = http::Response::new(reqwest::Body::from(Vec::<u8>::new()));
@@ -2052,7 +2071,8 @@ pub mod _test_support {
                     http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::OK);
                 PlainAttemptEnd::Settled(Ok(reqwest::Response::from(response)))
             }
-            PlainBridgeAttemptEndForTest::HeaderTimeout => PlainAttemptEnd::HeaderTimeout,
+            PlainBridgeAttemptEndForTest::HeaderTimeout
+            | PlainBridgeAttemptEndForTest::ClientUploadStall => PlainAttemptEnd::HeaderTimeout,
             PlainBridgeAttemptEndForTest::WriteWatermark => PlainAttemptEnd::WriteWatermark,
             PlainBridgeAttemptEndForTest::GrpcWebDeadline { handed_off } => {
                 PlainAttemptEnd::GrpcWebDeadline { handed_off }
@@ -2060,7 +2080,7 @@ pub mod _test_support {
             PlainBridgeAttemptEndForTest::PeerGone => PlainAttemptEnd::PeerGone,
             PlainBridgeAttemptEndForTest::UploadTooLarge => PlainAttemptEnd::UploadTooLarge(()),
         };
-        end.record(ctx);
+        end.record_after_header_bound(ctx, client_upload_stalled);
     }
 
     /// The gateway-local refusal of a direct WebSocket dial, as the WebSocket
@@ -7031,6 +7051,43 @@ pub mod _test_support {
             .and_then(|hv| hv.to_str().ok())
             .map(|s| s.to_string());
         Ok((handshake.stream, proto))
+    }
+
+    /// Dial a direct WebSocket backend through the production
+    /// `connect_websocket_backend`, forwarding `client_headers` exactly as the
+    /// H1/H2/H3 bridges hand them over (one entry per client field line, so a
+    /// repeated `Sec-WebSocket-Protocol` stays repeated). Returns the backend's
+    /// negotiated subprotocol, or the dial error unchanged.
+    pub async fn connect_websocket_backend_with_client_headers_for_test(
+        backend_url: &str,
+        proxy: &crate::config::types::Proxy,
+        client_headers: &[(&str, &str)],
+    ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+        let env_config = crate::config::EnvConfig::default();
+        let tls_configs = websocket_backend_tls_configs_for_test(&env_config);
+        let client_headers: Vec<(String, String)> = client_headers
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect();
+        let handshake = crate::proxy::connect_websocket_backend(
+            backend_url,
+            proxy,
+            &env_config,
+            &client_headers,
+            &tls_configs,
+            65_536,
+            262_144,
+            4_096,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        Ok(handshake
+            .negotiated_subprotocol
+            .as_ref()
+            .and_then(|hv| hv.to_str().ok())
+            .map(|s| s.to_string()))
     }
 
     /// Invoke the internal `bidirectional_splice` (Linux zero-copy relay) for
@@ -16039,6 +16096,8 @@ pub mod _test_support {
             upload_observer: None,
             grpc_messages: None,
             grpc_scanner: None,
+            // A pump carries this upload and keeps the stall evidence itself.
+            client_wait: None,
             trailer_credential_header_names: None,
         });
         let first = std::future::poll_fn(|cx| http_body::Body::poll_frame(body.as_mut(), cx)).await;
@@ -16366,6 +16425,26 @@ pub mod _test_support {
             0,
         )
     }
+
+    /// Feed `chunks` of a native backend body through one
+    /// `grpc_web::BackendFrameBoundaryTracker`, as the streaming translator
+    /// does. Returns `(chunk index, offset in that chunk)` of the first frame
+    /// a gRPC-Web client would read as trailers.
+    pub fn grpc_web_backend_trailer_frame_position_for_test(
+        chunks: &[&[u8]],
+    ) -> Option<(usize, usize)> {
+        let mut tracker = crate::plugins::grpc_web::BackendFrameBoundaryTracker::default();
+        chunks.iter().enumerate().find_map(|(index, chunk)| {
+            tracker
+                .find_trailer_frame(chunk)
+                .map(|offset| (index, offset))
+        })
+    }
+
+    /// Fixed `grpc-message` of the terminal that replaces a translated response
+    /// whose backend wrote a trailer frame into its message stream.
+    pub const GRPC_WEB_BACKEND_TRAILER_FRAME_REJECTED_MESSAGE: &str =
+        crate::plugins::grpc_web::BACKEND_TRAILER_FRAME_REJECTED_MESSAGE;
 
     /// Same as [`proxy_body_into_grpc_web_streaming_for_test`], with the
     /// request's effective response ceiling (`0` = unlimited) charged against
