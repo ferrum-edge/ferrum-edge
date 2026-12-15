@@ -6,10 +6,15 @@
 //!   trust anchor set.
 //! * `status_report_failure_is_transient` — the one predicate deciding whether
 //!   a failed native `ReportMeshSliceStatus` may be retried (issue #6298).
+//! * `subscribe_status_is_credential_refusal` — which `MeshSubscribe` statuses
+//!   are a control-plane credential refusal (`auth_rejected`) rather than a
+//!   transport failure (issue #7760).
 
 use ferrum_edge::grpc::dp_client::DpGrpcTlsConfig;
 use ferrum_edge::modes::mesh::config_consumer::common::tonic_tls_config;
-use ferrum_edge::modes::mesh::config_consumer::native_client::status_report_failure_is_transient;
+use ferrum_edge::modes::mesh::config_consumer::native_client::{
+    status_report_failure_is_transient, subscribe_status_is_credential_refusal,
+};
 
 #[test]
 fn mesh_cp_tls_selects_webpki_roots_only_without_a_pinned_ca() {
@@ -63,6 +68,39 @@ fn status_report_retry_predicate_admits_only_transient_codes() {
         assert!(
             !status_report_failure_is_transient(code),
             "an explicit refusal ({code:?}) must never be retried"
+        );
+    }
+}
+
+/// Issue #7760: the control plane refusing the data plane's token is an
+/// answered credential refusal (`auth_rejected`), not a transport failure.
+/// Only `UNAUTHENTICATED` and `PERMISSION_DENIED` qualify; `RESOURCE_EXHAUSTED`
+/// keeps its own `admission_refused` outcome and transport-shaped codes stay
+/// `transport_failure`.
+#[test]
+fn subscribe_credential_refusal_is_exactly_unauthenticated_or_permission_denied() {
+    for code in [tonic::Code::Unauthenticated, tonic::Code::PermissionDenied] {
+        assert!(
+            subscribe_status_is_credential_refusal(code),
+            "{code:?} is the control plane refusing the credential"
+        );
+    }
+    for code in [
+        tonic::Code::Unavailable,
+        tonic::Code::DeadlineExceeded,
+        tonic::Code::ResourceExhausted,
+        tonic::Code::Unknown,
+        tonic::Code::Internal,
+        tonic::Code::Cancelled,
+        tonic::Code::FailedPrecondition,
+        tonic::Code::InvalidArgument,
+        tonic::Code::NotFound,
+        tonic::Code::Unimplemented,
+        tonic::Code::Ok,
+    ] {
+        assert!(
+            !subscribe_status_is_credential_refusal(code),
+            "{code:?} is not a credential refusal"
         );
     }
 }

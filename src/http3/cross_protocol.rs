@@ -136,10 +136,10 @@ use crate::proxy::grpc_proxy::{
 use crate::proxy::headers::{
     BACKEND_REQUEST_STRIP_HEADER_NAMES, ClientResponseFraming, PrePolicyResponseHeaders,
     RejectBodyDisposition, ResponseTrailerGovernance, TrailerSectionKind, apply_response_headers,
-    is_backend_request_strip_header, is_backend_response_strip_header, is_untrusted_real_ip_header,
-    parse_connection_listed_headers, reconcile_streaming_backend_trailers,
-    sanitize_backend_request_trailers, sanitize_client_response_headers_for_wire,
-    strip_response_hop_by_hop_trailers,
+    is_backend_request_strip_header, is_backend_response_strip_header,
+    is_proxy_owned_forwarding_header, is_untrusted_real_ip_header, parse_connection_listed_headers,
+    reconcile_streaming_backend_trailers, sanitize_backend_request_trailers,
+    sanitize_client_response_headers_for_wire, strip_response_hop_by_hop_trailers,
 };
 use crate::proxy::{
     BufferedUploadReplay, absolute_response_header_read_bound, await_upload_write_watermark_first,
@@ -620,16 +620,18 @@ impl PlainPeerGone {
     }
 
     /// End the response direction without writing to it: a departed client's
-    /// with `H3_REQUEST_CANCELLED`, anything else as an error.
+    /// with `H3_REQUEST_CANCELLED`, malformed input with `H3_MESSAGE_ERROR`,
+    /// anything else as an internal error.
     fn reset_response<S>(self, stream: &mut RequestStream<S, Bytes>)
     where
         S: SendStream<Bytes>,
     {
         match self {
             Self::ClientAbort(_) => stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED),
-            Self::Malformed | Self::GatewayClosed => {
-                crate::http3::stream_util::abort_response_stream(stream)
-            }
+            // Malformed input is a stream error of type `H3_MESSAGE_ERROR`
+            // (RFC 9114 §4.1.2), not a gateway failure.
+            Self::Malformed => crate::http3::stream_util::reset_malformed_request_stream(stream),
+            Self::GatewayClosed => crate::http3::stream_util::abort_response_stream(stream),
         }
     }
 }
@@ -648,6 +650,15 @@ struct PlainBackendTimeoutTerminalCtx<'a> {
     backend_admission_elapsed: Duration,
     bytes_sent: u64,
     current_url: &'a str,
+    /// The request's plugins: the reject-path `after_proxy` decorators run over
+    /// the backend-timeout `504` (#7743) and the client-stall `408`, as over
+    /// every other gateway-built dispatch failure.
+    plugins: &'a [Arc<dyn Plugin>],
+    /// The response-header bound fired while the upload reader was waiting
+    /// on the client and the backend had taken every chunk relayed so far:
+    /// the client's timeout, answered `408` and settled health-neutral.
+    /// `false` for every other caller.
+    client_upload_stalled: bool,
 }
 
 /// Write the 504 / `backend_timeout` terminal for a per-direction watermark
@@ -671,8 +682,20 @@ async fn write_plain_backend_timeout_terminal<S>(
     args: PlainBackendTimeoutTerminalCtx<'_>,
 ) -> Result<CrossProtocolOutcome, anyhow::Error>
 where
-    S: RecvStream + SendStream<Bytes>,
+    S: RecvStream + SendStream<Bytes> + Send,
 {
+    // Deadline ownership was settled where the bound fired (the operator bound
+    // strictly before every route budget); teardown since then must not
+    // re-attribute it.
+    if args.client_upload_stalled {
+        return write_plain_client_upload_stall_terminal(
+            stream,
+            request_ctx,
+            backend_admission_permits,
+            args,
+        )
+        .await;
+    }
     record_cross_protocol_backend_admission_outcome(
         backend_admission_permits,
         504,
@@ -706,15 +729,24 @@ where
     } else {
         r#"{"error":"Backend timeout"}"#
     };
-    let mut outcome = match write_plain_gateway_error(
+    // The decorated gateway terminal writer (#7743): the reject-path
+    // `after_proxy` decorators (CORS, correlation ID, security headers) run over
+    // this `504` as HTTP/1.1 and HTTP/2 run them, and the authoritative
+    // `X-Gateway-Error` token (`backend_timeout`; never `request_timeout`, since
+    // a backend held this request) is written after them. No committed
+    // observers: this terminal never ran them. Boxed so the hook runner does
+    // not widen `dispatch_plain`'s frame.
+    let mut outcome = match Box::pin(write_plain_gateway_error_terminal(
         stream,
+        args.plugins,
         request_ctx,
         StatusCode::GATEWAY_TIMEOUT,
-        body,
-        Some(("x-gateway-error", "backend_timeout")),
+        Bytes::from_static(body.as_bytes()),
+        false,
+        false,
         args.backend_start,
         args.bytes_sent,
-    )
+    ))
     .await
     {
         Ok(outcome) => outcome,
@@ -735,6 +767,73 @@ where
     outcome.backend_target = Some(strip_query_from_backend_url(args.current_url));
     outcome.connection_error = false;
     outcome.error_class = Some(ErrorClass::ReadWriteTimeout);
+    Ok(outcome)
+}
+
+/// The `408` terminal for a streamed upload whose CLIENT had not finished
+/// sending when the response-header bound fired: the
+/// backend was correctly waiting for the rest of the request, so the outcome
+/// is the client's timeout with the health-neutral `ClientDisconnect` class,
+/// never a backend `504` that trains the breaker and passive health.
+async fn write_plain_client_upload_stall_terminal<S>(
+    stream: &mut RequestStream<S, Bytes>,
+    request_ctx: &mut RequestContext,
+    backend_admission_permits: &mut Option<BackendAdmissionPermitSet>,
+    args: PlainBackendTimeoutTerminalCtx<'_>,
+) -> Result<CrossProtocolOutcome, anyhow::Error>
+where
+    S: RecvStream + SendStream<Bytes> + Send,
+{
+    debug!(
+        proxy_id = %args.proxy.id,
+        transport = "h3_bridge",
+        error_kind = crate::retry::error_class_log_kind(ErrorClass::ClientDisconnect),
+        "Client had not finished its request upload when the response-header bound expired"
+    );
+    record_cross_protocol_backend_admission_outcome(
+        backend_admission_permits,
+        408,
+        false,
+        Some(ErrorClass::ClientDisconnect),
+        args.backend_admission_elapsed,
+    );
+    record_backend_outcome_no_conn_end(
+        args.state,
+        args.proxy,
+        &args.epoch.load_balancer,
+        args.upstream_balancer,
+        args.current_target,
+        args.cb_target_key,
+        408,
+        false,
+        Some(ErrorClass::ClientDisconnect),
+        args.cb_probe.settle(),
+        false,
+        args.backend_start.elapsed(),
+    );
+    // A request-side upload terminal, written like the bridge's other `408`
+    // / `413` upload refusals: a gRPC-Web client gets the reject-path
+    // decorators (CORS) it needs to read the status, the write takes the
+    // shared post-deadline grace (a client that stalled its upload may also
+    // withhold response flow-control credit), capped by the request's
+    // authorization lifetime, and an elapsed credential selects the fixed
+    // authorization terminal.
+    let mut outcome = boxed_write_plain_gateway_error_terminal(
+        stream,
+        args.plugins,
+        request_ctx,
+        StatusCode::REQUEST_TIMEOUT,
+        Bytes::from_static(br#"{"error":"Request body read timed out"}"#),
+        false,
+        true,
+        crate::diagnostic_ref::REQUEST_BODY_REFUSED_DURING_DISPATCH_PHASE,
+        args.backend_start,
+        args.bytes_sent,
+    )
+    .await?;
+    outcome.backend_target = Some(strip_query_from_backend_url(args.current_url));
+    outcome.connection_error = false;
+    outcome.error_class = Some(ErrorClass::ClientDisconnect);
     Ok(outcome)
 }
 
@@ -952,6 +1051,42 @@ fn record_cross_protocol_retry_failure(
             },
         );
     }
+}
+
+/// Report a failed attempt that the bridge's retry loop will not serve to
+/// passive health and least-latency (#7742). The loops call this only once the
+/// attempt is known to be superseded: the next attempt was admitted, or the
+/// request ended during the backoff or on a refused rotated target. A failed
+/// attempt that IS served, because the next target's breaker is open, is
+/// reported once by the terminal record instead. The breaker was already
+/// settled by [`record_cross_protocol_retry_failure`].
+#[allow(clippy::too_many_arguments)]
+fn record_cross_protocol_unserved_attempt_health(
+    state: &ProxyState,
+    proxy: &Proxy,
+    epoch: &RequestEpoch,
+    upstream_balancer: Option<&Arc<LoadBalancer>>,
+    target: Option<&UpstreamTarget>,
+    cb_target_key: Option<&str>,
+    response_status: u16,
+    connection_error: bool,
+    error_class: Option<ErrorClass>,
+    backend_elapsed: Duration,
+) {
+    record_backend_outcome_no_conn_end(
+        state,
+        proxy,
+        &epoch.load_balancer,
+        upstream_balancer,
+        target,
+        cb_target_key,
+        response_status,
+        connection_error,
+        error_class,
+        crate::proxy::BreakerSettlement::none(),
+        true,
+        backend_elapsed,
+    );
 }
 
 enum CrossProtocolRetryTarget {
@@ -1473,14 +1608,14 @@ pub(crate) fn build_plain_request_builder(
         req_builder = req_builder.header("Host", &*outbound_host);
     }
 
-    let xff_val = crate::proxy::build_xff_value(
+    let xff_val = crate::proxy::build_xff_value_cow(
         original_xff,
         client_ip,
         xff_append_ip,
         &state.trusted_proxies,
     );
     let request_scheme = if request_is_secure { "https" } else { "http" };
-    req_builder = req_builder.header("X-Forwarded-For", xff_val);
+    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_ref());
     req_builder = req_builder.header("X-Forwarded-Proto", request_scheme);
     if let Some(host) = original_host_header {
         req_builder = req_builder.header("X-Forwarded-Host", host);
@@ -1614,6 +1749,30 @@ fn plain_upload_body_stream(
                 return Some((item, (rx, signals)));
             }
         }
+    })
+}
+
+/// Record, on every poll, whether the transport polling `inner` was left
+/// waiting for the next item. A `Ready` poll clears the
+/// flag, so a transport that holds a chunk without polling again (connecting,
+/// or waiting for flow-control capacity) never reads as waiting on the client.
+fn track_upload_transport_wait<S>(
+    inner: S,
+    waiting: Arc<AtomicBool>,
+) -> impl futures_util::Stream<Item = S::Item> + Send + 'static
+where
+    S: futures_util::Stream + Send + 'static,
+{
+    let mut inner = Box::pin(inner);
+    futures_util::stream::poll_fn(move |cx| {
+        // Cleared before the poll: taking a chunk frees bridge capacity, so the
+        // reader can be back on the client before this poll returns it.
+        waiting.store(false, Ordering::Release);
+        let polled = futures_util::StreamExt::poll_next_unpin(&mut inner, cx);
+        if polled.is_pending() {
+            waiting.store(true, Ordering::Release);
+        }
+        polled
     })
 }
 
@@ -1815,6 +1974,25 @@ impl<T: PlainSettledAttempt, D> PlainAttemptEnd<T, D> {
             Self::UploadTooLarge(_) => PlainAttemptRecord::failed(ErrorClass::RequestBodyTooLarge),
         };
         record.record(ctx);
+    }
+
+    /// [`Self::record`] for the streamed-upload arm, whose response-header
+    /// bound can fire on the CLIENT's own unfinished upload. That expiry is
+    /// answered with the health-neutral `408` terminal
+    /// (`write_plain_backend_timeout_terminal` with `client_upload_stalled`),
+    /// so its attempt (dispatch provenance, CLIENT span, diagnostic entry) is
+    /// the client's `ClientDisconnect`, as proxy core records the same expiry,
+    /// never the backend's `ReadWriteTimeout`.
+    pub(crate) fn record_after_header_bound(
+        &self,
+        ctx: &mut RequestContext,
+        client_upload_stalled: bool,
+    ) {
+        if client_upload_stalled && matches!(self, Self::HeaderTimeout) {
+            PlainAttemptRecord::failed(ErrorClass::ClientDisconnect).record(ctx);
+        } else {
+            self.record(ctx);
+        }
     }
 }
 
@@ -3765,7 +3943,10 @@ where
     let (prebuffered_body, raw_prebuffered_body_bytes) = if prebuffered_body.is_none()
         && upstream_target.is_some_and(crate::proxy::target_requires_http_mesh_egress)
     {
-        let upload = H3RetainedUpload::admit(effective_max_request_body_size_bytes);
+        let upload = H3RetainedUpload::admit(
+            effective_max_request_body_size_bytes,
+            ctx.h3_wire_request_content_length(),
+        );
         match super::server::collect_h3_request_body_under_authorization(
             drain_h3_body(stream, upload, &mut mesh_upload_charge),
             plain_local_bound,
@@ -4186,6 +4367,23 @@ where
                                     attempt_result.connection_error,
                                     cb_probe,
                                 );
+                                // Reported to passive health and least-latency only once it is
+                                // known not to be served (#7742).
+                                let unserved_attempt_elapsed = backend_admission_start.elapsed();
+                                let record_unserved_attempt_health = || {
+                                    record_cross_protocol_unserved_attempt_health(
+                                        state,
+                                        proxy,
+                                        epoch,
+                                        upstream_balancer,
+                                        current_target.as_deref(),
+                                        current_cb_target_key.as_deref(),
+                                        attempt_result.status_code,
+                                        attempt_result.connection_error,
+                                        attempt_result.error_class,
+                                        unserved_attempt_elapsed,
+                                    );
+                                };
                                 // A gRPC-Web route attempt budget (#5646) ends with the failed
                                 // attempt, so backoff is bounded by the total deadline alone.
                                 (grpc_web_deadline_at, plain_write_bound, plain_local_bound) =
@@ -4212,6 +4410,7 @@ where
                                     // that outcome a SECOND time, so settle only
                                     // the client-facing write — same as the
                                     // reqwest retry arms below.
+                                    record_unserved_attempt_health();
                                     if let Some(termination) =
                                         plain_local_bound.expired_authorization()
                                     {
@@ -4261,6 +4460,7 @@ where
                                     next_cb_target_key,
                                     cb_probe,
                                 ) {
+                                    record_unserved_attempt_health();
                                     attempt += 1;
                                     if let CrossProtocolRetryTarget::Selected(
                                         next_target,
@@ -4745,6 +4945,8 @@ where
                                     backend_admission_elapsed: backend_admission_start.elapsed(),
                                     bytes_sent,
                                     current_url: &current_url,
+                                    plugins,
+                                    client_upload_stalled: false,
                                 },
                             )
                             .await;
@@ -4774,6 +4976,8 @@ where
                                     backend_admission_elapsed: backend_admission_start.elapsed(),
                                     bytes_sent,
                                     current_url: &current_url,
+                                    plugins,
+                                    client_upload_stalled: false,
                                 },
                             )
                             .await;
@@ -4930,6 +5134,24 @@ where
                                         attempt_result.connection_error,
                                         cb_probe,
                                     );
+                                    // Reported to passive health and least-latency only once it is
+                                    // known not to be served (#7742).
+                                    let unserved_attempt_elapsed =
+                                        backend_admission_start.elapsed();
+                                    let record_unserved_attempt_health = || {
+                                        record_cross_protocol_unserved_attempt_health(
+                                            state,
+                                            proxy,
+                                            epoch,
+                                            upstream_balancer,
+                                            current_target.as_deref(),
+                                            current_cb_target_key.as_deref(),
+                                            attempt_result.status_code,
+                                            attempt_result.connection_error,
+                                            attempt_result.error_class,
+                                            unserved_attempt_elapsed,
+                                        );
+                                    };
                                     // A gRPC-Web route attempt budget (#5646) ends with the failed
                                     // attempt, so backoff is bounded by the total deadline alone.
                                     (grpc_web_deadline_at, plain_write_bound, plain_local_bound) =
@@ -4947,6 +5169,7 @@ where
                                     .await
                                     .is_err()
                                     {
+                                        record_unserved_attempt_health();
                                         if let Some(termination) =
                                             plain_local_bound.expired_authorization()
                                         {
@@ -4996,6 +5219,7 @@ where
                                         next_cb_target_key,
                                         cb_probe,
                                     ) {
+                                        record_unserved_attempt_health();
                                         attempt += 1;
                                         if let CrossProtocolRetryTarget::Selected(
                                             next_target,
@@ -5082,6 +5306,24 @@ where
                                         attempt_result.connection_error,
                                         cb_probe,
                                     );
+                                    // Reported to passive health and least-latency only once it is
+                                    // known not to be served (#7742).
+                                    let unserved_attempt_elapsed =
+                                        backend_admission_start.elapsed();
+                                    let record_unserved_attempt_health = || {
+                                        record_cross_protocol_unserved_attempt_health(
+                                            state,
+                                            proxy,
+                                            epoch,
+                                            upstream_balancer,
+                                            current_target.as_deref(),
+                                            current_cb_target_key.as_deref(),
+                                            attempt_result.status_code,
+                                            attempt_result.connection_error,
+                                            attempt_result.error_class,
+                                            unserved_attempt_elapsed,
+                                        );
+                                    };
                                     // A gRPC-Web route attempt budget (#5646) ends with the failed
                                     // attempt, so backoff is bounded by the total deadline alone.
                                     (grpc_web_deadline_at, plain_write_bound, plain_local_bound) =
@@ -5099,6 +5341,7 @@ where
                                     .await
                                     .is_err()
                                     {
+                                        record_unserved_attempt_health();
                                         if let Some(termination) =
                                             plain_local_bound.expired_authorization()
                                         {
@@ -5148,6 +5391,7 @@ where
                                         next_cb_target_key,
                                         cb_probe,
                                     ) {
+                                        record_unserved_attempt_health();
                                         attempt += 1;
                                         if let CrossProtocolRetryTarget::Selected(
                                             next_target,
@@ -5519,6 +5763,13 @@ where
                         upload_aborted: Arc::clone(&reader_peer_reset),
                     },
                 );
+                // Set while the transport is parked on this body for its next
+                // chunk. An empty bridge alone does not
+                // prove that: reqwest may still be connecting, or hyper may be
+                // holding a chunk while it waits for HTTP/2 flow control.
+                let transport_waiting = Arc::new(AtomicBool::new(false));
+                let body_stream =
+                    track_upload_transport_wait(body_stream, Arc::clone(&transport_waiting));
                 let req_body = reqwest::Body::wrap_stream(body_stream);
                 let send_future = req_builder.body(req_body).send();
 
@@ -5570,12 +5821,24 @@ where
                 // gateway's own close (`503`, issue #6772). A borrowed local:
                 // the reader runs on this task.
                 let reader_upload_failure = AtomicU8::new(PLAIN_READER_OK);
+                // Set while the reader waits on the client's next DATA frame.
+                // With the bridge drained, a
+                // response-header bound that fires then fired on the client.
+                // A borrowed local: the reader runs on this task.
+                let reader_awaiting_client = AtomicBool::new(false);
                 // gRPC request-message accounting for the streamed upload, read
                 // in its own framing: a pass-through gRPC-Web upload counts its
                 // decoded message frames, never its trailer frame or its
                 // `grpc-web-text` base64 (#5819).
                 let mut reader_grpc_tap =
                     crate::plugins::grpc_web::request_stream_grpc_message_tap(ctx);
+                // The client's declared `content-length`: DATA that does not add
+                // up to it is malformed and must not reach the backend as a
+                // complete upload (RFC 9114 §4.1.2, issue #7679).
+                let mut reader_declared_length =
+                    crate::http3::stream_util::H3RequestBodyLength::new(
+                        ctx.h3_wire_request_content_length(),
+                    );
                 let reader_future = async {
                     let finish_reader = || {
                         reader_finished_for_reader.store(true, Ordering::Release);
@@ -5593,6 +5856,7 @@ where
                     tokio::pin!(write_deadline);
                     let mut total: usize = 0;
                     loop {
+                        reader_awaiting_client.store(true, Ordering::Release);
                         tokio::select! {
                             biased;
                             _ = reader_halt.notified() => {
@@ -5601,9 +5865,25 @@ where
                                 return;
                             }
                             chunk = stream.recv_data() => {
+                                reader_awaiting_client.store(false, Ordering::Release);
                                 match chunk {
                                     Ok(Some(mut chunk)) => {
                                         let len = chunk.remaining();
+                                        // Before the chunk is handed on: an
+                                        // overrun of the declared length is
+                                        // malformed. The body stream then ends
+                                        // with an error, so the backend upload
+                                        // is aborted, never completed.
+                                        if reader_declared_length.on_data(len).is_err() {
+                                            crate::http3::stream_util::refuse_malformed_request_body(
+                                                stream,
+                                            );
+                                            reader_upload_failure
+                                                .store(PLAIN_READER_MALFORMED, Ordering::Release);
+                                            reader_reset_flag.store(true, Ordering::Release);
+                                            finish_reader();
+                                            return;
+                                        }
                                         if max_req_bytes > 0 && total + len > max_req_bytes {
                                             reader_oversized.store(true, Ordering::Relaxed);
                                             crate::http3::stream_util::halt_request_body(stream);
@@ -5691,6 +5971,23 @@ where
                                         // The trailers themselves are not
                                         // forwarded. After a clean FIN this
                                         // returns at once.
+                                        //
+                                        // The DATA frames have ended first: a
+                                        // body short of its declared length is
+                                        // malformed (issue #7679).
+                                        if reader_declared_length.on_end().is_err() {
+                                            crate::http3::stream_util::refuse_malformed_request_body(
+                                                stream,
+                                            );
+                                            reader_upload_failure
+                                                .store(PLAIN_READER_MALFORMED, Ordering::Release);
+                                            reader_reset_flag.store(true, Ordering::Release);
+                                            finish_reader();
+                                            return;
+                                        }
+                                        // Still the client's upload: the
+                                        // backend body has not ended yet.
+                                        reader_awaiting_client.store(true, Ordering::Release);
                                         let end = tokio::select! {
                                             biased;
                                             _ = reader_halt.notified() => {
@@ -5700,6 +5997,7 @@ where
                                             }
                                             end = stream.recv_trailers() => end,
                                         };
+                                        reader_awaiting_client.store(false, Ordering::Release);
                                         if let Err(error) = &end {
                                             reader_upload_failure.store(
                                                 plain_reader_failure_code(error),
@@ -5763,6 +6061,14 @@ where
                     crate::proxy::auth_lifetime::StreamAuthTermination,
                 > = None;
                 let mut header_wait_expired = false;
+                // Snapshotted where the header bound fires, before the reader
+                // is halted.
+                let mut client_upload_stalled_at_header_expiry = false;
+                let client_upload_stalled_now = || {
+                    reader_awaiting_client.load(Ordering::Acquire)
+                        && tx.capacity() == tx.max_capacity()
+                        && transport_waiting.load(Ordering::Acquire)
+                };
                 let mut backend_write_watermark_expired = false;
                 // Whether the composed bound fired after the upload was handed
                 // to the backend, where a gRPC-Web route attempt budget (#5646)
@@ -5825,6 +6131,18 @@ where
                         route.body_deadline(route_attempt_deadline),
                     );
                     let header_wait_active = header_wait_at.is_some();
+                    // Only the operator's read bound, strictly earlier than the
+                    // route's attempt / total budget, may settle as the
+                    // client's stalled upload. A route
+                    // budget keeps its charged `504` contract (#5646).
+                    let operator_owns_header_wait = match (
+                        operator_header_wait_at,
+                        route.body_deadline(route_attempt_deadline),
+                    ) {
+                        (Some(operator), Some(route_bound)) => operator < route_bound,
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    };
                     // Built only when a bound is live: no timer at all on the
                     // operator's `0` opt-out without a route deadline (issue
                     // #4074).
@@ -5860,6 +6178,9 @@ where
                                 ) == Some(crate::proxy::OwningBound::ResponseHeader)
                                 {
                                     header_wait_expired = true;
+                                    client_upload_stalled_at_header_expiry = operator_owns_header_wait
+                                        && !reader_done
+                                        && client_upload_stalled_now();
                                     halt_reader_after_loop = true;
                                     break None;
                                 }
@@ -5884,6 +6205,9 @@ where
                                     break None;
                                 }
                                 header_wait_expired = true;
+                                client_upload_stalled_at_header_expiry = operator_owns_header_wait
+                                    && !reader_done
+                                    && client_upload_stalled_now();
                                 halt_reader_after_loop = true;
                                 break None;
                             }
@@ -5909,6 +6233,12 @@ where
                                 // ready before a bound stays the backend's
                                 // (issue #6976).
                                 let observed_at = tokio::time::Instant::now();
+                                // Judged before the reader is drained or
+                                // halted below.
+                                let client_upload_stalled_at_send =
+                                    operator_owns_header_wait
+                                        && !reader_done
+                                        && client_upload_stalled_now();
                                 send_done = true;
                                 drop(pending_slot.take());
                                 if !reader_done {
@@ -5977,6 +6307,8 @@ where
                                         // The reader was already halted above.
                                         Some(crate::proxy::OwningBound::ResponseHeader) => {
                                             header_wait_expired = true;
+                                            client_upload_stalled_at_header_expiry =
+                                                client_upload_stalled_at_send;
                                             abort_backend_upload = true;
                                             break None;
                                         }
@@ -6086,7 +6418,10 @@ where
                 // composed bound had already ended was never handed to the
                 // backend, so no attempt is recorded for it.
                 if !upload_bound_elapsed {
-                    attempt_end.record(ctx);
+                    attempt_end.record_after_header_bound(
+                        ctx,
+                        client_upload_stalled_at_header_expiry && !backend_write_watermark_expired,
+                    );
                 }
                 // Each terminal arm below that owns no payload ends `attempt_end`
                 // first, so the terminal's await does not carry it in this
@@ -6151,12 +6486,19 @@ where
                                 dispatch_proxy.backend_read_timeout_ms,
                             )
                         };
-                        warn!(
-                            proxy_id = %proxy.id,
-                            watermark,
-                            watermark_ms,
-                            "cross-protocol H3 to HTTP: per-direction watermark expired before response headers"
-                        );
+                        // A header bound that fired on the client's own
+                        // unfinished upload is logged at DEBUG by the `408`
+                        // writer, like the other dispatchers' client stalls.
+                        if backend_write_watermark_expired
+                            || !client_upload_stalled_at_header_expiry
+                        {
+                            warn!(
+                                proxy_id = %proxy.id,
+                                watermark,
+                                watermark_ms,
+                                "cross-protocol H3 to HTTP: per-direction watermark expired before response headers"
+                            );
+                        }
                         return write_plain_backend_timeout_terminal(
                             stream,
                             ctx,
@@ -6173,6 +6515,9 @@ where
                                 backend_admission_elapsed: backend_admission_start.elapsed(),
                                 bytes_sent,
                                 current_url: &current_url,
+                                plugins,
+                                client_upload_stalled: client_upload_stalled_at_header_expiry
+                                    && !backend_write_watermark_expired,
                             },
                         )
                         .await;
@@ -7679,7 +8024,7 @@ fn build_h3_grpc_backend_headers(
             hmap.append(name, val);
         }
     }
-    let xff_val = crate::proxy::build_xff_value(
+    let xff_val = crate::proxy::build_xff_value_cow(
         original_xff,
         client_ip,
         xff_append_ip,
@@ -8343,10 +8688,13 @@ where
             // status), so this latch cannot change any existing classification —
             // the reserved fields are exempt by section, so the two always
             // agree, and the latch simply makes that independent of governance.
+            // The frame's own value checks decide what latches (#7811): a
+            // status the frame would refuse (a tab-prefixed `grpc-status`, for
+            // example) must not be recorded while the client receives another.
             pristine_trailer_status = trailers
                 .get("grpc-status")
                 .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u32>().ok());
+                .and_then(crate::plugins::grpc_web::first_emittable_grpc_status);
             strip_response_hop_by_hop_trailers(&mut trailers);
             let removed = reconcile_streaming_backend_trailers(
                 &mut trailers,
@@ -8889,7 +9237,10 @@ where
     let body = if let Some(buffered) = prebuffered_body {
         buffered
     } else {
-        let upload = H3RetainedUpload::admit(effective_max_grpc_recv_size_bytes);
+        let upload = H3RetainedUpload::admit(
+            effective_max_grpc_recv_size_bytes,
+            ctx.h3_wire_request_content_length(),
+        );
         match super::server::collect_h3_request_body_under_authorization(
             drain_h3_body(stream, upload, &mut bridge_upload_charge),
             upload_bound,
@@ -9303,6 +9654,9 @@ where
                 true,
                 cb_probe,
             );
+            // Reported to passive health and least-latency only once it is
+            // known not to be served (#7742), against the target that failed.
+            let unserved_attempt_elapsed = backend_admission_start.elapsed();
             // This attempt is settled and a retry replaces it (issue #5867),
             // with its TLS failure detail as the other gRPC paths note it
             // (issue #5875).
@@ -9325,6 +9679,18 @@ where
                     .await
                     .is_err()
                 {
+                    record_cross_protocol_unserved_attempt_health(
+                        state,
+                        proxy,
+                        epoch,
+                        upstream_balancer,
+                        current_target.as_deref(),
+                        current_cb_target_key.as_deref(),
+                        502,
+                        true,
+                        retry_error_class,
+                        unserved_attempt_elapsed,
+                    );
                     result = Err(grpc_proxy::GrpcProxyError::ClientDeadlineExceeded(
                         grpc_proxy::GrpcDeadlinePhase::RetryBackoff,
                     ));
@@ -9380,6 +9746,18 @@ where
                         "cross-protocol H3→gRPC: retry rotated onto a target with no \
                          dispatchable mesh transport; failing closed with gRPC UNAVAILABLE"
                     );
+                    record_cross_protocol_unserved_attempt_health(
+                        state,
+                        proxy,
+                        epoch,
+                        upstream_balancer,
+                        pre_rotation_target.as_deref(),
+                        pre_rotation_cb_target_key.as_deref(),
+                        502,
+                        true,
+                        retry_error_class,
+                        unserved_attempt_elapsed,
+                    );
                     return write_grpc_error_for_request(
                         stream,
                         ctx,
@@ -9411,6 +9789,18 @@ where
                 current_url = pre_rotation_url;
                 break;
             }
+            record_cross_protocol_unserved_attempt_health(
+                state,
+                proxy,
+                epoch,
+                upstream_balancer,
+                pre_rotation_target.as_deref(),
+                pre_rotation_cb_target_key.as_deref(),
+                502,
+                true,
+                retry_error_class,
+                unserved_attempt_elapsed,
+            );
 
             warn!(
                 proxy_id = %proxy.id,
@@ -9996,6 +10386,9 @@ where
                 &header_shadowed_trailer_keys,
                 buffered_initial_response_header_policy_state.as_deref(),
             );
+            // Status of the reframed translated gRPC-Web trailer frame,
+            // recorded over the map-based refresh below (#7811).
+            let mut translated_frame_grpc_status: Option<u32> = None;
             // Body-framed gRPC-Web trailers must match reconciled wire trailers.
             if !terminal_metadata_is_body_framed
                 && crate::plugins::grpc_web::request_is_grpc_web_translated(ctx)
@@ -10024,6 +10417,15 @@ where
                     initial_response_header_policy_plugins,
                 );
                 if let Some((synced_len, true)) = stored {
+                    // The body's trailer frame now is exactly the one built
+                    // from these trailers: record its status, not the looser
+                    // map parse, so the log matches the client (#7811).
+                    translated_frame_grpc_status = Some(
+                        crate::plugins::grpc_web::translated_trailer_frame_grpc_status(
+                            &response_trailers,
+                            http_status,
+                        ),
+                    );
                     plugin_response_headers
                         .insert("content-length".to_string(), synced_len.to_string());
                 } else if stored.is_none() {
@@ -10053,6 +10455,10 @@ where
                 &plugin_response_headers,
                 terminal_metadata_is_body_framed,
             );
+            if let Some(status) = translated_frame_grpc_status {
+                ctx.metadata
+                    .insert("grpc_status".to_string(), status.to_string());
+            }
             let mut response_headers = plugin_response_headers;
             let authoritative_terminal_metadata =
                 if response_body.is_empty() && response_trailers.is_empty() {
@@ -10584,6 +10990,18 @@ where
                 Some(health_class),
                 backend_admission_start.elapsed(),
             );
+            // A gateway-authored backend failure names its phase in the
+            // transaction log, as on HTTP/1.1 and HTTP/2 (#7824); the writer
+            // records the status itself.
+            if !matches!(
+                &err,
+                grpc_proxy::GrpcProxyError::AuthorizationExpired { .. }
+            ) {
+                ctx.metadata.insert(
+                    "rejection_phase".to_string(),
+                    GRPC_BACKEND_ERROR_REJECTION_PHASE.to_string(),
+                );
+            }
             let mut outcome = write_grpc_error_for_request(
                 stream,
                 ctx,
@@ -10711,6 +11129,18 @@ fn grpc_bridge_upload_fault(error: &h3::error::StreamError, trailers: bool) -> u
         H3RequestReadFailure::Malformed => GRPC_BRIDGE_UPLOAD_MALFORMED_BODY,
         H3RequestReadFailure::GatewayTerminated => GRPC_BRIDGE_UPLOAD_GATEWAY_TERMINATED,
     }
+}
+
+/// Refuse an H3→gRPC bridge upload whose DATA did not add up to its declared
+/// `content-length` (RFC 9114 §4.1.2, issue #7679): `STOP_SENDING
+/// (H3_MESSAGE_ERROR)` on the client's request direction and the malformed-body
+/// fault, published before the pump hands the failure to the channel body.
+fn pump_frontend_content_length_fault(
+    recv_half: &mut RequestStream<h3_quinn::RecvStream, Bytes>,
+    fault: &AtomicU8,
+) {
+    crate::http3::stream_util::refuse_malformed_request_body(recv_half);
+    fault.store(GRPC_BRIDGE_UPLOAD_MALFORMED_BODY, Ordering::Release);
 }
 
 /// Settle a published bridge upload fault against the client's connection: a
@@ -10983,10 +11413,24 @@ pub(crate) async fn dispatch_grpc_streaming(
     // The route's configured credential header locations, stripped from the
     // client's trailing metadata after the static late-boundary filter.
     let pump_trailer_credential_header_names = ctx.request_trailer_credential_header_names();
+    // The client's declared `content-length`: DATA that does not add up to it
+    // is malformed (RFC 9114 §4.1.2, issue #7679) and resets the backend
+    // stream instead of ending it.
+    let mut pump_declared_length =
+        crate::http3::stream_util::H3RequestBodyLength::new(ctx.h3_wire_request_content_length());
+    // `true` only while this pump is waiting on the CLIENT for its next DATA
+    // frame or trailers. Read when the response-header bound fires, together
+    // with the channel body's own "found the queue empty" flag: both must hold
+    // for the timeout to be the client's, so a frame queued but not yet polled
+    // by hyper, or an upload this pump has finished, is never a client stall.
+    // Written only by this pump.
+    let channel_reader_waiting = Arc::new(AtomicBool::new(false));
+    let pump_reader_waiting = Arc::clone(&channel_reader_waiting);
     let pump = tokio::spawn(async move {
         let mut cancelled_before_eof = false;
         let upload = async {
             loop {
+                pump_reader_waiting.store(true, Ordering::Release);
                 tokio::select! {
                     biased;
                     _ = pump_shutdown_signal.notified() => {
@@ -10994,9 +11438,26 @@ pub(crate) async fn dispatch_grpc_streaming(
                         break;
                     },
                     recv = recv_half.recv_data() => {
+                        pump_reader_waiting.store(false, Ordering::Release);
                         match recv {
                             Ok(Some(mut chunk)) => {
                                 let len = chunk.remaining();
+                                // Before the chunk is handed on: an overrun of the
+                                // declared length is a malformed body.
+                                if pump_declared_length.on_data(len).is_err() {
+                                    pump_frontend_content_length_fault(
+                                        &mut recv_half,
+                                        &pump_frontend_fault,
+                                    );
+                                    tokio::select! {
+                                        biased;
+                                        _ = pump_shutdown_signal.notified() => {
+                                            cancelled_before_eof = true;
+                                        }
+                                        _ = tx.send(Err(())) => {}
+                                    }
+                                    break;
+                                }
                                 if len == 0 {
                                     continue;
                                 }
@@ -11033,6 +11494,25 @@ pub(crate) async fn dispatch_grpc_streaming(
                             // upload as a client abort (issue #6022), never as a
                             // clean END_STREAM to the backend.
                             Ok(None) => {
+                                // The DATA frames have ended: a body short of its
+                                // declared length is malformed too.
+                                if pump_declared_length.on_end().is_err() {
+                                    pump_frontend_content_length_fault(
+                                        &mut recv_half,
+                                        &pump_frontend_fault,
+                                    );
+                                    tokio::select! {
+                                        biased;
+                                        _ = pump_shutdown_signal.notified() => {
+                                            cancelled_before_eof = true;
+                                        }
+                                        _ = tx.send(Err(())) => {}
+                                    }
+                                    break;
+                                }
+                                // Waiting on the client for its trailers or
+                                // the end of the stream.
+                                pump_reader_waiting.store(true, Ordering::Release);
                                 let trailer_result = tokio::select! {
                                     biased;
                                     _ = pump_shutdown_signal.notified() => {
@@ -11041,6 +11521,7 @@ pub(crate) async fn dispatch_grpc_streaming(
                                     },
                                     result = recv_half.recv_trailers() => result,
                                 };
+                                pump_reader_waiting.store(false, Ordering::Release);
                                 match trailer_result {
                                     Ok(Some(mut trailers)) if !trailers.is_empty() => {
                                         sanitize_backend_request_trailers(&mut trailers);
@@ -11115,6 +11596,9 @@ pub(crate) async fn dispatch_grpc_streaming(
                 latch.record_once(termination, *family);
             }
         }
+        // The upload is over (ended, failed or cancelled): nothing the
+        // backend is still waiting for comes from the client.
+        pump_reader_waiting.store(false, Ordering::Release);
         if cancelled_before_eof {
             pump_backend_cancelled.store(true, Ordering::Release);
         }
@@ -11173,8 +11657,17 @@ pub(crate) async fn dispatch_grpc_streaming(
             None,
             ctx.grpc_deadline_at(),
             &mut held_frontend_grpc_upload,
-            Some(Arc::clone(&ctx.grpc_request_messages_observed)),
+            (crate::plugins::mesh::prometheus_helpers::request_observes_grpc_messages(ctx)
+                || plugins.iter().any(|p| {
+                    let hooks = p.lifecycle_hooks();
+                    hooks.contains(crate::plugins::PluginHooks::LOG)
+                        || hooks
+                            .contains(crate::plugins::PluginHooks::ON_RESPONSE_STREAM_TERMINATED)
+                        || !crate::plugins::is_builtin_plugin(p.as_ref())
+                }))
+            .then(|| Arc::clone(&ctx.grpc_request_messages_observed)),
             grpc_auth.as_ref(),
+            channel_reader_waiting,
         );
         tokio::pin!(attempt);
         let scoped = attempt_span.scope(attempt);
@@ -11490,11 +11983,33 @@ pub(crate) async fn dispatch_grpc_streaming(
                 Some(health_class),
                 backend_admission_start.elapsed(),
             );
-            if upload_terminal_selected {
+            // The transaction log and `prometheus_metrics` read the call's
+            // status from `ctx.metadata`, so every terminal this arm selects is
+            // recorded there, as the HTTP/1.1 and HTTP/2 gRPC path records it
+            // (#7824). A gateway-authored backend failure also names its phase.
+            // An expired credential's terminal records its own status in the
+            // authorization writer below.
+            if upload_terminal_selected
+                || !matches!(
+                    &err,
+                    grpc_proxy::GrpcProxyError::AuthorizationExpired { .. }
+                )
+            {
                 crate::proxy::insert_grpc_error_metadata(
                     &mut ctx.metadata,
                     grpc_status_code,
                     grpc_message,
+                );
+            }
+            if !upload_terminal_selected
+                && !matches!(
+                    &err,
+                    grpc_proxy::GrpcProxyError::AuthorizationExpired { .. }
+                )
+            {
+                ctx.metadata.insert(
+                    "rejection_phase".to_string(),
+                    GRPC_BACKEND_ERROR_REJECTION_PHASE.to_string(),
                 );
             }
             // Drop the held upload only after the Trailers-Only error is queued
@@ -12437,6 +12952,10 @@ where
     let mut client_deadline_expired = false;
     let mut grpc_response_scanner =
         crate::plugins::mesh::prometheus_helpers::GrpcLengthPrefixedScanner::default();
+    // Frame boundaries of the native backend DATA, followed only while this
+    // relay translates to gRPC-Web (see `BackendFrameBoundaryTracker`).
+    let mut grpc_web_backend_frames =
+        crate::plugins::grpc_web::BackendFrameBoundaryTracker::default();
     // Built ONLY when the bound is live (issue #4074): `0` is the documented
     // opt-out long-lived SSE routes rely on, so an unconditional `Sleep` cost
     // every such relay timer state and a clock read for a timer it can never
@@ -12701,12 +13220,39 @@ where
                             if grpc_web_suppress_backend_entity {
                                 continue;
                             }
+                            // A trailer frame the backend wrote into its native
+                            // message stream would be read by the gRPC-Web
+                            // client as the call's trailers, ahead of the
+                            // governed terminal frame. Keep only the whole
+                            // frames before it, end the relay here, and let the
+                            // caller emit a gateway `INTERNAL` terminal in its
+                            // place. The prefix goes through `coalesce_buf` so
+                            // the `stream_done` flush below sends it: a direct
+                            // send would `continue` into a `select!` whose
+                            // every branch is now disabled.
+                            let data = match grpc_web_translation_mode
+                                .and_then(|_| grpc_web_backend_frames.find_trailer_frame(&data))
+                            {
+                                None => data,
+                                Some(offset) => {
+                                    crate::warn_sampled!(
+                                        "cross-protocol H3 gRPC-Web translation ended the \
+                                         response: backend wrote a trailer frame into its \
+                                         message stream"
+                                    );
+                                    trailers = Some(grpc_web_backend_trailer_frame_rejection());
+                                    stream_done = true;
+                                    data.slice(..offset)
+                                }
+                            };
                             let data_len = data.len();
-                            if crate::http3::config::should_direct_send_response_chunk(
-                                coalesce_buf.len(),
-                                data_len,
-                                coalesce.min_bytes,
-                            ) {
+                            if !stream_done
+                                && crate::http3::config::should_direct_send_response_chunk(
+                                    coalesce_buf.len(),
+                                    data_len,
+                                    coalesce.min_bytes,
+                                )
+                            {
                                 let metric_data = data.clone();
                                 let out = if let Some(text_mode) = grpc_web_translation_mode {
                                     crate::plugins::grpc_web::encode_streaming_data(data, text_mode)
@@ -12874,6 +13420,19 @@ where
         client_deadline_expired,
         auth_termination,
     )
+}
+
+/// Terminal metadata that replaces a translated gRPC-Web response whose
+/// backend wrote a trailer frame into its message stream: a fixed `INTERNAL`
+/// status carrying none of that frame's metadata.
+fn grpc_web_backend_trailer_frame_rejection() -> HeaderMap {
+    let mut trailers = HeaderMap::with_capacity(2);
+    trailers.insert("grpc-status", HeaderValue::from_static("13"));
+    trailers.insert(
+        "grpc-message",
+        HeaderValue::from_static(crate::plugins::grpc_web::BACKEND_TRAILER_FRAME_REJECTED_MESSAGE),
+    );
+    trailers
 }
 
 fn should_finish_h3_stream_without_trailers(trailers: Option<&HeaderMap>) -> bool {
@@ -13331,13 +13890,15 @@ where
 /// unavailable, a backend timeout), the route's own deadline, an oversized
 /// response, or a request-side upload terminal (`413` oversized declared
 /// `Content-Length`, `413` mid-body streaming upload overflow, `408` upload
-/// read timeout). For a gRPC-Web client it is a final reject that the
-/// reject-path `after_proxy` decorators run over in the bounded
-/// charged-terminal mode, as over proxy core's native gRPC-Web terminals: a
-/// browser client needs the CORS headers to read its gRPC status, no replacer
-/// may rewrite the terminal, and a hook still pending after its one poll
-/// detaches alone under the credential's lifetime. Every other client keeps the
-/// undecorated terminal.
+/// read timeout), or a backend timeout before the response head. It is a final
+/// reject that the reject-path `after_proxy` decorators run over in the bounded
+/// charged-terminal mode, for every client flavor this bridge serves (plain
+/// HTTP and gRPC-Web), as HTTP/1.1 and HTTP/2 decorate the same gateway-built
+/// failure (#7743): a browser client needs the CORS headers to read the status
+/// (a gRPC-Web client its gRPC status), the correlation ID and security headers
+/// belong on the gateway's own errors too, no replacer may rewrite the
+/// terminal, and a hook still pending after its one poll detaches alone under
+/// the credential's lifetime.
 ///
 /// An elapsed credential makes the hooks select the authorization terminal in
 /// place of the gateway's own. That terminal is written as every other
@@ -13378,7 +13939,7 @@ where
 {
     let mut status_code = status.as_u16();
     let mut headers = HashMap::new();
-    if !plugins.is_empty() && crate::plugins::grpc_web::client_uses_grpc_web(ctx) {
+    if !plugins.is_empty() {
         // Boxed: the hook runner is large, and `dispatch_plain` awaits this
         // helper from cold arms whose inline temporaries are frame slots.
         Box::pin(
@@ -13545,8 +14106,8 @@ where
 /// Write a classified HTTP-family backend dispatch failure to the H3 client.
 /// Preserves the status/body/`X-Gateway-Error` mapping H1/H2 already emit
 /// instead of collapsing every classified failure to generic 502 Bad Gateway.
-/// A gRPC-Web client's terminal is decorated through
-/// [`write_plain_gateway_error_terminal`] (#5747).
+/// The terminal is decorated through [`write_plain_gateway_error_terminal`]
+/// (#5747, #7743).
 async fn write_classified_backend_dispatch_error<S>(
     stream: &mut RequestStream<S, Bytes>,
     plugins: &[Arc<dyn Plugin>],
@@ -15033,6 +15594,10 @@ where
     }
 }
 
+/// Logged `rejection_phase` of a gateway-authored gRPC backend failure, the
+/// label the HTTP/1.1 and HTTP/2 gRPC path writes (#7824).
+const GRPC_BACKEND_ERROR_REJECTION_PHASE: &str = "grpc_backend_error";
+
 /// Write a pre-response gRPC failure using the original client representation.
 /// A translated gRPC-Web request keeps native gRPC framing toward the backend,
 /// but browser clients require the terminal status in a gRPC-Web trailer frame
@@ -15080,6 +15645,10 @@ async fn write_grpc_error_for_request_with_recv_halt<S>(
 where
     S: RecvStream + SendStream<Bytes>,
 {
+    // The status this writer sends is the call's recorded status, for native
+    // gRPC as for gRPC-Web: the transaction log and `prometheus_metrics` read
+    // it from `ctx.metadata` (#7824).
+    crate::proxy::insert_grpc_error_metadata(&mut ctx.metadata, grpc_status, grpc_message);
     if let Some(mut translated) =
         crate::plugins::grpc_web::translated_error_response(ctx, grpc_status, grpc_message)
     {
@@ -15088,7 +15657,6 @@ where
             initial_response_header_policy_plugins,
             None,
         );
-        crate::proxy::insert_grpc_error_metadata(&mut ctx.metadata, grpc_status, grpc_message);
         return write_reject_with_headers_and_recv_halt(
             stream,
             StatusCode::OK,
@@ -15251,15 +15819,20 @@ const CROSS_PROTOCOL_BACKEND_SKIP_NAMES: &[&str] = &[
 /// builder's `reqwest::RequestBuilder::header` APPENDS, so a spoofed
 /// `Forwarded` would precede the gateway-owned element on the wire.
 ///
-/// Hot path: the two lowercase `matches!` arms answer every real request with no
-/// scan. The case-insensitive sweep is only reached for a name that actually
-/// carries an uppercase ASCII byte, and it allocates nothing.
+/// Hot path: the two lowercase `matches!` arms answer the names a real request
+/// carries; a name they miss costs one allocation-free pass for the folded
+/// (`_` / uppercase) forwarding spellings. The case-insensitive sweep is only
+/// reached for a name that actually carries an uppercase ASCII byte, and it
+/// allocates nothing.
 pub(crate) fn should_skip_cross_protocol_backend_header(name: &str) -> bool {
     if is_backend_request_strip_header(name)
         || matches!(
             name,
             "x-forwarded-for" | "x-forwarded-proto" | "x-forwarded-host" | "via" | "forwarded"
         )
+        // Backend-equivalent `_` spellings of the regenerated forwarding
+        // family (`x_forwarded_for`), which the exact arm above misses.
+        || is_proxy_owned_forwarding_header(name, true)
     {
         return true;
     }
@@ -18189,13 +18762,15 @@ mod tests {
         }
 
         /// A plain client's pool-failure terminal is the fixed `502` with the
-        /// `connection_failure` token; only a gRPC-Web terminal runs the hooks.
+        /// `connection_failure` token. Like the gRPC-Web terminal, it runs the
+        /// reject-path `after_proxy` hooks first (#7743), and they never see
+        /// the gateway token.
         #[tokio::test]
         async fn plain_pool_client_failure_writes_the_connection_failure_502() {
             let state = minimal_proxy_state();
             let mut proxy = minimal_proxy();
             proxy.id = "h3-pool-client-fault-plain".to_string();
-            let (plugins, ran, _) = probe();
+            let (plugins, ran, saw_token) = probe();
             let mut ctx = RequestContext::new(
                 "127.0.0.1".to_string(),
                 "POST".to_string(),
@@ -18215,7 +18790,14 @@ mod tests {
 
             assert!(outcome.connection_error);
             assert_eq!(outcome.response_status, 502);
-            assert!(!ran.load(Ordering::Acquire));
+            assert!(
+                ran.load(Ordering::Acquire),
+                "a plain terminal runs the after_proxy hooks"
+            );
+            assert!(
+                !saw_token.load(Ordering::Acquire),
+                "the hooks must run before the gateway token is written"
+            );
             assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
             assert_eq!(gateway_tokens(&response), ["connection_failure"]);
             assert_eq!(

@@ -852,6 +852,7 @@ async fn invalid_trust_delta_terminates_without_mutating_last_known_good_generat
         trust_bundles_json: serde_json::to_string(&invalid_trust)
             .expect("invalid trust fixture serializes"),
         heartbeat: false,
+        config_source_stale_ms: 0,
     };
     update_tx.send(update).expect("test subscriber is live");
 
@@ -2342,6 +2343,7 @@ async fn test_dp_handles_malformed_config() {
         config_sync_build: config_sync_build_identity().to_string(),
         trust_bundles_json: String::new(),
         heartbeat: false,
+        config_source_stale_ms: 0,
     };
     let _ = update_tx.send(malformed_update);
 
@@ -2443,6 +2445,73 @@ async fn test_dp_rejects_snapshot_with_invalid_proxy_hosts() {
     assert!(
         recovered.is_ok(),
         "Client should reconnect and recover from a valid authoritative snapshot"
+    );
+
+    client_handle.abort();
+}
+
+/// Issue #7858: a proxy whose per-proxy backend TLS file is missing on this DP
+/// (or whose certificate expired after the CP admitted it) is a node-local
+/// problem. The DELTA path only warns about it, so a FULL_SNAPSHOT that carries
+/// the same proxy must apply too: refusing it froze the DP after the next stream
+/// rotation and kept a new DP from ever becoming ready.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_dp_applies_snapshot_with_unreadable_per_proxy_backend_tls_file() {
+    fn bad_tls_proxy() -> Proxy {
+        let mut proxy = create_test_proxy("bad-tls", "/bad-tls");
+        proxy.backend_scheme = Some(BackendScheme::Https);
+        proxy.dispatch_kind = DispatchKind::from(BackendScheme::Https);
+        proxy.backend_tls_server_ca_cert_path =
+            Some("/nonexistent/ferrum-issue-7858/backend-ca.pem".to_string());
+        proxy
+    }
+
+    let mut cp_config = create_test_config(1);
+    cp_config.proxies.push(bad_tls_proxy());
+    let (addr, update_tx, _config_arc, _server_handle) =
+        start_test_cp_server_with_capacity(cp_config, 16).await;
+
+    let proxy_state = create_test_proxy_state();
+    let cp_url = format!("http://127.0.0.1:{}", addr.port());
+    let ps = proxy_state.clone();
+    let client_handle = tokio::spawn(async move {
+        dp_client::start_dp_client_with_shutdown_and_startup_ready(
+            vec![cp_url],
+            test_secret(),
+            ps,
+            None,
+            None,
+            None,
+            None,
+            "ferrum".to_string(),
+            0,
+            None,
+            None,
+        )
+        .await;
+    });
+
+    // The first snapshot is the subscription base: refusing it would leave
+    // the DP with no config at all.
+    assert!(
+        wait_for_proxy_count(&proxy_state, 2, Duration::from_secs(5)).await,
+        "DP must apply a first FULL_SNAPSHOT whose only problem is a backend TLS \
+         file missing on this node"
+    );
+    assert!(wait_for_proxy_id(&proxy_state, "bad-tls", Duration::from_secs(1)).await);
+
+    // A later snapshot that still carries the proxy (what the DP receives after
+    // every stream rotation or CP failover) must keep applying, so new config
+    // keeps reaching the DP.
+    let mut next = create_test_config(3);
+    next.proxies.push(bad_tls_proxy());
+    assert!(
+        CpGrpcServer::broadcast_update(&update_tx, &next),
+        "the follow-up snapshot must reach the DP"
+    );
+    assert!(
+        wait_for_proxy_count(&proxy_state, 4, Duration::from_secs(5)).await,
+        "DP must keep applying FULL_SNAPSHOTs that carry the proxy with the bad TLS file"
     );
 
     client_handle.abort();
@@ -3307,6 +3376,7 @@ async fn test_dp_keeps_last_good_config_after_unparseable_delta_shape() {
         config_sync_build: config_sync_build_identity().to_string(),
         trust_bundles_json: String::new(),
         heartbeat: false,
+        config_source_stale_ms: 0,
     };
     let _ = update_tx.send(malformed);
 
@@ -5207,6 +5277,7 @@ async fn test_dp_consumes_heartbeat_without_applying_or_tearing_down_stream() {
         config_sync_build: config_sync_build_identity().to_string(),
         trust_bundles_json: String::new(),
         heartbeat: true,
+        config_source_stale_ms: 0,
     };
     update_tx
         .send(heartbeat)
@@ -5403,6 +5474,7 @@ fn delta_update(body: String, version: &str) -> ferrum_edge::grpc::proto::Config
         config_sync_build: config_sync_build_identity().to_string(),
         trust_bundles_json: String::new(),
         heartbeat: false,
+        config_source_stale_ms: 0,
     }
 }
 
@@ -5457,6 +5529,7 @@ async fn dp_blackholed_configsync_stream_fails_over_to_fallback_cp() {
     let urls = vec![primary_url.clone(), fallback_url.clone()];
     let timings = ferrum_edge::grpc::configsync_lifecycle::ConfigSyncStreamTimings {
         max_silence: Duration::from_secs(2),
+        ..ferrum_edge::grpc::configsync_lifecycle::ConfigSyncStreamTimings::production()
     };
     let client_handle = tokio::spawn(async move {
         dp_client::start_dp_client_with_stream_timings(
@@ -9590,4 +9663,319 @@ async fn configsync_connected_dp_converges_on_custom_domain_gamma_private_vs_add
     dp3_handle.abort();
     dp1_handle.abort();
     server_handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Issue #7639: a CP that has lost its configuration source.
+// ---------------------------------------------------------------------------
+
+/// A CP whose `CpConfigSourceFreshness` reads `source_available`; `false`
+/// simulates a CP whose database poll is failing (it keeps serving `config`
+/// from its cache, as production does).
+async fn start_test_cp_server_with_source(
+    config: GatewayConfig,
+    source_available: bool,
+) -> (
+    SocketAddr,
+    Arc<std::sync::atomic::AtomicBool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (addr, available, _update_tx, handle) =
+        start_test_cp_server_with_source_and_sender(config, source_available).await;
+    (addr, available, handle)
+}
+
+/// [`start_test_cp_server_with_source`] that also returns the CP's `ferrum`
+/// broadcast sender, so a test can push frames on an established stream.
+async fn start_test_cp_server_with_source_and_sender(
+    config: GatewayConfig,
+    source_available: bool,
+) -> (
+    SocketAddr,
+    Arc<std::sync::atomic::AtomicBool>,
+    tokio::sync::broadcast::Sender<ferrum_edge::grpc::proto::ConfigUpdate>,
+    tokio::task::JoinHandle<()>,
+) {
+    let config_arc = Arc::new(ArcSwap::new(Arc::new(config)));
+    let available = Arc::new(std::sync::atomic::AtomicBool::new(source_available));
+    let freshness = Arc::new(
+        ferrum_edge::grpc::configsync_lifecycle::CpConfigSourceFreshness::new(
+            available.clone(),
+            Duration::from_secs(30),
+        ),
+    );
+    let server = CpGrpcServer::builder(config_arc, TEST_JWT_SECRET.to_string())
+        .config_source_freshness(freshness)
+        .build();
+    let update_tx = server.broadcasts().sender_for("ferrum");
+    let listener = tokio::net::TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let handle = tokio::spawn(async move {
+        Server::builder()
+            .add_service(server.into_service())
+            .serve_with_incoming(incoming)
+            .await
+            .expect("gRPC server failed");
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    (addr, available, update_tx, handle)
+}
+
+/// First frame a raw subscriber receives from `addr`.
+async fn first_configsync_frame(addr: SocketAddr) -> ferrum_edge::grpc::proto::ConfigUpdate {
+    let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let token = dp_client::generate_dp_jwt(TEST_JWT_SECRET, "source-probe").unwrap();
+    let token_meta: tonic::metadata::MetadataValue<_> = format!("Bearer {token}").parse().unwrap();
+    let mut client =
+        ferrum_edge::grpc::proto::config_sync_client::ConfigSyncClient::with_interceptor(
+            channel,
+            move |mut req: tonic::Request<()>| {
+                req.metadata_mut()
+                    .insert("authorization", token_meta.clone());
+                Ok(req)
+            },
+        );
+    let request = tonic::Request::new(ferrum_edge::grpc::proto::SubscribeRequest {
+        node_id: "source-probe".to_string(),
+        ferrum_version: ferrum_edge::FERRUM_VERSION.to_string(),
+        config_sync_build: config_sync_build_identity().to_string(),
+        namespace: "ferrum".to_string(),
+        real_ip_header: Some(String::new()),
+        backend_egress_policy: None,
+    });
+    let mut stream = client.subscribe(request).await.unwrap().into_inner();
+    timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("first frame")
+        .expect("stream ok")
+        .expect("a frame")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cp_stamps_its_config_source_staleness_on_every_frame() {
+    let (healthy_addr, _healthy, _h1) =
+        start_test_cp_server_with_source(create_test_config(1), true).await;
+    let healthy = first_configsync_frame(healthy_addr).await;
+    assert!(!healthy.heartbeat);
+    assert_eq!(
+        healthy.config_source_stale_ms, 0,
+        "a CP whose source is reachable reports 0"
+    );
+
+    let (stale_addr, _stale, _h2) =
+        start_test_cp_server_with_source(create_test_config(1), false).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let stale = first_configsync_frame(stale_addr).await;
+    assert!(
+        stale.config_source_stale_ms >= 30,
+        "a CP without its source reports how long since its last sync, got {}",
+        stale.config_source_stale_ms
+    );
+
+    // A CP built without a source tracker (tests, pre-#7639 wiring) reports 0,
+    // which every DP reads as today's behaviour.
+    let (plain_addr, _tx, _h3) = start_test_cp_server(create_test_config(1)).await;
+    assert_eq!(
+        first_configsync_frame(plain_addr)
+            .await
+            .config_source_stale_ms,
+        0
+    );
+}
+
+/// The issue's multi-CP shape: the primary CP lost its database but keeps its
+/// stream up and serves cached config; the fallback reaches the database. The
+/// DP must end up on the fallback and apply its config, instead of staying
+/// "connected" to the primary forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn dp_fails_over_from_a_cp_without_its_source_to_one_with_it() {
+    let primary_config = create_test_config(1);
+    let (primary_addr, _primary_source, _primary_handle) =
+        start_test_cp_server_with_source(primary_config, false).await;
+    let mut fallback_config = create_test_config(3);
+    fallback_config.loaded_at = UtcTimestamp::now();
+    let (fallback_addr, _fallback_source, _fallback_handle) =
+        start_test_cp_server_with_source(fallback_config, true).await;
+
+    let primary_url = format!("http://{primary_addr}");
+    let fallback_url = format!("http://{fallback_addr}");
+    let proxy_state = create_test_proxy_state();
+    let connection_state = Arc::new(ArcSwap::new(Arc::new(
+        DpCpConnectionState::new_disconnected(&primary_url),
+    )));
+    let ps = proxy_state.clone();
+    let cs = connection_state.clone();
+    let urls = vec![primary_url.clone(), fallback_url.clone()];
+    let client_handle = tokio::spawn(async move {
+        dp_client::start_dp_client_with_stream_timings(
+            urls,
+            test_secret(),
+            ps,
+            None,
+            None,
+            None,
+            None,
+            "ferrum".to_string(),
+            0,
+            Some(cs),
+            None,
+            ferrum_edge::grpc::configsync_lifecycle::ConfigSyncStreamTimings::production(),
+        )
+        .await;
+    });
+
+    assert!(
+        wait_for_cp_url(&connection_state, &fallback_url, Duration::from_secs(20)).await,
+        "the DP must leave a CP that cannot reach its source for one that can"
+    );
+    assert!(
+        wait_for_proxy_count(&proxy_state, 3, Duration::from_secs(20)).await,
+        "the DP must apply the fallback CP's config"
+    );
+    // And stay there: the fallback's source is healthy, so nothing ends the
+    // stream (the primary-retry timer is disabled here).
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let state = connection_state.load();
+    assert_eq!(state.cp_url, fallback_url);
+    assert!(state.connected, "the DP stays attached to the healthy CP");
+
+    client_handle.abort();
+}
+
+/// With every CP lacking its source there is nothing better to prefer: the DP
+/// tries each once, then stays attached to one (the stale bound, not churn,
+/// governs) instead of cycling between them.
+#[tokio::test(flavor = "multi_thread")]
+async fn dp_stays_on_a_cp_when_every_cp_lacks_its_source() {
+    let (a_addr, _a_source, _a_handle) =
+        start_test_cp_server_with_source(create_test_config(1), false).await;
+    let (b_addr, _b_source, _b_handle) =
+        start_test_cp_server_with_source(create_test_config(1), false).await;
+    let a_url = format!("http://{a_addr}");
+    let b_url = format!("http://{b_addr}");
+    let proxy_state = create_test_proxy_state();
+    let connection_state = Arc::new(ArcSwap::new(Arc::new(
+        DpCpConnectionState::new_disconnected(&a_url),
+    )));
+    let ps = proxy_state.clone();
+    let cs = connection_state.clone();
+    let urls = vec![a_url.clone(), b_url.clone()];
+    let client_handle = tokio::spawn(async move {
+        dp_client::start_dp_client_with_stream_timings(
+            urls,
+            test_secret(),
+            ps,
+            None,
+            None,
+            None,
+            None,
+            "ferrum".to_string(),
+            0,
+            Some(cs),
+            None,
+            ferrum_edge::grpc::configsync_lifecycle::ConfigSyncStreamTimings::production(),
+        )
+        .await;
+    });
+
+    assert!(
+        wait_for_cp_url(&connection_state, &b_url, Duration::from_secs(20)).await,
+        "the DP first leaves the primary in search of a CP with its source"
+    );
+    assert!(
+        wait_for_proxy_count(&proxy_state, 1, Duration::from_secs(20)).await,
+        "having found none, it keeps serving the cached config it is given"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let state = connection_state.load();
+    assert_eq!(
+        state.cp_url, b_url,
+        "no churn while every CP lacks its source"
+    );
+    assert!(state.connected);
+
+    client_handle.abort();
+}
+
+/// The issue's exact shape: the DP is already connected to a healthy primary
+/// and idle when the primary loses its database. Nothing but heartbeats flows
+/// on that stream, so the outage must reach the DP on a heartbeat, and the DP
+/// must leave for the fallback whose source is reachable (review of #7639).
+#[tokio::test(flavor = "multi_thread")]
+async fn dp_leaves_an_established_cp_whose_source_goes_down() {
+    let (primary_addr, primary_source, primary_tx, _primary_handle) =
+        start_test_cp_server_with_source_and_sender(create_test_config(1), true).await;
+    let mut fallback_config = create_test_config(3);
+    fallback_config.loaded_at = UtcTimestamp::now();
+    let (fallback_addr, _fallback_source, _fallback_handle) =
+        start_test_cp_server_with_source(fallback_config, true).await;
+    let primary_url = format!("http://{primary_addr}");
+    let fallback_url = format!("http://{fallback_addr}");
+    let proxy_state = create_test_proxy_state();
+    let connection_state = Arc::new(ArcSwap::new(Arc::new(
+        DpCpConnectionState::new_disconnected(&primary_url),
+    )));
+    let ps = proxy_state.clone();
+    let cs = connection_state.clone();
+    let urls = vec![primary_url.clone(), fallback_url.clone()];
+    let client_handle = tokio::spawn(async move {
+        dp_client::start_dp_client_with_stream_timings(
+            urls,
+            test_secret(),
+            ps,
+            None,
+            None,
+            None,
+            None,
+            "ferrum".to_string(),
+            0,
+            Some(cs),
+            None,
+            ferrum_edge::grpc::configsync_lifecycle::ConfigSyncStreamTimings::production(),
+        )
+        .await;
+    });
+
+    assert!(
+        wait_for_proxy_count(&proxy_state, 1, Duration::from_secs(20)).await,
+        "the DP applies the healthy primary's config"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(connection_state.load().cp_url, primary_url);
+
+    // The primary's database goes away; it keeps the stream up. Its next
+    // heartbeat carries the outage.
+    primary_source.store(false, std::sync::atomic::Ordering::Relaxed);
+    let heartbeat = ferrum_edge::grpc::proto::ConfigUpdate {
+        update_type: 0,
+        config_json: String::new(),
+        version: String::new(),
+        timestamp: UtcTimestamp::now().unix_timestamp(),
+        ferrum_version: ferrum_edge::FERRUM_VERSION.to_string(),
+        config_sync_build: config_sync_build_identity().to_string(),
+        trust_bundles_json: String::new(),
+        heartbeat: true,
+        config_source_stale_ms: 0,
+    };
+    primary_tx
+        .send(heartbeat)
+        .expect("heartbeat should broadcast");
+
+    assert!(
+        wait_for_cp_url(&connection_state, &fallback_url, Duration::from_secs(20)).await,
+        "a heartbeat reporting the primary's source down must move the DP"
+    );
+    assert!(
+        wait_for_proxy_count(&proxy_state, 3, Duration::from_secs(20)).await,
+        "the DP must apply the fallback CP's config"
+    );
+
+    client_handle.abort();
 }

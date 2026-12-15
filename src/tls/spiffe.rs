@@ -895,6 +895,16 @@ pub(crate) fn validate_trust_bundle_set(trust_bundles: &TrustBundleSet) -> Resul
     Ok(())
 }
 
+/// Validate one trust domain's X.509 authorities exactly as
+/// [`validate_trust_bundle_set`] validates each member of a candidate set:
+/// every authority must be a DER certificate rustls accepts as a trust root,
+/// and the peer-chain verifier must build. The SPIFFE federation poller runs
+/// this before installing a polled bundle (issue #7850), so a bundle that the
+/// slice path would later refuse never replaces the last-good one.
+pub(crate) fn validate_trust_bundle(trust_bundle: &TrustBundle) -> Result<(), String> {
+    build_peer_chain_verifier(trust_bundle, &[]).map(|_| ())
+}
+
 fn insert_trust_bundle_verifier(
     verifiers: &mut PeerVerifierMap,
     trust_bundle: &TrustBundle,

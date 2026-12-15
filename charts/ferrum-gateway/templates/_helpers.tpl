@@ -169,16 +169,113 @@ app.kubernetes.io/managed-by: {{ $ctx.Release.Service }}
 {{- if $enabled -}}true{{- end -}}
 {{- end -}}
 
-{{/* "true" when the proxy Service publishes the HTTPS port on UDP for QUIC.
-     Single source of truth for templates/service.yaml (the https-quic port) and
-     the Alt-Svc advertisement env (ferrum-gateway.http3AdvertisedPortEnv). */}}
-{{- define "ferrum-gateway.http3ServicePublished" -}}
+{{/* Listener predicates (issue #7787): "true" when the gateway process
+     actually binds that listener. The single source of truth for the
+     Deployment's container ports, the proxy and admin Services, and the
+     NetworkPolicy, so none of them declares a port nothing listens on.
+     - cp mode runs no proxy (src/modes/control_plane.rs), so no proxy listener.
+     - file/database start the HTTPS proxy listener only when frontend TLS
+       material is configured (src/modes/{file,database}.rs: "TLS not configured
+       - HTTPS listener disabled"). The pair may come from the first-class
+       mounted Secret or from supported FERRUM_FRONTEND_TLS_{CERT,KEY}_SOURCE
+       envs (including resolver-suffixed and valueFrom forms). A dp binds it
+       whenever the port is nonzero (empty dynamic slot hot-swapped with
+       CP-delivered Gateway TLS, src/modes/data_plane.rs).
+     - HTTP/3 (QUIC) rides UDP on the HTTPS port and starts only with the HTTPS
+       listener.
+     - Every mode starts the admin HTTPS listener only with admin TLS. */}}
+{{- define "ferrum-gateway.proxyHttpListenerActive" -}}
+{{- $ports := .Values.ports | default dict -}}
+{{- if and (ne .Values.mode "cp") (hasKey $ports "proxyHttp") (ne ($ports.proxyHttp | toString) "0") -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ferrum-gateway.proxyHttpsListenerActive" -}}
 {{- $ports := .Values.ports | default dict -}}
 {{- $frontendTls := (.Values.tls | default dict).frontend | default dict -}}
 {{- $frontendTlsSet := include "ferrum-gateway.serverTlsConfigured" (dict "root" . "surface" $frontendTls "certSource" "FERRUM_FRONTEND_TLS_CERT_SOURCE" "keySource" "FERRUM_FRONTEND_TLS_KEY_SOURCE") -}}
 {{- $httpsListenerActive := or $frontendTlsSet (eq .Values.mode "dp") -}}
-{{- $hasHttps := and (hasKey $ports "proxyHttps") (ne ($ports.proxyHttps | toString) "0") $httpsListenerActive -}}
-{{- if and .Values.service.enabled (ne .Values.mode "cp") $hasHttps (eq (include "ferrum-gateway.http3Enabled" .) "true") -}}true{{- end -}}
+{{- if and (ne .Values.mode "cp") (hasKey $ports "proxyHttps") (ne ($ports.proxyHttps | toString) "0") $httpsListenerActive -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ferrum-gateway.proxyHttp3ListenerActive" -}}
+{{- if and (eq (include "ferrum-gateway.proxyHttpsListenerActive" .) "true") (eq (include "ferrum-gateway.http3Enabled" .) "true") -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ferrum-gateway.adminHttpsListenerActive" -}}
+{{- $ports := .Values.ports | default dict -}}
+{{- $adminTls := (.Values.tls | default dict).admin | default dict -}}
+{{- $adminTlsSet := include "ferrum-gateway.serverTlsConfigured" (dict "root" . "surface" $adminTls "certSource" "FERRUM_ADMIN_TLS_CERT_SOURCE" "keySource" "FERRUM_ADMIN_TLS_KEY_SOURCE") -}}
+{{- if and (hasKey $ports "adminHttps") (ne ($ports.adminHttps | toString) "0") $adminTlsSet -}}true{{- end -}}
+{{- end -}}
+
+{{/* "true" when the pod may hand the binary a ferrum.conf. That file can set TLS
+     paths the chart cannot read, so the Deployment keeps declaring the HTTPS
+     container ports there as it did before issue #7787 (named probes or
+     Services may target them). It counts FERRUM_CONF_PATH in env or extraEnv,
+     its external-secret resolver suffixes (_VAULT/_AWS/_AZURE/_GCP/_FILE), a
+     secretFileMounts entry for it, and an extraVolumeMounts (or explicit
+     secretFileMounts mountPath) mount covering one of the paths the binary discovers on its own (src/cli.rs
+     resolve_settings_path: ./ferrum.conf, ./config/ferrum.conf under the image
+     WORKDIR /app, and /etc/ferrum/ferrum.conf). A ferrum.conf baked into a
+     custom image is invisible to Helm. The Services and Alt-Svc env keep
+     following the listener predicates. */}}
+{{- define "ferrum-gateway.confFileConfigured" -}}
+{{- $set := false -}}
+{{- $base := "FERRUM_CONF_PATH" -}}
+{{- $suffixed := list -}}
+{{- range $sfx := list "_VAULT" "_AWS" "_AZURE" "_GCP" "_FILE" -}}
+{{- $suffixed = append $suffixed (printf "%s%s" $base $sfx) -}}
+{{- end -}}
+{{- range $name, $value := .Values.env | default dict -}}
+{{- if has $name $suffixed -}}{{- $set = true -}}{{- end -}}
+{{- if and (eq $name $base) (trim (toString $value)) -}}{{- $set = true -}}{{- end -}}
+{{- end -}}
+{{- range $entry := .Values.extraEnv | default list -}}
+{{- $name := toString $entry.name -}}
+{{- if has $name $suffixed -}}{{- $set = true -}}{{- end -}}
+{{- if and (eq $name $base) (or $entry.valueFrom (trim (toString ($entry.value | default "")))) -}}{{- $set = true -}}{{- end -}}
+{{- end -}}
+{{- range $mount := .Values.secretFileMounts | default list -}}
+{{- if eq (toString $mount.name) $base -}}{{- $set = true -}}{{- end -}}
+{{- end -}}
+{{- $discovered := list "/app/ferrum.conf" "/app/config/ferrum.conf" "/etc/ferrum/ferrum.conf" -}}
+{{- $mounts := concat (.Values.extraVolumeMounts | default list) (.Values.secretFileMounts | default list) -}}
+{{- range $mount := $mounts -}}
+{{- $path := clean (toString ($mount.mountPath | default "")) -}}
+{{- if hasPrefix "/" $path -}}
+{{- range $candidate := $discovered -}}
+{{- if or (eq $path "/") (eq $candidate $path) (hasPrefix (printf "%s/" $path) $candidate) -}}{{- $set = true -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $set -}}true{{- end -}}
+{{- end -}}
+
+{{/* Container-port predicates: the listener predicates, widened to the port
+     value alone (minus cp's proxy ports) when a ferrum.conf may supply TLS. */}}
+{{- define "ferrum-gateway.proxyHttpsContainerPort" -}}
+{{- $ports := .Values.ports | default dict -}}
+{{- $confFile := eq (include "ferrum-gateway.confFileConfigured" .) "true" -}}
+{{- $portSet := and (ne .Values.mode "cp") (hasKey $ports "proxyHttps") (ne ($ports.proxyHttps | toString) "0") -}}
+{{- if or (eq (include "ferrum-gateway.proxyHttpsListenerActive" .) "true") (and $confFile $portSet) -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ferrum-gateway.proxyHttp3ContainerPort" -}}
+{{- if and (eq (include "ferrum-gateway.proxyHttpsContainerPort" .) "true") (eq (include "ferrum-gateway.http3Enabled" .) "true") -}}true{{- end -}}
+{{- end -}}
+
+{{- define "ferrum-gateway.adminHttpsContainerPort" -}}
+{{- $ports := .Values.ports | default dict -}}
+{{- $confFile := eq (include "ferrum-gateway.confFileConfigured" .) "true" -}}
+{{- $portSet := and (hasKey $ports "adminHttps") (ne ($ports.adminHttps | toString) "0") -}}
+{{- if or (eq (include "ferrum-gateway.adminHttpsListenerActive" .) "true") (and $confFile $portSet) -}}true{{- end -}}
+{{- end -}}
+
+{{/* "true" when the proxy Service publishes the HTTPS port on UDP for QUIC.
+     Single source of truth for templates/service.yaml (the https-quic port) and
+     the Alt-Svc advertisement env (ferrum-gateway.http3AdvertisedPortEnv). */}}
+{{- define "ferrum-gateway.http3ServicePublished" -}}
+{{- if and .Values.service.enabled (eq (include "ferrum-gateway.proxyHttp3ListenerActive" .) "true") -}}true{{- end -}}
 {{- end -}}
 
 {{/* FERRUM_HTTP3_ADVERTISED_PORT (issue #7611). The proxy advertises HTTP/3 as
@@ -839,11 +936,13 @@ Validation: fail render on missing/unsafe configuration.
 {{- if or (eq $mode "database") (eq $mode "cp") -}}
 {{- include "ferrum-gateway.validateDatabase" . -}}
 {{- end -}}
-{{- if or (eq $mode "database") (eq $mode "cp") (eq $mode "dp") -}}
+{{- if or (eq $mode "database") (eq $mode "cp") -}}
 {{- include "ferrum-gateway.validateOneSource" (dict "label" "admin.jwtSecret" "source" (.Values.admin.jwtSecret | default dict) "minLength" 32 "root" . "envName" "FERRUM_ADMIN_JWT_SECRET") -}}
-{{- else if eq $mode "file" -}}
-{{/* file mode generates a random read-only admin JWT when none is supplied, so
-     the credential is optional — but if BOTH admin.jwtSecret.* and a
+{{- else if or (eq $mode "file") (eq $mode "dp") -}}
+{{/* file and dp modes generate a random read-only admin JWT when none is
+     supplied, so the credential is optional (a dp must never be handed the
+     control plane's admin secret, which mints fleet-global admin tokens the CP
+     accepts) — but if BOTH admin.jwtSecret.* and a
      secretFileMounts entry for FERRUM_ADMIN_JWT_SECRET are configured the chart
      would render both FERRUM_ADMIN_JWT_SECRET and _FILE, and startup rejects
      multiple sources for one base key. Enforce the same at-most-one conflict. */}}
@@ -996,10 +1095,20 @@ Validation: fail render on missing/unsafe configuration.
 {{- $allowedCidrs := trim $adminAllowedCidrs -}}
 {{- $permitsAll := include "ferrum-gateway.adminAllowlistPermitsAll" $allowedCidrs -}}
 {{- $hasEffectiveAllowlist := and $allowedCidrs (not $permitsAll) -}}
-{{- $hasProtection := or $hasEffectiveAllowlist $admin.allowInsecureHttp -}}
+{{/* admin.allowInsecureHttp is protection only together with a NetworkPolicy
+     (issue #7801): the chart's own (networkPolicy.enabled=true) or one the
+     operator manages outside the chart and acknowledges with
+     admin.externalNetworkPolicy=true. On its own it would publish the writable
+     admin API in plaintext to every pod in the cluster. */}}
+{{- $networkPolicy := .Values.networkPolicy | default dict -}}
+{{- $insecureIsolated := or $networkPolicy.enabled $admin.externalNetworkPolicy -}}
+{{- $hasProtection := or $hasEffectiveAllowlist (and $admin.allowInsecureHttp $insecureIsolated) -}}
 {{- if not $hasProtection -}}
+{{- if $admin.allowInsecureHttp -}}
+{{- fail (printf "mode=%s: admin.allowInsecureHttp=true needs a NetworkPolicy isolating the non-loopback plaintext admin listener. Set networkPolicy.enabled=true (with networkPolicy.allowedNamespaceSelectors/allowedPodSelectors for the peers that may reach admin), or set admin.externalNetworkPolicy=true if a NetworkPolicy you manage outside this chart already restricts admin ingress. Alternatively use admin.allowedCidrs or TLS-only admin with ports.adminHttp=0." $mode) -}}
+{{- end -}}
 {{- if $permitsAll -}}
-{{- fail "admin.allowedCidrs permits every address in an IP family (for example via /0, an IPv4-mapped /96, or a full-coverage CIDR union), which does not restrict a non-loopback plaintext admin listener. Use a narrower allowlist, TLS-only admin with ports.adminHttp=0, or admin.allowInsecureHttp=true for local development." -}}
+{{- fail "admin.allowedCidrs permits every address in an IP family (for example via /0, an IPv4-mapped /96, or a full-coverage CIDR union), which does not restrict a non-loopback plaintext admin listener. Use a narrower allowlist, TLS-only admin with ports.adminHttp=0, or admin.allowInsecureHttp=true with networkPolicy.enabled=true for local development." -}}
 {{- end -}}
 {{- fail (printf "mode=%s hard-fails on a non-loopback plaintext admin bind. Set one of: admin.allowedCidrs, admin TLS (tls.admin Secret or complete FERRUM_ADMIN_TLS_{CERT,KEY}_SOURCE pair + ports.adminHttp=0), or admin.allowInsecureHttp=true with networkPolicy.enabled=true" $mode) -}}
 {{- end -}}
@@ -1057,14 +1166,16 @@ Validation: fail render on missing/unsafe configuration.
 {{- fail (printf "admin.allowedCidrs must include %s (or bare %s) while the default exec probes are enabled; the computed exec probes dial admin host %s from source %s and the admin TCP allowlist otherwise drops the in-pod health checks. Add the exact probe source (or a covering CIDR) or override/disable every computed probe handler." $probeCidr $probeSource $probeHost $probeSource) -}}
 {{- end -}}
 {{- end -}}
-{{/* Graceful shutdown budget (database/cp proxy path, src/modes/database.rs):
+{{/* Graceful shutdown budget (proxy path in src/modes/database.rs; the other
+     modes run the same steps or a subset, and every mode has the audit step):
      FERRUM_SHUTDOWN_DRAIN_SECONDS wait (default 30; 0 skips the wait). The
        HTTP/3 listener drain/close and the global drain run one after the
        other but share the absolute deadline published by ShutdownSender with
        the shutdown broadcast, so the drain budget is counted once.
      + unix transport-pool tail (DRIVER_DRAIN 5s + REAP 1s in unix_backend_pool.rs)
      + background task join (5s)
-     + audit flush (clamp(drain, 5, 60)s; database/cp only)
+     + audit flush (clamp(drain, 5, 60)s; every mode: database/cp drain to the
+       database, file/dp deliver locally retained events)
      + observability delivery (FERRUM_LOG_SHUTDOWN_DRAIN_TIMEOUT_MS default 2s)
      + 5s slack for plugin finalizers (chargeback/kafka)
      Default total: 30+6+5+30+2+5 = 78s. Use presence (not truthiness) checks so
@@ -1119,6 +1230,93 @@ Validation: fail render on missing/unsafe configuration.
 {{- fail (printf "terminationGracePeriodSeconds (%d) must be at least %d (preStop %ds + preDrain %ds + shutdown budget %ds, where the shutdown budget is drain %ds + transport pool 6s + background 5s + audit %ds + observability 2s + finalizer slack 5s); a null shutdownDrainSeconds uses the binary's 30s default" (int $grace) $minGrace $preStop $preDrain $shutdownBudget $effectiveDrain $auditBudget) -}}
 {{- end -}}
 {{- include "ferrum-gateway.validateMetrics" . -}}
+{{- include "ferrum-gateway.validateStreamPorts" . -}}
+{{- end -}}
+
+{{/* streamPorts[] must not collide with the chart's own container ports
+     (issue #7803). The API server rejects a Deployment whose container lists
+     the same (containerPort, protocol) or the same port name twice, but only
+     at apply time and with an error that does not mention streamPorts. Fail at
+     render and name the entry instead.
+     A built-in port number is refused for either protocol: the binary reserves
+     the proxy/admin listener ports and, in cp mode, the CP gRPC port for its
+     own listeners (EnvConfig::reserved_gateway_ports) and rejects a stream
+     proxy whose listen_port is one of them, so such an entry could never carry
+     traffic. An omitted or null ports.* key leaves the FERRUM_*_PORT env unset,
+     so the binary's default port is the reserved one. One exception: UDP on
+     the HTTPS proxy port is the QUIC listener's own port, which a
+     valueFrom-sourced FERRUM_ENABLE_HTTP3 install must hand-add (see extraEnv
+     in values.yaml); it is refused only when the chart already declares
+     proxy-h3-udp. Built-in port NAMES are refused only when the chart renders
+     that built-in port. */}}
+{{- define "ferrum-gateway.validateStreamPorts" -}}
+{{- $ports := .Values.ports | default dict -}}
+{{- $isCp := eq .Values.mode "cp" -}}
+{{- $defaults := dict "proxyHttp" "8000" "proxyHttps" "8443" "adminHttp" "9000" "adminHttps" "9443" -}}
+{{- $effective := dict -}}
+{{- $reserved := dict -}}
+{{- range $key := list "proxyHttp" "proxyHttps" "adminHttp" "adminHttps" -}}
+{{- $value := get $defaults $key -}}
+{{- if and (hasKey $ports $key) (not (kindIs "invalid" (get $ports $key))) -}}
+{{- $value = get $ports $key | toString -}}
+{{- end -}}
+{{- $_ := set $effective $key $value -}}
+{{- if ne $value "0" -}}
+{{- $_ := set $reserved $value (printf "ports.%s" $key) -}}
+{{- end -}}
+{{- end -}}
+{{- $grpcPort := include "ferrum-gateway.cpGrpcPort" . | toString -}}
+{{- if and $isCp (ne $grpcPort "0") -}}
+{{- $_ := set $reserved $grpcPort "ports.cpGrpc" -}}
+{{- end -}}
+{{/* Built-in container ports deployment.yaml renders, by name. */}}
+{{- $rendered := dict -}}
+{{- range $key, $name := dict "proxyHttp" "proxy-http" "proxyHttps" "proxy-https" "adminHttp" "admin-http" "adminHttps" "admin-https" -}}
+{{- if and (hasKey $ports $key) (ne (get $ports $key | toString) "0") -}}
+{{- $_ := set $rendered $name (get $ports $key | toString) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (hasKey $rendered "proxy-https") (eq (include "ferrum-gateway.http3Enabled" .) "true") -}}
+{{- $_ := set $rendered "proxy-h3-udp" (get $rendered "proxy-https") -}}
+{{- end -}}
+{{- if and $isCp (ne $grpcPort "0") -}}
+{{- $_ := set $rendered "grpc" $grpcPort -}}
+{{- end -}}
+{{- $seenPorts := dict -}}
+{{- $seenNames := dict -}}
+{{- range $i, $sp := .Values.streamPorts | default list -}}
+{{- $port := $sp.containerPort | toString -}}
+{{- $protocol := $sp.protocol | default "TCP" -}}
+{{- $name := $sp.name | toString -}}
+{{/* Kubernetes requires a container port name to be an IANA_SVC_NAME (at most
+     15 lowercase alphanumerics or '-', at least one letter, no leading,
+     trailing or doubled '-'). Checking it here also makes the name comparisons
+     below exact: deployment.yaml renders the name unquoted, so a value with
+     surrounding whitespace or quote characters would otherwise be rewritten by
+     YAML into a different (possibly colliding) name. */}}
+{{- if not (and (le (len $name) 15) (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" $name) (regexMatch "[a-z]" $name) (not (contains "--" $name))) -}}
+{{- fail (printf "streamPorts[%d].name=%q is not a valid Kubernetes port name: use at most 15 lowercase letters, digits and single '-' (not at the start or end), with at least one letter" $i $name) -}}
+{{- end -}}
+{{- $quicPort := and (eq $protocol "UDP") (eq $port (get $effective "proxyHttps")) -}}
+{{- if and $quicPort (hasKey $rendered "proxy-h3-udp") -}}
+{{- fail (printf "streamPorts[%d] declares %s/UDP, which the chart already renders as the proxy-h3-udp container port for HTTP/3; remove the entry" $i $port) -}}
+{{- end -}}
+{{- if and (hasKey $reserved $port) (not $quicPort) -}}
+{{- fail (printf "streamPorts[%d].containerPort=%s collides with %s (%s), a port the gateway reserves for its own listener; the binary refuses a stream proxy on it and Kubernetes rejects a duplicate container port. Use a different port for the stream listener." $i $port (get $reserved $port) $port) -}}
+{{- end -}}
+{{- $portKey := printf "%s/%s" $port $protocol -}}
+{{- if hasKey $seenPorts $portKey -}}
+{{- fail (printf "streamPorts[%d] repeats containerPort %s/%s already declared by streamPorts[%s]; each (containerPort, protocol) pair may appear once" $i $port $protocol (get $seenPorts $portKey)) -}}
+{{- end -}}
+{{- $_ := set $seenPorts $portKey (toString $i) -}}
+{{- if hasKey $rendered $name -}}
+{{- fail (printf "streamPorts[%d].name=%q is the name of a container port the chart already renders; choose another name" $i $name) -}}
+{{- end -}}
+{{- if hasKey $seenNames $name -}}
+{{- fail (printf "streamPorts[%d].name=%q is already used by streamPorts[%s]; container port names must be unique" $i $name (get $seenNames $name)) -}}
+{{- end -}}
+{{- $_ := set $seenNames $name (toString $i) -}}
+{{- end -}}
 {{- end -}}
 
 {{/* ---------------------------------------------------------------------------

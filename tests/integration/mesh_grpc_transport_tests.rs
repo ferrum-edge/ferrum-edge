@@ -1548,6 +1548,7 @@ async fn grpc_streams_request_data_incrementally_over_ambient_hbone() {
         &mut held_upload,
         None,
         None,
+        Arc::new(AtomicBool::new(false)),
     )
     .await
     .expect("bidirectional gRPC over the Ambient HBONE transport must succeed");

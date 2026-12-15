@@ -1136,6 +1136,19 @@ impl GrpcWebPlugin {
 
         let is_text = is_grpc_web_text(ct);
 
+        // A trailer frame the backend wrote into its native message stream
+        // would be read by the client as the call's trailers, ahead of the
+        // governed frame appended below. Refuse the body; the owner treats
+        // this as a fail-closed construction failure.
+        if backend_body_carries_trailer_frame(body) {
+            crate::warn_sampled!(
+                plugin = "grpc_web",
+                instance = %self.instance_id_str,
+                "Refusing gRPC-Web translation: backend body carries a trailer frame"
+            );
+            return BoundedResponseBodyConstruction::Unchanged;
+        }
+
         // Build the gRPC-Web response:
         // 1. Keep existing data frames from the body
         // 2. Append a trailer frame with gRPC status metadata
@@ -2656,15 +2669,12 @@ pub(crate) fn build_streaming_trailer_data(
     http_status: u16,
     text_mode: bool,
 ) -> (Bytes, u32) {
-    let grpc_status = trailers
-        .get("grpc-status")
-        .filter(|value| !value.contains('\r'))
-        .and_then(|value| {
-            value
-                .split('\n')
-                .find_map(|occurrence| occurrence.trim().parse::<u32>().ok())
-        })
-        .unwrap_or_else(|| http_response_status_to_grpc_status(http_status));
+    // The recorded status is the one the frame carries: the same plan, the
+    // same per-occurrence value checks (#7811). A looser parse here let a
+    // backend's `grpc-status: \t13` / `grpc-status: 0` pair be logged as 13
+    // while the client received 0.
+    let grpc_status =
+        TrailerFramePlan::new(trailers, Some(http_status), None, None, None).emitted_grpc_status();
     let frame = build_trailer_frame(trailers, Some(http_status));
     let data = if text_mode {
         Bytes::from(BASE64.encode(frame))
@@ -2685,6 +2695,86 @@ pub(crate) fn encode_streaming_data(data: Bytes, text_mode: bool) -> Bytes {
     } else {
         data
     }
+}
+
+/// `grpc-message` of the terminal that replaces a translated response whose
+/// backend wrote a trailer frame into its message stream.
+pub(crate) const BACKEND_TRAILER_FRAME_REJECTED_MESSAGE: &str =
+    "backend response carried a trailer frame in the message stream";
+
+/// Follows gRPC length-prefixed frame boundaries across the native backend
+/// body of a TRANSLATED gRPC-Web response, the way a gRPC-Web client will parse
+/// the relayed bytes.
+///
+/// A gRPC-Web client stops at the first frame whose flag byte has the trailer
+/// bit (`0x80`) set and reads that frame as the call's trailers. Native gRPC
+/// never puts such a frame in the body (terminal metadata rides in HTTP
+/// trailers), so one found there was authored by the backend and would reach
+/// the client ahead of the gateway's own trailer frame — the frame
+/// `response_transformer`, WAF trailer rules, the forbidden-name filter and the
+/// trailer governor actually produced. The translators refuse it instead of
+/// relaying it.
+///
+/// Only the trailer bit is judged. Any other flag byte, a frame cut short by a
+/// chunk boundary, and a body that ends inside a frame keep their pre-existing
+/// handling: a client never reads those bytes as trailers.
+///
+/// Allocation-free and `Copy`; the payload of each frame is skipped in bulk.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct BackendFrameBoundaryTracker {
+    /// Header bytes of the current frame consumed so far; `0` means the next
+    /// byte starts a frame.
+    header_filled: u8,
+    /// Big-endian length assembled from header bytes 1..=4.
+    pending_len: u32,
+    /// Payload bytes the current frame still owes.
+    payload_remaining: u64,
+}
+
+impl BackendFrameBoundaryTracker {
+    /// Advance over `data`, the next contiguous bytes of the backend body.
+    ///
+    /// Returns the offset in `data` of the first byte of a frame whose flag
+    /// has the trailer bit set. Every byte before that offset belongs to frames
+    /// the client reads as messages. After a `Some`, the tracker is left at
+    /// that frame and the caller must stop relaying.
+    pub(crate) fn find_trailer_frame(&mut self, data: &[u8]) -> Option<usize> {
+        let mut index = 0;
+        while index < data.len() {
+            if self.payload_remaining > 0 {
+                let available = data.len() - index;
+                // `skip <= available`, so the narrowing cast is lossless.
+                let skip = self.payload_remaining.min(available as u64);
+                self.payload_remaining -= skip;
+                index += skip as usize;
+                continue;
+            }
+            let byte = data[index];
+            if self.header_filled == 0 {
+                if byte & GRPC_FRAME_TRAILER != 0 {
+                    return Some(index);
+                }
+                self.pending_len = 0;
+            } else {
+                self.pending_len = (self.pending_len << 8) | u32::from(byte);
+            }
+            self.header_filled += 1;
+            index += 1;
+            if usize::from(self.header_filled) == GRPC_FRAME_HEADER_BYTES {
+                self.payload_remaining = u64::from(self.pending_len);
+                self.header_filled = 0;
+            }
+        }
+        None
+    }
+}
+
+/// Whether a complete buffered native backend body contains a frame a gRPC-Web
+/// client would read as trailers. See [`BackendFrameBoundaryTracker`].
+pub(crate) fn backend_body_carries_trailer_frame(body: &[u8]) -> bool {
+    BackendFrameBoundaryTracker::default()
+        .find_trailer_frame(body)
+        .is_some()
 }
 
 /// Separate initial terminal metadata from the client-visible header map.
@@ -4388,6 +4478,18 @@ impl<'a> TrailerFramePlan<'a> {
         }
     }
 
+    /// The terminal status [`Self::write`] emits: the first `grpc-status`
+    /// occurrence the frame forwards, else the status mapped from the HTTP
+    /// status. Callers that record the status read it here so the record and
+    /// the client-visible frame cannot disagree (#7811).
+    fn emitted_grpc_status(&self) -> u32 {
+        self.fields
+            .iter()
+            .filter(|(name, _)| &**name == "grpc-status")
+            .find_map(|(_, value)| first_emittable_grpc_status(value))
+            .unwrap_or_else(|| http_response_status_to_grpc_status(self.http_status.unwrap_or(200)))
+    }
+
     /// Emit the planned payload into `payload`. Returns `false` only when the
     /// sink refused a write.
     fn write<S: TrailerPayloadSink>(&self, payload: &mut S) -> bool {
@@ -4395,6 +4497,30 @@ impl<'a> TrailerFramePlan<'a> {
         for (name, value) in &self.fields {
             let name: &str = name;
             let value: &str = value;
+            if name == "grpc-status" {
+                // Only a present, numeric grpc-status is a valid terminal
+                // status, and the first one wins when duplicates are present
+                // ([`first_emittable_grpc_status`], shared with
+                // [`Self::emitted_grpc_status`]). A malformed one is skipped so
+                // the synthesized mapped status below is emitted instead of a
+                // bogus (or duplicated) status. The normalized (parsed) value is
+                // written, not the raw header, so the frame is self-consistent
+                // with what was validated.
+                if has_grpc_status {
+                    continue;
+                }
+                let Some(code) = first_emittable_grpc_status(value) else {
+                    continue;
+                };
+                has_grpc_status = true;
+                if !payload.append(b"grpc-status: ")
+                    || !payload.append(code.to_string().as_bytes())
+                    || !payload.append(b"\r\n")
+                {
+                    return false;
+                }
+                continue;
+            }
             // Multi-value gRPC metadata is stored LF-joined in the string map
             // (see `collect_buffered_grpc_trailers`). A carriage return can only
             // come from a malformed value, not that representation; reject the
@@ -4408,32 +4534,6 @@ impl<'a> TrailerFramePlan<'a> {
             // occurrence is written straight through and never accumulated.
             for occurrence in value.split('\n') {
                 if !is_valid_trailer_value(occurrence) {
-                    continue;
-                }
-                if name == "grpc-status" {
-                    // Only a present, numeric grpc-status is a valid terminal
-                    // status. An empty (`grpc-status:`) or non-numeric
-                    // (`grpc-status: abc`) value is malformed — skip forwarding
-                    // it so the synthesized mapped status below is emitted
-                    // instead of passing a bogus status (or duplicating it).
-                    let Ok(code) = occurrence.trim().parse::<u32>() else {
-                        continue;
-                    };
-                    // Prefer the first valid grpc-status when duplicates are
-                    // present.
-                    if has_grpc_status {
-                        continue;
-                    }
-                    has_grpc_status = true;
-                    // Emit the normalized (parsed) value, not the raw header,
-                    // so the forwarded frame is self-consistent with what was
-                    // validated (e.g. any surrounding OWS is dropped).
-                    if !payload.append(b"grpc-status: ")
-                        || !payload.append(code.to_string().as_bytes())
-                        || !payload.append(b"\r\n")
-                    {
-                        return false;
-                    }
                     continue;
                 }
                 if !payload.append(name.as_bytes())
@@ -4462,6 +4562,36 @@ impl<'a> TrailerFramePlan<'a> {
         }
         true
     }
+}
+
+/// The first `grpc-status` occurrence a gRPC-Web trailer frame forwards from a
+/// stored (LF-joined) value: a value carrying a carriage return is rejected
+/// whole, an occurrence must be printable ASCII
+/// ([`is_valid_trailer_value`], so a tab is refused) and parse as a number
+/// once surrounding spaces are trimmed. An empty (`grpc-status:`) or
+/// non-numeric (`grpc-status: abc`) occurrence is malformed and skipped.
+pub(crate) fn first_emittable_grpc_status(value: &str) -> Option<u32> {
+    if value.contains('\r') {
+        return None;
+    }
+    value
+        .split('\n')
+        .filter(|occurrence| is_valid_trailer_value(occurrence))
+        .find_map(|occurrence| occurrence.trim().parse::<u32>().ok())
+}
+
+/// The terminal status of the trailer frame a buffered translated gRPC-Web
+/// response is reframed with: the frame
+/// [`sync_translated_body_trailer_frame_into`] writes (or found already
+/// identical) from `reconciled_trailers` and `http_status`. The buffered
+/// gRPC paths record this value once that sync validated the body's trailer
+/// frame, so the logged status is the one the client receives (#7811); the
+/// map-based refresh reads `grpc-status` without the frame's value checks.
+pub(crate) fn translated_trailer_frame_grpc_status(
+    reconciled_trailers: &HashMap<String, String>,
+    http_status: Option<u16>,
+) -> u32 {
+    TrailerFramePlan::new(reconciled_trailers, http_status, None, None, None).emitted_grpc_status()
 }
 
 /// Parse gRPC length-prefixed frames from a byte buffer.

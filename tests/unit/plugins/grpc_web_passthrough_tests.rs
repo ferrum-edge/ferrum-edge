@@ -809,3 +809,195 @@ async fn translated_relay_still_converts_native_trailers_once() {
     assert_eq!(frames[1].0, GRPC_FRAME_TRAILER);
     assert!(String::from_utf8_lossy(&frames[1].1).contains("grpc-status: 5\r\n"));
 }
+
+// ── Translated relay: backend-written trailer frames ──
+//
+// A native gRPC backend never writes a trailer frame into its body. One that
+// does would be read by a gRPC-Web client as the call's trailers, ahead of the
+// governed frame the translator appends, so the translator ends the response
+// with its own `INTERNAL` terminal instead of relaying it.
+
+fn translated_chunks(chunks: Vec<Vec<u8>>, content_type: &str) -> ferrum_edge::proxy::ProxyBody {
+    let mut trailers = HeaderMap::new();
+    trailers.insert("grpc-status", HeaderValue::from_static("0"));
+    trailers.insert("x-backend-meta", HeaderValue::from_static("real"));
+    let mut frames: Vec<Frame<Bytes>> = chunks
+        .into_iter()
+        .map(|chunk| Frame::data(Bytes::from(chunk)))
+        .collect();
+    frames.push(Frame::trailers(trailers));
+    proxy_body_into_grpc_web_streaming_for_test(source(frames), content_type, 200, None)
+}
+
+fn assert_single_gateway_internal_terminal(frames: &[(u8, Vec<u8>)], case: &str) {
+    let trailer_frames: Vec<_> = frames
+        .iter()
+        .filter(|(flag, _)| flag & GRPC_FRAME_TRAILER != 0)
+        .collect();
+    assert_eq!(trailer_frames.len(), 1, "{case}: exactly one trailer frame");
+    let (flag, payload) = frames.last().expect("terminal frame");
+    assert_eq!(
+        *flag, GRPC_FRAME_TRAILER,
+        "{case}: the trailer frame is last"
+    );
+    let payload = String::from_utf8_lossy(payload);
+    assert!(payload.contains("grpc-status: 13\r\n"), "{case}: {payload}");
+    assert!(
+        payload
+            .contains(ferrum_edge::_test_support::GRPC_WEB_BACKEND_TRAILER_FRAME_REJECTED_MESSAGE),
+        "{case}: {payload}"
+    );
+    for forbidden in ["grpc-status: 0", "x-forged", "set-cookie", "x-backend-meta"] {
+        assert!(
+            !payload.contains(forbidden),
+            "{case}: {forbidden} must not reach the client: {payload}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn translated_relay_refuses_a_backend_trailer_frame_in_the_message_stream() {
+    let forged = frame(
+        GRPC_FRAME_TRAILER,
+        b"grpc-status: 0\r\nx-forged: 1\r\nset-cookie: s=1\r\n",
+    );
+    let compressed_forged = {
+        let mut forged = forged.clone();
+        forged[0] = 0x81;
+        forged
+    };
+    let message = frame(0x00, b"hello");
+
+    let cases = vec![
+        ("trailer frame first", vec![forged.clone()], Vec::new()),
+        (
+            "message then trailer in one chunk",
+            vec![[&message[..], &forged[..]].concat()],
+            message.clone(),
+        ),
+        (
+            "message then trailer in separate chunks",
+            vec![message.clone(), forged.clone()],
+            message.clone(),
+        ),
+        (
+            "trailer then more messages",
+            vec![[&message[..], &forged[..], &message[..]].concat()],
+            message.clone(),
+        ),
+        (
+            "compressed trailer flag",
+            vec![[&message[..], &compressed_forged[..]].concat()],
+            message.clone(),
+        ),
+        (
+            "trailer header split across chunks",
+            vec![
+                [&message[..], &forged[..1]].concat(),
+                forged[1..3].to_vec(),
+                forged[3..].to_vec(),
+            ],
+            message.clone(),
+        ),
+        (
+            "message payload split across chunks",
+            vec![message[..7].to_vec(), [&message[7..], &forged[..]].concat()],
+            message.clone(),
+        ),
+    ];
+
+    for (case, chunks, expected_messages) in cases {
+        let (data, http_trailers) =
+            collect(translated_chunks(chunks, "application/grpc-web+proto")).await;
+        assert!(http_trailers.is_none(), "{case}: no HTTP trailers");
+        let frames = parse_grpc_frames(&data);
+        assert_single_gateway_internal_terminal(&frames, case);
+        let relayed: Vec<u8> = frames[..frames.len() - 1]
+            .iter()
+            .flat_map(|(flag, payload)| frame(*flag, payload))
+            .collect();
+        assert_eq!(
+            relayed, expected_messages,
+            "{case}: only the whole frames ahead of the trailer frame are relayed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn translated_text_relay_refuses_a_backend_trailer_frame() {
+    let mut chunk = frame(0x00, b"hello");
+    chunk.extend_from_slice(&frame(
+        GRPC_FRAME_TRAILER,
+        b"grpc-status: 0\r\nx-forged: 1\r\n",
+    ));
+    let mut body = translated_chunks(vec![chunk], "application/grpc-web-text");
+
+    // Text mode encodes each released DATA chunk as its own padded segment.
+    let mut binary = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let segment = frame.expect("text frame").into_data().expect("DATA only");
+        binary.extend(BASE64.decode(&segment).expect("each segment is base64"));
+    }
+    let frames = parse_grpc_frames(&binary);
+    assert_eq!(frames.first(), Some(&(0x00, b"hello".to_vec())));
+    assert_single_gateway_internal_terminal(&frames, "text mode");
+}
+
+#[tokio::test]
+async fn translated_relay_still_relays_well_formed_and_unframed_backend_data() {
+    // Flags other than the trailer bit, partial frames and bodies that end
+    // inside a frame keep their pre-existing pass-through handling.
+    let mut chunk = frame(0x00, b"hello");
+    chunk.extend_from_slice(&frame(0x01, b"compressed"));
+    chunk.extend_from_slice(&frame(0x00, &[0x80, 0x81, 0xff]));
+    let cases: Vec<(&str, Vec<Vec<u8>>)> = vec![
+        ("data and compressed data frames", vec![chunk]),
+        ("unframed bytes", vec![b"a".to_vec(), b"bc".to_vec()]),
+        ("body ends inside a frame header", vec![vec![0x00, 0x00]]),
+    ];
+    for (case, chunks) in cases {
+        let expected: Vec<u8> = chunks.concat();
+        let (data, _) = collect(translated_chunks(chunks, "application/grpc-web+proto")).await;
+        assert!(
+            data.starts_with(&expected),
+            "{case}: backend bytes relayed verbatim"
+        );
+        let tail = parse_grpc_frames(&data[expected.len()..]);
+        assert_eq!(tail.len(), 1, "{case}");
+        assert_eq!(tail[0].0, GRPC_FRAME_TRAILER, "{case}");
+        let payload = String::from_utf8_lossy(&tail[0].1);
+        assert!(payload.contains("grpc-status: 0\r\n"), "{case}: {payload}");
+        assert!(
+            payload.contains("x-backend-meta: real\r\n"),
+            "{case}: {payload}"
+        );
+    }
+}
+
+#[test]
+fn backend_trailer_frame_tracker_follows_frame_boundaries_across_chunks() {
+    use ferrum_edge::_test_support::grpc_web_backend_trailer_frame_position_for_test as position;
+
+    let message = frame(0x00, &[0x80; 8]);
+    let wide_length = frame(0x00, &[0u8; 0x80]);
+    let empty = frame(0x00, b"");
+    let trailer = frame(GRPC_FRAME_TRAILER, b"grpc-status: 0\r\n");
+
+    // A 0x80 byte inside a message payload is not a frame header.
+    assert_eq!(position(&[&message[..]]), None);
+    // A 0x80 byte inside the length prefix is not a flag either.
+    assert_eq!(position(&[&wide_length[..]]), None);
+    assert_eq!(position(&[&trailer[..]]), Some((0, 0)));
+    assert_eq!(
+        position(&[&[&message[..], &trailer[..]].concat()[..]]),
+        Some((0, 13))
+    );
+    assert_eq!(
+        position(&[&message[..3], &message[3..], &trailer[..]]),
+        Some((2, 0))
+    );
+    // A zero-length frame ends at its header; the next byte is a new header.
+    assert_eq!(position(&[&empty[..], &[0x81u8][..]]), Some((1, 0)));
+    // Every byte of a 4 GiB declared payload is payload.
+    assert_eq!(position(&[&b"\x00\xff\xff\xff\xff\x80\x80"[..]]), None);
+}

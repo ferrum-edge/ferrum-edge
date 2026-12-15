@@ -111,7 +111,7 @@ shutdownPreDrainSeconds: 0
 #
 # The chart fails render when it does not. The post-SIGTERM budget is more than
 # the drain wait alone: after the drain the binary still releases transport
-# pools, joins background tasks, flushes the admin audit spool (database/cp),
+# pools, joins background tasks, flushes admin audit delivery (every mode),
 # drains observability delivery, and finalizes plugin generations — roughly 78s
 # at the defaults (see docs/graceful_shutdown.md). The default below leaves
 # room for the full sequence plus the 30s preStop window.
@@ -124,7 +124,10 @@ serviceAccount:
 
 # -----------------------------------------------------------------------------
 # Ports. Container ports are derived from these; a port of 0 disables that
-# listener (and the matching container/service port is not rendered).
+# listener (and the matching container/service port is not rendered). A port is
+# also not rendered when its listener does not start: proxyHttps (and the HTTP/3
+# UDP port) needs frontend TLS outside dp mode, adminHttps needs admin TLS, and
+# cp mode runs no proxy listeners (nor the streamPorts below).
 #   proxyHttp/proxyHttps - front-door proxy listeners (FERRUM_PROXY_HTTP/S_PORT)
 #   adminHttp/adminHttps - admin API listeners (FERRUM_ADMIN_HTTP/S_PORT)
 #   cpGrpc               - control-plane gRPC listener (cp mode only); 0 disables
@@ -141,6 +144,17 @@ ports:
 # (`listen_port`); Kubernetes only routes to them if the matching container and
 # Service ports exist. Declare each here. `service: true` publishes the port on
 # the proxy Service.
+# Each containerPort must differ from the chart's own ports (ports.proxyHttp,
+# ports.proxyHttps, ports.adminHttp, ports.adminHttps and, in cp mode,
+# ports.cpGrpc), for TCP and UDP alike: the gateway reserves those numbers for
+# its own listeners and refuses a stream proxy on them. The one exception is a
+# hand-added UDP entry on ports.proxyHttps for QUIC when HTTP/3 is enabled
+# through a valueFrom extraEnv (see extraEnv below). Each
+# (containerPort, protocol) pair and each name may appear once, and a name must
+# not repeat a built-in container port the chart renders (proxy-http,
+# proxy-https, proxy-h3-udp, admin-http, admin-https, grpc). A name must be a
+# Kubernetes port name: at most 15 lowercase letters, digits and single '-',
+# with at least one letter. The chart fails render otherwise.
 #   - name: postgres-tcp
 #     containerPort: 15432
 #     protocol: TCP
@@ -160,7 +174,10 @@ streamPorts: []
 #   - admin.allowedCidrs (an IP allowlist)
 #   - admin TLS (tls.admin Secret or complete cert/key SOURCE pair) with
 #     ports.adminHttp=0 (drop plaintext)
-#   - admin.allowInsecureHttp=true (local/dev; always pair with networkPolicy.enabled=true)
+#   - admin.allowInsecureHttp=true (local/dev) together with networkPolicy.enabled=true,
+#     or with admin.externalNetworkPolicy=true when a NetworkPolicy you manage
+#     outside this chart restricts admin ingress. allowInsecureHttp alone fails
+#     render.
 # The chart mirrors this and fails render early instead of shipping a pod that
 # crash-loops. Every comma-separated allowlist entry is strictly validated; a
 # typo or empty segment fails render. Any list that covers a whole address family
@@ -188,6 +205,13 @@ admin:
   bindAddress: ""
   allowedCidrs: ""
   allowInsecureHttp: false
+  # Acknowledge that a NetworkPolicy managed outside this chart (for example a
+  # Cilium/Calico policy or a platform default-deny) restricts ingress to the
+  # admin ports. Only consulted when admin.allowInsecureHttp=true is the sole
+  # protection for a non-loopback plaintext admin bind in database/cp mode; it
+  # lets that combination render without networkPolicy.enabled=true. The chart
+  # cannot verify the external policy exists.
+  externalNetworkPolicy: false
   # Require a JWT `ns` claim on namespace-scoped admin routes
   # (FERRUM_ADMIN_REQUIRE_NAMESPACE_CLAIM). Set together with
   # cp.requireNamespaceClaim for tenancy on a single-namespace CP.
@@ -199,8 +223,9 @@ admin:
   # 403 on namespace-scoped routes (including /backup and /restore).
   requireNamespaceClaim: false
   # Admin JWT secret (FERRUM_ADMIN_JWT_SECRET). REQUIRED and >=32 chars for
-  # database, cp, and dp modes. Optional for file (a random read-only secret is
-  # generated at startup). A matching secretFileMounts entry may supply it via
+  # database and cp modes. Optional for file and dp (a random read-only secret
+  # is generated at startup). Never give a dp release the control plane's
+  # admin secret: it mints fleet-global admin tokens the CP accepts. A matching secretFileMounts entry may supply it via
   # FERRUM_ADMIN_JWT_SECRET_FILE instead. The chart never mints it.
   jwtSecret:
     # value: "at-least-32-characters-long-dev-only"

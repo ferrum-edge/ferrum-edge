@@ -85,6 +85,7 @@ fn runtime() -> MeshRuntimeConfig {
         ca_backend: ferrum_edge::identity::ca::CaBackend::None,
         egress_stream_enabled: false,
         egress_stream_allow_plaintext: false,
+        prometheus_metrics_enabled: false,
         request_auth_require_exp: true,
         locality_lb_strict: false,
     }
