@@ -1061,6 +1061,10 @@ struct H2TlsProbeTarget<'a> {
     previous_h2_tls: Option<ProtocolSupport>,
     previous_grpc_h2_tls: Option<ProtocolSupport>,
     previous_h1: Option<ProtocolSupport>,
+    /// The previous record's `plain_http.tcp_verdict_unconfirmed`, carried
+    /// over a probe refused by the gateway's own `maxConnections` ceiling,
+    /// which says nothing about the target either way.
+    previous_tcp_verdict_unconfirmed: Option<bool>,
 }
 
 struct HboneProbeTarget<'a> {
@@ -12972,6 +12976,8 @@ impl ProxyState {
         let previous_h2_tls = previous.map(|record| record.plain_http.h2_tls);
         let previous_grpc_h2_tls = previous.map(|record| record.grpc_transport.h2_tls);
         let previous_h1 = previous.map(|record| record.plain_http.h1);
+        let previous_tcp_verdict_unconfirmed =
+            previous.map(|record| record.plain_http.tcp_verdict_unconfirmed);
         let previous_h3 = previous.map(|record| record.plain_http.h3);
 
         match scheme {
@@ -13029,6 +13035,7 @@ impl ProxyState {
                             previous_h2_tls,
                             previous_grpc_h2_tls,
                             previous_h1,
+                            previous_tcp_verdict_unconfirmed,
                         },
                         &mut record,
                     );
@@ -13193,6 +13200,7 @@ impl ProxyState {
             previous_h2_tls,
             previous_grpc_h2_tls,
             previous_h1,
+            previous_tcp_verdict_unconfirmed,
         } = target;
         match tokio::time::timeout(
             probe_timeout,
@@ -13203,11 +13211,13 @@ impl ProxyState {
             Ok(Ok(_)) => {
                 record.plain_http.h2_tls = ProtocolSupport::Supported;
                 record.grpc_transport.h2_tls = ProtocolSupport::Supported;
+                record.plain_http.tcp_verdict_unconfirmed = false;
             }
             Ok(Err(http2_pool::Http2PoolError::BackendSelectedHttp1 { .. })) => {
                 record.plain_http.h1 = ProtocolSupport::Supported;
                 record.plain_http.h2_tls = ProtocolSupport::Unsupported;
                 record.grpc_transport.h2_tls = ProtocolSupport::Unsupported;
+                record.plain_http.tcp_verdict_unconfirmed = false;
             }
             Ok(Err(err)) => {
                 // We need to collect this error for `last_probe_error`, but
@@ -13242,6 +13252,16 @@ impl ProxyState {
                     ProtocolSupport::Unknown,
                     preserve,
                 );
+                // The probe got no verdict from the target, so a carried
+                // TCP verdict no longer proves a fallback for a request-path
+                // HTTP/3 downgrade (`has_proven_tcp_fallback`). The gateway's
+                // own `maxConnections` refusal says nothing about the target:
+                // it keeps the previous freshness.
+                record.plain_http.tcp_verdict_unconfirmed = if refused_by_cap {
+                    previous_tcp_verdict_unconfirmed.unwrap_or(false)
+                } else {
+                    true
+                };
                 append_probe_error(
                     record,
                     format!("HTTP/2 probe failed for {host}:{port}: {err}"),
@@ -13268,6 +13288,8 @@ impl ProxyState {
                     ProtocolSupport::Unknown,
                     true,
                 );
+                // No answer from the target: see the arm above.
+                record.plain_http.tcp_verdict_unconfirmed = true;
                 append_probe_error(
                     record,
                     format!(
