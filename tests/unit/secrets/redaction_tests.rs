@@ -1738,3 +1738,46 @@ fn startup_redacts_apostrophe_secret_before_withholding_spans() {
     );
     assert!(!rendered.contains("with-tail"), "{rendered}");
 }
+
+/// Issue #7819: the node-agent identifier helpers show identifier-shaped
+/// values, but never one that came from an external secret. `db` is a valid
+/// interface name and DNS-1123 label that the textual pass deliberately does
+/// not cover (a short case fold of `Db`), so only the key-tied variants can
+/// withhold it; a DNS-1123-shaped registered secret is withheld textually.
+#[test]
+fn identifier_helpers_withhold_secret_sourced_values() {
+    use ferrum_edge::startup::{
+        sanitize_config_interface_name, sanitize_config_k8s_identifier, sanitize_interface_name,
+        sanitize_k8s_identifier, sanitize_startup_scalar,
+    };
+    arm_redaction();
+    // Non-vacuity: neither the textual pass nor the shape check withholds it.
+    assert_eq!(redact_external_secret_values("db"), "db");
+    assert_eq!(sanitize_interface_name("db"), "db");
+    assert_eq!(sanitize_k8s_identifier("db"), "db");
+
+    let withheld = sanitize_startup_scalar("db");
+    assert!(!withheld.contains("db"), "{withheld}");
+    assert_eq!(
+        sanitize_config_interface_name(SHORT_CASE_KEY, "db"),
+        withheld
+    );
+    assert_eq!(
+        sanitize_config_k8s_identifier(SHORT_CASE_KEY, "db"),
+        withheld
+    );
+    // A variable that was not externally resolved still shows the value.
+    assert_eq!(
+        sanitize_config_interface_name("FERRUM_NODE_AGENT_INGRESS_REDIRECT_IFACES", "db"),
+        "db"
+    );
+    assert_eq!(
+        sanitize_config_k8s_identifier("FERRUM_NODE_AGENT_NODE_NAME", "db"),
+        "db"
+    );
+
+    for value in [PLAIN_VALUE.to_string(), format!("pod-{PLAIN_VALUE}")] {
+        let shown = sanitize_k8s_identifier(&value);
+        assert!(!shown.contains(PLAIN_VALUE), "{shown}");
+    }
+}

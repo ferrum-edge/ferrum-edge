@@ -794,7 +794,40 @@
       "regression_tests": [
         "vendor/dimpl-0.6.1-ferrum-patched/tests/auto/credential_security.rs",
         "vendor/dimpl-0.6.1-ferrum-patched (dtls13::server::tests::certificate_request_omits_empty_certificate_authorities)",
-        "tests/integration/dtls_integration_tests.rs (test_frontend_dtls13_client_auth_interoperates_with_strict_certificate_request_parser)"
+        "tests/integration/dtls_integration_tests.rs (test_frontend_dtls13_client_auth_interoperates_with_strict_certificate_request_parser)",
+        "vendor/dimpl-0.6.1-ferrum-patched/tests/auto/client_retry.rs"
+      ]
+    },
+    {
+      "id": "dimpl-002-optional-use-srtp-offer",
+      "label": "dimpl optional client use_srtp offer",
+      "crate": "dimpl",
+      "vendored_version": "0.6.1",
+      "vendor_path": "vendor/dimpl-0.6.1-ferrum-patched",
+      "docs_path": "docs/upstream-dimpl-patches/002-optional-use-srtp-offer/",
+      "owner": "@jeremyjpj0916",
+      "owner_github": "jeremyjpj0916",
+      "reason": "Every dimpl client ClientHello offers RFC 5764 use_srtp with no way to omit it; DTLS servers without SRTP profiles (pion/dtls, wolfSSL 5.7.2 defaults) reject it, so backend_scheme: dtls cannot reach them (#7646).",
+      "upstream": {
+        "filing": "deliberate_fork_unfiled",
+        "github_repo": "algesten/dimpl",
+        "pr_number": null,
+        "issue_number": null,
+        "fork_ref": "37bb0fa83f4167420729de5ea71c61852f82e9ed"
+      },
+      "reaffirmation": null,
+      "retirement": {
+        "trigger": "A dimpl release Ferrum can adopt lets a client omit use_srtp (for example an accepted empty srtp_profiles list or an explicit switch).",
+        "co_retirement_group": null,
+        "compatible_release_test": {
+          "status": "failed",
+          "notes": "Reviewed 2026-12-14: registry dimpl 0.9.0 and upstream main still add use_srtp to every client ClientHello; algesten/dimpl#215 (unreleased) makes the profile list configurable but rejects an empty list with ConfigError::InvalidSrtpProfiles."
+        }
+      },
+      "regression_tests": [
+        "vendor/dimpl-0.6.1-ferrum-patched/tests/auto/srtp_offer.rs",
+        "tests/integration/dtls_integration_tests.rs (test_backend_dtls_client_hello_omits_use_srtp_and_keeps_offer_after_hello_verify_request)",
+        "tests/unit/plugins/udp_logging_tests.rs (test_udp_logging_dtls_client_hello_does_not_offer_use_srtp)"
       ]
     },
     {
