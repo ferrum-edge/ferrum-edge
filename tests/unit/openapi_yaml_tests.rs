@@ -6451,6 +6451,45 @@ fn jwks_auth_schema_and_cache_guide_match_runtime_contract() {
         schema["properties"]["providers"]["items"]["properties"]["clock_skew_seconds"]["maximum"],
         json!(ferrum_edge::plugins::jwks_auth::MAX_JWT_CLOCK_SKEW_SECONDS)
     );
+    // Token-type policy bounds match the runtime validator.
+    let provider_properties = &schema["properties"]["providers"]["items"]["properties"];
+    assert_eq!(
+        provider_properties["allow_id_tokens"]["default"],
+        json!(false)
+    );
+    let token_types = &provider_properties["required_token_types"];
+    assert_eq!(token_types["minItems"], json!(1));
+    assert_eq!(
+        token_types["maxItems"],
+        json!(ferrum_edge::plugins::jwks_auth::MAX_REQUIRED_TOKEN_TYPES)
+    );
+    assert_eq!(
+        token_types["items"]["maxLength"],
+        json!(ferrum_edge::plugins::jwks_auth::MAX_REQUIRED_TOKEN_TYPE_BYTES)
+    );
+    let required_claims = &provider_properties["required_claims"];
+    assert_eq!(required_claims["minProperties"], json!(1));
+    assert_eq!(
+        required_claims["maxProperties"],
+        json!(ferrum_edge::plugins::jwks_auth::MAX_REQUIRED_CLAIMS)
+    );
+    assert_eq!(
+        required_claims["propertyNames"]["maxLength"],
+        json!(ferrum_edge::plugins::jwks_auth::MAX_REQUIRED_CLAIM_NAME_BYTES)
+    );
+    let claim_value = &required_claims["additionalProperties"]["oneOf"];
+    assert_eq!(
+        claim_value[0]["maxLength"],
+        json!(ferrum_edge::plugins::jwks_auth::MAX_REQUIRED_CLAIM_VALUE_BYTES)
+    );
+    assert_eq!(
+        claim_value[1]["maxItems"],
+        json!(ferrum_edge::plugins::jwks_auth::MAX_REQUIRED_CLAIM_VALUES)
+    );
+    assert_eq!(
+        claim_value[1]["items"]["maxLength"],
+        json!(ferrum_edge::plugins::jwks_auth::MAX_REQUIRED_CLAIM_VALUE_BYTES)
+    );
     // The removed replay knobs must not reappear: retention is a fixed horizon
     // derived from the clock-skew ceiling, not a configured value.
     assert!(

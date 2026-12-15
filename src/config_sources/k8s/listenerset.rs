@@ -30,10 +30,10 @@ use serde_json::Value;
 
 use super::gateway_api::{
     allowed_route_namespaces, collect_gateway_frontend_tls, gateway_api_section_name_is_valid,
-    listener_allowed_route_kinds, listener_app_protocol, listener_is_materializable,
-    listener_protocol_mode_is_supported, listener_requires_frontend_tls,
-    listener_selected_frontend_tls_source, namespace_selector, namespace_selector_matches,
-    normalize_gateway_hostname, validate_listenerset_listener_entry,
+    gateway_frontend_client_validation_error, listener_allowed_route_kinds, listener_app_protocol,
+    listener_is_materializable, listener_protocol_mode_is_supported,
+    listener_requires_frontend_tls, listener_selected_frontend_tls_source, namespace_selector,
+    namespace_selector_matches, normalize_gateway_hostname, validate_listenerset_listener_entry,
 };
 use super::{
     GatewayApiAllowedRoutesNamespaces, GatewayApiListenerConflict, GatewayApiListenerKey,
@@ -223,7 +223,19 @@ fn collect_one_listenerset(
         let requires_frontend_tls = listener_requires_frontend_tls(listener);
         let (namespaces, validation_error) = match validate_listenerset_listener_entry(listener) {
             Ok(()) => match allowed_route_namespaces(listener) {
-                Ok(namespaces) => (namespaces, None),
+                // The parent Gateway's `spec.tls.frontend` applies to the
+                // ListenerSet listeners it serves as well; refuse the same way.
+                Ok(namespaces) => match gateway_frontend_client_validation_error(gateway, listener)
+                {
+                    None => (namespaces, None),
+                    Some(error) => {
+                        acc.warnings.push(format!(
+                            "Gateway API ListenerSet {:?}/{:?} listener {:?} rejected: {}",
+                            object.metadata.namespace, object.metadata.name, listener_name, error
+                        ));
+                        (GatewayApiAllowedRoutesNamespaces::Invalid, Some(error))
+                    }
+                },
                 Err(error) => (GatewayApiAllowedRoutesNamespaces::Invalid, Some(error)),
             },
             Err(error) => {

@@ -399,6 +399,62 @@ const CLIENT_FAULT_NONE: u8 = 0;
 const CLIENT_FAULT_DISCONNECTED: u8 = 1;
 const CLIENT_FAULT_MALFORMED: u8 = 2;
 
+/// Client-upload stall evidence for a streaming upload that NO gateway-owned
+/// pump carries: `true` while the backend transport's latest poll of the
+/// client body adapter found no client frame.
+///
+/// The pumped counterpart is [`UploadPumpJoin::client_upload_stalled`]. Without
+/// a pump the transport polls the adapter, and the adapter the client's
+/// `Incoming`, on the transport's own task, so the poll result alone says who
+/// holds the upload open: `Pending` means the transport has taken every byte
+/// the client sent and is waiting for more (the client stalled); a transport
+/// that cannot write (a backend that stopped reading) stops polling the body
+/// with its last poll having returned a frame. A response-header bound that
+/// expires while this reads `true` is the client's timeout, not the
+/// backend's, and must never reach the circuit breaker or passive health.
+///
+/// Written only by the transport task that polls the adapter, read by the
+/// dispatcher when a pre-response-header bound fires. A store happens only
+/// when the value changes, so an upload whose frames are always ready pays a
+/// relaxed load per poll and nothing else.
+#[derive(Debug, Default)]
+pub(crate) struct UnpumpedUploadWait(AtomicBool);
+
+impl UnpumpedUploadWait {
+    /// Record the outcome of one transport poll of the client body.
+    #[inline]
+    pub(crate) fn record_poll(&self, pending: bool) {
+        // Single writer (the polling transport task), so a relaxed load reads
+        // that task's own last store.
+        if self.0.load(Ordering::Relaxed) != pending {
+            self.0.store(pending, Ordering::Release);
+        }
+    }
+
+    /// Whether the transport's latest poll found no client frame. Read when
+    /// a pre-response-header bound fires.
+    #[inline]
+    pub(crate) fn client_upload_stalled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Whether a pre-response-header bound that just fired fired on the CLIENT's
+/// own unfinished streaming upload rather than on the backend: the
+/// gateway-owned pump's evidence when a pump carries the upload, otherwise
+/// the unpumped adapter's [`UnpumpedUploadWait`]. Read it BEFORE cancelling
+/// the pump or the upload. `false` for a buffered or completed upload.
+#[inline]
+pub(crate) fn client_upload_stalled_at_header_bound(
+    pump: Option<&UploadPumpJoin>,
+    unpumped: Option<&UnpumpedUploadWait>,
+) -> bool {
+    match pump {
+        Some(pump) => pump.client_upload_stalled(),
+        None => unpumped.is_some_and(UnpumpedUploadWait::client_upload_stalled),
+    }
+}
+
 /// Where an UNPUMPED size-limit adapter records the [`ClientUploadFault`] of
 /// the client body it reads directly (issue #6776). A pumped upload records it
 /// in the pump's own terminal instead, so this exists only on the path an
@@ -638,6 +694,25 @@ struct PumpShared {
     post_eos_drain_disarmed: AtomicBool,
     post_eos_drain_wake: tokio::sync::Notify,
     primed: AtomicBool,
+    /// True while the pump holds bridge capacity (the transport has taken
+    /// every frame relayed so far) and is waiting for the CLIENT's next body
+    /// frame. A response-header bound that fires in this state fired on a
+    /// client that has not finished its own upload, not on the backend.
+    awaiting_client: AtomicBool,
+    /// True when the transport's latest poll of [`UploadPumpSource`] found no
+    /// frame: the transport is waiting on the upload rather than holding a
+    /// chunk it cannot yet send (hyper's HTTP/2 pipe takes a frame before it
+    /// reserves backend flow-control capacity). Kept after the source drops.
+    transport_waiting: AtomicBool,
+    /// Set once by [`UploadPumpSource`]'s `Drop` when the transport released
+    /// a body after taking every declared byte but while it was still waiting
+    /// on the client for the end of the stream (its latest poll found nothing
+    /// and the pump was parked on the client). That release reads as
+    /// completion for the pump's own lifecycle (issue #4411), so the client
+    /// stall it interrupted is kept here for
+    /// [`UploadPumpJoin::client_upload_stalled`]: an HTTP/2 client can send
+    /// exactly its `Content-Length` and withhold `END_STREAM`.
+    released_awaiting_client: AtomicBool,
 }
 
 impl PumpShared {
@@ -651,6 +726,9 @@ impl PumpShared {
             post_eos_drain_disarmed: AtomicBool::new(false),
             post_eos_drain_wake: tokio::sync::Notify::new(),
             primed: AtomicBool::new(false),
+            awaiting_client: AtomicBool::new(false),
+            transport_waiting: AtomicBool::new(false),
+            released_awaiting_client: AtomicBool::new(false),
         }
     }
 
@@ -812,6 +890,22 @@ impl Drop for UploadPumpSource {
         let done = self.ended || self.initial_hint.exact() == Some(self.delivered);
         if done {
             self._release.suppressed = true;
+            // Every declared byte was taken, but the transport had asked for
+            // more (the end of the stream) and the pump was parked on the
+            // client for it: keep that client stall visible to a
+            // response-header bound whose timer released this body before the
+            // dispatcher read the evidence. A transport
+            // that stops at the declared length (hyper's HTTP/1 encoder) last
+            // took a frame, so `transport_waiting` is false and nothing is
+            // recorded.
+            if !self.ended
+                && self.shared.transport_waiting.load(Ordering::Acquire)
+                && self.shared.awaiting_client.load(Ordering::Acquire)
+            {
+                self.shared
+                    .released_awaiting_client
+                    .store(true, Ordering::Release);
+            }
             // Tell the pump WHY its bridge is about to close, so a closed
             // channel reads as completion rather than as a consumer that went
             // away. `RUNNING` only: a pump that already settled keeps its own
@@ -853,6 +947,32 @@ impl UploadPumpSource {
     /// never crossed the bridge, so a truncated upload can never present itself
     /// as a complete one to a consumer that inspects the body's end state.
     pub(crate) fn poll_frame(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        // Evidence for `UploadPumpJoin::client_upload_stalled`: a transport
+        // whose last poll found nothing is waiting on the upload, not holding
+        // unsent data of its own. Cleared BEFORE the poll: dequeuing a frame
+        // frees bridge capacity, so the pump can be back on the client while
+        // this poll is still returning that frame, and a stale `true` must not
+        // be visible in that window.
+        //
+        // This source is the only writer, so a relaxed load reads its own last
+        // store, and a store happens only when the value changes: a poll that
+        // finds a frame ready after one that also did writes nothing to the
+        // cache line the pump task reads every iteration.
+        let waiting = &self.shared.transport_waiting;
+        if waiting.load(Ordering::Relaxed) {
+            waiting.store(false, Ordering::Release);
+        }
+        let polled = self.poll_bridged_frame(cx);
+        if polled.is_pending() {
+            self.shared.transport_waiting.store(true, Ordering::Release);
+        }
+        polled
+    }
+
+    fn poll_bridged_frame(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
@@ -1049,6 +1169,38 @@ impl UploadPumpJoin {
     /// instead of spawning a detached task.
     pub(crate) fn disarm_post_eos_drain(&self) {
         self.shared.disarm_post_eos_drain();
+    }
+
+    /// Whether the client, not the backend, is holding this upload open: the
+    /// pump is still running (or its transport has just been dropped), the
+    /// transport has taken every frame relayed so far and its latest poll
+    /// found nothing more, and the pump is parked on the client's next body
+    /// frame.
+    ///
+    /// Read it when a pre-response-header bound fires and BEFORE cancelling
+    /// the pump. `true` means the client stopped (or is still slowly) sending
+    /// a body it declared, so the expiry must not be charged to the backend:
+    /// a backend that waits for the complete request before answering is
+    /// healthy. `false` for a completed upload, one the transport has stopped
+    /// consuming (that is the backend's write stall), and every terminal.
+    pub(crate) fn client_upload_stalled(&self) -> bool {
+        // `PUMP_CONSUMER_GONE` too: the bound's timer can drop the send future
+        // (and the transport the body) before the dispatcher reads this, and
+        // the pump was still parked on the client when that happened.
+        let terminal = self.shared.terminal_code();
+        (matches!(terminal, PUMP_RUNNING | PUMP_CONSUMER_GONE)
+            && self.shared.awaiting_client.load(Ordering::Acquire)
+            && self.shared.transport_waiting.load(Ordering::Acquire))
+            // The transport took every declared byte and was released while
+            // still waiting on the client for the end of the stream; the pump
+            // then settles as `Completed` (see `released_awaiting_client`).
+            || (matches!(
+                terminal,
+                PUMP_RUNNING | PUMP_CONSUMER_DONE | PUMP_COMPLETED
+            ) && self
+                .shared
+                .released_awaiting_client
+                .load(Ordering::Acquire))
     }
 
     /// Poll an inline pump once before handing the request to a backend
@@ -1905,6 +2057,9 @@ where
                 {
                     expiry.set(Some(tokio::time::sleep_until(deadline.at)));
                 }
+                // Parked on the client with transport capacity in hand: a
+                // response-header bound that fires now fired on the client.
+                shared.awaiting_client.store(true, Ordering::Release);
                 let next = tokio::select! {
                     biased;
                     () = &mut cancel_notified => break 'pump UploadPumpOutcome::Cancelled,
@@ -1928,12 +2083,18 @@ where
                     () = sender.closed() => {
                         drop(permit);
                         if shared.terminal_code() == PUMP_CONSUMER_DONE {
+                            // Every declared byte was taken: not a stall.
+                            shared.awaiting_client.store(false, Ordering::Release);
                             break 'pump UploadPumpOutcome::Completed;
                         }
+                        // Left set: a dispatcher whose response-header bound
+                        // fired drops the transport (and with it this body)
+                        // before it reads the evidence.
                         break 'pump UploadPumpOutcome::ConsumerGone;
                     }
                     frame = http_body_util::BodyExt::frame(&mut body) => frame,
                 };
+                shared.awaiting_client.store(false, Ordering::Release);
                 // A zero-length DATA frame carries no HTTP message content: an H2
                 // client's END_STREAM often arrives as one, after the last payload
                 // frame. Relaying it would make the H2 transport send an empty DATA
