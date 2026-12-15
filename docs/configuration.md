@@ -1457,7 +1457,57 @@ plugin_configs:
 proxies it has three roles:
 
 - **Header wait:** time from `send()` (or native-H3 `recv_response`) until
-  response headers arrive.
+  response headers arrive. For a streamed upload this includes the time the
+  client takes to send its body. If the bound fires while the backend
+  transport has taken everything the client sent and is waiting for the
+  *client's* next body frame, the timeout is the client's, not the
+  backend's: Ferrum answers `408 Request Timeout`
+  (`error_class=client_disconnect`; native gRPC and gRPC-flavored mesh
+  requests: `grpc-status: 4` / `DEADLINE_EXCEEDED` with the same class). That
+  outcome is not counted against the backend: it is neutral to the circuit
+  breaker, passive health checks, adaptive concurrency, and least-latency. It
+  applies to every streamed-upload dispatcher (HTTP/1.1 direct pool and
+  reqwest, direct HTTP/2 including its unlimited passthrough arm, native gRPC,
+  sidecar mesh-mTLS, HBONE, Unix sockets, and the HTTP/3 streaming bridges),
+  whatever `backend_write_timeout_ms` is and whether or not the request
+  carries an authorization lifetime.
+
+  **Open request streams.** The rule looks only at whether the request body
+  is still open and the transport is waiting on the client. It cannot tell a
+  client that stopped mid-upload from a client correctly waiting on a backend
+  that has hung with the request stream still open. Bidirectional and
+  client-streaming gRPC calls and full-duplex HTTP uploads keep their request
+  stream open while they wait for the response, so a response-header timeout
+  on them is always treated as the client's. A backend that accepts such
+  streams and never answers is therefore not detected by the circuit breaker,
+  passive health, adaptive concurrency, or least-latency: give routes that
+  carry them active health checks. A response-header timeout is still charged
+  to the backend (`504` / `read_write_timeout`; native gRPC: a charged
+  `DEADLINE_EXCEEDED`) when the request body has ended: ordinary requests,
+  unary and server-streaming gRPC. Connect failures, backend resets, and
+  `backend_write_timeout_ms` expiries are charged as before.
+
+  **How the attribution is sampled.** It is a sample of the transport's state
+  when the bound fires:
+
+  - A backend that stops reading the upload is charged (`504` /
+    `read_write_timeout`) once it has stopped the gateway from sending: its
+    HTTP/2 flow-control window (stream or connection) is exhausted (hyper holds
+    the next chunk and stops polling the body), or, over HTTP/1.1, the
+    gateway's write buffer and the kernel socket buffers are full. Until
+    then the gateway keeps taking client data, and if the client has also
+    paused, the timeout is attributed to the client.
+  - An upload that is still arriving when the bound fires stays a `504`.
+  - An upload paced by flow control on both legs alternates between the two
+    states. With a fast client and a slow but live backend that answers only
+    after the whole body, each time the backend opens its window the gateway
+    sends what it holds and briefly waits for the client's next frame; a
+    bound that fires in that short gap is attributed to the client.
+  - A backend whose own request-read timeout is shorter than
+    `backend_read_timeout_ms` and that closes or resets the connection on a
+    slow upload is classified by the ordinary connection-failure rules
+    (charged). Keep the backend's own body-read timeout above the route's
+    `backend_read_timeout_ms` if that matters.
 - **Streaming / SSE bodies:** idle time *between frames*. A slow-but-progressing
   stream keeps the watermark fresh; a stall after headers is a read timeout.
   `0` disables this idle bound so long-lived SSE connections are not killed.
