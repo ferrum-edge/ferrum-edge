@@ -670,6 +670,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing; it now gets the documented `400`, like invalid UTF-8 already did.
   Malformed unknown parameter names are still ignored.
 
+- **Injected sidecars can hold a workload identity and present a JWT key id
+  (#7860).** The injector derived `FERRUM_MESH_WORKLOAD_SPIFFE_ID` but gave
+  the sidecar no identity source, so every injected sidecar exited with "mesh
+  mode has no workload identity", and it had no way to pass
+  `FERRUM_CP_DP_GRPC_JWT_KEY_ID`, which a trust-bundle (multi-namespace) control
+  plane requires. New injector settings
+  `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH` /
+  `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER` (with `_MOUNT_PATH` and
+  `_FILE_NAME`) mount the SPIRE Agent socket read-only into the sidecar and set
+  `FERRUM_MESH_CA_BACKEND=spire_agent`; `FERRUM_INJECTOR_JWT_KEY_ID` or
+  `FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY` injects the key id, as a value or from the
+  signing-secret Secret. All are opt-in; existing injector configurations
+  produce the same patch as before.
+
 - **Security: a hostless and a hostname Gateway API route on one path no
   longer stop every data plane from taking new configuration.** An HTTPRoute
   or GRPCRoute with no hostnames (a default site) and another with a hostname
