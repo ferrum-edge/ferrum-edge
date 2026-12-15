@@ -335,7 +335,10 @@ interchangeable:
 Same-kind behavior is unchanged: two HTTPRoutes (or two GRPCRoutes) sharing a
 `(hostname, listen path, listen_port)` still collapse into one ordered
 dispatch-rule list, and only claim-for-claim collisions are resolved as
-conflicts.
+conflicts. A claim is identified by its resolved listener, hostname, path and
+match, not by the parentRef spelling: a whole-Gateway reference and a
+`sectionName` reference that make the same match on the same listener collide,
+and the older route keeps it (issue #7845).
 
 ### Fail-closed match shapes
 

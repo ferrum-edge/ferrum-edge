@@ -42,11 +42,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its own effective hostname, and each of those claims goes through the
   per-claim host+path arbitration (#8022), so an overlap withdraws only the
   losing claim (`Conflicted`). On a port that already carries the route's
-  catch-all claim, that single catch-all proxy keeps serving both listeners,
-  and status reports both refused if it is withdrawn. **Upgrade note:** a
-  hostless route on a Gateway that mixes hostname-less and hostnamed listeners
-  now also claims the hostnamed listeners' ports, so it can win or lose
-  arbitration against routes already serving those ports.
+  catch-all claim, that single catch-all proxy keeps serving both listeners;
+  the hostnamed claim still takes part in same-kind and cross-kind arbitration
+  on its listener, and is reported `Conflicted` when the catch-all claim
+  loses. Same-kind arbitration now identifies a claim by its resolved
+  listener rather than the parentRef spelling, so a whole-Gateway route and a
+  `sectionName` route making the same match on one listener contend (the
+  older keeps it) instead of merging, which let the younger route's rules
+  take over the older route's traffic. **Upgrade note:** a hostless route on
+  a Gateway that mixes hostname-less and hostnamed listeners now also claims
+  the hostnamed listeners, so it can win or lose arbitration against routes
+  already serving them.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**

@@ -2969,9 +2969,12 @@ pub(crate) fn route_conflicts<'a>(
     options: &K8sTranslationOptions,
     acc: Option<&K8sAccumulator>,
 ) -> Vec<GatewayApiRouteConflict> {
+    // Same-kind arbitration groups claims by their arbitration identity
+    // ([`same_kind_arbitration_key`]), keeping each candidate's own key so a
+    // loser is reported on the claim it actually made.
     let mut candidates_by_key: HashMap<
         GatewayApiRouteConflictKey,
-        Vec<GatewayApiRouteConflictCandidate>,
+        Vec<(GatewayApiRouteConflictCandidate, GatewayApiRouteConflictKey)>,
     > = HashMap::new();
     let mut route_entries: Vec<CrossKindRouteEntry> = Vec::new();
     let mut udp_entries: Vec<UdpRouteConflictEntry> = Vec::new();
@@ -3018,12 +3021,16 @@ pub(crate) fn route_conflicts<'a>(
         }
         let key_set = route_conflict_key_set(object, acc);
         for key in &key_set.keys {
-            candidates_by_key.entry(key.clone()).or_default().push(
-                GatewayApiRouteConflictCandidate {
-                    resource: resource.clone(),
-                    creation_timestamp,
-                },
-            );
+            candidates_by_key
+                .entry(same_kind_arbitration_key(key))
+                .or_default()
+                .push((
+                    GatewayApiRouteConflictCandidate {
+                        resource: resource.clone(),
+                        creation_timestamp,
+                    },
+                    key.clone(),
+                ));
         }
         route_entries.push(CrossKindRouteEntry {
             candidate,
@@ -3042,20 +3049,25 @@ pub(crate) fn route_conflicts<'a>(
     conflicts.extend(host_overlap_conflicts);
     conflicts.extend(udp_route_conflicts(&udp_entries));
     conflicts.extend(tls_route_conflicts(&tls_entries));
-    for (key, mut candidates) in candidates_by_key {
-        candidates.sort_by(compare_conflict_candidates);
-        candidates.dedup_by(|left, right| left.resource == right.resource);
-        let Some(winner) = candidates.first().cloned() else {
+    for (_, mut candidates) in candidates_by_key {
+        candidates.sort_by(|left, right| compare_conflict_candidates(&left.0, &right.0));
+        let Some(winner) = candidates
+            .first()
+            .map(|(candidate, _)| candidate.resource.clone())
+        else {
             continue;
         };
-        for loser in candidates.into_iter().skip(1) {
-            conflicts.push(GatewayApiRouteConflict {
-                key: key.clone(),
-                winner: winner.resource.clone(),
-                loser: loser.resource,
-            });
+        for (loser, key) in candidates {
+            if loser.resource != winner {
+                conflicts.push(GatewayApiRouteConflict {
+                    key,
+                    winner: winner.clone(),
+                    loser: loser.resource,
+                });
+            }
         }
     }
+    conflicts.extend(covered_claim_conflicts(&route_entries, &conflicts));
     conflicts.sort_by(|left, right| {
         (&left.loser, &left.key, &left.winner).cmp(&(&right.loser, &right.key, &right.winner))
     });
@@ -3199,6 +3211,108 @@ fn route_publishing_matches(object: &K8sObject) -> HashMap<String, HashSet<Strin
 /// resolved a listener, or it is the parentless legacy shape or another
 /// Gateway-family parent. A GAMMA `Service` parent compiles into that
 /// Service's own mesh dispatch proxy instead.
+/// The identity same-kind arbitration groups a claim under.
+///
+/// A parentRef is a selector, so two spellings (`{name: edge}` and
+/// `{name: edge, sectionName: http}`) can resolve the same listener. Where the
+/// listener is known it is the identity and the literal parentRef is dropped:
+/// two same-kind routes with the same hostname and match on one listener
+/// compete for it whichever way they reference it, and the older one keeps
+/// it. Otherwise the two would both materialize, and either merge (letting
+/// the younger route's rules take over the older route's traffic) or publish
+/// an identical host+path pair. Listener-less claims (the parentless legacy
+/// shape, context-free helpers) keep the literal parentRef.
+fn same_kind_arbitration_key(key: &GatewayApiRouteConflictKey) -> GatewayApiRouteConflictKey {
+    let mut identity = key.clone();
+    if identity.listener.is_some() {
+        identity.parent_ref.clear();
+    }
+    identity
+}
+
+/// The hostnamed claims of one route that its own catch-all claim serves
+/// (issue #7845), each mapped to the catch-all claims covering it.
+///
+/// A hostless route attaches to every listener of its parent and claims each
+/// with that listener's effective hostname: `*` on a hostname-less listener,
+/// the listener hostname on a hostnamed one. When a hostname-less and a
+/// hostnamed listener share one route table (`(namespace, port, path)`), the
+/// single catch-all proxy already answers the hostnamed listener's hostname on
+/// that socket, so materialization emits no proxy of its own for the
+/// hostnamed claim ([`without_catch_all_slot_listeners`]). Such a covered
+/// claim still takes part in same-kind and cross-kind arbitration on its
+/// listener, but it occupies no route-table slot in host-overlap arbitration,
+/// and it loses whenever every catch-all claim covering it loses
+/// ([`covered_claim_conflicts`]).
+fn covered_route_claims(
+    entry: &CrossKindRouteEntry,
+) -> HashMap<&GatewayApiRouteConflictKey, Vec<&GatewayApiRouteConflictKey>> {
+    let route = &entry.candidate.resource;
+    let mut catch_all: HashMap<(RouteTableSlotDomain, &str), Vec<&GatewayApiRouteConflictKey>> =
+        HashMap::new();
+    for key in &entry.keys {
+        if key.hostname == "*" && key.listener.is_some() {
+            catch_all
+                .entry((
+                    RouteTableSlotDomain::of(route, key),
+                    key.match_signature.as_str(),
+                ))
+                .or_default()
+                .push(key);
+        }
+    }
+    if catch_all.is_empty() {
+        return HashMap::new();
+    }
+    entry
+        .keys
+        .iter()
+        .filter(|key| key.hostname != "*" && key.listener.is_some())
+        .filter_map(|key| {
+            catch_all
+                .get(&(
+                    RouteTableSlotDomain::of(route, key),
+                    key.match_signature.as_str(),
+                ))
+                .map(|covering| (key, covering.clone()))
+        })
+        .collect()
+}
+
+/// Report a covered claim (see [`covered_route_claims`]) lost when every
+/// catch-all claim covering it lost: the proxy that would have served it is
+/// not published, so status must not keep reporting that listener served.
+fn covered_claim_conflicts(
+    entries: &[CrossKindRouteEntry],
+    conflicts: &[GatewayApiRouteConflict],
+) -> Vec<GatewayApiRouteConflict> {
+    let losses: HashMap<(&K8sResourceKey, &GatewayApiRouteConflictKey), &K8sResourceKey> =
+        conflicts
+            .iter()
+            .map(|conflict| ((&conflict.loser, &conflict.key), &conflict.winner))
+            .collect();
+    let mut covered_conflicts = Vec::new();
+    for entry in entries {
+        let route = &entry.candidate.resource;
+        for (covered, covering) in covered_route_claims(entry) {
+            let winners: Vec<&K8sResourceKey> = covering
+                .iter()
+                .filter_map(|key| losses.get(&(route, *key)).copied())
+                .collect();
+            if winners.len() == covering.len()
+                && let Some(winner) = winners.first()
+            {
+                covered_conflicts.push(GatewayApiRouteConflict {
+                    key: covered.clone(),
+                    winner: (*winner).clone(),
+                    loser: route.clone(),
+                });
+            }
+        }
+    }
+    covered_conflicts
+}
+
 fn claims_gateway_route_table(key: &GatewayApiRouteConflictKey) -> bool {
     key.listener.is_some()
         || matches!(
@@ -3250,13 +3364,20 @@ fn host_overlap_route_conflicts(
     // also counts claims that lost cross-kind arbitration, so ownership is
     // recorded before those losers are skipped; neither kind of loser ever
     // materializes, so it can neither win nor lose a slot here.
-    let mut key_owners: HashMap<&GatewayApiRouteConflictKey, &K8sResourceKey> = HashMap::new();
+    let mut key_owners: HashMap<GatewayApiRouteConflictKey, &K8sResourceKey> = HashMap::new();
     let mut claims = Vec::new();
     for entry in ordered {
         let route = &entry.candidate.resource;
+        let covered = covered_route_claims(entry);
         for key in &entry.keys {
-            if *key_owners.entry(key).or_insert(route) != route
+            if *key_owners
+                .entry(same_kind_arbitration_key(key))
+                .or_insert(route)
+                != route
                 || cross_kind_losses.contains(&(route, key))
+                // Served by the route's own catch-all claim on this slot,
+                // which competes for the slot in its place.
+                || covered.contains_key(key)
                 || !claims_gateway_route_table(key)
                 || !entry
                     .publishing_matches
@@ -4216,16 +4337,6 @@ fn route_conflict_key_set(object: &K8sObject, acc: Option<&K8sAccumulator>) -> R
         BTreeMap::new();
     for (namespace_filter, hostnames) in scopes {
         let mut parent_refs_by_hostname: HashMap<String, Vec<String>> = HashMap::new();
-        let catch_all_slots = acc
-            .map(|acc| {
-                route_catch_all_listener_slots(
-                    object,
-                    acc,
-                    &requested_hostnames,
-                    namespace_filter.as_deref(),
-                )
-            })
-            .unwrap_or_default();
         for hostname in &hostnames {
             let parent_refs = match acc {
                 Some(acc) => {
@@ -4239,18 +4350,6 @@ fn route_conflict_key_set(object: &K8sObject, acc: Option<&K8sAccumulator>) -> R
                     let with_listeners: BTreeMap<String, BTreeSet<GatewayApiListenerKey>> =
                         resolved
                             .into_iter()
-                            .map(|(parent_ref, listener_keys)| {
-                                (
-                                    parent_ref,
-                                    without_catch_all_slot_listeners(
-                                        object,
-                                        acc,
-                                        hostname,
-                                        listener_keys,
-                                        &catch_all_slots,
-                                    ),
-                                )
-                            })
                             .filter(|(_, listener_keys)| !listener_keys.is_empty())
                             .collect();
                     if with_listeners.is_empty() {
@@ -5717,11 +5816,13 @@ fn route_allowed_parent_listeners_for_hostname(
 /// claim, a hostnamed claim for the same route is redundant — the catch-all
 /// proxy answers that hostname on the shared socket — and emitting both would
 /// be an ambiguous catch-all/specific claim on one `(port, path)` slot that
-/// config validation refuses. Materialization and conflict keys both drop the
-/// hostnamed claims on these slots through
-/// [`without_catch_all_slot_listeners`], so arbitration and the emitted proxies
-/// agree. The slots are recorded from attachment, before conflict survival, so
-/// a port that had a catch-all attachment keeps exactly that one claim.
+/// config validation refuses. Materialization drops the hostnamed claims on
+/// these slots through [`without_catch_all_slot_listeners`] and credits them to
+/// the catch-all proxy; arbitration treats the same claims as covered
+/// ([`covered_route_claims`]), so they occupy no slot of their own and lose
+/// with the catch-all claim. The slots are recorded from attachment, before
+/// conflict survival, so a port that had a catch-all attachment keeps exactly
+/// that one claim.
 fn route_catch_all_listener_slots(
     object: &K8sObject,
     acc: &K8sAccumulator,

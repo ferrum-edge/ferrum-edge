@@ -261,52 +261,122 @@ fn hostless_route_keeps_one_catch_all_claim_when_listeners_share_a_port() {
 // claim per slot (oldest route first) and leave the rest of the config
 // serving.
 
+/// Same hostless `/hn` route as [`route`], but with a request header filter
+/// and its own backend, so it emits a dispatch plugin a same-listener sibling
+/// could merge into.
+fn filtered_route(name: &str, parent_refs: Value, created: Option<&str>) -> K8sObject {
+    let mut route = route(name, parent_refs, created);
+    route.spec["rules"][0]["filters"] = json!([{
+        "type": "RequestHeaderModifier",
+        "requestHeaderModifier": {"set": [{"name": "x-route", "value": name}]}
+    }]);
+    route.spec["rules"][0]["backendRefs"] = json!([{"name": format!("{name}-svc"), "port": 80}]);
+    route
+}
+
+fn route_proxy_ids_for(proxies: &[Proxy], route_name: &str) -> Vec<String> {
+    let marker = format!("-{route_name}-");
+    proxies
+        .iter()
+        .filter(|proxy| proxy.id.contains(&marker))
+        .map(|proxy| proxy.id.clone())
+        .collect()
+}
+
 #[test]
-fn hostless_route_and_section_name_route_on_one_listener_keep_one_claim_each_order() {
-    for (whole_gateway_age, section_age) in [(OLDER, YOUNGER), (YOUNGER, OLDER)] {
-        let objects = vec![
-            gateway_class(),
-            gateway(vec![
-                listener("http-host", 8095, Some("h.example.test")),
-                listener("plain", 8096, None),
-            ]),
-            route("web", json!([{"name": "edge"}]), whole_gateway_age),
-            route(
-                "named",
-                json!([{"name": "edge", "sectionName": "http-host"}]),
-                section_age,
-            ),
-        ];
-        let result = translate_admissible(&objects);
-        let proxies = gwapi_route_proxies(&result);
-        let on_named_port: Vec<&Proxy> = proxies
-            .iter()
-            .filter(|proxy| proxy.listen_port == Some(8095))
-            .collect();
-        assert_eq!(
-            on_named_port.len(),
-            1,
-            "exactly one claim keeps h.example.test/hn on 8095: {on_named_port:?}"
-        );
-        assert_eq!(on_named_port[0].hosts, vec!["h.example.test".to_string()]);
-        assert!(
-            proxies
+fn whole_gateway_and_section_name_routes_contend_for_one_listener_by_age() {
+    // `alpha` references the whole Gateway, `bravo` only `http-host`. Both make
+    // the same path-only match on `http-host`, so they collide there whatever
+    // their parentRef spelling: the older keeps it, the younger is reported
+    // Conflicted on it and its rules are never merged into the older's proxy.
+    for filtered in [false, true] {
+        for (alpha_age, bravo_age) in [(OLDER, YOUNGER), (YOUNGER, OLDER)] {
+            let build = if filtered { filtered_route } else { route };
+            let objects = vec![
+                gateway_class(),
+                gateway(vec![
+                    listener("http-host", 8095, Some("h.example.test")),
+                    listener("plain", 8096, None),
+                ]),
+                build("alpha", json!([{"name": "edge"}]), alpha_age),
+                build(
+                    "bravo",
+                    json!([{"name": "edge", "sectionName": "http-host"}]),
+                    bravo_age,
+                ),
+            ];
+            let (older, younger) = if alpha_age == OLDER {
+                ("alpha", "bravo")
+            } else {
+                ("bravo", "alpha")
+            };
+            let result = translate_admissible(&objects);
+            let proxies = gwapi_route_proxies(&result);
+            let on_named_port: Vec<Proxy> = proxies
                 .iter()
-                .any(|proxy| proxy.listen_port == Some(8096) && proxy.hosts.is_empty()),
-            "the whole-Gateway route keeps serving the plain listener: {proxies:?}"
-        );
-        let older = if whole_gateway_age == OLDER {
-            "web"
-        } else {
-            "named"
-        };
-        assert!(
-            !refused(&result)
+                .filter(|proxy| proxy.listen_port == Some(8095))
+                .cloned()
+                .collect();
+            assert_eq!(
+                on_named_port.len(),
+                1,
+                "exactly one claim keeps h.example.test/hn on 8095 (filtered={filtered}): \
+                 {on_named_port:?}"
+            );
+            assert_eq!(on_named_port[0].hosts, vec!["h.example.test".to_string()]);
+            assert_eq!(
+                route_proxy_ids_for(&on_named_port, older).len(),
+                1,
+                "the older route {older:?} serves 8095 (filtered={filtered}): {on_named_port:?}"
+            );
+            if filtered {
+                let rules_mention_younger = result.config.plugin_configs.iter().any(|plugin| {
+                    plugin.proxy_id.as_deref() == Some(on_named_port[0].id.as_str())
+                        && plugin
+                            .config
+                            .to_string()
+                            .contains(&format!("{younger}-svc"))
+                });
+                assert!(
+                    !rules_mention_younger,
+                    "the younger route's rules must not be merged into the older route's proxy"
+                );
+            }
+            assert!(
+                proxies
+                    .iter()
+                    .any(|proxy| proxy.listen_port == Some(8096) && proxy.hosts.is_empty()),
+                "alpha keeps serving the plain listener: {proxies:?}"
+            );
+            let conflicts: Vec<(String, String, String)> = result
+                .route_conflicts
                 .iter()
-                .any(|entry| entry.starts_with(&format!("{older} on "))),
-            "the older route keeps its claims: {:?}",
-            refused(&result)
-        );
+                .map(|conflict| {
+                    (
+                        conflict.loser.name.clone(),
+                        conflict.winner.name.clone(),
+                        conflict
+                            .key
+                            .listener
+                            .as_ref()
+                            .map_or_else(String::new, ToString::to_string),
+                    )
+                })
+                .collect();
+            assert!(
+                conflicts.contains(&(
+                    younger.to_string(),
+                    older.to_string(),
+                    "Gateway/default/edge#http-host".to_string()
+                )),
+                "the younger route loses http-host to the older one (filtered={filtered}): \
+                 {conflicts:?}"
+            );
+            assert!(
+                conflicts.iter().all(|(loser, _, _)| loser == younger),
+                "only the younger route loses anything: {conflicts:?}"
+            );
+        }
     }
 }
 
@@ -410,4 +480,112 @@ fn refusing_the_catch_all_proxy_also_refuses_the_hostnamed_listener_it_served() 
             "missing refused claim {expected:?} in {refused:?}"
         );
     }
+}
+
+#[test]
+fn covered_hostnamed_claim_still_takes_part_in_cross_kind_arbitration() {
+    // `plain` and `named` share 8080, so the hostless HTTPRoute's claim on
+    // `named` rides its catch-all proxy. It is still an attachment to `named`,
+    // so a younger GRPCRoute on `named` with an intersecting hostname loses
+    // that listener to it (Gateway API cross-kind rule).
+    let mut grpc = object(
+        "GRPCRoute",
+        "rpc",
+        json!({
+            "parentRefs": [{"name": "edge", "sectionName": "named"}],
+            "rules": [{
+                "matches": [{"method": {"service": "example.Echo", "method": "Get"}}],
+                "backendRefs": [{"name": "grpc-api", "port": 50051}]
+            }]
+        }),
+    );
+    grpc.metadata.creation_timestamp = YOUNGER.map(str::to_string);
+    let objects = vec![
+        gateway_class(),
+        gateway(vec![
+            listener("plain", 8080, None),
+            listener("named", 8080, Some("h.example.test")),
+        ]),
+        route("web", json!([{"name": "edge"}]), OLDER),
+        grpc,
+    ];
+    let result = translate_admissible(&objects);
+    assert!(
+        result.route_conflicts.iter().any(|conflict| {
+            conflict.loser.name == "rpc"
+                && conflict.winner.name == "web"
+                && conflict
+                    .key
+                    .listener
+                    .as_ref()
+                    .is_some_and(|listener| listener.listener == "named")
+        }),
+        "the younger GRPCRoute loses `named` to the hostless HTTPRoute: {:?}",
+        result.route_conflicts
+    );
+    assert!(
+        gwapi_route_proxies(&result)
+            .iter()
+            .all(|proxy| !proxy.id.contains("-rpc-")),
+        "the losing GRPCRoute publishes nothing on `named`"
+    );
+}
+
+#[test]
+fn covered_hostnamed_claim_loses_with_the_catch_all_claim_serving_it() {
+    // The hostless route `web` attaches to `edge` (plain 8080, named 8090) and
+    // to `other` (hostnamed 8080). `other#named` shares 8080 with
+    // `edge#plain`, so `web`'s claim there rides its catch-all proxy. An older
+    // route owning `hb.example.test/hn` on 8080 takes that slot from the
+    // catch-all, and with it the only thing that served `other#named`: status
+    // must report `web` conflicted on `other`, not programmed.
+    let mut owner = route("owner", json!([{"name": "other"}]), OLDER);
+    owner.spec["hostnames"] = json!(["hb.example.test"]);
+    let objects = vec![
+        gateway_class(),
+        named_gateway(
+            "edge",
+            vec![
+                listener("plain", 8080, None),
+                listener("named", 8090, Some("ha.example.test")),
+            ],
+        ),
+        named_gateway(
+            "other",
+            vec![listener("named", 8080, Some("hb.example.test"))],
+        ),
+        route("web", json!([{"name": "edge"}, {"name": "other"}]), YOUNGER),
+        owner,
+    ];
+    let result = translate_admissible(&objects);
+    let lost_listeners: Vec<String> = result
+        .route_conflicts
+        .iter()
+        .filter(|conflict| conflict.loser.name == "web")
+        .filter_map(|conflict| conflict.key.listener.as_ref().map(ToString::to_string))
+        .collect();
+    for expected in ["Gateway/default/edge#plain", "Gateway/default/other#named"] {
+        assert!(
+            lost_listeners.iter().any(|listener| listener == expected),
+            "`web` must be reported conflicted on {expected:?}: {lost_listeners:?}"
+        );
+    }
+    assert!(
+        !lost_listeners
+            .iter()
+            .any(|listener| listener == "Gateway/default/edge#named"),
+        "`web` keeps `edge#named` on 8090: {lost_listeners:?}"
+    );
+    let proxies = gwapi_route_proxies(&result);
+    assert!(
+        proxies.iter().any(|proxy| proxy.listen_port == Some(8090)
+            && proxy.hosts == vec!["ha.example.test".to_string()]),
+        "`web` still serves edge#named: {proxies:?}"
+    );
+    assert!(
+        route_proxy_ids_for(&proxies, "web").iter().all(|id| proxies
+            .iter()
+            .any(|proxy| &proxy.id == id && proxy.listen_port == Some(8090))),
+        "`web` publishes nothing on 8080: {proxies:?}"
+    );
 }

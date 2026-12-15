@@ -284,7 +284,11 @@ path in the same namespace: the older route (oldest `creationTimestamp`, then
 `{namespace}/{name}`) keeps the overlapping host+path, and the newer one is
 reported `Conflicted=True` for that claim only. A route that served a
 hostnamed port alone in 1.1.1 can therefore lose that path to an older
-hostless route on the same Gateway. To keep a route off a listener, give its
+hostless route on the same Gateway, and a GRPCRoute on such a listener can
+lose it to an older hostless HTTPRoute (the Gateway API cross-kind rule). Two
+routes of one kind making the same match on one listener now contend whatever
+their parentRef spelling (whole Gateway or `sectionName`): the older one keeps
+it, where 1.1.1 could merge them. To keep a route off a listener, give its
 parentRef a `sectionName` or `port`.
 
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
