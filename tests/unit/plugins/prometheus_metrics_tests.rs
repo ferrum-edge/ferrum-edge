@@ -1410,10 +1410,25 @@ fn request_mirror_lifecycle_counters_are_monotonic_label_safe_and_rendered() {
     assert!(output.contains("ferrum_request_mirror_concurrency_drops_total 1"));
     assert!(output.contains("ferrum_request_mirror_budget_drops_total 1"));
     // No URLs, header names, plugin IDs, or other high-cardinality labels.
-    assert!(!output.contains("mirror_host="));
-    assert!(!output.contains("plugin_id="));
-    assert!(!output.contains("authorization"));
-    assert!(!output.contains("http://"));
+    // Scope the check to the request-mirror family (its HELP, TYPE and sample
+    // lines): the render also carries process-static families that other tests
+    // in this binary populate concurrently, such as the mesh CUSTOM
+    // external-authorization counters, whose HELP text legitimately says
+    // "authorization".
+    let mirror_lines: Vec<&str> = output
+        .lines()
+        .filter(|line| line.contains("ferrum_request_mirror_"))
+        .collect();
+    assert!(
+        !mirror_lines.is_empty(),
+        "the request-mirror family must be rendered"
+    );
+    for line in mirror_lines {
+        assert!(!line.contains("mirror_host="), "{line}");
+        assert!(!line.contains("plugin_id="), "{line}");
+        assert!(!line.contains("authorization"), "{line}");
+        assert!(!line.contains("http://"), "{line}");
+    }
 }
 
 #[test]

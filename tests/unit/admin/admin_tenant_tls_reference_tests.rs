@@ -269,6 +269,7 @@ fn is_scope_refusal(response: &Value) -> bool {
     error.contains("namespace of the resource")
         || error.contains("secret-manager")
         || error.contains("gateway filesystem")
+        || error.contains("shared-store key prefix")
 }
 
 fn route_plugin_with_tls(id: &str, tls: Value) -> Value {
@@ -619,6 +620,121 @@ async fn namespace_claim_refuses_gateway_only_fields_and_unclassified_plugins() 
                 "{id}: admin tokens are not namespace-confined: {response}"
             );
         }
+    }
+}
+
+fn rate_limiting_with_prefix(id: &str, prefix: &str) -> Value {
+    json!({
+        "id": id, "plugin_name": "rate_limiting", "scope": "proxy",
+        "proxy_id": "p-partner", "enabled": true,
+        "config": {
+            "limit_by": "service",
+            "sync_mode": "local",
+            "redis_key_prefix": prefix,
+            "limits": [{"scope": "default", "requests_per_minute": 5}]
+        }
+    })
+}
+
+/// A namespace-bounded operator may not point a Redis-backed policy at
+/// another namespace's key prefix on a shared Redis: every default prefix is
+/// `<namespace>:<plugin>:<config-id>`, and an explicit one replaces it
+/// verbatim, so an unconfined value lets tenant-a drain tenant-b's budget.
+#[tokio::test]
+async fn namespace_claim_confines_redis_key_prefix_to_the_addressed_namespace() {
+    let temp = TempDir::new().unwrap();
+    for require in [false, true] {
+        let db = sqlite_store(&temp, &format!("redis-prefix-{require}.db")).await;
+        let mut state = tenant_control_plane_state(db);
+        state.admin_require_namespace_claim = require;
+        let (base, _shutdown) = start_admin(state).await;
+        let operator = operator_token(&["tenant-a"]);
+        let (status, response) = post(
+            &base,
+            "/proxies",
+            &operator,
+            &proxy_with("backend_tls_server_ca_cert_path", "system://"),
+        )
+        .await;
+        assert!((200..300).contains(&status), "{response}");
+
+        for (index, prefix) in [
+            "tenant-b:rate_limiting:rate-limit",
+            "tenant-b",
+            "tenant-a-other",
+            "tenant-a-other:rate_limiting:x",
+            "shared-budget",
+            ":tenant-a",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("rl-out-{index}");
+            let (status, response) = post(
+                &base,
+                "/plugins/config",
+                &operator,
+                &rate_limiting_with_prefix(&id, prefix),
+            )
+            .await;
+            assert_eq!(status, 400, "{require} {prefix}: {response}");
+            assert!(is_scope_refusal(&response), "{prefix}: {response}");
+            assert!(
+                response["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("config.redis_key_prefix"),
+                "{prefix}: {response}"
+            );
+            // Admin tokens keep the documented cross-policy opt-in.
+            let (status, response) = post(
+                &base,
+                "/plugins/config",
+                &token("admin", &["tenant-a"]),
+                &rate_limiting_with_prefix(&format!("rl-admin-{require}-{index}"), prefix),
+            )
+            .await;
+            assert!(
+                (200..300).contains(&status),
+                "{prefix}: admin tokens are not namespace-confined: {status} {response}"
+            );
+        }
+
+        // A prefix inside the addressed namespace shares a budget among that
+        // namespace's own policies and stays admitted.
+        for (id, prefix) in [
+            ("rl-own", "tenant-a:shared-budget"),
+            ("rl-own-ns", "tenant-a"),
+        ] {
+            let (status, response) = post(
+                &base,
+                "/plugins/config",
+                &operator,
+                &rate_limiting_with_prefix(id, prefix),
+            )
+            .await;
+            assert!(
+                (200..300).contains(&status),
+                "{require} {prefix}: {response}"
+            );
+        }
+
+        // A stored admin value survives an unchanged operator update, but the
+        // operator cannot move it to another namespace's key space.
+        let stored = rate_limiting_with_prefix(&format!("rl-admin-{require}-4"), "shared-budget");
+        let path = format!("/plugins/config/rl-admin-{require}-4?expected_proxy_ids=");
+        let (status, response) = put(&base, &path, &operator, &stored).await;
+        assert!(
+            (200..300).contains(&status),
+            "{require}: keeping the stored prefix must be admitted: {status} {response}"
+        );
+        let moved = rate_limiting_with_prefix(
+            &format!("rl-admin-{require}-4"),
+            "tenant-b:rate_limiting:rate-limit",
+        );
+        let (status, response) = put(&base, &path, &operator, &moved).await;
+        assert_eq!(status, 400, "{require}: {response}");
+        assert!(is_scope_refusal(&response), "{response}");
     }
 }
 
