@@ -34,7 +34,8 @@ runs the process-global `prometheus_metrics` exporter. Mesh mode does not
 inject it by default: set `observability.metrics.meshExporter.enabled=true`
 (`FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=true`), or those panels stay empty.
 
-Every mesh request and TCP series carries a `reporter` label: `source` when
+Every mesh request series and the four TCP lifecycle and byte counters
+(not `ferrum_mesh_tcp_egress_connections_total`) carry a `reporter` label: `source` when
 the client side of the hop recorded it, `destination` when the server side did.
 A Sidecar mesh records each call on both sides, so a query must not sum them.
 mesh-overview filters every request and latency query with

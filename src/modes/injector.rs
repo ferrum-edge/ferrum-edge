@@ -94,6 +94,8 @@ const SIDECAR_HEALTH_ADMIN_PORT: &str = "9000";
 /// The injected sidecar's admin listener port (`FERRUM_ADMIN_HTTP_PORT`'s
 /// default). Issue #8057: an opted-in Prometheus scrape reaches `/metrics` here.
 const SIDECAR_ADMIN_PORT: u16 = 9000;
+/// The loopback address the sidecar exec health probes dial by default.
+const SIDECAR_PROBE_LOOPBACK_HOST: &str = "127.0.0.1";
 /// The named container port a Sidecar PodMonitor scrapes (issue #8057).
 pub const SIDECAR_METRICS_PORT_NAME: &str = "ferrum-admin";
 /// Pod label the injector stamps on a pod whose sidecar it opened for scraping
@@ -565,6 +567,9 @@ pub fn parse_sidecar_metrics_allowed_cidrs(raw: Option<&str>) -> Result<Vec<Stri
 /// or `None` when the sidecar admin listener stays on loopback.
 struct SidecarMetricsScrape {
     bind_address: &'static str,
+    /// The loopback address the exec health probes dial: one the bind always
+    /// serves, whatever the pod's `net.ipv6.bindv6only`.
+    probe_host: &'static str,
     admin_allowed_cidrs: String,
     metrics_allowed_cidrs: String,
 }
@@ -578,15 +583,18 @@ fn sidecar_metrics_scrape(config: &InjectorConfig) -> Option<SidecarMetricsScrap
     // An IPv6 source needs the IPv6 wildcard, which also accepts IPv4 on a
     // dual-stack pod; an IPv4-only list keeps the IPv4 wildcard so a pod without
     // IPv6 never fails to bind. Loopback stays admitted for the exec health
-    // probe, which connects to 127.0.0.1.
-    let (bind_address, loopback) = if ipv6 {
-        ("::", "127.0.0.1/32,::1/128")
+    // probe. The admin listener leaves `IPV6_V6ONLY` to the pod's
+    // `net.ipv6.bindv6only`, so with that set the `::` wildcard refuses
+    // 127.0.0.1: the probe then dials `::1`, which `::` always serves.
+    let (bind_address, probe_host, loopback) = if ipv6 {
+        ("::", "::1", "127.0.0.1/32,::1/128")
     } else {
-        ("0.0.0.0", "127.0.0.1/32")
+        ("0.0.0.0", SIDECAR_PROBE_LOOPBACK_HOST, "127.0.0.1/32")
     };
     let metrics_allowed_cidrs = metrics.allowed_cidrs.join(",");
     Some(SidecarMetricsScrape {
         bind_address,
+        probe_host,
         admin_allowed_cidrs: format!("{loopback},{metrics_allowed_cidrs}"),
         metrics_allowed_cidrs,
     })
@@ -2213,6 +2221,8 @@ fn sidecar_container(
     namespace: &str,
     app_probes: &BTreeMap<String, AppProbeSpec>,
 ) -> Value {
+    let probe_host = sidecar_metrics_scrape(config)
+        .map_or(SIDECAR_PROBE_LOOPBACK_HOST, |scrape| scrape.probe_host);
     // The sidecar normally drops ALL capabilities (it runs as PROXY_UID). UDP
     // TPROXY capture is the exception (the capture listener binds an
     // `IP_TRANSPARENT` UDP socket, which on Linux needs `NET_ADMIN`). Sidecar UDP
@@ -2256,10 +2266,12 @@ fn sidecar_container(
         ],
         "restartPolicy": "Always",
         "startupProbe": sidecar_exec_health_probe(
+            probe_host,
             SIDECAR_STARTUP_PROBE_PERIOD_SECONDS,
             SIDECAR_STARTUP_PROBE_FAILURE_THRESHOLD,
         ),
         "readinessProbe": sidecar_exec_health_probe(
+            probe_host,
             SIDECAR_READINESS_PROBE_PERIOD_SECONDS,
             SIDECAR_READINESS_PROBE_FAILURE_THRESHOLD,
         ),
@@ -2343,9 +2355,10 @@ patch Kubernetes would reject"
 /// Exec probe against loopback admin `/health` (not `/live`). Mesh sets
 /// `startup_ready` only after the first admissible slice is applied and
 /// capture listeners are bound, so this probe stays unready until traffic
-/// can actually be served. Exec targets 127.0.0.1 inside the container and
-/// therefore is not captured by inbound iptables redirect.
-fn sidecar_exec_health_probe(period_seconds: u64, failure_threshold: u64) -> Value {
+/// can actually be served. Exec targets loopback inside the container and
+/// therefore is not captured by inbound iptables redirect: 127.0.0.1, or ::1
+/// when an opted-in scrape binds the admin listener to `::` (issue #8057).
+fn sidecar_exec_health_probe(host: &str, period_seconds: u64, failure_threshold: u64) -> Value {
     json!({
         "exec": {
             "command": [
@@ -2354,7 +2367,7 @@ fn sidecar_exec_health_probe(period_seconds: u64, failure_threshold: u64) -> Val
                 "-p",
                 SIDECAR_HEALTH_ADMIN_PORT,
                 "--host",
-                "127.0.0.1"
+                host
             ]
         },
         "periodSeconds": period_seconds,

@@ -401,8 +401,9 @@ workloads share them. Render fails without `allowedCidrs`, with a `/0` entry,
 without `injector.enabled`, or without `meshExporter.enabled`. Re-create
 already-injected pods to pick it up.
 
-Every mesh request and TCP series carries `reporter="source"` or
-`reporter="destination"` (the side of the hop that recorded it). A Sidecar
+Every mesh request series and the four TCP lifecycle and byte counters carry
+`reporter="source"` or `reporter="destination"` (the side of the hop that
+recorded it); `ferrum_mesh_tcp_egress_connections_total` does not. A Sidecar
 mesh records each call on both sides, so the bundled dashboards never sum the
 two: mesh-overview has a `Reporter` variable (default `source`), and the
 policy-deny panels and alert take the larger side per SPIFFE principal pair

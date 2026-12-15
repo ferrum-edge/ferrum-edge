@@ -153,6 +153,20 @@ fn init_script(ops: &[Value]) -> &str {
         .expect("init script")
 }
 
+/// The `--host` each exec health probe dials.
+fn probe_hosts(sidecar: &Value) -> [&str; 2] {
+    ["startupProbe", "readinessProbe"].map(|probe| {
+        let command = sidecar[probe]["exec"]["command"]
+            .as_array()
+            .expect("exec probe command");
+        let host = command
+            .iter()
+            .position(|arg| arg == "--host")
+            .expect("--host flag");
+        command[host + 1].as_str().expect("host")
+    })
+}
+
 const ADMIN_INBOUND_RETURN: &str = "FERRUM_MESH_INBOUND -p tcp --dport 9000 -j RETURN";
 
 #[test]
@@ -168,6 +182,7 @@ fn unset_keeps_the_sidecar_admin_listener_on_loopback() {
     for name in SCRAPE_ENV {
         assert_eq!(env_value(sidecar, name), None, "{name} must stay unset");
     }
+    assert_eq!(probe_hosts(sidecar), ["127.0.0.1", "127.0.0.1"]);
     assert_eq!(
         sidecar["ports"],
         json!([
@@ -198,6 +213,7 @@ fn allowed_cidrs_open_the_admin_listener_to_those_sources_only() {
         env_value(sidecar, "FERRUM_ADMIN_BIND_ADDRESS"),
         Some("0.0.0.0")
     );
+    assert_eq!(probe_hosts(sidecar), ["127.0.0.1", "127.0.0.1"]);
     // Loopback stays admitted: the exec health probe connects to 127.0.0.1.
     assert_eq!(
         env_value(sidecar, "FERRUM_ADMIN_ALLOWED_CIDRS"),
@@ -329,6 +345,9 @@ fn an_ipv6_source_binds_the_ipv6_wildcard_and_admits_both_loopbacks() {
     let ops = admit(&config);
     let sidecar = sidecar(&ops);
     assert_eq!(env_value(sidecar, "FERRUM_ADMIN_BIND_ADDRESS"), Some("::"));
+    // With `net.ipv6.bindv6only=1` the `::` wildcard refuses 127.0.0.1, so the
+    // probes dial the IPv6 loopback, which `::` always serves.
+    assert_eq!(probe_hosts(sidecar), ["::1", "::1"]);
     assert_eq!(
         env_value(sidecar, "FERRUM_ADMIN_ALLOWED_CIDRS"),
         Some("127.0.0.1/32,::1/128,10.42.0.0/16,fd00:42::/64")
