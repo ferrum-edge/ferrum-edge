@@ -2407,3 +2407,77 @@ fn destination_rule_consistent_hash_ring_tuning_is_reported_as_deferred() {
         "a consistentHash without ring tuning has nothing deferred"
     );
 }
+fn virtual_service_deferred_fields(route: Value) -> (Vec<String>, String) {
+    let obj = object(
+        "networking.istio.io/v1",
+        "VirtualService",
+        "web",
+        json!({
+            "hosts": ["web.default.svc.cluster.local"],
+            "http": [route]
+        }),
+    );
+    let updates = plan_istio_status_updates(&[obj], options());
+    let update = update_for(&updates, "VirtualService", "web");
+    let condition = find_condition(
+        update.status["conditions"].as_array().unwrap(),
+        "FerrumAccepted",
+    );
+    let deferred = update.ferrum_detail.as_ref().unwrap()["translation"]["deferred_fields"]
+        .as_array()
+        .map(|fields| {
+            fields
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    (deferred, condition["status"].as_str().unwrap().to_string())
+}
+
+/// Issue #7862: no HTTP route selects a DestinationRule subset, so a subset
+/// split must be reported, not accepted as if it were applied.
+#[test]
+fn virtual_service_http_destination_subset_is_reported_deferred() {
+    let (deferred, accepted) = virtual_service_deferred_fields(json!({
+        "route": [
+            { "destination": { "host": "web.default.svc.cluster.local", "subset": "v1", "port": { "number": 80 } }, "weight": 90 },
+            { "destination": { "host": "web.default.svc.cluster.local", "subset": "v2", "port": { "number": 80 } }, "weight": 10 }
+        ]
+    }));
+    assert_eq!(
+        accepted, "True",
+        "the rest of the VirtualService still applies"
+    );
+    assert!(
+        deferred
+            .iter()
+            .any(|field| field.starts_with("http[].route[].destination.subset ")),
+        "the ignored subset must be reported: {deferred:?}"
+    );
+
+    // A header-matched route to one subset is reported the same way.
+    let (deferred, _) = virtual_service_deferred_fields(json!({
+        "match": [{ "headers": { "x-canary": { "exact": "true" } } }],
+        "route": [{ "destination": { "host": "web.default.svc.cluster.local", "subset": "v2" } }]
+    }));
+    assert!(
+        deferred
+            .iter()
+            .any(|field| field.starts_with("http[].route[].destination.subset ")),
+        "{deferred:?}"
+    );
+}
+
+#[test]
+fn virtual_service_http_route_without_subset_reports_no_subset_deferral() {
+    let (deferred, accepted) = virtual_service_deferred_fields(json!({
+        "route": [{ "destination": { "host": "web.default.svc.cluster.local", "port": { "number": 80 } } }]
+    }));
+    assert_eq!(accepted, "True");
+    assert!(
+        !deferred.iter().any(|field| field.contains("subset")),
+        "{deferred:?}"
+    );
+}

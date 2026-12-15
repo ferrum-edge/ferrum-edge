@@ -838,6 +838,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   router's `x-path-param-*` captures and consumer assertions reached the
   backend. They are now ignored with the same folded (`_` = `-`,
   case-insensitive) ownership rules `request_transformer` applies to its rules.
+- Kubernetes mesh: a VirtualService `http[]` route that names a
+  DestinationRule subset (`route[].destination.subset`) is now reported in
+  `status.ferrum.translation.deferred_fields` and logged at translation.
+  Ferrum does not select subsets from HTTP routes, so such a route is served
+  by every endpoint of the destination Service; the status previously reported
+  nothing, so a 90/10 subset canary looked applied while traffic split evenly
+  across all pods (#7862).
+
 - **An Istio `ServiceEntry` port declared `protocol: HTTPS` gets TLS at the
   EgressGateway.** The Kubernetes Istio translator classified `HTTPS` as an
   unrecognized protocol, so the EgressGateway dialed such a port in plaintext
