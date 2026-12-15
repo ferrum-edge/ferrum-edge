@@ -216,6 +216,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the external renewal until it has renewed each one. See
   [the upgrade guide](docs/upgrade_guide.md#acme-auto-renew-is-refused-on-a-build-without-the-acme-feature-7705).
 
+- **Node-agent: the admin listener's loopback warning is logged.** With `FERRUM_NODE_AGENT_ADMIN_ENABLED=true` and neither `FERRUM_ADMIN_ALLOWED_CIDRS` nor `FERRUM_ADMIN_BIND_ADDRESS`, the listener stayed on loopback without the documented `warn!` naming the two opt-ins, because the warning only fired when a non-loopback bind was pinned back. It now fires for every bind with neither opt-in. (#7785)
+
 - **`ai_federation` / `ai_stream_router` diagnostics name the rule that failed
   (#7664).** An invalid `model_patterns` glob was reported as "at most 128
   model globs" and an over-long `tool_calls[].id` / `tool_call_id` as
@@ -647,7 +649,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     backend attempt span records it as `client_disconnect` instead of
     `read_write_timeout`.
 
-- **Node-agent: the admin listener's loopback warning is logged.** With `FERRUM_NODE_AGENT_ADMIN_ENABLED=true` and neither `FERRUM_ADMIN_ALLOWED_CIDRS` nor `FERRUM_ADMIN_BIND_ADDRESS`, the listener stayed on loopback without the documented `warn!` naming the two opt-ins, because the warning only fired when a non-loopback bind was pinned back. It now fires for every bind with neither opt-in. (#7785)
+- **The published images now ship the default admin audit spool directory
+  (#7677).** `/var/lib/ferrum/audit-spool` (the `FERRUM_ADMIN_AUDIT_SPOOL_DIR`
+  default) did not exist in `Dockerfile` / `Dockerfile.release` images and the
+  non-root user could not create it, so `FERRUM_ADMIN_AUDIT_ENABLED=true` fell
+  back to memory-only delivery, and a named volume mounted at that path was
+  created root-owned. Both images now pre-create it owned by `65532:65532`
+  with mode `0700`, like `/data`. A volume an older image already created
+  there keeps its root ownership; see `docs/docker.md`.
 
 - **`body_validator` accepts JSON Schemas up to its documented 32-level depth
   (#7670).** The generic 10-level plugin-config depth check ran first, so any
@@ -662,6 +671,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two hex digits (`%ZZ`, `%`, `a%2`) was decoded leniently and silently matched
   nothing; it now gets the documented `400`, like invalid UTF-8 already did.
   Malformed unknown parameter names are still ignored.
+
+- **Injected sidecars can hold a workload identity and present a JWT key id
+  (#7860).** The injector derived `FERRUM_MESH_WORKLOAD_SPIFFE_ID` but gave
+  the sidecar no identity source, so every injected sidecar exited with "mesh
+  mode has no workload identity", and it had no way to pass
+  `FERRUM_CP_DP_GRPC_JWT_KEY_ID`, which a trust-bundle (multi-namespace) control
+  plane requires. New injector settings
+  `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH` /
+  `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER` (with `_MOUNT_PATH` and
+  `_FILE_NAME`) mount the SPIRE Agent socket read-only into the sidecar and set
+  `FERRUM_MESH_CA_BACKEND=spire_agent`; `FERRUM_INJECTOR_JWT_KEY_ID` or
+  `FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY` injects the key id, as a value or from the
+  signing-secret Secret. All are opt-in; existing injector configurations
+  produce the same patch as before.
 
 - **Security: a hostless and a hostname Gateway API route on one path no
   longer stop every data plane from taking new configuration.** An HTTPRoute
@@ -679,6 +702,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same path. Such a pair was never served before (the configuration froze), but
   operators should know that a hostless default route and a hostname route on
   the same path and port are not both served.
+
+- **Container images no longer preset the listener port variables (#7676).**
+  The published images (`Dockerfile.release`, and the `-ebpf` / `-ebpf-tools`
+  images) set `FERRUM_PROXY_HTTP_PORT`, `FERRUM_PROXY_HTTPS_PORT`,
+  `FERRUM_ADMIN_HTTP_PORT` and `FERRUM_ADMIN_HTTPS_PORT` in their environment.
+  As process environment they outranked `ferrum.conf`, conflicted with a
+  `FERRUM_<PORT>_FILE` (or `_VAULT` / `_AWS` / `_AZURE` / `_GCP`) source, and
+  made the node-agent admin opt-in without TLS fail on the inherited
+  `FERRUM_ADMIN_HTTPS_PORT`. The presets are removed; the binary defaults are
+  the same ports (`8000`, `8443`, `9000`, `9443`), so a container that sets its
+  ports with `-e`, chart values or not at all listens exactly as before.
+  **Upgrade note:** a port key in a mounted settings file was ignored up to
+  1.1.1 and now takes effect, so published ports, Service `targetPort`s and
+  probes must match it. The built-in `HEALTHCHECK` does not see a file passed
+  to `run -s`; select the settings file with `FERRUM_CONF_PATH` so the probe
+  uses the gateway's admin port. See `docs/upgrade_guide.md`.
 
 - **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
   `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
