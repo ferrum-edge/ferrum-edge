@@ -1402,6 +1402,62 @@ async fn global_alt_svc_waits_for_a_started_quic_listener() {
 }
 
 #[tokio::test]
+async fn global_alt_svc_advertises_the_configured_public_port() {
+    use ferrum_edge::config::env_config::EnvConfig;
+    use ferrum_edge::dns::{DnsCache, DnsConfig};
+    use ferrum_edge::proxy::ProxyState;
+
+    // Issue #7611: a Kubernetes Service publishes UDP 443 and maps it to the
+    // 8443 bind port. Alt-Svc must name the port clients can reach, not the
+    // bind port, while the listener-started gate and the per-frontend-port
+    // selection keep keying on the bind ports.
+    let build = |advertised: u16| {
+        let env_config = EnvConfig {
+            enable_http3: true,
+            proxy_https_port: 8443,
+            http3_advertised_port: advertised,
+            ..Default::default()
+        };
+        let (state, _) = ProxyState::new(
+            config(vec![proxy("api", None)], Vec::new()),
+            DnsCache::new(DnsConfig::default()),
+            env_config,
+            None,
+            None,
+        )
+        .expect("test proxy state should build");
+        state
+    };
+
+    let state = build(443);
+    assert!(
+        state.alt_svc_for_frontend_port(Some(8443)).is_none(),
+        "the advertised port never bypasses the listener-started gate"
+    );
+    state.set_h3_listener_started(true);
+    let http_port = state.env_config.proxy_http_port;
+    for port in [None, Some(8443), Some(http_port)] {
+        assert_eq!(
+            state.alt_svc_for_frontend_port(port).as_deref(),
+            Some("h3=\":443\"; ma=86400"),
+            "frontend port {port:?} advertises the public QUIC port"
+        );
+    }
+    assert!(
+        state.alt_svc_for_frontend_port(Some(443)).is_none(),
+        "443 is not a local listener; it resolves like any unbound Gateway API port"
+    );
+
+    // `0` (default) keeps advertising the bind port.
+    let state = build(0);
+    state.set_h3_listener_started(true);
+    assert_eq!(
+        state.alt_svc_for_frontend_port(Some(8443)).as_deref(),
+        Some("h3=\":8443\"; ma=86400")
+    );
+}
+
+#[tokio::test]
 async fn the_gateway_advertises_http3_where_a_timed_rule_is_served() {
     use ferrum_edge::config::env_config::EnvConfig;
     use ferrum_edge::dns::{DnsCache, DnsConfig};

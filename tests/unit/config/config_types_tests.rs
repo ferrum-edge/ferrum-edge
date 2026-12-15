@@ -2953,6 +2953,58 @@ fn test_unique_credentials_array_duplicate_keyauth_across_consumers() {
     assert!(err[0].contains("Duplicate keyauth API key"));
 }
 
+/// Issue #7688: a key repeated inside one consumer's own keyauth array is not a
+/// cross-consumer collision (the Admin API stores it, and restore must accept
+/// the backup); another consumer reusing it still is.
+#[test]
+fn test_unique_credentials_keyauth_repeat_within_one_consumer_is_allowed() {
+    let mut c1 = make_consumer("c1", "alice");
+    c1.credentials.insert(
+        "keyauth".into(),
+        serde_json::json!([{"key": "key-rep-0123456789"}, {"key": "key-rep-0123456789"}]),
+    );
+    let mut config = empty_config();
+    config.consumers = vec![c1.clone()];
+    assert!(config.validate_unique_consumer_credentials().is_ok());
+
+    let mut c2 = make_consumer("c2", "bob");
+    c2.credentials.insert(
+        "keyauth".into(),
+        serde_json::json!([{"key": "key-rep-0123456789"}]),
+    );
+    config.consumers = vec![c1.clone(), c2.clone()];
+    let err = config.validate_unique_consumer_credentials().unwrap_err();
+    assert_eq!(err.len(), 1, "{err:?}");
+    assert!(err[0].contains("\"c2\" (conflicts with consumer \"c1\")"));
+
+    // The other order: the repeating consumer comes second.
+    config.consumers = vec![c2, c1];
+    let err = config.validate_unique_consumer_credentials().unwrap_err();
+    assert_eq!(err.len(), 1, "{err:?}");
+    assert!(!err[0].contains("key-rep-0123456789"));
+}
+
+/// Same-consumer is decided by identity, not by id: two consumers that share
+/// an id in different namespaces and claim one key still conflict.
+#[test]
+fn test_unique_credentials_keyauth_same_id_other_namespace_still_conflicts() {
+    let mut c1 = make_consumer("shared-id", "alice");
+    c1.credentials.insert(
+        "keyauth".into(),
+        serde_json::json!([{"key": "key-ns-0123456789"}]),
+    );
+    let mut c2 = make_consumer("shared-id", "alice");
+    c2.namespace = "tenant-b".to_string();
+    c2.credentials.insert(
+        "keyauth".into(),
+        serde_json::json!([{"key": "key-ns-0123456789"}]),
+    );
+    let mut config = empty_config();
+    config.consumers = vec![c1, c2];
+    let err = config.validate_unique_consumer_credentials().unwrap_err();
+    assert_eq!(err.len(), 1, "{err:?}");
+}
+
 #[test]
 fn test_unique_credentials_array_no_duplicate() {
     let mut c1 = make_consumer("c1", "alice");

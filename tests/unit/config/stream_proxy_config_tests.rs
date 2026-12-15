@@ -1075,21 +1075,55 @@ fn shared_sni_port_rejects_mixed_passthrough() {
     );
 }
 
-/// `hosts` is a TLS `server_name` predicate. On a listener that terminates or
-/// re-originates crypto it can never be read, and silently ignoring it made an
-/// operator believe the listener admitted one hostname when it admitted every
-/// connection on the port. It is now a field-specific rejection.
+/// Terminating-TLS stream listeners (`tcp` / `tcps` with `frontend_tls: true`)
+/// peek the ClientHello SNI non-destructively before `TlsAcceptor::accept()`,
+/// route by `hosts`, and verify post-handshake `server_name()`, so `hosts` is
+/// a genuine enforceable predicate (e.g. Gateway API `TLSRoute` Terminate mode).
 #[test]
-fn hosts_on_a_terminating_stream_listener_is_rejected_not_ignored() {
-    let mut terminating = make_stream_proxy("tls-term", BackendScheme::Tcp, 8443);
-    terminating.frontend_tls = true;
-    terminating.hosts = vec!["a.example.com".to_string()];
+fn hosts_on_a_terminating_stream_listener_is_accepted_and_shared_homogeneously() {
+    let mut a = make_stream_proxy("tls-term-a", BackendScheme::Tcp, 8443);
+    a.frontend_tls = true;
+    a.hosts = vec!["a.example.com".to_string()];
 
-    let errors = test_config(vec![terminating])
-        .validate_stream_proxies()
-        .expect_err("inert hosts must not be silently accepted");
+    let mut b = make_stream_proxy("tls-term-b", BackendScheme::Tcp, 8443);
+    b.frontend_tls = true;
+    b.hosts = vec!["b.example.com".to_string()];
+
     assert!(
-        errors.iter().any(|e| e.contains("cannot route by SNI")),
+        test_config(vec![a.clone()])
+            .validate_stream_proxies()
+            .is_ok(),
+        "single terminating TLS stream proxy with hosts must be accepted"
+    );
+    assert!(
+        test_config(vec![a.clone(), b.clone()])
+            .validate_stream_proxies()
+            .is_ok(),
+        "homogeneous terminating TLS SNI group must be accepted"
+    );
+
+    // Mixing terminating and plain TCP on one port must still be rejected.
+    let mut plain = make_stream_proxy("plain-b", BackendScheme::Tcp, 8443);
+    plain.hosts = vec!["b.example.com".to_string()];
+    let errors = test_config(vec![a.clone(), plain])
+        .validate_stream_proxies()
+        .expect_err("mixed frontend_tls on one port must be rejected");
+    assert!(
+        errors.iter().any(|e| e.contains("mixes frontend_tls")),
+        "{errors:?}"
+    );
+
+    // Mixing terminating and passthrough on one port must still be rejected.
+    let mut pt = make_stream_proxy("pt-b", BackendScheme::Tcp, 8443);
+    pt.passthrough = true;
+    pt.hosts = vec!["b.example.com".to_string()];
+    let errors = test_config(vec![a, pt])
+        .validate_stream_proxies()
+        .expect_err("mixed passthrough and terminating TLS on one port must be rejected");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("mixes passthrough and non-passthrough")),
         "{errors:?}"
     );
 }
@@ -1164,12 +1198,24 @@ fn opaque_tls_sni_plane_membership_truth_table() {
     let mut terminating = make_stream_proxy("term", BackendScheme::Tcp, 8443);
     terminating.frontend_tls = true;
     assert!(!terminating.joins_opaque_tls_sni_plane());
+    assert!(terminating.joins_terminating_tls_sni_plane());
+    assert!(terminating.joins_tls_sni_plane());
 
     let originating = make_stream_proxy("tcps", BackendScheme::Tcps, 8443);
     assert!(!originating.joins_opaque_tls_sni_plane());
+    assert!(!originating.joins_terminating_tls_sni_plane());
+    assert!(!originating.joins_tls_sni_plane());
+
+    let mut terminating_tcps = make_stream_proxy("term-tcps", BackendScheme::Tcps, 8443);
+    terminating_tcps.frontend_tls = true;
+    assert!(!terminating_tcps.joins_opaque_tls_sni_plane());
+    assert!(terminating_tcps.joins_terminating_tls_sni_plane());
+    assert!(terminating_tcps.joins_tls_sni_plane());
 
     let udp = make_stream_proxy("udp", BackendScheme::Udp, 8443);
     assert!(!udp.joins_opaque_tls_sni_plane());
+    assert!(!udp.joins_terminating_tls_sni_plane());
+    assert!(!udp.joins_tls_sni_plane());
 
     let mut udp_passthrough = make_stream_proxy("udp-pt", BackendScheme::Dtls, 8443);
     udp_passthrough.passthrough = true;

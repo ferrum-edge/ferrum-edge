@@ -192,7 +192,7 @@ info:
     unbounded header block per stream. A connection that neither delivers a new
     request nor holds one in flight for a whole
     `FERRUM_HTTP_HEADER_READ_TIMEOUT_SECONDS` window is closed.
-  version: 1.1.0
+  version: 1.1.1
   license:
     name: PolyForm Noncommercial 1.0.0
     url: https://polyformproject.org/licenses/noncommercial/1.0.0
@@ -1010,7 +1010,8 @@ paths:
         (3) the shared ACME account store (`acme-accounts.json` via
         `certificate.account_id`), creating a new account only when none are available.
         Finalize the returned
-        order after the selected challenge is reachable. The same HTTPS,
+        order after the selected challenge is reachable; that finalize replaces
+        the existing certificate record without `allow_overwrite`. The same HTTPS,
         same-origin, shared 30-second fresh-DNS/TCP deadline, 64-address DNS limit,
         public-egress checks, and 1 MiB streaming response cap used for initial
         issuance apply to this renewal. An explicit `id` that names an existing
@@ -2963,7 +2964,7 @@ paths:
                     connected_data_planes: 2
                     data_planes:
                       - node_id: "abc-123"
-                        version: "1.1.0"
+                        version: "1.1.1"
                         namespace: ferrum
                         status: online
                         connected_at: "2025-01-15T10:30:00Z"
@@ -2978,7 +2979,7 @@ paths:
                           deny_cidr_overrides_present: false
                           public_only_guaranteed: true
                       - node_id: "def-456"
-                        version: "1.1.0"
+                        version: "1.1.1"
                         namespace: staging
                         status: online
                         connected_at: "2025-01-15T10:31:00Z"
@@ -3002,7 +3003,7 @@ paths:
                     connected_mesh_nodes: 1
                     mesh_nodes:
                       - node_id: "mesh-789"
-                        version: "1.1.0"
+                        version: "1.1.1"
                         namespace: ferrum
                         status: online
                         connected_at: "2025-01-15T10:32:00Z"
@@ -5784,6 +5785,12 @@ paths:
 
         Falls back to the in-memory cached configuration when the database is
         unavailable, indicated by the `X-Data-Source: cached` response header.
+        This includes a full export whose namespace config admission lease
+        cannot be acquired because the datastore is unreachable; the cached
+        export omits `api_specs`. A full database-backed export instead returns
+        `503` when another writer holds that lease for the whole acquisition
+        window, or when the acquisition fails and the cached config is missing
+        or holds no resources in the requested namespace.
 
         A durable security audit record is always admitted before the
         unredacted body is released (independent of
@@ -5950,9 +5957,21 @@ paths:
         namespace holds specs require `?confirm_api_spec_deletion=true` in
         addition to `?confirm=true`.
 
+        An unconditional restore (no `If-Match`) on a store that cannot commit
+        it atomically (standalone MongoDB: neither `FERRUM_MONGO_REPLICA_SET`
+        nor a `?replicaSet=` URL option) is refused with `409` before anything
+        is deleted unless the request also carries `?confirm_non_atomic=true`.
+        Without multi-document transactions the proxies, plugin configs and
+        their associations are written in separate steps, so a gateway or data
+        plane that reloads during the restore may briefly serve routes without
+        their plugins. The clear deletes proxies before plugin configs and the
+        import writes global and proxy-group plugin configs (except
+        named-schema participants) before proxies; this narrows the window but
+        does not close it, and a route's proxy-scoped plugins still follow it.
+
         Accepts the same JSON format produced by `GET /backup`. Resources are
-        imported in dependency order (consumers & upstreams first, then proxies,
-        then plugin configs, then API specs). Every restored proxy, consumer,
+        imported in dependency order (consumers & upstreams first, then proxies
+        with their plugin configs and associations, then API specs). Every restored proxy, consumer,
         plugin config, and upstream must carry a non-empty `id` — the ids
         `GET /backup` always emits. `POST /batch` auto-generates omitted ids;
         restore does not, because repeating the same body would otherwise
@@ -6072,6 +6091,23 @@ paths:
             versioned `api_specs` section while the target namespace currently
             holds API specs. Without it, restore returns `409 Conflict` and
             deletes nothing.
+          schema:
+            type: boolean
+            enum: [true]
+        - name: confirm_non_atomic
+          in: query
+          required: false
+          description: |
+            Required (as `true`) for an unconditional restore (no `If-Match`)
+            on a store that cannot commit it atomically: standalone MongoDB
+            (neither `FERRUM_MONGO_REPLICA_SET` nor a `?replicaSet=` URL
+            option). Without it, restore returns `409 Conflict` and deletes
+            nothing, because a gateway or data plane that reloads during the
+            per-family writes may briefly serve routes without their plugins,
+            including authentication and access control. Ignored on stores
+            that commit atomically. A conditional restore (`If-Match`) on
+            standalone MongoDB is refused with `501` whether or not this
+            parameter is present.
           schema:
             type: boolean
             enum: [true]
@@ -6205,22 +6241,30 @@ paths:
           $ref: "#/components/responses/RequestTimeout"
         "409":
           description: >-
-            Restore refused because the backup omits the versioned `api_specs`
-            section while the target namespace currently holds API specs.
-            Nothing was deleted. Retry with `confirm_api_spec_deletion=true` or
-            restore from a backup that includes `api_specs`.
+            Restore refused before anything was deleted. Either the backup
+            omits the versioned `api_specs` section while the target namespace
+            currently holds API specs (retry with
+            `confirm_api_spec_deletion=true` or restore from a backup that
+            includes `api_specs`; the body carries `api_specs_at_risk`), or the
+            store cannot commit an unconditional restore atomically
+            (standalone MongoDB; retry with
+            `confirm_non_atomic=true` while no live gateway polls the database,
+            or configure a replica set). `confirmation_required` names the
+            query parameter that admits the restore.
           content:
             application/json:
               schema:
                 type: object
-                required: [error, api_specs_at_risk, confirmation_required]
+                required: [error, confirmation_required]
                 properties:
                   error:
                     type: string
                   api_specs_at_risk:
                     type: integer
+                    description: Present only on the `api_specs` refusal.
                   confirmation_required:
                     type: string
+                    enum: [confirm_api_spec_deletion=true, confirm_non_atomic=true]
                     example: confirm_api_spec_deletion=true
         "413":
           description: Request body too large (default max 100 MiB, configurable via FERRUM_ADMIN_RESTORE_MAX_BODY_SIZE_MIB), or on MongoDB backends a serialized `api_specs` document in a conditional restore exceeds the ~15 MiB BSON preflight limit
@@ -6239,7 +6283,11 @@ paths:
             admission guard is available. Guard contention or an intentionally
             retained uncertain operation instead returns the stable retryable
             namespace-admission error. Database mode with
-            `FERRUM_ADMIN_READ_ONLY=true` still returns `403`.
+            `FERRUM_ADMIN_READ_ONLY=true` still returns `403`. Once a database
+            poll has failed, the admin write gate refuses the restore before it
+            starts with `{"error": "Database is currently unavailable — admin
+            API is temporarily read-only", "failure_class": "connectivity"}`
+            until a poll succeeds; existing config was NOT deleted.
 
             When admission is lost after the clear committed (before import
             starts, during import rollback reacquisition, or after an
@@ -10771,6 +10819,16 @@ components:
             - no_durable_spool
             - destination_mismatch
             - prepare_failed
+        failure_class:
+          type: string
+          enum: [connectivity, data_integrity]
+          description: |
+            Retryability class. `connectivity` is present on the `503` the
+            admin write gate returns for every config-database mutation
+            (CRUD, specs, batch, restore) while the database is marked
+            unavailable after a failed poll, before the handler runs (issue
+            #7719), and on restore aborts caused by an unreachable database.
+            `data_integrity` marks stored data that could not be decoded.
         applied:
           type: boolean
           description: |
@@ -11176,7 +11234,13 @@ components:
         allow_overwrite:
           type: boolean
           default: false
-          description: Replace an existing ACME certificate record with the target id.
+          description: >-
+            Replace an existing ACME certificate record with the target id. Not
+            needed when the order re-issues that record (its own
+            `certificate_id`, the same ACME directory and the same domain set),
+            which is what `POST /admin/tls/acme/renew/{cert_id}` creates. Without
+            it, any other existing record returns `409` before any directory
+            request.
         allow_expired:
           type: boolean
           default: false
@@ -12048,17 +12112,18 @@ components:
 
 
             For stream-family proxies (`tcp`, `tcps`, `udp`, `dtls`), `hosts` is
-            the TLS/DTLS `server_name` (SNI) route predicate. It is accepted
-            only on an opaque listener that terminates nothing — `passthrough:
-            true`, or `backend_scheme: tcp` with `frontend_tls: false` — because
-            only such a listener can read a ClientHello. Setting it on a
-            terminating (`frontend_tls: true`), backend-TLS-originating
-            (`tcps`), or non-passthrough `udp`/`dtls` proxy is rejected with a
-            field-specific 400 rather than silently ignored. Proxies sharing one
-            `listen_port` resolve in a fixed tier order (exact host, wildcard,
-            then the single empty-`hosts` catch-all); admission rejects a tie
-            inside one tier, more than one catch-all, and mixed `passthrough`
-            on a port.
+            the TLS/DTLS `server_name` (SNI) route predicate. It is accepted on
+            opaque listeners (`passthrough: true`, or `backend_scheme: tcp` with
+            `frontend_tls: false`) and on terminating TCP/TCPS listeners
+            (`frontend_tls: true`, `passthrough: false`, such as Gateway API
+            `TLSRoute` Terminate mode). Setting it on a non-terminating
+            backend-TLS-originating (`tcps` with `frontend_tls: false`) or
+            non-passthrough `udp`/`dtls` proxy is rejected with a field-specific
+            400 rather than silently ignored. Proxies sharing one `listen_port`
+            resolve in a fixed tier order (exact host, wildcard, then the single
+            empty-`hosts` catch-all); admission rejects a tie inside one tier,
+            more than one catch-all, mixed `passthrough`, and mixed
+            `frontend_tls` on a port.
           examples:
             - ["api.example.com", "*.internal.example.com"]
         backend_scheme:
@@ -12379,11 +12444,14 @@ components:
             its own dedicated port; proxies may share one port only by forming a
             single shared listener — an opaque-TLS SNI group (all `passthrough:
             true`, or all opaque `tcp` listeners with at least one declaring
-            `hosts`) or an L4 `stream_match` group. Any other duplicate port is
-            rejected. In database mode, the Admin API also rejects ports that
-            conflict with gateway reserved ports (proxy/admin/gRPC listeners) or
-            are already bound on the host. In CP mode, local port checks are
-            skipped since stream proxies run on remote DP nodes.
+            `hosts`), a terminating-TLS SNI group (all `frontend_tls: true`,
+            `passthrough: false` `tcp`/`tcps` listeners with at least one
+            declaring `hosts`), or an L4 `stream_match` group. Any other
+            duplicate port is rejected. In database mode, the Admin API also
+            rejects ports that conflict with gateway reserved ports
+            (proxy/admin/gRPC listeners) or are already bound on the host. In
+            CP mode, local port checks are skipped since stream proxies run on
+            remote DP nodes.
 
             HTTP family: optional. When set, the proxy is port-scoped and only
             matches requests accepted on that frontend port (or the protocol-class
@@ -17240,6 +17308,19 @@ components:
             Maximum percentage of targets that may be passively ejected at the
             same time. When passive ejections exceed this cap, the earliest
             passive ejections are re-admitted first. Null means no cap.
+        min_health_percent:
+          type: [integer, "null"]
+          format: uint8
+          minimum: 0
+          maximum: 100
+          description: |
+            Minimum percentage of targets (0-100) that must remain healthy for
+            passive outlier detection to stay active (Istio
+            `outlierDetection.minHealthPercent`). When applying passive
+            ejections would leave the pool's healthy percentage strictly below
+            this floor, passive outlier ejections are disabled for that
+            selection and all passive-only ejections are re-admitted. Null or 0
+            disables the floor.
         consecutive_error_mode:
           type: boolean
           default: false
@@ -17256,13 +17337,43 @@ components:
           default: false
           description: |
             When true, the Istio consecutive-5xx detector is disabled
-            (`consecutive5xxErrors: 0`). Matching `unhealthy_status_codes` and
-            locally originated connection failures are ignored — Envoy's
-            default `splitExternalLocalOriginErrors=false` puts those
-            connection failures in the same 5xx bucket, and Ferrum has no
-            split local-origin bucket. Set automatically for translated
+            (`consecutive5xxErrors: 0`). Matching `unhealthy_status_codes` (and
+            locally originated connection failures when
+            `split_external_local_origin_errors` is false) do not increment the
+            5xx bucket. Gateway-error and split local-origin detectors, if
+            configured, remain independent. Set automatically for translated
             Istio DestinationRules that explicitly disable the 5xx detector.
             Direct native configuration may opt into the same sentinel.
+        consecutive_gateway_errors:
+          type: [integer, "null"]
+          format: uint32
+          minimum: 0
+          maximum: 16777215
+          description: |
+            Number of consecutive gateway errors (`502`, `503`, `504`, plus
+            locally originated connection errors when
+            `split_external_local_origin_errors` is false) before ejecting a
+            target (Istio `outlierDetection.consecutiveGatewayErrors`). Null or
+            0 disables the gateway-error bucket.
+        consecutive_local_origin_failures:
+          type: [integer, "null"]
+          format: uint32
+          minimum: 0
+          maximum: 16777215
+          description: |
+            Number of consecutive locally originated connection errors before
+            ejecting a target when `split_external_local_origin_errors` is true
+            (Istio `outlierDetection.consecutiveLocalOriginFailures`). Null or 0
+            disables the local-origin bucket; ignored when
+            `split_external_local_origin_errors` is false.
+        split_external_local_origin_errors:
+          type: boolean
+          default: false
+          description: |
+            When true, locally originated connection errors are tracked in the
+            dedicated `consecutive_local_origin_failures` bucket and excluded
+            from the external 5xx and gateway buckets (Istio
+            `outlierDetection.splitExternalLocalOriginErrors`).
 
     # ── Service Discovery ──────────────────────────────────────────
     ServiceDiscoveryConfig:
@@ -18797,7 +18908,10 @@ components:
         CP transport success, fenced/rejected snapshots, rejected deltas, and
         failed applies do not reset it; only an applied snapshot does. Once the
         age reaches `max_stale_seconds` while no control plane is authoritative
-        (`cp_authority: lost`), `stale` latches, `/health` reports
+        (`cp_authority: lost`), or once a connected CP has reported its own
+        configuration source unavailable for `max_stale_seconds` since its
+        last successful sync (`cp_source_stale_seconds`), `stale` latches,
+        `/health` reports
         `ready: false` with `status: "unavailable"`, and — under
         `stale_action: fail_closed` — new HTTP/1.1, HTTP/2, HTTP/3, TCP,
         UDP-session, and DTLS-session admissions are refused while
@@ -18821,6 +18935,7 @@ components:
           apply_failed_total,
           stale_transitions_total,
           cp_admission_refused_total,
+          cp_source_stale_seconds,
         ]
       properties:
         stale:
@@ -18836,6 +18951,7 @@ components:
               ok,
               awaiting_first_snapshot,
               cp_disconnected,
+              cp_source_unavailable,
               snapshot_stale,
               snapshot_rejected,
               snapshot_apply_failed,
@@ -18846,6 +18962,10 @@ components:
             trust side channel, or TLS staging); `snapshot_apply_failed` is one
             that was admitted and then failed to apply. `cp_disconnected` means
             no CP stream while the snapshot is still inside its bound.
+            `cp_source_unavailable` means a CP is connected but reports that
+            its own configuration source (database) is unavailable and it is
+            serving cached configuration, still inside the bound measured
+            from its last successful source sync.
         stale_action:
           type: string
           enum: [fail_closed, readiness_only]
@@ -18921,6 +19041,16 @@ components:
             `RESOURCE_EXHAUSTED` because a CP gRPC stream admission budget is
             saturated, since process start. Recorded as a reconnect, never as
             authority loss, so it never latches the bound.
+        cp_source_stale_seconds:
+          type: integer
+          format: uint64
+          description: >
+            While the attached CP reports its configuration source (database)
+            unavailable, how long ago that CP last loaded from it successfully;
+            `0` while the CP's source is reachable. The bound is measured from
+            that sync while a CP is connected or the DP is failing over, so a
+            CP serving cached configuration cannot keep the DP fresh
+            indefinitely (issue #7639).
 
     JwksTrustHealthSnapshot:
       type: object
@@ -20901,8 +21031,11 @@ components:
           items:
             $ref: "#/components/schemas/AdminMetricsCircuitBreaker"
           description: |
-            Circuit breaker states for direct-backend proxies (no `target`) and
-            per-upstream-target breakers (`target` = `host:port`). Only proxies
+            Circuit breaker states. Upstream-backed proxies and direct-backend
+            HTTP-family proxies report one breaker per `host:port` `target`.
+            A per-proxy breaker without `target` comes from a direct-backend
+            stream proxy (`tcp`, `tcps`, `udp`, `dtls`), or from an
+            upstream-backed proxy when no upstream target was selected. Only proxies
             with circuit breaker config that have been accessed appear here.
         health_check:
           $ref: "#/components/schemas/AdminMetricsHealthCheck"
@@ -20950,7 +21083,7 @@ components:
         ferrum_version:
           type: string
           description: Ferrum Edge binary version
-          example: "1.1.0"
+          example: "1.1.1"
         uptime_seconds:
           type: integer
           format: int64
@@ -21081,9 +21214,15 @@ components:
         - **open**: Failures exceeded threshold, requests rejected with 503
         - **half_open**: Timeout elapsed, limited probe requests allowed to test recovery
 
-        Direct-backend proxies (no upstream) emit one per-proxy entry without
-        `target`. Proxies with upstream targets emit one independent breaker per
-        target and include `target` as `host:port`.
+        Proxies with upstream targets emit one independent breaker per target
+        and include `target` as `host:port`. Direct-backend HTTP-family proxies
+        (`backend_scheme` `http`/`https`, including gRPC and WebSocket traffic)
+        are keyed by the dispatched backend `host:port` (normally
+        `backend_host:backend_port`) and report it as `target` too. A
+        per-proxy entry without `target` comes from a direct-backend stream
+        proxy (`tcp`, `tcps`, `udp`, `dtls`), or from an upstream-backed proxy
+        when no upstream target was selected (for example a service-discovered
+        upstream with no endpoints).
 
         Runtime cache keys are namespace-qualified; authenticated admin output
         keeps the original resource id in `proxy_id` and exposes `namespace`
@@ -21100,9 +21239,12 @@ components:
         target:
           type: string
           description: |
-            Upstream target `host:port` this breaker is scoped to. Present for
-            per-target (upstream) breakers; omitted for direct-backend
-            (per-proxy) breakers.
+            Target `host:port` this breaker is scoped to: the upstream target,
+            or the dispatched backend (normally `backend_host:backend_port`) for
+            a direct-backend HTTP-family proxy. Omitted for a per-proxy
+            breaker: a direct-backend stream proxy (`tcp`, `tcps`, `udp`,
+            `dtls`), or an upstream-backed proxy when no upstream target was
+            selected.
           example: "10.0.2.1:8080"
         state:
           type: string
@@ -22119,7 +22261,7 @@ components:
         ferrum_version:
           type: string
           description: Ferrum Edge binary version that produced this backup
-          example: "1.1.0"
+          example: "1.1.1"
         exported_at:
           type: string
           format: date-time
@@ -24721,7 +24863,8 @@ components:
         traffic. Observes HTTP/gRPC transaction summaries, TCP/UDP stream
         disconnect summaries, and WebSocket disconnect summaries, then sends
         Trigger/Resolve notifications to Slack, Microsoft Teams, Discord,
-        generic HTTP webhooks, or SMTP email. See docs/proxy_alerts.md.
+        PagerDuty, Opsgenie, generic HTTP webhooks, or SMTP email. See
+        docs/proxy_alerts.md.
 
         Unknown top-level keys are rejected. Present values must match their
         declared types (`enabled` boolean, `quiet_hours_utc` array,
@@ -24871,13 +25014,22 @@ components:
             type: slack
             webhook_url_env: FERRUM_PLUGIN_SECRET_ALERTS_SLACK_WEBHOOK
             channel_override: "#alerts-prod"
-          pagerduty_v2:
+          ops_pagerduty:
+            type: pagerduty
+            routing_key_env: FERRUM_PLUGIN_SECRET_PAGERDUTY_ROUTING_KEY
+            region: us
+          ops_opsgenie:
+            type: opsgenie
+            api_key_env: FERRUM_PLUGIN_SECRET_OPSGENIE_API_KEY
+            region: us
+            tags: [edge, prod]
+          custom_webhook:
             type: webhook
-            url_env: FERRUM_PLUGIN_SECRET_PAGERDUTY_EVENTS_URL
+            url_env: FERRUM_PLUGIN_SECRET_ALERTS_CUSTOM_WEBHOOK_URL
             method: POST
             headers:
               Content-Type: application/json
-            body_template: '{"routing_key":"$ROUTING_KEY","event_action":"${event_action}","dedup_key":"${incident_key}","payload":{"summary":"${rule_name}: ${reason}","source":"${proxy_name}","severity":"${severity}"}}'
+            body_template: '{"event_action":"${event_action}","dedup_key":"${incident_key}","summary":"${rule_name}: ${reason}","source":"${proxy_name}","severity":"error"}'
         rules:
           - name: proxy_5xx_spike
             enabled: true
@@ -24886,7 +25038,7 @@ components:
             threshold_percent: 5.0
             min_request_count: 100
             window_seconds: 60
-            channels: [ops_slack, pagerduty_v2]
+            channels: [ops_slack, ops_pagerduty, ops_opsgenie]
             cooldown_seconds: 300
             recovery:
               resolved_window_seconds: 300
@@ -24925,6 +25077,32 @@ components:
         this pattern is the enforceable constructor approximation
         (constructor also parses the URL and rejects a missing host).
 
+    ProxyAlertsNativeHttpUrl:
+      type: string
+      minLength: 1
+      format: uri
+      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]%\s\x00-\x1f\x7f-\x9f]+\]|[^/?#:\\%\s\x00-\x1f\x7f-\x9f]+)(?::0*(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[0-9]{1,4}))?(?:[/?#][^\s\x00-\x1f\x7f-\x9f]*)?$'
+      description: |
+        Strict HTTP or HTTPS URL for native channel overrides (such as
+        PagerDuty `api_url`). Requires a host without percent-encoding or
+        backslashes, optional 0..=65535 port (leading zeros permitted), no
+        `user:pass@` userinfo, and no whitespace or C0/C1 control characters.
+        `format: uri` is a Draft 2020-12 annotation; the constructor also
+        parses the URL to validate full hostname and IPv6 literal syntax.
+
+    ProxyAlertsBaseHttpUrl:
+      type: string
+      minLength: 1
+      format: uri
+      pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]%\s\x00-\x1f\x7f-\x9f]+\]|[^/?#:\\%\s\x00-\x1f\x7f-\x9f]+)(?::0*(?:6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[0-9]{1,4}))?(?:/[^?#\s\x00-\x1f\x7f-\x9f]*)?$'
+      description: |
+        HTTP or HTTPS base URL with a host (no percent-encoding or
+        backslashes), optional 0..=65535 port (leading zeros permitted), no
+        `user:pass@` userinfo, no whitespace or C0/C1 control characters, and
+        no query string or fragment. Used by native channels that append API
+        paths (such as Opsgenie `/v2/alerts`). The constructor additionally
+        parses the URL to validate full hostname and IPv6 literal syntax.
+
     ProxyAlertsEnvName:
       type: string
       minLength: 1
@@ -24957,6 +25135,8 @@ components:
         - $ref: "#/components/schemas/ProxyAlertsDiscordChannel"
         - $ref: "#/components/schemas/ProxyAlertsWebhookChannel"
         - $ref: "#/components/schemas/ProxyAlertsEmailChannel"
+        - $ref: "#/components/schemas/ProxyAlertsPagerDutyChannel"
+        - $ref: "#/components/schemas/ProxyAlertsOpsgenieChannel"
       discriminator:
         propertyName: type
         mapping:
@@ -24965,6 +25145,8 @@ components:
           discord: "#/components/schemas/ProxyAlertsDiscordChannel"
           webhook: "#/components/schemas/ProxyAlertsWebhookChannel"
           email: "#/components/schemas/ProxyAlertsEmailChannel"
+          pagerduty: "#/components/schemas/ProxyAlertsPagerDutyChannel"
+          opsgenie: "#/components/schemas/ProxyAlertsOpsgenieChannel"
 
     ProxyAlertsSlackChannel:
       type: object
@@ -25195,6 +25377,138 @@ components:
           maximum: 120000
           default: 10000
           description: Bounds each SMTP command/reply exchange, including DATA.
+
+    ProxyAlertsPagerDutyChannel:
+      type: object
+      additionalProperties: false
+      required: [type]
+      description: |
+        Native PagerDuty Events API v2 channel. Sends `trigger` and `resolve`
+        events correlated by `dedup_key` (populated from `proxy_alerts`
+        `incident_key`). Exactly one of `routing_key` or `routing_key_env` is
+        required, and `api_url` / `api_url_env` are mutually exclusive.
+      allOf:
+        - oneOf:
+            - required: [routing_key]
+            - required: [routing_key_env]
+        - not:
+            required: [api_url, api_url_env]
+        - if:
+            anyOf:
+              - not:
+                  anyOf:
+                    - required: [api_url]
+                    - required: [api_url_env]
+              - required: [api_url]
+                properties:
+                  api_url:
+                    pattern: '^[hH][tT][tT][pP][sS]?://[eE][vV][eE][nN][tT][sS](?:\.[eE][uU])?\.[pP][aA][gG][eE][rR][dD][uU][tT][yY]\.[cC][oO][mM]\.?(?:[:/?#]|$)'
+          then:
+            properties:
+              routing_key:
+                pattern: '^[0-9a-fA-F]{32}$'
+      properties:
+        type:
+          type: string
+          enum: [pagerduty]
+        routing_key:
+          type: string
+          minLength: 1
+          maxLength: 256
+          pattern: '^[!-~]+$'
+          description: PagerDuty Events API v2 integration/routing key. Must be a 32-character hexadecimal key whenever the resolved endpoint targets native PagerDuty (`events.pagerduty.com` or `events.eu.pagerduty.com`, whether via `region`, `api_url`, or `api_url_env`); custom relay endpoints accept any printable non-whitespace ASCII token up to 256 characters. Prefer `routing_key_env` for secrets.
+        routing_key_env:
+          $ref: "#/components/schemas/ProxyAlertsEnvName"
+          description: Environment variable containing the PagerDuty Events API v2 routing key.
+        region:
+          type: string
+          enum: [us, eu]
+          default: us
+          description: PagerDuty service region (`us` -> `https://events.pagerduty.com/v2/enqueue`, `eu` -> `https://events.eu.pagerduty.com/v2/enqueue`). Ignored when `api_url` / `api_url_env` is set.
+        api_url:
+          $ref: "#/components/schemas/ProxyAlertsNativeHttpUrl"
+          description: Optional custom Events API v2 enqueue endpoint URL (overrides `region`).
+        api_url_env:
+          $ref: "#/components/schemas/ProxyAlertsEnvName"
+          description: Environment variable containing a custom PagerDuty Events API v2 enqueue URL.
+        source:
+          type: string
+          minLength: 1
+          description: Optional default `payload.source` override (defaults to proxy subject or notification source).
+        component:
+          type: string
+          minLength: 1
+          description: Optional `payload.component` value included on Trigger events.
+        group:
+          type: string
+          minLength: 1
+          description: Optional `payload.group` value included on Trigger events.
+        class:
+          type: string
+          minLength: 1
+          description: Optional `payload.class` value included on Trigger events.
+
+    ProxyAlertsOpsgenieChannel:
+      type: object
+      additionalProperties: false
+      required: [type]
+      description: |
+        Native Opsgenie Alert API v2 channel. Creates alerts at
+        `POST <base>/v2/alerts` on Trigger/Info notifications and closes them
+        at `POST <base>/v2/alerts/{alias}/close?identifierType=alias` on
+        Resolve notifications, authenticating with
+        `Authorization: GenieKey <api_key>`. Exactly one of `api_key` or
+        `api_key_env` is required, and `api_url` / `api_url_env` are mutually
+        exclusive.
+      allOf:
+        - oneOf:
+            - required: [api_key]
+            - required: [api_key_env]
+        - not:
+            required: [api_url, api_url_env]
+      properties:
+        type:
+          type: string
+          enum: [opsgenie]
+        api_key:
+          type: string
+          minLength: 1
+          pattern: '^[!-~]+$'
+          description: Opsgenie Alert API v2 integration key (printable ASCII, no whitespace or control characters). Prefer `api_key_env` for secrets.
+        api_key_env:
+          $ref: "#/components/schemas/ProxyAlertsEnvName"
+          description: Environment variable containing the Opsgenie API key.
+        region:
+          type: string
+          enum: [us, eu]
+          default: us
+          description: Opsgenie service region (`us` -> `https://api.opsgenie.com`, `eu` -> `https://api.eu.opsgenie.com`). Ignored when `api_url` / `api_url_env` is set.
+        api_url:
+          $ref: "#/components/schemas/ProxyAlertsBaseHttpUrl"
+          description: Optional custom Opsgenie Alert API base URL without query or fragment (overrides `region`).
+        api_url_env:
+          $ref: "#/components/schemas/ProxyAlertsEnvName"
+          description: Environment variable containing a custom Opsgenie Alert API base URL.
+        source:
+          type: string
+          minLength: 1
+          description: Optional `source` override (truncated to 100 characters on wire).
+        entity:
+          type: string
+          minLength: 1
+          description: Optional `entity` override (defaults to proxy subject when present).
+        tags:
+          type: array
+          maxItems: 20
+          description: Optional Opsgenie alert tags (at most 20 tags, each 1..=50 characters).
+          items:
+            type: string
+            minLength: 1
+            maxLength: 50
+        priority:
+          type: string
+          enum: [P1, P2, P3, P4, P5]
+          description: Optional static Opsgenie priority override (defaults to mapping notification severity Critical..Info -> P1..P5).
 
     ProxyAlertsRule:
       description: |
@@ -40681,7 +40995,7 @@ components:
     AiPromptShieldConfig:
       type: object
       additionalProperties: false
-      description: "Plugin: ai_prompt_shield — HTTP-only PII detection and redaction in bare JSON AI prompts. Native gRPC is unsupported (not registered for the Grpc protocol view). Framed gRPC-Web bodies (recognized by the proxy's delimiter-aware gRPC-Web classifier, so application/grpc-webhook+json is ordinary JSON) remain outside the JSON inspection scope and are skipped without decoding. In content/all mode every other POST, PUT, and PATCH is in scope whatever its Content-Type: a JSON media type is declared JSON, and a non-UTF-8 body, a body the strict JSON parser refuses, an oversized body, or a non-UTF-8 charset declaration is refused by reject/redact (400 ai_shield_rejected=non_utf8_body / malformed_json / unsupported_charset, 413 above max_scan_bytes) and recorded by warn; any other or missing Content-Type is sniffed and held to the same rules whenever the body may be a JSON document (strict JSON, a BOM, UTF-16/UTF-32, a leading comment, or a JSON root scalar), while text and binary uploads are left alone. Enforcing actions claim encoded sniffed bodies so the representation gate decodes them first. Inspection is scoped to POST/PUT/PATCH (mcp_arguments: POST) on every hook, including the request-body transform, so a co-located body plugin that forces buffering cannot extend redaction to another method. Every in-scope request — scope decided again from the final headers, so a header rewrite cannot carry a request past it — is re-decided in on_final_request_body over the exact backend-visible body after all request-body transforms; reject and warn re-decide there and redact fails closed, because that hook cannot rewrite wire bytes."
+      description: "Plugin: ai_prompt_shield — HTTP-only PII detection and redaction in bare JSON AI prompts. Native gRPC is unsupported (not registered for the Grpc protocol view). A native gRPC label (which a grpc_web translation stamps) is outside the inspection scope. Without a grpc_web translation, a body under a gRPC-Web label (recognized by the proxy's delimiter-aware gRPC-Web classifier, so application/grpc-webhook+json is ordinary JSON) is buffered and sniffed like any other non-JSON label: complete gRPC-Web frames are left alone, while a body under the label that can be read as a JSON document, or any body under a label that declares a non-UTF-8 charset, is judged like any JSON body, exactly as under text/plain. In content/all mode every other POST, PUT, and PATCH is in scope whatever its Content-Type: a JSON media type is declared JSON, and a non-UTF-8 body, a body the strict JSON parser refuses, an oversized body, or a non-UTF-8 charset declaration is refused by reject/redact (400 ai_shield_rejected=non_utf8_body / malformed_json / unsupported_charset, 413 above max_scan_bytes) and recorded by warn; any other or missing Content-Type is sniffed and held to the same rules whenever the body may be a JSON document (strict JSON, a BOM, UTF-16/UTF-32, a leading comment, or a JSON root scalar), while text and binary uploads are left alone. Enforcing actions claim encoded sniffed bodies so the representation gate decodes them first. Inspection is scoped to POST/PUT/PATCH (mcp_arguments: POST) on every hook, including the request-body transform, so a co-located body plugin that forces buffering cannot extend redaction to another method. Every in-scope request — scope decided again from the final headers, so a header rewrite cannot carry a request past it — is re-decided in on_final_request_body over the exact backend-visible body after all request-body transforms; reject and warn re-decide there and redact fails closed, because that hook cannot rewrite wire bytes."
       anyOf:
         - not:
             required: [patterns]
@@ -43499,7 +43813,9 @@ components:
         Projection of the exported charge-event record. Supports omit, rename,
         order, static_fields, and derived_fields. The summary_type,
         timestamp_format, metadata, and transforms keys are forbidden, even
-        with null or default values. received_at remains an epoch-nanosecond integer.
+        with null or default values. received_at is always serialized as a
+        decimal Unix-seconds string with 9 fractional digits (for ClickHouse
+        DateTime64(9, 'UTC') compatibility on ClickHouse 26.8+).
         Derived kinds are status_class (from billable status_code), summary_kind
         (always charge_event), and outcome (error for status_code >= 500 or a
         nonzero grpc_status, otherwise ok). backend_host is unavailable.
@@ -43871,7 +44187,15 @@ components:
               format: uri
               minLength: 1
               pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\s]+\]|[^/?#:\s]+)(?::[0-9]+)?(?:[/?#]\S*)?$'
-              description: ClickHouse HTTP endpoint. Must use http:// or https://, include a host, and must not contain user-info (use username/password_ref instead).
+              description: >-
+                ClickHouse HTTP endpoint. Must use http:// or https://, include
+                a host, and must not contain user-info (use
+                username/password_ref instead). A query string or fragment is
+                deprecated: the sink replaces the URL query with its own INSERT
+                parameters, so neither reaches ClickHouse. Such a URL is still
+                accepted with a configuration-load warning, and a future
+                release will refuse it; put ClickHouse settings in
+                `insert_query_params`.
             database:
               type: string
               minLength: 1
@@ -44112,8 +44436,11 @@ components:
               default: /var/lib/ferrum/chargeback-spool
               description: >-
                 Spool root. Constrained only while spooling is enabled (the
-                default): the constructor requires a nonempty, NUL-free path,
-                and ignores `dir`, `max_bytes`, `replay_interval_secs`, and
+                default): the constructor requires a nonempty, NUL-free path
+                that neither starts with a `.` component nor contains any `..`
+                component (an absolute path is recommended; a plain relative
+                path such as `spool` resolves against the gateway's working
+                directory), and ignores `dir`, `max_bytes`, `replay_interval_secs`, and
                 `delivery_queue_capacity` entirely when `enabled` is false.
             max_bytes:
               type: integer
@@ -45964,10 +46291,16 @@ components:
         created_at:
           type: string
           format: date-time
+          description: |
+            When the reference was minted, as an RFC 3339 UTC instant at the
+            recorded precision (3, 6 or 9 fractional digits, whichever is
+            exact; none on a whole second). Never rounded or truncated.
         expires_at:
           type: string
           format: date-time
-          description: When the reference stops resolving (earlier if evicted).
+          description: |
+            When the reference stops resolving (earlier if evicted), at the
+            same precision as `created_at`.
         protocol:
           type: string
           enum: [http1, http2, http3]

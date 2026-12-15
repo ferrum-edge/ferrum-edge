@@ -798,10 +798,16 @@ pub const PLUGIN_SENSITIVITY_SCHEMAS: &[(&str, &[SensitivityRule])] = &[
         "proxy_alerts",
         &[
             // Slack/Teams/Discord incoming-webhook URLs embed the credential in
-            // the path; the generic `webhook` channel's `url` may embed it
-            // anywhere including userinfo.
+            // the path; the generic `webhook` channel's `url` and native
+            // PagerDuty/Opsgenie `api_url` overrides may embed credentials in
+            // path/query/userinfo.
             endpoint_url(&["channels", "*", "webhook_url"]),
             endpoint_url(&["channels", "*", "url"]),
+            endpoint_url(&["channels", "*", "api_url"]),
+            // Native PagerDuty (`routing_key`) and Opsgenie (`api_key`)
+            // credentials.
+            secret(&["channels", "*", "routing_key"]),
+            secret(&["channels", "*", "api_key"]),
             // Arbitrary vendor auth header names, same reasoning as OTel.
             secret(&["channels", "*", "headers", "*"]),
             // Operator-authored template; the documented way to attach a

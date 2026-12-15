@@ -267,7 +267,7 @@ The test configures the gateway with tuned connection pool and flow-control sett
 |---------|-------|---------|
 | `FERRUM_POOL_MAX_IDLE_PER_HOST` | 1024 | Large idle pool at the maximum allowed (prevents connection churn) |
 | `FERRUM_POOL_IDLE_TIMEOUT_SECONDS` | 120 | Keep connections alive longer |
-| `FERRUM_POOL_ENABLE_HTTP_KEEP_ALIVE` | true | Reuse connections to backend |
+| `FERRUM_POOL_ENABLE_HTTP_KEEP_ALIVE` | true | TCP keepalive on pooled TCP backend connections (does not control connection reuse) |
 | `FERRUM_POOL_ENABLE_HTTP2` | Run 1: `false`, Run 2: `true` | Test runs both modes for comparison |
 
 ### Frontend HTTP/2 Flow Control (client → gateway)

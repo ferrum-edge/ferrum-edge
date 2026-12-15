@@ -1412,9 +1412,13 @@ fn request_authentication_output_claim_to_headers_is_not_deferred() {
 }
 
 /// The `outlierDetection` knobs Ferrum parses past must be visible, with no
-/// operator-configured value echoed into the status object.
+/// All supported `outlierDetection` fields — including gateway errors, split
+/// local-origin failures, and `minHealthPercent` — are enforced across
+/// top-level, `portLevelSettings`, and `subsets` policies, so none of them
+/// appear in `deferred_fields`. `subsets[].trafficPolicy.portLevelSettings`
+/// remains deferred as an unsupported tier.
 #[test]
-fn destination_rule_reports_unenforced_outlier_fields_as_deferred() {
+fn destination_rule_enforced_outlier_fields_are_not_deferred() {
     let deferred = deferred_fields_for(object(
         "networking.istio.io/v1",
         "DestinationRule",
@@ -1428,113 +1432,43 @@ fn destination_rule_reports_unenforced_outlier_fields_as_deferred() {
                     "consecutiveLocalOriginFailures": 2,
                     "minHealthPercent": 40,
                     "splitExternalLocalOriginErrors": true
-                }
-            }
-        }),
-    ));
-
-    for field in [
-        "consecutiveGatewayErrors",
-        "consecutiveLocalOriginFailures",
-        "minHealthPercent",
-        "splitExternalLocalOriginErrors",
-    ] {
-        assert!(
-            deferred.iter().any(|entry| entry.contains(field)),
-            "{field} must be reported as deferred: {deferred:?}"
-        );
-    }
-    assert!(
-        !deferred.iter().any(|entry| entry.contains("40")),
-        "labels must not echo configured values: {deferred:?}"
-    );
-    assert!(
-        deferred.iter().any(|entry| entry == SPLIT_TOP_LEVEL_LABEL),
-        "top-level split=true must carry the top-level label: {deferred:?}"
-    );
-}
-
-const SPLIT_TOP_LEVEL_LABEL: &str = "trafficPolicy.outlierDetection.splitExternalLocalOriginErrors \
-     (not applied: local-origin failures share the consecutive5xxErrors bucket)";
-const SPLIT_PORT_LEVEL_LABEL: &str = "trafficPolicy.portLevelSettings[].outlierDetection.\
-     splitExternalLocalOriginErrors (not applied: local-origin failures share the \
-     consecutive5xxErrors bucket)";
-const SPLIT_SUBSET_LABEL: &str = "subsets[].trafficPolicy.outlierDetection.\
-     splitExternalLocalOriginErrors (not applied: local-origin failures share the \
-     consecutive5xxErrors bucket)";
-
-fn split_labels(deferred: &[String]) -> Vec<&str> {
-    deferred
-        .iter()
-        .map(String::as_str)
-        .filter(|entry| entry.contains("splitExternalLocalOriginErrors"))
-        .collect()
-}
-
-/// `splitExternalLocalOriginErrors: false` is Istio's default and the only
-/// mode Ferrum implements, so it must not be reported as a deferred gap; a
-/// `true` value is reported under the scope of the tier that carries it.
-#[test]
-fn destination_rule_split_local_origin_is_reported_per_tier() {
-    let deferred = deferred_fields_for(object(
-        "networking.istio.io/v1",
-        "DestinationRule",
-        "dr-outlier-split-false",
-        json!({
-            "host": "reviews.default.svc.cluster.local",
-            "trafficPolicy": {
-                "outlierDetection": {
-                    "consecutive5xxErrors": 5,
-                    "splitExternalLocalOriginErrors": false
-                }
-            }
-        }),
-    ));
-    assert!(split_labels(&deferred).is_empty(), "{deferred:?}");
-
-    // Top-level false, subset true: only the subset scope is named.
-    let deferred = deferred_fields_for(object(
-        "networking.istio.io/v1",
-        "DestinationRule",
-        "dr-outlier-split-subset",
-        json!({
-            "host": "reviews.default.svc.cluster.local",
-            "trafficPolicy": {
-                "outlierDetection": {"splitExternalLocalOriginErrors": false}
+                },
+                "portLevelSettings": [{
+                    "port": {"number": 8080},
+                    "outlierDetection": {
+                        "consecutiveGatewayErrors": 2,
+                        "consecutiveLocalOriginFailures": 4,
+                        "minHealthPercent": 50,
+                        "splitExternalLocalOriginErrors": true
+                    }
+                }]
             },
             "subsets": [{
                 "name": "v1",
                 "labels": {"version": "v1"},
                 "trafficPolicy": {
-                    "outlierDetection": {"splitExternalLocalOriginErrors": true}
+                    "outlierDetection": {
+                        "consecutiveGatewayErrors": 1,
+                        "consecutiveLocalOriginFailures": 3,
+                        "minHealthPercent": 25,
+                        "splitExternalLocalOriginErrors": true
+                    }
                 }
             }]
         }),
     ));
-    assert_eq!(split_labels(&deferred), vec![SPLIT_SUBSET_LABEL]);
 
+    assert!(
+        deferred.is_empty(),
+        "supported outlierDetection fields must not appear in deferred_fields: {deferred:?}"
+    );
+
+    // A subset's own portLevelSettings are still never parsed and keep the
+    // generic unsupported-tier entry.
     let deferred = deferred_fields_for(object(
         "networking.istio.io/v1",
         "DestinationRule",
-        "dr-outlier-split-port",
-        json!({
-            "host": "reviews.default.svc.cluster.local",
-            "trafficPolicy": {
-                "portLevelSettings": [{
-                    "port": {"number": 8080},
-                    "outlierDetection": {"splitExternalLocalOriginErrors": true}
-                }]
-            }
-        }),
-    ));
-    assert_eq!(split_labels(&deferred), vec![SPLIT_PORT_LEVEL_LABEL]);
-
-    // A subset's own portLevelSettings are never parsed: the generic
-    // unsupported-tier entry covers them and no split label is invented.
-    let deferred = deferred_fields_for(object(
-        "networking.istio.io/v1",
-        "DestinationRule",
-        "dr-outlier-split-subset-port",
+        "dr-outlier-subset-port",
         json!({
             "host": "reviews.default.svc.cluster.local",
             "subsets": [{
@@ -1549,7 +1483,6 @@ fn destination_rule_split_local_origin_is_reported_per_tier() {
             }]
         }),
     ));
-    assert!(split_labels(&deferred).is_empty(), "{deferred:?}");
     assert!(
         deferred
             .iter()
@@ -1787,47 +1720,228 @@ fn service_entry_static_wildcard_host_with_endpoints_is_not_deferred() {
     );
 }
 
-/// Issue #7243: `spec.workloadSelector` is carried but not consumed (no
-/// endpoint selection from the selected workloads), so status must report it
-/// as deferred instead of presenting the entry as fully effective.
+/// `ServiceEntry.spec.workloadSelector` now selects endpoints from matching
+/// ready Pods and WorkloadEntries in the same namespace, so a valid
+/// `resolution: STATIC` entry is accepted with NO `spec.workloadSelector`
+/// deferral, reports its resolved endpoint count, and invalid shapes
+/// (`resolution != STATIC`, combined with `endpoints[]`, or empty labels) are
+/// rejected with `FerrumAccepted=False`.
 #[test]
-fn service_entry_workload_selector_is_reported_deferred() {
-    let deferred_for = |spec: Value| -> Vec<String> {
-        let obj = object("networking.istio.io/v1", "ServiceEntry", "selected", spec);
+fn service_entry_workload_selector_is_accepted_and_reports_resolved_endpoints() {
+    let pod = K8sObject {
+        api_version: "v1".to_string(),
+        kind: "Pod".to_string(),
+        metadata: K8sMetadata {
+            name: "vm-pod-1".to_string(),
+            namespace: "default".to_string(),
+            uid: "pod-uid-1".to_string(),
+            generation: Some(1),
+            labels: HashMap::from([("app".to_string(), "vm".to_string())]),
+            annotations: HashMap::new(),
+            creation_timestamp: None,
+            deletion_timestamp: None,
+        },
+        spec: json!({
+            "containers": [{
+                "name": "app",
+                "ports": [{"name": "https", "containerPort": 8443}]
+            }]
+        }),
+        status: json!({
+            "phase": "Running",
+            "podIP": "10.244.0.10",
+            "conditions": [{"type": "Ready", "status": "True"}]
+        }),
+    };
+
+    let selected = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "selected",
+        json!({
+            "hosts": ["*.vm.example.com"],
+            "resolution": "STATIC",
+            "location": "MESH_EXTERNAL",
+            "ports": [{"number": 443, "name": "https", "protocol": "TCP"}],
+            "workloadSelector": {"labels": {"app": "vm"}}
+        }),
+    );
+
+    let updates =
+        plan_istio_status_updates(&[pod, selected], options().with_pod_discovery_enabled(true));
+    let se_update = updates
+        .iter()
+        .find(|u| u.kind == "ServiceEntry" && u.name == "selected")
+        .expect("ServiceEntry status update present");
+    let condition = find_condition(
+        se_update.status["conditions"].as_array().unwrap(),
+        "FerrumAccepted",
+    );
+    assert_eq!(condition["status"].as_str(), Some("True"));
+    let translation = &se_update.ferrum_detail.as_ref().unwrap()["translation"];
+    assert_eq!(translation["endpoints"].as_u64(), Some(1));
+    let deferred: Vec<&str> = translation["deferred_fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !deferred
+            .iter()
+            .any(|field| field.starts_with("spec.workloadSelector")),
+        "spec.workloadSelector must no longer be deferred: {deferred:?}"
+    );
+    assert!(
+        !deferred
+            .iter()
+            .any(|field| field.starts_with("spec.hosts[]")),
+        "wildcard stream host backed by a selected workload endpoint must not be deferred: {deferred:?}"
+    );
+
+    // Non-STATIC resolution and empty workloadSelector.labels remain accepted
+    // for Istio / 1.1.1 compatibility, with explicit deferred_fields reporting.
+    for (desc, spec, expected_deferred_prefix) in [
+        (
+            "DNS resolution with workloadSelector",
+            json!({
+                "hosts": ["api.example.com"],
+                "resolution": "DNS",
+                "location": "MESH_EXTERNAL",
+                "ports": [{"number": 443, "name": "https", "protocol": "TLS"}],
+                "workloadSelector": {"labels": {"app": "vm"}}
+            }),
+            "spec.workloadSelector —",
+        ),
+        (
+            "empty workloadSelector.labels",
+            json!({
+                "hosts": ["api.example.com"],
+                "resolution": "STATIC",
+                "location": "MESH_EXTERNAL",
+                "ports": [{"number": 443, "name": "https", "protocol": "TLS"}],
+                "workloadSelector": {"labels": {}}
+            }),
+            "spec.workloadSelector.labels —",
+        ),
+    ] {
+        let obj = object("networking.istio.io/v1", "ServiceEntry", "compat-se", spec);
         let updates = plan_istio_status_updates(&[obj], options());
         let condition = find_condition(
             updates[0].status["conditions"].as_array().unwrap(),
             "FerrumAccepted",
         );
-        assert_eq!(condition["status"].as_str(), Some("True"));
+        assert_eq!(
+            condition["status"].as_str(),
+            Some("True"),
+            "{desc} must stay accepted for backward compatibility"
+        );
+        let deferred: Vec<&str> =
+            updates[0].ferrum_detail.as_ref().unwrap()["translation"]["deferred_fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+        assert!(
+            deferred
+                .iter()
+                .any(|f| f.starts_with(expected_deferred_prefix)),
+            "{desc} must report deferred_fields starting with {expected_deferred_prefix}: {deferred:?}"
+        );
+    }
+
+    // Legacy combined workloadSelector + endpoints[] remains accepted during
+    // the deprecation window, keeps explicit endpoints[] authoritative, and
+    // surfaces a deprecation entry in deferred_fields.
+    let combined = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "legacy-combined-se",
+        json!({
+            "hosts": ["api.example.com"],
+            "resolution": "STATIC",
+            "location": "MESH_EXTERNAL",
+            "ports": [{"number": 443, "name": "https", "protocol": "TLS"}],
+            "endpoints": [{"address": "10.0.0.1"}],
+            "workloadSelector": {"labels": {"app": "vm"}}
+        }),
+    );
+    let updates = plan_istio_status_updates(&[combined], options());
+    let condition = find_condition(
+        updates[0].status["conditions"].as_array().unwrap(),
+        "FerrumAccepted",
+    );
+    assert_eq!(
+        condition["status"].as_str(),
+        Some("True"),
+        "legacy combined workloadSelector + endpoints[] must stay accepted during deprecation window"
+    );
+    let combined_deferred: Vec<&str> =
         updates[0].ferrum_detail.as_ref().unwrap()["translation"]["deferred_fields"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect()
-    };
-    let base = json!({
-        "hosts": ["api.example.com"],
-        "resolution": "DNS",
-        "location": "MESH_EXTERNAL",
-        "ports": [{"number": 443, "name": "https", "protocol": "TLS"}]
-    });
-    let mut selected = base.clone();
-    selected["workloadSelector"] = json!({"labels": {"app": "vm"}});
-
+            .collect();
     assert!(
-        deferred_for(selected)
+        combined_deferred
             .iter()
-            .any(|field| field.starts_with("spec.workloadSelector")),
-        "a ServiceEntry workloadSelector must be reported deferred"
+            .any(|f| f.contains("deprecated") && f.contains("spec.endpoints[]")),
+        "legacy combined workloadSelector + endpoints[] must surface deprecation notice: {combined_deferred:?}"
     );
-    assert!(
-        !deferred_for(base)
+
+    // All-drained (weight: 0) wildcard stream ServiceEntry must report the
+    // wildcard host as deferred because it has zero usable endpoints.
+    let all_drained = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "drained-wildcard-se",
+        json!({
+            "hosts": ["*.drained.example.com"],
+            "resolution": "STATIC",
+            "location": "MESH_EXTERNAL",
+            "ports": [{"number": 443, "name": "https", "protocol": "TCP"}],
+            "endpoints": [{"address": "198.51.100.9", "weight": 0}]
+        }),
+    );
+    let updates = plan_istio_status_updates(&[all_drained], options());
+    let drained_deferred: Vec<&str> =
+        updates[0].ferrum_detail.as_ref().unwrap()["translation"]["deferred_fields"]
+            .as_array()
+            .unwrap()
             .iter()
-            .any(|field| field.starts_with("spec.workloadSelector")),
-        "an entry without workloadSelector must not report it"
+            .filter_map(Value::as_str)
+            .collect();
+    assert!(
+        drained_deferred
+            .iter()
+            .any(|f| f.starts_with("spec.hosts[]:")),
+        "wildcard stream ServiceEntry with only weight: 0 endpoints must be deferred: {drained_deferred:?}"
+    );
+
+    // Malformed workloadSelector shape must still be rejected with FerrumAccepted=False.
+    let malformed = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "malformed-se",
+        json!({
+            "hosts": ["api.example.com"],
+            "resolution": "STATIC",
+            "location": "MESH_EXTERNAL",
+            "ports": [{"number": 443, "name": "https", "protocol": "TLS"}],
+            "workloadSelector": {"labels": {"app": 123}}
+        }),
+    );
+    let updates = plan_istio_status_updates(&[malformed], options());
+    let condition = find_condition(
+        updates[0].status["conditions"].as_array().unwrap(),
+        "FerrumAccepted",
+    );
+    assert_eq!(
+        condition["status"].as_str(),
+        Some("False"),
+        "malformed workloadSelector must be rejected"
     );
 }
 

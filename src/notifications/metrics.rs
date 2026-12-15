@@ -1,12 +1,12 @@
 //! Bounded-cardinality notification delivery metrics.
 //!
 //! Every counter/gauge is labeled by the fixed [`super::outcome::CHANNEL_TYPES`]
-//! set (`slack` / `teams` / `discord` / `webhook` / `email`), and the two
-//! non-outcome families additionally by a fixed `reason` drawn from
-//! [`REJECT_REASONS`] / [`ABANDON_REASONS`]. Operator-chosen channel *names*,
-//! endpoint URLs, and peer-supplied strings never appear as labels, so the
-//! whole subsystem is bounded at 5 series per single-label family, 10 for
-//! `rejected_total`, and 15 for `abandoned_total`.
+//! set (`slack` / `teams` / `discord` / `webhook` / `email` / `pagerduty` /
+//! `opsgenie`), and the two non-outcome families additionally by a fixed
+//! `reason` drawn from [`REJECT_REASONS`] / [`ABANDON_REASONS`].
+//! Operator-chosen channel *names*, endpoint URLs, and peer-supplied strings
+//! never appear as labels, so the whole subsystem is bounded at 7 series per
+//! single-label family, 14 for `rejected_total`, and 21 for `abandoned_total`.
 //!
 //! Process-wide tallies dual-write into authenticated `/metrics` via
 //! [`render_prometheus`]. Per-plugin-instance snapshots are available for
@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::outcome::{ABANDON_REASONS, AbandonReason, CHANNEL_TYPES, REJECT_REASONS};
+
+const CHANNEL_COUNT: usize = CHANNEL_TYPES.len();
 
 /// Index into the fixed channel-type arrays. Out-of-range maps to webhook as a
 /// defensive fallback so a future discriminant cannot panic hot paths.
@@ -27,6 +29,8 @@ fn channel_index(channel_type: &str) -> usize {
         "discord" => 2,
         "webhook" => 3,
         "email" => 4,
+        "pagerduty" => 5,
+        "opsgenie" => 6,
         _ => 3,
     }
 }
@@ -48,21 +52,21 @@ fn channel_index(channel_type: &str) -> usize {
 /// understated by admission refusals.
 #[derive(Debug)]
 pub struct DeliveryMetrics {
-    attempted: [AtomicU64; 5],
-    succeeded: [AtomicU64; 5],
-    failed_transient: [AtomicU64; 5],
-    failed_permanent: [AtomicU64; 5],
-    backpressure_dropped: [AtomicU64; 5],
+    attempted: [AtomicU64; CHANNEL_COUNT],
+    succeeded: [AtomicU64; CHANNEL_COUNT],
+    failed_transient: [AtomicU64; CHANNEL_COUNT],
+    failed_permanent: [AtomicU64; CHANNEL_COUNT],
+    backpressure_dropped: [AtomicU64; CHANNEL_COUNT],
     /// `[reject_reason_index][channel_index]` — admitted past the semaphore but
     /// the registry-owned delivery body never started.
-    rejected: [[AtomicU64; 5]; 2],
+    rejected: [[AtomicU64; CHANNEL_COUNT]; 2],
     /// `[abandon_reason_index][channel_index]` — the delivery body started but
     /// produced no committed outcome (transport may or may not have run).
-    abandoned: [[AtomicU64; 5]; 3],
+    abandoned: [[AtomicU64; CHANNEL_COUNT]; 3],
     /// The `shutdown_deadline` slice of `abandoned`, kept as its own family
     /// because #2448 requires that exact signal.
-    abandoned_at_deadline: [AtomicU64; 5],
-    in_flight: [AtomicI64; 5],
+    abandoned_at_deadline: [AtomicU64; CHANNEL_COUNT],
+    in_flight: [AtomicI64; CHANNEL_COUNT],
 }
 
 impl Default for DeliveryMetrics {
@@ -74,15 +78,15 @@ impl Default for DeliveryMetrics {
 impl DeliveryMetrics {
     pub const fn new() -> Self {
         Self {
-            attempted: [const { AtomicU64::new(0) }; 5],
-            succeeded: [const { AtomicU64::new(0) }; 5],
-            failed_transient: [const { AtomicU64::new(0) }; 5],
-            failed_permanent: [const { AtomicU64::new(0) }; 5],
-            backpressure_dropped: [const { AtomicU64::new(0) }; 5],
-            rejected: [const { [const { AtomicU64::new(0) }; 5] }; 2],
-            abandoned: [const { [const { AtomicU64::new(0) }; 5] }; 3],
-            abandoned_at_deadline: [const { AtomicU64::new(0) }; 5],
-            in_flight: [const { AtomicI64::new(0) }; 5],
+            attempted: [const { AtomicU64::new(0) }; CHANNEL_COUNT],
+            succeeded: [const { AtomicU64::new(0) }; CHANNEL_COUNT],
+            failed_transient: [const { AtomicU64::new(0) }; CHANNEL_COUNT],
+            failed_permanent: [const { AtomicU64::new(0) }; CHANNEL_COUNT],
+            backpressure_dropped: [const { AtomicU64::new(0) }; CHANNEL_COUNT],
+            rejected: [const { [const { AtomicU64::new(0) }; CHANNEL_COUNT] }; 2],
+            abandoned: [const { [const { AtomicU64::new(0) }; CHANNEL_COUNT] }; 3],
+            abandoned_at_deadline: [const { AtomicU64::new(0) }; CHANNEL_COUNT],
+            in_flight: [const { AtomicI64::new(0) }; CHANNEL_COUNT],
         }
     }
 
@@ -222,7 +226,7 @@ impl ChannelMetricsSnapshot {
 /// Full process (or test-isolated) snapshot across every channel type.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DeliveryMetricsSnapshot {
-    pub by_channel: [ChannelMetricsSnapshot; 5],
+    pub by_channel: [ChannelMetricsSnapshot; CHANNEL_COUNT],
 }
 
 impl DeliveryMetricsSnapshot {
@@ -335,7 +339,12 @@ pub fn render_prometheus() -> String {
     out
 }
 
-fn render_counter_family(out: &mut String, name: &str, help: &str, values: &[AtomicU64; 5]) {
+fn render_counter_family(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    values: &[AtomicU64; CHANNEL_COUNT],
+) {
     out.push_str(&format!("# HELP {name} {help}\n"));
     out.push_str(&format!("# TYPE {name} counter\n"));
     for (i, kind) in CHANNEL_TYPES.iter().enumerate() {
@@ -354,7 +363,7 @@ fn render_reason_family(
     name: &str,
     help: &str,
     reasons: &[AbandonReason],
-    values: &[[AtomicU64; 5]],
+    values: &[[AtomicU64; CHANNEL_COUNT]],
 ) {
     out.push_str(&format!("# HELP {name} {help}\n"));
     out.push_str(&format!("# TYPE {name} counter\n"));

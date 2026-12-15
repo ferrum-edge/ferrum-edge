@@ -67,8 +67,8 @@ use super::auth::{
 };
 use super::backend_egress_attestation::ReportedEgressPolicy;
 use super::configsync_lifecycle::{
-    CONFIGSYNC_HEARTBEAT_INTERVAL_SECS, SubscriberSnapshotCursor, check_config_sync_build_identity,
-    config_sync_build_identity,
+    CONFIGSYNC_HEARTBEAT_INTERVAL_SECS, CpConfigSourceFreshness, SubscriberSnapshotCursor,
+    check_config_sync_build_identity, config_sync_build_identity,
 };
 use super::cp_trust::{CpDpVerifier, CpDpVerifierStore, CpGrpcConnectInfo};
 use super::proto::config_sync_server::{ConfigSync, ConfigSyncServer};
@@ -603,6 +603,10 @@ pub struct CpGrpcServer {
     /// Subscribe streams take it only to capture a snapshot's broadcast
     /// coverage (issue #6163).
     publication_gate: CpPublicationGate,
+    /// Freshness of this CP's own configuration source, stamped on every
+    /// outgoing ConfigSync frame (issue #7639). `None` (tests, sources with no
+    /// poll loop) stamps `0`: source reachable.
+    config_source_freshness: Option<Arc<CpConfigSourceFreshness>>,
 }
 
 impl CpGrpcServer {
@@ -630,6 +634,7 @@ impl CpGrpcServer {
             require_ns_claim: false,
             real_ip_header: None,
             publication_gate: CpPublicationGate::new(),
+            config_source_freshness: None,
         }
     }
 
@@ -984,6 +989,7 @@ impl CpGrpcServer {
             quarantined_jwt_shared_secrets,
             mesh,
             http_tls_listen_ports,
+            stream_tls_alpn_disabled_ports,
             mesh_revision,
             node_waypoint_udp_steer_destinations,
             node_waypoint_udp_destination_routes,
@@ -1039,6 +1045,11 @@ impl CpGrpcServer {
             // DP-side filter is defense in depth, not the place a tenant's port
             // map stops being serialized to another tenant's subscriber.
             http_tls_listen_ports: http_tls_listen_ports
+                .iter()
+                .filter(|(entry_namespace, _)| entry_namespace == namespace)
+                .cloned()
+                .collect(),
+            stream_tls_alpn_disabled_ports: stream_tls_alpn_disabled_ports
                 .iter()
                 .filter(|(entry_namespace, _)| entry_namespace == namespace)
                 .cloned()
@@ -1683,6 +1694,24 @@ impl CpGrpcServer {
             // from this config must not reconstruct one.
             mesh.node_waypoint_capture_inventory_state =
                 NodeWaypointCaptureInventoryState::NotResolved;
+        }
+        // Resolve `ServiceEntry.workload_selector` against the complete,
+        // scope-admitted `mesh.workloads` BEFORE `mesh.workloads.retain`
+        // narrows workloads to this subscriber's `visible_namespaces`. Without
+        // this, an exported `ServiceEntry` in `backend` (visible to `frontend`)
+        // would lose all of its `backend`-namespace selected endpoints on both
+        // native MeshSubscribe and xDS distribution paths.
+        {
+            let workloads_snapshot = &mesh.workloads;
+            for entry in &mut mesh.service_entries {
+                if !Self::namespace_allowed_by_scope(&entry.namespace, scope) {
+                    continue;
+                }
+                crate::modes::mesh::config::resolve_service_entry_workload_selector_from_workloads(
+                    entry,
+                    workloads_snapshot,
+                );
+            }
         }
         mesh.workloads.retain(|workload| {
             visible_namespaces.contains(&workload.namespace)
@@ -2477,6 +2506,7 @@ impl CpGrpcServer {
             trust_bundles_json: String::new(),
             heartbeat: true,
             config_sync_build: config_sync_build_identity().to_string(),
+            config_source_stale_ms: 0,
         }
     }
 
@@ -2513,6 +2543,7 @@ impl CpGrpcServer {
                 trust_bundles_json,
                 heartbeat: false,
                 config_sync_build: config_sync_build_identity().to_string(),
+                config_source_stale_ms: 0,
             }),
             Err(e) => {
                 error!(
@@ -2600,6 +2631,7 @@ impl CpGrpcServer {
             trust_bundles_json,
             heartbeat: false,
             config_sync_build: config_sync_build_identity().to_string(),
+            config_source_stale_ms: 0,
         };
         Self::send_bounded_update(tx, update, namespace)
     }
@@ -2702,6 +2734,7 @@ impl CpGrpcServer {
             trust_bundles_json,
             heartbeat: false,
             config_sync_build: config_sync_build_identity().to_string(),
+            config_source_stale_ms: 0,
         };
         Self::send_bounded_update(tx, update, namespace)
     }
@@ -2965,9 +2998,17 @@ pub struct CpGrpcServerBuilder {
     require_ns_claim: bool,
     real_ip_header: Option<String>,
     publication_gate: CpPublicationGate,
+    config_source_freshness: Option<Arc<CpConfigSourceFreshness>>,
 }
 
 impl CpGrpcServerBuilder {
+    /// Share the CP's configuration-source freshness so every ConfigSync frame
+    /// reports whether this CP can still reach its database (issue #7639).
+    pub fn config_source_freshness(mut self, freshness: Arc<CpConfigSourceFreshness>) -> Self {
+        self.config_source_freshness = Some(freshness);
+        self
+    }
+
     pub fn admission(mut self, admission: CpGrpcAdmissionController) -> Self {
         self.admission = admission;
         self
@@ -3059,6 +3100,7 @@ impl CpGrpcServerBuilder {
             require_ns_claim: self.require_ns_claim,
             real_ip_header: self.real_ip_header,
             publication_gate: self.publication_gate,
+            config_source_freshness: self.config_source_freshness,
         }
     }
 }
@@ -3215,6 +3257,7 @@ impl ConfigSync for CpGrpcServer {
             trust_bundles_json,
             heartbeat: false,
             config_sync_build: config_sync_build_identity().to_string(),
+            config_source_stale_ms: 0,
         };
 
         Self::check_message_size(&initial, &dp_namespace)?;
@@ -3329,10 +3372,17 @@ impl ConfigSync for CpGrpcServer {
         // hold a raw broadcast sender. Initial admission was checked above so
         // an oversized snapshot never becomes a successful registry entry.
         #[allow(clippy::result_large_err)]
+        // Stamp the CP's configuration-source freshness as each frame leaves,
+        // so a broadcast or heartbeat queued before an outage still reports
+        // the source state at send time (issue #7639).
+        let source_freshness = self.config_source_freshness.clone();
         let combined = initial_stream
             .chain(stream::select(stream, heartbeat_stream))
             .map(move |result| {
-                result.and_then(|update| {
+                result.and_then(|mut update| {
+                    update.config_source_stale_ms = source_freshness
+                        .as_ref()
+                        .map_or(0, |freshness| freshness.stale_ms_for(&dp_namespace));
                     Self::check_message_size(&update, &dp_namespace)?;
                     Ok(update)
                 })

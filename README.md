@@ -78,6 +78,25 @@ a missing package; do not change `[profile.dev]` for it.
 
 ## Installation
 
+### Install with Homebrew
+
+The [Ferrum Edge Homebrew tap](https://github.com/ferrum-edge/homebrew-tap) installs the release binary on macOS
+(Apple Silicon and Intel) and Linux (x86_64 and ARM64):
+
+```bash
+brew install ferrum-edge/tap/ferrum-edge
+```
+
+Use the fully qualified name the first time; it trusts just that formula. Nothing
+starts automatically: the formula installs a loopback-only development configuration
+in `$(brew --prefix)/etc/ferrum-edge/`, and `brew services start ferrum-edge` runs it
+as a background service. The tap pins an exact release (`brew info
+ferrum-edge/tap/ferrum-edge` shows it) and verifies it against a SHA-256 digest; that
+is not Apple Developer ID signing or notarization. Linux-only capabilities (eBPF
+capture, the CNI plugin, the node agent, kTLS) are not available on macOS. Installing through Homebrew does not change the
+terms: PolyForm Noncommercial 1.0.0, with commercial use under a separate commercial
+license (see [License](#license)).
+
 ### From Source
 
 The bootstrap below requires Homebrew on macOS or apt- or dnf-based Linux. The
@@ -588,13 +607,13 @@ Verify signed Contracts tags as described in the Contracts
 [release signing](https://github.com/ferrum-edge/ferrum-contracts/blob/main/docs/release-signing.md)
 guide.
 
-**v1.1.0** is the current release of Ferrum Edge, a minor release on the 1.x
+**v1.1.1** is the current release of Ferrum Edge, a patch release on the 1.1
 line: the [support policy](docs/support_policy.md) applies from 1.0.0 onward,
-and the core database schema stays frozen with forward-only migrations (1.1.0
-adds none). Once published, consumers pair Edge `v1.1.0` with
-`contracts-edge-1.1.0`. See the
-[upgrade guide](docs/upgrade_guide.md#upgrading-to-110) for the behavior
-changes to review before upgrading, and the
+and the core database schema stays frozen with forward-only migrations (1.1.1
+adds none). Once published, consumers pair Edge `v1.1.1` with
+`contracts-edge-1.1.1`. See the
+[upgrade guide](docs/upgrade_guide.md#upgrading-to-111) for details before
+upgrading, and the
 [1.0.0 section](docs/upgrade_guide.md#upgrading-to-100) for upgrading from
 `0.x`.
 

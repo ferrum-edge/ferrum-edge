@@ -7,8 +7,10 @@ name: CodeQL
 # Why Rust is not a PR check: the Rust analysis takes ~2h on a standard
 # runner (~15m extraction, ~100m in the shared type-inference / data-flow
 # stage over ~2.7M lines of Rust). That cost scales with codebase size, not
-# with the PR diff, so it cannot be made PR-sized. Rust runs daily against
-# main instead, so a newly introduced alert surfaces within a day of merge.
+# with the PR diff, so it cannot be made PR-sized. Rust runs twice a week
+# (Monday and Thursday) against main instead, so a newly introduced alert
+# surfaces within a few days of merge. Dispatch it by hand before a release
+# if main has moved since the last scheduled scan.
 #
 # actions / python / c-cpp each finish in ~1m and keep running on PRs and on
 # pushes to main.
@@ -22,10 +24,10 @@ on:
   push:
     branches: [main]
   schedule:
-    # Daily 01:11 UTC — clear of the 02:00–07:41 maintenance crons. Rust runs
+    # Monday and Thursday 01:11 UTC — clear of the 02:00–07:41 maintenance crons. Rust runs
     # only from this tick (and manual dispatch); the fast languages also run
     # here so their weekly-minimum freshness is preserved on quiet weeks.
-    - cron: "11 1 * * *"
+    - cron: "11 1 * * 1,4"
   workflow_dispatch:
 
 concurrency:

@@ -1,4 +1,6 @@
-# Daily full-matrix run of gateways-protocol-benchmark.yml on the `main` tip.
+# Weekly full-matrix run of gateways-protocol-benchmark.yml on the `main` tip.
+# (The file keeps its historical `-daily` name so its workflow id and run
+# history stay intact; it ran daily until 2026-12.)
 #
 # Why a separate dispatcher: the `benchmark` job of
 # gateways-protocol-benchmark.yml is frozen by the trusted Cross build policy,
@@ -7,7 +9,7 @@
 # `duration`), and its steps cannot be edited to add defaults. This workflow
 # dispatches it instead, with the same inputs the earlier full `main` runs used
 # (30 s per payload size, 100 connections, 3 iterations, every protocol and
-# gateway, no baseline arm), so day-over-day runs stay comparable with them.
+# gateway, no baseline arm), so week-over-week runs stay comparable with them.
 #
 # A run started with GITHUB_TOKEN does not start other workflows, except
 # `workflow_dispatch` and `repository_dispatch`, so `actions: write` on this
@@ -16,14 +18,16 @@
 #
 # The benchmark matrix takes about two hours on nine runners. A dispatch is
 # skipped while an earlier bot-dispatched benchmark run is still queued or in
-# progress, so a slow day never stacks a second matrix behind it.
+# progress, so a slow run never stacks a second matrix behind it.
 
-name: Gateways Protocol Benchmark (Daily)
+name: Gateways Protocol Benchmark (Weekly)
 
 on:
   schedule:
-    # Once a day, off the hour and clear of the other scheduled lanes.
-    - cron: "29 8 * * *"
+    # Once a week (Wednesday), off the hour and clear of the other scheduled
+    # lanes. The run is informational (~860 runner-minutes) and only feeds the
+    # website benchmark refresh, so weekly keeps the trend without the cost.
+    - cron: "29 8 * * 3"
   workflow_dispatch: {}
 
 permissions:
@@ -36,7 +40,7 @@ concurrency:
 jobs:
   dispatch:
     name: Dispatch full benchmark on main
-    # Forks have no use for a daily benchmark and would only burn their quota.
+    # Forks have no use for a scheduled benchmark and would only burn their quota.
     if: github.repository == 'ferrum-edge/ferrum-edge'
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -48,7 +52,7 @@ jobs:
       GH_REPO: ${{ github.repository }}
       BENCH_WORKFLOW: gateways-protocol-benchmark.yml
     steps:
-      - name: Skip while an earlier daily run is unfinished
+      - name: Skip while an earlier scheduled run is unfinished
         id: guard
         run: |
           set -euo pipefail
@@ -57,7 +61,7 @@ jobs:
                    | select(.triggering_actor.login == "github-actions[bot]")
                    | select(.status != "completed")] | length')
           if [ "$busy" -gt 0 ]; then
-            echo "::notice::An earlier daily benchmark run is still unfinished; skipping today's dispatch."
+            echo "::notice::An earlier scheduled benchmark run is still unfinished; skipping this dispatch."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"

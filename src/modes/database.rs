@@ -3034,6 +3034,15 @@ pub async fn run(
                                         info!(
                                             "Consumer change detected; using authoritative full reload for credential rehydration"
                                         );
+                                    } else if db_backend::is_standalone_mongo_incremental_refusal(&e) {
+                                        // Designed standalone path, not a failure (#7682).
+                                        if db_backend::first_standalone_mongo_full_reload() {
+                                            info!(
+                                                "Standalone MongoDB: incremental polling is unavailable, so every config poll is a full reload"
+                                            );
+                                        } else {
+                                            debug!("Standalone MongoDB config poll: full reload");
+                                        }
                                     } else {
                                         warn!(
                                             reason = db_backend::incremental_fallback_reason(&e),

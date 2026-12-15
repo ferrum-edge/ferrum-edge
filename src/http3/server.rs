@@ -7809,6 +7809,10 @@ async fn handle_h3_request(
         // Release any HALF_OPEN probe slot the circuit-breaker check above
         // admitted so the breaker doesn't wedge (mirrors the WS-origin reject).
         cb_probe.release_neutral();
+        ctx.record_backend_dispatch_outcome(
+            Some(crate::retry::ErrorClass::DispatchPolicyRejected),
+            false,
+        );
         // `send_h3_error_flavor_aware` emits a gRPC error as HTTP 200 + trailers
         // (gRPC errors ride 200), so the recorded request status must match the
         // wire — 200 for gRPC, 502 otherwise — to agree with the H1/H2 gRPC
@@ -7818,17 +7822,19 @@ async fn handle_h3_request(
         } else {
             502
         };
+        ctx.record_backend_attempt(
+            Some(crate::retry::ErrorClass::DispatchPolicyRejected),
+            false,
+            Some(reject_metric_status),
+        );
         record_request(&state, reject_metric_status);
-        send_h3_error_flavor_aware_with_policy(
+        Box::pin(send_h3_egress_policy_refusal(
             &mut stream,
+            &ctx,
             http_flavor,
             grpc_web_response_content_type,
-            StatusCode::BAD_GATEWAY,
-            r#"{"error":"backend address blocked by egress policy"}"#,
-            crate::proxy::grpc_proxy::grpc_status::UNAVAILABLE,
-            "backend address blocked by egress policy",
             initial_response_header_policy_plugins.as_ref(),
-        )
+        ))
         .await?;
         return Ok(());
     }
@@ -20668,6 +20674,75 @@ async fn send_h3_error_flavor_aware(
     .await
 }
 
+const H3_EGRESS_POLICY_REFUSAL_BODY: &str =
+    r#"{"error":"backend address blocked by egress policy"}"#;
+
+/// Finalize headers for a pre-dial HTTP/3 literal-IP / `dns_override`
+/// backend egress-policy refusal on non-gRPC flavors, stamping the
+/// authoritative `X-Gateway-Error` token (`connection_failure`) after
+/// initial response header policy plugins run (issue #7645).
+pub(crate) fn finalize_h3_egress_policy_refusal_headers(
+    ctx: &RequestContext,
+    flavor: HttpFlavor,
+    initial_response_header_policy_plugins: &[Arc<dyn Plugin>],
+) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    finalize_h3_gateway_error_headers(
+        flavor,
+        StatusCode::BAD_GATEWAY,
+        H3_EGRESS_POLICY_REFUSAL_BODY.as_bytes(),
+        &mut headers,
+        initial_response_header_policy_plugins,
+    );
+    crate::proxy::apply_authoritative_gateway_error_header_for_response(
+        &mut headers,
+        ctx,
+        false,
+        StatusCode::BAD_GATEWAY.as_u16(),
+    );
+    headers
+}
+
+/// Emit the HTTP/3 pre-dial backend egress-policy refusal. Native gRPC and
+/// gRPC-Web preserve HTTP 200 + `grpc-status: 14` with no 5xx
+/// `X-Gateway-Error`; Plain and WebSocket emit 502 with the authoritative
+/// `X-Gateway-Error: connection_failure` token derived from `ctx`.
+async fn send_h3_egress_policy_refusal(
+    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    ctx: &RequestContext,
+    flavor: HttpFlavor,
+    grpc_web_response_content_type: Option<&str>,
+    initial_response_header_policy_plugins: &[Arc<dyn Plugin>],
+) -> Result<(), anyhow::Error> {
+    if grpc_web_response_content_type.is_some() || matches!(flavor, HttpFlavor::Grpc) {
+        return send_h3_error_flavor_aware_with_policy(
+            stream,
+            flavor,
+            grpc_web_response_content_type,
+            StatusCode::BAD_GATEWAY,
+            H3_EGRESS_POLICY_REFUSAL_BODY,
+            crate::proxy::grpc_proxy::grpc_status::UNAVAILABLE,
+            "backend address blocked by egress policy",
+            initial_response_header_policy_plugins,
+        )
+        .await;
+    }
+    let headers = finalize_h3_egress_policy_refusal_headers(
+        ctx,
+        flavor,
+        initial_response_header_policy_plugins,
+    );
+    send_h3_finalized_reject_flavor_aware(
+        stream,
+        flavor,
+        StatusCode::BAD_GATEWAY,
+        Bytes::from_static(H3_EGRESS_POLICY_REFUSAL_BODY.as_bytes()),
+        &headers,
+        RejectBodyDisposition::WireBody,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_h3_error_flavor_aware_with_policy(
     stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
@@ -22664,6 +22739,7 @@ mod build_h3_backend_headers_tests {
             trust_bundles: None,
             mesh: None,
             http_tls_listen_ports: Default::default(),
+            stream_tls_alpn_disabled_ports: Default::default(),
             mesh_revision: None,
             node_waypoint_udp_steer_destinations: Vec::new(),
             node_waypoint_udp_destination_routes: Vec::new(),

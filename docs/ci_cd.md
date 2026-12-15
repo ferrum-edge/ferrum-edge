@@ -73,21 +73,21 @@ adding, removing, or materially changing a workflow.
 | `fuzz-smoke-main.yml` | Fuzz Sanitizer Smoke | Push to `main`, manual | The bounded AddressSanitizer libFuzzer budget (`-runs=512`, `-max_total_time=8`, all ten targets) on every push to `main`, each push its own run of its own commit: serialized, never cancelled, and `queue: max` so a pending run is queued rather than replaced (backlog, not extra work, on busy days). Not a required check, so its ~55-minute sanitizer build no longer holds main's `CI` run open. Byte-frozen (`FUZZ_SANITIZER_SMOKE_WORKFLOW`); see [Admitted fuzz/property lane](#admitted-fuzzproperty-lane). |
 | `scaling-regression.yml` | Scheduled Scaling Regression | Weekly schedule, manual | Runs the 30k proxy scale and 10k proxy load-stress tests excluded from PR CI. A follow-on publisher upserts a `severity:high` issue when the matrix is red. Publisher jobs share `scaling-gate-publisher` with `queue: max` and `cancel-in-progress: false` so overlapping weekly/daily work stays queued; GitHub does not guarantee FIFO, so issue mutation is generation-aware and close is compare-and-set against the recorded run id. |
 | `scaling-gate-freshness.yml` | Scheduled Scaling Gate Freshness | Daily schedule, manual | Fail-closed freshness check of the latest scaling-regression run on `main`. Only a completed success within eight days may close that issue; a newer failure, cancel, timeout, skip, or in-progress run keeps it open, as does stale or missing history. The publish step runs even when static verification fails so a broken contract cannot stay silent. Shares the generation-aware publisher concurrency group (`queue: max`). |
-| `performance-regression.yml` | Performance Regression | Daily schedule on `main`, manual | Out-of-band self-relative overhead benchmark, Criterion microbenchmarks, and the protocol-perf / mesh-baseline static contracts. Not a PR or main-push check; a red run marks the daily `main` tip as regressed. |
+| `performance-regression.yml` | Performance Regression | Twice-weekly schedule (Mon, Thu) on `main`, manual | Out-of-band self-relative overhead benchmark, Criterion microbenchmarks, and the protocol-perf / mesh-baseline static contracts. Not a PR or main-push check; a red run marks that `main` tip as regressed. |
 | `protocol-perf-regression.yml` | Protocol Performance Regression | Weekly schedule, manual | Scheduled multi-protocol throughput/latency regression with churn, soak, resource plateaus, reload-under-load, versioned alert-only budgets, and machine-readable trends. Not a required PR check; see [protocol_perf_regression.md](protocol_perf_regression.md). |
-| `h1-tls-post-regression.yml` | H1 TLS POST Historical Baseline | Daily schedule on `main`, manual | Paired same-runner HTTP/1.1 TLS POST/echo throughput of the `main` tip against the historical reference pinned in `tests/performance/multi_protocol/h1_tls_post_reference.json`; gates the paired ratio per payload size, alerts on rolling-ratio drift, downgrades noisy-runner verdicts to provisional. Manual dispatch accepts a reference SHA override for matched-host bisects. Not a required PR check; see [protocol_perf_regression.md](protocol_perf_regression.md#historical-baseline-h1-tls-post-check). |
+| `h1-tls-post-regression.yml` | H1 TLS POST Historical Baseline | Weekly schedule (Wed) on `main`, manual | Paired same-runner HTTP/1.1 TLS POST/echo throughput of the `main` tip against the historical reference pinned in `tests/performance/multi_protocol/h1_tls_post_reference.json`; gates the paired ratio per payload size, alerts on rolling-ratio drift, downgrades noisy-runner verdicts to provisional. Manual dispatch accepts a reference SHA override for matched-host bisects. Not a required PR check; see [protocol_perf_regression.md](protocol_perf_regression.md#historical-baseline-h1-tls-post-check). |
 | `mesh-performance-baselines.yml` | Mesh Performance Baselines | Manual (`workflow_dispatch`) and reusable (`workflow_call`) | Provenance-complete collection of mesh Criterion + HBONE/DNS E2E baseline artifacts for [#3332](https://github.com/ferrum-edge/ferrum-edge/issues/3332) on pinned `ubuntu-26.04`. Uploads `mesh-performance-baselines-<sha>`; fails selected-suite acceptance when gates are false (artifacts still upload); does not invent `baseline.md` numbers. |
 | `prune-stale-prs.yml` | Prune Stale PRs and Branches | Schedule, manual | Repository hygiene for stale PRs/branches. |
 | `perf-benchmark.yml` | Multi Protocol Performance Benchmark | Manual | Multi-protocol benchmark suite for selected refs. |
 | `payload-size-benchmark.yml` | Payload Size Performance Benchmark | Manual | Payload-size benchmark suite for selected refs. |
 | `comparison-benchmark.yml` | Gateway Comparison Benchmark | Manual | Cross-gateway comparison benchmarks. |
-| `gateways-protocol-benchmark.yml` | Gateways Protocol Benchmark | Manual; dispatched daily on `main` by `gateways-protocol-benchmark-daily.yml` | Gateway/protocol benchmark harness. Dispatch inputs select a 64 KiB HTTP/2 stream window, a connection-per-RPC gRPC client and a published `main-<sha>` revision baseline; see the harness README. |
-| `gateways-protocol-benchmark-daily.yml` | Gateways Protocol Benchmark (Daily) | Daily schedule, manual | Dispatches the full `gateways-protocol-benchmark.yml` matrix (every protocol and gateway, 30 s per payload size, 100 connections, 3 iterations, no baseline arm) on `main` once a day, so cross-run trends exist within the artifact retention window. It holds only `actions: write` to dispatch, runs nothing itself, and skips a day while an earlier bot-dispatched run is unfinished. A separate dispatcher is needed because the benchmark's `benchmark` job is frozen by the trusted Cross policy and reads its workload from `inputs.*`, which a `schedule` event leaves empty. Not a required check. |
+| `gateways-protocol-benchmark.yml` | Gateways Protocol Benchmark | Manual; dispatched weekly on `main` by `gateways-protocol-benchmark-daily.yml` | Gateway/protocol benchmark harness. Dispatch inputs select a 64 KiB HTTP/2 stream window, a connection-per-RPC gRPC client and a published `main-<sha>` revision baseline; see the harness README. |
+| `gateways-protocol-benchmark-daily.yml` | Gateways Protocol Benchmark (Weekly) | Weekly schedule (Wed), manual | Dispatches the full `gateways-protocol-benchmark.yml` matrix (every protocol and gateway, 30 s per payload size, 100 connections, 3 iterations, no baseline arm) on `main` once a week, so cross-run trends exist within the artifact retention window. It holds only `actions: write` to dispatch, runs nothing itself, and skips a tick while an earlier bot-dispatched run is unfinished. A separate dispatcher is needed because the benchmark's `benchmark` job is frozen by the trusted Cross policy and reads its workload from `inputs.*`, which a `schedule` event leaves empty. Not a required check. |
 | `alloc-per-request.yml` | Allocations Per Request | Manual; PRs on its own paths run contracts only | Allocator calls per proxied request on the H1, reqwest, direct H2, gRPC and H3 paths from a `bench-h1-profile` build, optionally against a baseline SHA on the same runner ([#6022](https://github.com/ferrum-edge/ferrum-edge/issues/6022)). Not a required check. |
 | `benchmark-harness-tests.yml` | Benchmark Harness Tests | PRs and push to `main` on `tests/performance/multi_protocol/**`, manual | Runs the multi-protocol benchmark harness's own tests: `cargo test --test metrics_tests` for worker/error accounting and `python3 -m unittest` for the `benchmark_validity.py` sample and scenario rules. That package is not a workspace member, so the `Tests` aggregate never builds it. Not a required check. |
-| `pool-internal-profile.yml` | Pool Internal Profile | PRs on the pool profiler's own paths, daily schedule on `main`, manual | Observer-feature lint/contract checks; manual same-host measurement campaign. Optional. See [Optional PR lanes](#optional-pr-lanes-and-post-merge-validation). |
-| `h1-internal-profile.yml` | H1 Internal Profile | PRs on the H1 profiler's own paths, daily schedule on `main`, manual | Observer-feature lint/cadence/trace-fixture checks; manual measurement campaign. Optional. |
-| `udp-internal-profile.yml` | UDP Internal Profile | PRs on the UDP profiler's own paths, daily schedule on `main`, manual | Observer-feature lint/contract checks; manual measurement campaign. Optional. |
+| `pool-internal-profile.yml` | Pool Internal Profile | PRs on the pool profiler's own paths, twice-weekly schedule (Mon, Thu) on `main`, manual | Observer-feature lint/contract checks; manual same-host measurement campaign. Optional. See [Optional PR lanes](#optional-pr-lanes-and-post-merge-validation). |
+| `h1-internal-profile.yml` | H1 Internal Profile | PRs on the H1 profiler's own paths, twice-weekly schedule (Mon, Thu) on `main`, manual | Observer-feature lint/cadence/trace-fixture checks; manual measurement campaign. Optional. |
+| `udp-internal-profile.yml` | UDP Internal Profile | PRs on the UDP profiler's own paths, twice-weekly schedule (Mon, Thu) on `main`, manual | Observer-feature lint/contract checks; manual measurement campaign. Optional. |
 | `connection-saturation-benchmark.yml` | Connection Saturation Benchmark | Manual | Connection saturation benchmark suite. |
 | `scale-benchmark.yml` | Resources Scale Benchmark | Manual | Large resource/config scale benchmark suite. |
 | `ci-latency-report.yml` | CI Latency Report | Manual, weekly schedule, and PR/push on its own sources | Read-only Actions-API latency report for [#4672](https://github.com/ferrum-edge/ferrum-edge/issues/4672): queued time, execution, serial dependency waves, attempt numbers, cancellations and whole-required-set completion. Holds `contents: read` + `actions: read` only, dispatches nothing, and is **not** a required check. |
@@ -100,10 +100,8 @@ adding, removing, or materially changing a workflow.
 | `h3-proof-preflight.yml` | H3 Proof Preflight | PRs on its own paths, manual | H3 observer compile and hosted self-tests. Optional. |
 | `h3-live-comparison.yml` | H3 Live Comparison | PRs on its own paths, manual | H3 feature contracts and fixtures on PRs; manual dispatch runs the calibrated H3 payload campaign. Optional. |
 | `rr-build-comparison.yml` | RoundRobin Build Comparison | PRs and push to `main` on its own paths, manual | Evidence-contract checks; manual dispatch runs a paired RoundRobin comparison against a chosen ancestor SHA. Optional. |
-| `plugin-request-view-comparison.yml` | Plugin Request View Comparison | Manual; PRs on its own paths | Paired same-runner Criterion comparison of `PluginCache::request_view` (the per-request plugin-chain lookup) at 1 and 8 threads, candidate vs. a baseline commit (the PR base, or a dispatched ancestor), interleaved rounds; Markdown summary in the job summary ([#7207](https://github.com/ferrum-edge/ferrum-edge/issues/7207)). Informational, no budget. Optional. |
 | `windows-confinement.yml` | Windows File Confinement | PRs and push to `main` on `src/tls/source/**`, `src/tls/mod.rs`, `tests/windows_confinement_tests.rs`, `src/lib.rs`, `src/config/{file_loader,env_config,conf_file}.rs`, `src/plugins/mod.rs`, `custom_plugins/**`, `build/**`, `proto/**`, `vendor/**`, Cargo/toolchain/build configuration, or its own file; manual | Runs the dedicated `windows_confinement_tests` target (`windows_confined_files`) natively on `windows-latest` with a main-only-save `Swatinem/rust-cache` (`ci-windows-confinement`) and fast dev/test profile settings, including the elevated case-sensitive NTFS directory test that is `#[ignore]`d elsewhere. Every unit shard runs on Linux, where these tests compile out ([#6540](https://github.com/ferrum-edge/ferrum-edge/issues/6540)). Fails when fewer tests run than the module holds. Optional. |
-| `codeql.yml` | CodeQL | PRs and pushes to `main` (actions, c-cpp, python); daily 01:11 UTC and manual (all four languages, including Rust) | CodeQL advanced setup replacing default setup. The ~2h Rust analysis runs only on the daily schedule and manual dispatch, never on PRs. Optional. |
-| `codeql-extraction-diagnostic.yml` | CodeQL Rust Extraction Diagnostic | Manual | Extraction-only default vs FIPS feature comparison; see [codeql-extraction-diagnostic.md](codeql-extraction-diagnostic.md). |
+| `codeql.yml` | CodeQL | PRs and pushes to `main` (actions, c-cpp, python); Mon/Thu 01:11 UTC and manual (all four languages, including Rust) | CodeQL advanced setup replacing default setup. The ~2h Rust analysis runs only on the twice-weekly schedule and manual dispatch, never on PRs. Optional. |
 | `compose-fixture-qualification.yml` | Compose Fixture Qualification | PRs on `docker-compose.yml`, `docker-compose.tls-test.yml`, `setup_db_tls.sh`, `check_compose_fixtures.sh`, and the workflow itself; manual | Disposable Compose fixture boundary checks. Optional. |
 | `sqlite-volume-smoke.yml` | SQLite Volume Smoke | PRs on `scripts/smoke_sqlite_volume.sh`, `scripts/smoke_sqlite_volume_verify.py`, `Dockerfile.release`, and the workflow itself; manual | Runs `scripts/smoke_sqlite_volume.sh` anonymously against the published release image on Ubuntu with Docker. Optional. |
 | `h2-cpu-profile.yml` | H2 and gRPC CPU Profile | PRs on its own paths, manual | H2/gRPC CPU profile contracts on PRs; manual dispatch runs the profile campaign; see [h2_cpu_profile.md](h2_cpu_profile.md). Optional. |
@@ -874,7 +872,7 @@ multicluster, sidecar, or Ambient Host UDP Kind suites: they are separate
 workflows that never execute `ci.yml`, and each still runs in full on every
 push to `main`. Their own workflow file remains a trigger.
 The performance regression check is fully out of band: `performance-regression.yml`
-runs once a day against the tip of `main` (and on manual dispatch), never on a
+runs twice a week (Monday, Thursday) against the tip of `main` (and on manual dispatch), never on a
 pull request or a main push.
 A regression in any of these on an ordinary source change turns `main` red
 for that commit, which makes the commit ineligible for a production release
@@ -925,8 +923,8 @@ enforce the historical nine, and merge-group enforcement applies when a merge
 queue is enabled). Every other workflow that runs on
 a pull request is advisory, so its PR trigger is limited to the files that
 workflow exists to test. Broader coverage for those workflows moves to a
-daily run on the `main` tip: one run instead of one per merge (about 20 merges
-a day). A red daily run points at that day's merges for revert or bisect. It is
+twice-weekly run on the `main` tip: one run instead of one per merge (about 20
+merges a day). A red scheduled run points at the merges since the previous run for revert or bisect. It is
 also evidence against cutting a release from those commits, though it is not
 part of the machine-enforced publication gate
 (`.github/required-publication-checks.json`).
@@ -1516,7 +1514,12 @@ PostgreSQL load-stress test run weekly and on manual dispatch in the
 `Scheduled Scaling Regression` workflow. Its matrix jobs have independent
 failure signals and a five-hour timeout for the large provisioning and load
 phases (issue #4136: read-your-write live apply makes every batch pay a
-synchronous convergence cost). The 30k harness
+synchronous convergence cost). Each matrix job provisions the same 12 GiB
+`/mnt/ferrum-swapfile` headroom as `ci.yml`, prebuilds `target/release/ferrum-edge`
+and `functional_tests --no-run` before starting Docker database containers, and
+runs the suite with `FERRUM_SKIP_GATEWAY_BUILD=1` so the harnesses never trigger
+a nested fat-LTO rebuild or lose the hosted runner to compile-time memory
+pressure (issue #4116). The 30k harness
 does not count route-miss 404s from an in-flight config publication as routing
 failures: it discards that partial 30-second window, proves end-to-end
 convergence again, and permits one full-window restart. A second interrupted
@@ -2380,15 +2383,16 @@ shapes and nothing else:
   input-less `workflow_dispatch` only (no untrusted head can schedule it),
   read-only at workflow and job level, references no secret, pins every action
   to a full commit SHA, bounds every libFuzzer run in wall time / input length /
-  per-input timeout / RSS, re-checks the matrix target against a literal
+  per-input timeout / RSS, re-checks each scheduled target against a literal
   allowlist before it reaches a command line, rejects symlinks and other
   non-regular crash-artifact objects, and bounds regular artifacts by size and
   count **before** publication — with the upload gated on that bounding step
   having succeeded, from one fixed path, at short retention. Its environment
   carries the same empty wrapper and `RUSTFLAGS` overrides as the smoke job.
-  Each matrix job gives cold sanitizer compilation a 90-minute outer deadline
-  and uses 16 codegen units; the target itself remains independently capped at
-  300 seconds, so build variance cannot widen the actual fuzzing budget.
+  The single consolidated job compiles once with 16 codegen units and a
+  180-minute outer deadline across all ten targets; each target remains
+  independently capped at 300 seconds, so build variance cannot widen the
+  actual fuzzing budget.
 - `FUZZ_SANITIZER_SMOKE_WORKFLOW` — the whole of
   `.github/workflows/fuzz-smoke-main.yml`, the push-to-main bounded libFuzzer
   budget that the adopted `fuzz-smoke` generation no longer carries. Same
@@ -2542,8 +2546,9 @@ GHA backend, widening the cached directory, deleting the `datagram_client_addres
 the generic 4 KiB ceiling, and pointing it at a target the loop already covers.
 
 The scheduled lane's own contract carries the same target inventory: the
-`fuzz.yml` freeze includes `datagram_client_address` in both the matrix and the
-shell allowlist, and the self-test rejects a revision that drops it from either.
+`fuzz.yml` freeze includes `datagram_client_address` in both the target list and
+the shell allowlist, and the self-test rejects a revision that drops it from
+either.
 
 The aggregate wiring is unaffected: this is still one job named `fuzz-smoke`,
 so `CI_FUZZ_SMOKE_AGGREGATE_INSERTIONS` and the `require_planned_gate "Fuzz Smoke"`

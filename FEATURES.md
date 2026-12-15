@@ -43,7 +43,7 @@ A feature-by-feature summary of Ferrum Edge. Each item links to, or is detailed 
 
 - Seven algorithms: round robin, weighted round robin, least connections, least latency, consistent hashing (IP/header/cookie sticky sessions), random, and passthrough (mesh original-destination; falls back to round robin elsewhere)
 - Active health checks (HTTP, TCP connect, UDP, and gRPC `grpc.health.v1` probes) with configurable thresholds
-- Passive health monitoring with automatic failover
+- Passive health monitoring with automatic failover, configurable consecutive 5xx, gateway-error (`502`/`503`/`504`), and split local-origin connection-failure buckets, `max_ejection_percent` caps, and `min_health_percent` panic-floor re-admission
 - Circuit breaker (Closed/Open/Half-Open) preventing cascading failures
 - Retry logic with fixed and exponential backoff strategies for HTTP/1.1, HTTP/2, HTTP/3, gRPC, and WebSocket — see [docs/retry.md](docs/retry.md)
 
@@ -54,7 +54,7 @@ Ferrum supports dynamic upstream target discovery through four providers, config
 ### Providers
 
 - **DNS-SD** — discovers targets via DNS SRV record lookups. Suitable for environments using mDNS or service-aware DNS infrastructure. Implements health-aware RFC 2782 priority: every admissible tier is published, and traffic uses only the lowest-numbered tier that still has a healthy target, failing over to the next tier when a tier goes fully unhealthy and returning as soon as it recovers. ASCII-lowercases SRV hosts for target admission and uses the same `1..=65535` registry-port admission as Kubernetes/Consul. Configurable service name and poll interval.
-- **Kubernetes** — queries the Kubernetes API for endpoint addresses backing a named Service. Supports namespace scoping and named port selection. Requires in-cluster credentials or a configured kubeconfig.
+- **Kubernetes** — queries the Kubernetes API for endpoint addresses backing a named Service. Supports namespace scoping and named port selection. Authenticates with the pod's service-account token; outside a pod, with a bearer token in `KUBE_TOKEN` against the API server named by `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT`. It does not read a kubeconfig.
 - **Consul** — queries a Consul agent or server for healthy service instances. Supports datacenter selection and ACL token authentication.
 - **Ferrum Mesh** — resolves CP-delivered mesh services and workload SPIFFE references into gateway upstream targets tagged with mesh identity metadata.
 
@@ -205,7 +205,7 @@ Ferrum supports dynamic upstream target discovery through four providers, config
 - **Transaction Debugger** — verbose request/response diagnostics via `tracing::debug` with header redaction (development only)
 - **Correlation ID** — UUID generation and propagation
 - **Prometheus Metrics** — exposition format endpoint
-- **Proxy Alerts** — per-proxy / per-team in-gateway anomaly notifications. Watches `log()` / `on_stream_disconnect()` / WebSocket disconnect hooks and dispatches to Slack / Microsoft Teams / Discord / generic webhook (PagerDuty Events v2, etc.) / SMTP email (STARTTLS or implicit TLS, never plaintext) when configured rules breach. Rule types: error rate %, status-code count, gRPC-status count/rate (terminal application codes `0..=16` or `OTHER`, independent of HTTP status), latency percentile (p50/p95/p99 of backend or stream duration via fixed log-scale buckets), error-class spike (DNS / TLS / connect failures), stream disconnect-cause spike. Per-`(rule, proxy, channel)` cooldown, opt-in recovery notifications, optional UTC quiet hours. Channel layer lives in the reusable `src/notifications/` module — see `docs/notifications.md` and `docs/proxy_alerts.md`
+- **Proxy Alerts** — per-proxy / per-team in-gateway anomaly notifications. Watches `log()` / `on_stream_disconnect()` / WebSocket disconnect hooks and dispatches to Slack / Microsoft Teams / Discord / PagerDuty Events API v2 / Opsgenie Alert API v2 / generic webhook / SMTP email (STARTTLS or implicit TLS, never plaintext) when configured rules breach. Rule types: error rate %, status-code count, gRPC-status count/rate (terminal application codes `0..=16` or `OTHER`, independent of HTTP status), latency percentile (p50/p95/p99 of backend or stream duration via fixed log-scale buckets), error-class spike (DNS / TLS / connect failures), stream disconnect-cause spike. Per-`(rule, proxy, channel)` cooldown, opt-in recovery notifications, optional UTC quiet hours. Channel layer lives in the reusable `src/notifications/` module — see `docs/notifications.md` and `docs/proxy_alerts.md`
 - **Runtime Metrics Endpoint** — JWT-gated `/metrics/runtime` JSON snapshot with process/system metrics, HTTP status windows, error classes, DNS outcomes, backend pool churn, TCP reset counts, bounded log counters, and overload state
 - **API Chargeback** — per-consumer API usage charge tracking with three pricing dimensions: per-call pricing by HTTP status code (`pricing_tiers`), bandwidth pricing per byte sent/received (`bandwidth_pricing`), and per-connection pricing for stream sessions (`stream_connection_pricing`). Bandwidth and stream-session charges cover TCP / TCP+TLS / UDP / DTLS proxies in addition to HTTP / gRPC / WebSocket, so L4 traffic appears in chargeback output. Exposed via `/charges` admin endpoint in Prometheus and JSON formats for external billing integration
 - **API Chargeback Sink** (`api_chargeback_sink`) — durable ClickHouse export of chargeback records with its own queue, on-disk spool, and replay, independent of `api_chargeback`; see [docs/plugins/api_chargeback_sink.md](docs/plugins/api_chargeback_sink.md)
@@ -274,6 +274,7 @@ All in-memory caches are bounded to prevent unbounded memory growth under advers
 - DTLS 1.2/1.3 frontend termination and backend origination (ECDSA P-256/P-384)
 - Configurable cipher suites, key exchange groups, and protocol versions
 - Database TLS/SSL with PostgreSQL, MySQL, and MongoDB support (mTLS client cert auth for all three)
+- ACME certificates: import ACME-issued certificates and serve them through `acme://` TLS sources on every build; ordering, finalization and automatic renewal (HTTP-01, TLS-ALPN-01, DNS-01) need the optional `acme` Cargo feature, which is **not** in published release binaries or images (build with `--features acme,cloud-secrets`, or `docker build --build-arg FEATURES=acme,cloud-secrets .`; for an `-ebpf`/`-ebpf-tools` image build the `runtime-ebpf`/`runtime-ebpf-tools` target with `FEATURES=acme,cloud-secrets,ebpf`)
 - Protocol-level request validation (anti-smuggling, desync prevention):
   - HTTP/1.x: Content-Length + Transfer-Encoding conflict rejection
   - All versions: Multiple Content-Length with mismatched values rejection

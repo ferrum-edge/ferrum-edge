@@ -6,7 +6,7 @@ node-agent) use the sibling [`ferrum-mesh`](../ferrum-mesh) chart
 instead — the two charts share naming, labelling, secret, and validation
 conventions so they feel like one product.
 
-The current `appVersion` is **1.1.0**, the v1.1.0 release (until `v1.1.0`
+The current `appVersion` is **1.1.1**, the v1.1.1 release (until `v1.1.1`
 images are published, pin a published tag from the container registry). When
 you override `image.tag`, pin a published release tag and keep the migration
 Job and gateway pins on the same build.
@@ -175,7 +175,7 @@ and operator-controlled `up` / `config` workflows.
 - **Graceful shutdown** wires `terminationGracePeriodSeconds` to the WHOLE
   termination sequence (enforced at render): `preStop + preDrain + shutdown
   budget`, where the shutdown budget sums in-flight drain, transport pool tail
-  (6s), background join (5s), audit flush `clamp(drain, 5, 60)` (database/cp),
+  (6s), background join (5s), audit flush `clamp(drain, 5, 60)` (every mode),
   observability delivery (2s default), and 5s finalizer slack. With default
   `shutdownDrainSeconds: 30` that budget is `30 + 6 + 5 + 30 + 2 + 5 = 78s`,
   and the default 30s `preStop` window brings the minimum grace to `108s`; the
@@ -232,7 +232,8 @@ terminationGracePeriodSeconds >= shutdownPreStopSeconds
 
 The post-SIGTERM budget is more than `shutdownDrainSeconds`: after the in-flight
 drain the binary still releases transport pools, joins background tasks, flushes
-the admin audit spool (`database`/`cp`), drains observability delivery, and
+admin audit delivery (to the database in `database`/`cp`, from local retention
+in `file`/`dp`), drains observability delivery, and
 finalizes plugin generations — roughly **78s** at the defaults. See
 [docs/graceful_shutdown.md](../../docs/graceful_shutdown.md). The chart default
 of `110` covers the full sequence plus the 30s `preStop` window.
@@ -318,8 +319,19 @@ helm install ferrum-dp ./charts/ferrum-gateway -n ferrum \
 The CP example release renders the gRPC Service
 `ferrum-cp-ferrum-gateway-grpc:50051`; the paired DP example targets that exact
 DNS name. In general the name is `<chart-fullname>-grpc`, truncated as one DNS
-label. The quickstart pair explicitly opts into plaintext ClusterIP gRPC for
-development. Production control planes should remove that opt-in, serve gRPC
+label. The DP example's `dp.cpGrpcUrls`
+(`http://ferrum-cp-ferrum-gateway-grpc.ferrum.svc:50051`) embeds both the CP
+release name and its namespace: if you install the CP under another release
+name or in another namespace, set `dp.cpGrpcUrls` to
+`http://<cp-fullname>-grpc.<cp-namespace>.svc:50051`, or the DP never receives
+config and stays NotReady. The CP fullname is `<cp-release>-<chart name>`,
+where the chart name is `ferrum-gateway` or the CP's `nameOverride`; it is
+just `<cp-release>` when the release name already contains that chart name, and
+the CP's `fullnameOverride` replaces it outright. Long names are truncated to 63
+characters with the `-grpc` suffix kept. The CP release's install NOTES print
+the Service host and port, not the scheme: use `http://` for plaintext CP gRPC
+and `https://` when it serves TLS. The quickstart pair explicitly opts into
+plaintext ClusterIP gRPC for development. Production control planes should remove that opt-in, serve gRPC
 over TLS (`tls.cpGrpc` or a complete CP cert/key SOURCE pair), and have DPs pin
 CP trust (`tls.dpGrpc`).
 
@@ -384,6 +396,19 @@ Secret or a complete admin cert/key SOURCE pair is configured. If no proxy port
 would be published (all proxy ports `0`, no frontend TLS, no `service: true`
 stream port), the proxy Service is skipped entirely rather than rendering an
 API-server-rejected empty `ports:` block.
+The pod's container ports follow the same rules: `proxy-https` (and
+`proxy-h3-udp`) only when the HTTPS proxy listener runs, `admin-https` only with
+admin TLS, and no `proxy-http`/`proxy-https` or `streamPorts` in `cp` mode, which
+runs no proxy (the NetworkPolicy does not open `streamPorts` there either).
+When the pod may hand the binary a `ferrum.conf`, `proxy-https`, `proxy-h3-udp`
+and `admin-https` stay declared whenever their port is nonzero, because that
+file can supply TLS the chart cannot read. The chart counts `FERRUM_CONF_PATH`
+in `env` or `extraEnv` (or one of its `_VAULT`/`_AWS`/`_AZURE`/`_GCP`/`_FILE`
+resolver suffixes), a `secretFileMounts` entry for it, and an
+`extraVolumeMounts` (or `secretFileMounts`) mount covering a path the binary
+discovers by itself: `/app/ferrum.conf`, `/app/config/ferrum.conf` or
+`/etc/ferrum/ferrum.conf`. A `ferrum.conf` baked into a custom image is
+invisible to Helm; declare its ports through a TLS value or `FERRUM_CONF_PATH`.
 
 Enabling HTTP/3 through the supported env passthrough (`env.FERRUM_ENABLE_HTTP3:
 "true"`) starts a QUIC listener on the same `ports.proxyHttps` port over UDP. The
@@ -411,16 +436,19 @@ streamPorts:
 
 Gateway API `TCPRoute` / `TLSRoute` / `UDPRoute` listeners materialize Ferrum
 stream proxies on the Gateway listener port itself (`TLSRoute` as SNI
-passthrough on `protocol: TLS` / `tls.mode: Passthrough`; a `UDPRoute` on a
-`protocol: UDP` listener as a UDP datagram relay). `TLSRouteModeTerminate` is
-not implemented; non-Passthrough TLS listeners are rejected fail closed. Chart
-installs that expose north-south TCP, TLS passthrough, or UDP must publish
-matching `streamPorts` with the matching `protocol` (and `service: true` when
-the Service should expose them). The Gateway API conformance lab exercises the
-TCPRoute and TLSRoute paths with dedicated NodePorts; `UDPRoute` is covered by
-CI Unit Tests plus a live UDP data-path integration suite, including the finite
-response-amplification default and Ferrum `UDPResponseAmplificationPolicy` —
-see [`docs/gateway_api_conformance.md`](../../docs/gateway_api_conformance.md).
+passthrough on `protocol: TLS` / `tls.mode: Passthrough`, or as SNI-routed
+TLS termination on `protocol: TLS` / `tls.mode: Terminate` — the Gateway API
+default when `tls.mode` is omitted — backed by the Gateway's `tls.certificateRefs`;
+a `UDPRoute` on a `protocol: UDP` listener as a UDP datagram relay). Unknown
+`tls.mode` values and Terminate listeners without valid authorized certificates
+are rejected fail closed. Chart installs that expose north-south TCP, TLS
+passthrough/termination, or UDP must publish matching `streamPorts` with the
+matching `protocol` (and `service: true` when the Service should expose them).
+The Gateway API conformance lab exercises the TCPRoute and TLSRoute Passthrough
+paths with dedicated NodePorts, while TLSRoute Terminate mode and `UDPRoute` are
+covered by CI Unit Tests plus live data-path integration suites (including the
+finite response-amplification default and Ferrum `UDPResponseAmplificationPolicy`)
+— see [`docs/gateway_api_conformance.md`](../../docs/gateway_api_conformance.md).
 
 Gateway API CRDs are a **cluster prerequisite** for any install that attaches
 routes to a `Gateway` (including paired `ferrum-mesh` control-plane +
@@ -587,6 +615,17 @@ The [audit spool overlay](examples/audit-spool-values.yaml) can be combined with
 `fsGroup: 65532` or is pre-provisioned writable by UID/GID 65532. Use the same
 published image tag as your deployment. The chart does not create the claim.
 
+The overlay mounts the claim at `/var/lib/ferrum/audit-spool` and points
+`FERRUM_ADMIN_AUDIT_SPOOL_DIR` at the `state` child directory, not the mount
+root. The gateway hardens its spool root to owner-only (`0700`), and only the
+directory's owner may change its mode. Write access alone is not enough: many
+provisioners (for example kind's `local-path`, and `hostPath`) leave the volume
+root owned by `root` with mode `0777` even though UID 65532 can create files in
+it, and a spool at that root fails closed at startup with `spool_unavailable`.
+The gateway creates and owns the child directory on first start. If you point
+the spool at the mount root instead, the volume root itself must be owned by
+UID 65532.
+
 ```sh
 helm upgrade --install ferrum ./charts/ferrum-gateway -n ferrum \
   -f charts/ferrum-gateway/examples/database-values.yaml \
@@ -602,6 +641,15 @@ procedure for each replica; changing this example to multiple replicas is not
 that procedure. Keep the claim when replacing a pod so its pending records can
 be replayed. An `emptyDir` is writable but loses pending audit records when the
 pod is deleted and does not satisfy durable handoff requirements.
+
+Releases installed with an earlier version of this overlay spool at the mount
+root (`FERRUM_ADMIN_AUDIT_SPOOL_DIR=/var/lib/ferrum/audit-spool`). The gateway
+only replays records under its configured root, so do not move an existing,
+working spool by upgrading alone. Either keep the previous path by adding
+`--set env.FERRUM_ADMIN_AUDIT_SPOOL_DIR=/var/lib/ferrum/audit-spool`, or migrate
+while no gateway owns the claim: scale the release to zero, run a one-shot pod
+as UID/GID 65532 that mounts the claim, creates `state/` with mode `0700`, and
+moves `instances/` and `failed/` into it, then upgrade with the new overlay.
 
 The external `migrate-job-*.yaml` examples explicitly disable **admin request**
 audit: migrate mode has no Admin API listener or admin mutations, but currently

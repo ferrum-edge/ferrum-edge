@@ -6,7 +6,7 @@ When the gateway receives SIGTERM or SIGINT, it performs a graceful shutdown tha
 
 Serving modes (database, file, cp, dp, mesh) run these phases **sequentially**, each with its own bounded budget. The worst-case total is the sum of every phase below, not just `FERRUM_SHUTDOWN_DRAIN_SECONDS`.
 
-1. **Signal received** — the process publishes its draining verdict *before* anything else: `/health` and `/status` immediately report `{"status": "draining", "ready": false}` with HTTP 503, while `/live` deliberately keeps returning 200 so a Kubernetes livenessProbe cannot SIGKILL the pod mid-drain
+1. **Signal received** — the process publishes its draining verdict *before* anything else: `/health` and `/status` immediately report `{"status": "draining", "ready": false}` with HTTP 503, while `/live` keeps returning 200 for as long as the admin listener accepts connections. That is only the optional pre-drain window (step 2): from the shutdown broadcast on (step 3), the admin listener stops accepting together with the proxy listeners, so a probe on a new connection (every `ferrum-edge health --live` run, and a typical kubelet HTTP probe) is refused and exits non-zero for the rest of the drain. With the default `FERRUM_SHUTDOWN_PREDRAIN_SECONDS=0`, that starts right after the signal. Only an admin connection that was already open (HTTP keep-alive or HTTP/2) can still be answered during the drain
 2. **Pre-drain window (optional)** — for `FERRUM_SHUTDOWN_PREDRAIN_SECONDS` (default `0`) every listener keeps accepting normally while readiness already reports not-ready. In `database`/`file`/`dp`/`mesh` that is the proxy **and** admin listeners; in `cp` (the mesh chart's `controlPlane` workload) it is the admin HTTP/HTTPS plus CP gRPC / xDS listeners, all of which close on the same broadcast this window delays. This is the window in which a load balancer or orchestrator can withdraw the replica from its endpoint set before a single new connection is refused. At the default `0` the shutdown broadcast fires immediately
 3. **Shutdown broadcast** — the broadcaster publishes one absolute drain deadline and fires the shutdown watch for all components. Its deadline starts here, after the optional pre-drain window. Listener-failure shutdowns use this same broadcaster without requiring a signal announcement. Repeated broadcasts retain the first deadline
 4. **Accept loops exit** — no new connections are accepted on any listener (HTTP, HTTPS, H3, TCP, UDP). Each open HTTP/1.1 and HTTP/2 connection is told to shut down gracefully on the same broadcast: HTTP/1.1 keep-alive is turned off and HTTP/2 clients receive GOAWAY. The mode then waits for every listener task to return, including the HTTP/3 listener's own bounded GOAWAY drain and endpoint close. That HTTP/3 wait and the later in-flight drain share one `FERRUM_SHUTDOWN_DRAIN_SECONDS` budget, so together they never exceed it
@@ -18,7 +18,7 @@ Serving modes (database, file, cp, dp, mesh) run these phases **sequentially**, 
 7. **Drain timeout** — if connections remain after the drain period, they are force-closed and the gateway proceeds with shutdown. Each HTTP/1.1 and HTTP/2 connection still serving a request closes when the drain wait ends, including one already settling an authorization-lifetime or client-trust close (or immediately, with `FERRUM_SHUTDOWN_DRAIN_SECONDS=0`), and the mode waits at most 250ms for those requests to release, so each one's terminal transaction record (`444`, rejection phase `gateway_close_shutdown`) reaches observability delivery before it closes in step 11. That bounded wait is spent only when requests outlived the drain and fits in the finalizer slack below (issue #6768)
 8. **Transport pool drain** — sidecar-ingress Unix backend pools release held file descriptors under a bounded tail (5s driver drain + 1s reap; see `src/proxy/unix_backend_pool.rs`)
 9. **Background task cleanup** — DNS refresh, config polling, overload monitor, health checks, and other background tasks get 5 seconds to clean up
-10. **Audit flush** (database and cp modes) — accepted audit events drain for `clamp(FERRUM_SHUTDOWN_DRAIN_SECONDS, 5, 60)` seconds while the database handle is still alive
+10. **Audit flush** (every mode) — bounded by `clamp(FERRUM_SHUTDOWN_DRAIN_SECONDS, 5, 60)` seconds. Database and cp modes drain accepted audit events to the database while the database handle is still alive; file and dp modes deliver the events their local retention worker holds (a no-op when no worker was started), and anything undelivered stays in the durable spool for the next process
 11. **Observability delivery** — deferred logging/notification workers drain for `FERRUM_LOG_SHUTDOWN_DRAIN_TIMEOUT_MS` (default 2s)
 12. **Plugin finalizers** — chargeback snapshot and Kafka logging generations finalize (best-effort; allow headroom in the pod grace period)
 13. **Process exit**
@@ -74,7 +74,7 @@ With `FERRUM_SHUTDOWN_DRAIN_SECONDS=30` and the binary defaults above:
 | In-flight drain (HTTP/3 listener drain and close + global drain, one shared budget) | 30s |
 | Transport pool tail | 6s |
 | Background tasks | 5s |
-| Audit flush (database/cp) | 30s (`clamp(30, 5, 60)`) |
+| Audit flush (every mode) | 30s (`clamp(30, 5, 60)`) |
 | Observability delivery | 2s |
 | Recommended finalizer slack (also covers the ≤250ms force-close settle in step 7) | 5s |
 | **Total** | **78s** |
@@ -93,7 +93,7 @@ The grace period must cover the WHOLE sequence — `preStop` included, because K
 terminationGracePeriodSeconds >= preStop + preDrain + drain
   + 6   # transport pool tail
   + 5   # background tasks
-  + clamp(drain, 5, 60)   # audit flush (database/cp)
+  + clamp(drain, 5, 60)   # audit flush (every mode)
   + 2   # observability delivery (default)
   + 5   # finalizer slack
 ```
@@ -124,7 +124,7 @@ spec:
           command: ["/app/ferrum-edge", "health", "--live"]
 ```
 
-The readiness probe is drain-aware: `ferrum-edge health` exits non-zero as soon as termination begins, because `/health` reports `{"status": "draining", "ready": false}` with HTTP 503. Point liveness at `/live` (`--live`), which stays 200 throughout — a liveness probe wired to `/health` would have kubelet SIGKILL the pod mid-drain.
+The readiness probe is drain-aware: `ferrum-edge health` exits non-zero as soon as termination begins, because `/health` reports `{"status": "draining", "ready": false}` with HTTP 503. Point liveness at `/live` (`--live`) rather than `/health`, which turns 503 at the signal. `/live` stays 200 only until the admin listener closes at the shutdown broadcast (immediately, unless `FERRUM_SHUTDOWN_PREDRAIN_SECONDS` delays it); during the rest of the drain a liveness probe that still runs fails with connection refused. Do not count on `/live` answering for the whole `FERRUM_SHUTDOWN_DRAIN_SECONDS`.
 
 On clusters older than 1.29 there is no `SleepAction`. Use `FERRUM_SHUTDOWN_PREDRAIN_SECONDS` instead: it holds the accept loops (proxy and admin) open *after* SIGTERM while readiness already reports not-ready, so kubelet's `failureThreshold x periodSeconds` removal path completes before any connection is refused. Set it to at least `failureThreshold x periodSeconds` and add it to the grace period.
 

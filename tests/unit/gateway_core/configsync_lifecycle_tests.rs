@@ -16,11 +16,11 @@ use ferrum_edge::grpc::configsync_lifecycle::{
     AppliedSnapshotAuthority, CONFIGSYNC_HTTP2_KEEPALIVE_INTERVAL_SECS,
     CONFIGSYNC_HTTP2_KEEPALIVE_TIMEOUT_SECS, CONFIGSYNC_MAX_FUTURE_SKEW_SECS,
     CONFIGSYNC_MAX_SILENCE_SECS, CONFIGSYNC_TCP_KEEPALIVE_SECS, ConfigSyncAttemptOutcome,
-    ConfigSyncDivergenceMetrics, DeltaRefuse, DeltaRejectionKind, DeltaRejectionStreamDisposition,
-    FullSnapshotStreamDisposition, GatewayTrustEquivalenceState, MultiCpBackoffState,
-    SnapshotFailureStreamDisposition, StaleSnapshotReject, SubscriberSnapshotCursor,
-    SubscriptionApplyState, VersionCompatError, VersionReconcileError,
-    advance_authority_from_committed, advance_multi_cp_backoff,
+    ConfigSyncDivergenceMetrics, CpConfigSourceFreshness, CpSourceFailoverState, DeltaRefuse,
+    DeltaRejectionKind, DeltaRejectionStreamDisposition, FullSnapshotStreamDisposition,
+    GatewayTrustEquivalenceState, MultiCpBackoffState, SnapshotFailureStreamDisposition,
+    StaleSnapshotReject, SubscriberSnapshotCursor, SubscriptionApplyState, VersionCompatError,
+    VersionReconcileError, advance_authority_from_committed, advance_multi_cp_backoff,
     authoritative_snapshot_payload_matches, check_config_sync_build_identity,
     check_peer_version_compatibility, config_sync_build_identity, connection_error_outcome,
     cp_endpoints_same_source, delta_rejection_stream_disposition,
@@ -35,7 +35,8 @@ use ferrum_edge::grpc::configsync_lifecycle::{
 };
 use ferrum_edge::grpc::dp_client::{
     DpCpConnectionState, check_cp_version_compatibility, configure_configsync_endpoint,
-    filter_incremental_to_namespace, subscribe_admission_refusal, subscribe_build_mismatch,
+    filter_incremental_to_namespace, refused_cp_build_identity, subscribe_admission_refusal,
+    subscribe_build_mismatch,
 };
 use ferrum_edge::identity::{TrustBundle, TrustBundleSet as RuntimeTrustBundleSet, TrustDomain};
 use ferrum_edge::time_compat::UtcTimestamp;
@@ -1166,6 +1167,68 @@ fn build_mismatch_subscribe_refusal_backs_off_without_retaining_authority() {
     assert!(DP_CLIENT_SOURCE.contains(frame_end));
 }
 
+/// Issue #7699: the DP logs the refusing CP's build identity, parsed from the
+/// CP's own refusal text, and never echoes peer text that is not
+/// identity-shaped.
+#[test]
+fn build_mismatch_refusal_names_the_cp_build_identity() {
+    // The CP's refusal names the CP's own build first (local role "CP").
+    let dp_build = format!("{FERRUM_VERSION}+configsync.r0");
+    let refusal = check_config_sync_build_identity(&dp_build).unwrap_err();
+    let status = tonic::Status::failed_precondition(refusal.message("CP", "DP"));
+    assert_eq!(
+        refused_cp_build_identity(&status),
+        Some(config_sync_build_identity()),
+        "the CP identity in its refusal: {}",
+        status.message()
+    );
+
+    let hostile = [
+        // Not identity-shaped: whitespace, quotes, control bytes, no marker.
+        "ConfigSync build mismatch: CP build is \"1.1.1+configsync.r1 evil\" but DP",
+        "ConfigSync build mismatch: CP build is \"secret-token-abc\" but DP",
+        "ConfigSync build mismatch: CP build is \"1.1.1+configsync.r1\nx\" but DP",
+        "ConfigSync build mismatch: CP build is \"\" but DP",
+        // Marker present, but not `<semver>+configsync.r<u32>`.
+        "ConfigSync build mismatch: CP build is \"garbage+configsync.r\" but DP",
+        "ConfigSync build mismatch: CP build is \"1.1.1+configsync.rabc\" but DP",
+        "ConfigSync build mismatch: CP build is \"garbage+configsync.r1\" but DP",
+        "ConfigSync build mismatch: CP build is \"1.1.1+configsync.r99999999999\" but DP",
+        // No closing quote, other shapes, other prefix.
+        "ConfigSync build mismatch: CP build is \"1.1.1+configsync.r1",
+        "ConfigSync build mismatch: DP build is \"1.1.1+configsync.r1\" but CP",
+        "namespace refused",
+    ];
+    for message in hostile {
+        let status = tonic::Status::failed_precondition(message);
+        assert_eq!(refused_cp_build_identity(&status), None, "{message:?}");
+    }
+    let long = format!(
+        "ConfigSync build mismatch: CP build is \"{}+configsync.r1\" but DP",
+        "9".repeat(200)
+    );
+    let status = tonic::Status::failed_precondition(long);
+    assert_eq!(refused_cp_build_identity(&status), None);
+    // Only the FAILED_PRECONDITION refusal counts.
+    let status = tonic::Status::unavailable(refusal.message("CP", "DP"));
+    assert_eq!(refused_cp_build_identity(&status), None);
+
+    // The refusal log names both identities as fields and in the message,
+    // instead of the scalar-sanitized peer text.
+    let refusal_arm = DP_CLIENT_SOURCE
+        .split("if let Some(status) = subscribe_build_mismatch(&e) {")
+        .nth(1)
+        .and_then(|tail| tail.split("subscribe_admission_refusal(&e)").next())
+        .expect("build-mismatch Subscribe refusal arm");
+    assert!(refusal_arm.contains("refused_cp_build_identity(status)"));
+    assert!(refusal_arm.contains("cp_build,") && refusal_arm.contains("dp_build,"));
+    assert!(refusal_arm.contains("CP build is"));
+    assert!(
+        !refusal_arm.contains("sanitize_startup_cause(status.message()"),
+        "peer text must not replace the identities"
+    );
+}
+
 #[test]
 fn semver_version_negotiation_rejects_empty_malformed_and_incompatible() {
     // Issue #2395: the MeshSubscribe version floor fails closed on
@@ -1819,4 +1882,208 @@ fn subscriber_snapshot_cursor_drops_only_positions_queued_before_its_snapshots()
     let mut cursor = SubscriberSnapshotCursor::new(0);
     assert!(cursor.admit_next());
     assert!(cursor.admit_next());
+}
+
+// ---------------------------------------------------------------------------
+// Issue #7639: CP configuration-source freshness and the failover choice.
+// ---------------------------------------------------------------------------
+
+const POLL: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[test]
+fn cp_config_source_freshness_reports_zero_while_polls_keep_completing() {
+    let epoch = std::time::Instant::now();
+    let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available, POLL);
+    freshness.observe_at(epoch + std::time::Duration::from_secs(10));
+    assert_eq!(
+        freshness.stale_ms_at(epoch + std::time::Duration::from_secs(100)),
+        0,
+        "an available source is fresh up to three poll intervals after the last poll"
+    );
+    assert_eq!(freshness.stale_ms_for("ferrum"), 0);
+}
+
+/// A poll hung on a database that stopped answering leaves `db_available` set;
+/// once no poll has completed for three intervals the CP reports its source
+/// stale anyway (review of #7639).
+#[test]
+fn cp_config_source_freshness_reports_a_hung_poll_after_three_intervals() {
+    use std::time::Duration;
+    let epoch = std::time::Instant::now();
+    let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available.clone(), POLL);
+    freshness.observe_at(epoch + Duration::from_secs(10));
+    assert_eq!(
+        freshness.stale_ms_at(epoch + Duration::from_secs(101)),
+        91_000
+    );
+    // A short poll interval is floored at 60 s.
+    let short = CpConfigSourceFreshness::new_at(epoch, available, Duration::from_secs(2));
+    assert_eq!(short.stale_ms_at(epoch + Duration::from_secs(60)), 0);
+    assert_eq!(short.stale_ms_at(epoch + Duration::from_secs(61)), 61_000);
+}
+
+/// A namespace whose loads keep failing while others succeed serves cached
+/// configuration: only its DPs see it as stale, measured from before its
+/// failures began (review of #7639).
+#[test]
+fn cp_config_source_freshness_reports_a_failing_namespace_to_its_dps() {
+    use std::time::Duration;
+    let epoch = std::time::Instant::now();
+    let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available, POLL);
+    freshness.observe_at(epoch + Duration::from_secs(30));
+    freshness.record_namespace_load_failures(["tenant-a"]);
+    freshness.observe_at(epoch + Duration::from_secs(60));
+    // Still failing: the date its failures began is kept.
+    freshness.record_namespace_load_failures(["tenant-a"]);
+    let now = epoch + Duration::from_secs(70);
+    assert_eq!(freshness.stale_ms_for_at("tenant-a", now), 40_000);
+    assert_eq!(freshness.stale_ms_for_at("tenant-b", now), 0);
+    // It loads again: cleared.
+    freshness.record_namespace_load_failures(std::iter::empty());
+    assert_eq!(freshness.stale_ms_for_at("tenant-a", now), 0);
+}
+
+#[test]
+fn cp_config_source_freshness_measures_from_the_last_available_poll() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let epoch = std::time::Instant::now();
+    let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available.clone(), POLL);
+    freshness.observe_at(epoch + Duration::from_secs(30));
+    freshness.observe_at(epoch + Duration::from_secs(60));
+
+    // The next poll fails: observations no longer advance the sync point.
+    available.store(false, Ordering::Relaxed);
+    freshness.observe_at(epoch + Duration::from_secs(90));
+    assert_eq!(
+        freshness.stale_ms_at(epoch + Duration::from_secs(100)),
+        40_000,
+        "stale since the last poll that left the source available"
+    );
+
+    // Never reports 0 (which would read as available) while unavailable.
+    assert_eq!(
+        freshness.stale_ms_at(epoch + Duration::from_secs(60)),
+        1,
+        "an unavailable source never reports 0"
+    );
+
+    // Recovery: available again, and the next poll records a new sync point.
+    available.store(true, Ordering::Relaxed);
+    assert_eq!(freshness.stale_ms_at(epoch + Duration::from_secs(120)), 0);
+    freshness.observe_at(epoch + Duration::from_secs(120));
+    available.store(false, Ordering::Relaxed);
+    assert_eq!(
+        freshness.stale_ms_at(epoch + Duration::from_secs(125)),
+        5_000
+    );
+}
+
+#[test]
+fn cp_config_source_freshness_counts_from_startup_before_any_poll() {
+    use std::time::Duration;
+    let epoch = std::time::Instant::now();
+    let available = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let freshness = CpConfigSourceFreshness::new_at(epoch, available, POLL);
+    assert_eq!(freshness.stale_ms_at(epoch + Duration::from_secs(7)), 7_000);
+}
+
+#[test]
+fn source_failover_never_leaves_the_only_cp() {
+    let state = CpSourceFailoverState::new();
+    assert!(!state.should_leave(0));
+    assert!(!state.should_leave(1));
+}
+
+#[test]
+fn source_failover_tries_every_cp_once_then_stays() {
+    // Three CPs, all of them without their source: leave the first two, stay
+    // on the third rather than churning.
+    let mut state = CpSourceFailoverState::new();
+    state.note_attempt(0);
+    assert!(state.should_leave(3));
+    state.note_attempt(1);
+    assert!(state.should_leave(3));
+    state.note_attempt(2);
+    assert!(!state.should_leave(3), "every CP has been tried this round");
+    assert_eq!(state.tried_count(), 3);
+
+    // The re-probe interval (or usable config from a CP whose source is
+    // reachable) starts a fresh round.
+    state.reset();
+    state.note_attempt(0);
+    assert!(state.should_leave(3));
+
+    // Two CPs: leave the first, stay on the second.
+    let mut two = CpSourceFailoverState::new();
+    two.note_attempt(0);
+    assert!(two.should_leave(2));
+    two.note_attempt(1);
+    assert!(!two.should_leave(2));
+}
+
+/// Four CPs: one serves cached config without its source, the other three are
+/// unreachable. Unreachable CPs count as tried, so after one round the DP
+/// settles on the only usable CP instead of abandoning it on every pass
+/// (review of #7639).
+#[test]
+fn source_failover_counts_unreachable_cps_as_tried() {
+    let mut state = CpSourceFailoverState::new();
+    state.note_attempt(0);
+    assert!(state.should_leave(4), "untried CPs remain");
+    for unreachable in 1..4 {
+        state.note_attempt(unreachable);
+    }
+    state.note_attempt(0);
+    assert!(
+        !state.should_leave(4),
+        "back on the source-stale CP after every other CP failed: stay"
+    );
+}
+
+/// The re-probe deadline is fixed by the round's first stay and survives
+/// reconnects, so a primary-retry timer shorter than the re-probe interval
+/// cannot postpone it forever (review of #7639).
+#[test]
+fn source_failover_reprobe_deadline_survives_reconnects() {
+    use std::time::Duration;
+    let start = std::time::Instant::now();
+    let after = Duration::from_secs(60);
+    let mut state = CpSourceFailoverState::new();
+    assert_eq!(state.reprobe_deadline(start, after), start + after);
+    // A later stream (after a primary retry) gets the same deadline.
+    assert_eq!(
+        state.reprobe_deadline(start + Duration::from_secs(45), after),
+        start + after
+    );
+    state.reset();
+    let later = start + Duration::from_secs(90);
+    assert_eq!(state.reprobe_deadline(later, after), later + after);
+}
+
+#[test]
+fn source_unavailable_failover_moves_to_the_next_cp_without_sleeping_or_backoff() {
+    let mut state = MultiCpBackoffState::new();
+    state.backoff_secs = 8;
+    let should_sleep =
+        advance_multi_cp_backoff(&mut state, 3, ConfigSyncAttemptOutcome::CpSourceUnavailable);
+    assert!(!should_sleep, "the CP is alive; move on at once");
+    assert_eq!(state.current_cp_index, 1);
+    assert_eq!(state.backoff_secs, 8, "backoff is neither reset nor grown");
+
+    state.current_cp_index = 2;
+    advance_multi_cp_backoff(&mut state, 3, ConfigSyncAttemptOutcome::CpSourceUnavailable);
+    assert_eq!(state.current_cp_index, 0, "wraps to the primary");
+
+    let mut single = MultiCpBackoffState::new();
+    advance_multi_cp_backoff(
+        &mut single,
+        1,
+        ConfigSyncAttemptOutcome::CpSourceUnavailable,
+    );
+    assert_eq!(single.current_cp_index, 0);
 }

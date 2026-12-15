@@ -737,6 +737,49 @@ fn static_fields_literal_bearer_token_rejected_via_create_plugin() {
     );
 }
 
+/// Issue #7692: the duplicate-output-key error names both colliding config
+/// entries, not just their kinds ("native and native").
+#[test]
+fn duplicate_output_key_error_names_both_sources() {
+    let _g = registry_lock();
+    registry::reset_for_tests();
+    let err = create_err(
+        "stdout_logging",
+        json!({ "schema": { "rename": { "proxy_id": "x", "proxy_name": "x" } } }),
+    );
+    assert!(
+        err.contains(
+            "duplicate output key \"x\" produced by native field \"proxy_id\" (renamed) and \
+             native field \"proxy_name\" (renamed)"
+        ),
+        "got: {err}"
+    );
+
+    let err = create_err(
+        "stdout_logging",
+        json!({ "schema": { "static_fields": { "env": "prod" }, "rename": { "proxy_id": "env" } } }),
+    );
+    assert!(
+        err.contains(
+            "duplicate output key \"env\" produced by native field \"proxy_id\" (renamed) and \
+             static_fields key \"env\""
+        ),
+        "got: {err}"
+    );
+
+    let err = create_err(
+        "stdout_logging",
+        json!({ "schema": { "rename": { "proxy_id": "namespace" } } }),
+    );
+    assert!(
+        err.contains(
+            "duplicate output key \"namespace\" produced by native field \"namespace\" and \
+             native field \"proxy_id\" (renamed)"
+        ),
+        "got: {err}"
+    );
+}
+
 #[test]
 fn static_fields_aws_sigv4_value_rejected_via_create_plugin() {
     let _g = registry_lock();
@@ -1010,7 +1053,10 @@ fn charge_event_family_resolves_schema_ref_and_rejects_a_colliding_definition() 
         sink_config(json!({ "schema_ref": "summary_only_target" })),
     );
     assert!(
-        err.contains("duplicate output key \"route_id\" produced by native and native"),
+        err.contains(
+            "duplicate output key \"route_id\" produced by native field \"proxy_id\" \
+             (renamed) and native field \"route_id\""
+        ),
         "got: {err}"
     );
 

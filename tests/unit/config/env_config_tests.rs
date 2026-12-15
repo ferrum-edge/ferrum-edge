@@ -264,6 +264,80 @@ fn test_operating_mode_unset_says_so() {
     });
 }
 
+/// An exported but empty `FERRUM_MODE=` configures nothing, so it must not
+/// hide the mode `ferrum.conf` selects. Before the fix this failed with
+/// "FERRUM_MODE is not set".
+#[test]
+fn test_operating_mode_blank_env_falls_back_to_conf_file() {
+    use ferrum_edge::config::conf_file::ConfFile;
+
+    for blank in ["", "   "] {
+        with_env_vars(
+            &[
+                ("FERRUM_MODE", blank),
+                ("FERRUM_FILE_CONFIG_PATH", "/path/to/config.yaml"),
+            ],
+            || {
+                let conf = ConfFile::parse("FERRUM_MODE=file\n").unwrap();
+                let config = EnvConfig::from_env_with_conf(&conf).unwrap();
+                assert_eq!(config.mode, OperatingMode::File, "FERRUM_MODE={blank:?}");
+            },
+        );
+    }
+}
+
+/// With no mode anywhere else, a blank `FERRUM_MODE` reads as unset, not as a
+/// withheld or invalid value.
+#[test]
+fn test_operating_mode_blank_env_says_not_set() {
+    with_env_vars(&[("FERRUM_MODE", "")], || {
+        let error = OperatingMode::from_env().unwrap_err();
+        assert!(error.starts_with("FERRUM_MODE is not set"), "{error}");
+    });
+}
+
+/// A non-blank environment value still overrides the settings file.
+#[test]
+fn test_operating_mode_env_still_overrides_conf_file() {
+    use ferrum_edge::config::conf_file::ConfFile;
+
+    with_env_vars(
+        &[
+            ("FERRUM_MODE", "file"),
+            ("FERRUM_FILE_CONFIG_PATH", "/path/to/config.yaml"),
+        ],
+        || {
+            let conf = ConfFile::parse("FERRUM_MODE=database\n").unwrap();
+            let config = EnvConfig::from_env_with_conf(&conf).unwrap();
+            assert_eq!(config.mode, OperatingMode::File);
+        },
+    );
+}
+
+#[test]
+fn test_configured_mode_treats_blank_values_as_unset() {
+    use ferrum_edge::config::conf_file::configured_mode_from;
+
+    assert_eq!(
+        configured_mode_from(Some(""), Some("database")).as_deref(),
+        Some("database")
+    );
+    assert_eq!(
+        configured_mode_from(Some(" \t"), Some("cp")).as_deref(),
+        Some("cp")
+    );
+    assert_eq!(
+        configured_mode_from(Some("dp"), Some("cp")).as_deref(),
+        Some("dp")
+    );
+    assert_eq!(
+        configured_mode_from(None, Some("mesh")).as_deref(),
+        Some("mesh")
+    );
+    assert_eq!(configured_mode_from(Some(""), Some("  ")), None);
+    assert_eq!(configured_mode_from(None, None), None);
+}
+
 #[test]
 fn test_operating_mode_case_insensitive() {
     with_env_vars(&[("FERRUM_MODE", "DATABASE")], || {
@@ -984,6 +1058,15 @@ fn test_env_config_dp_mode_refuses_cp_token_file() {
             assert!(
                 error.contains("FERRUM_DP_CP_GRPC_TOKEN_FILE is not supported in dp mode"),
                 "unexpected error (with_secret={with_secret}): {error}"
+            );
+            // Issue #7720: no apostrophe opens a quoted span that the
+            // startup sanitizer would withhold to the end of the message.
+            let rendered =
+                ferrum_edge::util::deserialization::sanitize_custom_message(&error.to_string());
+            assert!(!rendered.contains("<redacted"), "{rendered}");
+            assert!(
+                rendered.contains("Use FERRUM_CP_DP_GRPC_JWT_SECRET"),
+                "{rendered}"
             );
         });
     }
@@ -2418,6 +2501,21 @@ fn test_env_config_default_log_level() {
 }
 
 #[test]
+fn test_env_config_http3_advertised_port() {
+    with_env_vars(
+        &[
+            ("FERRUM_MODE", "file"),
+            ("FERRUM_FILE_CONFIG_PATH", "/path/config.yaml"),
+            ("FERRUM_HTTP3_ADVERTISED_PORT", "443"),
+        ],
+        || {
+            let config = EnvConfig::from_env().unwrap();
+            assert_eq!(config.http3_advertised_port, 443);
+        },
+    );
+}
+
+#[test]
 fn test_env_config_http3_defaults() {
     with_env_vars(
         &[
@@ -2426,6 +2524,7 @@ fn test_env_config_http3_defaults() {
         ],
         || {
             remove_var("FERRUM_ENABLE_HTTP3");
+            remove_var("FERRUM_HTTP3_ADVERTISED_PORT");
             remove_var("FERRUM_HTTP3_IDLE_TIMEOUT");
             remove_var("FERRUM_HTTP3_MAX_STREAMS");
             remove_var("FERRUM_HTTP3_STREAM_RECEIVE_WINDOW");
@@ -2440,6 +2539,7 @@ fn test_env_config_http3_defaults() {
 
             let config = EnvConfig::from_env().unwrap();
             assert!(!config.enable_http3);
+            assert_eq!(config.http3_advertised_port, 0);
             assert_eq!(config.http3_idle_timeout, 30);
             assert_eq!(config.http3_max_streams, 1000);
             // Frontend H3 defaults (conservative for untrusted clients)
@@ -9014,4 +9114,24 @@ fn tls_key_exchange_groups_read_only_the_canonical_env_name() {
             assert_eq!(config.tls_curves.as_deref(), Some("X25519,secp384r1"));
         },
     );
+}
+
+/// Issue #7720: the allowed values are fixed text and must survive the startup
+/// sanitizer; only the offending value stays quoted.
+#[test]
+fn stale_action_error_keeps_the_allowed_values_readable() {
+    let error = StaleAction::parse("bogus-7720").expect_err("unknown stale action");
+    let rendered = ferrum_edge::util::deserialization::sanitize_custom_message(&error.to_string());
+    assert!(
+        rendered.contains("must be `fail_closed` or `readiness_only`"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("bogus-7720"), "{rendered}");
+
+    // The value is Debug-quoted, so an apostrophe inside it cannot close the
+    // withheld span early and expose the rest of the value.
+    let error = StaleAction::parse("can't_7720_apply").expect_err("unknown stale action");
+    let rendered = ferrum_edge::util::deserialization::sanitize_custom_message(&error);
+    assert!(!rendered.contains("7720"), "{rendered}");
+    assert!(!rendered.contains("apply"), "{rendered}");
 }

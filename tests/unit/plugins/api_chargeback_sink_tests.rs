@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 
 use ferrum_edge::plugins::api_chargeback_sink::{
     ApiChargebackSink, ApiChargebackSinkConfig, ChargeEvent, DeadLetterHandoffStageForTests,
-    PEER_REPUBLISH_MARKER, QuotaEvictionReport, SnapshotAccumulator, SpoolCompression,
-    SpoolFinalOwnership, SpoolFsFault, SpoolManager, SpoolOwnerSpec, SpoolSettings, SpoolStats,
-    SpoolWalkHookPoint, SpoolWriteHookPoint, active_spool_inventory_walks_for_tests,
-    classify_clickhouse_acknowledgement_for_tests, classify_clickhouse_http_status_for_tests,
-    clickhouse_insert_url_for_tests, compact_recovery_probe_for_tests,
-    compile_charge_event_projection, decode_spool_file_for_tests, encode_spool_bytes_for_tests,
-    encode_spool_bytes_without_content_size_for_tests,
+    PEER_REPUBLISH_MARKER, QuotaEvictionReport, ReceivedAtWire, SnapshotAccumulator,
+    SpoolCompression, SpoolFinalOwnership, SpoolFsFault, SpoolManager, SpoolOwnerSpec,
+    SpoolSettings, SpoolStats, SpoolWalkHookPoint, SpoolWriteHookPoint,
+    active_spool_inventory_walks_for_tests, classify_clickhouse_acknowledgement_for_tests,
+    classify_clickhouse_http_status_for_tests, clickhouse_insert_url_for_tests,
+    compact_recovery_probe_for_tests, compile_charge_event_projection, decode_spool_file_for_tests,
+    encode_spool_bytes_for_tests, encode_spool_bytes_without_content_size_for_tests,
     encode_spool_bytes_without_ratio_padding_for_tests,
     encode_zstd_declaring_content_size_for_tests, new_ulid,
     pin_dead_letter_claim_identity_for_tests, probe_charge_body_materialization_for_tests,
@@ -13742,10 +13742,86 @@ fn charge_event_default_wire_shape_is_unprojected() {
     );
     let value: Value = serde_json::from_str(&native).unwrap();
     assert_eq!(value["proxy_id"], json!("proxy-a"));
-    assert_eq!(value["received_at"], json!(event.received_at));
+    assert_eq!(value["received_at"], json!("1774000000.000000000"));
     // Absent optionals stay absent.
     assert!(value.get("trace_id").is_none());
     assert!(value.get("snapshot_id").is_none());
+}
+
+/// Issue #7643: ClickHouse 26.8+ reads an unquoted number bound for a
+/// `DateTime64` column as Unix *seconds*, so a bare epoch-nanosecond integer
+/// overflows (`Code: 407`) and every INSERT fails. `received_at` must go out as
+/// the version-neutral decimal-seconds string, on both the native and the
+/// projected path.
+#[test]
+fn charge_event_received_at_is_decimal_seconds_string() {
+    let mut event = sample_event("evt-received-at");
+    event.received_at = 1_797_217_874_424_645_200;
+
+    let native = serialize_json_each_row(std::slice::from_ref(&event)).expect("native row");
+    let value: Value = serde_json::from_str(&native).unwrap();
+    assert_eq!(value["received_at"], json!("1797217874.424645200"));
+
+    let projected = projected_row(json!({ "rename": { "proxy_id": "route_key" } }), &event);
+    assert_eq!(projected["received_at"], json!("1797217874.424645200"));
+    let renamed = projected_row(json!({ "rename": { "received_at": "ts" } }), &event);
+    assert_eq!(renamed["ts"], json!("1797217874.424645200"));
+
+    // Leading zeros in the fractional part are kept, so the string always
+    // carries exactly nine fractional digits.
+    event.received_at = 1_797_217_874_000_000_005;
+    let value: Value =
+        serde_json::from_str(&serialize_json_each_row(std::slice::from_ref(&event)).unwrap())
+            .unwrap();
+    assert_eq!(value["received_at"], json!("1797217874.000000005"));
+
+    assert_eq!(ReceivedAtWire(0).to_string(), "0.000000000");
+    assert_eq!(ReceivedAtWire(-1).to_string(), "-0.000000001");
+    assert_eq!(ReceivedAtWire(i64::MAX).to_string(), "9223372036.854775807");
+    assert_eq!(
+        ReceivedAtWire(i64::MIN).to_string(),
+        "-9223372036.854775808"
+    );
+}
+
+#[test]
+fn charge_event_received_at_deserializes_current_and_legacy_forms() {
+    let event = sample_event("evt-round-trip");
+    let rendered = serde_json::to_string(&event).unwrap();
+    let parsed: ChargeEvent = serde_json::from_str(&rendered).unwrap();
+    assert_eq!(parsed.received_at, event.received_at);
+
+    // Rows written before #7643 carried a bare epoch-nanosecond integer.
+    let mut legacy: Value = serde_json::from_str(&rendered).unwrap();
+    legacy["received_at"] = json!(1_797_217_874_424_645_200_i64);
+    let parsed: ChargeEvent = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(parsed.received_at, 1_797_217_874_424_645_200);
+
+    for (wire, nanos) in [
+        ("1797217874.4246452", 1_797_217_874_424_645_200_i64),
+        ("-0.000000001", -1),
+        ("9223372036.854775807", i64::MAX),
+        ("-9223372036.854775808", i64::MIN),
+    ] {
+        legacy["received_at"] = json!(wire);
+        let parsed: ChargeEvent = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(parsed.received_at, nanos, "{wire}");
+    }
+    for bad in [
+        "1797217874",
+        "1797217874.",
+        ".5",
+        "1797217874.4246452001",
+        "9223372036.854775808",
+        "1e9.0",
+        "+1.0",
+    ] {
+        legacy["received_at"] = json!(bad);
+        assert!(
+            serde_json::from_value::<ChargeEvent>(legacy.clone()).is_err(),
+            "{bad} must be rejected"
+        );
+    }
 }
 
 #[test]
@@ -15991,4 +16067,70 @@ async fn snapshot_rows_bill_consumer_and_two_jwks_providers_to_three_consumer_id
         ])
     );
     drop(plugin);
+}
+
+/// Issue #7660: a `spool.dir` with a leading `.` or any `..` component can
+/// never pass the run-time managed-path containment check, so cold validation
+/// refuses it with a message that names the problem. Absolute and plain
+/// relative paths stay accepted.
+#[test]
+fn spool_dir_with_dot_components_is_refused_at_validation() {
+    for dir in [
+        "./spool",
+        "../spool",
+        "spool/../other",
+        "/var/spool/../tmp/spool",
+    ] {
+        let mut config = valid_config(Path::new("unused"));
+        config["spool"]["dir"] = json!(dir);
+        let error = ApiChargebackSink::new(&config, PluginHttpClient::default(), "ferrum")
+            .err()
+            .unwrap_or_else(|| panic!("{dir:?} must be refused at validation"));
+        assert!(
+            error.contains(
+                "`spool.dir` must not start with a `.` component or contain a `..` component"
+            ),
+            "{dir:?}: {error}"
+        );
+    }
+    for dir in ["spool", "nested/spool", "/var/lib/ferrum/spool"] {
+        let mut config = valid_config(Path::new("unused"));
+        config["spool"]["dir"] = json!(dir);
+        assert!(
+            ApiChargebackSink::new(&config, PluginHttpClient::default(), "ferrum").is_ok(),
+            "{dir:?} must stay accepted"
+        );
+    }
+}
+
+/// Issue #7660: a query string in `clickhouse.url` is replaced by the sink's
+/// own INSERT parameters. It stays accepted for compatibility but warns,
+/// without logging the query (it can carry credentials).
+#[test]
+fn clickhouse_url_query_string_is_ignored_with_a_warning() {
+    let mut config = valid_config(Path::new("unused"));
+    config["clickhouse"]["url"] =
+        json!("http://localhost:8123/?async_insert=1&custom_setting=SECRETVALUE");
+    let (logs, guard) = super::plugin_utils::capture_logs();
+    let built = ApiChargebackSink::new(&config, PluginHttpClient::default(), "ferrum");
+    drop(guard);
+    assert!(built.is_ok(), "{:?}", built.err());
+    let logs = logs.contents();
+    assert!(
+        logs.contains("`clickhouse.url` are ignored")
+            && logs.contains("clickhouse.insert_query_params"),
+        "{logs}"
+    );
+    assert!(!logs.contains("SECRETVALUE"), "{logs}");
+
+    let parsed: ApiChargebackSinkConfig = serde_json::from_value(config.clone()).unwrap();
+    let insert_url = clickhouse_insert_url_for_tests(&parsed).unwrap();
+    assert!(!insert_url.contains("custom_setting"), "{insert_url}");
+
+    // A URL without a query does not warn.
+    let config = valid_config(Path::new("unused"));
+    let (logs, guard) = super::plugin_utils::capture_logs();
+    ApiChargebackSink::new(&config, PluginHttpClient::default(), "ferrum").unwrap();
+    drop(guard);
+    assert!(!logs.contents().contains("are ignored"));
 }

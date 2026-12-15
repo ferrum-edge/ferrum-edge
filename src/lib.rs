@@ -99,6 +99,20 @@ pub use router_cache::RouterCache;
 /// The leading underscore signals that this module is not part of the public API.
 #[doc(hidden)]
 pub mod _test_support {
+    /// `(contention error is recognised, a plain datastore error is not)` for
+    /// the namespace config admission lease (issue #7684): `GET /backup` keeps
+    /// `503` for the first and may fall back to the cached config for the second.
+    pub fn namespace_config_admission_lease_busy_classification_for_test() -> (bool, bool) {
+        (
+            crate::admin::crud::is_namespace_config_admission_lease_busy(
+                &crate::admin::crud::namespace_config_admission_lease_busy_error("ferrum"),
+            ),
+            crate::admin::crud::is_namespace_config_admission_lease_busy(&anyhow::anyhow!(
+                "pool timed out while waiting for an open connection"
+            )),
+        )
+    }
+
     /// `ferrum-edge reload`'s `/proc` scan over a fake procfs tree
     /// (issue #7577).
     #[cfg(feature = "test-support")]
@@ -607,6 +621,30 @@ pub mod _test_support {
         crate::tls::source::open_resolved_tenant_file(root, resolved)
     }
 
+    /// Label keys that keep same-identity workloads from matching a sidecar's
+    /// configured labels (issue #7636), and whether any workload resolves as
+    /// local under them.
+    pub fn local_workload_label_gaps_for_test(
+        workloads: &[crate::modes::mesh::config::Workload],
+        local_spiffe: &str,
+        sidecar_labels: &std::collections::BTreeMap<String, String>,
+    ) -> (std::collections::BTreeSet<String>, usize) {
+        let gaps = crate::modes::mesh::slice::local_workload_label_gaps(
+            workloads,
+            local_spiffe,
+            sidecar_labels,
+            None,
+        );
+        let resolved = crate::modes::mesh::slice::resolve_local_workloads(
+            workloads,
+            local_spiffe,
+            sidecar_labels,
+            None,
+        )
+        .len();
+        (gaps, resolved)
+    }
+
     pub fn apply_destination_rules_with_tenant_roots_for_test(
         config: &mut crate::config::types::GatewayConfig,
         runtime: &crate::modes::mesh::MeshRuntimeConfig,
@@ -787,6 +825,19 @@ pub mod _test_support {
     pub fn restore_envelope_admission_for_test(body: &[u8]) -> Result<(), serde_json::Error> {
         crate::admin::restore_envelope_admission_for_test(body)
     }
+
+    /// The `409` body an unconditional `POST /restore` returns on a store that
+    /// cannot commit it atomically, or `None` when the restore may proceed.
+    pub fn non_atomic_restore_refusal_body_for_test(
+        atomic_supported: bool,
+        query: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        crate::admin::non_atomic_restore_refusal_body_for_test(atomic_supported, query)
+    }
+
+    /// The error text of that `409`.
+    pub const NON_ATOMIC_RESTORE_REFUSAL_MESSAGE: &str =
+        crate::admin::NON_ATOMIC_RESTORE_REFUSAL_MESSAGE;
 
     /// Database-independent `POST /restore` admission errors for `candidate`,
     /// in the order the restore response reports them. Runs on the calling
@@ -3358,6 +3409,83 @@ pub mod _test_support {
             "/".to_string(),
         );
         crate::http3::cross_protocol::plain_pool_client_failure_headers(&ctx)
+    }
+
+    /// Classified cross-protocol `BackendResponse` for a reqwest failure class
+    /// on the HTTP/3 -> HTTP/1.1+2 plain bridge.
+    pub fn h3_cross_protocol_classified_error_response_for_test(
+        error_class: crate::retry::ErrorClass,
+        resolved_ip: Option<String>,
+    ) -> crate::retry::BackendResponse {
+        crate::http3::cross_protocol::cross_protocol_classified_error_response(
+            error_class,
+            resolved_ip,
+        )
+    }
+
+    /// Record a failed plain-bridge attempt (`PlainAttemptRecord::failed`) on a
+    /// fresh context and return the `X-Gateway-Error` token resolved for
+    /// `status` with `connection_error = !request_reached_wire(class)`.
+    pub fn h3_plain_attempt_failed_x_gateway_error_for_test(
+        class: crate::retry::ErrorClass,
+        status: u16,
+    ) -> Option<&'static str> {
+        let mut ctx = crate::plugins::RequestContext::new(
+            "127.0.0.1".to_string(),
+            "GET".to_string(),
+            "/".to_string(),
+        );
+        crate::http3::cross_protocol::PlainAttemptRecord::failed(class).record(&mut ctx);
+        crate::proxy::x_gateway_error_for_response(
+            &ctx,
+            !crate::retry::request_reached_wire(class),
+            status,
+        )
+    }
+
+    /// Headers of `write_plain_gateway_error` for a fresh (or pre-dial
+    /// `DispatchPolicyRejected`) context.
+    pub fn h3_plain_gateway_error_headers_for_test(
+        record_pre_dial_dispatch_policy: bool,
+        status: u16,
+        extra_header: Option<(&'static str, &'static str)>,
+    ) -> HashMap<String, String> {
+        let mut ctx = crate::plugins::RequestContext::new(
+            "127.0.0.1".to_string(),
+            "GET".to_string(),
+            "/".to_string(),
+        );
+        if record_pre_dial_dispatch_policy {
+            ctx.record_backend_dispatch_outcome(
+                Some(crate::retry::ErrorClass::DispatchPolicyRejected),
+                false,
+            );
+        }
+        crate::http3::cross_protocol::plain_gateway_error_headers(
+            &ctx,
+            hyper::StatusCode::from_u16(status).expect("valid status"),
+            extra_header,
+        )
+    }
+
+    /// Headers of the pre-dial HTTP/3 literal-IP / `dns_override` egress-policy
+    /// refusal for Plain (`websocket == false`) or WebSocket (`websocket == true`).
+    pub fn h3_egress_policy_refusal_headers_for_test(websocket: bool) -> HashMap<String, String> {
+        let mut ctx = crate::plugins::RequestContext::new(
+            "127.0.0.1".to_string(),
+            "GET".to_string(),
+            "/".to_string(),
+        );
+        ctx.record_backend_dispatch_outcome(
+            Some(crate::retry::ErrorClass::DispatchPolicyRejected),
+            false,
+        );
+        let flavor = if websocket {
+            crate::config::types::HttpFlavor::WebSocket
+        } else {
+            crate::config::types::HttpFlavor::Plain
+        };
+        crate::http3::server::finalize_h3_egress_policy_refusal_headers(&ctx, flavor, &[])
     }
 
     /// A plugin pre-writes `route_request_timeout` metadata (`plugin_value`),
@@ -6900,6 +7028,43 @@ pub mod _test_support {
             .and_then(|hv| hv.to_str().ok())
             .map(|s| s.to_string());
         Ok((handshake.stream, proto))
+    }
+
+    /// Dial a direct WebSocket backend through the production
+    /// `connect_websocket_backend`, forwarding `client_headers` exactly as the
+    /// H1/H2/H3 bridges hand them over (one entry per client field line, so a
+    /// repeated `Sec-WebSocket-Protocol` stays repeated). Returns the backend's
+    /// negotiated subprotocol, or the dial error unchanged.
+    pub async fn connect_websocket_backend_with_client_headers_for_test(
+        backend_url: &str,
+        proxy: &crate::config::types::Proxy,
+        client_headers: &[(&str, &str)],
+    ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+        let env_config = crate::config::EnvConfig::default();
+        let tls_configs = websocket_backend_tls_configs_for_test(&env_config);
+        let client_headers: Vec<(String, String)> = client_headers
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect();
+        let handshake = crate::proxy::connect_websocket_backend(
+            backend_url,
+            proxy,
+            &env_config,
+            &client_headers,
+            &tls_configs,
+            65_536,
+            262_144,
+            4_096,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        Ok(handshake
+            .negotiated_subprotocol
+            .as_ref()
+            .and_then(|hv| hv.to_str().ok())
+            .map(|s| s.to_string()))
     }
 
     /// Invoke the internal `bidirectional_splice` (Linux zero-copy relay) for
@@ -16235,6 +16400,26 @@ pub mod _test_support {
             0,
         )
     }
+
+    /// Feed `chunks` of a native backend body through one
+    /// `grpc_web::BackendFrameBoundaryTracker`, as the streaming translator
+    /// does. Returns `(chunk index, offset in that chunk)` of the first frame
+    /// a gRPC-Web client would read as trailers.
+    pub fn grpc_web_backend_trailer_frame_position_for_test(
+        chunks: &[&[u8]],
+    ) -> Option<(usize, usize)> {
+        let mut tracker = crate::plugins::grpc_web::BackendFrameBoundaryTracker::default();
+        chunks.iter().enumerate().find_map(|(index, chunk)| {
+            tracker
+                .find_trailer_frame(chunk)
+                .map(|offset| (index, offset))
+        })
+    }
+
+    /// Fixed `grpc-message` of the terminal that replaces a translated response
+    /// whose backend wrote a trailer frame into its message stream.
+    pub const GRPC_WEB_BACKEND_TRAILER_FRAME_REJECTED_MESSAGE: &str =
+        crate::plugins::grpc_web::BACKEND_TRAILER_FRAME_REJECTED_MESSAGE;
 
     /// Same as [`proxy_body_into_grpc_web_streaming_for_test`], with the
     /// request's effective response ceiling (`0` = unlimited) charged against

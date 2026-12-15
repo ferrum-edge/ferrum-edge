@@ -2833,15 +2833,13 @@ async fn test_load_stress_10k_proxies() {
     }
     println!("============================================================\n");
 
-    // Build release binary if not already built
-    println!("Building release binary...");
-    let build_status = Command::new("cargo")
-        .args(["build", "--release", "--bin", "ferrum-edge"])
-        .status()
-        .expect("Failed to run cargo build");
-    if !build_status.success() {
-        panic!("Failed to build ferrum-edge in release mode");
-    }
+    // Ensure the release gateway binary is built (skipping nested cargo when
+    // FERRUM_SKIP_GATEWAY_BUILD=1 or FERRUM_EDGE_TEST_BIN is set, and
+    // scrubbing cargo-test package env vars otherwise so a prebuilt release
+    // binary stays a fast fingerprint no-op; issue #4116).
+    println!("Ensuring release binary is ready...");
+    crate::common::ensure_release_gateway_built()
+        .expect("Failed to ensure release ferrum-edge binary");
     println!("Release binary ready.\n");
 
     // --- Run 1: FERRUM_POOL_ENABLE_HTTP2=false ---
