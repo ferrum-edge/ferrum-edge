@@ -211,7 +211,8 @@ this Istio config supported by Ferrum Edge?".
   `forwardOriginalToken`, scope resolution).
 - **`istio_service_entry_egress`** — `location: MESH_EXTERNAL` vs
   `MESH_INTERNAL`, HTTP-family + stream-family egress materialization
-  (T5-A, PR #907), `outboundTrafficPolicy: REGISTRY_ONLY` injection
+  (T5-A, PR #907; an `HTTPS` port is translated as `TLS` and always
+  re-originates TLS), `outboundTrafficPolicy: REGISTRY_ONLY` injection
   (T5-B, PR #893), workload-scoped `Sidecar.outboundTrafficPolicy`
   override in both directions plus its fail-closed unsupported variants
   (issue #3262), hostname normalization.
