@@ -99,6 +99,22 @@ pub use router_cache::RouterCache;
 /// The leading underscore signals that this module is not part of the public API.
 #[doc(hidden)]
 pub mod _test_support {
+    /// Local Service ports that forward to a Sidecar `ingress[]` listener
+    /// (issue #7813), as mesh preparation computes them.
+    pub fn mesh_ingress_listener_service_port_aliases_for_test(
+        services: &[crate::modes::mesh::config::MeshService],
+        workloads: &[crate::modes::mesh::config::Workload],
+        local_spiffe: Option<&str>,
+        listener: &crate::modes::mesh::config::ResolvedIngressListener,
+    ) -> Vec<u16> {
+        crate::modes::mesh::mesh_ingress_listener_service_port_aliases(
+            services,
+            workloads,
+            local_spiffe,
+            listener,
+        )
+    }
+
     /// `(contention error is recognised, a plain datastore error is not)` for
     /// the namespace config admission lease (issue #7684): `GET /backup` keeps
     /// `503` for the first and may fall back to the cached config for the second.
