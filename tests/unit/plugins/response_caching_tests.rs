@@ -3517,6 +3517,60 @@ async fn test_head_method_cacheable() {
     assert!(is_reject(&result));
 }
 
+/// Replay a cached HEAD through the shared synthetic-response finalizer and
+/// return the wire headers.
+async fn replay_cached_head(plugin: &ResponseCaching, path: &str) -> HashMap<String, String> {
+    let mut ctx = make_ctx("HEAD", path);
+    let mut headers = HashMap::new();
+    let PluginResult::RejectBinary {
+        status_code,
+        body,
+        headers: response_headers,
+    } = plugin.before_proxy(&mut ctx, &mut headers).await
+    else {
+        panic!("HEAD must be a cache HIT");
+    };
+    let mut status = status_code;
+    let mut response_headers = response_headers;
+    let mut body = body;
+    ferrum_edge::_test_support::finalize_synthetic_response_for_test(
+        &[],
+        &mut ctx,
+        &mut status,
+        &mut response_headers,
+        &mut body,
+    )
+    .await;
+    assert!(body.is_empty(), "HEAD carries no content bytes");
+    response_headers
+}
+
+/// #7652: a HEAD response stored without `Content-Length` (the origin omitted
+/// it, or `response_transformer` body rules withdrew a stale one) replays
+/// without the field instead of advertising the empty body's `0`. A stored
+/// length still replays unchanged.
+#[tokio::test]
+async fn test_head_hit_without_content_length_is_not_replayed_as_zero() {
+    let plugin = default_plugin();
+
+    cache_response(&plugin, "HEAD", "/api/unsized", 200, &HashMap::new(), b"").await;
+    let replayed = replay_cached_head(&plugin, "/api/unsized").await;
+    assert!(
+        !replayed
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("content-length")),
+        "unknown HEAD length must not be synthesized: {replayed:?}"
+    );
+
+    let sized = HashMap::from([("content-length".to_string(), "61".to_string())]);
+    cache_response(&plugin, "HEAD", "/api/sized", 200, &sized, b"").await;
+    let replayed = replay_cached_head(&plugin, "/api/sized").await;
+    assert_eq!(
+        replayed.get("content-length").map(String::as_str),
+        Some("61")
+    );
+}
+
 // === respect_cache_control disabled ===
 
 #[tokio::test]

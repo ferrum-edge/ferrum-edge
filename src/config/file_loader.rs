@@ -412,6 +412,18 @@ fn decode_and_validate_document(
         );
     }
 
+    // Same ordering for a `backend_path` / target `path` that is not a path
+    // prefix (issue #7678): refuse before the pipeline's field validators can
+    // log the stored-row warning ("the stored value is still loaded").
+    let backend_path_errors = config.backend_path_admission_errors();
+    if !backend_path_errors.is_empty() {
+        anyhow::bail!(
+            "Configuration validation failed: {} backend path(s) are not a path prefix: {}",
+            backend_path_errors.len(),
+            backend_path_errors.join("; ")
+        );
+    }
+
     ValidationPipeline::new(&mut config)
         .validate_resource_ids(ValidationAction::FatalCount(
             "Configuration validation failed: {} invalid resource ID(s) found",
@@ -469,6 +481,8 @@ fn decode_and_validate_document(
     // validation pipeline (which also runs on the mesh slice-apply path, where the
     // mesh layer legitimately projects these fields); only operator entry points
     // call it. Fatal in file mode, matching the rest of file-mode validation.
+    // (Backend paths that are not a path prefix, which this pass also covers,
+    // were already refused before the validation pipeline, issue #7678.)
     if let Err(errors) = config.validate_operator_provided_fields() {
         anyhow::bail!(
             "Configuration validation failed: {} mesh-projected upstream field(s) \

@@ -1690,8 +1690,11 @@ fn service_entry_stream_wildcard_host_is_reported_as_deferred() {
 }
 
 /// The converse: a wildcard host under `resolution: STATIC` with declared
-/// `endpoints[]` IS materialized (the endpoints are the dial set), so it must
-/// NOT be reported as deferred.
+/// `endpoints[]` that resolve the port IS materialized (the endpoints are the
+/// dial set), so it must NOT be reported as deferred. The endpoint maps the
+/// named port explicitly: whether an endpoint WITHOUT a `ports` map dials the
+/// service port is the materializer's rule (issue #7849), which status follows
+/// (issue #7805).
 #[test]
 fn service_entry_static_wildcard_host_with_endpoints_is_not_deferred() {
     let obj = object(
@@ -1702,7 +1705,7 @@ fn service_entry_static_wildcard_host_with_endpoints_is_not_deferred() {
             "hosts": ["*.api.example.com"],
             "location": "MESH_EXTERNAL",
             "resolution": "STATIC",
-            "endpoints": [{"address": "203.0.113.10"}],
+            "endpoints": [{"address": "203.0.113.10", "ports": {"https": 443}}],
             "ports": [{"number": 443, "name": "https", "protocol": "TLS"}]
         }),
     );
@@ -2289,6 +2292,192 @@ fn virtual_service_status_reports_service_waypoint_route_exclusions() {
     }
 }
 
+fn service_entry_deferred_fields(update: &IstioStatusUpdate) -> Vec<String> {
+    update.ferrum_detail.as_ref().expect("translator detail")["translation"]["deferred_fields"]
+        .as_array()
+        .expect("deferred_fields array")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Issue #7805: the egress materializers refuse a wildcard host on a UDP/DTLS
+/// port (any resolution) and an HTTP-family wildcard host under
+/// `resolution: STATIC` with no usable endpoint. Status must say so in
+/// `deferred_fields`, and must not show the "conditional" UDP note (which
+/// implies the entry can work) for a wildcard-only UDP entry.
+#[test]
+fn service_entry_refused_wildcard_shapes_are_reported_as_deferred() {
+    let static_no_endpoints = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "se-wild-static-noep",
+        json!({
+            "hosts": ["*.wildstatic.example"],
+            "ports": [{"number": 80, "name": "http", "protocol": "HTTP"}],
+            "resolution": "STATIC",
+            "location": "MESH_EXTERNAL"
+        }),
+    );
+    let static_drained = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "se-wild-static-drained",
+        json!({
+            "hosts": ["*.wilddrained.example"],
+            "ports": [{"number": 80, "name": "http", "protocol": "HTTP"}],
+            "resolution": "STATIC",
+            "location": "MESH_EXTERNAL",
+            // The map resolves the port, so the drain is the only reason.
+            "endpoints": [{"address": "192.0.2.10", "weight": 0, "ports": {"http": 80}}]
+        }),
+    );
+    let udp_dns = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "se-wild-udp-dns",
+        json!({
+            "hosts": ["*.wildudp.example"],
+            "ports": [{"number": 53, "name": "udp", "protocol": "UDP"}],
+            "resolution": "DNS",
+            "location": "MESH_EXTERNAL"
+        }),
+    );
+    let udp_static = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "se-wild-udp-static",
+        json!({
+            "hosts": ["*.wildudp2.example"],
+            "ports": [{"number": 53, "name": "udp", "protocol": "UDP"}],
+            "resolution": "STATIC",
+            "location": "MESH_EXTERNAL",
+            "endpoints": [{"address": "192.0.2.53"}]
+        }),
+    );
+    let dtls_static = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "se-wild-dtls-static",
+        json!({
+            "hosts": ["*.wilddtls.example"],
+            "ports": [{"number": 5684, "name": "coaps", "protocol": "DTLS"}],
+            "resolution": "STATIC",
+            "location": "MESH_EXTERNAL",
+            "endpoints": [{"address": "192.0.2.54"}]
+        }),
+    );
+    // The endpoint maps only the TCP port, so the HTTP port has no dial
+    // target and its wildcard route is refused.
+    let static_partial_map = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "se-wild-static-partial",
+        json!({
+            "hosts": ["*.wildpartial.example"],
+            "ports": [
+                {"number": 80, "name": "web", "protocol": "HTTP"},
+                {"number": 5432, "name": "db", "protocol": "TCP"}
+            ],
+            "resolution": "STATIC",
+            "location": "MESH_EXTERNAL",
+            "endpoints": [{"address": "192.0.2.11", "ports": {"db": 5432}}]
+        }),
+    );
+    let udp_mixed_hosts = object(
+        "networking.istio.io/v1",
+        "ServiceEntry",
+        "se-udp-mixed-hosts",
+        json!({
+            "hosts": ["dns.example", "*.wildudp3.example"],
+            "ports": [{"number": 53, "name": "udp", "protocol": "UDP"}],
+            "resolution": "STATIC",
+            "location": "MESH_EXTERNAL",
+            "endpoints": [{"address": "192.0.2.55"}]
+        }),
+    );
+    let updates = plan_istio_status_updates(
+        &[
+            static_no_endpoints,
+            static_drained,
+            static_partial_map,
+            udp_dns,
+            udp_static,
+            dtls_static,
+            udp_mixed_hosts,
+        ],
+        options(),
+    );
+
+    let accepted = |name: &str| {
+        let update = update_for(&updates, "ServiceEntry", name);
+        let condition = find_condition(
+            update.status["conditions"].as_array().unwrap(),
+            "FerrumAccepted",
+        );
+        assert_eq!(
+            condition["status"].as_str(),
+            Some("True"),
+            "{name} stays accepted"
+        );
+        assert!(
+            condition["message"]
+                .as_str()
+                .unwrap()
+                .contains("deferred fields"),
+            "{name}: the condition message must name the deferral: {condition:?}"
+        );
+        service_entry_deferred_fields(update)
+    };
+
+    for name in [
+        "se-wild-static-noep",
+        "se-wild-static-drained",
+        "se-wild-static-partial",
+    ] {
+        let deferred = accepted(name);
+        assert!(
+            deferred
+                .iter()
+                .any(|f| f.starts_with("spec.hosts[]:") && f.contains("resolution: STATIC")),
+            "{name}: a STATIC HTTP wildcard with no usable endpoint must be deferred: {deferred:?}"
+        );
+    }
+
+    for name in [
+        "se-wild-udp-dns",
+        "se-wild-udp-static",
+        "se-wild-dtls-static",
+    ] {
+        let deferred = accepted(name);
+        assert!(
+            deferred
+                .iter()
+                .any(|f| f.starts_with("spec.hosts[]:") && f.contains("UDP/DTLS")),
+            "{name}: a wildcard UDP/DTLS host must be deferred: {deferred:?}"
+        );
+        assert!(
+            !deferred.iter().any(|f| f.contains("is conditional")),
+            "{name}: a wildcard-only UDP entry must not claim conditional egress: {deferred:?}"
+        );
+    }
+
+    // An exact UDP host alongside a wildcard keeps the conditional note for
+    // the exact host and reports the wildcard.
+    let mixed = accepted("se-udp-mixed-hosts");
+    assert!(
+        mixed.iter().any(|f| f.contains("is conditional")),
+        "{mixed:?}"
+    );
+    assert!(
+        mixed
+            .iter()
+            .any(|f| f.starts_with("spec.hosts[]:") && f.contains("UDP/DTLS")),
+        "{mixed:?}"
+    );
+}
+
 fn deferred_fields_of(updates: &[IstioStatusUpdate], name: &str) -> Vec<String> {
     let update = update_for(updates, "DestinationRule", name);
     update.ferrum_detail.as_ref().expect("translator detail")["translation"]["deferred_fields"]
@@ -2510,5 +2699,80 @@ fn refused_selector_authorization_policy_keeps_its_selector_reach() {
     assert!(
         !message.contains("cannot be limited to its targets"),
         "{message}"
+    );
+}
+
+fn virtual_service_deferred_fields(route: Value) -> (Vec<String>, String) {
+    let obj = object(
+        "networking.istio.io/v1",
+        "VirtualService",
+        "web",
+        json!({
+            "hosts": ["web.default.svc.cluster.local"],
+            "http": [route]
+        }),
+    );
+    let updates = plan_istio_status_updates(&[obj], options());
+    let update = update_for(&updates, "VirtualService", "web");
+    let condition = find_condition(
+        update.status["conditions"].as_array().unwrap(),
+        "FerrumAccepted",
+    );
+    let deferred = update.ferrum_detail.as_ref().unwrap()["translation"]["deferred_fields"]
+        .as_array()
+        .map(|fields| {
+            fields
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    (deferred, condition["status"].as_str().unwrap().to_string())
+}
+
+/// Issue #7862: no HTTP route selects a DestinationRule subset, so a subset
+/// split must be reported, not accepted as if it were applied.
+#[test]
+fn virtual_service_http_destination_subset_is_reported_deferred() {
+    let (deferred, accepted) = virtual_service_deferred_fields(json!({
+        "route": [
+            { "destination": { "host": "web.default.svc.cluster.local", "subset": "v1", "port": { "number": 80 } }, "weight": 90 },
+            { "destination": { "host": "web.default.svc.cluster.local", "subset": "v2", "port": { "number": 80 } }, "weight": 10 }
+        ]
+    }));
+    assert_eq!(
+        accepted, "True",
+        "the rest of the VirtualService still applies"
+    );
+    assert!(
+        deferred
+            .iter()
+            .any(|field| field.starts_with("http[].route[].destination.subset ")),
+        "the ignored subset must be reported: {deferred:?}"
+    );
+
+    // A header-matched route to one subset is reported the same way.
+    let (deferred, _) = virtual_service_deferred_fields(json!({
+        "match": [{ "headers": { "x-canary": { "exact": "true" } } }],
+        "route": [{ "destination": { "host": "web.default.svc.cluster.local", "subset": "v2" } }]
+    }));
+    assert!(
+        deferred
+            .iter()
+            .any(|field| field.starts_with("http[].route[].destination.subset ")),
+        "{deferred:?}"
+    );
+}
+
+#[test]
+fn virtual_service_http_route_without_subset_reports_no_subset_deferral() {
+    let (deferred, accepted) = virtual_service_deferred_fields(json!({
+        "route": [{ "destination": { "host": "web.default.svc.cluster.local", "port": { "number": 80 } } }]
+    }));
+    assert_eq!(accepted, "True");
+    assert!(
+        !deferred.iter().any(|field| field.contains("subset")),
+        "{deferred:?}"
     );
 }

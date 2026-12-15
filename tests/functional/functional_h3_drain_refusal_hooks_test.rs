@@ -77,8 +77,8 @@ use crate::scaffolding::harness::GatewayHarness;
 use crate::scaffolding::ports::{reserve_colocated_tcp_udp, reserve_port};
 
 const PROXY_ID: &str = "h3-drain-refusal";
-const UPLOAD_PATH: &str = "/api/upload";
-const GRPC_PATH: &str = "/api/echo.Echo/Upload";
+pub(super) const UPLOAD_PATH: &str = "/api/upload";
+pub(super) const GRPC_PATH: &str = "/api/echo.Echo/Upload";
 
 /// The header the global reject-path `after_proxy` hook adds.
 const HOOK_HEADER: &str = "x-reject-hook";
@@ -103,7 +103,7 @@ const OK_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection:
 // Configuration and gateway
 // ────────────────────────────────────────────────────────────────────────────
 
-fn base_proxy(backend_scheme: &str, backend_port: u16) -> Value {
+pub(super) fn base_proxy(backend_scheme: &str, backend_port: u16) -> Value {
     let mut proxy = json!({
         "id": PROXY_ID,
         "listen_path": "/api",
@@ -123,14 +123,14 @@ fn base_proxy(backend_scheme: &str, backend_port: u16) -> Value {
 
 /// A retry policy makes the request replayable, so the gateway drains the
 /// upload before dispatch instead of streaming it.
-fn with_retry(mut proxy: Value) -> Value {
+pub(super) fn with_retry(mut proxy: Value) -> Value {
     proxy["retry"] = json!({"max_retries": 1, "retry_on_connect_failure": true});
     proxy
 }
 
 /// File-mode YAML for `proxy` plus the two global plugins every case observes
 /// the refusal through.
-fn gateway_yaml(proxy: Value, extra_plugins: Vec<Value>) -> String {
+pub(super) fn gateway_yaml(proxy: Value, extra_plugins: Vec<Value>) -> String {
     let mut plugin_configs = vec![
         json!({
             "id": "drain-refusal-access-log",
@@ -179,7 +179,7 @@ fn write_frontend_certs(scratch: &std::path::Path) -> (String, String) {
 /// Spawn a gateway with an HTTP/3 frontend on an explicit, retried QUIC port.
 /// An env-pinned QUIC port cannot be reused after a failed startup, so every
 /// attempt takes a fresh port and a fresh scratch directory.
-async fn spawn_h3_gateway(yaml: String, env: &[(&str, &str)]) -> (GatewayHarness, u16) {
+pub(super) async fn spawn_h3_gateway(yaml: String, env: &[(&str, &str)]) -> (GatewayHarness, u16) {
     const STARTUP_ATTEMPTS: u32 = 3;
     let mut last_error = None;
     for attempt in 1..=STARTUP_ATTEMPTS {
@@ -225,7 +225,7 @@ async fn spawn_h3_gateway(yaml: String, env: &[(&str, &str)]) -> (GatewayHarness
     );
 }
 
-fn proxy_url(https_port: u16, path: &str) -> String {
+pub(super) fn proxy_url(https_port: u16, path: &str) -> String {
     format!("https://127.0.0.1:{https_port}{path}")
 }
 
@@ -236,7 +236,7 @@ async fn fetch_capability_entry(harness: &GatewayHarness) -> Option<Value> {
 
 /// Wait until the capability registry classifies the backend `h3=supported`,
 /// so the request takes the native-H3 backend path.
-async fn wait_for_h3_supported(harness: &GatewayHarness) {
+pub(super) async fn wait_for_h3_supported(harness: &GatewayHarness) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(entry) = fetch_capability_entry(harness).await
@@ -299,7 +299,7 @@ async fn spawn_counting_http1_backend(
 
 /// A TLS gRPC backend that would answer any RPC. The refusal cases assert it
 /// never receives one.
-async fn spawn_grpc_backend() -> (u16, ScriptedGrpcBackend) {
+pub(super) async fn spawn_grpc_backend() -> (u16, ScriptedGrpcBackend) {
     let listener = TcpListener::bind_test("127.0.0.1:0")
         .await
         .expect("bind backend");
@@ -322,7 +322,10 @@ async fn spawn_grpc_backend() -> (u16, ScriptedGrpcBackend) {
 
 /// A native-H3 backend running `steps`, plus the TCP+TLS sidecar on the same
 /// port that answers the capability probe. Returns the backend port.
-async fn spawn_native_h3_backend(name: &str, steps: Vec<H3Step>) -> (u16, ScriptedH3Backend) {
+pub(super) async fn spawn_native_h3_backend(
+    name: &str,
+    steps: Vec<H3Step>,
+) -> (u16, ScriptedH3Backend) {
     let ca = TestCa::new(name).expect("ca");
     let (cert, key) = ca.valid().expect("leaf");
     let (tcp_res, udp_res) = reserve_colocated_tcp_udp()
@@ -375,7 +378,7 @@ async fn open_upload_stream(url: &str, content_type: &str) -> Http3GrpcStream {
 }
 
 /// [`open_upload_stream`] with extra request headers.
-async fn open_upload_stream_with_headers(
+pub(super) async fn open_upload_stream_with_headers(
     url: &str,
     content_type: &str,
     headers: &[(&str, &str)],
@@ -425,7 +428,7 @@ async fn h3_upload(url: &str, content_type: &str, body: &[u8]) -> Answer {
 }
 
 /// Length-prefix a gRPC message (1-byte flag + 4-byte BE length + payload).
-fn grpc_frame(message: &[u8]) -> Vec<u8> {
+pub(super) fn grpc_frame(message: &[u8]) -> Vec<u8> {
     let mut framed = Vec::with_capacity(message.len() + 5);
     framed.push(0);
     framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
@@ -620,6 +623,62 @@ async fn h3_cross_protocol_drain_oversize_runs_reject_hooks_and_logs() {
         Some(413),
         "{entry}"
     );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "the refused upload must never reach the backend"
+    );
+    backend_task.abort();
+}
+
+/// Issue #7744: a declared `Content-Length` over the request ceiling is refused
+/// by the H3 frontend's fast path before any dispatch. The `413` commits through
+/// the reject hooks and is written to the transaction log under the phase
+/// HTTP/1.1 and HTTP/2 use, exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_declared_content_length_oversize_runs_reject_hooks_and_logs() {
+    let (backend_port, hits, backend_task) = spawn_counting_http1_backend(UPLOAD_PATH).await;
+    let yaml = gateway_yaml(base_proxy("http", backend_port), Vec::new());
+    let env = [("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", SMALL_LIMIT)];
+    let (harness, https_port) = spawn_h3_gateway(yaml, &env).await;
+
+    let declared = OVERSIZED_UPLOAD_BYTES.to_string();
+    let mut stream = open_upload_stream_with_headers(
+        &proxy_url(https_port, UPLOAD_PATH),
+        "application/octet-stream",
+        &[("content-length", declared.as_str())],
+    )
+    .await;
+    // The refusal is decided from the declared length; the upload itself may
+    // be stopped before it is sent.
+    let _ = stream.send_raw_data(Bytes::from(vec![b'u'; 64])).await;
+    let (status, headers) = stream.recv_response().await.expect("response head");
+    let body = stream
+        .recv_body_and_trailers()
+        .await
+        .map(|(body, _)| body)
+        .unwrap_or_default();
+    let answer = Answer {
+        status,
+        headers,
+        body,
+    };
+
+    assert_eq!(
+        answer.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        answer.body_text()
+    );
+    assert_reject_hook_ran(&answer);
+    let entry = wait_for_rejection_phase(&harness, "request_body_refused_before_dispatch").await;
+    assert_eq!(
+        entry.get("response_status_code").and_then(Value::as_u64),
+        Some(413),
+        "{entry}"
+    );
+    assert_transaction_count(&harness, UPLOAD_PATH, 1).await;
     assert_eq!(
         hits.load(Ordering::SeqCst),
         0,
@@ -1044,7 +1103,7 @@ async fn h3_buffered_grpc_upload_reset_is_cancelled_and_logged_before_write() {
 /// connection that closed before its head was complete) apart from one the
 /// gateway left open (an upload head with neither end).
 #[derive(Default)]
-struct StreamedUploadEnds {
+pub(super) struct StreamedUploadEnds {
     /// Connections accepted, the capability probe's included.
     connections: AtomicUsize,
     /// Connections that closed before a complete request head.
@@ -1052,28 +1111,28 @@ struct StreamedUploadEnds {
     /// The bytes those connections delivered before they closed.
     pre_head_bytes: AtomicUsize,
     /// Request heads whose request line names the upload path.
-    upload_heads: AtomicUsize,
+    pub(super) upload_heads: AtomicUsize,
     /// Uploads whose body bytes had begun to arrive after the head.
     upload_bodies_started: AtomicUsize,
     /// Request bodies that reached their end by their own framing.
-    completed: AtomicUsize,
+    pub(super) completed: AtomicUsize,
     /// Request bodies whose connection closed before that end.
-    aborted: AtomicUsize,
+    pub(super) aborted: AtomicUsize,
 }
 
-fn count(counter: &AtomicUsize) -> usize {
+pub(super) fn count(counter: &AtomicUsize) -> usize {
     counter.load(Ordering::SeqCst)
 }
 
 impl StreamedUploadEnds {
     /// Uploads the backend received that have neither completed nor aborted.
-    fn open_uploads(&self) -> usize {
+    pub(super) fn open_uploads(&self) -> usize {
         let ended = count(&self.completed) + count(&self.aborted);
         count(&self.upload_heads).saturating_sub(ended)
     }
 
     /// Every count, for a failure message.
-    fn summary(&self) -> String {
+    pub(super) fn summary(&self) -> String {
         format!(
             "connections = {}, closed before a complete head = {} ({} bytes), \
              upload heads = {}, upload bodies started = {}, completed = {}, aborted = {}, \
@@ -1119,7 +1178,7 @@ fn request_body_complete(head: &str, body: &[u8]) -> bool {
 /// Requests to any other target (the capability probe) are answered and not
 /// counted as uploads. Every connection, and every one that closed before its
 /// head was complete, is counted too.
-async fn spawn_streamed_upload_backend(
+pub(super) async fn spawn_streamed_upload_backend(
     path: &'static str,
 ) -> (u16, Arc<StreamedUploadEnds>, JoinHandle<()>) {
     let listener = TcpListener::bind_test("127.0.0.1:0")

@@ -620,16 +620,18 @@ impl PlainPeerGone {
     }
 
     /// End the response direction without writing to it: a departed client's
-    /// with `H3_REQUEST_CANCELLED`, anything else as an error.
+    /// with `H3_REQUEST_CANCELLED`, malformed input with `H3_MESSAGE_ERROR`,
+    /// anything else as an internal error.
     fn reset_response<S>(self, stream: &mut RequestStream<S, Bytes>)
     where
         S: SendStream<Bytes>,
     {
         match self {
             Self::ClientAbort(_) => stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED),
-            Self::Malformed | Self::GatewayClosed => {
-                crate::http3::stream_util::abort_response_stream(stream)
-            }
+            // Malformed input is a stream error of type `H3_MESSAGE_ERROR`
+            // (RFC 9114 §4.1.2), not a gateway failure.
+            Self::Malformed => crate::http3::stream_util::reset_malformed_request_stream(stream),
+            Self::GatewayClosed => crate::http3::stream_util::abort_response_stream(stream),
         }
     }
 }
@@ -3941,7 +3943,10 @@ where
     let (prebuffered_body, raw_prebuffered_body_bytes) = if prebuffered_body.is_none()
         && upstream_target.is_some_and(crate::proxy::target_requires_http_mesh_egress)
     {
-        let upload = H3RetainedUpload::admit(effective_max_request_body_size_bytes);
+        let upload = H3RetainedUpload::admit(
+            effective_max_request_body_size_bytes,
+            ctx.h3_wire_request_content_length(),
+        );
         match super::server::collect_h3_request_body_under_authorization(
             drain_h3_body(stream, upload, &mut mesh_upload_charge),
             plain_local_bound,
@@ -5827,6 +5832,13 @@ where
                 // `grpc-web-text` base64 (#5819).
                 let mut reader_grpc_tap =
                     crate::plugins::grpc_web::request_stream_grpc_message_tap(ctx);
+                // The client's declared `content-length`: DATA that does not add
+                // up to it is malformed and must not reach the backend as a
+                // complete upload (RFC 9114 §4.1.2, issue #7679).
+                let mut reader_declared_length =
+                    crate::http3::stream_util::H3RequestBodyLength::new(
+                        ctx.h3_wire_request_content_length(),
+                    );
                 let reader_future = async {
                     let finish_reader = || {
                         reader_finished_for_reader.store(true, Ordering::Release);
@@ -5857,6 +5869,21 @@ where
                                 match chunk {
                                     Ok(Some(mut chunk)) => {
                                         let len = chunk.remaining();
+                                        // Before the chunk is handed on: an
+                                        // overrun of the declared length is
+                                        // malformed. The body stream then ends
+                                        // with an error, so the backend upload
+                                        // is aborted, never completed.
+                                        if reader_declared_length.on_data(len).is_err() {
+                                            crate::http3::stream_util::refuse_malformed_request_body(
+                                                stream,
+                                            );
+                                            reader_upload_failure
+                                                .store(PLAIN_READER_MALFORMED, Ordering::Release);
+                                            reader_reset_flag.store(true, Ordering::Release);
+                                            finish_reader();
+                                            return;
+                                        }
                                         if max_req_bytes > 0 && total + len > max_req_bytes {
                                             reader_oversized.store(true, Ordering::Relaxed);
                                             crate::http3::stream_util::halt_request_body(stream);
@@ -5944,6 +5971,20 @@ where
                                         // The trailers themselves are not
                                         // forwarded. After a clean FIN this
                                         // returns at once.
+                                        //
+                                        // The DATA frames have ended first: a
+                                        // body short of its declared length is
+                                        // malformed (issue #7679).
+                                        if reader_declared_length.on_end().is_err() {
+                                            crate::http3::stream_util::refuse_malformed_request_body(
+                                                stream,
+                                            );
+                                            reader_upload_failure
+                                                .store(PLAIN_READER_MALFORMED, Ordering::Release);
+                                            reader_reset_flag.store(true, Ordering::Release);
+                                            finish_reader();
+                                            return;
+                                        }
                                         // Still the client's upload: the
                                         // backend body has not ended yet.
                                         reader_awaiting_client.store(true, Ordering::Release);
@@ -8647,10 +8688,13 @@ where
             // status), so this latch cannot change any existing classification —
             // the reserved fields are exempt by section, so the two always
             // agree, and the latch simply makes that independent of governance.
+            // The frame's own value checks decide what latches (#7811): a
+            // status the frame would refuse (a tab-prefixed `grpc-status`, for
+            // example) must not be recorded while the client receives another.
             pristine_trailer_status = trailers
                 .get("grpc-status")
                 .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u32>().ok());
+                .and_then(crate::plugins::grpc_web::first_emittable_grpc_status);
             strip_response_hop_by_hop_trailers(&mut trailers);
             let removed = reconcile_streaming_backend_trailers(
                 &mut trailers,
@@ -9193,7 +9237,10 @@ where
     let body = if let Some(buffered) = prebuffered_body {
         buffered
     } else {
-        let upload = H3RetainedUpload::admit(effective_max_grpc_recv_size_bytes);
+        let upload = H3RetainedUpload::admit(
+            effective_max_grpc_recv_size_bytes,
+            ctx.h3_wire_request_content_length(),
+        );
         match super::server::collect_h3_request_body_under_authorization(
             drain_h3_body(stream, upload, &mut bridge_upload_charge),
             upload_bound,
@@ -10339,6 +10386,9 @@ where
                 &header_shadowed_trailer_keys,
                 buffered_initial_response_header_policy_state.as_deref(),
             );
+            // Status of the reframed translated gRPC-Web trailer frame,
+            // recorded over the map-based refresh below (#7811).
+            let mut translated_frame_grpc_status: Option<u32> = None;
             // Body-framed gRPC-Web trailers must match reconciled wire trailers.
             if !terminal_metadata_is_body_framed
                 && crate::plugins::grpc_web::request_is_grpc_web_translated(ctx)
@@ -10367,6 +10417,15 @@ where
                     initial_response_header_policy_plugins,
                 );
                 if let Some((synced_len, true)) = stored {
+                    // The body's trailer frame now is exactly the one built
+                    // from these trailers: record its status, not the looser
+                    // map parse, so the log matches the client (#7811).
+                    translated_frame_grpc_status = Some(
+                        crate::plugins::grpc_web::translated_trailer_frame_grpc_status(
+                            &response_trailers,
+                            http_status,
+                        ),
+                    );
                     plugin_response_headers
                         .insert("content-length".to_string(), synced_len.to_string());
                 } else if stored.is_none() {
@@ -10396,6 +10455,10 @@ where
                 &plugin_response_headers,
                 terminal_metadata_is_body_framed,
             );
+            if let Some(status) = translated_frame_grpc_status {
+                ctx.metadata
+                    .insert("grpc_status".to_string(), status.to_string());
+            }
             let mut response_headers = plugin_response_headers;
             let authoritative_terminal_metadata =
                 if response_body.is_empty() && response_trailers.is_empty() {
@@ -11068,6 +11131,18 @@ fn grpc_bridge_upload_fault(error: &h3::error::StreamError, trailers: bool) -> u
     }
 }
 
+/// Refuse an H3→gRPC bridge upload whose DATA did not add up to its declared
+/// `content-length` (RFC 9114 §4.1.2, issue #7679): `STOP_SENDING
+/// (H3_MESSAGE_ERROR)` on the client's request direction and the malformed-body
+/// fault, published before the pump hands the failure to the channel body.
+fn pump_frontend_content_length_fault(
+    recv_half: &mut RequestStream<h3_quinn::RecvStream, Bytes>,
+    fault: &AtomicU8,
+) {
+    crate::http3::stream_util::refuse_malformed_request_body(recv_half);
+    fault.store(GRPC_BRIDGE_UPLOAD_MALFORMED_BODY, Ordering::Release);
+}
+
 /// Settle a published bridge upload fault against the client's connection: a
 /// gateway-terminated read on a connection the client closed is its abort,
 /// because such a read can fail as an unclassified closed stream rather than
@@ -11338,6 +11413,11 @@ pub(crate) async fn dispatch_grpc_streaming(
     // The route's configured credential header locations, stripped from the
     // client's trailing metadata after the static late-boundary filter.
     let pump_trailer_credential_header_names = ctx.request_trailer_credential_header_names();
+    // The client's declared `content-length`: DATA that does not add up to it
+    // is malformed (RFC 9114 §4.1.2, issue #7679) and resets the backend
+    // stream instead of ending it.
+    let mut pump_declared_length =
+        crate::http3::stream_util::H3RequestBodyLength::new(ctx.h3_wire_request_content_length());
     // `true` only while this pump is waiting on the CLIENT for its next DATA
     // frame or trailers. Read when the response-header bound fires, together
     // with the channel body's own "found the queue empty" flag: both must hold
@@ -11362,6 +11442,22 @@ pub(crate) async fn dispatch_grpc_streaming(
                         match recv {
                             Ok(Some(mut chunk)) => {
                                 let len = chunk.remaining();
+                                // Before the chunk is handed on: an overrun of the
+                                // declared length is a malformed body.
+                                if pump_declared_length.on_data(len).is_err() {
+                                    pump_frontend_content_length_fault(
+                                        &mut recv_half,
+                                        &pump_frontend_fault,
+                                    );
+                                    tokio::select! {
+                                        biased;
+                                        _ = pump_shutdown_signal.notified() => {
+                                            cancelled_before_eof = true;
+                                        }
+                                        _ = tx.send(Err(())) => {}
+                                    }
+                                    break;
+                                }
                                 if len == 0 {
                                     continue;
                                 }
@@ -11398,6 +11494,22 @@ pub(crate) async fn dispatch_grpc_streaming(
                             // upload as a client abort (issue #6022), never as a
                             // clean END_STREAM to the backend.
                             Ok(None) => {
+                                // The DATA frames have ended: a body short of its
+                                // declared length is malformed too.
+                                if pump_declared_length.on_end().is_err() {
+                                    pump_frontend_content_length_fault(
+                                        &mut recv_half,
+                                        &pump_frontend_fault,
+                                    );
+                                    tokio::select! {
+                                        biased;
+                                        _ = pump_shutdown_signal.notified() => {
+                                            cancelled_before_eof = true;
+                                        }
+                                        _ = tx.send(Err(())) => {}
+                                    }
+                                    break;
+                                }
                                 // Waiting on the client for its trailers or
                                 // the end of the stream.
                                 pump_reader_waiting.store(true, Ordering::Release);

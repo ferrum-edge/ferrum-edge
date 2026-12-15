@@ -1785,3 +1785,145 @@ fn mesh_freshness_families_render_as_contiguous_groups() {
         );
     }
 }
+
+/// Every `(panel title, expr)` pair of a bundled Grafana dashboard, including
+/// panels nested in rows.
+fn dashboard_panel_exprs(dashboard: &str) -> Vec<(String, String)> {
+    fn walk(panels: &[Value], out: &mut Vec<(String, String)>) {
+        for panel in panels {
+            let title = panel
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            for target in panel
+                .get("targets")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+            {
+                if let Some(expr) = target.get("expr").and_then(Value::as_str) {
+                    out.push((title.clone(), expr.to_string()));
+                }
+            }
+            if let Some(nested) = panel.get("panels").and_then(Value::as_array) {
+                walk(nested, out);
+            }
+        }
+    }
+    let doc: Value = serde_json::from_str(dashboard).expect("bundled dashboard is valid JSON");
+    let mut out = Vec::new();
+    walk(
+        doc.get("panels")
+            .and_then(Value::as_array)
+            .expect("dashboard has panels"),
+        &mut out,
+    );
+    out
+}
+
+/// The label selector bodies (`{...}`) of every occurrence of `family` in
+/// `expr`, where the family name is followed directly by its selector.
+fn metric_selectors<'a>(expr: &'a str, family: &str) -> Vec<&'a str> {
+    let needle = format!("{family}{{");
+    let mut selectors = Vec::new();
+    let mut rest = expr;
+    while let Some(start) = rest.find(&needle) {
+        let body = &rest[start + needle.len()..];
+        let end = body.find('}').expect("selector is closed");
+        selectors.push(&body[..end]);
+        rest = &body[end..];
+    }
+    selectors
+}
+
+const HBONE_TUNNEL_EXCLUSION: &str = "request_protocol!=\"hbone\"";
+const MESH_RED_FAMILIES: &[&str] = &[
+    "ferrum_mesh_requests_total",
+    "ferrum_mesh_request_duration_ms_bucket",
+];
+
+/// In Ambient the destination data plane records one extra RED sample per
+/// inbound HBONE CONNECT tunnel (`request_protocol="hbone"`, status 200,
+/// duration = tunnel lifetime). The mesh-overview RED aggregates must exclude
+/// those samples or request rate, error ratio, latency quantiles and mTLS
+/// coverage are skewed. Panels that intentionally show every sample are listed
+/// here by title; any other panel reading a RED family must filter.
+#[test]
+fn mesh_overview_red_queries_exclude_hbone_tunnel_samples() {
+    const UNFILTERED_BY_DESIGN: &[&str] = &[
+        "Active mesh edges (5m window)",
+        "Mesh requests by protocol",
+        "Mesh response flags (errors and disconnects)",
+    ];
+    let mut filtered_selectors = 0;
+    for (title, expr) in dashboard_panel_exprs(include_str!(
+        "../../../charts/ferrum-mesh/dashboards/mesh-overview.json"
+    )) {
+        let selectors: Vec<&str> = MESH_RED_FAMILIES
+            .iter()
+            .flat_map(|family| metric_selectors(&expr, family))
+            .collect();
+        if UNFILTERED_BY_DESIGN.contains(&title.as_str()) {
+            assert!(
+                !selectors.is_empty(),
+                "exempt panel {title:?} no longer reads a mesh RED family; drop the exemption"
+            );
+            continue;
+        }
+        for selector in selectors {
+            assert!(
+                selector.contains(HBONE_TUNNEL_EXCLUSION),
+                "mesh-overview panel {title:?} reads a mesh RED family without \
+                 excluding HBONE tunnel samples: {{{selector}}}"
+            );
+            filtered_selectors += 1;
+        }
+    }
+    // Rate, error ratio (numerator + denominator), edges rate, three latency
+    // quantiles, mTLS coverage (numerator + denominator).
+    assert_eq!(filtered_selectors, 9);
+}
+
+/// policy-deny keeps the tunnel samples in its `response_code="403"` panels
+/// (an Ambient policy denial is recorded on the destination's CONNECT). Its
+/// deny-ratio denominator drops only ACCEPTED tunnels (always status 200), so
+/// the ratio is not diluted by them, and keeps refused tunnel attempts, so every
+/// deny the numerator counts is also in the denominator and the ratio cannot
+/// exceed 1 (or vanish when every CONNECT is denied).
+#[test]
+fn policy_deny_ratio_denominator_excludes_only_accepted_hbone_tunnels() {
+    const REFUSED_TUNNELS: &str = "request_protocol=\"hbone\", response_code!=\"200\"";
+    let mut request_lane = 0;
+    let mut refused_tunnel_lane = 0;
+    let mut deny_numerators = 0;
+    for (title, expr) in dashboard_panel_exprs(include_str!(
+        "../../../charts/ferrum-mesh/dashboards/policy-deny.json"
+    )) {
+        for selector in metric_selectors(&expr, "ferrum_mesh_requests_total") {
+            if selector.contains("response_code=\"403\"") {
+                assert!(
+                    !selector.contains("request_protocol"),
+                    "policy-deny panel {title:?} drops Ambient CONNECT denials: {{{selector}}}"
+                );
+                deny_numerators += 1;
+            } else if selector.contains(HBONE_TUNNEL_EXCLUSION) {
+                request_lane += 1;
+            } else {
+                assert!(
+                    selector.contains(REFUSED_TUNNELS),
+                    "policy-deny panel {title:?} divides by accepted HBONE tunnel \
+                     samples: {{{selector}}}"
+                );
+                assert!(
+                    expr.contains(" or rate("),
+                    "policy-deny panel {title:?} must union the refused-tunnel lane \
+                     with `or` so either lane alone still yields a denominator"
+                );
+                refused_tunnel_lane += 1;
+            }
+        }
+    }
+    assert_eq!((request_lane, refused_tunnel_lane), (1, 1));
+    assert!(deny_numerators >= 7);
+}

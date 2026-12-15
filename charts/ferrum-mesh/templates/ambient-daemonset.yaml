@@ -573,6 +573,7 @@ spec:
             {{- include "ferrum-mesh.adminEnv" (dict "env" $ambientEnv "resolved" $ambientAdminResolved) | nindent 12 }}
             {{- include "ferrum-mesh.shutdownEnv" .Values.ambient | nindent 12 }}
             {{- include "ferrum-mesh.metricsEnv" . | nindent 12 }}
+            {{- include "ferrum-mesh.meshExporterEnv" . | nindent 12 }}
             - name: FERRUM_MESH_CAPTURE_MODE
               value: {{ .Values.ambient.captureMode | quote }}
             {{- if and $ambientInNetnsCapture (not (hasKey $ambientEnv "FERRUM_MESH_NODE_WAYPOINT_POD_REGISTRY_DIR")) }}

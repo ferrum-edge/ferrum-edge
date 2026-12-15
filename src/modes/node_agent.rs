@@ -411,6 +411,60 @@ fn node_agent_mesh_topology() -> Result<crate::modes::mesh::MeshTopology, String
     )
 }
 
+/// Set when a non-Ambient node-agent could not remove a node identity or
+/// registry-sync proof an earlier Ambient incarnation left (issue #7820); the
+/// maintenance tick retries until both are gone.
+static STALE_AMBIENT_NODE_PUBLICATIONS_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Remove the node-bound publications an earlier Ambient node-agent may have
+/// left in the shared registry, in `publish_node_identity`'s order: the
+/// registry-sync proof first, then the identity. A topology that does not
+/// publish them must not let a predecessor's proof outlive the registry
+/// contents it vouched for, or a later rollback to Ambient could let the
+/// preflight accept it before the new agent relists. Returns whether both are
+/// gone.
+fn retract_stale_ambient_node_publications(registry_dir: &std::path::Path) -> bool {
+    let mut retracted = true;
+    if let Err(error) =
+        crate::proxy::udp_placement_migration::clear_registry_sync_marker(registry_dir)
+    {
+        warn!(
+            error = %crate::startup::sanitize_startup_scalar(&error),
+            "could not remove an Ambient UDP registry proof left by an earlier Ambient \
+             node-agent; retrying on the maintenance cadence"
+        );
+        retracted = false;
+    }
+    if let Err(error) = crate::proxy::udp_placement_migration::retract_node_identity(registry_dir) {
+        warn!(
+            error = %crate::startup::sanitize_startup_scalar(&error),
+            "could not remove a node identity left by an earlier Ambient node-agent; \
+             retrying on the maintenance cadence"
+        );
+        retracted = false;
+    }
+    retracted
+}
+
+/// Whether this node-agent resolves and publishes its Node UID (issue #7820).
+fn node_identity_lookup_enabled(config: &NodeAgentConfig) -> bool {
+    node_identity_lookup_enabled_for(
+        config.node_waypoint_pod_registry_dir.is_some(),
+        node_agent_mesh_topology(),
+    )
+}
+
+/// Only the Ambient topology consumes the published node identity (its UDP
+/// placement proof and the privileged preflight), and the chart grants
+/// `get nodes` only for it. NodeWaypoint also publishes the pod registry, but a
+/// lookup there could only fail with a 403 every maintenance tick.
+fn node_identity_lookup_enabled_for(
+    registry_published: bool,
+    topology: Result<crate::modes::mesh::MeshTopology, String>,
+) -> bool {
+    registry_published && topology == Ok(crate::modes::mesh::MeshTopology::Ambient)
+}
+
 impl NodeAgentConfig {
     pub fn from_env_config(env_config: &EnvConfig) -> Result<Self, String> {
         let node_name = resolve_ferrum_var("FERRUM_NODE_AGENT_NODE_NAME").ok_or(
@@ -1766,22 +1820,22 @@ fn decide_admin_bind_address(
 
     // No opt-in signal: keep the safe loopback default, pinning 127.0.0.1 even
     // if a non-loopback bind was passed without a signal so /metrics is never
-    // silently exposed.
-    if !configured_ip.is_loopback() {
-        warn!(
-            "FERRUM_NODE_AGENT_ADMIN_ENABLED=true with no allowlist or explicit bind address configured; \
-             defaulting node-agent admin listener to 127.0.0.1:{} so the admin surface is not exposed \
-             on the network. To expose it, set FERRUM_ADMIN_ALLOWED_CIDRS=<cidr-list> \
-             or FERRUM_ADMIN_BIND_ADDRESS=<address>.",
-            crate::startup::sanitize_startup_scalar(port)
-        );
-        return Ok(std::net::SocketAddr::new(
-            std::net::Ipv4Addr::LOCALHOST.into(),
-            port,
-        ));
-    }
-
-    Ok(std::net::SocketAddr::new(configured_ip, port))
+    // silently exposed. Warn in either case (issue #7785): the usual no-signal
+    // configuration already resolves to loopback, and that is exactly the
+    // operator who enabled the listener for scraping and cannot reach it.
+    let addr = if configured_ip.is_loopback() {
+        std::net::SocketAddr::new(configured_ip, port)
+    } else {
+        std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port)
+    };
+    warn!(
+        "FERRUM_NODE_AGENT_ADMIN_ENABLED=true with no allowlist or explicit bind address configured; \
+         keeping the node-agent admin listener on loopback port {} so the admin surface is not exposed \
+         on the network. To expose it, set FERRUM_ADMIN_ALLOWED_CIDRS=<cidr-list> \
+         or FERRUM_ADMIN_BIND_ADDRESS=<address>.",
+        crate::startup::sanitize_startup_scalar(port)
+    );
+    Ok(addr)
 }
 
 fn create_backend(
@@ -1937,9 +1991,21 @@ async fn run_with_backend(
     // object's pod inventory. An unresolved UID publishes the marker unbound,
     // which the preflight refuses and the migration cleanup phase — which
     // decides from durable node-bound ownership — still accepts.
+    //
+    // Only the Ambient topology consumes this identity (its UDP placement
+    // proof), and the chart grants `get nodes` only there (issue #7820). Every
+    // other topology that publishes the pod registry (NodeWaypoint) makes no
+    // Node API call; it only removes an identity a previous Ambient incarnation
+    // may have left, so nothing can read a predecessor's UID from this registry.
     let udp_node_uid = match config.node_waypoint_pod_registry_dir.as_deref() {
-        Some(registry_dir) => {
+        Some(registry_dir) if node_identity_lookup_enabled(config) => {
             publish_node_identity(&client, config.node_name.as_str(), registry_dir).await
+        }
+        Some(registry_dir) => {
+            if !retract_stale_ambient_node_publications(registry_dir) {
+                STALE_AMBIENT_NODE_PUBLICATIONS_PENDING.store(true, Ordering::Relaxed);
+            }
+            None
         }
         None => None,
     };
@@ -2493,6 +2559,8 @@ where
     // retry cadence; this loop applies its result when it lands, so pod
     // events, CNI calls and the other timers never wait on the API (#7254).
     let mut node_uid_lookup: Option<tokio::task::JoinHandle<Result<String, String>>> = None;
+    // Only the Ambient topology resolves its Node UID (issue #7820).
+    let node_identity_lookup_enabled = node_identity_lookup_enabled(config);
     // The last applied refresh left identity fenced; the capture retry pass
     // stays deferred while its registry-proof retraction is outstanding.
     let mut node_identity_fenced = false;
@@ -2944,10 +3012,18 @@ where
                 }
             }
             _ = retry_interval.tick() => {
+                // A non-Ambient topology retries removing a predecessor's
+                // node-bound publications until they are gone (issue #7820).
+                if STALE_AMBIENT_NODE_PUBLICATIONS_PENDING.load(Ordering::Relaxed)
+                    && let Some(registry_dir) = config.node_waypoint_pod_registry_dir.as_deref()
+                    && retract_stale_ambient_node_publications(registry_dir)
+                {
+                    STALE_AMBIENT_NODE_PUBLICATIONS_PENDING.store(false, Ordering::Relaxed);
+                }
                 // Start the next node-identity revalidation in the background
                 // (see `node_uid_lookup`); at most one is in flight.
                 if node_uid_lookup.is_none()
-                    && config.node_waypoint_pod_registry_dir.is_some()
+                    && node_identity_lookup_enabled
                     && let Some(client) = kube_client.as_ref()
                 {
                     let client = client.clone();
@@ -10919,6 +10995,10 @@ pub mod startup_cleanup_test_seams {
 mod capture_boundary_tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/gateway_core/node_agent_node_identity_scope_tests.rs"]
+mod node_identity_scope_tests;
+
+#[cfg(test)]
 #[path = "../../tests/unit/gateway_core/node_agent_host_network_skip_tests.rs"]
 mod host_network_skip_tests;
 
@@ -12350,6 +12430,7 @@ mod tests {
                 udp_capture_enabled: false,
                 udp_outbound_port: crate::capture::DEFAULT_UDP_OUTBOUND_PORT,
                 tproxy_mark: crate::capture::DEFAULT_TPROXY_MARK,
+                udp_dns_capture_enabled: false,
                 host_netns: true,
             },
             cgroup_root: "/sys/fs/cgroup".to_string(),
@@ -20262,6 +20343,36 @@ mod tests {
             addr,
             std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), 9000)
         );
+    }
+
+    /// Issue #7785: the no-signal warning fires for the default loopback bind
+    /// too, not only when a non-loopback bind is pinned back to loopback.
+    #[test]
+    fn decide_admin_bind_warns_on_every_no_signal_bind() {
+        const OPT_INS: &str = "FERRUM_ADMIN_ALLOWED_CIDRS=<cidr-list>";
+        for (configured, signals, expect_warn) in [
+            ("127.0.0.1", signals(false, false), true),
+            ("::1", signals(false, false), true),
+            ("0.0.0.0", signals(false, false), true),
+            ("127.0.0.1", signals(true, false), false),
+            ("127.0.0.1", signals(false, true), false),
+        ] {
+            let (addr, logs) = crate::modes::tests::capture_logs(|| {
+                decide_admin_bind_address(configured, 9000, &signals).expect("valid bind")
+            });
+            assert!(
+                addr.ip().is_loopback()
+                    || signals.allowed_cidrs_set
+                    || signals.bind_address_explicit
+            );
+            let warned = logs
+                .lines()
+                .any(|line| line.trim_start().starts_with("WARN") && line.contains(OPT_INS));
+            assert_eq!(warned, expect_warn, "{configured} {signals:?}:\n{logs}");
+        }
+        // A configured loopback address is kept as is.
+        let addr = decide_admin_bind_address("::1", 9000, &signals(false, false)).unwrap();
+        assert_eq!(addr, "[::1]:9000".parse().unwrap());
     }
 
     #[test]

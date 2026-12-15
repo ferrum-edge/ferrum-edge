@@ -7316,6 +7316,30 @@ fn contains_control_chars(s: &str) -> bool {
         .any(|b| b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r')
 }
 
+/// Admission-only check for a backend path prefix (`backend_path`, an upstream
+/// target's `path`). The proxy appends the forwarded path to it as text, so a
+/// `?`, `#` or whitespace would put the forwarded path into the backend query,
+/// drop it, or break the request line (issue #7678). Operator entry points
+/// refuse such a value; database/CP/DP loads keep loading stored rows.
+pub(crate) fn backend_path_prefix_error(field_name: &str, value: &str) -> Option<String> {
+    // Backticks, not quotes: the startup/`validate` diagnostic sanitizer
+    // withholds every quoted span, which would hide the rule (issue #7720).
+    (!is_backend_path_prefix(value)).then(|| {
+        format!(
+            "{field_name} must be a path prefix: it must not contain `?`, `#` or whitespace \
+             (query strings and fragments are not supported)"
+        )
+    })
+}
+
+/// The one predicate behind [`backend_path_prefix_error`] (admission refuses)
+/// and the stored-row load warnings ([`Proxy::warn_stored_backend_path_not_a_prefix`],
+/// [`Upstream::warn_stored_target_paths_not_a_prefix`]), so the two never
+/// classify a value differently (issue #7678).
+fn is_backend_path_prefix(value: &str) -> bool {
+    !(value.contains(['?', '#']) || value.chars().any(char::is_whitespace))
+}
+
 /// Validate a string field length and reject control characters.
 /// Returns `Err(message)` if the value exceeds `max_len` UTF-8 bytes or
 /// contains control characters. The bound is in bytes (storage widths are
@@ -9248,6 +9272,20 @@ impl Proxy {
         };
     }
 
+    /// The field finding for `backend_tls_verify_server_cert: false` on a
+    /// plaintext scheme, where there is no TLS to verify. `None` when the flag
+    /// is on or the scheme is TLS.
+    pub(crate) fn plaintext_verify_opt_out_finding(&self) -> Option<String> {
+        if self.backend_tls_verify_server_cert || self.effective_scheme().is_tls_backend() {
+            return None;
+        }
+        let scheme = self.scheme_display();
+        Some(format!(
+            "backend_tls_verify_server_cert cannot be set to false when backend_scheme is \
+             {scheme:?} — there is no TLS to verify on plaintext schemes"
+        ))
+    }
+
     /// Human-readable scheme for error messages. Returns `"<unset>"` before
     /// normalization has resolved the default, so errors point operators at
     /// the missing field without pretending a value exists.
@@ -9532,11 +9570,46 @@ impl Proxy {
             Err(errors) => errors,
         };
         errors.extend(self.allowed_ws_origins_admission_errors());
+        errors.extend(self.backend_path_admission_error());
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors)
         }
+    }
+
+    /// Admission-only `backend_path` check (issue #7678): refused by Admin API
+    /// writes, restore and file-mode loads; database/CP/DP loads keep loading
+    /// a stored value.
+    pub fn backend_path_admission_error(&self) -> Option<String> {
+        self.backend_path
+            .as_deref()
+            .and_then(|path| backend_path_prefix_error("backend_path", path))
+    }
+
+    /// Warn on a config load when a stored proxy's `backend_path` is one that
+    /// admission now refuses (issue #7678). Database, CP and DP loads keep
+    /// loading the row; the warning tells the operator that the next Admin
+    /// API write to this proxy is refused until the path is fixed. Returns
+    /// whether it warned. The path value is never logged: a query string in
+    /// it can carry a token.
+    pub fn warn_stored_backend_path_not_a_prefix(&self) -> bool {
+        let Some(path) = self.backend_path.as_deref() else {
+            return false;
+        };
+        if is_backend_path_prefix(path) {
+            return false;
+        }
+        tracing::warn!(
+            proxy_id = ?self.id,
+            namespace = ?self.namespace,
+            field = "backend_path",
+            "stored proxy `backend_path` contains `?`, `#` or whitespace, which is not a path \
+             prefix (issue #7678); the stored value is still loaded, but the next Admin API \
+             write to this proxy is refused until `backend_path` is fixed, and file-mode \
+             loads, restore and `ferrum-edge validate` refuse it"
+        );
+        true
     }
 
     /// Validate fields with a shared cache of already-validated TLS file paths.
@@ -9907,11 +9980,8 @@ impl Proxy {
                      dtls)"
                 ));
             }
-            if !self.backend_tls_verify_server_cert {
-                errors.push(format!(
-                    "backend_tls_verify_server_cert cannot be set to false when backend_scheme is \
-                     {scheme:?} — there is no TLS to verify on plaintext schemes"
-                ));
+            if let Some(finding) = self.plaintext_verify_opt_out_finding() {
+                errors.push(finding);
             }
         }
 
@@ -11357,10 +11427,46 @@ impl Upstream {
     /// addition to `validate_fields`; the mesh slice-prep path never does.
     /// See [`GatewayConfig::validate_operator_provided_fields`] for the config-wide
     /// wrapper the file loader uses.
+    /// Warn on a config load when a stored upstream has a target `path` that
+    /// admission now refuses (issue #7678). One warning per upstream, naming
+    /// the first affected target and the count; database, CP and DP loads keep
+    /// loading the row, and the next Admin API write to this upstream is
+    /// refused until every such path is fixed. Returns whether it warned. The
+    /// path values are never logged: a query string can carry a token.
+    pub fn warn_stored_target_paths_not_a_prefix(&self) -> bool {
+        let mut affected = self.targets.iter().enumerate().filter(|(_, target)| {
+            target
+                .path
+                .as_deref()
+                .is_some_and(|path| !is_backend_path_prefix(path))
+        });
+        let Some((first_index, _)) = affected.next() else {
+            return false;
+        };
+        let affected_targets = 1 + affected.count();
+        let field = format!("targets[{first_index}].path");
+        tracing::warn!(
+            upstream_id = ?self.id,
+            namespace = ?self.namespace,
+            field = %field,
+            affected_targets,
+            "stored upstream target `path` contains `?`, `#` or whitespace, which is not a \
+             path prefix (issue #7678); the stored value is still loaded, but the next Admin \
+             API write to this upstream is refused until every such target `path` is fixed, \
+             and file-mode loads, restore and `ferrum-edge validate` refuse it"
+        );
+        true
+    }
+
     pub fn validate_operator_provided_fields(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
 
         for (target_index, target) in self.targets.iter().enumerate() {
+            if let Some(error) = target.path.as_deref().and_then(|path| {
+                backend_path_prefix_error(&format!("targets[{target_index}].path"), path)
+            }) {
+                errors.push(error);
+            }
             if target.tags.keys().any(|key| key.starts_with("mesh.")) {
                 errors.push(format!(
                     "targets[{target_index}].tags contains a key in the reserved mesh.* namespace \
@@ -12348,6 +12454,26 @@ impl GatewayConfig {
             cert_expiry_warning_days,
             backend_allow_ips,
             FieldCheckScope::Load,
+            &|_| false,
+        )
+    }
+
+    /// [`Self::validate_all_fields_with_ip_policy`] without the plaintext
+    /// `backend_tls_verify_server_cert: false` finding for proxies that
+    /// `generated` selects. Mesh-generated plaintext proxies set the flag to
+    /// `false` on purpose: with it on, building their reqwest client would load
+    /// the backend CA bundle for a backend that never speaks TLS (issue #7770).
+    pub fn validate_all_fields_with_ip_policy_for_generated(
+        &self,
+        cert_expiry_warning_days: u64,
+        backend_allow_ips: &crate::config::BackendEgressPolicy,
+        generated: &dyn Fn(&Proxy) -> bool,
+    ) -> Result<(), Vec<String>> {
+        self.validate_all_fields_with_ip_policy_inner(
+            cert_expiry_warning_days,
+            backend_allow_ips,
+            FieldCheckScope::Load,
+            generated,
         )
     }
 
@@ -12372,6 +12498,7 @@ impl GatewayConfig {
             cert_expiry_warning_days,
             backend_allow_ips,
             FieldCheckScope::Admission,
+            &|_| false,
         )
     }
 
@@ -12397,6 +12524,7 @@ impl GatewayConfig {
             crate::tls::DEFAULT_CERT_EXPIRY_WARNING_DAYS,
             &crate::config::BackendEgressPolicy::unrestricted(),
             FieldCheckScope::NodeIndependent,
+            &|_| false,
         )
     }
 
@@ -12405,6 +12533,7 @@ impl GatewayConfig {
         cert_expiry_warning_days: u64,
         backend_allow_ips: &crate::config::BackendEgressPolicy,
         scope: FieldCheckScope,
+        generated: &dyn Fn(&Proxy) -> bool,
     ) -> Result<(), Vec<String>> {
         let node_local = scope != FieldCheckScope::NodeIndependent;
         let mut errors = Vec::new();
@@ -12465,7 +12594,12 @@ impl GatewayConfig {
             } else {
                 proxy.validate_fields_without_node_local_material()
             };
-            if let Err(errs) = result {
+            if let Err(mut errs) = result {
+                if generated(proxy)
+                    && let Some(inert) = proxy.plaintext_verify_opt_out_finding()
+                {
+                    errs.retain(|e| *e != inert);
+                }
                 for e in errs {
                     errors.push(format!("Proxy {:?}: {}", proxy.id, e));
                 }
@@ -12479,6 +12613,9 @@ impl GatewayConfig {
             match scope {
                 FieldCheckScope::Load => {
                     proxy.warn_legacy_allowed_ws_origins();
+                    // Same grandfathering for a stored `backend_path` that is
+                    // not a path prefix (issue #7678); restore refuses it instead.
+                    proxy.warn_stored_backend_path_not_a_prefix();
                     proxy.warn_unreachable_regex_path_parameters();
                 }
                 FieldCheckScope::Admission => proxy.warn_unreachable_regex_path_parameters(),
@@ -12499,8 +12636,14 @@ impl GatewayConfig {
             // still open the files, warning where the material is missing. A
             // node-independent check loads no node-local material (#7858).
             let result = match scope {
-                FieldCheckScope::Load => upstream
-                    .validate_fields_with_cache(&mut validated_tls_paths, cert_expiry_warning_days),
+                FieldCheckScope::Load => {
+                    // Stored target `path` grandfathering (issue #7678).
+                    upstream.warn_stored_target_paths_not_a_prefix();
+                    upstream.validate_fields_with_cache(
+                        &mut validated_tls_paths,
+                        cert_expiry_warning_days,
+                    )
+                }
                 FieldCheckScope::Admission => upstream.validate_fields(),
                 FieldCheckScope::NodeIndependent => {
                     upstream.validate_fields_without_node_local_material()
@@ -12560,6 +12703,31 @@ impl GatewayConfig {
         }
     }
 
+    /// Every proxy `backend_path` and upstream target `path` that is not a
+    /// path prefix (issue #7678), one error per offending field. File mode
+    /// refuses these before the validation pipeline runs, because the
+    /// pipeline's load-path field validators emit the stored-row warning
+    /// ("the stored value is still loaded"), which would be false for a
+    /// refused file (the same ordering as `allowed_ws_origins`, #7218).
+    pub fn backend_path_admission_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for proxy in &self.proxies {
+            if let Some(error) = proxy.backend_path_admission_error() {
+                errors.push(format!("Proxy {:?}: {}", proxy.id, error));
+            }
+        }
+        for upstream in &self.upstreams {
+            for (target_index, target) in upstream.targets.iter().enumerate() {
+                if let Some(error) = target.path.as_deref().and_then(|path| {
+                    backend_path_prefix_error(&format!("targets[{target_index}].path"), path)
+                }) {
+                    errors.push(format!("Upstream {:?}: {}", upstream.id, error));
+                }
+            }
+        }
+        errors
+    }
+
     /// Reject mesh-PROJECTED upstream fields on operator-PROVIDED config loads.
     ///
     /// Reserved `mesh.*` and `ferrum.srv.*` target tags / subset labels,
@@ -12579,8 +12747,17 @@ impl GatewayConfig {
     /// path legitimately PROJECTS these fields and must keep applying clean, so
     /// only operator entry points call this — file mode here, the admin API per
     /// resource on POST/PUT/import/restore.
+    ///
+    /// It also refuses a proxy `backend_path` that is not a path prefix
+    /// ([`Proxy::backend_path_admission_error`], issue #7678); the admin API
+    /// applies that check through [`Proxy::validate_fields`] and restore.
     pub fn validate_operator_provided_fields(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+        for proxy in &self.proxies {
+            if let Some(error) = proxy.backend_path_admission_error() {
+                errors.push(format!("Proxy {:?}: {}", proxy.id, error));
+            }
+        }
         for upstream in &self.upstreams {
             if let Err(errs) = upstream.validate_operator_provided_fields() {
                 for e in errs {

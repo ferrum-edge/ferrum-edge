@@ -5592,7 +5592,12 @@ fn node_waypoint_route_branch_verdicts_gate_every_destination_decision() {
 /// in one column, so a refusing path cannot silently pick up a false warning.
 #[test]
 fn allowed_ws_origins_grandfathering_warning_never_precedes_an_admission_refusal() {
-    const WARNING_CALL: &str = ".validate_all_fields_with_ip_policy(";
+    // The `_for_generated` form is the same warning variant with the
+    // trusted mesh-generated plaintext verify finding skipped (issue #7770).
+    const WARNING_CALLS: [&str; 2] = [
+        ".validate_all_fields_with_ip_policy(",
+        ".validate_all_fields_with_ip_policy_for_generated(",
+    ];
     const ADMISSION_CALL: &str = ".validate_all_fields_for_admission_with_ip_policy(";
     // (file, warning-variant call sites, admission-variant call sites)
     let expected: BTreeMap<&str, (usize, usize)> = BTreeMap::from([
@@ -5631,7 +5636,10 @@ fn allowed_ws_origins_grandfathering_warning_never_precedes_an_admission_refusal
         .into_iter()
         .filter_map(|(path, text)| {
             let counts = (
-                text.matches(WARNING_CALL).count(),
+                WARNING_CALLS
+                    .iter()
+                    .map(|call| text.matches(call).count())
+                    .sum::<usize>(),
                 text.matches(ADMISSION_CALL).count(),
             );
             (counts != (0, 0)).then_some((path, counts))
@@ -5666,7 +5674,7 @@ fn allowed_ws_origins_grandfathering_warning_never_precedes_an_admission_refusal
         .find("config.allowed_ws_origins_admission_errors()")
         .expect("file mode refuses `*` / non-origin entries");
     let pipeline = core
-        .find(WARNING_CALL)
+        .find(WARNING_CALLS[0])
         .expect("file mode runs the field validators");
     assert!(
         refusal < pipeline,
@@ -5701,7 +5709,9 @@ fn dp_snapshot_gate_refuses_only_on_node_independent_field_errors() {
     }
 
     // The pre-swap guard still runs the full check, warn-only, before any
-    // refusing validator, for snapshots and deltas alike.
+    // refusing validator, for snapshots and deltas alike. It uses the
+    // `_for_generated` form of the load variant, which only skips the trusted
+    // mesh-generated plaintext verify finding (issue #7770).
     let proxy = source("src/proxy/mod.rs");
     let guard = item_body(
         &proxy,
@@ -5709,7 +5719,7 @@ fn dp_snapshot_gate_refuses_only_on_node_independent_field_errors() {
         "\n    }\n",
     );
     let full = guard
-        .find(".validate_all_fields_with_ip_policy(")
+        .find(".validate_all_fields_with_ip_policy_for_generated(")
         .expect("the pre-swap guard runs the node-local field checks");
     let warn = guard[full..]
         .find("warn!(")

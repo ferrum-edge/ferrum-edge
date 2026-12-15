@@ -285,6 +285,9 @@ fn h3_early_upload_bound(
 /// once.
 pub(crate) struct H3RetainedUpload {
     collector: ChargedRequestCollector,
+    /// RFC 9114 §4.1.2 DATA-length accounting against the client's declared
+    /// `content-length` (issue #7679).
+    length: crate::http3::stream_util::H3RequestBodyLength,
 }
 
 impl H3RetainedUpload {
@@ -293,11 +296,19 @@ impl H3RetainedUpload {
     /// [`Self::push`] as [`RetainRejection::BudgetExhausted`], which the caller
     /// answers `503` / `RESOURCE_EXHAUSTED` with the health-neutral
     /// buffer-capacity class.
-    pub(crate) fn admit(effective_limit: usize) -> Self {
-        Self::admit_in(
+    ///
+    /// `declared_content_length` is the client's own wire declaration
+    /// (`RequestContext::h3_wire_request_content_length`): the drain refuses a
+    /// body whose DATA does not add up to it as malformed (RFC 9114 §4.1.2,
+    /// issue #7679).
+    pub(crate) fn admit(effective_limit: usize, declared_content_length: Option<u64>) -> Self {
+        let mut upload = Self::admit_in(
             BudgetRef::request_buffer(),
             buffered_request_body_ceiling(effective_limit),
-        )
+        );
+        upload.length =
+            crate::http3::stream_util::H3RequestBodyLength::new(declared_content_length);
+        upload
     }
 
     /// The same upload against an explicitly chosen budget; external tests
@@ -305,6 +316,7 @@ impl H3RetainedUpload {
     pub(crate) fn admit_in(budget: BudgetRef<'_>, ceiling: usize) -> Self {
         Self {
             collector: ChargedRequestCollector::new_in(budget, ceiling),
+            length: crate::http3::stream_util::H3RequestBodyLength::default(),
         }
     }
 
@@ -360,6 +372,10 @@ pub(crate) enum H3UploadReadError {
     /// malformed frame sequence h3 detected, a known frame after the trailer
     /// section (RFC 9114 §4.1) or an undecodable trailer section included.
     Stream(h3::error::StreamError),
+    /// The DATA frames did not add up to the client's declared
+    /// `content-length` (RFC 9114 §4.1.2, issue #7679): malformed input. The
+    /// drain already stopped the request with `STOP_SENDING(H3_MESSAGE_ERROR)`.
+    ContentLength(crate::http3::stream_util::H3ContentLengthMismatch),
 }
 
 impl From<h3::error::StreamError> for H3UploadReadError {
@@ -372,6 +388,7 @@ impl std::fmt::Display for H3UploadReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Stream(error) => std::fmt::Display::fmt(error, f),
+            Self::ContentLength(mismatch) => std::fmt::Display::fmt(mismatch, f),
         }
     }
 }
@@ -388,6 +405,7 @@ impl H3UploadReadError {
     pub(crate) fn proven_client_abort(&self) -> Option<ProvenClientAbort> {
         match self {
             Self::Stream(error) => ProvenClientAbort::from_h3_request_read_error(error),
+            Self::ContentLength(_) => None,
         }
     }
 
@@ -415,6 +433,7 @@ impl H3UploadReadError {
     pub(crate) fn failure(&self) -> crate::http3::stream_util::H3RequestReadFailure {
         match self {
             Self::Stream(error) => crate::http3::stream_util::classify_h3_request_read_error(error),
+            Self::ContentLength(_) => crate::http3::stream_util::H3RequestReadFailure::Malformed,
         }
     }
 }
@@ -443,9 +462,21 @@ where
     S: RecvStream,
 {
     while let Some(chunk) = stream.recv_data().await? {
+        // Before the chunk is retained: an overrun of the declared
+        // `content-length` is malformed (RFC 9114 §4.1.2, issue #7679).
+        if let Err(mismatch) = upload.length.on_data(chunk.remaining()) {
+            crate::http3::stream_util::refuse_malformed_request_body(stream);
+            return Err(H3UploadReadError::ContentLength(mismatch));
+        }
         if let Err(rejection) = upload.push(chunk.chunk()) {
             return Ok(Err(rejection));
         }
+    }
+    // The DATA frames have ended (a trailer section or the FIN): a body short
+    // of the declared length is malformed too.
+    if let Err(mismatch) = upload.length.on_end() {
+        crate::http3::stream_util::refuse_malformed_request_body(stream);
+        return Err(H3UploadReadError::ContentLength(mismatch));
     }
     // `recv_data` also ends at a trailer section, which ends the body but not
     // the request stream. Read on to the stream's own end, so a client reset
@@ -552,6 +583,7 @@ fn boxed_finalize_h3_request_buffer_capacity_rejection<'a>(
         plugin_execution_ns,
         request_path,
         &H3_REQUEST_BUFFER_CAPACITY_REFUSAL,
+        "on_final_request_body",
     )
 }
 
@@ -583,6 +615,43 @@ fn boxed_finalize_h3_request_body_too_large_rejection<'a>(
         plugin_execution_ns,
         request_path,
         &H3_REQUEST_BODY_TOO_LARGE_REFUSAL,
+        "on_final_request_body",
+    )
+}
+
+/// A request body refused as too large before any backend dispatch: an
+/// oversized declared `Content-Length`, or an upload buffered for a plugin
+/// phase (`authenticate`, `authorize`, `before_proxy`) that outgrew its
+/// ceiling. The same `413` / gRPC `RESOURCE_EXHAUSTED` refusal as
+/// [`boxed_finalize_h3_request_body_too_large_rejection`], committed through
+/// the reject-path decorators, the committed-response hooks, and the
+/// transaction log under `phase`, as HTTP/1.1 and HTTP/2 commit it (#7744).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn boxed_finalize_h3_request_body_too_large_before_dispatch<'a>(
+    stream: &'a mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    state: &'a ProxyState,
+    plugins: &'a [Arc<dyn Plugin>],
+    ctx: &'a mut RequestContext,
+    http_flavor: HttpFlavor,
+    grpc_web_response_content_type: Option<&'a str>,
+    start_time: std::time::Instant,
+    plugin_execution_ns: &'a mut u64,
+    request_path: &'a str,
+    phase: &'static str,
+) -> BoxedH3RejectFuture<'a> {
+    boxed_finalize_h3_dispatch_body_refusal(
+        stream,
+        state,
+        plugins,
+        ctx,
+        http_flavor,
+        grpc_web_response_content_type,
+        start_time,
+        plugin_execution_ns,
+        request_path,
+        &H3_REQUEST_BODY_TOO_LARGE_REFUSAL,
+        phase,
     )
 }
 
@@ -598,6 +667,7 @@ fn boxed_finalize_h3_dispatch_body_refusal<'a>(
     plugin_execution_ns: &'a mut u64,
     request_path: &'a str,
     refusal: &'static H3DispatchBodyRefusal,
+    phase: &'static str,
 ) -> BoxedH3RejectFuture<'a> {
     Box::pin(async move {
         let mut headers = HashMap::new();
@@ -617,7 +687,7 @@ fn boxed_finalize_h3_dispatch_body_refusal<'a>(
             start_time,
             plugin_execution_ns,
             request_path,
-            "on_final_request_body",
+            phase,
             false,
         )
         .await;
@@ -648,6 +718,24 @@ where
     S: RecvStream,
 {
     crate::http3::stream_util::halt_request_body(stream);
+}
+
+/// [`halt_cancelled_h3_upload`] for a failed upload read the caller answers
+/// with no response head (it only logs the terminal). Malformed input (a
+/// content-length mismatch, or a trailer section h3 refuses, such as a
+/// repeated or misplaced pseudo-header) leaves the response direction open,
+/// and dropping it would FIN the response with no HEADERS, a connection error
+/// at the client. Reset it with `H3_MESSAGE_ERROR` instead (RFC 9114 §4.1.2,
+/// issue #7679). A client abort or a gateway close already ended the stream;
+/// a reset on top of a malformed frame error h3 already handled is a no-op.
+fn halt_failed_h3_upload<S>(stream: &mut RequestStream<S, Bytes>, error: &H3UploadReadError)
+where
+    S: RecvStream + SendStream<Bytes>,
+{
+    halt_cancelled_h3_upload(stream);
+    if error.failure() == crate::http3::stream_util::H3RequestReadFailure::Malformed {
+        crate::http3::stream_util::reset_malformed_request_stream(stream);
+    }
 }
 
 fn h3_request_body_timeout_contract<E>(
@@ -3466,6 +3554,14 @@ async fn handle_h3_request(
     // RFC 9421 `hmac_auth` signs the client's request-target; retain it when
     // the path and query cannot reproduce it. Allocation-free otherwise.
     ctx.record_wire_request_line_for_hmac(req.method().as_str(), req.version(), req.uri());
+    // RFC 9114 §4.1.2: the client's own `content-length`, read from the wire
+    // block before any plugin can rewrite it, is what every request-body
+    // reader checks the DATA against (issue #7679). An unusable declaration is
+    // refused with `400` by `check_protocol_headers` below, before any body is
+    // read.
+    ctx.set_h3_wire_request_content_length(crate::proxy::canonical_header_content_length(
+        req.headers(),
+    ));
     // Carry the operator's response-body ceiling so the buffered representation
     // gate bounds its decompression by the same limit the wire path enforces.
     ctx.max_response_body_size_bytes = state.max_response_body_size_bytes;
@@ -4975,7 +5071,7 @@ async fn handle_h3_request(
             protocol_max_body,
             authenticate_body_requirements.plugin_limit,
         );
-        let upload = H3RetainedUpload::admit(max_body);
+        let upload = H3RetainedUpload::admit(max_body, ctx.h3_wire_request_content_length());
         let upload_bound = h3_early_upload_bound(
             &ctx,
             &plugin_cache_view,
@@ -5003,22 +5099,24 @@ async fn handle_h3_request(
                 return Ok(());
             }
             Ok(Err(RetainRejection::TooLarge)) => {
-                record_h3_flavor_aware_reject(&state, http_flavor, 413);
-                send_h3_error_flavor_aware_with_policy(
+                // Logged, counted and decorated as on HTTP/1.1 and HTTP/2 (#7744).
+                boxed_finalize_h3_request_body_too_large_before_dispatch(
                     &mut stream,
+                    &state,
+                    &plugins,
+                    &mut ctx,
                     http_flavor,
                     grpc_web_response_content_type,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    r#"{"error":"Request body exceeds maximum size"}"#,
-                    crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
-                    "Request body exceeds maximum size",
-                    initial_response_header_policy_plugins.as_ref(),
+                    start_time,
+                    &mut plugin_execution_ns,
+                    &path,
+                    "request_body_refused_before_authenticate",
                 )
                 .await?;
                 return Ok(());
             }
             Err(H3RequestBodyReadError::Read(error)) => {
-                halt_cancelled_h3_upload(&mut stream);
+                halt_failed_h3_upload(&mut stream, &error);
                 boxed_finalize_h3_upload_read_failure(
                     &state,
                     &plugins,
@@ -5208,7 +5306,7 @@ async fn handle_h3_request(
             authorize_body_requirements.plugin_limit,
         );
         if crate::proxy::early_upload_phase_needs_fresh_drain(&prebuffered_body_data) {
-            let upload = H3RetainedUpload::admit(body_limit);
+            let upload = H3RetainedUpload::admit(body_limit, ctx.h3_wire_request_content_length());
             let upload_bound = h3_early_upload_bound(
                 &ctx,
                 &plugin_cache_view,
@@ -5236,22 +5334,24 @@ async fn handle_h3_request(
                     return Ok(());
                 }
                 Ok(Err(RetainRejection::TooLarge)) => {
-                    record_h3_flavor_aware_reject(&state, http_flavor, 413);
-                    send_h3_error_flavor_aware_with_policy(
+                    // Logged, counted and decorated as on HTTP/1.1 and HTTP/2 (#7744).
+                    boxed_finalize_h3_request_body_too_large_before_dispatch(
                         &mut stream,
+                        &state,
+                        &plugins,
+                        &mut ctx,
                         http_flavor,
                         grpc_web_response_content_type,
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        r#"{"error":"Request body exceeds maximum size"}"#,
-                        crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
-                        "Request body exceeds maximum size",
-                        initial_response_header_policy_plugins.as_ref(),
+                        start_time,
+                        &mut plugin_execution_ns,
+                        &path,
+                        "request_body_refused_before_authorize",
                     )
                     .await?;
                     return Ok(());
                 }
                 Err(H3RequestBodyReadError::Read(error)) => {
-                    halt_cancelled_h3_upload(&mut stream);
+                    halt_failed_h3_upload(&mut stream, &error);
                     boxed_finalize_h3_upload_read_failure(
                         &state,
                         &plugins,
@@ -5318,16 +5418,22 @@ async fn handle_h3_request(
 
         if let Some(body_data) = prebuffered_body_data.as_ref() {
             if body_limit > 0 && body_data.len() > body_limit {
-                record_h3_flavor_aware_reject(&state, http_flavor, 413);
-                send_h3_error_flavor_aware_with_policy(
+                // The reused body and its request-buffer charge are released before
+                // the rejection hooks run, as on the plugin rejections (#6008, #6009).
+                drop(prebuffered_body_data.take());
+                drop(retained_request_charge.take());
+                // Logged, counted and decorated as on HTTP/1.1 and HTTP/2 (#7744).
+                boxed_finalize_h3_request_body_too_large_before_dispatch(
                     &mut stream,
+                    &state,
+                    &plugins,
+                    &mut ctx,
                     http_flavor,
                     grpc_web_response_content_type,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    r#"{"error":"Request body exceeds maximum size"}"#,
-                    crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
-                    "Request body exceeds maximum size",
-                    initial_response_header_policy_plugins.as_ref(),
+                    start_time,
+                    &mut plugin_execution_ns,
+                    &path,
+                    "request_body_refused_before_authorize",
                 )
                 .await?;
                 return Ok(());
@@ -5513,7 +5619,10 @@ async fn handle_h3_request(
     if before_proxy_body_requirements.required
         && crate::proxy::early_upload_phase_needs_fresh_drain(&prebuffered_body_data)
     {
-        let upload = H3RetainedUpload::admit(before_proxy_body_limit);
+        let upload = H3RetainedUpload::admit(
+            before_proxy_body_limit,
+            ctx.h3_wire_request_content_length(),
+        );
         let upload_bound = h3_early_upload_bound(
             &ctx,
             &plugin_cache_view,
@@ -5541,22 +5650,24 @@ async fn handle_h3_request(
                 return Ok(());
             }
             Ok(Err(RetainRejection::TooLarge)) => {
-                record_h3_flavor_aware_reject(&state, http_flavor, 413);
-                send_h3_error_flavor_aware_with_policy(
+                // Logged, counted and decorated as on HTTP/1.1 and HTTP/2 (#7744).
+                boxed_finalize_h3_request_body_too_large_before_dispatch(
                     &mut stream,
+                    &state,
+                    &plugins,
+                    &mut ctx,
                     http_flavor,
                     grpc_web_response_content_type,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    r#"{"error":"Request body exceeds maximum size"}"#,
-                    crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
-                    "Request body exceeds maximum size",
-                    initial_response_header_policy_plugins.as_ref(),
+                    start_time,
+                    &mut plugin_execution_ns,
+                    &path,
+                    "request_body_refused_before_before_proxy",
                 )
                 .await?;
                 return Ok(());
             }
             Err(H3RequestBodyReadError::Read(error)) => {
-                halt_cancelled_h3_upload(&mut stream);
+                halt_failed_h3_upload(&mut stream, &error);
                 boxed_finalize_h3_upload_read_failure(
                     &state,
                     &plugins,
@@ -5624,16 +5735,22 @@ async fn handle_h3_request(
         && let Some(body_data) = prebuffered_body_data.as_ref()
     {
         if before_proxy_body_limit > 0 && body_data.len() > before_proxy_body_limit {
-            record_h3_flavor_aware_reject(&state, http_flavor, 413);
-            send_h3_error_flavor_aware_with_policy(
+            // The reused body and its request-buffer charge are released before
+            // the rejection hooks run, as on the plugin rejections (#6008, #6009).
+            drop(prebuffered_body_data.take());
+            drop(retained_request_charge.take());
+            // Logged, counted and decorated as on HTTP/1.1 and HTTP/2 (#7744).
+            boxed_finalize_h3_request_body_too_large_before_dispatch(
                 &mut stream,
+                &state,
+                &plugins,
+                &mut ctx,
                 http_flavor,
                 grpc_web_response_content_type,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                r#"{"error":"Request body exceeds maximum size"}"#,
-                crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
-                "Request body exceeds maximum size",
-                initial_response_header_policy_plugins.as_ref(),
+                start_time,
+                &mut plugin_execution_ns,
+                &path,
+                "request_body_refused_before_before_proxy",
             )
             .await?;
             return Ok(());
@@ -6323,16 +6440,19 @@ async fn handle_h3_request(
             )
             .await?;
         } else {
-            record_h3_flavor_aware_reject(&state, http_flavor, 413);
-            send_h3_error_flavor_aware_with_policy(
+            // Logged, counted and decorated like every other request-body
+            // refusal, under the phase HTTP/1.1 and HTTP/2 use (#7744).
+            boxed_finalize_h3_request_body_too_large_before_dispatch(
                 &mut stream,
+                &state,
+                &plugins,
+                &mut ctx,
                 http_flavor,
                 grpc_web_response_content_type,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                r#"{"error":"Request body exceeds maximum size"}"#,
-                crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
-                "Request body exceeds maximum size",
-                initial_response_header_policy_plugins.as_ref(),
+                start_time,
+                &mut plugin_execution_ns,
+                &original_request_path,
+                crate::diagnostic_ref::REQUEST_BODY_REFUSED_BEFORE_DISPATCH_PHASE,
             )
             .await?;
         }
@@ -6798,7 +6918,8 @@ async fn handle_h3_request(
         let body_was_prebuffered = prebuffered_body_data.is_some();
         let mut body_data = prebuffered_body_data.take().unwrap_or_default();
         if !body_was_prebuffered {
-            let upload = H3RetainedUpload::admit(content_length_limit);
+            let upload =
+                H3RetainedUpload::admit(content_length_limit, ctx.h3_wire_request_content_length());
             body_data = match collect_h3_request_body_under_authorization(
                 drain_h3_request_body(&mut stream, upload, &mut retained_request_charge),
                 h3_upload_authorization_bound(
@@ -6853,7 +6974,7 @@ async fn handle_h3_request(
                     return Ok(());
                 }
                 Err(H3RequestBodyReadError::Read(error)) => {
-                    halt_cancelled_h3_upload(&mut stream);
+                    halt_failed_h3_upload(&mut stream, &error);
                     boxed_finalize_h3_upload_read_failure(
                         &state,
                         &plugins,
@@ -7415,7 +7536,8 @@ async fn handle_h3_request(
         let body_was_prebuffered = prebuffered_body_data.is_some();
         let mut body_data = prebuffered_body_data.take().unwrap_or_default();
         if !body_was_prebuffered {
-            let upload = H3RetainedUpload::admit(content_length_limit);
+            let upload =
+                H3RetainedUpload::admit(content_length_limit, ctx.h3_wire_request_content_length());
             body_data = match collect_h3_request_body_under_authorization(
                 drain_h3_request_body(&mut stream, upload, &mut retained_request_charge),
                 h3_upload_authorization_bound(
@@ -7460,7 +7582,7 @@ async fn handle_h3_request(
                     .await;
                 }
                 Err(H3RequestBodyReadError::Read(error)) => {
-                    halt_cancelled_h3_upload(&mut stream);
+                    halt_failed_h3_upload(&mut stream, &error);
                     cb_probe.release_neutral();
                     boxed_finalize_h3_upload_read_failure(
                         &state,
@@ -8239,7 +8361,10 @@ async fn handle_h3_request(
                 let body_was_prebuffered = prebuffered_body_data.is_some();
                 let mut body_data = prebuffered_body_data.take().unwrap_or_default();
                 if !body_was_prebuffered {
-                    let upload = H3RetainedUpload::admit(content_length_limit);
+                    let upload = H3RetainedUpload::admit(
+                        content_length_limit,
+                        ctx.h3_wire_request_content_length(),
+                    );
                     body_data = match collect_h3_request_body_under_authorization(
                         drain_h3_request_body(&mut stream, upload, &mut retained_request_charge),
                         h3_upload_authorization_bound(
@@ -8295,7 +8420,7 @@ async fn handle_h3_request(
                             .await;
                         }
                         Err(H3RequestBodyReadError::Read(error)) => {
-                            halt_cancelled_h3_upload(&mut stream);
+                            halt_failed_h3_upload(&mut stream, &error);
                             // This path returns before cross_protocol::run can
                             // release an admitted HALF_OPEN probe.
                             crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
@@ -8662,6 +8787,9 @@ async fn handle_h3_request(
         // The route's configured credential header locations, stripped from the
         // client's request trailers at the native-H3 relay's late boundary.
         let trailer_credential_header_names = ctx.request_trailer_credential_header_names();
+        // The client's declared `content-length`, which the relayed DATA must
+        // match (RFC 9114 §4.1.2, issue #7679).
+        let declared_request_content_length = ctx.h3_wire_request_content_length();
         // Pinned in place and awaited through the wrapper by reference, so the
         // dispatch future is not copied again into this frame (see
         // `h3_request_handler_boxes_its_largest_dispatch_relays`).
@@ -8682,6 +8810,7 @@ async fn handle_h3_request(
                             &h3_headers,
                             &mut stream,
                             effective_max_request_body_size_bytes,
+                            declared_request_content_length,
                             Arc::clone(&request_body_bytes_seen),
                             grpc_request_messages.clone(),
                             proxy.backend_read_timeout_ms,
@@ -8704,6 +8833,7 @@ async fn handle_h3_request(
                             &h3_headers,
                             &mut stream,
                             effective_max_request_body_size_bytes,
+                            declared_request_content_length,
                             Arc::clone(&request_body_bytes_seen),
                             grpc_request_messages.clone(),
                             proxy.backend_read_timeout_ms,
@@ -10246,7 +10376,10 @@ async fn handle_h3_request(
     let body_was_prebuffered = prebuffered_body_data.is_some();
     let mut body_data = prebuffered_body_data.take().unwrap_or_default();
     if !body_was_prebuffered {
-        let upload = H3RetainedUpload::admit(effective_max_request_body_size_bytes);
+        let upload = H3RetainedUpload::admit(
+            effective_max_request_body_size_bytes,
+            ctx.h3_wire_request_content_length(),
+        );
         body_data = match collect_h3_request_body_under_authorization(
             drain_h3_request_body(&mut stream, upload, &mut retained_request_charge),
             h3_upload_authorization_bound(
@@ -10289,7 +10422,7 @@ async fn handle_h3_request(
                 .await;
             }
             Err(H3RequestBodyReadError::Read(error)) => {
-                halt_cancelled_h3_upload(&mut stream);
+                halt_failed_h3_upload(&mut stream, &error);
                 cb_probe.release_neutral();
                 boxed_finalize_h3_upload_read_failure(
                     &state,
@@ -15232,6 +15365,9 @@ struct H3GrpcUploadPumpParams {
     /// The route's configured credential header locations, removed from the
     /// client's trailing metadata after the static late-boundary filter.
     trailer_credential_header_names: Option<Arc<Vec<String>>>,
+    /// The client's declared `content-length`, which the forwarded DATA must
+    /// match (RFC 9114 §4.1.2, issue #7679).
+    declared_content_length: Option<u64>,
 }
 
 /// Forward the client's gRPC request direction to a native-H3 backend,
@@ -15259,6 +15395,7 @@ async fn run_h3_grpc_upload_pump(
         auth_deadline_plan,
         auth_latch,
         trailer_credential_header_names,
+        declared_content_length,
     } = params;
     let settle_upload_auth = |termination: crate::proxy::auth_lifetime::StreamAuthTermination| {
         auth_latch.record_once(
@@ -15268,6 +15405,8 @@ async fn run_h3_grpc_upload_pump(
         upload.publish_fault(H3GrpcUploadFault::AuthorizationExpired(termination));
     };
     let mut total_sent: usize = 0;
+    let mut declared_length =
+        crate::http3::stream_util::H3RequestBodyLength::new(declared_content_length);
     let mut grpc_tap = grpc_messages;
     // Every `break` carries the exit reason, so there is no initial value that
     // teardown could read by accident. `blocked_on_backend` is published around
@@ -15290,7 +15429,19 @@ async fn run_h3_grpc_upload_pump(
             }
             H3GrpcUploadAwaitOutcome::Ready(result) => match result {
                 Ok(Some(chunk)) => chunk,
-                Ok(None) => break 'pump H3UploadPumpExit::ClientEof,
+                Ok(None) => {
+                    // The DATA frames have ended: a body short of its declared
+                    // `content-length` is malformed (RFC 9114 §4.1.2, issue
+                    // #7679) and must never FIN the backend stream.
+                    if declared_length.on_end().is_err() {
+                        crate::http3::stream_util::refuse_malformed_request_body(
+                            &mut frontend_recv,
+                        );
+                        upload.publish_fault(H3GrpcUploadFault::MalformedBody);
+                        break 'pump H3UploadPumpExit::Halted;
+                    }
+                    break 'pump H3UploadPumpExit::ClientEof;
+                }
                 // Only a reset or a connection the client closed is its
                 // abort; a framing violation is malformed input, and anything
                 // else is the gateway's own close (issue #6772).
@@ -15304,6 +15455,13 @@ async fn run_h3_grpc_upload_pump(
             },
         };
         let len = chunk.remaining();
+        // Before the chunk reaches the backend: an overrun of the declared
+        // `content-length` is malformed (RFC 9114 §4.1.2, issue #7679).
+        if declared_length.on_data(len).is_err() {
+            crate::http3::stream_util::refuse_malformed_request_body(&mut frontend_recv);
+            upload.publish_fault(H3GrpcUploadFault::MalformedBody);
+            break 'pump H3UploadPumpExit::Halted;
+        }
         if max_request_body_size > 0 {
             total_sent += len;
             if total_sent > max_request_body_size {
@@ -16589,6 +16747,7 @@ async fn dispatch_grpc_native_h3(
                 auth_deadline_plan,
                 auth_latch: ctx.authorization_termination_latch(),
                 trailer_credential_header_names: ctx.request_trailer_credential_header_names(),
+                declared_content_length: ctx.h3_wire_request_content_length(),
             },
         )),
     );
