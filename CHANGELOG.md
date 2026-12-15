@@ -33,6 +33,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Mesh `federation_endpoint` and `control_plane_url` screens now refuse
+  the whole dangerous-range baseline (#8055).** The slice-apply SSRF screen
+  for `multi_cluster.remote_clusters[].federation_endpoint` and
+  `control_plane_url` kept its own address list, which missed the AWS IPv6
+  metadata host `fd00:ec2::254`, the Alibaba Cloud metadata host
+  `100.100.100.200`, `0.0.0.0/8` and the IPv4-compatible / NAT64 encodings of
+  blocked addresses. Both screens now use the backend egress baseline
+  (`is_always_blocked_range`), so such an endpoint is dropped with the
+  existing warning instead of starting a poller. Loopback stays accepted.
+  The comments and docs now describe how hostnames are screened: federation
+  polls apply the backend egress policy to resolved addresses; the
+  remote-discovery dial does not.
 - **A hostless HTTPRoute keeps serving the Gateway's hostnamed listeners when
   a hostname-less listener is added (#7845).** The translator computed one
   effective hostname set per parentRef and collapsed it to catch-all as soon as
@@ -44,20 +56,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   losing claim (`Conflicted`). On a port that already carries the route's
   catch-all claim, that single catch-all proxy keeps serving both listeners;
   the hostnamed claim then neither wins nor loses arbitration on its own and
-  is reported `Conflicted` exactly when the catch-all claim loses. Same-kind arbitration now identifies a claim by its resolved
-  listener rather than the parentRef spelling, so a whole-Gateway route and a
-  `sectionName` route making the same match on one listener contend (the
-  older keeps it) instead of merging, which let the younger route's rules
-  take over the older route's traffic, and a claim that lost its listener to
-  the other route kind no longer keeps a same-kind claim off it. A
-  `RequestRedirect` with no `port` and no `scheme` now keeps the port of the
-  listener each proxy serves, a ListenerSet listener no longer derives the same
-  proxy id as a same-named Gateway listener, and a route proxy id that would
-  pass 254 characters falls back to the bounded digest form instead of making
-  data planes refuse the snapshot. **Upgrade note:** a hostless route on
-  a Gateway that mixes hostname-less and hostnamed listeners now also claims
-  the hostnamed listeners, so it can win or lose arbitration against routes
-  already serving them.
+  is reported `Conflicted` exactly when the catch-all claim loses. Same-kind
+  arbitration now identifies a claim by its resolved listener rather than the
+  parentRef spelling, so a whole-Gateway route and a `sectionName` route making
+  the same match on one listener contend (the older keeps it) instead of
+  merging, which let the younger route's rules take over the older route's
+  traffic, and a claim that lost its listener to the other route kind no longer
+  keeps a same-kind claim off it. A `RequestRedirect` with no `port` and no
+  `scheme` now keeps the port of the listener each proxy serves, a ListenerSet
+  listener no longer derives the same proxy id as a same-named Gateway
+  listener, and a route proxy id that would pass 254 characters falls back to
+  the bounded digest form instead of making data planes refuse the snapshot.
+  **Upgrade note:** a hostless route on a Gateway that mixes hostname-less and
+  hostnamed listeners now also claims the hostnamed listeners, so it can win or
+  lose arbitration against routes already serving them.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**

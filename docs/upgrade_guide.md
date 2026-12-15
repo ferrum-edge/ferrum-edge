@@ -386,6 +386,26 @@ instance there), or move the download paths to a proxy that does not carry the b
 rules. Header-only
 `response_transformer` instances are not affected.
 
+### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
+
+**Breaking (narrow).** A mesh `multi_cluster.remote_clusters[]`
+`federation_endpoint` or `control_plane_url` whose host is an IP literal in
+the backend dangerous-range baseline is now dropped at slice apply with a
+`WARN`. 1.1.1 already refused link-local, unspecified, broadcast and
+multicast literals; the screen now also refuses `100.100.100.200`,
+`fd00:ec2::254`, the rest of `0.0.0.0/8`, and the IPv4-compatible and NAT64
+encodings of any blocked address. The screen does not follow
+`FERRUM_BACKEND_BLOCK_DANGEROUS_RANGES` or `FERRUM_BACKEND_ALLOW_CIDRS`.
+
+**Who is affected.** Only a mesh deployment that points a remote cluster's
+federation or discovery URL at one of those addresses. With the default
+baseline on, a federation poll to such an address was already refused when it
+dialed, so only the log line changes (`Dropping federation_endpoint that failed
+SSRF/scheme validation` instead of a repeated poll failure).
+
+**How to fix.** Point the URL at the real federation bundle endpoint or remote
+control plane, by hostname or by a unicast address. Loopback stays accepted.
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database
