@@ -26,15 +26,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **ServiceWaypoint: stream-family CONNECTs now reach NodeWaypoint-enrolled pods (#7780).** The
-  L4 byte-stream relay dialed the CONNECT authority directly, and the node-agent's direct-pod
-  guard drops non-relay traffic to an enrolled pod, so the client got `504`
-  (`hbone_connect_timeout`) after the connect timeout while the L7 path to the same pod worked.
-  The relay now rides HBONE mTLS to the pod's NodeWaypoint, as the L7 path does: the pod's
-  address stays the inner CONNECT authority, the NodeWaypoint's SPIFFE ID is pinned, and the
-  original client is asserted as the source. There is no direct-dial fallback, and the
-  direct-pod guard is unchanged. `connect-udp` to an enrolled pod is still dialed directly and
-  remains unsupported.
+- **gRPC-Web text decodes are charged to the gateway's memory budgets
+  (#7811).** The text-mode representation check that response body rules run
+  decoded the whole base64 body into a new buffer to answer yes or no; it now
+  decodes and parses the frames in fixed-size chunks with no body-sized
+  allocation. The request translation and the WAF's message inspection now
+  charge the decoded size to the request-decode budget (the WAF's response
+  inspection to the retained-response budget) before they allocate it. The
+  request translation no longer copies the decoded frames a second time when
+  it strips a trailer frame. When the budget cannot admit a decode, the
+  request translation, and the WAF under an enforcing body policy, answer
+  with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
+  a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode
@@ -42,6 +45,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Mesh `federation_endpoint` and `control_plane_url` screens now refuse
+  the whole dangerous-range baseline (#8055).** The slice-apply SSRF screen
+  for `multi_cluster.remote_clusters[].federation_endpoint` and
+  `control_plane_url` kept its own address list, which missed the AWS IPv6
+  metadata host `fd00:ec2::254`, the Alibaba Cloud metadata host
+  `100.100.100.200`, `0.0.0.0/8` and the IPv4-compatible / NAT64 encodings of
+  blocked addresses. Both screens now use the backend egress baseline
+  (`is_always_blocked_range`), so such an endpoint is dropped with the
+  existing warning instead of starting a poller. Loopback stays accepted.
+  The comments and docs now describe how hostnames are screened: federation
+  polls apply the backend egress policy to resolved addresses; the
+  remote-discovery dial does not.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**
@@ -398,6 +413,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deny-all, and every meshConfig tracing provider was dropped. A CUSTOM policy
   naming the refused provider is still rejected (deny-all), now with the
   entry's own reason (#7864).
+
+- **ServiceWaypoint: stream-family CONNECTs now reach NodeWaypoint-enrolled pods (#7780).** The
+  L4 byte-stream relay dialed the CONNECT authority directly, and the node-agent's direct-pod
+  guard drops non-relay traffic to an enrolled pod, so the client got `504`
+  (`hbone_connect_timeout`) after the connect timeout while the L7 path to the same pod worked.
+  The relay now rides HBONE mTLS to the pod's NodeWaypoint, as the L7 path does: the pod's
+  address stays the inner CONNECT authority, the NodeWaypoint's SPIFFE ID is pinned, and the
+  original client is asserted as the source. There is no direct-dial fallback, and the
+  direct-pod guard is unchanged. `connect-udp` to an enrolled pod is still dialed directly and
+  remains unsupported.
 
 - **ACME order for a directory name that resolves to a private address now reports the egress policy** (#7706): the public-only ACME connector refused the connection, but hyper wrapped the refusal as `client error (Connect)`, so the order request answered an opaque `502` that looked like an unreachable CA. The connector's refusal is now recognised anywhere in the error's source chain and answered as the existing `400` egress-policy error, with fixed wording that names neither the host nor the address. `docs/admin_api.md` now states that ACME CAs on private or reserved addresses are not supported.
 
@@ -1506,6 +1531,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CP's value from every DP **and rotate `FERRUM_ADMIN_JWT_SECRET` on every
   CP replica**, reissuing legitimate admin tokens: copies already handed to DPs
   stay valid signing keys until the CP secret changes.
+
+- **Backend DTLS (`backend_scheme: dtls`) and the `udp_logging` DTLS sink now
+  reach pion/dtls and wolfSSL servers (#7646).** The vendored `dimpl` client
+  offered DTLS-SRTP (`use_srtp`) in every ClientHello, which pion/dtls servers
+  without SRTP profiles reject (`insufficient_security`) and wolfSSL 5.7.2 with
+  library defaults does not complete (the gateway timed out). After a
+  HelloVerifyRequest or HelloRetryRequest its auto-sense client also re-sent a
+  different ClientHello (a narrower cipher-suite list), which pion/dtls v3.1.16
+  and v4 reject with `illegal_parameter` even when SRTP is configured. New vendored dimpl patch
+  002 adds `ConfigBuilder::offer_srtp`, which Ferrum's DTLS clients turn off, and
+  patch 001 now backports upstream
+  [algesten/dimpl#184](https://github.com/algesten/dimpl/pull/184) and
+  [#163](https://github.com/algesten/dimpl/pull/163) so a cookie retry re-sends
+  the original offer. Frontend DTLS listeners are unchanged.
 
 ## [1.1.1] - 2026-12-12
 
