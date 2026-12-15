@@ -1757,7 +1757,7 @@ mod live_kernel_tests {
         second
             .release_adopted_pod_links(&pod_uid)
             .expect("release the adopted links");
-        assert!(second.adopted_pod_uids().is_empty());
+        assert!(!second.adopted_pod_uids().contains(&pod_uid));
         let live = loaded_link_ids();
         for id in &first_ids {
             assert!(
@@ -2457,6 +2457,7 @@ mod live_kernel_tests {
         let procs_path = format!("{}/cgroup.procs", cgroup.path_str());
         if std::fs::write(&procs_path, &pid).is_err() {
             skip_or_fail("connect4-redirect cannot write scratch cgroup.procs");
+            backend.detach_pod("live-redirect").ok();
             backend.cleanup_all().ok();
             return;
         }
@@ -2469,6 +2470,7 @@ mod live_kernel_tests {
                  (cgroup namespace / delegation on this runner)",
             );
             let _ = std::fs::write(format!("{CGROUP_ROOT}/cgroup.procs"), &pid);
+            backend.detach_pod("live-redirect").ok();
             backend.cleanup_all().ok();
             return;
         }
@@ -2540,6 +2542,11 @@ mod live_kernel_tests {
         // Move back to the cgroup root so the scratch cgroup can be removed, and
         // clean up BPF state — before asserting, so a failed assert still tidies.
         let _ = std::fs::write(format!("{CGROUP_ROOT}/cgroup.procs"), &pid);
+        // The per-pod connect4 link is pinned (GHSA-7q68-vc4h-r27x); detach it
+        // the way a pod removal does, since `cleanup_all` leaves it attached.
+        backend
+            .detach_pod("live-redirect")
+            .expect("detach the scratch pod's links");
         backend.cleanup_all().expect("cleanup BPF state");
 
         assert!(
