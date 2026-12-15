@@ -2826,6 +2826,7 @@ mod tests {
             trust_bundles_json: String::new(),
             heartbeat: false,
             config_sync_build: String::new(),
+            config_source_stale_ms: 0,
         }
     }
 

@@ -6464,9 +6464,11 @@ fn backend_tls_material_references<'a>(
 /// Where the `ns` claim is an authorization boundary, an `operator` may
 /// therefore name only inline PEM, `system://`, or a `k8s://` Secret in the
 /// addressed namespace. The check never resolves the reference, so its answer
-/// does not depend on whether the material exists. A reference already stored
-/// on the resource is left alone, so an unrelated update does not fail on
-/// material an `admin` configured.
+/// does not depend on whether the material exists. A shared-store key prefix
+/// (`redis_key_prefix`) must be the addressed namespace or start with
+/// `<addressed namespace>:` so it cannot reach another namespace's keys. A reference already stored on the resource
+/// is left alone, so an unrelated update does not fail on material an `admin`
+/// configured.
 fn tls_reference_refusal<R: AdminResource>(
     state: &AdminState,
     actor: &AuditActor,
@@ -6523,6 +6525,15 @@ fn tls_reference_refusal<R: AdminResource>(
                     "`{field}`: gateway filesystem paths and native library settings are not \
                      available to namespace-scoped configuration"
                 ));
+            }
+            ScopedReferenceClass::NamespacedKeyPrefix => {
+                if !scoped_references::key_prefix_is_namespaced(value, namespace) {
+                    return refuse(format!(
+                        "`{field}`: namespace-scoped configuration may only use a shared-store \
+                         key prefix that is `{namespace}` or starts with `{namespace}:`, so it \
+                         cannot reach another namespace's keys"
+                    ));
+                }
             }
         }
     }
