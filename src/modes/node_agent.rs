@@ -14113,15 +14113,16 @@ mod tests {
             "the TCP batch opens with the all-backend jump removal and verification: \
              {tcp_cleanup:?}"
         );
-        for backend in [
-            "iptables-legacy",
-            "iptables-nft",
-            "ip6tables-legacy",
-            "ip6tables-nft",
+        // Every backend of both address families: the script walks each
+        // family's default tool and its `-legacy` / `-nft` variants.
+        let script = stale_fallback_jumps_removal_script();
+        for needle in [
+            "for family in iptables ip6tables",
+            r#"for tool in "$family" "$family-legacy" "$family-nft""#,
         ] {
             assert!(
-                stale_fallback_jumps_removal_script().contains(backend),
-                "jumps installed under {backend} must be removed too"
+                script.contains(needle),
+                "jumps installed under every iptables backend must be removed too: {needle}"
             );
         }
         for stale_jump in [
