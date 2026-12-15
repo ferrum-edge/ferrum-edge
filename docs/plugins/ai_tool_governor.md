@@ -293,7 +293,13 @@ forwarded ungoverned:
   compressed bytes whose `Content-Encoding` header a transform stripped, or a
   complete first line with no `:` separator — never a valid SSE stream that
   merely opens with an unknown field name) is held in full and cut at
-  end-of-stream.
+  end-of-stream. A response that is not released to the live inspector gets
+  the same posture on the buffered path: a 2xx Bedrock event stream (by its
+  `application/vnd.amazon.eventstream` label or by its framing under any
+  label), and a binary body on a
+  stream-marked request under any other label (or one whose `Content-Encoding`
+  cannot be decoded), fail closed with `502` (see the Bedrock bullet under
+  [Limitations](#limitations-mvp)).
 
 - **Ambiguous JSON (duplicate object member names, `GHSA-c78j-5w9p-cpq6`)**:
   `serde_json` collapses duplicate members to the *last* value while many
@@ -802,10 +808,20 @@ so disabling metadata/hash observability cannot be bypassed by lifecycle state.
   `InvokeModelWithResponseStream` uses the binary
   `application/vnd.amazon.eventstream` framing rather than SSE text, so it is
   never parsed as a stream; a Bedrock Converse response delivered as a buffered
-  JSON body is governed normally. Those bytes are neither SSE-shaped nor
-  JSON-shaped, so on a stream-marked governed request they take the opaque
-  path: held in full and cut at end-of-stream in enforce, released unchanged in
-  dry-run.
+  JSON body is governed normally. When `streaming_response_tool_calls` is
+  enabled, a 2xx `application/vnd.amazon.eventstream` response takes the opaque
+  path whether or not the request was marked as streaming (an AWS SDK
+  `ConverseStream` call carries no marker): it is held in full and rejected
+  with `502` in enforce, and released unchanged in dry-run. A body that opens
+  with a valid event-stream prelude (length fields and prelude CRC32), before
+  or after decoding a supported `Content-Encoding`, is treated the same under
+  any `Content-Type`, JSON and SSE labels included, and so is a
+  final body the buffered hook never judged (a synthetic or relabeled
+  response). The same applies to
+  any other binary body (invalid UTF-8 or control bytes, after decoding a
+  supported `Content-Encoding`) on a stream-marked request, whatever its
+  `Content-Type`. With `streaming_response_tool_calls` disabled, streamed
+  Bedrock responses are not governed.
 - **OpenAI Responses governance covers `function_call` items only.** Other
   Responses tool item types (`custom_tool_call`, `computer_call`,
   `local_shell_call`, hosted-tool calls) are outside the buffered and streaming

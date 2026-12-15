@@ -1176,7 +1176,7 @@ Ferrum's Kubernetes controller patches Gateway API status across every level the
 | Gateway `status.addresses` | Emitted when `FERRUM_GATEWAY_API_STATUS_ADDRESS` is set |
 | HTTPRoute / GRPCRoute parent status (`Accepted`, `ResolvedRefs`, `Programmed`, `Conflicted`) | Emitted |
 | ListenerSet status (`Accepted`, `Programmed`, per-listener conditions including `Conflicted`) | Emitted when the ListenerSet CRD is installed and Ferrum watches it |
-| TLSRoute / TCPRoute parent status | Emitted for watched L4 routes |
+| TLSRoute / TCPRoute / UDPRoute parent status | Emitted for watched L4 routes. UDPRoute parents also carry `UDPAmplificationProtection` (see [UDPRoute translation](#udproute-translation)) |
 
 GatewayClass, Gateway, and ListenerSet status updates use Kubernetes server-side
 apply with the stable field manager `ferrum.io/gateway-controller`. Their

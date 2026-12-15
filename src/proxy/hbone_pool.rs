@@ -402,7 +402,7 @@ impl MeshH2Transport {
 /// an empty set. Parsing a large CRL set on every dial would be wasted work,
 /// so the result for the most recent set (by `Arc` identity) is cached; dials
 /// are the cold path and the lock is held only for the comparison.
-fn crl_list_not_after(crls: &crate::tls::CrlList) -> u64 {
+pub(crate) fn crl_list_not_after(crls: &crate::tls::CrlList) -> u64 {
     static CACHE: std::sync::Mutex<Option<(crate::tls::CrlList, u64)>> =
         std::sync::Mutex::new(None);
     if crls.is_empty() {

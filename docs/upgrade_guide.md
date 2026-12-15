@@ -284,6 +284,10 @@ with no plan record is read as plan version 0. Rebuild-and-restore is still the
 only supported upgrade path for MongoDB, because 1.0.0 rejects stored documents
 that carry removed or unknown keys (see the sections below) and no in-place
 conversion exists. Do not rely on an un-rebuilt 0.9.x MongoDB database.
+A standalone MongoDB target (no `FERRUM_MONGO_REPLICA_SET`) refuses the
+unconditional restore with `409` unless it also carries
+`&confirm_non_atomic=true`; under the freeze no live node polls it, which is
+what that flag asserts.
 
 From 1.0.0 onward, later releases ship schema changes as forward migrations
 (`V002`+) and MongoDB index changes as new index-plan versions, and each
