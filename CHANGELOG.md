@@ -33,6 +33,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+
+- **One expired CRL for an unrelated CA no longer stops mesh connection
+  reuse (#8054).** The Sidecar mesh-mTLS and HBONE pools bounded every pooled
+  connection by the earliest `nextUpdate` across the whole shared CRL list,
+  while the verifier enforces only the CRLs that police the peer chain. One
+  stale CRL for another CA made every new connection already expired, so each
+  request paid a fresh handshake. The pools now bound a connection only by the
+  CRLs whose issuer is the issuer of a certificate the peer presented and that
+  were current when the dial began, and log a sampled warning when a fresh
+  connection is already past its deadline.
+
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**

@@ -99,6 +99,19 @@ pub use router_cache::RouterCache;
 /// The leading underscore signals that this module is not part of the public API.
 #[doc(hidden)]
 pub mod _test_support {
+    /// The CRL part of a pooled mesh connection's deadline for a peer that
+    /// presented `peer_chain` on a dial started at `dial_started_unix_secs`
+    /// (issue #8054): `nextUpdate - 1` of the earliest CRL that could be
+    /// enforced for that chain, `u64::MAX` when none could.
+    pub fn mesh_pool_crl_not_after_for_test(
+        crls: &crate::tls::CrlList,
+        peer_chain: &[rustls::pki_types::CertificateDer<'static>],
+        dial_started_unix_secs: u64,
+    ) -> u64 {
+        crate::proxy::hbone_pool::crl_deadline_index(crls)
+            .not_after_for_peer_chain(peer_chain, dial_started_unix_secs)
+    }
+
     /// Local Service ports that forward to a Sidecar `ingress[]` listener
     /// (issue #7813), as mesh preparation computes them.
     pub fn mesh_ingress_listener_service_port_aliases_for_test(
