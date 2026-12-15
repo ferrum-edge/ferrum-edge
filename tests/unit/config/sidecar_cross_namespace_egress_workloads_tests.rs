@@ -131,6 +131,8 @@ fn request(enforced: bool, dry_run: bool, identity_narrowing: bool) -> MeshSlice
         ..MeshSliceRequest::default()
     }
     .with_enforce_sidecar_identity_narrowing(identity_narrowing)
+    // A current Sidecar data plane asks for the import.
+    .with_egress_admitted_workload_import(true)
 }
 
 fn workload_addresses(slice: &MeshSlice) -> Vec<&str> {
@@ -271,5 +273,88 @@ fn a_waypoint_that_judges_the_destination_policy_imports_nothing() {
             "{:?}",
             workload_addresses(&slice)
         );
+    }
+}
+
+#[test]
+fn a_subscriber_that_does_not_ask_for_the_import_stays_namespace_local() {
+    // An older Sidecar data plane (and every gateway topology) never sets the
+    // capability: an older one would claim the bare short name for an imported
+    // Service and could capture traffic meant for a same-named local Service.
+    for request in [
+        request(true, false, false).with_egress_admitted_workload_import(false),
+        request(true, false, true).with_egress_admitted_workload_import(false),
+    ] {
+        let config = config(&["*/*"]);
+        let filtered = cp_filter_config_to_mesh_request_for_test(&config, &request);
+        let slice = MeshSlice::from_gateway_config(&filtered, request);
+        assert!(
+            slice
+                .services
+                .iter()
+                .any(|service| service.namespace == "backend" && service.name == "server"),
+            "the admitted Service itself is still carried, as before #7859"
+        );
+        assert!(
+            slice
+                .workloads
+                .iter()
+                .all(|workload| workload.namespace == "default"),
+            "{:?}",
+            workload_addresses(&slice)
+        );
+        let reported = &slice
+            .sidecar_egress_scope
+            .as_ref()
+            .expect("a resolved Sidecar publishes the egress-scope snapshot")
+            .known_destinations;
+        assert!(!names_address(reported, SERVER_ADDRESS), "{reported:?}");
+    }
+}
+
+#[test]
+fn a_workload_sharing_the_subscribers_identity_is_never_imported() {
+    // A native or file config may give `backend/server` the client's own
+    // SPIFFE identity. The data plane finds its own replicas by that identity
+    // (source locality and labels), so an imported record with it would pose
+    // as one of them.
+    let mut config = config(&["*/*"]);
+    let mesh = config.mesh.as_mut().expect("mesh");
+    let client_identity =
+        SpiffeId::new(format!("spiffe://{CLUSTER_DOMAIN}/ns/default/sa/client")).expect("spiffe");
+    let shared = mesh
+        .workloads
+        .iter_mut()
+        .find(|workload| workload.addresses == [SERVER_ADDRESS])
+        .expect("backend/server workload");
+    let original = std::mem::replace(&mut shared.spiffe_id, client_identity.clone());
+    for reference in mesh
+        .services
+        .iter_mut()
+        .filter(|service| service.namespace == "backend" && service.name == "server")
+        .flat_map(|service| service.workloads.iter_mut())
+        .filter(|reference| reference.spiffe_id == original)
+    {
+        reference.spiffe_id = client_identity.clone();
+    }
+    for identity_narrowing in [true, false] {
+        let request = request(true, false, identity_narrowing);
+        let slice = MeshSlice::from_gateway_config(&config, request);
+        let addresses = workload_addresses(&slice);
+        assert!(!addresses.contains(&SERVER_ADDRESS), "{addresses:?}");
+        assert!(addresses.contains(&OTHER_ADDRESS), "{addresses:?}");
+        let own_replicas: Vec<_> = slice
+            .workloads
+            .iter()
+            .filter(|workload| workload.spiffe_id == client_identity)
+            .map(|workload| workload.namespace.as_str())
+            .collect();
+        assert_eq!(own_replicas, ["default"]);
+        let reported = &slice
+            .sidecar_egress_scope
+            .as_ref()
+            .expect("a resolved Sidecar publishes the egress-scope snapshot")
+            .known_destinations;
+        assert!(!names_address(reported, SERVER_ADDRESS), "{reported:?}");
     }
 }

@@ -395,6 +395,7 @@ fn xds_node_metadata_carries_the_service_waypoint_flag() {
     let scoping = XdsNodeScoping {
         service_waypoint_http_routes: true,
         service_waypoint_l7_termination: true,
+        egress_admitted_workload_import: false,
         ..XdsNodeScoping::default()
     };
     assert!(!scoping.is_default());
@@ -453,6 +454,7 @@ fn native_and_xds_round_trips_give_identical_service_waypoint_slices() {
         sidecar_http_routes: false,
         service_waypoint_http_routes: true,
         service_waypoint_l7_termination: true,
+        egress_admitted_workload_import: false,
         stream_channel_capacity: 1,
         primary_retry_secs: 0,
         connect_timeout_seconds: 0,
@@ -519,6 +521,7 @@ fn content_eq_and_xds_fingerprint_cover_service_waypoint_http_routes() {
         &MeshSliceRequest {
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
             ..request.clone()
         },
     );
@@ -624,6 +627,7 @@ fn missing_binding_and_non_service_waypoint_for_project_no_http_routes() {
         &MeshSliceRequest {
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
             ..request.clone()
         },
     );
@@ -773,6 +777,7 @@ fn workload_mesh_transport_rides_only_to_service_waypoint_subscribers() {
         MeshSliceRequest {
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
             ..request.clone()
         },
         runtime_for_topology(MeshTopology::Sidecar).mesh_slice_request(),
@@ -2629,6 +2634,7 @@ mod transport_round_trip {
             sidecar_http_routes: false,
             service_waypoint_http_routes: flag,
             service_waypoint_l7_termination: flag,
+            egress_admitted_workload_import: false,
         };
         let mut stream = client
             .mesh_subscribe(tonic::Request::new(request))
@@ -2665,6 +2671,7 @@ mod transport_round_trip {
             sidecar_http_routes: false,
             service_waypoint_http_routes: flag,
             service_waypoint_l7_termination: flag,
+            egress_admitted_workload_import: false,
             stream_channel_capacity: 32,
             primary_retry_secs: 0,
             connect_timeout_seconds: 5,

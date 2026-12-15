@@ -401,6 +401,17 @@ impl MeshTopology {
     fn requests_service_waypoint_l7_termination(self) -> bool {
         matches!(self, Self::ServiceWaypoint)
     }
+
+    /// Whether this topology routes to the Services its Sidecar egress admits
+    /// from other namespaces and so asks the control plane for their workloads
+    /// (`MeshSliceRequest::egress_admitted_workload_import`, issue #7859). Only
+    /// the two topologies that materialize outbound Service routes; their
+    /// imported routes claim only namespace-qualified hosts
+    /// (`mesh_outbound_service_hosts`).
+    #[inline]
+    fn requests_egress_admitted_workload_import(self) -> bool {
+        matches!(self, Self::Sidecar | Self::Ambient)
+    }
 }
 
 /// Control-protocol source for mesh runtime config.
@@ -1096,6 +1107,9 @@ impl MeshRuntimeConfig {
             service_waypoint_l7_termination: self
                 .topology
                 .requests_service_waypoint_l7_termination(),
+            egress_admitted_workload_import: self
+                .topology
+                .requests_egress_admitted_workload_import(),
             labels: self.workload_labels.clone(),
             // Same `FERRUM_DP_CP_FAILOVER_PRIMARY_RETRY_SECS` interval the xDS
             // client uses — the knob is protocol-agnostic failover/failback.
@@ -1153,6 +1167,9 @@ impl MeshRuntimeConfig {
             service_waypoint_l7_termination: self
                 .topology
                 .requests_service_waypoint_l7_termination(),
+            egress_admitted_workload_import: self
+                .topology
+                .requests_egress_admitted_workload_import(),
             stream_channel_capacity: self.xds_stream_channel_capacity,
             primary_retry_secs: self.xds_primary_retry_secs,
             connect_timeout_seconds: self.xds_connect_timeout_seconds,
@@ -1623,6 +1640,9 @@ impl MeshRuntimeConfig {
             service_waypoint_l7_termination: self
                 .topology
                 .requests_service_waypoint_l7_termination(),
+            egress_admitted_workload_import: self
+                .topology
+                .requests_egress_admitted_workload_import(),
         }
     }
 

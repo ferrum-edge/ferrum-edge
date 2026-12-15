@@ -265,6 +265,7 @@ fn http_routes_are_not_carried_to_other_topologies_or_namespaces() {
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
         ..node_waypoint_runtime().mesh_slice_request()
     };
     let slice = MeshSlice::from_gateway_config(&config, other_namespace);
@@ -1038,6 +1039,7 @@ fn sidecar_requests_and_receives_bound_routes_their_plugins_and_upstreams() {
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
         ..runtime.mesh_slice_request()
     };
     assert!(

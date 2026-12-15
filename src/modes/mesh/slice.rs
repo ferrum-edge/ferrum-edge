@@ -109,6 +109,13 @@ pub struct MeshSliceRequest {
     /// Distinct from [`Self::service_waypoint_http_routes`] (#7500) so #7500
     /// peers never receive unknown fields under `deny_unknown_fields`.
     pub service_waypoint_l7_termination: bool,
+    /// Subscriber is a Sidecar or Ambient data plane that routes to Services
+    /// another namespace's workloads back and claims only namespace-qualified
+    /// hosts for them (issue #7859). Only then does the slice carry the
+    /// workloads of the Services its Sidecar egress admits from other
+    /// namespaces; an older peer, a gateway or a waypoint keeps the
+    /// namespace-local workload view.
+    pub egress_admitted_workload_import: bool,
 }
 
 impl Default for MeshSliceRequest {
@@ -128,6 +135,7 @@ impl Default for MeshSliceRequest {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         }
     }
 }
@@ -154,6 +162,7 @@ impl MeshSliceRequest {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         }
     }
 
@@ -178,6 +187,7 @@ impl MeshSliceRequest {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         }
     }
 
@@ -252,6 +262,15 @@ impl MeshSliceRequest {
     /// payload. See [`MeshSliceRequest::service_waypoint_l7_termination`].
     pub fn with_service_waypoint_l7_termination(mut self, enabled: bool) -> Self {
         self.service_waypoint_l7_termination = enabled;
+        self
+    }
+
+    /// Returns `self` marked as a Sidecar or Ambient subscriber that imports
+    /// the workloads of Services its Sidecar egress admits from other
+    /// namespaces (issue #7859). See
+    /// [`MeshSliceRequest::egress_admitted_workload_import`].
+    pub fn with_egress_admitted_workload_import(mut self, enabled: bool) -> Self {
+        self.egress_admitted_workload_import = enabled;
         self
     }
 
@@ -3005,6 +3024,9 @@ impl MeshSlice {
         // Issue #7859: a Service the Sidecar egress admits from another
         // namespace is dialed through its own workloads, which the
         // namespace-local view above never holds. Only for a subscriber that
+        // asks for it (`egress_admitted_workload_import`: a Sidecar or Ambient
+        // data plane whose imported routes claim only namespace-qualified
+        // hosts; an older peer would claim the bare short name too) and that
         // does not judge the destination's policy itself: a NodeWaypoint or a
         // ServiceWaypoint enforces the destination namespace's
         // AuthorizationPolicy and RequestAuthentication, which this slice
@@ -3013,7 +3035,8 @@ impl MeshSlice {
         // any VirtualService grant: a Service an authorized route also names is
         // imported exactly as without the grant, so its records are ordinary
         // and #7499 adds no grant-only record for them.
-        let imports_egress_admitted_workloads = request.waypoint_name.is_none()
+        let imports_egress_admitted_workloads = request.egress_admitted_workload_import
+            && request.waypoint_name.is_none()
             && !request.node_waypoint_capture_scoping
             && !request.service_waypoint_l7_termination;
         let workloads = if imports_egress_admitted_workloads && applicable_sidecar.is_some() {
@@ -3022,6 +3045,7 @@ impl MeshSlice {
                 &mesh.workloads,
                 &services,
                 |workload| workload.namespace == namespace,
+                request.workload_spiffe_id.as_deref(),
             )
         } else {
             workloads
@@ -3047,6 +3071,7 @@ impl MeshSlice {
                 dry_run: sidecar_dry_run,
                 identity_narrowing: request.enforce_sidecar_identity_narrowing,
                 import_egress_admitted_workloads: imports_egress_admitted_workloads,
+                subscriber_identity: request.workload_spiffe_id.as_deref(),
             })
         });
 
@@ -4345,11 +4370,17 @@ fn admitted_service_workload_filter<'a>(
 /// visible. Workloads `in_view` already holds are never duplicated. They are
 /// ordinary routing records, unlike the grant-only records #7499 adds for
 /// authorized cross-namespace VirtualService destinations.
+///
+/// A workload carrying the subscriber's own SPIFFE identity is never imported
+/// (a native or file config may reuse one identity across namespaces): the
+/// data plane finds its own replicas in `workloads` by that identity (source
+/// locality and labels), so an imported record with it would pose as one.
 fn with_egress_admitted_foreign_workloads<'a>(
     mut workloads: Vec<Workload>,
     inventory: &[Workload],
     admitted_services: impl IntoIterator<Item = &'a MeshService>,
     in_view: impl Fn(&Workload) -> bool,
+    subscriber_identity: Option<&str>,
 ) -> Vec<Workload> {
     let backs_admitted_service = admitted_service_workload_filter(admitted_services);
     workloads.extend(
@@ -4357,6 +4388,7 @@ fn with_egress_admitted_foreign_workloads<'a>(
             .iter()
             .filter(|workload| {
                 !in_view(workload)
+                    && subscriber_identity != Some(workload.spiffe_id.as_str())
                     && workload.namespace == workload.attached_service_namespace()
                     && backs_admitted_service(workload)
             })
@@ -4569,6 +4601,8 @@ struct EgressScopeBuildContext<'a> {
     /// Whether the slice carries the workloads of admitted Services in other
     /// namespaces (issue #7859). Under dry-run it previews that import.
     import_egress_admitted_workloads: bool,
+    /// The subscriber's own SPIFFE identity, which the import never carries.
+    subscriber_identity: Option<&'a str>,
 }
 
 fn build_sidecar_egress_scope_snapshot(
@@ -4586,6 +4620,7 @@ fn build_sidecar_egress_scope_snapshot(
         dry_run,
         identity_narrowing,
         import_egress_admitted_workloads,
+        subscriber_identity,
     } = ctx;
     let (scoped_services, scoped_service_entries, scoped_destination_rules) = match admitted {
         Some(admitted) => (
@@ -4660,6 +4695,7 @@ fn build_sidecar_egress_scope_snapshot(
             &mesh.workloads,
             &scoped_services,
             |workload| workload.namespace == workload_namespace,
+            subscriber_identity,
         )
     } else {
         scoped_workloads
@@ -10202,6 +10238,7 @@ mod tests {
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
                 service_waypoint_l7_termination: false,
+                egress_admitted_workload_import: false,
                 ..MeshSliceRequest::default()
             },
         );
@@ -10362,6 +10399,7 @@ mod tests {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         }
     }
 
@@ -10384,6 +10422,7 @@ mod tests {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         }
     }
 
@@ -11599,6 +11638,7 @@ mod tests {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         };
         let slice = MeshSlice::from_gateway_config(&config, request);
         // The slice should inherit labels from the matched workload.
@@ -11661,6 +11701,7 @@ mod tests {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         };
 
         let slice = MeshSlice::from_gateway_config(&config, request);
@@ -11747,6 +11788,7 @@ mod tests {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         };
 
         let slice = MeshSlice::from_gateway_config(&config, request);
@@ -11824,6 +11866,7 @@ mod tests {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         };
 
         let slice = MeshSlice::from_gateway_config(&config, request);
@@ -11874,6 +11917,7 @@ mod tests {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         };
         let slice = MeshSlice::from_gateway_config(&config, request);
         // Explicit labels should be used, not the workload's labels.
@@ -12465,6 +12509,7 @@ mod tests {
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
                 service_waypoint_l7_termination: false,
+                egress_admitted_workload_import: false,
             },
         );
 
@@ -13300,6 +13345,7 @@ mod tests {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         }
     }
 
@@ -13322,6 +13368,7 @@ mod tests {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         }
     }
 

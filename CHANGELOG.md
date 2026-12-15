@@ -31,18 +31,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and a `Sidecar` whose `egress.hosts` admits another namespace (`*/*`,
   `backend/*`, ...), the slice carried that namespace's Service but none of
   its workloads, so the data plane built no outbound route and the client's
-  own capture listener answered every request with `404`. Slices an
-  applicable `Sidecar` scopes (Sidecar, Ambient, and an EastWestGateway a
-  `Sidecar` applies to, whose SNI-passthrough legs gain the same backends)
-  now carry the workloads each admitted Service lists, attached to it
+  own capture listener answered every request with `404`. Sidecar and Ambient
+  data planes now ask for (`egress_admitted_workload_import`, native
+  `MeshSubscribe` field 13 and xDS node metadata) and receive the workloads
+  each admitted Service lists, attached to it
   and in its own namespace (never a third-namespace `WorkloadEntry`
   attachment), and `GET /mesh/egress-scope` reports their addresses. The
   imported route claims only namespace-qualified hosts, so it never captures
   a same-named Service of the client's own namespace. A Service an authorized
   cross-namespace VirtualService route (#7499) also names is imported the
   same way, so the grant still changes nothing outside its routes.
-  NodeWaypoint and ServiceWaypoint slices are unchanged: they judge the
-  destination's own policy, which an egress import does not carry.
+  An older data plane, a gateway, a NodeWaypoint or a ServiceWaypoint does
+  not ask and keeps the namespace-local view (an older one would also claim
+  the bare short name; a waypoint judges the destination's own policy, which
+  an egress import does not carry).
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode

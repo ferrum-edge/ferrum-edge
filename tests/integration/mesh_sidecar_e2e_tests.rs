@@ -1144,6 +1144,31 @@ fn cross_namespace_outbound_targets(egress_hosts: &[&str], service: &str) -> Opt
     )
 }
 
+/// Issue #7859: only the topologies that materialize outbound Service routes
+/// (and claim only namespace-qualified hosts for an imported one) ask the
+/// control plane for the workloads of Services their Sidecar egress admits
+/// from another namespace. Gateways and waypoints keep the namespace-local
+/// workload view.
+#[test]
+fn only_sidecar_and_ambient_ask_for_egress_admitted_workloads() {
+    for (topology, asks) in [
+        (MeshTopology::Sidecar, true),
+        (MeshTopology::Ambient, true),
+        (MeshTopology::NodeWaypoint, false),
+        (MeshTopology::ServiceWaypoint, false),
+        (MeshTopology::EastWestGateway, false),
+        (MeshTopology::EgressGateway, false),
+    ] {
+        let mut runtime = default_mesh_runtime();
+        runtime.topology = topology;
+        assert_eq!(
+            runtime.mesh_slice_request().egress_admitted_workload_import,
+            asks,
+            "{topology:?}"
+        );
+    }
+}
+
 /// Issue #7859: a Service in another namespace that the Sidecar egress admits
 /// gets an outbound route to its own workloads, instead of a 404 from the
 /// capture listener.
