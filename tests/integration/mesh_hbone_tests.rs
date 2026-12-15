@@ -2876,13 +2876,13 @@ fn node_waypoint_next_hop_index_is_empty_without_enrolled_workloads() {
     assert!(inbound_relay_node_waypoint_hops_from_workloads(&workloads).is_empty());
     let mesh = MeshConfig::default();
     assert_eq!(
-        mesh.inbound_relay_node_waypoint_next_hop("10.244.1.7", 8080),
+        mesh.inbound_relay_node_waypoint_next_hop("10.244.1.7"),
         Ok(None)
     );
 }
 
 /// An enrolled pod resolves to its NodeWaypoint on every address spelling;
-/// a non-enrolled sibling, and an enrolled pod's undeclared port, stay direct.
+/// a non-enrolled sibling stays direct.
 #[test]
 fn node_waypoint_next_hop_names_the_enrolled_pods_node_waypoint() {
     let endpoint = node_waypoint_endpoint("10.0.0.5", NW_A);
@@ -2901,23 +2901,21 @@ fn node_waypoint_next_hop_names_the_enrolled_pods_node_waypoint() {
     };
     for host in ["10.244.1.7", "::ffff:10.244.1.7", "[fd00:10:244:1::7]"] {
         assert_eq!(
-            mesh.inbound_relay_node_waypoint_next_hop(host, 9100),
+            mesh.inbound_relay_node_waypoint_next_hop(host),
             Ok(Some(&endpoint)),
             "{host}"
         );
     }
     assert_eq!(
-        mesh.inbound_relay_node_waypoint_next_hop("10.244.1.8", 9100),
-        Ok(None)
-    );
-    assert_eq!(
-        mesh.inbound_relay_node_waypoint_next_hop("10.244.1.7", 9200),
+        mesh.inbound_relay_node_waypoint_next_hop("10.244.1.8"),
         Ok(None)
     );
 }
 
 /// One address claimed by two NodeWaypoints, or by an enrolled and a direct
-/// record, cannot be attributed to one path: refused, never guessed.
+/// record, cannot be attributed to one path: refused, never guessed. The
+/// decision is per address whatever port each record declares, because
+/// enrollment (and the node-agent's direct-pod guard) is pod-wide.
 #[test]
 fn node_waypoint_next_hop_refuses_contested_addresses() {
     let two_node_waypoints = [
@@ -2937,7 +2935,14 @@ fn node_waypoint_next_hop_refuses_contested_addresses() {
         ),
         relay_guard_workload("b", &["10.244.1.7"], &[9100]),
     ];
-    for workloads in [&two_node_waypoints[..], &mixed[..]] {
+    let mixed_ports = [
+        enrolled_behind(
+            relay_guard_workload("a", &["10.244.1.7"], &[8080]),
+            node_waypoint_endpoint("10.0.0.5", NW_A),
+        ),
+        relay_guard_workload("b", &["10.244.1.7"], &[9100]),
+    ];
+    for workloads in [&two_node_waypoints[..], &mixed[..], &mixed_ports[..]] {
         let mesh = MeshConfig {
             inbound_relay_node_waypoint_hops: inbound_relay_node_waypoint_hops_from_workloads(
                 workloads,
@@ -2945,7 +2950,7 @@ fn node_waypoint_next_hop_refuses_contested_addresses() {
             ..MeshConfig::default()
         };
         assert_eq!(
-            mesh.inbound_relay_node_waypoint_next_hop("10.244.1.7", 9100),
+            mesh.inbound_relay_node_waypoint_next_hop("10.244.1.7"),
             Err(InboundRelayDenial::AddressNotTerminated)
         );
     }

@@ -813,7 +813,7 @@ async fn connect_backend(
     if proxy.id == MESH_INBOUND_HBONE_RELAY_PROXY_ID
         && let Some(mesh) = mesh
     {
-        match mesh.inbound_relay_node_waypoint_next_hop(host, port) {
+        match mesh.inbound_relay_node_waypoint_next_hop(host) {
             Ok(None) => {}
             Ok(Some(node_waypoint)) => {
                 return connect_backend_via_node_waypoint(
@@ -948,8 +948,12 @@ async fn connect_backend(
 /// HBONE source. The NodeWaypoint then applies its own relay guard and the
 /// destination's AuthorizationPolicy before it relays to the pod with the
 /// relay mark. Failures keep the direct dial's status and phase contract
-/// (`hbone_connect_timeout` / `hbone_connect`): `504` for a
-/// connect timeout, `502` otherwise, with fixed bodies and no peer detail.
+/// (`hbone_connect_timeout` / `hbone_connect`): `504` only when the pool
+/// classifies the failure as a connect timeout (the TCP dial to the
+/// NodeWaypoint), `502` for everything else — including a NodeWaypoint that
+/// accepts the connection and then never answers the CONNECT, which the
+/// shared HBONE pool classifies as a protocol error exactly as for Ambient
+/// egress. Bodies are fixed and carry no peer detail.
 #[allow(clippy::too_many_arguments)]
 async fn connect_backend_via_node_waypoint(
     state: &ProxyState,

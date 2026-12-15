@@ -6112,9 +6112,6 @@ pub struct MeshInboundRelayNodeWaypointHop {
     /// The destination exactly as the backing workload record declares it,
     /// matched like [`MeshInboundRelayDestination::host`].
     pub host: MeshInboundRelayHost,
-    /// Declared application ports. Empty ⇒ the record does not constrain the
-    /// port.
-    pub ports: Vec<u16>,
     /// The NodeWaypoint that terminates for this workload, or `None` when the
     /// workload is not NodeWaypoint-enrolled and keeps the direct dial.
     pub node_waypoint: Option<NodeWaypointEndpoint>,
@@ -6318,9 +6315,6 @@ pub fn inbound_relay_node_waypoint_hops_from_workloads<'a>(
     }
     let mut hops = Vec::new();
     for workload in workloads {
-        let mut ports: Vec<u16> = workload.ports.iter().map(|port| port.port).collect();
-        ports.sort_unstable();
-        ports.dedup();
         for address in &workload.addresses {
             let host = match address.parse::<std::net::IpAddr>() {
                 Ok(address) => MeshInboundRelayHost::Ip(address.to_canonical()),
@@ -6334,7 +6328,6 @@ pub fn inbound_relay_node_waypoint_hops_from_workloads<'a>(
             };
             hops.push(MeshInboundRelayNodeWaypointHop {
                 host,
-                ports: ports.clone(),
                 node_waypoint: workload.node_waypoint.clone(),
             });
         }
@@ -6788,17 +6781,19 @@ impl MeshConfig {
     /// authority, exactly as the ServiceWaypoint L7 dispatch reaches the same
     /// pod.
     ///
-    /// Records that match `host` and admit `port` must agree: all direct, or
-    /// all naming one identical NodeWaypoint. Anything else (one record
-    /// enrolled and another not, or two NodeWaypoints) cannot be attributed to
-    /// one path and is refused as [`InboundRelayDenial::AddressNotTerminated`]
-    /// rather than guessed. Hot path: empty index (every topology but a
+    /// Enrollment is pod-wide (the node-agent's direct-pod guard covers every
+    /// port of an enrolled pod), so the decision is per ADDRESS, whatever port
+    /// each record declares: the ownership guard has already admitted `port`.
+    /// Every record naming `host` must agree: all direct, or all naming one
+    /// identical NodeWaypoint. Anything else (one record enrolled and another
+    /// not, or two NodeWaypoints) cannot be attributed to one path and is
+    /// refused as [`InboundRelayDenial::AddressNotTerminated`] rather than
+    /// guessed. Hot path: empty index (every topology but a
     /// ServiceWaypoint fronting enrolled pods) returns at once; otherwise a
     /// comparison-only scan with no allocation.
     pub fn inbound_relay_node_waypoint_next_hop(
         &self,
         host: &str,
-        port: u16,
     ) -> Result<Option<&NodeWaypointEndpoint>, InboundRelayDenial> {
         if self.inbound_relay_node_waypoint_hops.is_empty() {
             return Ok(None);
@@ -6820,7 +6815,7 @@ impl MeshConfig {
                     address.is_none() && declared.eq_ignore_ascii_case(candidate)
                 }
             };
-            if !host_matches || !(hop.ports.is_empty() || hop.ports.contains(&port)) {
+            if !host_matches {
                 continue;
             }
             match &hop.node_waypoint {
