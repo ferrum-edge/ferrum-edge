@@ -1248,6 +1248,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spuriously. One context per module path is now shared for the life of the
   process.
 
+- **Node-agent kernel probe: an unmounted `/sys/fs/bpf` now reports `bpffs_missing`.** The probe treated any directory at the bpffs path as bpffs. Where bpffs is not mounted, `/sys/fs/bpf` is still a sysfs directory, so `bpffs_missing` was never reported and startup failed later with a misleading load/attach error (or, in `local_pod`, ran without its pinned maps). The probe now checks the filesystem type (`statfs` `f_type` = `BPF_FS_MAGIC`). (#7817)
+
 - **EgressGateway mTLS listeners require a client certificate under
   PERMISSIVE.** EgressGateway resolves PeerAuthentication PERMISSIVE with a
   trust anchor to required client authentication, but the SPIFFE client
