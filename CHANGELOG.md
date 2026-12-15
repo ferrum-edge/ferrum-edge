@@ -248,6 +248,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spuriously. One context per module path is now shared for the life of the
   process.
 
+- **A control plane that has lost its database no longer keeps its data
+  planes fresh indefinitely (#7639).** A CP whose database is unreachable keeps
+  its ConfigSync streams up and serves cached configuration, so revocations
+  committed through another CP never reached its DPs, and the DP's
+  `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` bound never ran because the DP counted
+  stream reachability as freshness. Every ConfigSync frame now carries the CP's
+  configuration-source staleness (`ConfigUpdate.config_source_stale_ms`, `0`
+  while the source is reachable; also non-zero when no poll has completed for
+  three poll intervals, and for one namespace's DPs while that namespace's
+  loads keep failing). While it is non-zero the DP measures its
+  bound from the CP's last successful source sync (authenticated `/health`
+  reports `reason: cp_source_unavailable` and `cp_source_stale_seconds`, then
+  `stale` at the bound), dates any snapshot that CP serves from cache at that
+  sync, and, with several CPs configured, fails over to a CP that can reach its
+  source (staying on one, with a 60-second re-probe, when none can). A
+  single-CP deployment keeps serving its cached configuration up to the bound;
+  the CP never disconnects its DPs for a database outage. Bumps
+  `CONFIG_SYNC_PROTOCOL_REVISION` from `11` to `12` (CP and DP peers must run
+  matching builds).
+
 ## [1.1.1] - 2026-12-12
 
 1.1.1 is a patch release of Ferrum Edge on the 1.1 line. It updates
