@@ -787,6 +787,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the complete set (with a downward-API `pod-template-hash` example) or leaving
   it unset.
 
+- **Node-agent: the hostNetwork enrollment-skip `WARN` is logged once per pod.** It repeated on every watch event and every relist, and fired for hostNetwork system pods that never opted in. It is now a single `WARN` per opted-in pod (`ferrum.io/mesh` / `ferrum.io/inject`) until the pod is deleted; repeats and pods that never opted in log at `debug!`. (#7818)
+
 - **`ferrum-mesh` chart keeps every metrics Service when observability scrapes
   the control plane or east-west gateway (#7638).** The `---` before the
   `ServiceMonitor` in `metrics-servicemonitor.yaml` followed a right-trimmed
