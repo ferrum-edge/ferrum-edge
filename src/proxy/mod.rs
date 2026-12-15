@@ -30717,11 +30717,14 @@ pub(crate) async fn apply_reject_after_proxy_and_synthetic_body_hooks(
     // metadata (Content-Length) but omits content bytes; 204/205/304 omit both
     // content and Content-Length. Applied here so H1/H2 finalize and every H3
     // path that runs this shared hook cannot diverge.
-    if crate::plugins::utils::synthetic_response::prepare_synthetic_response_wire(
+    // A cached `HEAD` stored without `Content-Length` has no known
+    // representation length; its empty replay body must not become `0`.
+    let representation_len = (!ctx.head_replay_length_unknown).then_some(body.len());
+    if crate::plugins::utils::synthetic_response::prepare_synthetic_response_wire_with_representation_len(
         &ctx.method,
         *status,
         headers,
-        body.len(),
+        representation_len,
     ) {
         // Drop the shared reference (and any uniquely owned allocation) rather
         // than clearing in place and retaining capacity.

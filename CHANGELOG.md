@@ -531,6 +531,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `streaming_response_tool_calls` on that route to keep forwarding them
   ungoverned.
 
+- **BREAKING: a backend `HEAD` response loses `Content-Length` on routes where
+  a `response_transformer` instance has body rules (issue #7652).** Body rules never
+  run on a `HEAD` response, so on 1.1.1 it kept the backend's `Content-Length`
+  while a `GET` returned the rewritten document with a different length. Now,
+  whenever a `response_transformer` instance with body rules applies to the
+  request (on the proxy or at global scope), the backend's `Content-Length` is
+  removed from the `HEAD` response whatever its `Content-Type`, including
+  non-JSON responses (files, images, archives) whose length was correct and
+  equal to the `GET` length. Header-only `response_transformer` instances
+  (an enabled proxy-scoped instance replaces a global one on that proxy), `GET`
+  responses and gateway-generated `HEAD` responses (a `serverless_function`
+  terminate response, a plugin rejection, a cache replay of a stored length)
+  keep their length. Affected: clients that size or resume
+  downloads from `HEAD` (download managers, sync tools, object-storage
+  `HeadObject`-style clients) get no length on such routes. Before upgrading,
+  list the enabled `response_transformer` plugin configs with a
+  `"target": "body"` rule and check which routes they cover; keep body rules off routes that serve
+  downloads, or scope the plugin to the JSON routes only. A `response_caching`
+  `HEAD` entry stored without `Content-Length` is now replayed without the
+  field, on any route, instead of as `Content-Length: 0`. See
+  [docs/upgrade_guide.md](docs/upgrade_guide.md#head-responses-lose-content-length-under-response_transformer-body-rules-7652).
+
 - **The `POST /mesh/egress-scope/test` docs name its `operator` role
   (#7773).** `docs/admin_api.md`, `docs/mesh.md` and `openapi.yaml` described
   the egress-scope dry-run as available with "standard admin JWT

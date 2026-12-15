@@ -3210,6 +3210,11 @@ pub struct RequestContext {
     /// Kept private so request metadata cannot suppress transforms or inspection,
     /// and unrelated synthetic short-circuits cannot opt into the skip.
     pub(crate) finalized_response_replay: bool,
+    /// Set by a `response_caching` HIT that replays a `HEAD` response stored
+    /// without `Content-Length`. The representation length is unknown, so the
+    /// shared synthetic finalizer must not advertise the empty replay body's
+    /// `0` (#7652). Private, like `finalized_response_replay`.
+    pub(crate) head_replay_length_unknown: bool,
     /// A semantic-cache hit contains decoded JSON, so its transport encoding
     /// must be planned after the synthetic response's final header rules.
     /// Private provenance keeps ordinary rejection responses out of this path.
@@ -5088,6 +5093,7 @@ impl RequestContext {
             json_scan_memo: crate::util::json_dup_keys::JsonScanMemo::default(),
             governed_request_body_plaintext: None,
             finalized_response_replay: false,
+            head_replay_length_unknown: false,
             semantic_cache_response_replay: false,
             response_policy_stamp: None,
             response_presentation_policy_digest: None,
@@ -6877,6 +6883,7 @@ impl RequestContext {
             // not describe the bytes it was given.
             governed_request_body_plaintext: None,
             finalized_response_replay: self.finalized_response_replay,
+            head_replay_length_unknown: self.head_replay_length_unknown,
             semantic_cache_response_replay: self.semantic_cache_response_replay,
             response_policy_stamp: self.response_policy_stamp.clone(),
             response_presentation_policy_digest: self.response_presentation_policy_digest,

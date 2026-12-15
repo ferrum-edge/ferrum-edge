@@ -84,6 +84,101 @@ certificates imported without their account. Keep the external renewal in
 place until the acme build has renewed each certificate (see
 [admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
 
+### HEAD responses lose Content-Length under response_transformer body rules (#7652)
+
+**Breaking.** When an enabled `response_transformer` instance that has body
+rules (a rule with `"target": "body"`) applies to a request, a backend `HEAD`
+response is now sent without `Content-Length`. (A mesh instance whose
+`runtime_overlay_scope` gate resolves to off runs no rules and keeps the
+length.) This happens whatever the response
+`Content-Type`, so it also covers non-JSON responses (files, images, archives)
+whose `HEAD` length was correct and equal to the `GET` length on 1.1.1. Body
+rules only ever rewrite JSON, but the length is removed on every backend
+`HEAD` once such an instance is in the chain, because a later header rule can
+still change the `Content-Type` before a `GET`'s body rules decide.
+
+Unchanged: `GET` responses, instances with header rules only, and `HEAD`
+responses the gateway generates itself (a `serverless_function` terminate
+response, a plugin rejection, a `response_caching` replay), which keep the
+length the gateway derived from the body it holds, or the stored length for a
+cache replay. A `response_caching` `HEAD` entry stored without
+`Content-Length` (the origin omitted it, or body rules removed it on the miss)
+is now replayed without the field, on any route, instead of as
+`Content-Length: 0`.
+
+**Who is affected.** Routes covered by an enabled `response_transformer`
+plugin config with body rules, either at `global` scope or attached to a proxy
+(`proxy` / `proxy_group` scope, listed in the proxy's `plugins`), that also
+serve downloads or other non-JSON content to clients
+that read the length from `HEAD`: download managers, sync tools, resumable
+uploaders/downloaders, and object-storage `HeadObject`-style clients. Those
+clients get no length on such routes after the upgrade.
+
+**How to check before upgrading.** Find `response_transformer` plugin configs
+with a body rule:
+
+- `GET /backup` export (any database or CP deployment):
+
+  ```bash
+  jq -r '.plugin_configs[]
+         | select(.plugin_name == "response_transformer" and .enabled
+                  and any(.config.rules[]?; .target == "body"))
+         | [.namespace, .id, .scope, (.proxy_id // "-")] | @tsv' backup.json
+  ```
+
+- PostgreSQL:
+
+  ```sql
+  SELECT namespace, id, scope, proxy_id FROM plugin_configs
+   WHERE plugin_name = 'response_transformer' AND enabled = 1
+     AND config::jsonb -> 'rules' @> '[{"target": "body"}]';
+  ```
+
+- MySQL:
+
+  ```sql
+  SELECT namespace, id, scope, proxy_id FROM plugin_configs
+   WHERE plugin_name = 'response_transformer' AND enabled = 1
+     AND JSON_CONTAINS(config, '{"target": "body"}', '$.rules');
+  ```
+
+- SQLite:
+
+  ```sql
+  SELECT namespace, id, scope, proxy_id FROM plugin_configs
+   WHERE plugin_name = 'response_transformer' AND enabled = 1
+     AND EXISTS (SELECT 1 FROM json_each(config, '$.rules') AS r
+                  WHERE json_extract(r.value, '$.target') = 'body');
+  ```
+
+- MongoDB (`mongosh`):
+
+  ```js
+  db.plugin_configs.find(
+    { plugin_name: "response_transformer", enabled: true, "config.rules.target": "body" },
+    { _id: 0, namespace: 1, id: 1, scope: 1, proxy_id: 1 })
+  ```
+
+- File mode: look for `plugin_name: response_transformer` entries under
+  `plugin_configs` whose `rules` contain `target: body`.
+
+A `proxy` or `proxy_group` result covers the proxies whose `plugins` list
+names its `id`. A `global` result covers every proxy in its namespace except
+those that attach their own enabled `response_transformer`: an enabled
+proxy-scoped instance of the same plugin replaces the global one on that
+proxy, so such a proxy is affected only if its own instance has body rules. A
+disabled attached instance, or a mesh-generated Istio route-transform instance
+(`istio-vs-resp-xform-*`), does not replace the global one. Check whether any affected
+proxy serves downloads.
+
+**How to fix.** Keep `response_transformer` body rules off routes that serve
+downloads: scope the plugin to the JSON routes (`proxy` or `proxy_group`
+scope on those proxies only) instead of `global`, give a download proxy its
+own enabled header-only `response_transformer` (it replaces the global
+instance there), or move the download paths to a proxy that does not carry the body
+rules. Header-only
+`response_transformer` instances are not affected.
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database
