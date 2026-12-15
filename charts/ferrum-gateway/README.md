@@ -396,8 +396,8 @@ gatewayApi:
   secretReaderRbac:
     enabled: true
     secrets:
-      # "" is the namespace this data plane serves (ferrumNamespace, or
-      # `ferrum` when unset): the Gateway's namespace.
+      # "" is ferrumNamespace, the namespace this data plane serves (the
+      # Gateway's namespace). With ferrumNamespace unset, name it instead.
       - namespace: ""
         resourceNames: [shop-tls, shop-ecdsa-tls]
       # A Secret a ReferenceGrant lends from another namespace.
@@ -407,7 +407,9 @@ gatewayApi:
 
 Prefer listing the Secrets in `resourceNames`: an empty list grants `get` on
 every Secret in the namespace. Each namespace may appear once. The chart fails
-render for a non-`dp` mode, an empty `secrets` list, or the shared `default`
+render for a non-`dp` mode, an empty `secrets` list, an entry without a
+namespace while `ferrumNamespace` is unset (the chart cannot see a
+`FERRUM_NAMESPACE` that a `ferrum.conf` or `extraEnv` sets), or the shared `default`
 ServiceAccount (`serviceAccount.create=false` without a `serviceAccount.name`),
 which would extend the grant to every pod running as it. See
 [docs/frontend_tls.md](../../docs/frontend_tls.md) (Data plane Secret access).

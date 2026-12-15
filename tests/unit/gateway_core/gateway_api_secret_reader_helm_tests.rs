@@ -129,15 +129,25 @@ fn object_names_carry_a_digest_unique_to_the_release() {
 }
 
 #[test]
-fn an_empty_namespace_is_the_namespace_the_data_plane_serves() {
+fn an_empty_namespace_is_ferrum_namespace_and_never_a_guess() {
     let helpers = read("templates/_helpers.tpl");
     let body = define_body(&helpers, "ferrum-gateway.gatewayApiSecretNamespace");
     assert!(
-        body.contains(
-            "$grant.namespace | default .root.Values.ferrumNamespace | default \"ferrum\""
-        ),
-        "an entry without a namespace falls back to ferrumNamespace, then the \
-         FERRUM_NAMESPACE default"
+        body.contains("{{- $grant.namespace | default .root.Values.ferrumNamespace -}}"),
+        "an entry without a namespace falls back to ferrumNamespace only"
+    );
+    // The chart cannot see a FERRUM_NAMESPACE a ferrum.conf or extraEnv sets,
+    // so guessing the binary's `ferrum` default could grant the wrong
+    // namespace: validation refuses the entry instead.
+    assert!(
+        !body.contains("default \"ferrum\""),
+        "the Secret namespace must never default to a guessed `ferrum`"
+    );
+    let validate = define_body(&helpers, "ferrum-gateway.validateGatewayApiSecretReader");
+    assert!(
+        validate.contains("{{- if eq $namespace \"\" -}}")
+            && validate.contains("has an entry without a namespace while ferrumNamespace is unset"),
+        "an entry that resolves to no namespace must fail render"
     );
 }
 

@@ -887,12 +887,14 @@ Validation: fail render on missing/unsafe configuration.
 {{- end -}}
 
 {{/* Namespace of one gatewayApi.secretReaderRbac.secrets entry: its own
-     namespace, else the Ferrum namespace this data plane serves (the Gateway
-     namespace whose listener Secrets it reads): ferrumNamespace, or the
-     binary's FERRUM_NAMESPACE default `ferrum` when that is unset. */}}
+     namespace, else ferrumNamespace, the Ferrum namespace this data plane
+     serves (the Gateway namespace whose listener Secrets it reads). Empty
+     when both are: the chart cannot see a FERRUM_NAMESPACE that a ferrum.conf
+     or extraEnv sets, so it never guesses the binary's `ferrum` default, and
+     validation refuses the entry instead. */}}
 {{- define "ferrum-gateway.gatewayApiSecretNamespace" -}}
 {{- $grant := .grant | default dict -}}
-{{- $grant.namespace | default .root.Values.ferrumNamespace | default "ferrum" -}}
+{{- $grant.namespace | default .root.Values.ferrumNamespace -}}
 {{- end -}}
 
 {{/* Issue #8061: gatewayApi.secretReaderRbac grants Secret `get` to this
@@ -910,11 +912,14 @@ Validation: fail render on missing/unsafe configuration.
 {{- end -}}
 {{- $secrets := $rbac.secrets | default list -}}
 {{- if eq (len $secrets) 0 -}}
-{{- fail "gatewayApi.secretReaderRbac.enabled=true needs at least one gatewayApi.secretReaderRbac.secrets entry (namespace \"\" is the namespace this data plane serves)." -}}
+{{- fail "gatewayApi.secretReaderRbac.enabled=true needs at least one gatewayApi.secretReaderRbac.secrets entry (namespace \"\" is ferrumNamespace, the namespace this data plane serves)." -}}
 {{- end -}}
 {{- $seen := dict -}}
 {{- range $grant := $secrets -}}
 {{- $namespace := include "ferrum-gateway.gatewayApiSecretNamespace" (dict "root" $ "grant" $grant) -}}
+{{- if eq $namespace "" -}}
+{{- fail "gatewayApi.secretReaderRbac.secrets has an entry without a namespace while ferrumNamespace is unset. Name the Secret namespace in the entry, or set ferrumNamespace: the chart cannot see a FERRUM_NAMESPACE set through a ferrum.conf or extraEnv, so it does not guess one." -}}
+{{- end -}}
 {{- if hasKey $seen $namespace -}}
 {{- fail (printf "gatewayApi.secretReaderRbac.secrets names namespace %q more than once; list every Secret of a namespace in one entry's resourceNames." $namespace) -}}
 {{- end -}}

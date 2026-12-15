@@ -43,7 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `get`-only Role and RoleBinding (`gatewayApi.secretReaderRbac`, mode `dp`);
   data planes export `ferrum_frontend_tls_withdrawn_listeners{reason}` and the
   chart alerts on it (`FerrumGatewayListenerCertificateWithdrawn`); and retries
-  keep their schedule while the data plane is disconnected or reconnecting.
+  keep their schedule while the data plane is disconnected, between connection
+  attempts. Establishing a ConfigSync connection is now bounded end to end
+  (20s), so a control plane that stalls the TLS or HTTP/2 handshake can no
+  longer hold a data plane in one attempt forever.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**

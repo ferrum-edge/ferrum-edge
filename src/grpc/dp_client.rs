@@ -2982,6 +2982,15 @@ pub async fn connect_and_subscribe(
     }
 }
 
+/// Bound on establishing one ConfigSync connection: the TCP connect (itself
+/// capped at 10s by `connect_timeout`) and the TLS and HTTP/2 handshakes that
+/// follow it, which `connect_timeout` does not cover (tonic bounds the TLS
+/// handshake only by `ClientTlsConfig::timeout`, which is not set). Without
+/// it, a CP that accepts TCP and then stalls the handshake would hold the
+/// attempt forever: no failover to the next CP and no pause between attempts,
+/// where withdrawn Gateway listeners are retried (issue #8061).
+const CONFIGSYNC_CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Build a ConfigSync client endpoint with bounded transport keepalive so
 /// silent partitions fail the stream instead of hanging forever on idle reads.
 pub fn configure_configsync_endpoint(endpoint: Endpoint) -> Endpoint {
@@ -3079,7 +3088,14 @@ async fn connect_and_subscribe_with_startup_ready_inner(
         endpoint = endpoint.tls_config(configsync_client_tls_config(tls, cp_url))?;
     }
 
-    let channel = endpoint.connect().await?;
+    let channel = tokio::time::timeout(CONFIGSYNC_CONNECT_ATTEMPT_TIMEOUT, endpoint.connect())
+        .await
+        .map_err(|_elapsed| {
+            anyhow::anyhow!(
+                "ConfigSync connection was not established within {}s",
+                CONFIGSYNC_CONNECT_ATTEMPT_TIMEOUT.as_secs()
+            )
+        })??;
 
     // Mint a fresh short-lived JWT for this connection attempt. The `iss`
     // claim is set from the operator-configured issuer carried alongside

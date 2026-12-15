@@ -405,11 +405,13 @@ dp:
 # secretReaderRbac.enabled=true renders, for each `secrets` entry, one Role and
 # RoleBinding in that entry's namespace granting this release's ServiceAccount
 # `get` on Secrets there:
-#   namespace      - "" (the default) is the namespace this data plane serves,
-#                    ferrumNamespace, or `ferrum` (the FERRUM_NAMESPACE
-#                    default) when that is unset. That is the Gateway's
-#                    namespace. Add an entry for each other namespace a
-#                    ReferenceGrant lets a listener take its Secret from.
+#   namespace      - "" (the default) is ferrumNamespace, the namespace this
+#                    data plane serves: the Gateway's namespace. With
+#                    ferrumNamespace unset the chart refuses an empty one
+#                    (it cannot see a FERRUM_NAMESPACE from a ferrum.conf or
+#                    extraEnv), so name it here. Add an entry for each other
+#                    namespace a ReferenceGrant lets a listener take its
+#                    Secret from.
 #   resourceNames  - the listener Secrets to grant (least privilege, and
 #                    recommended). Empty grants `get` on EVERY Secret in the
 #                    namespace, including ones that have nothing to do with

@@ -372,7 +372,9 @@ TLS listeners from a Kubernetes-controller control plane:
   list grants `get` on every Secret in that namespace. If you added this RBAC
   by hand, you can keep it or move it to the chart; delete the hand-made objects
   after the chart's are in place. The chart refuses the grant for the shared
-  `default` ServiceAccount.
+  `default` ServiceAccount, and an entry without a namespace while
+  `ferrumNamespace` is unset (it cannot see a `FERRUM_NAMESPACE` set through a
+  `ferrum.conf` or `extraEnv`).
 - **Withdrawn listeners are visible.** A data plane exports
   `ferrum_frontend_tls_withdrawn_listeners{reason="retrying"|"invalid"}`, and
   the chart's PrometheusRule adds `FerrumGatewayListenerCertificateWithdrawn`
