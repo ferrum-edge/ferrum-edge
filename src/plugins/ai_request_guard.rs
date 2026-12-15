@@ -2730,6 +2730,13 @@ impl Plugin for AiRequestGuard {
         if !self.requires_request_body || ctx.method != "POST" {
             return false;
         }
+        // Once `before_proxy` staged final inspection, keep the body buffered
+        // whatever a later header rewrite does to the label: the proxy asks
+        // again after header transforms, and the final hook is where a framed
+        // or deferred body is judged.
+        if ctx.metadata.contains_key(&self.final_inspection_marker) {
+            return true;
+        }
         // Buffer every POST body that could be an AI request, whatever its
         // declared `Content-Type`: a missing, non-JSON, or joined value is
         // sniffed in `before_proxy` (see [`BodyScope::Sniffed`]), an
@@ -2960,21 +2967,25 @@ impl Plugin for AiRequestGuard {
     ) -> PluginResult {
         // Only act on requests THIS instance admitted into scope. The marker is
         // instance-specific, so co-located guard instances cannot consume each
-        // other's final validation work. The one exception is a native gRPC
-        // `+json` label that a later plugin (a `request_transformer` header
-        // rule, which runs after this guard) wrote after `before_proxy` saw
-        // another label: the backend reads these frames as JSON requests, so
-        // they are frame-validated and evaluated like a client-sent `+json`
-        // request.
-        let scope = match ctx.metadata.remove(&self.final_inspection_marker) {
-            Some(scope) => scope,
-            None if ctx.method == "POST"
-                && request_body_scope(headers.get("content-type").map(String::as_str))
-                    == BodyScope::GrpcJson =>
-            {
-                MARKER_GRPC_JSON.to_string()
+        // other's final validation work. The one exception is a final native
+        // gRPC `+json` label, including one a later plugin (a
+        // `request_transformer` header rule, which runs after this guard)
+        // wrote after `before_proxy` saw another label: the backend reads
+        // these frames as JSON requests, so they are frame-validated and
+        // evaluated like a client-sent `+json` request.
+        let staged = ctx.metadata.remove(&self.final_inspection_marker);
+        let final_label_is_grpc_json = ctx.method == "POST"
+            && request_body_scope(headers.get("content-type").map(String::as_str))
+                == BodyScope::GrpcJson;
+        // The final label decides how the backend reads the body: under a
+        // native gRPC `+json` label it is frames, whatever `before_proxy` staged.
+        let scope = if final_label_is_grpc_json {
+            MARKER_GRPC_JSON.to_string()
+        } else {
+            match staged {
+                Some(scope) => scope,
+                None => return PluginResult::Continue,
             }
-            None => return PluginResult::Continue,
         };
 
         // The marker can only be set by `before_proxy` on a POST. Keep the method

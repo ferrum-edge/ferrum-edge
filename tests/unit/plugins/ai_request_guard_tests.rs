@@ -6232,3 +6232,79 @@ async fn native_grpc_json_label_written_after_before_proxy_is_inspected() {
             .await,
     );
 }
+
+/// The final native gRPC `+json` label decides the body's reading whatever
+/// `before_proxy` staged for the client's label, and a staged inspection keeps
+/// the body buffered when a later header rewrite changes the label.
+#[tokio::test]
+async fn final_grpc_json_label_overrides_the_staged_scope() {
+    let plugin = AiRequestGuard::new(&json!({"blocked_models": ["evil"]})).unwrap();
+
+    // A frame whose 128-byte length makes the body non-UTF-8 under text/plain.
+    let mut blocked = br#"{"model":"evil","messages":[],"pad":""#.to_vec();
+    while blocked.len() < 126 {
+        blocked.push(b'x');
+    }
+    blocked.extend_from_slice(br#""}"#);
+    assert_eq!(blocked.len(), 128);
+    let framed = grpc_frames(&[&blocked]);
+    assert!(std::str::from_utf8(&framed).is_err());
+
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    let mut headers = HashMap::from([("content-type".to_string(), "text/plain".to_string())]);
+    ctx.headers = headers.clone();
+    ctx.metadata.insert(
+        "request_body_size_bytes".to_string(),
+        framed.len().to_string(),
+    );
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert!(
+        ctx.metadata
+            .contains_key(plugin.final_inspection_marker_key())
+    );
+    assert_reject_error(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &grpc_json_headers(), &framed)
+            .await,
+        400,
+        "Model not allowed",
+    );
+
+    // A declared JSON body the guard admitted, relabelled as native gRPC
+    // `+json` with framed contents, is judged as frames.
+    let allowed = r#"{"model":"gpt-4","messages":[]}"#;
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    let mut headers = HashMap::from([("content-type".to_string(), "application/json".to_string())]);
+    ctx.headers = headers.clone();
+    ctx.metadata.insert(
+        "request_body_size_bytes".to_string(),
+        allowed.len().to_string(),
+    );
+    ctx.metadata
+        .insert("request_body".to_string(), allowed.to_string());
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    let small_blocked: &[u8] = br#"{"model":"evil","messages":[]}"#;
+    assert_reject_error(
+        plugin
+            .on_final_request_body_with_context(
+                &mut ctx,
+                &grpc_json_headers(),
+                &grpc_frames(&[small_blocked]),
+            )
+            .await,
+        400,
+        "Model not allowed",
+    );
+
+    // Staged inspection keeps buffering after the label becomes protobuf.
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    let mut headers = grpc_json_headers();
+    ctx.headers = headers.clone();
+    assert!(plugin.should_buffer_request_body(&ctx));
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    ctx.headers = HashMap::from([("content-type".to_string(), "application/grpc".to_string())]);
+    assert!(plugin.should_buffer_request_body(&ctx));
+}

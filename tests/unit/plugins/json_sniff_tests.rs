@@ -187,3 +187,26 @@ fn number_shaped_text_is_judged_by_number_shape() {
         assert!(may_be_json_document(&utf32be(text)), "UTF-32BE {text:?}");
     }
 }
+
+#[test]
+fn wide_root_scalars_led_by_unicode_whitespace_may_be_json() {
+    for whitespace in UNICODE_WHITESPACE {
+        for scalar in ["42", "true", "-1.5e3"] {
+            let text = format!("{whitespace}{scalar}{whitespace}");
+            for (layout, body) in [
+                ("UTF-16LE", utf16le(&text)),
+                ("UTF-16BE", utf16be(&text)),
+                ("UTF-32LE", utf32le(&text)),
+                ("UTF-32BE", utf32be(&text)),
+            ] {
+                assert!(
+                    may_be_json_document(&body),
+                    "{layout} {scalar} led by U+{:04X}",
+                    u32::from(whitespace)
+                );
+            }
+        }
+    }
+    // Number-shaped prose stays prose in a wide encoding too.
+    assert!(!may_be_json_document(&utf16le("\u{3000}2026-12-15")));
+}

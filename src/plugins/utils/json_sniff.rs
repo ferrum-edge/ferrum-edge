@@ -465,18 +465,18 @@ pub fn may_be_wide_encoded_json_document(body: &[u8]) -> bool {
             .find(|ch| !matches!(ch, Some(ch) if is_lenient_leading_whitespace(*ch)))
             .flatten()
             .is_some_and(opens_json_document);
-        // A byte-order mark reads as whitespace. Any other code unit outside
-        // ASCII is never part of a root scalar or its whitespace: map it to
-        // NUL, which `is_scalar_document` refuses like U+0000 itself.
+        // A byte-order mark or a Unicode whitespace code unit reads as
+        // whitespace around the scalar, as it does ahead of a container. Any
+        // other code unit outside ASCII is never part of a root scalar: map it
+        // to NUL, which `is_scalar_document` refuses like U+0000 itself.
         opens_document
             || is_scalar_document(units.map(|unit| {
-                if unit == 0xFEFF {
+                if let Some(byte) = u8::try_from(unit).ok().filter(u8::is_ascii) {
+                    byte
+                } else if char::from_u32(unit).is_some_and(is_lenient_leading_whitespace) {
                     b' '
                 } else {
-                    u8::try_from(unit)
-                        .ok()
-                        .filter(u8::is_ascii)
-                        .unwrap_or_default()
+                    0
                 }
             }))
     })
