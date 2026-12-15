@@ -324,7 +324,7 @@
                 "properties": {
                   "namespace": {
                     "type": "string",
-                    "description": "Namespace of the Secrets. Empty means the namespace this data plane serves (ferrumNamespace, or ferrum when unset).",
+                    "description": "Namespace of the Secrets. Empty means ferrumNamespace, the namespace this data plane serves (requires ferrumNamespace to be set).",
                     "maxLength": 63,
                     "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$"
                   },
