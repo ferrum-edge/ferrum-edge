@@ -149,6 +149,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   validate its frames). Otherwise keep large gRPC-Web uploads off routes that
   carry these plugins.
 
+- **`ferrum-gateway` chart refuses `streamPorts` that collide with its own
+  ports (#7803).** A `streamPorts[]` entry on a built-in port (for example a
+  Gateway listener on 9443) rendered a duplicate `containerPort`; `helm
+  template` succeeded and the install failed at the API server with an error
+  that did not mention `streamPorts`. Render now fails and names the entry when
+  a `containerPort` reuses `ports.proxyHttp`, `ports.proxyHttps`,
+  `ports.adminHttp`, `ports.adminHttps` or (in `cp` mode) `ports.cpGrpc` for
+  either protocol (an omitted port counts as the binary's default; a hand-added
+  UDP entry on `ports.proxyHttps` for a `valueFrom`-enabled HTTP/3 stays
+  allowed), when a `(containerPort, protocol)` pair or a `name` repeats, or when
+  a `name` repeats a built-in container port the chart renders. **Upgrade
+  note:** such values never produced a working listener (the gateway reserves
+  those ports), but a release whose values carry one now fails `helm upgrade`
+  at render.
+
 - **A gRPC or gRPC-Web route miss on HTTP/3 answers `UNIMPLEMENTED` (12), as
   on HTTP/1.1 and HTTP/2 (#7825).** The HTTP/3 route-miss exits still passed a
   hard-coded `NOT_FOUND` (5) after the shared gateway-authored `404` mapping

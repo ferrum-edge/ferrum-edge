@@ -144,6 +144,17 @@ ports:
 # (`listen_port`); Kubernetes only routes to them if the matching container and
 # Service ports exist. Declare each here. `service: true` publishes the port on
 # the proxy Service.
+# Each containerPort must differ from the chart's own ports (ports.proxyHttp,
+# ports.proxyHttps, ports.adminHttp, ports.adminHttps and, in cp mode,
+# ports.cpGrpc), for TCP and UDP alike: the gateway reserves those numbers for
+# its own listeners and refuses a stream proxy on them. The one exception is a
+# hand-added UDP entry on ports.proxyHttps for QUIC when HTTP/3 is enabled
+# through a valueFrom extraEnv (see extraEnv below). Each
+# (containerPort, protocol) pair and each name may appear once, and a name must
+# not repeat a built-in container port the chart renders (proxy-http,
+# proxy-https, proxy-h3-udp, admin-http, admin-https, grpc). A name must be a
+# Kubernetes port name: at most 15 lowercase letters, digits and single '-',
+# with at least one letter. The chart fails render otherwise.
 #   - name: postgres-tcp
 #     containerPort: 15432
 #     protocol: TCP
