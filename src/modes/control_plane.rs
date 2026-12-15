@@ -935,50 +935,75 @@ async fn load_full_config_multi<B: CpFullLoadSource + ?Sized>(
     acc.finish(previous, last_hard_error)
 }
 
-/// Namespaces whose load FAILED (connectivity, decode, unreadable change
-/// boundary) during a CP full reload that ended in a validation rejection
-/// because no namespace refreshed (issue #8059).
+/// Per-namespace outcome of a CP full reload that ended in a validation
+/// rejection because no namespace refreshed, or because an All-scope reload
+/// publishing a store-global revision refused as a whole (issue #8059).
 ///
 /// The rejection is returned as an error, so the reload's per-namespace outcome
 /// never reaches [`settle_full_reload_rejection_state`]. This context rides on
-/// that error so the caller can still mark the failed namespaces stale in
-/// source-freshness tracking, exactly as a partially successful reload does.
-/// It wraps the rejection, so `is_poll_validation_rejection` still classifies
-/// the error. Carries no document values in its message.
-#[derive(Debug)]
-struct CpFullReloadNamespaceLoadFailures {
-    namespaces: Vec<String>,
+/// that error so the caller can still mark the namespaces whose load FAILED
+/// (connectivity, decode, unreadable change boundary) stale in
+/// source-freshness tracking, and clear the ones it did read. It wraps the
+/// rejection, so `is_poll_validation_rejection` still classifies the error.
+/// Its message carries only counts, never a namespace.
+#[derive(Debug, Default)]
+struct CpFullReloadRejectionNamespaces {
+    /// Namespaces whose load failed outright in this reload.
+    failed: Vec<String>,
+    /// Namespaces this reload read from the source (validation-rejected, or
+    /// loaded cleanly in an All-scope reload that refused as a whole).
+    read: Vec<String>,
 }
 
-impl std::fmt::Display for CpFullReloadNamespaceLoadFailures {
+impl std::fmt::Display for CpFullReloadRejectionNamespaces {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "CP full reload also failed to load {} namespace(s)",
-            self.namespaces.len()
+            "CP full reload read {} namespace(s) and failed to load {}",
+            self.read.len(),
+            self.failed.len()
         )
     }
 }
 
-/// Attach `failed` to a validation-rejection error from a CP full reload,
-/// merging with any list already attached. A connectivity error is returned
-/// unchanged: it marks the whole config source unavailable, which already
-/// covers every namespace.
-fn attach_namespace_load_failures(mut error: anyhow::Error, failed: &[String]) -> anyhow::Error {
-    if failed.is_empty() || !crate::modes::is_poll_validation_rejection(&error) {
-        return error;
-    }
-    if let Some(existing) = error.downcast_mut::<CpFullReloadNamespaceLoadFailures>() {
+impl CpFullReloadRejectionNamespaces {
+    fn merge(&mut self, loaded: &[String], failed: &[String]) {
         for namespace in failed {
-            if !existing.namespaces.contains(namespace) {
-                existing.namespaces.push(namespace.clone());
+            if !self.failed.contains(namespace) {
+                self.failed.push(namespace.clone());
             }
         }
+        for namespace in loaded {
+            if !self.failed.contains(namespace) && !self.read.contains(namespace) {
+                self.read.push(namespace.clone());
+            }
+        }
+        let failed = &self.failed;
+        self.read.retain(|namespace| !failed.contains(namespace));
+    }
+}
+
+/// Annotate a validation-rejection error from a CP full reload with the
+/// namespaces the reload attempted (`loaded`) and the ones whose load failed
+/// (`failed`); a loaded namespace that is not failed was read. Merges with an
+/// annotation already attached deeper in the reload. A connectivity error is
+/// returned unchanged: it marks the whole config source unavailable, which
+/// already covers every namespace.
+fn annotate_full_reload_rejection(
+    mut error: anyhow::Error,
+    loaded: &[String],
+    failed: &[String],
+) -> anyhow::Error {
+    if !crate::modes::is_poll_validation_rejection(&error) {
         return error;
     }
-    error.context(CpFullReloadNamespaceLoadFailures {
-        namespaces: failed.to_vec(),
-    })
+    if let Some(existing) = error.downcast_mut::<CpFullReloadRejectionNamespaces>() {
+        existing.merge(loaded, failed);
+        return error;
+    }
+    let mut namespaces = CpFullReloadRejectionNamespaces::default();
+    namespaces.merge(loaded, failed);
+    error.context(namespaces)
 }
 
 /// The namespaces a CP full reload failed to load when the reload as a whole
@@ -986,26 +1011,39 @@ fn attach_namespace_load_failures(mut error: anyhow::Error, failed: &[String]) -
 #[doc(hidden)]
 pub fn cp_full_reload_error_failed_namespaces(error: &anyhow::Error) -> &[String] {
     error
-        .downcast_ref::<CpFullReloadNamespaceLoadFailures>()
-        .map(|failures| failures.namespaces.as_slice())
+        .downcast_ref::<CpFullReloadRejectionNamespaces>()
+        .map(|namespaces| namespaces.failed.as_slice())
+        .unwrap_or_default()
+}
+
+/// The namespaces a CP full reload that ended in a validation rejection read
+/// from the source (issue #8059).
+#[doc(hidden)]
+pub fn cp_full_reload_error_read_namespaces(error: &anyhow::Error) -> &[String] {
+    error
+        .downcast_ref::<CpFullReloadRejectionNamespaces>()
+        .map(|namespaces| namespaces.read.as_slice())
         .unwrap_or_default()
 }
 
 /// Source-freshness half of settling a CP full reload that returned a
-/// validation rejection: every namespace whose load failed in that reload is
-/// marked stale (issues #7639, #8059). Unlike
-/// [`settle_full_reload_rejection_state`], nothing is cleared: no namespace
-/// refreshed, so none proved a fresh sync, and the namespace list a rejected
-/// reload covered is not recorded as polled, so it may omit a namespace that is
-/// still failing. Call it before `record_config_validation_rejection` on every
-/// full-reload rejection arm.
+/// validation rejection (issues #7639, #8059): every namespace whose load
+/// failed in that reload is marked stale, every namespace it read is cleared,
+/// and a namespace the reload did not cover keeps its state. Unlike
+/// [`settle_full_reload_rejection_state`] the rest of the map is not replaced:
+/// the namespace list a rejected reload covered is not recorded as polled, so
+/// it may omit a namespace that is still failing. Call it before
+/// `record_config_validation_rejection` on every full-reload rejection arm.
 #[doc(hidden)]
 pub fn record_full_reload_rejection_namespace_failures(
     source_freshness: &crate::grpc::configsync_lifecycle::CpConfigSourceFreshness,
     error: &anyhow::Error,
 ) {
-    source_freshness.add_namespace_load_failures(
+    source_freshness.record_partial_namespace_load_outcome(
         cp_full_reload_error_failed_namespaces(error)
+            .iter()
+            .map(String::as_str),
+        cp_full_reload_error_read_namespaces(error)
             .iter()
             .map(String::as_str),
     );
@@ -1112,12 +1150,13 @@ impl MultiNsFullLoadAcc {
                 // Namespaces whose load FAILED in this same reload still need
                 // to reach source-freshness tracking, so carry them on the
                 // rejection instead of dropping them (issue #8059).
-                return Err(attach_namespace_load_failures(
+                return Err(annotate_full_reload_rejection(
                     ConfigValidationRejection {
                         backend: "CP",
                         errors,
                     }
                     .into_anyhow(),
+                    &[],
                     &self.failed_namespaces,
                 ));
             }
@@ -1349,8 +1388,11 @@ async fn load_full_config_multi_with_sequence(
             .await
             .inspect_err(|_| forget_consumer_quarantine_states(db, &load_namespaces))
             // A namespace whose pre-load boundary read failed was never loaded;
-            // a rejection of the rest must still report it (issue #8059).
-            .map_err(|error| attach_namespace_load_failures(error, &boundary_failed_namespaces))?
+            // a rejection of the rest must still report it, and every loaded
+            // namespace that did not fail was read (issue #8059).
+            .map_err(|error| {
+                annotate_full_reload_rejection(error, &load_namespaces, &boundary_failed_namespaces)
+            })?
     };
 
     // The same whole-store rule applies after resource loading when the
@@ -1374,11 +1416,17 @@ async fn load_full_config_multi_with_sequence(
                 .iter()
                 .map(|(namespace, message)| format!("namespace {namespace:?}: {message}"))
                 .collect();
-            return Err(ConfigValidationRejection {
-                backend: "CP",
-                errors,
-            }
-            .into_anyhow());
+            // Every namespace loaded (none failed: that bailed above), so the
+            // refusal still proves each one was read (issue #8059).
+            return Err(annotate_full_reload_rejection(
+                ConfigValidationRejection {
+                    backend: "CP",
+                    errors,
+                }
+                .into_anyhow(),
+                &load_namespaces,
+                &[],
+            ));
         }
     }
 

@@ -14,7 +14,7 @@ use ferrum_edge::config::types::GatewayConfig;
 use ferrum_edge::grpc::configsync_lifecycle::CpConfigSourceFreshness;
 use ferrum_edge::grpc::cp_server::CpScope;
 use ferrum_edge::modes::control_plane::{
-    CpFullLoadSource, cp_full_reload_error_failed_namespaces,
+    CpFullLoadSource, cp_full_reload_error_failed_namespaces, cp_full_reload_error_read_namespaces,
     load_full_config_multi_with_sequence_for_test, record_full_reload_rejection_namespace_failures,
 };
 
@@ -105,6 +105,7 @@ async fn all_failed_reload_with_a_rejection_reports_the_namespace_that_failed_to
         "a rejected namespace makes the reload a validation rejection"
     );
     assert_eq!(cp_full_reload_error_failed_namespaces(&error), [LOAD_FAILS]);
+    assert_eq!(cp_full_reload_error_read_namespaces(&error), [REJECTED]);
 }
 
 #[tokio::test]
@@ -119,6 +120,7 @@ async fn all_failed_reload_reports_a_namespace_whose_boundary_read_failed() {
         cp_full_reload_error_failed_namespaces(&error),
         [BOUNDARY_FAILS]
     );
+    assert_eq!(cp_full_reload_error_read_namespaces(&error), [REJECTED]);
 }
 
 #[tokio::test]
@@ -131,6 +133,29 @@ async fn all_failed_reload_reports_load_and_boundary_failures_together() {
         cp_full_reload_error_failed_namespaces(&error),
         [LOAD_FAILS, BOUNDARY_FAILS]
     );
+    assert_eq!(cp_full_reload_error_read_namespaces(&error), [REJECTED]);
+}
+
+#[tokio::test]
+async fn all_scope_rejection_reports_every_loaded_namespace_as_read() {
+    let namespaces = vec![REJECTED.to_string(), "loads".to_string()];
+    let error = load_full_config_multi_with_sequence_for_test(
+        &ScriptedSource,
+        &namespaces,
+        &GatewayConfig::default(),
+        &CpScope::All,
+        Some("db"),
+        0,
+    )
+    .await
+    .err()
+    .expect("a sequenced All-scope reload refuses as a whole on one rejection");
+    assert!(is_validation_rejection(&error));
+    assert!(cp_full_reload_error_failed_namespaces(&error).is_empty());
+    assert_eq!(
+        cp_full_reload_error_read_namespaces(&error),
+        [REJECTED, "loads"]
+    );
 }
 
 #[tokio::test]
@@ -140,6 +165,7 @@ async fn pure_rejection_and_pure_connectivity_failures_carry_no_namespace_list()
         .expect_err("the only namespace is rejected");
     assert!(is_validation_rejection(&error));
     assert!(cp_full_reload_error_failed_namespaces(&error).is_empty());
+    assert_eq!(cp_full_reload_error_read_namespaces(&error), [REJECTED]);
 
     // Every namespace failed outright: the source is unavailable as a whole,
     // which the poll loop handles through `db_available`, not per namespace.
@@ -156,8 +182,9 @@ async fn all_failed_rejection_marks_the_failed_namespace_stale_for_its_dps() {
     let available = Arc::new(AtomicBool::new(true));
     let freshness = CpConfigSourceFreshness::new_at(epoch, available, Duration::from_secs(30));
     freshness.observe_at(epoch + Duration::from_secs(30));
-    // A namespace outside this reload was already failing.
-    freshness.record_namespace_load_failures(["elsewhere"]);
+    // A namespace outside this reload, and the namespace this reload rejects,
+    // were already failing.
+    freshness.record_namespace_load_failures(["elsewhere", REJECTED]);
     freshness.observe_at(epoch + Duration::from_secs(35));
 
     let error = reload(&[REJECTED, LOAD_FAILS])
@@ -174,7 +201,8 @@ async fn all_failed_rejection_marks_the_failed_namespace_stale_for_its_dps() {
     assert_eq!(
         freshness.stale_ms_for_at(REJECTED, now),
         0,
-        "a rejected namespace was read from a reachable source"
+        "a rejected namespace was read from a reachable source, so its earlier load \
+         failure is cleared"
     );
     assert_eq!(
         freshness.stale_ms_for_at("elsewhere", now),
