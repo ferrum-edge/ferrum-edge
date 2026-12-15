@@ -65,6 +65,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **A remote cluster that stays ineligible for endpoint discovery is warned
+  about once (#7769).** Remote-discovery reconciles run on every discovery
+  poll, federation poll and slice change, and each one repeated the WARN for a
+  declared cluster with no federated trust bundle, a refused
+  `control_plane_url`, or one past the remote-cluster cap. The WARN now fires
+  when the refusal first appears (or its trust domain or URL changes) and later
+  reconciles log it at DEBUG; a cluster that becomes eligible and is refused
+  again, or leaves the config and returns, is warned about again.
+
 - **Security: `jwks_auth` no longer admits an OpenID Connect ID token as an API access
   token, and can require an access-token shape.** An ID token is signed by
   the same IdP key as an access token and carries `aud = <client id>`, so a
