@@ -227,6 +227,13 @@ pub(crate) fn parse_confirm_api_spec_deletion(query: Option<&str>) -> bool {
     parse_query_flag(query, "confirm_api_spec_deletion")
 }
 
+/// Explicit acknowledgement that an unconditional restore on a store without
+/// multi-document transactions (standalone MongoDB) may expose routes without
+/// their plugins to a reload that runs while it writes.
+pub(crate) fn parse_confirm_non_atomic(query: Option<&str>) -> bool {
+    parse_query_flag(query, "confirm_non_atomic")
+}
+
 fn parse_query_flag(query: Option<&str>, flag: &str) -> bool {
     let query = match query {
         Some(query) => query,

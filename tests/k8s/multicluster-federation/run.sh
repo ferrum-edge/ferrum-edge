@@ -93,9 +93,19 @@ REQUIRED_LIVE_ASSERTIONS=(
 # NOTE: these required IDs are the live-gate for cross-cluster east-west, gated
 # below by `ferrum_live_assertions_require_all_passed` exactly as the
 # node-waypoint eBPF live suite gates its `node_waypoint.*` IDs (run.sh-local
-# REQUIRED array). Cross-cluster east-west is Beta/Experimental per docs/mesh.md,
-# so there is intentionally NO ga_contract.yaml row yet (a GA promotion would add
-# a `maturity: ga` capability with a backing conformance semantic assertion).
+# REQUIRED array). These ids are the live evidence for five `maturity: ga`
+# capabilities in tests/conformance/ga_contract.yaml (`live_suite:
+# multicluster-federation`):
+#   mesh.multicluster.spire_trust_federation
+#   mesh.multicluster.eastwest_authenticated_datapath
+#   mesh.multicluster.untrusted_peer_rejected
+#   mesh.multicluster.trust_revocation_recovery
+#   mesh.multicluster.endpoint_failure_recovery
+# Removing or weakening a REQUIRED assertion weakens a GA row, and
+# `live_contract_multicluster_fixture_requires_exactly_the_enforced_rows`
+# (tests/conformance/live_contract.rs) fails if this array and the contract's
+# enforced ids diverge. Poller-driven cross-cluster endpoint discovery stays
+# Beta and is excluded from every one of those rows.
 
 mkdir -p "$ARTIFACT_DIR" "$RESULTS_DIR"
 

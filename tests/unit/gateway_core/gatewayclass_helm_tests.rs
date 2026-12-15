@@ -147,6 +147,32 @@ fn example_values_keep_default_class_name_and_create() {
             values.contains("unique gatewayClass.name"),
             "{rel} must warn that a second independent release needs a unique GatewayClass name"
         );
+        // Issue #7807: the name only avoids the Helm ownership conflict.
+        let normalized = values.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            normalized.contains("A unique name does not # isolate releases")
+                && normalized.contains("non-overlapping control-plane namespace scopes"),
+            "{rel} must say a unique GatewayClass name does not isolate releases"
+        );
+    }
+    let schema = read("values.schema.json");
+    assert!(
+        schema.contains("A unique name does not isolate releases")
+            && schema.contains("non-overlapping control-plane namespace scopes")
+            && schema.contains("leave FERRUM_K8S_WATCH_NAMESPACES unset"),
+        "values.schema.json gatewayClass help must carry the isolation caveat"
+    );
+    let development = read("examples/development-values.yaml");
+    assert!(
+        !development.contains("FERRUM_NAMESPACE defaults to the release"),
+        "FERRUM_NAMESPACE defaults to `ferrum`, not the release namespace"
+    );
+    let production = read("examples/production-existing-secrets-values.yaml");
+    if production.contains("FERRUM_CP_NAMESPACES: \"*\"") {
+        assert!(
+            production.contains("must be the only Gateway API control plane"),
+            "the cluster-wide production example must say it cannot share namespaces with a second release"
+        );
     }
 }
 

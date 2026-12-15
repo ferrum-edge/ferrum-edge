@@ -205,6 +205,64 @@ fn every_path_shaped_builtin_plugin_field_is_classified() {
     );
 }
 
+/// Every shared-store key prefix field of a built-in plugin schema is
+/// registered as a namespaced key prefix, so a namespace-bounded operator
+/// cannot point a new Redis-backed policy at another namespace's keys.
+#[test]
+fn every_builtin_key_prefix_field_is_namespace_confined() {
+    let spec = openapi();
+    let schemas = &spec["components"]["schemas"];
+    let registered: BTreeSet<(&str, &str)> =
+        ferrum_edge::_test_support::scoped_plugin_registry_for_test()
+            .into_iter()
+            .filter(|(_, _, class)| *class == "namespaced_key_prefix")
+            .map(|(plugin, path, _)| (plugin, path))
+            .collect();
+    let mut found = BTreeSet::new();
+    for (plugin, schema) in plugin_config_schemas(&spec) {
+        let mut all = BTreeSet::new();
+        let mut hits = BTreeSet::new();
+        walk(
+            schemas,
+            &schemas[schema.as_str()],
+            "",
+            std::slice::from_ref(&schema),
+            &mut all,
+            &mut hits,
+        );
+        for path in all {
+            let name = path.rsplit('.').next().unwrap_or(&path);
+            if name == "key_prefix" || name.ends_with("_key_prefix") {
+                found.insert((plugin.clone(), path));
+            }
+        }
+    }
+    assert!(
+        found.len() >= 11,
+        "every Redis-backed plugin exposes redis_key_prefix: {found:#?}"
+    );
+    for (plugin, path) in &found {
+        assert!(
+            registered.contains(&(plugin.as_str(), normalize(path))),
+            "{plugin}: {path} must be registered as a namespaced key prefix"
+        );
+    }
+    assert_eq!(registered.len(), found.len(), "{registered:#?}");
+
+    let references = ferrum_edge::_test_support::plugin_scoped_references_for_test(
+        "rate_limiting",
+        &json!({"limit_by": "service", "redis_key_prefix": "tenant-b:rate_limiting:x"}),
+    );
+    assert_eq!(
+        references,
+        vec![(
+            "config.redis_key_prefix".to_string(),
+            "tenant-b:rate_limiting:x".to_string(),
+            "namespaced_key_prefix"
+        )]
+    );
+}
+
 #[test]
 fn every_registered_plugin_is_a_builtin() {
     let builtins: BTreeSet<&str> = ferrum_edge::plugins::BUILTIN_PLUGIN_REGISTRATIONS
